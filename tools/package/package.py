@@ -18,7 +18,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_notices, release_version, sha256, source
+from inventory import collect, collect_notices, is_release_version, release_version, sha256, source
 from native import command, inspect, text, version
 from source_build import ARCHIVE, compile_source, inventory_source, verify_build
 
@@ -47,6 +47,13 @@ ARTIFACT_CONTENT_CHECKS = {
     "linux": "SquashFS extraction with executable and payload SHA-256 verification",
 }
 STAGE_NAMES = {"macos": "NDMS.app", "windows": "NDMS", "linux": "NDMS.AppDir"}
+FORMATS = {"macos": ("dmg", ".dmg"), "windows": ("setup", "-Setup.exe"),
+           "linux": ("appimage", ".AppImage")}
+
+
+def artifact_name(target, version):
+    kind, _ = TARGETS[target]
+    return f"NDMS-{version}-{target}{FORMATS[kind][1]}"
 
 
 def layout(stage, kind):
@@ -201,6 +208,8 @@ def verify_package(triple, stage, *, signed_artifact=None):
     document = json.loads(raw_manifest)
     if document["schema_version"] != 1 or document["target"] != triple:
         raise ValueError("Package metadata schema or architecture target differs")
+    if not is_release_version(document["version"]):
+        raise ValueError("Expected a three-part numeric NDMS release version")
     if set(document["dependencies"]) != set(file_names(kind)):
         raise ValueError("Expected desktop, CLI and all three sibling helper executables")
     for name in file_names(kind):
@@ -416,7 +425,6 @@ def container(triple, stage, artifact, runtime, document):
 def assemble(args):
     kind, _ = TARGETS[args.target]
     stage_name = STAGE_NAMES[kind]
-    extension = {"macos": ".dmg", "windows": "-Setup.exe", "linux": ".AppImage"}[kind]
     output = args.output.resolve()
     output.mkdir()
     try:
@@ -432,7 +440,7 @@ def assemble(args):
                 document = stage_package(args.target, args.binaries.resolve(), stage)
             artifact = None
             if args.operation == "build":
-                artifact = work / f"NDMS-{document['version']}-{args.target}{extension}"
+                artifact = work / artifact_name(args.target, document["version"])
                 receipt = container(args.target, stage, artifact, args.appimage_runtime, document)
                 verify_package(args.target, stage)
             stage.rename(output / stage.name)

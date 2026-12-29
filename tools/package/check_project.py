@@ -95,25 +95,53 @@ def exercise(cli, work):
             "block_sizes": [128, 64, 512], "max_sample_error": max(errors)}
 
 
+def exercise_x11(stage, cli, work):
+    home = work / "x11"
+    home.mkdir(mode=0o700)
+    source = home / "probe.nota"
+    source.mkdir()
+    original = b'{"formatVersion":39,"transport":{"bpm":120},"tracks":[{"name":"Synthetic","volume":0.4}]}'
+    (source / "project.json").write_bytes(original)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home), "LC_ALL": "C.UTF-8",
+           "XDG_RUNTIME_DIR": str(home), "NDMS_DESKTOP_STATE_DIR": str(home / "state"),
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home}/no-bus", "PULSE_SERVER": f"unix:{home}/no-pulse",
+           "ALSA_CONFIG_PATH": os.devnull, "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe"}
+    subprocess.run(["bash", Path(__file__).resolve().with_name("check_x11.sh"), stage.resolve() / "AppRun"],
+                   cwd=home, env=env, check=True, stdout=sys.stderr)
+    saved = home / "probe copy.nota"
+    info = json.loads(subprocess.check_output([cli, "inspect", saved], cwd=home, env=env, timeout=30))
+    if info["track_count"] != 1 or info["tracks"][0]["name"] != "Renamed" or info["warnings"]:
+        raise ValueError("Cannot reopen the X11 edit")
+    if (source / "project.json").read_bytes() != original:
+        raise ValueError("X11 edit modified the original project")
+    return {"launcher": "AppRun", "window_class": "ndms.desktop", "rename_undo_redo_save_as": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256")
     parser.add_argument("work", type=Path, help="new directory for projects and rendered PCM")
+    parser.add_argument("--linux-x11", action="store_true",
+                        help="also exercise AppRun, Undo, Redo and Save As in an offline Xvfb test environment")
     signed_artifact_option(parser)
     args = parser.parse_args()
     try:
+        kind, _ = TARGETS[args.target]
+        if args.linux_x11 and (kind != "linux" or Path("/dev/snd").exists()):
+            raise ValueError("X11 exercise requires a Linux package and no /dev/snd")
         if args.work.resolve().is_relative_to(args.stage.resolve()):
             raise ValueError("Keep project results outside the package")
         check_manifest(args.target, args.stage, args.manifest_sha256)
         document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
         smoke_versions(args.target, args.stage, document)
-        kind, _ = TARGETS[args.target]
         binaries, _ = layout(args.stage, kind)
         cli = binaries.absolute() / file_names(kind)[1]
         args.work.mkdir(mode=0o700)
         report = exercise(cli, args.work.resolve())
+        if args.linux_x11:
+            report["linux_x11"] = exercise_x11(args.stage, cli, args.work.resolve())
         report.update(target=args.target, version=document["version"],
                       manifest_sha256=args.manifest_sha256, cli_sha256=sha256(cli))
         if args.signed_artifact:

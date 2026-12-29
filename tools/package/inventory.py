@@ -24,9 +24,13 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def is_release_version(value):
+    return isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", value) is not None
+
+
 def release_version(repo):
     version = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not is_release_version(version):
         raise ValueError(f"Expected a three-part numeric release version, got {version}")
     for name in ("cli", "desktop", "plugin-host", "script-host"):
         manifest = repo / "apps" / name / "Cargo.toml"
@@ -37,7 +41,8 @@ def release_version(repo):
 
 
 def source(repo):
-    paths = ("apps", "crates", "packaging", "tools/package", "AUTHORS", "LICENSE", "Cargo.toml", "Cargo.lock")
+    paths = ("apps", "crates", "packaging", "tools/package", "AUTHORS", "LICENSE", "Cargo.toml", "Cargo.lock",
+             "CHANGELOG.md", "docs/release-notes", "flake.nix", "flake.lock")
     return {
         "repository": "https://github.com/geekjapan/NDMS",
         "checkout_commit": text("git", "rev-parse", "HEAD", cwd=repo).strip(),

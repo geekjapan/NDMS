@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import argparse
+import configparser
 import hashlib
 import json
 import mmap
@@ -15,26 +16,99 @@ sys.dont_write_bytecode = True
 from inventory import collect, collect_notices, release_version, sha256, source
 from native import text
 from package import (
-    BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, file_inventory, file_names, layout, signed_artifact_option,
-    verify_package,
+    BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, artifact_name, file_inventory, file_names, layout,
+    signed_artifact_option, verify_package,
 )
 from update import check_manifest
-from source_build import ARCHIVE, inventory_source, verify_build
+from source_build import ARCHIVE, METHOD, inventory_source, verify_build
 
 
 def skill_sources(repo):
     directory = repo / "crates/mcp/resources/skills"
     catalog = repo / "crates/mcp/src/tools/skills/catalog.rs"
-    names = re.findall(r'skill!\("((?:device|genre|workflow)/[a-z0-9-]+)"\)', catalog.read_text(encoding="utf-8"))
+    names = re.findall(r'skill!\("([a-z0-9-]+/[a-z0-9-]+)"\)', catalog.read_text(encoding="utf-8"))
     if not names or len(names) != len(set(names)):
         raise ValueError("Missing or duplicate bundled skill catalog entries")
+    available = {path.relative_to(directory).as_posix() for path in directory.glob("*/*.md")}
+    differences = available ^ {f"{name}.md" for name in names}
+    if differences:
+        raise ValueError(f"Bundled skill files differ from the catalog: {sorted(differences)}")
     return {
         **{f"{name}.md": directory / f"{name}.md" for name in sorted(names)},
         "aliases.json": directory / "aliases.json",
     }
 
 
-def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
+def notice_problems(directory, names, inferred):
+    issues = {name: "inferred_rust_source" for name in sorted(inferred)}
+    for name in names:
+        if not (directory / name).read_bytes().strip():
+            issues[name] = "empty_notice"
+    return issues
+
+
+def source_targets(repo, cargo_options, version, selected, cargo, issues):
+    results = {}
+    for target in TARGETS:
+        if target == selected:
+            dependencies, problems = cargo, issues
+        else:
+            inferred = set()
+            with tempfile.TemporaryDirectory(prefix="ndms-target-") as scratch:
+                root = Path(scratch)
+                dependencies = collect(repo, target, root, inferred_rust_sources=inferred, **cargo_options)
+                names = {name for dep in dependencies for name in dep["notices"]}
+                problems = notice_problems(root, names, inferred)
+        results[target] = {
+            "artifact": artifact_name(target, version),
+            "cargo_dependencies": len(dependencies),
+            "cargo_notices_missing": [f"{dep['name']} {dep['version']}" for dep in dependencies
+                                      if not set(dep["notices"]) - problems.keys()],
+            "notice_content_issues": problems,
+        }
+    return results
+
+
+def check_local(report, stage, tag, documents):
+    kind, _ = TARGETS[report["target"]]
+    binaries, _ = layout(stage, kind)
+    issues = [key for key in report["unresolved"]
+              if key not in {"cargo_notices_requiring_review", "distribution_evidence_missing"}]
+    issues.extend(key for key in report["unresolved"]["distribution_evidence_missing"]
+                  if key not in {"published_update_destination", "corresponding_source_delivery"})
+    build = report["source_checkout"]["binary_build_source"]
+    if isinstance(build, dict) and build["method"] != METHOD:
+        issues.append("locked_crate_sources")
+    if any(not row["cargo_dependencies"] or row["cargo_notices_missing"] or row["notice_content_issues"]
+           for row in report.get("source_targets", {}).values()):
+        issues.append("source_targets")
+
+    markers = {
+        "update_api": "https://api.github.com/repos/geekjapan/NDMS/releases/latest",
+        "release_link_prefix": "https://github.com/geekjapan/NDMS/releases/tag/",
+    }
+    if kind == "linux":
+        entry = configparser.ConfigParser(interpolation=None)
+        entry.optionxform = str
+        try:
+            entry.read_string((stage / f"{BUNDLE_ID}.desktop").read_text(encoding="utf-8"))
+        except configparser.Error:
+            issues.append("invalid_desktop_file")
+        expected = {"Type": "Application", "Name": "NDMS", "Exec": "ndms-desktop", "Icon": "ndms",
+                    "Terminal": "false", "StartupWMClass": "ndms.desktop"}
+        if any(entry.get("Desktop Entry", key, fallback=None) != value for key, value in expected.items()):
+            issues.append("linux_desktop_entry")
+        markers["window_class"] = expected["StartupWMClass"]
+    with (binaries / file_names(kind)[0]).open("rb") as desktop:
+        with mmap.mmap(desktop.fileno(), 0, access=mmap.ACCESS_READ) as payload:
+            issues.extend(name for name, value in markers.items() if payload.find(value.encode()) < 0)
+            issues.extend(name for name, data in documents.items()
+                          if not data or not data.strip() or payload.find(data) < 0)
+    return {"status": "FAIL" if issues else "PASS", "issues": issues, "tag": tag,
+            "expected_desktop_strings": markers, "release_documents": sorted(documents)}
+
+
+def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, local_tag=None, all_targets=False):
     check_manifest(target, stage, manifest_digest)
     document = verify_package(target, stage, signed_artifact=signed_artifact)
     recorded_source = document["source"]
@@ -44,6 +118,8 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
             raise ValueError(f"Package source inventory differs from checkout: {key}")
     if release_version(repo) != document["version"]:
         raise ValueError("Package version differs from source checkout")
+    if local_tag is not None and local_tag != f"v{document['version']}":
+        raise ValueError("Expected v followed by the exact workspace version")
 
     kind, _ = TARGETS[target]
     binaries, resources = layout(stage, kind)
@@ -56,6 +132,10 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     archived = dict.fromkeys(path.relative_to(repo).as_posix() for path in skills.values())
     launch_assets = LINUX_LAUNCH_ASSETS if kind == "linux" else {}
     archived.update(dict.fromkeys(launch_assets.values()))
+    documents = []
+    if local_tag is not None:
+        documents = ["CHANGELOG.md", *(f"docs/release-notes/{document['version']}.{lang}.md" for lang in ("en", "ja"))]
+        archived.update(dict.fromkeys(documents))
     fonts = {}
     inferred_rust_sources = set()
     with tempfile.TemporaryDirectory(prefix="ndms-distribution-") as scratch:
@@ -66,6 +146,8 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
                   for name in file_names(kind)}
         build = verify_build(repo, target, recorded_source, resources / ARCHIVE, hashes,
                              assets=archived, destination=extracted)
+        if all_targets and (local_tag is None or not build or build["method"] != METHOD):
+            raise ValueError("--all-targets requires --check-local and an archive with locked Cargo sources")
         for name, relative in launch_assets.items():
             expected = archived[relative] if build is not None else (repo / relative).read_bytes()
             with (stage / name).open("rb") as asset:
@@ -96,10 +178,9 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
             if document["files"].get(path) != digest:
                 raise ValueError(f"Missing or changed notice: {name}")
 
-        notice_issues = {name: "inferred_rust_source" for name in sorted(inferred_rust_sources)}
-        for name in notices:
-            if not (reference / name).read_bytes().strip():
-                notice_issues[name] = "empty_notice"
+        notice_issues = notice_problems(reference, notices, inferred_rust_sources)
+        if all_targets:
+            targets = source_targets(notice_repo, cargo_options, document["version"], target, cargo, notice_issues)
         with (binaries / file_names(kind)[0]).open("rb") as desktop:
             with mmap.mmap(desktop.fileno(), 0, access=mmap.ACCESS_READ) as payload:
                 font_results = {}
@@ -161,7 +242,7 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     if checkout["checkout_dirty"]:
         unresolved["distribution_evidence_missing"].append("clean_source_checkout")
 
-    return {
+    report = {
         "status": "UNRESOLVED",
         "manifest_sha256": manifest_digest,
         "target": target,
@@ -180,6 +261,11 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
         },
         "unresolved": {key: value for key, value in unresolved.items() if value},
     }
+    if all_targets:
+        report["source_targets"] = targets
+    if local_tag is not None:
+        report["local_check"] = check_local(report, stage, local_tag, {name: archived[name] for name in documents})
+    return report
 
 
 def main():
@@ -188,15 +274,21 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256", help="expected SHA-256 of package.json")
     parser.add_argument("source", type=Path, help="Git checkout recorded in package.json")
+    parser.add_argument("--check-local", metavar="vX.Y.Z",
+                        help="check the proposed tag and source-built payload, leaving publication unresolved")
+    parser.add_argument("--all-targets", action="store_true",
+                        help="with --check-local, resolve Cargo notices for all targets from the bundled archive")
     signed_artifact_option(parser)
     args = parser.parse_args()
     try:
         report = reconcile(args.target, args.stage, args.manifest_sha256, args.source.resolve(),
-                           signed_artifact=args.signed_artifact)
+                           signed_artifact=args.signed_artifact, local_tag=args.check_local, all_targets=args.all_targets)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"ndms distribution: {error}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, sort_keys=True))
+    if args.check_local is not None:
+        return 0 if report["local_check"]["status"] == "PASS" else 1
     return 2
 
 
