@@ -37,6 +37,12 @@ enum Endpoint {
     Midi {
         track: usize,
         device: usize,
+        child: Option<(usize, usize)>,
+    },
+    InstrumentMidi {
+        track: usize,
+        chain: usize,
+        slot: usize,
     },
     InstrumentParameter {
         track: usize,
@@ -237,16 +243,25 @@ impl Modulation {
 
         for link in &links {
             let Address {
-                endpoint: Endpoint::InstrumentParameter { track, outer: None },
+                endpoint,
                 parameter,
-            } = ports[link.target].address
-            else {
-                continue;
-            };
-            if let TrackSource::Instrument(source) = &mut prepared[track]
-                && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
-            {
-                source.automation.driven_by_cv(parameter as usize);
+            } = ports[link.target].address;
+            match endpoint {
+                Endpoint::InstrumentParameter { track, outer: None } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track]
+                        && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+                    {
+                        source.automation.driven_by_cv(parameter as usize);
+                    }
+                }
+                Endpoint::InstrumentMidi { track, chain, slot } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        source
+                            .automation
+                            .midi_driven_by_cv(chain, slot, parameter as usize);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -382,9 +397,27 @@ impl Modulation {
                                 rack.set_chain_parameter(chain, slot, parameter, value);
                             }
                         }
-                        Endpoint::Midi { track, device } => {
+                        Endpoint::Midi {
+                            track,
+                            device,
+                            child,
+                        } => {
                             if let TrackSource::Instrument(source) = &mut tracks[track] {
-                                source.chain.set_cv(device, parameter as usize, value);
+                                source
+                                    .chain
+                                    .set_cv(device, child, parameter as usize, value);
+                            }
+                        }
+                        Endpoint::InstrumentMidi { track, chain, slot } => {
+                            if let TrackSource::Instrument(source) = &mut tracks[track]
+                                && let Some(rack) = source.instrument.rack_mut(None)
+                            {
+                                rack.set_chain_midi_parameter(
+                                    chain,
+                                    slot,
+                                    parameter as usize,
+                                    value,
+                                );
                             }
                         }
                         Endpoint::InstrumentParameter { track, outer } => {
@@ -548,11 +581,12 @@ fn address(
         .map(usize::try_from)
         .transpose()
         .map_err(|_| invalid("invalid CV chain index"))?;
-    let slot = slot
-        .filter(|&index| index != -1)
-        .map(usize::try_from)
-        .transpose()
-        .map_err(|_| invalid("invalid CV child index"))?;
+    let slot = match (kind, slot) {
+        (_, None | Some(-1)) => None,
+        (2, Some(index @ ..=-1000)) => Some((-1000 - index) as usize),
+        (0, Some(index @ 0..)) => Some(index as usize),
+        _ => return Err(invalid("invalid CV child index")),
+    };
     let instrument = || match node {
         NodeId::Track(track) => Ok(track),
         NodeId::Master => Err(invalid("CV instrument target on Master")),
@@ -583,8 +617,18 @@ fn address(
         (2, None, None) if device >= 0 => Endpoint::Midi {
             track: instrument()?,
             device: device as usize,
+            child: None,
         },
-        (2, _, _) => return Err(unsupported("nested MIDI device parameter target")),
+        (2, Some(chain), Some(slot)) if device == -1 => Endpoint::InstrumentMidi {
+            track: instrument()?,
+            chain,
+            slot,
+        },
+        (2, Some(chain), Some(slot)) if (-99_999..=-1000).contains(&device) => Endpoint::Midi {
+            track: instrument()?,
+            device: (-1000 - device) as usize,
+            child: Some((chain, slot)),
+        },
         _ => return Err(invalid("invalid CV parameter path")),
     };
     Ok(Address {
@@ -725,7 +769,22 @@ impl PortResolver<'_> {
                 }
                 (audio_child_port(device, parameter)?, None, Vec::new())
             }
-            Endpoint::Midi { track, device } => {
+            Endpoint::InstrumentMidi { track, chain, slot } => {
+                if self.instrument_rack(track, None).is_none() {
+                    return Err(invalid("missing CV instrument rack"));
+                }
+                let state = self.rack_state(NodeId::Track(track), None)?;
+                (
+                    midi_child_port(state, chain, slot, parameter as usize)?,
+                    None,
+                    Vec::new(),
+                )
+            }
+            Endpoint::Midi {
+                track,
+                device,
+                child,
+            } => {
                 if !matches!(self.prepared.get(track), Some(TrackSource::Instrument(_))) {
                     return Err(invalid("missing CV MIDI track"));
                 }
@@ -738,7 +797,13 @@ impl PortResolver<'_> {
                     .ok_or_else(|| invalid("invalid CV MIDI kind"))?
                     as usize;
                 let parameter = parameter as usize;
-                let value = if kind == 6 {
+                let value = if let Some((chain, slot)) = child {
+                    if kind != 6 {
+                        return Err(invalid("CV MIDI host is not a rack"));
+                    }
+                    let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
+                    midi_child_port(&state, chain, slot, parameter)?
+                } else if kind == 6 {
                     let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
                     let index =
                         i32::try_from(parameter).map_err(|_| invalid("invalid CV MIDI macro"))?;
@@ -764,20 +829,28 @@ impl PortResolver<'_> {
                             .midi
                             .get(slot)
                             .ok_or_else(|| invalid("missing CV MIDI macro child"))?;
-                        midi_range(child.kind as usize, mapping.parameter as usize)?;
+                        midi_port(
+                            child.kind as usize,
+                            mapping.parameter as usize,
+                            &child.params,
+                        )?;
                     }
                     (Parameter { min: 0.0, max: 1.0 }, initial)
                 } else {
-                    let info = midi_range(kind, parameter)?;
-                    let value = ndms_midi_effects::parameter_values(row).map_err(|source| {
+                    let values = ndms_midi_effects::parameter_values(row).map_err(|source| {
                         RenderError::MidiEffects {
                             location: "CV MIDI device".into(),
                             source,
                         }
-                    })?[parameter];
-                    (info, value.clamp(info.min, info.max))
+                    })?;
+                    midi_port(kind, parameter, &values)?
                 };
-                (value, lane(track, 4, device, parameter as u32)?, Vec::new())
+                let lane = if child.is_none() {
+                    lane(track, 4, device, parameter as u32)?
+                } else {
+                    None
+                };
+                (value, lane, Vec::new())
             }
             Endpoint::InstrumentParameter { track, outer }
                 if outer.is_none()
@@ -942,17 +1015,34 @@ fn audio_port(
     ))
 }
 
-fn midi_range(kind: usize, index: usize) -> Result<Parameter, RenderError> {
-    let kind = MidiEffectKind::ALL
+fn midi_child_port(
+    state: &RackState,
+    chain: usize,
+    slot: usize,
+    parameter: usize,
+) -> Result<(Parameter, f32), RenderError> {
+    let child = state
+        .chains
+        .get(chain)
+        .and_then(|chain| chain.midi.get(slot))
+        .ok_or_else(|| invalid("missing CV MIDI child"))?;
+    midi_port(child.kind as usize, parameter, &child.params)
+}
+
+fn midi_port(kind: usize, index: usize, values: &[f32]) -> Result<(Parameter, f32), RenderError> {
+    let info = MidiEffectKind::ALL
         .get(kind)
-        .ok_or_else(|| unsupported("MIDI effect parameter target"))?;
-    let info = kind
+        .ok_or_else(|| unsupported("MIDI effect parameter target"))?
         .cv_parameter(index)
         .ok_or_else(|| unsupported("MIDI parameter changes render timing or is display-only"))?;
-    Ok(Parameter {
-        min: info.min,
-        max: info.max,
-    })
+    let initial = values.get(index).copied().unwrap_or(info.default);
+    Ok((
+        Parameter {
+            min: info.min,
+            max: info.max,
+        },
+        initial.clamp(info.min, info.max),
+    ))
 }
 
 fn lane(

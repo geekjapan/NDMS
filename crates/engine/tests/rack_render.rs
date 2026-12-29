@@ -783,6 +783,10 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         linked["tracks"][0]["cvLinks"] = json!([{
             "source":0,"targetKind":2,"device":host,"targetChain":0,"targetSlot":-1001,"param":2
         }]);
+        linked["tracks"][0]["automation"] = json!([{
+            "target":4, "deviceIndex":host, "chain":0, "slot":-1001, "paramIndex":2,
+            "points":[{"beat":0.0,"value":-12.0}]
+        }]);
         let wet = doc.with_manifest(linked.clone()).unwrap();
         for block in [37, 128] {
             assert_eq!(tap(&wet, 0, 512, block), raised);

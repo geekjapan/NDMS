@@ -840,21 +840,27 @@ impl TrackMidi {
         Ok(Self { stages, automation })
     }
 
-    pub(crate) fn set_cv(&mut self, device: usize, parameter: usize, value: f32) {
+    pub(crate) fn set_cv(
+        &mut self,
+        device: usize,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        value: f32,
+    ) {
         if let Some(automation) = self.automation.get_mut(device) {
-            automation.driven_by_cv(parameter);
+            automation.driven_by_cv(child, parameter);
         }
         for stage in &mut self.stages {
             match stage {
-                MidiStage::Leaf(first, chain) => {
+                MidiStage::Leaf(first, chain) if child.is_none() => {
                     if let Some(index) = device.checked_sub(*first)
                         && chain.set_parameter(index, parameter, value)
                     {
                         return;
                     }
                 }
-                MidiStage::Rack(slot, rack) if device == *slot => {
-                    let _ = rack.set_macro(parameter, value);
+                MidiStage::Rack(slot, _) if device == *slot => {
+                    stage.set_automated(child, parameter, value);
                     return;
                 }
                 _ => {}

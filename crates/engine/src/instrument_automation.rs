@@ -168,6 +168,11 @@ impl InstrumentAutomation {
             .retain(|lane| lane.address != Address::Instrument(parameter));
     }
 
+    pub(crate) fn midi_driven_by_cv(&mut self, chain: usize, slot: usize, parameter: usize) {
+        self.lanes
+            .retain(|lane| lane.address != Address::ChainMidi(chain, slot, parameter));
+    }
+
     pub(crate) fn active(&self) -> bool {
         !self.lanes.is_empty()
     }
