@@ -113,6 +113,63 @@ fn compare(frames: &[[f32; 2]], expected: &[u8]) {
 }
 
 #[test]
+fn local_pitch_wheel_changes_only_the_selected_chain_or_nested_pad() {
+    let leaf = |kind| Chain {
+        instrument: Child {
+            kind,
+            ..Child::default()
+        },
+        trigger: 61,
+        ..Chain::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(leaf(6));
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(leaf(7));
+    state.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut rack = prepare(&state, 1024);
+    let root = rack.observe();
+    let mut nested = None;
+    rack.observe_nested_drums(|outer, readback| {
+        assert_eq!(outer, 1);
+        nested = Some(readback);
+    });
+    let nested = nested.unwrap();
+    assert!(root.pitch_wheel(1).is_none());
+    assert!(nested.pitch_wheel(1).is_none());
+    let wheels = [root.pitch_wheel(0).unwrap(), nested.pitch_wheel(0).unwrap()];
+    assert!(wheels[0] != wheels[1]);
+    for index in 0..2 {
+        rack.enable_part_tap(index).unwrap();
+    }
+    let render = |rack: &mut InstrumentRack| -> [Vec<[f32; 2]>; 2] {
+        let mut frames = [[0.0; 2]; 1024];
+        no_allocations(|| {
+            rack.reset();
+            rack.process(&mut frames, &[note(0, 61, 110)], context(0));
+        });
+        std::array::from_fn(|i| rack.part_output(i, true).unwrap().to_vec())
+    };
+    let reference = render(&mut rack);
+    for (i, wheel) in wheels.into_iter().enumerate() {
+        assert!(reference[i].iter().any(|frame| *frame != [0.0; 2]));
+        wheel.set(12_288);
+        let bent = render(&mut rack);
+        assert_ne!(bent[i], reference[i]);
+        assert_eq!(bent[1 - i], reference[1 - i]);
+        wheel.release();
+        assert_eq!(render(&mut rack), reference);
+    }
+}
+
+#[test]
 fn restores_native_key_split_macro_pan_and_levels() {
     let state = RackState::decode(RackKind::Instrument, CURRENT).unwrap();
     assert_eq!(state.encode().unwrap(), CURRENT);

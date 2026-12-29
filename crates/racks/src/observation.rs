@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 use ndms_effects::{ActionSender, EffectObserver, Frame};
-use ndms_instruments::{Instrument, MosaicReadback};
+use ndms_instruments::{Instrument, MosaicReadback, PitchWheel};
 use ndms_midi_effects::{MidiChain, MidiEffectObserver};
 
 use instrument::VoiceReadback;
@@ -18,7 +18,7 @@ type MidiObservers = Vec<Option<MidiEffectObserver>>;
 pub(crate) type AudioObservation = (Option<EffectObserver>, Option<ActionSender>);
 type EffectObservers = Vec<AudioObservation>;
 
-/// Read-only handle for a prepared rack. Create it before moving the rack to audio.
+/// Meters and editor controls for a prepared rack. Create before moving it to audio.
 #[derive(Clone)]
 pub struct RackReadback(Arc<State>);
 
@@ -95,6 +95,10 @@ impl RackReadback {
 
     pub fn instrument_actions(&self, chain: usize) -> Option<&ActionSender> {
         self.0.voices.get(chain)?.action_sender()
+    }
+
+    pub fn pitch_wheel(&self, chain: usize) -> Option<&PitchWheel> {
+        self.0.voices.get(chain)?.pitch_wheel()
     }
 
     pub fn instrument_scope(&self, chain: usize, output: &mut [f32]) -> usize {

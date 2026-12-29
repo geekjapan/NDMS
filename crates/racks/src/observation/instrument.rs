@@ -7,7 +7,9 @@ use std::sync::atomic::{
 };
 
 use ndms_effects::{ActionSender, DeviceTelemetryPolicy};
-use ndms_instruments::{GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback};
+use ndms_instruments::{
+    GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback, PitchWheel,
+};
 
 const MIDI_PITCHES: usize = 128;
 
@@ -20,6 +22,7 @@ pub(super) struct VoiceReadback {
     grain: Option<GrainScope>,
     synth_scope: Option<InstrumentScope>,
     mosaic: Option<MosaicReadback>,
+    pitch_wheel: Option<PitchWheel>,
     actions: Option<ActionSender>,
 }
 
@@ -31,9 +34,13 @@ impl VoiceReadback {
         let synth_scope = instrument
             .as_deref_mut()
             .and_then(Instrument::observe_synth_scope);
+        let pitch_wheel = instrument
+            .as_deref_mut()
+            .and_then(Instrument::enable_pitch_wheel);
         let instrument = instrument.as_deref();
         Self {
             synth_scope,
+            pitch_wheel,
             active: AtomicI32::new(
                 instrument
                     .and_then(Instrument::active_voices)
@@ -65,6 +72,10 @@ impl VoiceReadback {
 
     pub(super) fn action_sender(&self) -> Option<&ActionSender> {
         self.actions.as_ref()
+    }
+
+    pub(super) fn pitch_wheel(&self) -> Option<&PitchWheel> {
+        self.pitch_wheel.as_ref()
     }
 
     pub(super) fn scope(&self, output: &mut [f32]) -> usize {
