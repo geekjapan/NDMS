@@ -561,3 +561,12 @@ pub fn xorshift32(state: &mut u32) -> f32 {
 pub fn note_frequency(pitch: u8) -> f64 {
     440.0 * pitch_ratio(f64::from(pitch) - 69.0)
 }
+
+#[test]
+fn fast_sine_matches_nota_across_phase_wrap() {
+    // FastMath.h at ea4778c2. Flux samples this approximation for drift and Motion.
+    assert_eq!(
+        [0.99, 0.0, 0.01].map(sin_phase_fast),
+        [-0.06259209, -0.0006766319, 0.06259209]
+    );
+}
