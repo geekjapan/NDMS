@@ -39,11 +39,20 @@ impl Grants {
         self.share_catalog
     }
 
-    pub(super) fn sync(&self, server: &mut McpServer, editor: &DeviceEditor, stamp: Stamp) {
+    pub(super) fn sync(
+        &self,
+        server: &mut McpServer,
+        editor: &DeviceEditor,
+        stamp: Stamp,
+        visibility: &crate::settings::plugin_visibility::Visibility,
+    ) {
         server.set_plugin_catalog(
             stamp.generation,
-            (self.share_catalog && server.has_toolset("plugins"))
-                .then(|| editor.mcp_plugin_catalog(stamp.generation)),
+            (self.share_catalog && server.has_toolset("plugins")).then(|| {
+                let mut catalog = editor.mcp_plugin_catalog(stamp.generation);
+                catalog.retain(|entry| visibility.enabled(entry.id()));
+                catalog
+            }),
             self.permissions,
         );
     }

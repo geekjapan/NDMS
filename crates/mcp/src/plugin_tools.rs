@@ -18,6 +18,8 @@ pub struct ApprovedPlugin {
     id: PluginId,
     name: String,
     instrument: bool,
+    vendor: Option<String>,
+    category: Option<String>,
     approval_revision: u64,
 }
 
@@ -32,16 +34,33 @@ impl ApprovedPlugin {
         (!name.trim().is_empty()
             && name.len() <= 128
             && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | '|' | ':'))
-            && (!instrument || matches!(id, PluginId::Vst3(_))))
+            && match id {
+                PluginId::AppleLowPass => !instrument,
+                PluginId::AuInstrument { .. } => instrument,
+                PluginId::Vst2(_) | PluginId::Vst3(_) => true,
+            })
         .then_some(Self {
             id,
             name,
             instrument,
+            vendor: None,
+            category: None,
             approval_revision,
         })
     }
 
-    pub(crate) fn id(&self) -> PluginId {
+    pub fn with_metadata(mut self, vendor: Option<&str>, category: Option<&str>) -> Self {
+        let field = |label: &str| {
+            let label = label.trim();
+            (!label.is_empty() && label.len() <= 256 && !label.contains(char::is_control))
+                .then(|| label.replace('|', "/"))
+        };
+        self.vendor = vendor.and_then(field);
+        self.category = category.and_then(field);
+        self
+    }
+
+    pub fn id(&self) -> PluginId {
         self.id
     }
 
@@ -52,12 +71,16 @@ impl ApprovedPlugin {
             PluginId::Vst3(_) => "VST3",
         };
         let kind = if self.instrument { "inst" } else { "fx" };
-        let vendor = if self.id == PluginId::AppleLowPass {
-            "Apple"
-        } else {
-            "?"
-        };
-        json!({"index":index,"id":self.id,"description":format!("{} | {format} | {kind} | {vendor} | ", self.name)})
+        let vendor = self
+            .vendor
+            .as_deref()
+            .unwrap_or(if self.id == PluginId::AppleLowPass {
+                "Apple"
+            } else {
+                "?"
+            });
+        let category = self.category.as_deref().unwrap_or_default();
+        json!({"index":index,"id":self.id,"description":format!("{} | {format} | {kind} | {vendor} | {category}", self.name)})
     }
 }
 

@@ -148,6 +148,7 @@ impl BinaryInspector {
                     item.instrument,
                     self.approval_revision,
                 )
+                .map(|entry| entry.with_metadata(item.vendor.as_deref(), item.category.as_deref()))
             })
             .collect()
     }

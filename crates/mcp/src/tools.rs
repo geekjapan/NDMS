@@ -1141,6 +1141,11 @@ fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
             let name = device["name"]
                 .as_str()
                 .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    device["pluginName"]
+                        .as_str()
+                        .filter(|name| code == -1 && !name.is_empty())
+                })
                 .or_else(|| device::name_for(family, code))
                 .unwrap_or_default();
             let mut result = json!({

@@ -531,10 +531,12 @@ impl Desktop {
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
         }
-        self.mcp
-            .host
-            .plugins
-            .sync(server, &self.device_editor, session.stamp());
+        self.mcp.host.plugins.sync(
+            server,
+            &self.device_editor,
+            session.stamp(),
+            &self.settings.current.plugin_visibility,
+        );
         if let Some(request) = &self.mcp.host.writing
             && (request.is_cancelled() || request.expected_stamp() != session.stamp())
             && let Some(job) = &self.export

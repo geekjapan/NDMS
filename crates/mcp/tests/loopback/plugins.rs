@@ -414,3 +414,70 @@ fn f2204_replace_hosted_instrument_preserves_the_track_and_undo_restores_state()
         session.undo(session.stamp()).unwrap();
     }
 }
+
+#[test]
+fn f2252_approved_formats_and_insert_names_are_visible_to_mcp() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let au = PluginId::AuInstrument {
+        subtype: *b"test",
+        manufacturer: *b"NDMS",
+    };
+    let vst2 = PluginId::Vst2(0x314159);
+    assert!(ApprovedPlugin::new(PluginId::AppleLowPass, "Lowpass".into(), true, 2).is_none());
+    assert!(ApprovedPlugin::new(au, "Instrument".into(), false, 2).is_none());
+    let mut entries = catalog(2);
+    entries.push(ApprovedPlugin::new(au, "AU synth".into(), true, 2).unwrap());
+    entries.push(
+        ApprovedPlugin::new(vst2, "VST2 synth".into(), true, 2)
+            .unwrap()
+            .with_metadata(Some("NDMS"), Some("Synth|Keys")),
+    );
+    server.set_plugin_catalog(session.stamp().generation, Some(entries), permissions());
+    owner(&mut server, &mut session, |client| {
+        let listed = result(&client.tool("list_plugins", json!({}), None));
+        for (id, format) in [(au, "AU"), (vst2, "VST2"), (SYNTH, "VST3")] {
+            let index = result(&client.tool("find_plugin", json!({"identifier":id}), None));
+            let row = &listed[index.as_u64().unwrap() as usize];
+            assert_eq!(row["id"], json!(id));
+            if id == vst2 {
+                assert_eq!(
+                    row["description"],
+                    "VST2 synth | VST2 | inst | NDMS | Synth/Keys"
+                );
+            }
+            assert!(
+                row["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!(" | {format} | inst | "))
+            );
+            assert!(
+                result(&client.tool("add_plugin_instrument", json!({"catalogIndex":index}), None))
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+        let fx = result(&client.tool("find_plugin", json!({"identifier":EFFECT}), None));
+        assert_eq!(
+            result(&client.tool(
+                "add_plugin_effect",
+                json!({"trackId":track,"catalogIndex":fx}),
+                None
+            )),
+            1
+        );
+        assert_eq!(
+            result(&client.tool("list_devices", json!({"trackId":track}), None))[1]["name"],
+            "Fixture FX"
+        );
+    });
+    for (i, id) in [au, vst2, SYNTH].into_iter().enumerate() {
+        let row = &session.document().manifest()["tracks"][i + 1]["instrument"];
+        assert_eq!(row["pluginId"], json!(id));
+        assert_eq!(row["bypassed"], true);
+    }
+}
