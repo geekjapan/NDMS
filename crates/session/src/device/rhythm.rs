@@ -528,18 +528,20 @@ pub(crate) fn automation_value(edit: &RhythmEdit) -> Option<(usize, f64)> {
     }
 }
 
-pub(crate) fn automation_edit(index: usize, value: f32) -> RhythmEdit {
-    if (MACRO_START..BANK_PARAM).contains(&index) {
-        RhythmEdit::SetMacro {
+pub(super) fn macro_edit(index: usize, value: f32) -> Option<RhythmEdit> {
+    (MACRO_START..BANK_PARAM)
+        .contains(&index)
+        .then(|| RhythmEdit::SetMacro {
             index: (index - MACRO_START) as u8,
             value: Some(value),
             name: None,
-        }
-    } else {
-        RhythmEdit::SetParameters {
-            values: vec![(index, value)],
-        }
-    }
+        })
+}
+
+pub(crate) fn automation_edit(index: usize, value: f32) -> RhythmEdit {
+    macro_edit(index, value).unwrap_or_else(|| RhythmEdit::SetParameters {
+        values: vec![(index, value)],
+    })
 }
 
 pub(super) fn apply(
