@@ -804,7 +804,11 @@ impl ChildAddress {
     }
 }
 
-fn rack_command(rack: DeviceId, outer_chain: Option<usize>, edit: RackEdit) -> Command {
+pub(in crate::devices_editor) fn rack_command(
+    rack: DeviceId,
+    outer_chain: Option<usize>,
+    edit: RackEdit,
+) -> Command {
     match outer_chain {
         Some(outer_chain) => Command::EditNestedDrumRack {
             rack,

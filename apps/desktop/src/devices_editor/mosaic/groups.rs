@@ -165,3 +165,142 @@ pub(super) fn show(
         }
     });
 }
+
+// These shape all layers, including the release zones in other groups.
+pub(super) fn performance(
+    ui: &mut Ui,
+    params: &[Parameter],
+    target: Target,
+    commands: &mut Vec<Command>,
+) {
+    let Some(reg) = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == KIND)
+    else {
+        return;
+    };
+    let param = |id: &str| params.iter().find(|p| reg.parameters[p.index].id == id);
+    let [Some(on), Some(volume), Some(length), Some(velocity)] =
+        ["relon", "relvol", "rellen", "velcurve"].map(param)
+    else {
+        return;
+    };
+    let mut set = |p: &Parameter, value: f64| {
+        if (value - p.value()).abs() > 1e-7 {
+            commands.push(target.parameter(p.index, value));
+        }
+    };
+    ui.separator();
+    ui.label(theme::secondary("All layers"));
+    let mut enabled = on.value() >= 0.5;
+    if ui.checkbox(&mut enabled, "Release samples").changed() {
+        set(on, f64::from(enabled));
+    }
+    if let Some(db) = number(
+        ui,
+        "Release volume (dB)",
+        volume.value() * 42.0 - 36.0,
+        -36.0..=6.0,
+        1,
+    ) {
+        set(volume, (db + 36.0) / 42.0);
+    }
+    let (hold, edit) = curve(
+        ui,
+        length.value(),
+        reg.parameters[length.index].default,
+        |x, v| 0.85 * 10_f64.powf(-24.0 * v * (2.0 * x).min(1.0) / 20.0),
+    );
+    if let Some(db) = number(ui, "dB after 2 s", -24.0 * hold, -24.0..=0., 1) {
+        set(length, -db / 24.);
+    } else if edit {
+        set(length, hold);
+    }
+    let (shape, edit) = curve(
+        ui,
+        velocity.value(),
+        reg.parameters[velocity.index].default,
+        |x, v| x.powf(4_f64.powf((v - 0.5) * 2.0)),
+    );
+    if let Some(value) = number(
+        ui,
+        "Velocity curve",
+        (shape - 0.5) * 200.0,
+        -100.0..=100.0,
+        0,
+    ) {
+        set(velocity, value / 200. + 0.5);
+    } else if edit {
+        set(velocity, shape);
+    }
+}
+
+fn curve(
+    ui: &mut Ui,
+    original: f64,
+    default: f32,
+    sample: impl Fn(f64, f64) -> f64,
+) -> (f64, bool) {
+    // MosaicViews.cs: upward drags soften both curves. Keep the preview local
+    // until release, so one gesture makes one undo entry.
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click_and_drag());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(
+            "Drag vertically · Shift for fine steps · Alt-click or double-click to reset",
+        );
+    let (cancel, fine, alt, origin, pointer) = ui.input(|i| {
+        (
+            !i.focused || i.key_pressed(egui::Key::Escape),
+            i.modifiers.shift,
+            i.modifiers.alt,
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let key = response.id.with("curve");
+    let mut drag = ui.data(|d| d.get_temp::<(f32, f64)>(key));
+    if response.drag_started() {
+        drag = origin.map(|p| (p.y, original));
+    }
+    let mut value = original;
+    let mut commit = false;
+    if !cancel && (response.double_clicked() || (alt && response.clicked())) {
+        value = f64::from(default);
+        commit = true;
+    } else if !cancel && let Some((y, base)) = drag {
+        if let Some(pos) = pointer {
+            let delta = (pos.y - y) / (rect.height() * 2.);
+            value = (base + f64::from(delta) * if fine { 0.2 } else { 1.0 }).clamp(0., 1.);
+        }
+        commit = response.drag_stopped();
+    }
+    ui.data_mut(|d| {
+        if !cancel
+            && response.dragged()
+            && let Some(drag) = drag
+        {
+            d.insert_temp(key, drag);
+        } else {
+            d.remove::<(f32, f64)>(key);
+        }
+    });
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, theme::color(theme::WELL));
+    let plot = rect.shrink(3.);
+    let points = (0..=64)
+        .map(|i| {
+            let x = f64::from(i) / 64.;
+            pos2(
+                plot.left() + plot.width() * x as f32,
+                plot.bottom() - plot.height() * sample(x, value) as f32,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(1.5, theme::color(theme::AMBER)),
+    ));
+    (value, commit)
+}

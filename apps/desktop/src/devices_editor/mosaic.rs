@@ -9,7 +9,7 @@ use ndms_session::{
     TrackId,
 };
 
-use super::parameters::Parameter;
+use super::{parameters::Parameter, window::rack_command};
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
@@ -53,24 +53,36 @@ impl Target {
         match self {
             Self::Track { track, .. } => Command::EditMosaic { track, edit },
             Self::Rack {
-                track: _,
-                rack,
-                outer_chain: Some(outer_chain),
-                chain,
-            } => Command::EditNestedDrumRack {
                 rack,
                 outer_chain,
-                edit: RackEdit::EditMosaic { chain, edit },
+                chain,
+                ..
+            } => rack_command(rack, outer_chain, RackEdit::EditMosaic { chain, edit }),
+        }
+    }
+
+    fn parameter(self, index: usize, value: f64) -> Command {
+        match self {
+            Self::Track { device, .. } => Command::SetDeviceParameter {
+                device,
+                index,
+                value,
             },
             Self::Rack {
-                track: _,
                 rack,
-                outer_chain: None,
+                outer_chain,
                 chain,
-            } => Command::EditRack {
+                ..
+            } => rack_command(
                 rack,
-                edit: RackEdit::EditMosaic { chain, edit },
-            },
+                outer_chain,
+                RackEdit::SetDeviceParameters {
+                    chain,
+                    kind: DeviceKind::Instrument,
+                    slot: 0,
+                    values: vec![(index, value as f32)],
+                },
+            ),
         }
     }
 }
@@ -155,7 +167,8 @@ impl Editor {
                 });
                 if selection.groups {
                     ui.push_id(stamp.revision, |ui| {
-                        groups::show(ui, layout, &mut selection.group, target, commands)
+                        groups::show(ui, layout, &mut selection.group, target, commands);
+                        groups::performance(ui, params, target, commands);
                     });
                     ui.data_mut(|data| data.insert_temp(id, selection));
                     return;
