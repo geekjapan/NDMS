@@ -728,7 +728,7 @@ impl VoiceEngine for Physical {
                     voice.mallet *= voice.mallet_decay;
                 }
                 if voice.burst.stage != Stage::Off {
-                    voice.burst.tick(&self.burst);
+                    voice.burst.tick_tracked(&self.burst);
                     if voice.burst.stage == Stage::Sustain && self.burst.sustain <= 1e-4 {
                         voice.burst = Envelope::default();
                     }

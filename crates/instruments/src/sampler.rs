@@ -794,7 +794,7 @@ impl crate::VoiceEngine for Sampler {
             return;
         };
         let p = &mut self.params;
-        if !p.set(param.id, value) && !(index == 46 && self.mod_wheel != value) {
+        if !(p.set(param.id, value) || index == 46 && self.mod_wheel != value) {
             return;
         }
         self.controls_changed = true;

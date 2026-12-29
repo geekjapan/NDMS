@@ -455,3 +455,28 @@ fn sampler_shortening_a_running_loop_never_extrapolates_the_crossfade() {
         assert!(peak > 0.01 && peak < 0.2, "peak {peak}");
     });
 }
+
+#[test]
+fn physical_restarts_the_noise_curve_from_its_current_level_after_a_linear_span() {
+    let mut p = prepare(2, &defaults(2));
+    let mut pcm = [[0.; 2]; 1024];
+    no_allocations(|| {
+        controls(&mut p, &[(0, 0.), (4, 0.6), (40, 1.)]);
+        p.process(&mut pcm[..256], &[note(0, 69, 127)]);
+        p.set_automated_parameter(40, 0.);
+        p.process(&mut pcm[256..512], &[]);
+        p.set_automated_parameter(40, 1.);
+        p.process(&mut pcm[512..], &[]);
+    });
+    compare_native(
+        &pcm,
+        &[
+            (255, -0.03078794),
+            (511, 0.79447454),
+            (515, 0.6887604),
+            (740, 0.5674782),
+            (1023, 0.1727129),
+        ],
+        2e-6,
+    );
+}
