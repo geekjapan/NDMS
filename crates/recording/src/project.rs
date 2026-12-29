@@ -1216,6 +1216,10 @@ impl Timeline {
             clock: LoopClock::from_journal(config, changes())?,
             audio_start: region.start_frame,
         });
+        self.lead_in = self
+            .laps
+            .as_ref()
+            .and_then(|laps| laps.clock.lead_in(&self.map));
         Ok(())
     }
 
@@ -1484,6 +1488,7 @@ impl MidiReplay {
                 clock: self.laps.clone(),
                 audio_start: 0,
             });
+            timeline.lead_in = self.laps.lead_in(tempo);
         }
         let mut manifest = document.manifest().clone();
         let tracks = array(&mut manifest["tracks"])?;
@@ -1503,7 +1508,7 @@ impl MidiReplay {
                 audio: Vec::new(),
             });
         }
-        let cue = timeline.beat(takes[0].start_frame);
+        let cue = timeline.cue(takes[0].start_frame);
         let first = self
             .replace
             .map_or(0, |frame| self.laps.lap_at(frame) as usize);
