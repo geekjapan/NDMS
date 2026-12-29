@@ -199,6 +199,11 @@ pub enum RackEdit {
         values: Vec<(usize, f32)>,
     },
     #[serde(skip)]
+    LoadSamplerPreset {
+        chain: usize,
+        preset: crate::preset::SamplerPreset,
+    },
+    #[serde(skip)]
     LoadGrainSource {
         chain: usize,
         source: crate::preset::GrainSource,
@@ -556,6 +561,16 @@ pub(crate) fn apply(
                 ));
             }
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
+        }
+        RackEdit::LoadSamplerPreset { chain, preset } => {
+            if position.kind != DeviceKind::Instrument
+                || !device::get(batch, position)["pluginId"].is_null()
+            {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            sampler::load(rack, *chain, preset)?
         }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);

@@ -574,6 +574,13 @@ impl Request {
             });
         }
         if let Some((mut patch, _)) = self.source.patch()? {
+            if let Some(preset) = patch.sampler() {
+                push(RackEdit::LoadSamplerPreset {
+                    chain,
+                    preset: preset.clone(),
+                });
+                return Ok(());
+            }
             let source = patch.grain_source.take();
             let sample = patch.grain_sample.take();
             if (source.is_some() || sample.is_some()) && !(instrument && builtin == 10) {
