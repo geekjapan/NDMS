@@ -565,6 +565,8 @@ fn f2138_language_page_renders_valid_patterns_after_reload_without_replacing_arg
             "preferences.language.loaded_file": "{{{2}}} ignorée · {1} pour {0} · {1}",
             "ndms.unused_entries": {"one": "Ignorée", "other": "{0} ignorées"},
             "common.file": "Fichier {{test}}",
+            "common.stop": "Arrêt",
+            "common.track": "Piste",
             "common.close": "Fermer {2}"
         }
     });
@@ -662,10 +664,21 @@ fn f2138_the_names_of_devices_have_no_translation() {
         .map(crate::devices_editor::device_name)
         .collect();
     assert!(names.len() > 20);
-    // A script device shows the name that its author gave it.
+    // A script device shows the name that its author gave it. The Browser also writes the category
+    // and the kind of a device, which Nota translates (DeviceCategories.cs, BuiltinDeviceCatalog.cs).
     for name in names.into_iter().filter(|name| name != "Custom") {
-        assert!(!references().any(|entry| entry.label == name), "{name}");
-        assert_eq!(Language::Japanese.builtin_text(&name), name);
+        let keys: Vec<_> = references()
+            .filter(|entry| entry.label == name)
+            .map(|entry| entry.key)
+            .collect();
+        assert!(
+            keys.iter().all(|key| key.starts_with("palette.")),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.is_empty() || Language::Japanese.builtin_text(&name) == name,
+            "{name}"
+        );
     }
 }
 

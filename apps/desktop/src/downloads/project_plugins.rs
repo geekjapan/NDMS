@@ -95,9 +95,7 @@ impl Desktop {
         let session = &self.workspace.as_ref().ok_or(stale)?.session;
         match ready {
             Ready::Inspect(stamp, candidate) => {
-                if session.stamp() != stamp
-                    || !self.device_editor.can_review_discovered_plugins(session)
-                {
+                if session.stamp() != stamp || !self.device_editor.can_review_discovered_plugins() {
                     return Err(stale);
                 }
                 self.device_editor.select_discovered_plugin(
@@ -259,7 +257,7 @@ impl Downloads {
                         };
                         if ui
                             .add_enabled(
-                                editor.can_review_discovered_plugins(session),
+                                editor.can_review_discovered_plugins(),
                                 egui::Button::new(label),
                             )
                             .on_hover_text(&item.publisher_source)

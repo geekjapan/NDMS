@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Control groupings and selector positions from TwinInstrumentCard at ea4778c2.
-use super::{Controls, Tab};
+use super::{Controls, Tab, TwinPart, TwinSide};
 use crate::settings::loc;
-use eframe::egui::Ui;
+use crate::theme;
+use eframe::egui::{Sense, Shape, Stroke, Ui, pos2, vec2};
+use ndms_instruments::{LfoPlayback, twin_authoring::TwinProgram};
 
 const DIVISIONS: &[&str] = &[
     "8 bars", "4 bars", "2 bars", "1 bar", "1/2", "1/4.", "1/4", "1/8.", "1/4T", "1/8", "1/8T",
@@ -26,6 +28,66 @@ pub(super) fn macros(ui: &mut Ui, controls: &mut Controls<'_>, part: &str) {
     });
 }
 
+/// One cycle of the LFO and where the newest voice stands in it (TwinViews.cs:322-347).
+fn lfo_graph(ui: &mut Ui, controls: &Controls<'_>, address: [usize; 3], playing: LfoPlayback) {
+    let values: Vec<_> = controls
+        .params
+        .iter()
+        .map(|parameter| Some(parameter.value() as f32))
+        .collect();
+    let state = TwinProgram::read(None).and_then(|mut program| {
+        program.apply_preset(&values, None)?;
+        program.capture_state()
+    });
+    let mut samples = [0.0; 240];
+    let Ok((count, playing)) = state.and_then(|state| {
+        ndms_instruments::instrument_lfo_preview(
+            controls.chain.session.document(),
+            &serde_json::json!({"kind": super::KIND}),
+            Some(&state),
+            address,
+            Some(playing),
+            &mut samples,
+        )
+    }) else {
+        return;
+    };
+    let size = vec2(ui.available_width().min(480.0), 62.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if count < 2 || rect.width() < 16.0 {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, theme::color(theme::WELL));
+    let middle = rect.center().y;
+    painter.hline(
+        rect.x_range(),
+        middle,
+        Stroke::new(1.0, theme::color(theme::GRID)),
+    );
+    let points = samples[..count]
+        .iter()
+        .enumerate()
+        .map(|(at, sample)| {
+            let x = rect.left() + rect.width() * at as f32 / count as f32;
+            pos2(x, middle - sample * (rect.height() * 0.5 - 4.0))
+        })
+        .collect();
+    painter.add(Shape::line(
+        points,
+        Stroke::new(1.5, theme::color(theme::SELECTED)),
+    ));
+    if playing.phase >= 0.0 {
+        painter.vline(
+            rect.left() + rect.width() * playing.phase,
+            rect.shrink(2.0).y_range(),
+            Stroke::new(1.0, theme::color(theme::AMBER)),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
 fn selector(ui: &mut Ui, items: &[&str]) -> usize {
     let id = ui.id().with("section");
     let mut choice = ui.data(|d| d.get_temp(id)).unwrap_or(0usize);
@@ -38,7 +100,19 @@ fn selector(ui: &mut Ui, items: &[&str]) -> usize {
     choice
 }
 
-pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &str, bank: &str) {
+pub(super) fn show(
+    ui: &mut Ui,
+    controls: &mut Controls<'_>,
+    tab: Tab,
+    (part_index, side_index): (TwinPart, TwinSide),
+    live: &[[LfoPlayback; 3]; 2],
+) {
+    let part = if part_index == TwinPart::Lower {
+        "lo"
+    } else {
+        "up"
+    };
+    let bank = if side_index == TwinSide::A { "a" } else { "b" };
     let side = format!("{part}.{bank}.");
     let id = |suffix: &str| format!("{side}{suffix}");
     match tab {
@@ -144,6 +218,9 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
         }
         Tab::Lfo => {
             let n = selector(ui, &["LFO 1", "LFO 2", "LFO 3"]) + 1;
+            let playing = live[part_index as usize][n - 1];
+            let address = [part_index as usize, side_index as usize, n - 1];
+            lfo_graph(ui, controls, address, playing);
             let prefix = id(&format!("lfo{n}"));
             let lfo = |suffix: &str| format!("{prefix}{suffix}");
             ui.horizontal_wrapped(|ui| {

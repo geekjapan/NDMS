@@ -13,6 +13,8 @@ use ndms_session::{MosaicSample, ProjectSession, Stamp};
 mod directory;
 pub(crate) mod generated;
 
+pub(crate) mod installed;
+
 mod library;
 
 #[cfg(test)]

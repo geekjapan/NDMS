@@ -118,19 +118,19 @@ impl LoopRegion {
             return;
         }
         // ArrangementView.cs:3681-3688.
-        let color = if self.enabled {
-            role_color("AccentBright", themed(AMBER))
-        } else {
-            themed(SUBTLE)
+        let live = role_color("AccentBright", themed(AMBER));
+        let (color, fill, edge) = match (self.enabled, ruler) {
+            (true, true) => (live, 0x66, 0xA0),
+            (true, false) => (live, 0x14, 0xA0),
+            (false, _) => (themed(SUBTLE), 0x38, 0x80),
         };
-        let alpha = if ruler { 0.26 } else { 0.10 };
-        painter.rect_filled(rect.intersect(band), 0.0, color.linear_multiply(alpha));
+        painter.rect_filled(rect.intersect(band), 0.0, color.gamma_multiply_u8(fill));
         for (x, kind) in [(left, DragKind::Start), (right, DragKind::End)] {
             if rect.x_range().contains(x) {
                 let stroke = if ruler && hot == kind {
-                    Stroke::new(2.0, color)
+                    Stroke::new(2.0, live)
                 } else {
-                    Stroke::new(1.0, color.linear_multiply(if ruler { 0.8 } else { 0.32 }))
+                    Stroke::new(1.0, color.gamma_multiply_u8(edge))
                 };
                 painter.vline(x, rect.y_range(), stroke);
             }

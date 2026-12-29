@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -9,20 +10,23 @@ use std::{
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
+use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_remote::{
-    Access, ApprovedBinding, ArticulationSelection, Client, HostCapabilities, LocalAddress,
-    LocalAddressKind, LocalBinding, LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub,
-    TRUST_LIFETIME, TrustedDevice, local_interfaces,
+    Access, ApprovedBinding, ArticulationSelection, Client, Fader, HostCapabilities, LocalAddress,
+    LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
+    RemoteHub, TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{Command, ProjectSession, RackEdit, Stamp, TrackId};
 use ndms_transport::Transport;
 
 use super::port_in_use;
 use crate::{
     Workspace,
+    devices_editor::{insert_id, rack_macros},
     playback::Playback,
     record::RemoteSlotTake,
     settings::{RemoteListenerPreferences, SessionGridOrientation},
+    song::track_palette_index,
     studio::SessionSelection,
     theme,
 };
@@ -35,6 +39,8 @@ mod browser;
 mod plugin;
 mod presentation;
 mod qr;
+#[cfg(test)]
+mod recording_tests;
 #[cfg(test)]
 mod restart_tests;
 mod trust;
@@ -64,6 +70,7 @@ enum Intent {
     NewCode,
     ClosePairing,
     Access(String, Access),
+    PhonesRecord(bool),
     Disconnect(u64),
     Revoke(String),
 }
@@ -86,6 +93,8 @@ pub(crate) struct RemotePanel {
 struct ListenSettings {
     port: String,
     address_choice: AddressChoice,
+    /// The system's name for the listed interface, which finds it again after its number changed.
+    interface_name: Option<String>,
     interfaces: Option<io::Result<LocalInterfaces>>,
     refresh_at: Option<Instant>,
     refreshing: Option<mpsc::Receiver<io::Result<LocalInterfaces>>>,
@@ -103,31 +112,71 @@ enum AddressChoice {
     Manual,
 }
 
-fn link_label(link: &LocalAddress) -> String {
-    format!("{} · {}", link.kind.label(), link.address)
+fn numbered_interface() -> egui::Id {
+    egui::Id::new("remote-interface")
+}
+
+fn named_interface() -> egui::Id {
+    egui::Id::new("remote-interface-name")
 }
 
 impl ListenSettings {
-    fn saved_choice(ui: &Ui) -> AddressChoice {
-        let saved =
-            ui.data_mut(|d| d.get_persisted::<(u32, String)>(egui::Id::new("remote-interface")));
-        let Some((interface_index, label)) = saved else {
-            return AddressChoice::Automatic;
+    /// Read the saved interface. Earlier versions saved its number and kind instead of its name.
+    fn restore_choice(&mut self, ui: &Ui) {
+        let (name, numbered) = ui.data_mut(|d| {
+            (
+                d.get_persisted::<String>(named_interface()),
+                d.get_persisted::<(u32, String)>(numbered_interface()),
+            )
+        });
+        let (interface_index, kind) = if name.is_some() {
+            (0, None)
+        } else {
+            let Some((interface_index, label)) = numbered else {
+                return;
+            };
+            let kind = [
+                LocalAddressKind::Usb,
+                LocalAddressKind::Wifi,
+                LocalAddressKind::Ethernet,
+            ]
+            .into_iter()
+            .find(|kind| kind.label() == label);
+            if kind.is_none() {
+                return;
+            }
+            (interface_index, kind)
         };
-        let Some(kind) = [
-            LocalAddressKind::Usb,
-            LocalAddressKind::Wifi,
-            LocalAddressKind::Ethernet,
-        ]
-        .into_iter()
-        .find(|k| k.label() == label) else {
-            return AddressChoice::Automatic;
-        };
-        AddressChoice::Listed(LocalBinding {
+        self.interface_name = name;
+        self.address_choice = AddressChoice::Listed(LocalBinding {
             interface_index,
-            kind: Some(kind),
+            kind,
             address: Ipv4Addr::UNSPECIFIED,
-        })
+        });
+    }
+
+    /// Remember the listed interface by name, or by number while the system gives no name.
+    fn save_choice(&self, ui: &Ui) {
+        ui.data_mut(|d| {
+            d.remove::<String>(named_interface());
+            d.remove::<(u32, String)>(numbered_interface());
+            let AddressChoice::Listed(link) = self.address_choice else {
+                return;
+            };
+            if let Some(name) = &self.interface_name {
+                d.insert_persisted(named_interface(), name.clone());
+            } else if let Some(kind) = link.kind {
+                d.insert_persisted(
+                    numbered_interface(),
+                    (link.interface_index, kind.label().to_owned()),
+                );
+            }
+        });
+    }
+
+    fn name_of(&self, link: LocalBinding) -> Option<&str> {
+        let snapshot = self.interfaces.as_ref()?.as_ref().ok()?;
+        snapshot.name(link.interface_index)
     }
 
     fn port(&self) -> Result<u16, &'static str> {
@@ -185,8 +234,9 @@ impl ListenSettings {
             .suggestions()
             .iter()
             .filter_map(|link| snapshot.binding(link.address))
-            .filter(|link| {
-                link.interface_index == chosen.interface_index && link.kind == chosen.kind
+            .filter(|link| match &self.interface_name {
+                Some(name) => snapshot.name(link.interface_index) == Some(name),
+                None => link.interface_index == chosen.interface_index && link.kind == chosen.kind,
             })
             .min_by_key(|link| link.address != chosen.address)
     }
@@ -256,7 +306,7 @@ impl ListenSettings {
     ) {
         let address_label = ui.label("This computer’s private IPv4 address");
         if self.interfaces.is_none() && self.address_choice == AddressChoice::Automatic {
-            self.address_choice = Self::saved_choice(ui);
+            self.restore_choice(ui);
         }
         if ui.button("Refresh local addresses").clicked() || self.interfaces.is_none() {
             self.refresh_at = None;
@@ -269,30 +319,43 @@ impl ListenSettings {
                 "Could not verify local addresses. Refresh to try again.",
             ));
         }
-        let addresses = self.addresses();
-        let automatic = addresses.first().map_or_else(
+        let label = |link: LocalBinding| {
+            let kind = link.kind.map_or("Interface", LocalAddressKind::label);
+            let name = self.name_of(link).map(|name| format!(" · {name}"));
+            format!("{kind} · {}{}", link.address, name.unwrap_or_default())
+        };
+        let listed = self
+            .addresses()
+            .iter()
+            .filter_map(|link| {
+                let snapshot = self.interfaces.as_ref()?.as_ref().ok()?;
+                snapshot.binding(link.address)
+            })
+            .map(|link| (link, label(link)))
+            .collect::<Vec<_>>();
+        let automatic = listed.first().map_or_else(
             || "Automatic · no address".into(),
-            |link| format!("Automatic · {}", link_label(link)),
+            |(_, label)| format!("Automatic · {label}"),
         );
         let mut choice = self.address_choice;
         let mut disconnected = false;
         let selected = match choice {
             AddressChoice::Automatic => automatic.clone(),
             AddressChoice::Listed(chosen) => {
-                let binding = self.listed_binding(chosen);
-                disconnected = binding.is_none();
-                let link = binding.unwrap_or(chosen);
-                choice = AddressChoice::Listed(link);
-                let name = link.kind.map_or("Interface", |kind| kind.label());
-                let state = if disconnected {
-                    " · Not connected"
+                if let Some(link) = self.listed_binding(chosen) {
+                    choice = AddressChoice::Listed(link);
+                    label(link)
                 } else {
-                    ""
-                };
-                if link.address.is_unspecified() {
-                    format!("{name} #{}{state}", link.interface_index)
-                } else {
-                    format!("{name} · {}{state}", link.address)
+                    disconnected = true;
+                    let kind = chosen.kind.map_or("Interface", LocalAddressKind::label);
+                    let name = match &self.interface_name {
+                        Some(name) => name.clone(),
+                        None if chosen.address.is_unspecified() => {
+                            format!("{kind} #{}", chosen.interface_index)
+                        }
+                        None => format!("{kind} · {}", chosen.address),
+                    };
+                    format!("{name} · Not connected")
                 }
             }
             AddressChoice::Manual => "Enter manually".into(),
@@ -302,19 +365,8 @@ impl ListenSettings {
             .selected_text(&selected)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut choice, AddressChoice::Automatic, automatic);
-                for link in addresses {
-                    if let Some(binding) = self
-                        .interfaces
-                        .as_ref()
-                        .and_then(|r| r.as_ref().ok())
-                        .and_then(|snapshot| snapshot.binding(link.address))
-                    {
-                        ui.selectable_value(
-                            &mut choice,
-                            AddressChoice::Listed(binding),
-                            link_label(link),
-                        );
-                    }
+                for (link, label) in listed {
+                    ui.selectable_value(&mut choice, AddressChoice::Listed(link), label);
                 }
                 if disconnected {
                     ui.add_enabled(false, egui::Button::selectable(true, &selected));
@@ -331,24 +383,16 @@ impl ListenSettings {
             .response
             .labelled_by(address_label.id);
         if self.address_choice != choice {
-            ui.data_mut(|d| {
-                let id = egui::Id::new("remote-interface");
-                if let AddressChoice::Listed(LocalBinding {
-                    interface_index,
-                    kind: Some(kind),
-                    ..
-                }) = choice
-                {
-                    d.insert_persisted(id, (interface_index, kind.label().to_owned()));
-                } else {
-                    d.remove::<(u32, String)>(id);
-                }
-            });
             if previous != choice {
                 self.address_changed = false;
             }
+            self.interface_name = match choice {
+                AddressChoice::Listed(link) => self.name_of(link).map(str::to_owned),
+                _ => None,
+            };
             self.address_choice = choice;
             self.accepted = false;
+            self.save_choice(ui);
         }
         if self.address_choice == AddressChoice::Manual
             && ui
@@ -364,15 +408,20 @@ impl ListenSettings {
         }
     }
 
+    /// Choose how clients connect. `running` is the open listener these controls would move, and
+    /// whether it is private. A private address needs the same approval in both cases.
     fn controls(
         &mut self,
         ui: &mut Ui,
         has_project: bool,
+        running: Option<(SocketAddr, bool)>,
         mut read_interfaces: impl FnMut() -> io::Result<LocalInterfaces>,
     ) -> Option<Intent> {
-        ui.label(theme::secondary(
-            "Remote is stopped. Choose how clients can connect.",
-        ));
+        ui.label(theme::secondary(if running.is_some() {
+            "Connected clients are disconnected and need the new address."
+        } else {
+            "Remote is stopped. Choose how clients can connect."
+        }));
         let port_changed = ui
             .horizontal(|ui| {
                 ui.label("TCP port");
@@ -392,19 +441,34 @@ impl ListenSettings {
         if let Err(message) = port {
             ui.colored_label(theme::color(theme::DANGER), message);
         }
-        if let Ok(port) = port
-            && ui
-                .add_enabled(has_project, theme::primary_button("Start on this computer"))
+        let (local, private) = match running {
+            None => ("Start on this computer", "Start private network access"),
+            Some((_, false)) => ("Change port", "Switch to private network access"),
+            Some((_, true)) => (
+                "Switch to this computer only",
+                "Change private network access",
+            ),
+        };
+        if let Ok(port) = port {
+            let moves = match running {
+                Some((address, false)) => port != 0 && port != address.port(),
+                _ => true,
+            };
+            if ui
+                .add_enabled(has_project && moves, theme::primary_button(local))
                 .clicked()
-        {
-            self.accepted = false;
-            return Some(Intent::StartLoopback(port));
+            {
+                self.accepted = false;
+                return Some(Intent::StartLoopback(port));
+            }
         }
-        ui.label(theme::secondary(
-            "It stays on for each project you open and starts with NDMS until you stop it. \
-             Use a fixed port for a local USB forward.",
-        ));
-        let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
+        if running.is_none() {
+            ui.label(theme::secondary(
+                "It stays on for each project you open and starts with NDMS until you stop it. \
+                 Use a fixed port for a local USB forward.",
+            ));
+        }
+        let network = ui.collapsing("Private network · unencrypted HTTP", |ui| {
             ui.colored_label(theme::color(theme::DANGER), "Plaintext HTTP and WebSocket");
             ui.label(
                 "Someone who can observe or interfere with this network can read pairing codes, \
@@ -437,10 +501,7 @@ impl ListenSettings {
             });
             if let (Ok((network, approved)), Ok(port)) = (network, port)
                 && ui
-                    .add_enabled(
-                        has_project && self.accepted,
-                        theme::primary_button("Start private network access"),
-                    )
+                    .add_enabled(has_project && self.accepted, theme::primary_button(private))
                     .clicked()
             {
                 self.accepted = false;
@@ -463,10 +524,17 @@ impl ListenSettings {
             }
             None
         });
-        if private.body_returned.is_none() {
+        if network.body_returned.is_none() {
             self.interfaces = None;
         }
-        private.body_returned.flatten()
+        network.body_returned.flatten()
+    }
+
+    /// Forget an unfinished approval and the addresses it was about.
+    fn clear_approval(&mut self) {
+        self.accepted = false;
+        self.interfaces = None;
+        self.refresh_at = None;
     }
 }
 
@@ -487,6 +555,35 @@ impl RemotePanel {
 
     pub(crate) fn has_active_clients(&self) -> bool {
         self.running() && self.hub.has_active_clients()
+    }
+
+    /// Connected phones, or `None` while Remote is off.
+    pub(crate) fn phones(&self) -> Option<usize> {
+        self.running().then(|| self.hub.active_clients().len())
+    }
+
+    /// Whether a phone sent something in the last moment.
+    pub(crate) fn hears_a_phone(&self) -> bool {
+        self.hub.heard_within(Duration::from_millis(150))
+    }
+
+    /// Who plays each track from a phone.
+    pub(crate) fn players(&self) -> BTreeMap<TrackId, Vec<String>> {
+        self.hub.players()
+    }
+
+    /// XY and macro moves under fingers that are still down.
+    pub(crate) fn held_moves(&self, stamp: Stamp) -> Vec<PhoneMove> {
+        self.hub.held_moves(stamp)
+    }
+
+    pub(crate) fn toast(&self, connection: u64, message: &str) {
+        self.hub.toast(connection, message);
+    }
+
+    /// Name the control a phone just mapped in MIDI Learn, on that phone.
+    pub(crate) fn learned(&self, connection: u64, control: u8, target: &str) {
+        self.hub.learned(connection, control, target);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -565,9 +662,7 @@ impl RemotePanel {
 
     fn clear_listening(&mut self) {
         self.pairing_qr = None;
-        self.listen.accepted = false;
-        self.listen.interfaces = None;
-        self.listen.refresh_at = None;
+        self.listen.clear_approval();
         self.presentation.clear();
     }
 
@@ -640,14 +735,40 @@ impl RemotePanel {
         started
     }
 
-    /// Start listening. An automatic port is the one used before if it is free, because a phone
-    /// keeps its pairing for that address and port.
+    /// Start listening, or move the open listener. An automatic port is the one used before if it
+    /// is free, because a phone keeps its pairing for that address and port.
     fn listen(
+        &mut self,
+        port: u16,
+        place: &str,
+        start: impl Fn(&mut RemoteHub, u16) -> io::Result<SocketAddr>,
+    ) -> Result<(), String> {
+        let before = self.hub.address();
+        if before.is_none() {
+            self.trust.open(&self.hub, true);
+        }
+        let started = self.start_or_move(port, start);
+        let now = self.hub.address();
+        if before.is_some() && (started.is_ok() || now.is_none()) {
+            // The clients of the old address are gone. The next tick releases what they held.
+            self.clear_listening();
+            self.drain = true;
+        }
+        started.map_err(|error| {
+            let mut message = port_in_use(port, &error)
+                .unwrap_or_else(|| format!("Could not start Remote {place} · {}.", error.kind()));
+            if let Some(address) = now {
+                message.push_str(&format!(" Remote is still on at {address}."));
+            }
+            message
+        })
+    }
+
+    fn start_or_move(
         &mut self,
         port: u16,
         start: impl Fn(&mut RemoteHub, u16) -> io::Result<SocketAddr>,
     ) -> io::Result<()> {
-        self.trust.open(&self.hub, true);
         let first = if port == 0 { self.last_port } else { None };
         let address = match start(&mut self.hub, first.unwrap_or(port)) {
             Err(error) if first.is_some() && error.kind() == io::ErrorKind::AddrInUse => {
@@ -716,6 +837,18 @@ impl RemotePanel {
                         ));
                     }
                 }
+                let change = ui.collapsing("Change address or port", |ui| {
+                    let running = Some((address, self.hub.is_private()));
+                    let chosen =
+                        self.listen
+                            .controls(ui, session.is_some(), running, local_interfaces);
+                    self.listen.refresh_suggestions(ui.ctx());
+                    chosen
+                });
+                match change.body_returned {
+                    Some(chosen) => action = action.take().or(chosen),
+                    None => self.listen.clear_approval(),
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             } else {
                 if self.network_interrupted {
@@ -740,13 +873,18 @@ impl RemotePanel {
                 }
                 action = action
                     .take()
-                    .or(self.listen.controls(ui, session.is_some(), local_interfaces));
+                    .or(self
+                    .listen
+                    .controls(ui, session.is_some(), None, local_interfaces));
                 self.listen.refresh_suggestions(ui.ctx());
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
                 }
             }
         });
+        if let Some(error) = &self.error {
+            ui.colored_label(theme::color(theme::DANGER), error);
+        }
         if self.running() && !self.capabilities.notes {
             ui.label(theme::secondary(crate::settings::loc(
                 "Connect audio and select an instrument track to play notes.",
@@ -773,7 +911,8 @@ impl RemotePanel {
             ui.label(theme::secondary(crate::settings::loc("No clients paired.")));
         } else {
             ui.label(theme::secondary(crate::settings::loc(
-                "Control grants transport, session launch, MIDI controller and mixer access.",
+                "Control grants transport, session launch, MIDI controller and mixer access. It \
+                 can end a take.",
             )));
             ScrollArea::vertical()
                 .id_salt("remote-clients")
@@ -783,14 +922,24 @@ impl RemotePanel {
                         let client = clients
                             .iter()
                             .find(|client| client.device.id == trusted.device.id);
-                        if let Some(intent) = device_row(ui, &trusted, client) {
+                        if let Some(intent) = device_row(ui, &trusted, client, session) {
                             action = Some(intent);
                         }
                     }
                 });
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(theme::color(theme::DANGER), error);
+        let mut phones_record = saved.phones_record;
+        if ui
+            .checkbox(
+                &mut phones_record,
+                "Let clients with Control start recording",
+            )
+            .on_hover_text(
+                "A take uses the inputs chosen in Recording, which can include a microphone.",
+            )
+            .changed()
+        {
+            action = Some(Intent::PhonesRecord(phones_record));
         }
         action.map(|intent| RemoteAction {
             generation: session.map(|session| session.stamp().generation),
@@ -819,6 +968,9 @@ impl RemotePanel {
             return;
         }
         let stopping = matches!(action.intent, Intent::Stop);
+        if let Intent::PhonesRecord(allowed) = action.intent {
+            saved.phones_record = allowed;
+        }
         let starting = match action.intent {
             Intent::StartLoopback(port) | Intent::StartPrivate(_, port, _) => Some(port),
             _ => None,
@@ -828,7 +980,10 @@ impl RemotePanel {
         } else if stopping {
             saved.keep_on = None;
         } else if let (Some(port), Some(address)) = (starting, self.hub.address()) {
-            *saved = RemoteListenerPreferences::started(port, address);
+            *saved = RemoteListenerPreferences {
+                phones_record: saved.phones_record,
+                ..RemoteListenerPreferences::started(port, address)
+            };
         }
     }
 
@@ -839,23 +994,21 @@ impl RemotePanel {
         }
         match intent {
             Intent::StartLoopback(port) => {
-                self.listen(port, RemoteHub::start).map_err(|error| {
-                    port_in_use(port, &error).unwrap_or_else(|| {
-                        format!("Could not start Remote on loopback · {}.", error.kind())
-                    })
+                self.listen(port, "on loopback", |hub, port| {
+                    if hub.address().is_some() {
+                        hub.move_to(port)
+                    } else {
+                        hub.start(port)
+                    }
                 })?;
             }
             Intent::StartPrivate(network, port, approved) => {
-                self.listen(port, |hub, port| {
-                    hub.start_private_with_binding(network.clone(), port, approved)
-                })
-                .map_err(|error| {
-                    port_in_use(port, &error).unwrap_or_else(|| {
-                        format!(
-                            "Could not start Remote on the private network · {}.",
-                            error.kind()
-                        )
-                    })
+                self.listen(port, "on the private network", |hub, port| {
+                    if hub.address().is_some() {
+                        hub.move_to_private_with_binding(network.clone(), port, approved)
+                    } else {
+                        hub.start_private_with_binding(network.clone(), port, approved)
+                    }
                 })?;
             }
             Intent::Stop => self.stop(),
@@ -880,6 +1033,8 @@ impl RemotePanel {
                 self.hub.rotate_code();
                 self.pairing_qr = None;
             }
+            // Only the saved preferences hold this.
+            Intent::PhonesRecord(_) => {}
             Intent::Access(id, access) => {
                 if !self.hub.set_access(&id, access) {
                     return Err("This client is no longer paired.".into());
@@ -924,6 +1079,49 @@ impl RemotePanel {
     }
 }
 
+/// The part of `commands` that can sound before the project changes.
+pub(crate) fn preview_commands(
+    session: &ProjectSession,
+    commands: &[Command],
+    mix: &mut Vec<(Fader, f64)>,
+    effects: &mut Vec<EffectTouch>,
+) {
+    for command in commands {
+        match *command {
+            Command::SetVolume { track, value } => mix.push((Fader::Volume(track), value)),
+            Command::SetPan { track, value } => mix.push((Fader::Pan(track), value)),
+            Command::SetMasterVolume { volume } => mix.push((Fader::MasterVolume, volume)),
+            Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            } => {
+                if let Some(id) = insert_id(session, device)
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    effects.push((EffectTarget::Insert(id), index, value as f32));
+                }
+            }
+            Command::EditRack {
+                rack,
+                edit:
+                    RackEdit::SetMacro {
+                        index,
+                        value: Some(value),
+                        ..
+                    },
+            } => {
+                if let Some(target) = rack_macros(session, rack)
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    effects.push((target, index, value as f32));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// When a client that is away last connected, and where when that was not this computer.
 fn last_connected(trusted: &TrustedDevice) -> String {
     let day = match trusted.unused_for().as_secs() / DAY {
@@ -938,7 +1136,62 @@ fn last_connected(trusted: &TrustedDevice) -> String {
     }
 }
 
-fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> Option<Intent> {
+/// The link of one phone, as Nota's ConnectPhoneView.cs 131-148. Its bars, its delay and screen,
+/// and the track it plays.
+fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
+    let (bars, weak) = match client.rtt {
+        None => (1, false),
+        Some(..=20) => (3, false),
+        Some(..=50) => (2, false),
+        Some(_) => (1, true),
+    };
+    let lit = theme::color(if weak { theme::WARNING } else { theme::GREEN });
+    let (area, _) = ui.allocate_exact_size(egui::vec2(13.0, 12.0), egui::Sense::hover());
+    for bar in 0..3_u8 {
+        let left = area.left() + f32::from(bar) * 5.0;
+        let top = area.bottom() - 4.0 - f32::from(bar) * 4.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + 3.0, area.bottom())),
+            1.0,
+            if bar < bars {
+                lit
+            } else {
+                theme::color(theme::LINE)
+            },
+        );
+    }
+    let screen = if client.screen.is_empty() {
+        "Connected"
+    } else {
+        &client.screen
+    };
+    let link = match client.rtt {
+        None => "Connecting…".into(),
+        Some(delay) if weak => format!("{delay} ms · weak network"),
+        Some(delay) if client.usb => format!("USB · {delay} ms · {screen}"),
+        Some(delay) => format!("{delay} ms · {screen}"),
+    };
+    let link = theme::secondary(link);
+    ui.label(if weak { link.color(lit) } else { link });
+
+    let track = client.track.zip(session).and_then(|(id, session)| {
+        let index = session.track_index(id)?;
+        let tracks = session.document().manifest()["tracks"].as_array()?;
+        let name = tracks[index]["name"].as_str().unwrap_or_default();
+        Some((theme::track_color(track_palette_index(tracks, index)), name))
+    });
+    let (color, name) = track.unwrap_or((theme::color(theme::LINE), "—"));
+    let (area, _) = ui.allocate_exact_size(egui::vec2(4.0, 12.0), egui::Sense::hover());
+    ui.painter().rect_filled(area, 1.0, color);
+    ui.add(egui::Label::new(theme::secondary(name)).truncate());
+}
+
+fn device_row(
+    ui: &mut Ui,
+    trusted: &TrustedDevice,
+    client: Option<&Client>,
+    session: Option<&ProjectSession>,
+) -> Option<Intent> {
     let device = &trusted.device;
     ui.push_id(&device.id, |ui| {
         theme::panel(theme::PANEL, 8, 4)
@@ -954,6 +1207,9 @@ fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> 
                         ui.label(theme::secondary(last_connected(trusted)));
                     }
                 });
+                if let Some(client) = client {
+                    ui.horizontal(|ui| link_line(ui, client, session));
+                }
                 ui.horizontal(|ui| {
                     let mut access = device.access;
                     egui::ComboBox::from_id_salt("access")
@@ -1020,6 +1276,7 @@ mod tests {
             },
         ]);
         let read_count = std::cell::Cell::new(0);
+        let running = std::cell::Cell::new(None);
         let mut settings = ListenSettings {
             client_ips: peer.to_string(),
             ..Default::default()
@@ -1060,7 +1317,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        if let Some(action) = settings.controls(ui, true, || {
+                        if let Some(action) = settings.controls(ui, true, running.get(), || {
                             read_count.set(read_count.get() + 1);
                             Ok(LocalInterfaces::new(links.borrow().clone()))
                         }) {
@@ -1150,6 +1407,132 @@ mod tests {
         assert!(step(start).is_none());
         assert!(step(None).is_none());
         assert_eq!(read_count.get(), 10);
+
+        // Moving an open listener to a private address asks for the same approval.
+        running.set(Some(((Ipv4Addr::LOCALHOST, 7788).into(), false)));
+        links.borrow_mut().push(LocalBinding {
+            address: wifi,
+            interface_index: 3,
+            kind: Some(LocalAddressKind::Wifi),
+        });
+        let switch = Some("Switch to private network access");
+        assert!(step(None).is_none());
+        assert!(step(Some("Refresh local addresses")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(switch).is_none());
+        assert!(step(trust).is_none());
+        assert!(matches!(
+            step(switch),
+            Some(Intent::StartPrivate(network, 0, _)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
+        ));
+        assert!(step(switch).is_none(), "one approval is for one start");
+    }
+
+    #[test]
+    fn remote_interfaces_are_told_apart_and_remembered_by_name() {
+        use egui::accesskit::{Action, ActionRequest};
+        use ndms_remote::LocalAddressKind::Ethernet;
+
+        let wired = |interface_index, last| LocalBinding {
+            address: Ipv4Addr::new(192, 168, 1, last),
+            interface_index,
+            kind: Some(Ethernet),
+        };
+        let found = |links: &[(LocalBinding, &str)]| {
+            LocalInterfaces::new(links.iter().map(|(link, _)| *link).collect()).with_names(
+                links
+                    .iter()
+                    .map(|(link, name)| (link.interface_index, (*name).to_owned())),
+            )
+        };
+        let peer = "192.168.1.20";
+        let run = |ctx: &egui::Context,
+                   listen: &mut ListenSettings,
+                   links: &[(LocalBinding, &str)],
+                   event: Option<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    events: event.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        listen.address_controls(ui, || Ok(found(links)));
+                    });
+                },
+            );
+            output.platform_output.accesskit_update.unwrap().nodes
+        };
+        let click = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            let (target, _) = nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .max_by_key(|(_, node)| node.supports_action(Action::Click))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            Some(egui::Event::AccessKitActionRequest(ActionRequest {
+                target: *target,
+                action: Action::Click,
+                data: None,
+            }))
+        };
+        // A fresh window over the data that was saved, as after a restart.
+        let restart = |saved: &egui::Context| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            ctx.memory_mut(|memory| memory.data = saved.memory(|memory| memory.data.clone()));
+            let listen = ListenSettings {
+                client_ips: peer.into(),
+                ..Default::default()
+            };
+            (ctx, listen)
+        };
+
+        let before = [(wired(2, 10), "eth0"), (wired(3, 11), "eth1")];
+        let (ctx, mut listen) = restart(&egui::Context::default());
+        let nodes = run(&ctx, &mut listen, &before, None);
+        let event = click(&nodes, "Automatic · Ethernet · 192.168.1.10 · eth0");
+        run(&ctx, &mut listen, &before, event);
+        let nodes = run(&ctx, &mut listen, &before, None);
+        let event = click(&nodes, "Ethernet · 192.168.1.11 · eth1");
+        run(&ctx, &mut listen, &before, event);
+        assert_eq!(listen.private_network().unwrap().1.binding, before[1].0);
+
+        // The number of eth1 now belongs to eth0, and eth1 has another number and address.
+        let after = [(wired(3, 10), "eth0"), (wired(9, 12), "eth1")];
+        listen.accepted = true;
+        let (send, receive) = mpsc::channel();
+        listen.refreshing = Some(receive);
+        listen.refresh_at = Some(Instant::now() + Duration::from_secs(1));
+        send.send(Ok(found(&after))).unwrap();
+        listen.refresh_suggestions(&ctx);
+        assert!(!listen.accepted, "the approval was for the earlier address");
+        assert_eq!(listen.private_network().unwrap().1.binding, after[1].0);
+
+        let (ctx, mut listen) = restart(&ctx);
+        run(&ctx, &mut listen, &after, None);
+        assert_eq!(listen.private_network().unwrap().1.binding, after[1].0);
+
+        // An interface that is not up is not replaced by another one.
+        let (ctx, mut listen) = restart(&ctx);
+        let nodes = run(&ctx, &mut listen, &after[..1], None);
+        click(&nodes, "eth1 · Not connected");
+        assert!(listen.private_network().is_err());
+
+        // A choice saved by number is still read, and is kept by name from then on.
+        let numbered = egui::Context::default();
+        numbered.data_mut(|data| {
+            data.insert_persisted(
+                egui::Id::new("remote-interface"),
+                (3_u32, "Ethernet".to_owned()),
+            );
+        });
+        let (ctx, mut listen) = restart(&numbered);
+        run(&ctx, &mut listen, &before, None);
+        assert_eq!(listen.private_network().unwrap().1.binding, before[1].0);
+        let (ctx, mut listen) = restart(&ctx);
+        run(&ctx, &mut listen, &after, None);
+        assert_eq!(listen.private_network().unwrap().1.binding, after[1].0);
     }
 
     #[test]

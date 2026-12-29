@@ -182,7 +182,7 @@ open	Connect an output to see the negotiated stream settings.
 open	Connect audio and select an instrument track to play notes.
 open	Connecting WASAPI shared output.
 open	Connecting plug-in to playback…
-open	Control grants transport, session launch, MIDI controller and mixer access.
+open	Control grants transport, session launch, MIDI controller and mixer access. It can end a take.
 open	Controller assignments
 open	Controller profiles
 open	Copy Markdown
@@ -269,7 +269,6 @@ open	Finishing background work…
 open	Fit all
 open	Fit rows to notes (Shift+F)
 open	Fold is on. All pitch rows are visible.
-open	Folder name
 open	Folder not selected
 open	Follow actions
 open	For MIDI Learn, connect a uniquely named controller and turn sharing off and on.
@@ -287,7 +286,6 @@ open	Grant an SF2 or SFZ instrument…
 open	Groups keep balance with unity gain at center.
 open	Grow MIDI clips when notes are drawn, moved, copied or stretched past an edge
 open	HUI has eight faders.
-open	Hardware channels
 open	Hide lane and keep its data
 open	Hide map library
 open	Highlight pitches in the selected scale
@@ -400,24 +398,17 @@ open	Map knobs to device parameters, volume, pan or a send with a return track.
 open	Map library
 open	Map name
 open	Master CV sends
-open	Master output
 open	Master phase correlation ranges from −1 to +1.
 open	Master plug-ins
 open	Master tempo automation lane
 open	Master, cue level and transport changes also set this computer’s defaults for songs without their own assignments.
 open	Matches, closest first
-open	Matching devices and presets
-open	Matching files and folders
-open	Matching nodes
-open	Matching presets
-open	Matching projects
 open	Melody and harmony require Basic Pitch.
 open	Melody and harmony · Basic Pitch
 open	MiniLab 3 transport port
 open	Missing VST3 plug-ins
 open	Model status shared
 open	Models share the pinned names, features, installed status, and required download sizes.
-open	Modulator
 open	Mosaic · SF2 / SFZ
 open	Move a control on the selected MIDI input.
 open	Move a control or press a button on this MIDI input.
@@ -506,7 +497,6 @@ open	Playback timing · Up to 30 seconds
 open	Plug-in couldn\'t load for playback.
 open	Plug-in isn\'t responding.
 open	Plug-in ready for playback.
-open	Ports and channels…
 open	Pre-fader
 open	Preset folders changed. Select the collection again to continue.
 open	Preview details
@@ -628,7 +618,6 @@ open	Run with selected plug-in state
 open	Run with version review
 open	Running approved audio analysis
 open	SHA-256
-open	Sample
 open	Sample assignment · next run only
 open	Save API key
 open	Save Session settings
@@ -643,7 +632,6 @@ open	Save each graph edit
 open	Save generated presets and copies of their samples.
 open	Save in Themes
 open	Save map
-open	Save name
 open	Save presets and copies of their samples in new library folders.
 open	Save scene
 open	Save slot
@@ -796,7 +784,7 @@ open	This block is unavailable in the tool patch compiler.
 open	This build or platform does not support the pinned ONNX Runtime.
 open	This can change an edit made outside this script.
 open	This chat is too long to send whole. The model first summarizes these messages
-open	This clip has retained timing or a take reference.
+open	This clip plays a part of an older warp or loop.
 open	This model cannot use tools. Choose another model to work with the project.
 open	This project has no VST3 plug-ins.
 open	This project has no embedded scripts.
@@ -879,7 +867,10 @@ raw	8 kHz
 raw	8 kHz · Your tail
 raw	A MIDI Effect Rack needs at least one chain.
 raw	A Script box runs alone. Select it to edit its code.
+raw	A clip on this track would play every chain of the rack
 raw	A new “{}” folder will be created.
+raw	A preset with this name exists. It moves to Preset Trash, and you can restore it from there.
+raw	A take uses the inputs chosen in Recording, which can include a microphone.
 raw	AI models
 raw	API key in the system\'s password store
 raw	API key {} · In the system\'s password store
@@ -888,9 +879,6 @@ raw	ASIO declined the sample rate. Using {}.
 raw	AUX source
 raw	Above / below threshold ratios
 raw	Above {:.1} dB
-raw	Activate a built-in effect to add it to Master.
-raw	Activate an effect to add it on a new audio track.
-raw	Activate an instrument to add it on a new track.
 raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
@@ -899,8 +887,6 @@ raw	Add box
 raw	Add chain
 raw	Add control
 raw	Add cut
-raw	Add device
-raw	Add folder…
 raw	Add four stem tracks and switch off the original clip.
 raw	Add mapping
 raw	Add pad
@@ -908,15 +894,10 @@ raw	Add parameter
 raw	Add role
 raw	Add samples or includes…
 raw	Add section here
-raw	Add tag
-raw	Add this folder
-raw	Add to Favorites
-raw	Add to sample folders
 raw	Add voice effect
 raw	Add warp marker
 raw	Add {title}
 raw	Add {}
-raw	Add {} and create it if needed.
 raw	Added assignment
 raw	Added content above the reduced Nyquist. Outlines show energy removed by the effect.
 raw	After saving, review and approve the new version.
@@ -926,13 +907,11 @@ raw	Aliasing {alias:.0} dBc
 raw	All 12 cable slots are in use
 raw	All MIDI channels
 raw	All files
-raw	All formats
 raw	All inputs
 raw	All layers
 raw	All sidechain routes are in use.
 raw	All types
 raw	All types ({})
-raw	All vendors
 raw	Allow
 raw	Allow Apple Lowpass processing
 raw	Allow all tracks routed to this port to send MIDI until the project closes.
@@ -955,12 +934,9 @@ raw	Alt+Enter Replace · Shift+Enter Keep open
 raw	Amount +{:.1} dB
 raw	Amount {:.0}% · {:.2}–{:.2} ms · ±{max_cents:.1} ct
 raw	Analog delay · BBD
-raw	Analysing samples… {}/{}
 raw	Analyze
 raw	Analyzer
 raw	Another plug-in editor is open.
-raw	Any key
-raw	Any tempo
 raw	Apple Lowpass (Audio Unit)
 raw	Apple Lowpass was not found.
 raw	Applied {db:+.1} dB
@@ -980,11 +956,9 @@ raw	Approve and scan
 raw	Approve this exact binary before loading its code.
 raw	Approve this version
 raw	Approve, save and switch
-raw	Approved folders
 raw	Approved for this project session
 raw	Approved · Bypassed
 raw	Approved · DSP load {:.1}%
-raw	Arm
 raw	Arm {}
 raw	Arrange parameters
 raw	Articulation controllers, e.g. 110=64 (optional)
@@ -998,10 +972,8 @@ raw	Audio clip envelope
 raw	Audio input
 raw	Audio passes through.
 raw	Audio queue dropped {} frames
-raw	Audio track
 raw	Audio waveform
 raw	Audio waveform split position
-raw	Audition preset
 raw	Author
 raw	Auto gain {:+.1} dB
 raw	Auto-pan
@@ -1035,9 +1007,6 @@ raw	Bend
 raw	Bend range (±st)
 raw	Bind to
 raw	Blank = use clip length
-raw	Browse
-raw	Browse without indexing
-raw	Browser view options
 raw	Building IR…
 raw	Bypass
 raw	Bypass band
@@ -1064,6 +1033,8 @@ raw	Centre
 raw	Chain settings
 raw	Chance A
 raw	Chance B
+raw	Change address or port
+raw	Change port
 raw	Change send destination from {}
 raw	Changes the project
 raw	Channel
@@ -1091,7 +1062,6 @@ raw	Choose which saved copy to replace, or use Save as.
 raw	Choose…
 raw	Choosing files…
 raw	Classic
-raw	Clear
 raw	Clear DSP fault
 raw	Clear all
 raw	Clear all routes
@@ -1113,21 +1083,19 @@ raw	Click to add a note. Drag either edge to resize.
 raw	Click to add or drag onto the card
 raw	Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.
 raw	Click to clear peak hold
+raw	Clients need the new address. Optional access is granted again.
 raw	Clients reconnect without a code until you revoke access or they stay away for {} days.
 raw	Clip edit
-raw	Close
 raw	Close XL
 raw	Close the native editor for {plugin} without saving?
 raw	Close without saving
 raw	Closing editor…
-raw	Collapse folder
 raw	Color
 raw	Comp {gain:+.1} dB
 raw	Compact
 raw	Compact card
 raw	Compare and share {} samples or fewer.
 raw	Compare: {}
-raw	Computer
 raw	Computer keyboard and gamepad notes record on armed MIDI tracks with All inputs and channel 1 enabled.
 raw	Condition: {condition}
 raw	Confirm each request separately, up to {} per run. Closing Scripts ends access.
@@ -1138,6 +1106,7 @@ raw	Connect an output to an input. Pick up a connected input to move its wire.
 raw	Connect the output and stop playback and recording to enable it.
 raw	Connect {origin}.{port} to an input
 raw	Connected
+raw	Connected clients are disconnected and need the new address.
 raw	Consecutive failures: {} / {FAILURE_LIMIT}
 raw	Consort patch bay
 raw	Controller
@@ -1146,10 +1115,6 @@ raw	Controllers · {controllers}
 raw	Conv : Algo  {:.0}:{blend:.0}
 raw	Convert to code
 raw	Converting to code drops the separate card. Edit the Script box to keep it.
-raw	Copy
-raw	Copy library folder path
-raw	Copy path
-raw	Copy recovery path
 raw	Copy to {label}
 raw	Copy {} reference
 raw	Copy {} to {}
@@ -1167,7 +1132,6 @@ raw	Cue left
 raw	Cue needs at least 3 outputs. This device has {channels}.
 raw	Cue right
 raw	Current program: {current}
-raw	Current project
 raw	Current: {current:.3}
 raw	Curve
 raw	Curves
@@ -1182,10 +1146,8 @@ raw	Cutoff {:.0} → {:.0} Hz
 raw	DSP {}
 raw	Damping {:.0} Hz
 raw	DangerBright
-raw	Date
 raw	Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.
 raw	Decoded audio / estimated total in memory
-raw	Default · New packs in Downloaded
 raw	Delay (ms)
 raw	Delay L {l:.0} · R {r:.0} ms
 raw	Delay compensation
@@ -1193,14 +1155,9 @@ raw	Delay · digital
 raw	Delete
 raw	Delete all sections
 raw	Delete point at beat {beat:.3}
-raw	Delete preset…
-raw	Delete tag
-raw	Delete tag…
-raw	Delete this tag and clear its assignments?
 raw	Delete with content
 raw	Deletes the source track “{}”.
 raw	Delta · input minus output
-raw	Demo input · {}
 raw	Depth (cents)
 raw	Depth {:.0}% · Floor {floor} dB
 raw	Depth ×  ·  {} {:.2}…{:.2}
@@ -1210,7 +1167,6 @@ raw	Detected
 raw	Detecting…
 raw	Detector idle
 raw	Detune
-raw	Device action queue full
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
@@ -1228,9 +1184,6 @@ raw	Dismiss editor and discard its unsaved settings
 raw	Documentation
 raw	Done editing card
 raw	Double-click to add a note. Drag either edge to resize.
-raw	Double-click to add {} · {detail}\nDrag to a track or device chain
-raw	Double-click to add · {}
-raw	Double-click to apply or drag to a track or device chain.
 raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
@@ -1243,20 +1196,19 @@ raw	Drag an operator onto another operator or out
 raw	Drag horizontally for symmetry and vertically for distance
 raw	Drag or scroll to pan · Ctrl/Command + scroll to zoom
 raw	Drag sideways to pan or vertically to zoom. Double-click to fit.
-raw	Drag to a compatible track or device chain.
 raw	Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.
 raw	Drag to change. Double-click to reset.
 raw	Drag to edit hit decay and tune · Alt-click to type
+raw	Drag to move Position · double-click to reset
 raw	Drag to move Position · double-click to reset · drop a sample to load it
 raw	Drag to paint · Shift-drag for velocity
 raw	Drag to set gain. Double-click to reset.\n{readings}
-raw	Drag to the track diagram, double-click or press Enter to add a node.
 raw	Drag vertically by a beat (Shift: a sixteenth). Double-click or Alt-click to type bars.beats.sixteenths.
 raw	Drag vertically · Shift for fine steps · Alt-click or double-click to reset
 raw	Drag vertically · Shift for fine steps · Option-click to type · Double-click to reset
 raw	Draw length
 raw	Draw {} values across steps
-raw	Drive {:+.1} dB · {:.0} levels
+raw	Drive {:+.1} dB{folds} · {:.0} levels
 raw	Drive {:.0}%
 raw	Drop an audio file here
 raw	Drop audio here from the browser or a file manager.
@@ -1278,10 +1230,8 @@ raw	EXT · VCA feedback
 raw	EXT · patched
 raw	Echo spectrum
 raw	Edit
-raw	Edit Tags
 raw	Edit card
 raw	Edit matching clips together. Hold Alt to pick one clip.
-raw	Edit path
 raw	Edit point
 raw	Edit side A
 raw	Edit side B
@@ -1309,15 +1259,11 @@ raw	Envelope
 raw	Envelope · Transients · Tilt · {per_bar}/bar
 raw	Erase step
 raw	Every {interval} → {} repeat{}
-raw	Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk.
-raw	Expand folder
 raw	Export WAV
 raw	Export loop as WAV
 raw	Export the saved source and its sample slots.
-raw	Export…
 raw	Expression pad. X {x:.2}, Y {y:.2}, Z {z:.2}
 raw	External
-raw	External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it.
 raw	FFT {:.0} · {:.2} ms · {:.2} Hz/bin
 raw	FFT {}
 raw	FX
@@ -1327,14 +1273,11 @@ raw	Fade (ms)
 raw	Fader pickup
 raw	Failed block {id}
 raw	Fast
-raw	Favorite
-raw	Favorites only
 raw	Fed by convolution
 raw	Feedback also sends the setup messages of {}.
 raw	Feedback {:+.0}%
 raw	Feedback {:.0}%
 raw	Fetch Nota plug-ins
-raw	Files stay on disk.
 raw	Filter 1
 raw	Filter 2
 raw	Filter cuts the images
@@ -1344,12 +1287,9 @@ raw	Find a box to add
 raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
-raw	Finding sounds similar to {}…
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
-raw	First library page
-raw	First page
 raw	Fit
 raw	Fit patch
 raw	Fixed target (no reference)
@@ -1357,8 +1297,6 @@ raw	Float
 raw	Floor
 raw	Flutter {:.0}%
 raw	Folder
-raw	Folder display name
-raw	Folder or file path
 raw	Follow
 raw	Follow A
 raw	Follow B
@@ -1367,9 +1305,6 @@ raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
 raw	For a local installation, include {library}, license.txt and third-party-notices.txt with the first model.
-raw	Format
-raw	Format priority
-raw	Formats  WAV, AIFF, FLAC, MP3
 raw	Frame {frame}/{frames}
 raw	Frame {frame}/{frames} · import shortened
 raw	Freeze
@@ -1397,9 +1332,7 @@ raw	Grant a Mosaic instrument
 raw	Grid accent at subdivision {}
 raw	Groove
 raw	Group into rack
-raw	Group plug-ins by vendor
 raw	Group routing
-raw	Group track
 raw	Group {group} · Take {}
 raw	Group · {label}
 raw	Groups
@@ -1407,7 +1340,6 @@ raw	HOLD · Tail held · input muted
 raw	HP
 raw	HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}
 raw	HTDemucs separates the selected audio into drums, bass, other and vocals.
-raw	Hardware channels
 raw	Harmonics 1–32 · pre-volume
 raw	Harmonics and aliasing unavailable
 raw	Harmonics unavailable
@@ -1421,7 +1353,6 @@ raw	Hiss floor {db:.0} dBFS · {relative:.0} dBc
 raw	Hit contour
 raw	Hold a chord to generate notes
 raw	Hold to repeat the current slice
-raw	Home
 raw	Host request {}
 raw	Host requests completed. Undo applies separately to project edits.
 raw	Host time {}
@@ -1432,8 +1363,6 @@ raw	Ignored on import
 raw	Images
 raw	Images above {:.0} Hz {}
 raw	Import a Mosaic instrument
-raw	Import audio…
-raw	Import device…
 raw	Imported zones: {zones}
 raw	In
 raw	In +
@@ -1460,13 +1389,11 @@ raw	Inspecting in sandbox…
 raw	Install
 raw	Install in
 raw	Install {}…
-raw	Installed pack · {}
 raw	Installed: {} · {}
 raw	Installs the instrument in the empty destination slot.
 raw	Instrument
 raw	Instrument automation moves with the instrument.
 raw	Instrument is silent until it loads.
-raw	Instrument track
 raw	Integrated · gated
 raw	Internal
 raw	Internal bus replaced {} dropped frames with silence
@@ -1481,7 +1408,6 @@ raw	Keep all cuts when the playable range changes.
 raw	Keep candidate audio for reviewed MCP loading before comparing samples.
 raw	Keep the zone map. Choose one SF2 or select several to match by name.
 raw	Keep zones and save the SF2 path and WAV copies in this project.
-raw	Key
 raw	Key audible · program muted
 raw	Key dB
 raw	Key gain dB
@@ -1527,12 +1453,11 @@ raw	Learn {label}
 raw	Left
 raw	Legacy file ·
 raw	Length  ·  {length} beats
+raw	Let clients with Control start recording
 raw	Level
 raw	Level match {:+.1} dB
 raw	Level {level:.1} dB
 raw	Level −∞ dB
-raw	Library Trash
-raw	Library over capacity. Move saved patches to Library Trash. If unrecognized files are taking up space, inspect the library folder, move those files aside, then refresh the device library.
 raw	License: {}
 raw	Limiter gain reduction
 raw	Line step
@@ -1567,8 +1492,7 @@ raw	Locate SF2…
 raw	Lock as a read-only reference
 raw	Lock clip
 raw	Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops
-raw	Loop
-raw	Loop recording needs Strata on the track, outside a rack
+raw	Loop recording needs Strata on a track or in a rack
 raw	Loop section
 raw	Loop · {}
 raw	Low
@@ -1584,7 +1508,6 @@ raw	MIDI Learn armed
 raw	MIDI Learn changes the loaded editor. Save plug-in settings to apply them to the project.
 raw	MIDI Learn {name}
 raw	MIDI channel {}
-raw	MIDI from
 raw	MIDI from for {}
 raw	MIDI from · {current}
 raw	MIDI from: {summary}
@@ -1617,7 +1540,6 @@ raw	Mark source reviewed
 raw	Master
 raw	Master bias %
 raw	Master offsets
-raw	Master output
 raw	Master tone %
 raw	Master width %
 raw	Master · Audio Effects
@@ -1629,7 +1551,6 @@ raw	Max ±{max:.1} dB
 raw	Medium
 raw	Merge MIDI chains
 raw	Metadata only
-raw	Meter reset queue full
 raw	Middle
 raw	Middle {y_value:.1} · {mid_hz:.0} Hz
 raw	Missing on import · {}
@@ -1643,7 +1564,6 @@ raw	Mixed values · showing the first zone
 raw	Mixer · {}
 raw	Mod wheel
 raw	Mode · {}
-raw	Modular nodes
 raw	Modular · NDMS
 raw	Momentary
 raw	Momentary · 400 ms
@@ -1656,7 +1576,6 @@ raw	Mono
 raw	Mono below {:.0} Hz
 raw	Mono below {cutoff:.0} Hz
 raw	Mono off · {cutoff:.0} Hz
-raw	More tag filters
 raw	Morph {:.0}%
 raw	Mosaic Packs · {}
 raw	Mosaic · {}
@@ -1669,17 +1588,9 @@ raw	Move a controller or press a button.
 raw	Move earlier
 raw	Move later
 raw	Move one fader or knob. Turn an encoder right, then left.
-raw	Move project to System Trash?
-raw	Move saved device to Trash?
-raw	Move to Library Trash
-raw	Move to Preset Trash
-raw	Move to System Trash
-raw	Move to System Trash…
-raw	Move to Trash…
 raw	Move {item} down
 raw	Move {item} up
 raw	Move {} to {to}?
-raw	Move {} up
 raw	Multiply
 raw	Multisample proposal · {count} files
 raw	Mute notes
@@ -1689,7 +1600,6 @@ raw	NDMS v{VERSION}
 raw	NDMS v{}
 raw	NDMS will contact this server with your API key. Requests and results go there only after you review and send them.
 raw	NDMS will contact this server. Requests and results go there only after you review and send them.
-raw	Name
 raw	Native plug-ins
 raw	Needs review · {name}
 raw	New cut
@@ -1698,8 +1608,6 @@ raw	New marker beat
 raw	New marker frame
 raw	New program: {}
 raw	New subfolder
-raw	New tag…
-raw	Next library page
 raw	Next page
 raw	Next {next}
 raw	No approved effect plug-ins available.
@@ -1737,11 +1645,8 @@ raw	No program is loaded. Choose Write source to create one.
 raw	No project output roles
 raw	No recorded layers
 raw	No release notes are available for these versions.
-raw	No restorable devices in Library Trash.
-raw	No restorable devices on this page.
 raw	No sample
 raw	No sample is bound.
-raw	No similar sounds found.
 raw	No source assigned
 raw	No target
 raw	Noise
@@ -1753,6 +1658,7 @@ raw	Nota はグループとメンバーを交互にミュートするため、�
 raw	Note map
 raw	Note source · manual notes or MIDI from another instrument track
 raw	Note: {note}
+raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
 raw	OVERSAMPLE
@@ -1766,8 +1672,6 @@ raw	Old fade (ms)
 raw	On stop: Keep
 raw	On stop: Restore
 raw	One opening {:.1} ms
-raw	Open
-raw	Open Library Trash…
 raw	Open a project first.
 raw	Open client at {address}
 raw	Open the native editor for {plugin}?
@@ -1802,6 +1706,7 @@ raw	Oversample
 raw	Oversampling reduces aliasing during saturation
 raw	Overview
 raw	PW
+raw	Packs
 raw	Page {} / {pages} · Beat {}
 raw	Paint step
 raw	Pan
@@ -1809,7 +1714,6 @@ raw	Para {count}/4
 raw	Parallel
 raw	Parameters {first}–{last}
 raw	Pass input through
-raw	Patch ({})
 raw	Patch JSON
 raw	Patch bay
 raw	Patch board
@@ -1818,7 +1722,6 @@ raw	Patch overview
 raw	Patch overview · click or drag to pan
 raw	Patch to
 raw	Patch wires
-raw	Path…
 raw	Pattern shape
 raw	Pattern · played notes
 raw	Pattern · preview chord
@@ -1853,7 +1756,6 @@ raw	Play
 raw	Play a chord, then release every key to advance. Arm this track for live MIDI.
 raw	Play a key
 raw	Play the computer keyboard to record on armed MIDI tracks with All inputs and channel 1 enabled. See Settings for the note keys.
-raw	Play this preset in the browser
 raw	Playback request accepted.
 raw	Playing {}
 raw	Plays
@@ -1864,13 +1766,12 @@ raw	Plug-in isn\'t responding.
 raw	Plug-in playback requires explicit activation.
 raw	Plug-in settings may include file paths. This preset stays on this device.
 raw	Plug-in unavailable. Saved state is retained.
-raw	Plug-in view
 raw	Plug-ins
 raw	Poly
 raw	Poly Mod
 raw	Poly {count}/16
 raw	Polyphony
-raw	Ports and channels…
+raw	Port
 raw	Post
 raw	Post filter {filter:.0} Hz
 raw	Pre
@@ -1881,36 +1782,23 @@ raw	Preparing Rhythm preview…
 raw	Preparing recording…
 raw	Preparing the armed track…
 raw	Preparing the reviewed replacement for playback…
-raw	Preparing {name}…
 raw	Preserve formants
-raw	Preset Trash
-raw	Preset Trash is empty.
 raw	Preset bank:program or name (optional)
-raw	Preset name
 raw	Preset · {name}
 raw	Preset · {preset}
 raw	Press the button you want to assign.
 raw	Preview DSP code
-raw	Preview is unavailable during the current operation.
 raw	Preview loop {} – {} beats
-raw	Preview spectrum
 raw	Preview tempo {bpm} BPM
-raw	Preview volume
 raw	Preview · {} clips
 raw	Previous page
 raw	Private network · unencrypted HTTP
 raw	Processing allowed for this project session.
-raw	Processing… {name}
 raw	Profile: {profile}
 raw	Program digest {}
 raw	Program parameters
 raw	Project Save includes these settings.
-raw	Project Trash
-raw	Project actions
-raw	Project key · {}
-raw	Project tempo ±5%
 raw	Project · {}
-raw	Projects folder…
 raw	Provides VST3: {}
 raw	Publisher: {} · {}
 raw	Publishing lets local MCP clients call {} and {permission}.
@@ -1951,11 +1839,9 @@ raw	Reading…
 raw	Reads the project
 raw	Rebuild generated cuts and keep manual cuts.
 raw	Rec {}
-raw	Recent imports
 raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
-raw	Record input
 raw	Record opens the selected inputs.
 raw	Record · {} beats
 raw	Recorded tempo. Drag to adjust or click to enter BPM.
@@ -1967,7 +1853,6 @@ raw	Recovery journal: {}
 raw	Redo patch edit
 raw	Reduction {} dB
 raw	Reference preview
-raw	Refresh device library
 raw	Refresh local addresses
 raw	Reimport…
 raw	Related routing can change. You can undo this edit.
@@ -1975,7 +1860,6 @@ raw	Release range {:.0}–{:.0} ms
 raw	Release samples
 raw	Release trigger
 raw	Release {} · Latency {}
-raw	Relink WAV…
 raw	Remember the selected plug-in state for a confirmed restore
 raw	Remote Control
 raw	Remote Control · Running
@@ -1991,17 +1875,13 @@ raw	Remove command
 raw	Remove control
 raw	Remove cut {}
 raw	Remove effect
-raw	Remove from Favorites
 raw	Remove from approval
-raw	Remove from browser
 raw	Remove mapping
 raw	Remove mapping to {label}
 raw	Remove parameter {id}
-raw	Remove preset
 raw	Remove row ({} notes)
 raw	Remove song mapping to {title}
 raw	Remove star
-raw	Remove tag
 raw	Remove this parameter, its wires and its controls
 raw	Remove this saved chat and discard its unsaved messages?
 raw	Remove this saved chat?
@@ -2015,19 +1895,18 @@ raw	Remove {}…
 raw	Rename
 raw	Rename pad
 raw	Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures
-raw	Repeat preview
 raw	Repeats to −48 dB · {count}
 raw	Repeats {low} — {high}
 raw	Replace
 raw	Replace all sample slots with this package ({} loaded).
 raw	Replace generated cuts and keep manual cuts. Undo restores the previous cuts.
-raw	Replace rack contents
-raw	Replace rack contents?
+raw	Replace preset
 raw	Replace the Mosaic program on track {} ({name})?
 raw	Replace the Mosaic program on {name}.
 raw	Replace the existing file at {}?
 raw	Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving.
 raw	Replace the layout with parameter columns. Undo restores the original layout.
+raw	Replace the saved preset?
 raw	Replace this draft with a starter graph. Undo restores the script.
 raw	Replaces {instrument} on the destination track.
 raw	Request Mosaic presets for installed packs
@@ -2042,7 +1921,6 @@ raw	Request opening an approved plug-in editor
 raw	Request removal of managed skills or sample packs
 raw	Request the LM Studio model list from this server.
 raw	Requests go through the proxy {proxy}, which this system\'s environment names.
-raw	Rescan
 raw	Reset
 raw	Reset gain
 raw	Reset match
@@ -2066,16 +1944,12 @@ raw	Resonator 2
 raw	Response unavailable
 raw	Restart the loudness measurement
 raw	Restart wow, flutter and crackle
-raw	Restore devices from Library Trash in the device browser’s view options.
-raw	Restore from System Trash first, then from Project Trash. Emptying System Trash can permanently delete this project.
-raw	Restore missing samples matching the audio content of a selected WAV.
 raw	Restore {name}
 raw	Result for the model at {}
 raw	Result {} · {}  {}
 raw	Return Gain to 0 dB and reset meters
 raw	Return the dry-run result to inspect the proposal here.
 raw	Return to Arrangement without launching the recorded slots or their landing scenes.
-raw	Return track
 raw	Reverse
 raw	Review a local package install or update?
 raw	Review a master export?
@@ -2111,16 +1985,13 @@ raw	Running in sandbox…
 raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
-raw	SPEC
 raw	Sample
 raw	Sample PCM unavailable. Check the bound WAV files.
 raw	Sample PCM · {:.2} / {} MiB
-raw	Sample folders
 raw	Sample is too short for range editing
 raw	Sample region
 raw	Sample slots
 raw	Sample unavailable
-raw	Sample waveform
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
 raw	Sample · Embedded sample
@@ -2133,10 +2004,8 @@ raw	Save label
 raw	Save name
 raw	Save plug-in settings
 raw	Save plug-in settings or close without saving before replacing this sound.
-raw	Save preset
 raw	Save rack source
 raw	Save source
-raw	Save tag
 raw	Save the captured scope window
 raw	Save this project version in the device library.
 raw	Save to the project and keep editing. Subsequent graph edits save automatically until switched off.
@@ -2146,7 +2015,6 @@ raw	Saved {}
 raw	Scan Apple Lowpass
 raw	Scan required · {name}
 raw	Script completed without edits.
-raw	Search devices by name, category, format, vendor, or tag
 raw	Section
 raw	Section {}
 raw	Sections
@@ -2155,17 +2023,11 @@ raw	Segment shape toward the next point. Zero is linear.
 raw	Select
 raw	Select a device
 raw	Select a launch button in the Session grid.
-raw	Select a matching device
 raw	Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie.
 raw	Select a track to edit its devices.
-raw	Select a track to inspect it.
-raw	Select a track with a built-in effect, instrument or rack.
 raw	Select a zone and change its layer to add it here.
 raw	Select an ASIO driver
 raw	Select an active band and leave one band off to split
-raw	Select an editable track to add nodes.
-raw	Select an unfrozen track for this effect.
-raw	Select device
 raw	Select section
 raw	Select {}
 raw	Selected driver unavailable
@@ -2185,7 +2047,6 @@ raw	Server stopped
 raw	Set
 raw	Set 120 BPM
 raw	Set Gain once using the last 3 s before Gain and Level match
-raw	Set as default
 raw	Set point
 raw	Set root to {}
 raw	Set the manual gain to match the measured input
@@ -2201,13 +2062,9 @@ raw	Shift + wheel
 raw	Shift {} ({interval})
 raw	Short-term · 3 s
 raw	Show XL editor above
-raw	Show alternate formats
-raw	Show in {}
 raw	Show or hide · {label}
 raw	Show problem in {id}
 raw	Show script box
-raw	Show similar sounds
-raw	Show waveform previews
 raw	Show {name} even when the Mixer is short
 raw	Show {} recording in piano roll
 raw	Sibilant
@@ -2218,7 +2075,6 @@ raw	Sidechain collision
 raw	Sidechain source
 raw	Signal
 raw	Signal history window
-raw	Similar to {}  ×
 raw	Skip
 raw	Skip sibilants
 raw	Skipped {} armed tracks unavailable on this device.
@@ -2249,7 +2105,6 @@ raw	Star this version
 raw	Start a patch
 raw	Start at beat {} · {} beats
 raw	Start playback with Strata enabled
-raw	Start private network access
 raw	Start the approved plug-in to read its parameters without enabling audio processing.
 raw	Steal released, quietest, then oldest
 raw	Step {}
@@ -2275,19 +2130,14 @@ raw	Suggested file · {}.{}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Sustain pedal
-raw	Switch preview waveform and spectrum
 raw	Switch the sidechain tap between Pre FX and Post FX.
 raw	Sym {:+.0}% · Dist {:.0}%
 raw	Synth
-raw	System Trash can be emptied outside NDMS. Restore there first, then restore from Library Trash.
-raw	System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash.
 raw	TCP port
 raw	THD {:.1}%
 raw	THD {:.1}% · aliasing {alias:.0} dBc
 raw	THD+N {:.1}%
 raw	TP reduction {:.1} dB
-raw	Tag
-raw	Tags
 raw	Take {number}
 raw	Tap tempo
 raw	Target {target:.1} {unit}
@@ -2300,9 +2150,10 @@ raw	TextHeading
 raw	TextStrong
 raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
-raw	The library folder is scripting/devices/library under the NDMS data folder.
 raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
+raw	The morph as it sounds now
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.
+raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
 raw	These samples could not be read, so their zones are silent.
@@ -2311,8 +2162,6 @@ raw	This box is already on the board.
 raw	This computer’s private IPv4 address
 raw	This device cannot be activated from the rack inspector.
 raw	This plug-in does not match the selected device type.
-raw	This preset needs a matching approved plug-in in the browser.
-raw	This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.
 raw	Tie
 raw	Tilt
 raw	To clip
@@ -2320,9 +2169,6 @@ raw	To save a card picture on X11, close the editor and enable capture before re
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle accent
 raw	Toggle repeat
-raw	Track
-raw	Track inspector
-raw	Track name
 raw	Track {} · Send {} · {value:.2}
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
@@ -2334,8 +2180,6 @@ raw	Transfer · input → output velocity
 raw	Transient activity unavailable
 raw	Transient {:.0}%
 raw	Transients reaching clip {clips:.0}
-raw	Transpose to project key
-raw	Tree
 raw	Tremolo
 raw	Trigger one repeat burst
 raw	True peak {db:.1} dBTP
@@ -2347,7 +2191,6 @@ raw	Unassigned only
 raw	Unavailable target {}
 raw	Unbound
 raw	Undo patch edit
-raw	Unfavorite
 raw	Unknown mode
 raw	Unknown surfaces {unknown}
 raw	Unload
@@ -2363,14 +2206,10 @@ raw	Update {} from {}
 raw	Upper
 raw	Use Mixer or Chain to select layered pads.
 raw	Use at most 32 UTF-8 bytes
-raw	Use default folder
-raw	Use for Home and save new packs in Downloaded.
 raw	Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {limit} MiB.
 raw	Use notes from the selected sidechain track
-raw	Use the folder name
 raw	Use the saved version
 raw	Use this collection for the next script run
-raw	Use {} and create it if needed.
 raw	Use {} as instrument
 raw	Used by {}
 raw	User IR unavailable
@@ -2382,7 +2221,6 @@ raw	Validated {:?} DSP · {} parameters
 raw	Vector pad
 raw	Vel → Volume
 raw	Velocity
-raw	Vendor
 raw	Verified. The update applies on clean exit. Restart now or continue working.
 raw	Verifying the script sandbox…
 raw	Verifying…
@@ -2397,9 +2235,7 @@ raw	Voices and output
 raw	Voices {active}/{limit}
 raw	Voices {active}/{}
 raw	Volume
-raw	Volumes
 raw	WAV, FLAC or MP3, up to {MAX_SECONDS} seconds.
-raw	WAVE
 raw	Waiting for Strata
 raw	Waiting for playback
 raw	Waiting for punch in
@@ -2409,7 +2245,6 @@ raw	Waiting for the plug-in to receive the MIDI changes.
 raw	Waiting for the recorder…
 raw	Waiting for the selected binary…
 raw	Waiting for {} · {waited} s
-raw	Warp loops to project tempo
 raw	Warp markers
 raw	Warp mode
 raw	Warp waveform
@@ -2423,11 +2258,11 @@ raw	Wet −∞ dB
 raw	Wheel Mod
 raw	Wheel → Cutoff
 raw	Wheel → LFO
-raw	Where should this preset go?
 raw	Whole clip
 raw	Whole selected clips
 raw	Width {:.0}%
 raw	Width {width:.0} %
+raw	Window 4 s · {window}
 raw	Without approval, audio passes through this effect.
 raw	Without approval, this instrument stays silent.
 raw	Write notes and motion at beat {start_beat} and turn off the sequencer
@@ -2435,7 +2270,6 @@ raw	Write step
 raw	Wurli speaker
 raw	X-fade {:.0}%
 raw	Xf vel {}
-raw	You can restore this preset from Preset Trash.
 raw	Your echoes
 raw	Zero
 raw	Zero every modulation route
@@ -2512,9 +2346,7 @@ raw	{amount} · Feedback {:+.0}%
 raw	{audible} partials · inharm {:.0}%
 raw	{bpm:.1} BPM
 raw	{bpm:.2} BPM
-raw	{builtin} built-in · {plugins} {plugin_label}
 raw	{by} draft for {} · {}
-raw	{caption} (Unavailable)
 raw	{clip} · {after} notes (was {before})
 raw	{configured} voices
 raw	{count} bands
@@ -2561,6 +2393,7 @@ raw	{name} · Double-click to reset
 raw	{name} · Drag for gain, Shift for fine steps, Alt-click to type
 raw	{name} · MIDI {pitch} · Hold to audition · Right-click to edit
 raw	{name} · Parameters
+raw	{name} · {} BPM{}
 raw	{new_track} New track · Shift+Enter Keep open
 raw	{note} · MIDI {pitch} · Empty
 raw	{n} steps
@@ -2576,10 +2409,9 @@ raw	{scope} on {}
 raw	{selected} of {count} sources selected for approval
 raw	{skipped} duplicate or unreadable candidates skipped.
 raw	{source} · {:.0} samples
-raw	{span} beats · {bpm:.1} BPM{}
 raw	{span} · {} BPM{pass}
 raw	{status} · In {} · Out {}
-raw	{status} · {:.3} ms · Vpp {:.3} · RMS {:.3}
+raw	{status} · {} · Vpp {:.3} · RMS {:.3}
 raw	{summary}\nDrag a handle or use ← →. Shift + ← → adjusts the second handle.
 raw	{sustained} held by pedal
 raw	{target} · MIDI root {root}
@@ -2632,12 +2464,10 @@ raw	{} references
 raw	{} return send levels
 raw	{} ringing out
 raw	{} s left
-raw	{} samples could not be analysed
 raw	{} selected
 raw	{} selected candidates
 raw	{} selected dependency files
 raw	{} track  ·  {:02}
-raw	{} tracks
 raw	{} unmapped
 raw	{} {noun} · {:.1} ms latency
 raw	{} · Above

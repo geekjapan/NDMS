@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use eframe::egui;
 use ndms_remote::{Access, TrustedDevice};
 use serde_json::{Value, json};
 
@@ -16,10 +17,10 @@ use super::{
     restart_tests::{Fixture, REMOTE, connect},
     trust::Store,
 };
-use crate::{Desktop, Transition};
+use crate::{Desktop, Transition, theme::ColorMode};
 
 /// A phone's WebSocket. Text frames only, which is all the client sends.
-struct Phone(TcpStream);
+pub(super) struct Phone(TcpStream);
 
 impl Phone {
     fn open(address: SocketAddr) -> Self {
@@ -41,7 +42,7 @@ impl Phone {
         Self(stream)
     }
 
-    fn send(&mut self, packet: Value) {
+    pub(super) fn send(&mut self, packet: Value) {
         let body = packet.to_string();
         // Client frames carry a mask. A zero mask leaves the text as it is.
         let mut frame = vec![0x81, 0x80 | 126];
@@ -51,7 +52,7 @@ impl Phone {
         self.0.write_all(&frame).unwrap();
     }
 
-    fn receive(&mut self) -> Value {
+    pub(super) fn receive(&mut self) -> Value {
         loop {
             let mut head = [0; 2];
             self.0.read_exact(&mut head).unwrap();
@@ -77,6 +78,16 @@ impl Phone {
         }
     }
 
+    /// The next articulation list with its rows.
+    fn articulations(&mut self) -> Value {
+        loop {
+            let packet = self.receive();
+            if packet["t"] == "art" && packet["items"].is_array() {
+                return packet["items"].clone();
+            }
+        }
+    }
+
     /// The first `welcome` or `denied`.
     fn answer(&mut self) -> Value {
         loop {
@@ -93,11 +104,15 @@ fn address(app: &Desktop) -> SocketAddr {
 }
 
 /// Pair a new phone with the code on the desktop.
-fn pair(app: &mut Desktop) -> (Phone, String, String) {
+pub(super) fn pair(app: &mut Desktop) -> (Phone, String, String) {
+    pair_as(app, "Synthetic phone")
+}
+
+fn pair_as(app: &mut Desktop, name: &str) -> (Phone, String, String) {
     app.remote.handle(Intent::NewCode).unwrap();
     let code = app.remote.hub.active_pairing_code().unwrap();
     let mut phone = Phone::open(address(app));
-    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":"Synthetic phone"}));
+    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":name,"pg":1}));
     let welcome = phone.answer();
     let text = |key: &str| welcome[key].as_str().unwrap().to_owned();
     (phone, text("id"), text("token"))
@@ -134,6 +149,7 @@ impl Paired {
         let state = fixture.root.path().join("state");
         let mut app = fixture.launch_with_state(Some(&state));
         assert!(!state.join("remote").exists());
+        app.remote.listen.port.clear();
         fixture.click(&mut app, REMOTE, "Start on this computer");
         let (_phone, id, token) = pair(&mut app);
         fixture.quit(app);
@@ -459,6 +475,7 @@ fn f0772_a_second_ndms_cannot_bring_back_a_revoked_phone() {
     let mut first = paired.launch();
     let fixture = Fixture::new();
     let mut second = fixture.launch_with_state(Some(&paired.state));
+    second.remote.listen.port.clear();
     fixture.click(&mut second, REMOTE, "Start on this computer");
     assert_eq!(hello(&second, &paired.token).1["why"], "forgotten");
     let (_phone, _, token) = pair(&mut second);
@@ -510,4 +527,501 @@ fn f0772_an_automatic_port_is_used_again_so_the_phone_finds_its_page() {
     assert_ne!(address(&app), before);
     drop(held);
     paired.fixture.quit(app);
+}
+
+/// Every text drawn inside `area`, as the eye sees it.
+fn drawn(fixture: &Fixture, app: &mut Desktop, area: egui::Rect) -> Vec<String> {
+    let output = fixture.frame(app, None);
+    output
+        .shapes
+        .iter()
+        .filter_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) if area.contains(text.visual_bounding_rect().center()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The track header's area and its spoken description.
+fn header(fixture: &Fixture, app: &mut Desktop) -> (egui::Rect, Option<String>) {
+    let lane = fixture
+        .nodes(app)
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Synthetic"))
+        .expect("the track header")
+        .1;
+    (rect(&lane), lane.description().map(str::to_owned))
+}
+
+fn rect(node: &egui::accesskit::Node) -> egui::Rect {
+    let area = node.bounds().unwrap();
+    egui::Rect::from_min_max(
+        egui::pos2(area.x0 as f32, area.y0 as f32),
+        egui::pos2(area.x1 as f32, area.y1 as f32),
+    )
+}
+
+/// Nota MainWindow.Remote.cs 36 and ArrangementView.cs 2409: the players take the place of the
+/// track's type for as long as a phone plays it.
+#[test]
+fn f0772_a_track_header_names_the_phones_that_play_it() {
+    let fixture = Fixture::new();
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (area, description) = header(&fixture, &mut app);
+    let alone = drawn(&fixture, &mut app, area);
+    assert!(alone.iter().any(|text| text == "Audio"), "{alone:?}");
+    assert_eq!(description, None);
+
+    let (first, ..) = pair_as(&mut app, "Aki's iPhone");
+    let (second, ..) = pair_as(&mut app, "Workshop tablet");
+    for height in ["Standard", "Large", "Compact"] {
+        let (area, _) = header(&fixture, &mut app);
+        let at = area.left_top() + egui::vec2(60.0, 8.0);
+        for event in [
+            egui::Event::PointerMoved(at),
+            button(at, true),
+            button(at, false),
+        ] {
+            fixture.frame(&mut app, Some(event));
+        }
+        fixture.press(&mut app, height);
+        fixture.frame(&mut app, Some(egui::Event::PointerGone));
+        let (area, description) = header(&fixture, &mut app);
+        let names = drawn(&fixture, &mut app, area);
+        assert!(
+            names.iter().any(|text| text == "Aki, Workshop"),
+            "{height}: {names:?}"
+        );
+        assert!(names.iter().any(|text| text == "Synthetic"), "{height}");
+        assert!(!names.iter().any(|text| text == "Audio"), "{height}");
+        assert_eq!(
+            description.as_deref(),
+            Some("Played from a phone by Aki, Workshop"),
+            "{height}"
+        );
+    }
+
+    drop(first);
+    fixture.until(&mut app, "one player", |app| {
+        app.remote.hub.active_clients().len() == 1
+    });
+    let (area, description) = header(&fixture, &mut app);
+    assert!(drawn(&fixture, &mut app, area).contains(&"Workshop".to_owned()));
+    assert_eq!(
+        description.as_deref(),
+        Some("Played from a phone by Workshop")
+    );
+    drop(second);
+    fixture.click(&mut app, REMOTE, "Stop Remote");
+    assert_eq!(header(&fixture, &mut app).1, None);
+    assert!(!app.dirty());
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Point 241, Nota RemoteHub.Articulations.cs 66: a phone shows the colours the piano roll shows.
+#[test]
+fn f0772_articulation_swatches_follow_the_desktops_theme() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({"formatVersion":39,"tracks":[{
+        "type":1,"name":"Strings","articulationMap":{
+            "format":"nota-articulation-map","version":1,"id":"strings","name":"Strings",
+            "defaultArticulationId":1,
+            "articulations":[{"id":1,"name":"Long"},{"id":2,"name":"Own","colorArgb":0x80336699u32}]
+        }
+    }]}));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    phone.send(json!({"t":"sub","s":"CC"}));
+    let mut seen = Vec::new();
+    for mode in [ColorMode::Dark, ColorMode::Light] {
+        app.settings.current.appearance.color_mode = mode;
+        app.settings.apply_stored_appearance(&fixture.ctx);
+        for _ in 0..20 {
+            fixture.frame(&mut app, None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rows = phone.articulations();
+        let [r, g, b, _] =
+            crate::theme::track_color(crate::theme::track_palette::SHADES).to_array();
+        assert_eq!(
+            rows[0]["color"],
+            format!("#{r:02X}{g:02X}{b:02X}"),
+            "{mode:?}"
+        );
+        assert_eq!(rows[1]["color"], "#33669980", "{mode:?}");
+        seen.push(rows[0]["color"].clone());
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
+/// Nota MainWindow.Remote.cs 58-80 and 283: the top bar shows how many phones are connected, and
+/// the status line says when one of them undid an edit.
+#[test]
+fn f0772_the_top_bar_counts_phones_and_names_their_undo() {
+    let fixture = Fixture::new();
+    let mut app = fixture.launch_with_state(None);
+    let button = |app: &mut Desktop| {
+        let (_, node) = fixture
+            .nodes(app)
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Remote Control…"))
+            .expect("the Remote button");
+        let area = rect(&node);
+        (
+            node.description().map(str::to_owned),
+            drawn(&fixture, app, area),
+        )
+    };
+    let (state, text) = button(&mut app);
+    assert_eq!(state, None);
+    assert!(!text.iter().any(|text| text == "0"), "{text:?}");
+
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (state, text) = button(&mut app);
+    assert_eq!(
+        state.as_deref(),
+        Some("Remote is on. Open it to pair a phone.")
+    );
+    assert!(text.iter().any(|text| text == "0"), "{text:?}");
+
+    let (mut phone, id, _) = pair(&mut app);
+    let (_other, ..) = pair(&mut app);
+    let (state, text) = button(&mut app);
+    assert_eq!(state.as_deref(), Some("2 phones connected"));
+    assert!(text.iter().any(|text| text == "2"), "{text:?}");
+
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    phone.send(json!({"t":"vol","id":track,"v":0.4,"ph":2}));
+    fixture.until(&mut app, "the phone's edit", Desktop::dirty);
+    phone.send(json!({"t":"undo"}));
+    fixture.until(&mut app, "the phone's undo", |app| {
+        app.notice
+            .as_ref()
+            .is_some_and(|notice| !notice.error && notice.message == "Undone from a phone")
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.can_redo() && !session.can_undo());
+}
+
+/// Nota ConnectPhoneView.cs 138-148: each phone's delay, screen and track, and a slow link in the
+/// warning colour.
+#[test]
+fn f0772_the_connect_panel_shows_each_phones_link_screen_and_track() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Pipe organ","instrument":{"kind":0}}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, ..) = pair(&mut app);
+    phone.send(json!({"t":"sub","s":"Mixer"}));
+    for (rtt, text) in [
+        (-1, "Connecting…"),
+        (12, "12 ms · Mixer"),
+        (50, "50 ms · Mixer"),
+        (72, "72 ms · weak network"),
+    ] {
+        phone.send(json!({"t":"ping","c":1,"rtt":rtt}));
+        fixture.until(&mut app, text, |app| {
+            let client = app.remote.hub.active_clients().remove(0);
+            client.rtt == u32::try_from(rtt).ok() && client.screen == "Mixer"
+        });
+        let page = fixture.page(&mut app, REMOTE);
+        for expected in [text, "Pipe organ"] {
+            assert!(
+                page.lines().any(|line| line == expected),
+                "{expected}: {page}"
+            );
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+/// The peak of the last quarter of 8192 fresh frames at the master.
+fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let mut capture = app.playback.capture_test_master(session);
+    let mut frames = [[0.0; 2]; 8192];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while capture.available_frames() < frames.len() {
+        assert_eq!(capture.fault(), None);
+        assert!(std::time::Instant::now() < deadline, "no audio arrived");
+        fixture.frame(app, None);
+    }
+    capture.seal();
+    assert_eq!(capture.read(&mut frames), frames.len());
+    frames[6144..]
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
+/// Nota RemoteHub.Apply.cs 369: the XY pad moves the sound under the finger, and one release is
+/// one undo step.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0772_a_held_xy_move_is_heard_before_its_release() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
+            "devices":[{"builtinKind":7,"params":[1.0,0.1,0.0]}],
+            "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    app.playback
+        .prepare_test_output(&fixture.ctx, session, Some(4.0))
+        .unwrap();
+    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+    phone.send(json!({"t":"sub","s":"XY"}));
+    let open = loudest(&fixture, &mut app);
+    assert!(open > 1e-3, "{open}");
+
+    let held = |app: &Desktop| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.remote.held_moves(stamp).first().map(|held| held.value)
+    };
+    phone.send(json!({"t":"xy","v":1.0,"v2":0.1,"ph":1}));
+    phone.send(json!({"t":"xy","v":0.0,"v2":0.1,"ph":0}));
+    fixture.until(&mut app, "the held move", |app| held(app) == Some(0.0));
+    let closed = loudest(&fixture, &mut app);
+    assert!(closed < open * 0.2, "{open} -> {closed}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    phone.send(json!({"t":"xy","v":0.0,"v2":0.1,"ph":2}));
+    fixture.until(&mut app, "the committed move", Desktop::dirty);
+    app.dispatch(crate::Action::Undo, &fixture.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+/// Nota RemoteHub.Apply.cs 135-190 turns a Custom Device's knob at every phase too.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
+    use crate::custom_devices::{Action, Device, Notice};
+    use ndms_session::{Command, DeviceKind};
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
+            "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let source = "export default device({params:{gain:percent(100)},process(l,r){return [l*gain,r*gain];}});";
+    let insert = Command::InsertCustomDevice {
+        track: session.track_id(0),
+        kind: DeviceKind::Audio,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    session.apply(session.stamp(), &[insert]).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let stage = DeviceKind::Audio;
+    let device = Device {
+        track,
+        id: session.device_id(track, stage, 0).unwrap(),
+        stage,
+    };
+    let inspect = Action::Inspect {
+        stamp,
+        device: device.into(),
+    };
+    let Some(Notice::Inspected { review, .. }) =
+        app.playback.apply_custom_action(session, inspect).unwrap()
+    else {
+        panic!("expected a source review")
+    };
+    app.playback
+        .apply_custom_action(session, Action::Approve { stamp, review })
+        .unwrap();
+    app.playback
+        .prepare_test_output(&fixture.ctx, session, Some(4.0))
+        .unwrap();
+    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+    phone.send(json!({"t":"sub","s":"Macros"}));
+    phone.send(json!({"t":"nav","s":"deviceAt","i":1}));
+    let page = (0..200)
+        .find_map(|_| {
+            fixture.frame(&mut app, None);
+            Some(phone.receive()).filter(|p| p["t"] == "mac" && p["k"][0]["n"] == "gain")
+        })
+        .expect("Macros shows the device");
+    assert_eq!(page["k"][0]["v"], 1.0);
+    let open = loudest(&fixture, &mut app);
+    assert!(open > 1e-3, "{open}");
+
+    let held = |app: &Desktop| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.remote.held_moves(stamp).first().map(|held| held.value)
+    };
+    phone.send(json!({"t":"mac","i":0,"v":0.9,"ph":1}));
+    phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":0}));
+    fixture.until(&mut app, "the held move", |app| held(app) == Some(0.0));
+    let closed = loudest(&fixture, &mut app);
+    assert!(closed < open * 0.2, "{open} -> {closed}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+
+    phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":2}));
+    fixture.until(&mut app, "the committed move", |app| {
+        app.workspace.as_ref().unwrap().session.stamp() != stamp
+    });
+    app.dispatch(crate::Action::Undo, &fixture.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+}
+
+/// Nota RemoteHub.Apply.cs 135-190 turns a rack macro at every phase as well.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0808_a_held_rack_macro_is_heard_before_its_release() {
+    use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
+    // Macro 1 is the gain of the only chain.
+    let gain = MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -2,
+        parameter: 0,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    };
+    let rack = |kind| RackState {
+        chains: vec![Chain {
+            instrument: Child {
+                kind: if kind == RackKind::Instrument { 0 } else { -1 },
+                ..Child::default()
+            },
+            ..Chain::default()
+        }],
+        mappings: vec![gain],
+        macro_values: [1.0; 8],
+        ..RackState::empty(kind)
+    };
+    for kind in [RackKind::Instrument, RackKind::Audio] {
+        let fixture = Fixture::new();
+        let state = fixture.write_state(&rack(kind).encode().unwrap());
+        let (instrument, devices) = if kind == RackKind::Instrument {
+            (json!({"kind":3,"state":state}), json!([]))
+        } else {
+            (
+                json!({"kind":0}),
+                json!([{"builtinKind":4},{"builtinKind":5,"state":state}]),
+            )
+        };
+        fixture.write_project(&json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":1,"name":"Tone","instrument":instrument,"devices":devices,
+                "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                    {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
+        }));
+        let mut app = fixture.launch_with_state(None);
+        app.remote.listen.port.clear();
+        fixture.click(&mut app, REMOTE, "Start on this computer");
+        let (mut phone, id, _) = pair(&mut app);
+        app.remote
+            .handle(Intent::Access(id, Access::Control))
+            .unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        app.playback
+            .prepare_test_output(&fixture.ctx, session, Some(4.0))
+            .unwrap();
+        fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+        phone.send(json!({"t":"sub","s":"Macros"}));
+        if kind == RackKind::Audio {
+            phone.send(json!({"t":"nav","s":"deviceAt","i":2}));
+        }
+        let shown = (0..200).any(|_| {
+            fixture.frame(&mut app, None);
+            let packet = phone.receive();
+            packet["t"] == "mac" && packet["k"][0]["n"] == "Macro 1" && packet["k"][0]["v"] == 1.0
+        });
+        assert!(shown, "{kind:?}: Macros shows the rack");
+        let open = loudest(&fixture, &mut app);
+        assert!(open > 1e-3, "{kind:?}: {open}");
+
+        phone.send(json!({"t":"mac","i":0,"v":0.9,"ph":1}));
+        phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":0}));
+        fixture.until(&mut app, "the held move", |app| {
+            let stamp = app.workspace.as_ref().unwrap().session.stamp();
+            let held = app.remote.held_moves(stamp);
+            held.first().is_some_and(|held| held.value == 0.0)
+        });
+        let closed = loudest(&fixture, &mut app);
+        assert!(closed < open * 0.2, "{kind:?}: {open} -> {closed}");
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+
+        phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":2}));
+        fixture.until(&mut app, "the committed move", Desktop::dirty);
+        app.dispatch(crate::Action::Undo, &fixture.ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
 }

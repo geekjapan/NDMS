@@ -433,8 +433,16 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     {
         p.circle_filled(response((peak / gain).clamp(0.0, 1.0)), 3.0, themed(AMBER));
     }
+    // CrushDeviceBody.cs:337-342 counts the folds while there is a signal.
+    let folds = match panel.scope.get(..HEADER) {
+        Some(header) if settings.mode == 2 && header[23] > 0.5 => {
+            format!(" → {:.0} folds", header[17])
+        }
+        _ if settings.mode == 2 => " · no signal".into(),
+        _ => String::new(),
+    };
     ui.label(format!(
-        "Drive {:+.1} dB · {:.0} levels",
+        "Drive {:+.1} dB{folds} · {:.0} levels",
         settings.drive_db(),
         levels
     ));
@@ -541,6 +549,59 @@ mod tests {
             expect_parameter(&edits, index, raw);
             check_sound_edit(&mut song, &edits);
         }
+    }
+
+    #[test]
+    fn transfer_counts_the_folds_of_the_signal_it_hears() {
+        let ctx = editor::test_context();
+        let mut song = session(12);
+        let device = song.device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0);
+        let set = |index, value| Command::SetDeviceParameter {
+            device: device.unwrap(),
+            index,
+            value,
+        };
+        let edits = [(MODE, 1.0), (DRIVE, 1.0), (BITS, 7.0 / 23.0)];
+        song.apply(song.stamp(), &edits.map(|(index, value)| set(index, value)))
+            .unwrap();
+        let row = &song.document().manifest()["tracks"][0]["devices"][0];
+        let mut effect = Effect::prepare(row, 48_000.0, 256).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let draw = |song: &ProjectSession, events| {
+            crate::devices_editor::effect_panel::tests::frame_with_live(
+                &ctx,
+                song,
+                events,
+                265.0,
+                Some((48_000.0, &observer)),
+            )
+            .0
+        };
+        let tab = editor::text_position(&draw(&song, vec![]).shapes, "Transfer");
+        draw(
+            &song,
+            vec![
+                Event::PointerMoved(tab),
+                button(tab, true),
+                button(tab, false),
+            ],
+        );
+        // CrushDeviceBody.cs:338. The fold turns at 0.7 and then every 1.4 of 2.5 times the peak.
+        let quiet = draw(&song, vec![]);
+        editor::text_position(&quiet.shapes, "Drive +24.0 dB · no signal · 256 levels");
+        effect.process(
+            &mut [[0.1; 2]; 256],
+            ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        let loud = draw(&song, vec![]);
+        editor::text_position(&loud.shapes, "Drive +24.0 dB → 3 folds · 256 levels");
     }
 
     #[test]

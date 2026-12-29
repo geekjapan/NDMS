@@ -6,7 +6,6 @@ use std::{borrow::Cow, ops::Range};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::transport::clock::{beat_at_seconds, tempo_of};
 use crate::{NotaEngine, NotaResult, access, state::SampleAsset};
 
 use super::media::{region, source_sample};
@@ -100,7 +99,7 @@ fn retained_clock(clip: &Value) -> Option<TempoMap> {
     if items(&saved["tempoPoints"]).is_empty() {
         return None;
     }
-    tempo_of(&json!({"transport":{"bpm":bpm},
+    TempoMap::from_manifest(&json!({"transport":{"bpm":bpm},
         "master":{"automation":[{"target":6,"points":saved["tempoPoints"]}]}}))
     .ok()
 }
@@ -210,7 +209,7 @@ fn read(
             let t = start + (field(saved, "endSeconds", start) - start) * value;
             let local = clock.as_ref().map_or_else(
                 || (t - start) * field(saved, "flatBpm", 120.0) / 60.0,
-                |map| beat_at_seconds(map, t) - field(saved, "originalStartBeat", 0.0),
+                |map| map.beat_at_seconds(t) - field(saved, "originalStartBeat", 0.0),
             );
             if reverse {
                 played_end - local

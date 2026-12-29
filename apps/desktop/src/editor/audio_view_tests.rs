@@ -106,19 +106,8 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
     };
 
     let (output, _) = draw(vec![]);
-    let marker_positions = |output: &FullOutput| {
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match shape.shape {
-                Shape::LineSegment {
-                    points: [a, b],
-                    stroke,
-                } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    // The marker that a drag held stays picked (AudioClipEditorView.cs:1398 and 1911).
+    let marker_positions = |output: &FullOutput| warp_marks(output, &[MUTED, AMBER]);
     let marks = marker_positions(&output);
     let [right, mark, left] = marks.as_slice() else {
         panic!("{marks:?}")
@@ -1148,6 +1137,62 @@ fn envelope_draw_and_line_are_staged_until_release_and_cancel_on_revision_change
     );
 }
 
+/// AudioClipEditorView.cs:1397 and 1943. The chip counts in the arrangement's bars.
+#[test]
+fn a_click_picks_a_warp_marker_and_shows_where_it_plays() {
+    let session = session(json!({
+        "sample":SAMPLE, "startBeat":4, "lengthFrames":9600,
+        "warpEnabled":1, "warpMode":5, "warpBeats":4, "warpPlayStart":0.5, "warpPlayEnd":3.5,
+        "warpMarkers":[{"src":0,"beat":0},{"src":3000,"beat":1.25},{"src":9600,"beat":4}]
+    }));
+    let assets = assets(vec![[0.1, 0.2]; 9600]);
+    let song = Song::read(&session, &assets);
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let mut editor = Editor::default();
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            let selection = Selection {
+                track: song.tracks[0].id,
+                clip: Some(0),
+            };
+            editor.show(ui, &session, &song, &assets, Some(selection), 0.0)
+        })
+    };
+    let chip = |output: &FullOutput| {
+        output.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(text) => {
+                let text = text.galley.text();
+                (text.split('.').count() == 3).then(|| text.to_owned())
+            }
+            _ => None,
+        })
+    };
+    let (output, _) = draw(vec![]);
+    assert_eq!(chip(&output), None);
+    let marks = warp_marks(&output, &[MUTED]);
+    let [_, middle, last] = marks[..] else {
+        panic!("{marks:?}")
+    };
+    let empty = middle.lerp(last, 0.3);
+    for (at, position, picked) in [
+        (middle, Some("2.1.4"), 1),
+        (last.lerp(middle, 0.005), Some("2.4.3"), 1),
+        (empty, None, 0),
+    ] {
+        for events in [
+            vec![Event::PointerMoved(at), button(at, true)],
+            vec![button(at, false)],
+        ] {
+            assert_eq!(draw(events).1, [], "{position:?}");
+        }
+        // The mark keeps its colour after the pointer has left it.
+        let (output, _) = draw(vec![Event::PointerMoved(empty)]);
+        assert_eq!(chip(&output).as_deref(), position);
+        assert_eq!(warp_marks(&output, &[AMBER]).len(), picked);
+    }
+}
+
 #[test]
 fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
     let session = session(json!({
@@ -1177,17 +1222,7 @@ fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
         })
     };
     let (output, _) = draw(vec![]);
-    let marks = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match shape.shape {
-            Shape::LineSegment {
-                points: [a, b],
-                stroke,
-            } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let marks = warp_marks(&output, &[MUTED]);
     let [left, one, two, right] = marks.as_slice() else {
         panic!("{marks:?}")
     };
@@ -1374,6 +1409,37 @@ impl EnvelopeView {
         commands.extend(edits);
         (output, commands)
     }
+}
+
+/// The warp markers on screen, at the middle of the wave. AudioClipEditorView.cs:1897 keeps a
+/// triangle five points inside the view, so one that touches the edge stands on the edge.
+pub(crate) fn warp_marks(output: &FullOutput, inks: &[Color32]) -> Vec<Pos2> {
+    let rect = wave_rect(output);
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Path(path) if path.closed && inks.iter().any(|ink| path.fill == color(*ink)) => {
+                match path.points[..] {
+                    [a, b, tip] if a.y == b.y && b.x - a.x == 10.0 && tip.y - a.y == 8.0 => {
+                        Some(tip.x)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .map(|x| {
+            let x = if x - rect.left() <= 5.0 {
+                rect.left()
+            } else if rect.right() - x <= 5.0 {
+                rect.right()
+            } else {
+                x
+            };
+            pos2(x, rect.center().y)
+        })
+        .collect()
 }
 
 fn wave_rect(output: &FullOutput) -> Rect {
@@ -2581,7 +2647,8 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         assert!(commands.is_empty());
         assert!(has_line(&output, color(INK), 0.13));
         if warp {
-            assert!(has_line(&output, color(MUTED), 0.43));
+            let marks = warp_marks(&output, &[MUTED]);
+            assert!(marks.iter().any(|mark| (mark.x - at(0.43).x).abs() < 0.6));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
         assert!(has_line(&output, color(AMBER), 0.0));

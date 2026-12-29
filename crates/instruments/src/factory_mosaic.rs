@@ -233,112 +233,121 @@ impl FactoryMosaicPreset {
     /// The program uses the same sample order as its bundleSample references.
     /// Init returns no replacement program so the owner can reset controls in place.
     pub fn program(&self) -> Option<FactoryMosaicProgram> {
-        let source = &SOURCES[self.source?];
-        let roots: Vec<_> = (source.roots.0..=source.roots.1)
-            .step_by(source.roots.2)
-            .collect();
-        let mut seed = source.id.bytes().fold(2_166_136_261u32, |seed, byte| {
-            (seed ^ u32::from(byte)).wrapping_mul(16_777_619)
-        });
-        let mut samples = Vec::new();
-        for &root in &roots {
-            for (layer, token) in source.layers.iter().enumerate() {
-                for rr in 1..=source.rr {
-                    let mut file_name = format!("{}_{}_{}", source.id, note_token(root), token);
-                    if source.rr > 1 {
-                        write!(file_name, "_rr{rr}").unwrap();
-                    }
-                    file_name.push_str(".wav");
-                    samples.push(FactoryMosaicSample {
-                        file_name,
-                        recipe: source.recipe,
-                        root,
-                        layer,
-                        rr,
-                        release: false,
-                        seed,
-                    });
-                    render::advance(&mut seed, source.recipe, root, rr, false);
+        Some(source_program(&SOURCES[self.source?], self.name))
+    }
+}
+
+/// The program of a factory multisample by its ID in MosaicSources.cs.
+pub fn factory_mosaic_source(id: &str, name: &str) -> Option<FactoryMosaicProgram> {
+    let source = SOURCES.iter().find(|source| source.id == id)?;
+    Some(source_program(source, name))
+}
+
+fn source_program(source: &Source, name: &str) -> FactoryMosaicProgram {
+    let roots: Vec<_> = (source.roots.0..=source.roots.1)
+        .step_by(source.roots.2)
+        .collect();
+    let mut seed = source.id.bytes().fold(2_166_136_261u32, |seed, byte| {
+        (seed ^ u32::from(byte)).wrapping_mul(16_777_619)
+    });
+    let mut samples = Vec::new();
+    for &root in &roots {
+        for (layer, token) in source.layers.iter().enumerate() {
+            for rr in 1..=source.rr {
+                let mut file_name = format!("{}_{}_{}", source.id, note_token(root), token);
+                if source.rr > 1 {
+                    write!(file_name, "_rr{rr}").unwrap();
                 }
-            }
-            if source.release {
+                file_name.push_str(".wav");
                 samples.push(FactoryMosaicSample {
-                    file_name: format!("{}_{}_rel.wav", source.id, note_token(root)),
+                    file_name,
                     recipe: source.recipe,
                     root,
-                    layer: 0,
-                    rr: 1,
-                    release: true,
+                    layer,
+                    rr,
+                    release: false,
                     seed,
                 });
-                render::advance(&mut seed, source.recipe, root, 1, true);
+                render::advance(&mut seed, source.recipe, root, rr, false);
             }
-        }
-        samples.sort_by_key(|sample| (sample.release, sample.layer, sample.root, sample.rr));
-        let mut text = format!(
-            "mosaic 1\nname {}\nsource factory {}\n",
-            self.name.replace(' ', "%20"),
-            source.id
-        );
-        for token in source.layers {
-            let suffix = if source.layers.len() > 1 {
-                format!("%20·%20{token}")
-            } else {
-                String::new()
-            };
-            writeln!(
-                text,
-                "group gain=0 tune=0 rr=2 seq={} name=Sustain{suffix}",
-                source.rr
-            )
-            .unwrap();
         }
         if source.release {
-            text.push_str("group gain=0 tune=0 rr=2 seq=1 name=Release\n");
+            samples.push(FactoryMosaicSample {
+                file_name: format!("{}_{}_rel.wav", source.id, note_token(root)),
+                recipe: source.recipe,
+                root,
+                layer: 0,
+                rr: 1,
+                release: true,
+                seed,
+            });
+            render::advance(&mut seed, source.recipe, root, 1, true);
         }
-        for (file, sample) in samples.iter().enumerate() {
-            writeln!(text, "file {MOSAIC_SAMPLE_PREFIX}{file}").unwrap();
-            let index = roots.binary_search(&sample.root).expect("factory root");
-            let lo = index
-                .checked_sub(1)
-                .map_or(sample.root.saturating_sub(12), |previous| {
-                    (roots[previous] + sample.root) / 2 + 1
-                });
-            let hi = roots
-                .get(index + 1)
-                .map_or((sample.root + 12).min(127), |next| (sample.root + next) / 2);
-            let (group, velocity) = if sample.release {
-                (source.layers.len(), [0, 127])
-            } else if source.layers.len() == 1 {
-                (sample.layer, [0, 127])
-            } else if sample.layer == 0 {
-                (0, [0, 63])
-            } else {
-                (1, [64, 127])
-            };
+    }
+    samples.sort_by_key(|sample| (sample.release, sample.layer, sample.root, sample.rr));
+    let mut text = format!(
+        "mosaic 1\nname {}\nsource factory {}\n",
+        crate::mosaic_escape_field(name),
+        source.id
+    );
+    for token in source.layers {
+        let suffix = if source.layers.len() > 1 {
+            format!("%20·%20{token}")
+        } else {
+            String::new()
+        };
+        writeln!(
+            text,
+            "group gain=0 tune=0 rr=2 seq={} name=Sustain{suffix}",
+            source.rr
+        )
+        .unwrap();
+    }
+    if source.release {
+        text.push_str("group gain=0 tune=0 rr=2 seq=1 name=Release\n");
+    }
+    for (file, sample) in samples.iter().enumerate() {
+        writeln!(text, "file {MOSAIC_SAMPLE_PREFIX}{file}").unwrap();
+        let index = roots.binary_search(&sample.root).expect("factory root");
+        let lo = index
+            .checked_sub(1)
+            .map_or(sample.root.saturating_sub(12), |previous| {
+                (roots[previous] + sample.root) / 2 + 1
+            });
+        let hi = roots
+            .get(index + 1)
+            .map_or((sample.root + 12).min(127), |next| (sample.root + next) / 2);
+        let (group, velocity) = if sample.release {
+            (source.layers.len(), [0, 127])
+        } else if source.layers.len() == 1 {
+            (sample.layer, [0, 127])
+        } else if sample.layer == 0 {
+            (0, [0, 63])
+        } else {
+            (1, [64, 127])
+        };
+        write!(
+            text,
+            "zone f={file} g={group} root={} klo={lo} khi={hi} vlo={} vhi={} seq={} trig={}",
+            sample.root,
+            velocity[0],
+            velocity[1],
+            sample.rr,
+            u8::from(sample.release)
+        )
+        .unwrap();
+        if let Some([start, end]) = source.loop_seconds {
             write!(
                 text,
-                "zone f={file} g={group} root={} klo={lo} khi={hi} vlo={} vhi={} seq={} trig={}",
-                sample.root,
-                velocity[0],
-                velocity[1],
-                sample.rr,
-                u8::from(sample.release)
+                " lm=1 ls={} le={} xf=0.25",
+                start * f64::from(RATE),
+                end * f64::from(RATE)
             )
             .unwrap();
-            if let Some([start, end]) = source.loop_seconds {
-                write!(
-                    text,
-                    " lm=1 ls={} le={} xf=0.25",
-                    start * f64::from(RATE),
-                    end * f64::from(RATE)
-                )
-                .unwrap();
-            }
-            text.push('\n');
         }
-        Some(FactoryMosaicProgram { text, samples })
+        text.push('\n');
     }
+    FactoryMosaicProgram { text, samples }
 }
 
 impl FactoryMosaicSample {

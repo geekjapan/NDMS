@@ -5,7 +5,9 @@
 use crate::settings::loc;
 use eframe::egui::{Align, FontSelection, TextStyle, text::LayoutJob};
 
-use super::{AMBER, Button, DANGER, GRID, LAYERS, Panel, RichText, Sense, Ui, WELL, egui, saved};
+use super::{
+    AMBER, Button, DANGER, GRID, LAYERS, Loop, Panel, RichText, Sense, Ui, WELL, egui, saved,
+};
 use crate::theme::color as themed;
 
 const ACTIONS: [&str; 4] = ["Record", "Overdub", "Play", "Stop"];
@@ -59,9 +61,9 @@ fn captions(panel: &Panel<'_>, mode: u32, count: usize, counting: bool) -> [Stri
     [record, overdub, play, stop].map(String::from)
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: bool) {
     let scope = panel.scope.get(..35);
-    let live = scope.is_some() && panel.card.value["bypassed"] != true;
+    let live = scope.is_some() && stored.kept && panel.card.value["bypassed"] != true;
     let mode = scope.map_or(0, |s| s[0] as u32);
     let count = scope.map_or(0, |s| s[3] as usize);
     let counting = scope.is_some_and(|s| s[30] > 0.0);
@@ -76,8 +78,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
             beats = (s[32] as u32).max(1);
             phase = s[2].clamp(0.0, 1.0);
         }
-    } else if let Some(reference) = panel.card.value["state"].as_str()
-        && let Some(saved_bars) = saved::bars(ui, panel, reference)
+    } else if let Some(saved) = stored.saved
+        && let Some(saved_bars) = saved::bars(ui, panel, saved)
     {
         bars = saved_bars;
         beats = panel.session.document().manifest()["transport"]["timeSigNumerator"]
@@ -178,11 +180,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         });
     }
     if !live {
-        let on_track = panel.session.audio_device_slot(panel.card.id).is_some();
-        ui.weak(if on_track {
+        ui.weak(if stored.kept {
             "Start playback with Strata enabled"
         } else {
-            "Loop recording needs Strata on the track, outside a rack"
+            "Loop recording needs Strata on a track or in a rack"
         });
     }
 }

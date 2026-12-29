@@ -983,6 +983,7 @@ impl Editor {
     ) -> bool {
         let target = clips.active.target;
         let prefs = self.clip_panel;
+        let bpm = target.song.tempo.clock_bpm(self.playhead);
         let grid = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
             * if prefs.quantize_triplet {
                 2.0 / 3.0
@@ -1006,7 +1007,7 @@ impl Editor {
                     len: source_length(open.target),
                     grid,
                     scale: self.scale,
-                    bpm: open.target.song.tempo.bpm_at(open.target.clip.start),
+                    bpm,
                     seed: 1,
                 },
             })

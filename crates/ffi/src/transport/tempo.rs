@@ -5,7 +5,6 @@
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use super::clock;
 use crate::NotaResult;
 
 pub(crate) const TARGET: i32 = 6;
@@ -65,7 +64,7 @@ pub(crate) fn reproject_audio(
         return Ok(());
     };
     let moved = |beat: f64| {
-        let beat = clock::beat_at_seconds(to, clock::seconds_at(from, beat));
+        let beat = to.beat_at_seconds(from.seconds_at(beat));
         beat.is_finite()
             .then(|| json!(beat))
             .ok_or(NotaResult::InvalidArg)
@@ -87,12 +86,10 @@ pub(crate) fn reproject_audio(
                 .as_bool()
                 .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
             let time = clip["retainedTiming"]["startSeconds"].as_f64().or_else(|| {
-                (!warped).then(|| {
-                    clock::seconds_at(from, clip["startBeat"].as_f64().unwrap_or_default())
-                })
+                (!warped).then(|| from.seconds_at(clip["startBeat"].as_f64().unwrap_or_default()))
             });
             if let Some(time) = time {
-                let beat = clock::beat_at_seconds(to, time);
+                let beat = to.beat_at_seconds(time);
                 if !beat.is_finite() {
                     return Err(NotaResult::InvalidArg);
                 }

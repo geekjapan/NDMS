@@ -3,6 +3,7 @@
 // Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
 mod cache;
+mod files;
 mod load;
 mod relink;
 
@@ -19,6 +20,9 @@ use serde_json::Value;
 use crate::InstrumentError;
 
 use super::{MosaicAddress, MosaicLoader, MosaicProgress, soundfont::SoundFont};
+pub use files::{
+    MosaicFile, MosaicFontRange, MosaicSoundFont, map_mosaic_files, mosaic_escape_field,
+};
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
