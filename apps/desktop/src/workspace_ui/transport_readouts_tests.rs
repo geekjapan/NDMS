@@ -692,3 +692,116 @@ fn f0075_cancelled_recording_has_no_effect_and_stopped_entry_is_manual() {
     assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 150.0);
     assert!(!ui.session().tempo_automated());
 }
+
+#[test]
+fn f1022_record_off_stops_writes_until_explicit_resume() {
+    use egui::accesskit::Toggled;
+    use ndms_session::Command;
+
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![]);
+    let selected = ui.click(bounds(node(&initial, TEMPO_ARM).1).center());
+    let record = bounds(node(&selected, "Record").1).center();
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 1.0;
+    ui.click(record);
+    let pan = |pan| Action::ControllerCommands(vec![Command::SetMasterPan { pan }]);
+    ui.app.dispatch(pan(0.25), &ui.ctx);
+    ui.app.playback.beat = 2.0;
+    let off = ui.click(record);
+    let lane = ui.session().document().manifest()["master"]["automation"].clone();
+    assert_eq!(lane[0]["points"][2], json!({"beat":2.0,"value":0.25}));
+    assert_eq!(node(&off, "Record").1.toggled(), Some(Toggled::False));
+    assert_eq!(node(&off, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+
+    ui.app.playback.beat = 3.0;
+    ui.app.dispatch(pan(-0.5), &ui.ctx);
+    ui.app.playback.beat = 4.0;
+    ui.app.dispatch(Action::Seek(5.0), &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["master"]["automation"],
+        lane
+    );
+    assert!(ui.app.playback.playing);
+    let paused = ui.frame(vec![]);
+    ui.click(bounds(node(&paused, "Resume").1).center());
+    let before = ui.session().document().manifest().clone();
+    ui.app.dispatch(pan(0.75), &ui.ctx);
+    ui.app.playback.beat = 6.0;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    let after = ui.session().document().manifest().clone();
+    assert_eq!(
+        after["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&json!({"beat":6.0,"value":0.75}))
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &after);
+    let saved = tempfile::tempdir().unwrap();
+    let path = saved.path().join("pass.nota");
+    crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+    let mut reopened = Harness::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        reopened.session().document().manifest()["master"]["automation"],
+        after["master"]["automation"]
+    );
+    let initial = reopened.frame(vec![]);
+    for label in ["Record", TEMPO_ARM] {
+        assert_eq!(node(&initial, label).1.toggled(), Some(Toggled::False));
+    }
+}
+
+#[test]
+fn f1022_explicit_recording_does_not_restart_after_transport_interruption() {
+    use ndms_session::Command;
+
+    for stop in ["stop", "pause", "play-stop", "mcp", "output"] {
+        let mut ui = Harness::new(ProjectDocument::new());
+        ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 1.0;
+        ui.app.dispatch(
+            Action::ControllerCommands(vec![Command::SetMasterPan { pan: 0.25 }]),
+            &ui.ctx,
+        );
+        ui.app.playback.beat = 2.0;
+        match stop {
+            "stop" => ui.app.dispatch(Action::Stop, &ui.ctx),
+            "pause" => ui.app.dispatch(Action::PlayPause, &ui.ctx),
+            "play-stop" => ui.app.dispatch(Action::PlayStop, &ui.ctx),
+            "mcp" => {
+                ui.app.mcp.port = 0;
+                ui.app.mcp.allow_transport = true;
+                ui.app.dispatch(Action::StartMcp, &ui.ctx);
+                let reply =
+                    crate::mcp_host::test_call(&mut ui.app, &ui.ctx, "stop", json!({}), |_| {});
+                ui.app.stop_mcp();
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+            }
+            _ => {
+                ui.app.playback.playing = false;
+                ui.app.finish_revoked_output(&ui.ctx, "Output revoked");
+            }
+        }
+        let lanes = ui.session().document().manifest()["master"]["automation"].clone();
+        assert_eq!(
+            lanes[0]["points"][2],
+            json!({"beat":2.0,"value":0.25}),
+            "{stop}"
+        );
+        assert!(!ui.app.playback.playing);
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 5.0;
+        ui.drag(BPM, vec2(0.0, -40.0), 140.0);
+        assert_eq!(
+            ui.session().document().manifest()["master"]["automation"],
+            lanes,
+            "{stop}"
+        );
+        assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 140.0);
+    }
+}
