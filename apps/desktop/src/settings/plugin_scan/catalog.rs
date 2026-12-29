@@ -247,17 +247,27 @@ impl View {
     }
 
     pub(super) fn show(&self, ui: &mut eframe::egui::Ui, store: &Store, language: super::Language) {
-        if self.pending.is_some() {
-            ui.weak(language.text("Checking previous plug-in scans…"));
-        }
-        if self.history.incomplete {
-            ui.weak(language.text("Some previous plug-in scans could not be verified."));
-        }
-        if store.log_failed.load(Ordering::Acquire) {
-            ui.weak(language.text("The scan log could not be saved."));
-        }
-        if store.write_failed.load(Ordering::Acquire) {
-            ui.weak(language.text("Some plug-in scan results could not be saved."));
+        for (shown, line) in [
+            (self.pending.is_some(), "Checking previous plug-in scans…"),
+            (
+                self.history.incomplete,
+                "Some previous plug-in scans could not be verified.",
+            ),
+            (
+                store.log_failed.load(Ordering::Acquire),
+                "The scan log could not be saved.",
+            ),
+            (
+                store.write_failed.load(Ordering::Acquire),
+                "Some plug-in scan results could not be saved.",
+            ),
+        ] {
+            if shown {
+                ui.weak(language.text(line));
+            } else {
+                // The check ends on its own. The buttons below keep their ids, so a click counts.
+                ui.skip_ahead_auto_ids(1);
+            }
         }
     }
 

@@ -445,6 +445,36 @@ fn f1748_a_replaced_file_is_not_listed_until_it_is_approved_again() {
     studio.wait("the second version", |studio| studio.shows("Suite Hall"));
 }
 
+/// The check of earlier scans ends on its own. A click made at that moment must reach the button.
+#[test]
+fn f1748_the_settings_buttons_keep_their_identity_when_the_check_ends() {
+    const CHECKING: &str = "Checking previous plug-in scans…";
+    let root = tempfile::tempdir().unwrap();
+    let source = vst3(&root.path().join("vst3"));
+    let mut studio = Studio::open(root.path());
+    studio.record(&staged(BinaryFormat::Vst3, &source), true, &suite());
+    studio.app.settings.open_plugins();
+    let checking = studio.frame(Vec::new());
+    assert!(labels(&checking).contains(CHECKING));
+    studio.wait("the end of the check", |studio| {
+        !labels(&studio.frame(Vec::new())).contains(CHECKING)
+    });
+    let checked = studio.frame(Vec::new());
+    for button in [
+        "Add folder…",
+        "Restore scan defaults",
+        "Find plug-in candidates",
+        "Search saved folders and rescan approved plug-ins",
+    ] {
+        let id = |output| control(output, button, accesskit::Action::Click).unwrap();
+        assert_eq!(id(&checking), id(&checked), "{button}");
+    }
+    studio.frame(vec![click(&checking, "Find plug-in candidates")]);
+    studio.wait("the found file", |studio| {
+        labels(&studio.frame(Vec::new())).contains("VST3 1")
+    });
+}
+
 #[test]
 fn f1748_checking_earlier_scans_adds_no_text_to_the_browser() {
     let quiet = tempfile::tempdir().unwrap();
