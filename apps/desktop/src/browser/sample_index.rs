@@ -156,10 +156,19 @@ fn readers() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 4))
 }
 
-/// Playback and the window go first (BackgroundIo.cs). Other systems keep the usual priority.
+/// Playback and the window go first (BackgroundIo.cs, SampleLibraryIndex.cs 151). On Linux the
+/// disk priority follows this one. macOS keeps the usual priority, as .NET does there.
 fn yield_to_playback() {
     #[cfg(target_os = "linux")]
     let _ = rustix::process::setpriority_process(None, 19);
+    #[cfg(windows)]
+    // SAFETY: the pseudo handle of the calling thread is always valid.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 enum Update {
