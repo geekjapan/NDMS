@@ -3,6 +3,7 @@
 
 mod handshake;
 mod pages;
+pub(crate) use pages::editor::menu as page_menu;
 pub(super) mod song;
 pub(super) use song::controller_menu;
 
@@ -118,6 +119,7 @@ pub(super) struct Controller {
     song: song::Song,
     pages: pages::Store,
     page_focus: Option<pages::Focus>,
+    page_editor: Option<pages::editor::Editor>,
     selected_track: Option<TrackId>,
     song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,

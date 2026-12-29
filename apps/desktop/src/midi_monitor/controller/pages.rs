@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use surface::DeviceKnob;
 
+pub(crate) mod editor;
 mod storage;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -27,7 +28,7 @@ pub(super) struct Layout {
     project: Layouts,
 }
 
-/// The device under the knobs. A plug-in has no type key and shows its parameters in order.
+/// The device under the knobs.
 #[derive(PartialEq)]
 pub(super) struct Focus {
     device: DeviceId,
@@ -37,11 +38,9 @@ pub(super) struct Focus {
 impl Focus {
     fn of(session: &ProjectSession, knobs: &[DeviceKnob]) -> Option<Self> {
         let device = knobs.first()?.device()?;
-        let known = session.song_midi_device(device);
-        let key = known.and_then(|(_, kind, code)| type_key(kind, code));
         Some(Self {
             device,
-            key: key.unwrap_or_default(),
+            key: device_key(session, device).unwrap_or_default(),
         })
     }
 }
@@ -101,6 +100,15 @@ fn type_key(kind: DeviceKind, code: i32) -> Option<String> {
     })
 }
 
+/// The type whose pages a device shows.
+fn device_key(session: &ProjectSession, device: DeviceId) -> Option<String> {
+    if let Some((_, kind, code)) = session.song_midi_device(device) {
+        return type_key(kind, code);
+    }
+    let plugin = session.plugin_id(device).ok()??;
+    Some(format!("{PLUGIN}{plugin}"))
+}
+
 /// Nota's pages for each built-in device, with the controls to play first on the first page.
 static SHIPPED: LazyLock<Layouts> = LazyLock::new(|| {
     let source = include_str!("../../connections/remote/device_pages.json");
@@ -117,7 +125,9 @@ static SHIPPED: LazyLock<Layouts> = LazyLock::new(|| {
 });
 
 const INSTRUMENT: &str = "builtin:inst:";
-/// An instrument's displayed names can repeat and change with its settings. Its ids do not.
+const PLUGIN: &str = "plugin:";
+/// The displayed names of an instrument or a plug-in can repeat and change with its settings.
+/// Its ids do not.
 const ID: &str = "id:";
 /// A rack's macro by its number, whatever the musician calls it.
 const MACRO: &str = "macro:";
@@ -135,6 +145,9 @@ fn reference(key: &str, index: usize, name: &str) -> String {
     if key.starts_with("rack:") {
         return format!("{MACRO}{}", index + 1);
     }
+    if key.starts_with(PLUGIN) {
+        return format!("{ID}{index}");
+    }
     ids(key)
         .get(index)
         .map_or_else(|| name.to_owned(), |entry| format!("{ID}{}", entry.id))
@@ -147,7 +160,11 @@ fn find<'a>(
     mut params: impl Iterator<Item = (usize, &'a str)>,
 ) -> Option<usize> {
     let index = if let Some(id) = reference.strip_prefix(ID) {
-        Some(ids(key).iter().position(|entry| entry.id == id)?)
+        Some(if key.starts_with(PLUGIN) {
+            id.parse().ok()?
+        } else {
+            ids(key).iter().position(|entry| entry.id == id)?
+        })
     } else if let Some(number) = reference.strip_prefix(MACRO) {
         Some(number.parse::<usize>().ok()?.checked_sub(1)?)
     } else {
@@ -168,6 +185,22 @@ impl Layout {
 
     fn get(&self, key: &str) -> Option<&Vec<Page>> {
         self.edited(key).or_else(|| SHIPPED.get(key))
+    }
+
+    /// The pages to edit. A type without pages of its own follows its parameter order.
+    fn pages(&self, key: &str, params: &[(usize, String)]) -> Vec<Page> {
+        self.get(key).cloned().unwrap_or_else(|| {
+            params
+                .chunks(8)
+                .map(|chunk| Page {
+                    name: None,
+                    params: chunk
+                        .iter()
+                        .map(|(index, name)| Some(reference(key, *index, name)))
+                        .collect(),
+                })
+                .collect()
+        })
     }
 
     fn apply(&mut self, edit: Edit) {
@@ -191,7 +224,11 @@ impl Controller {
 
     /// Every controller walks the pages that the main one reads and saves.
     pub(in crate::midi_monitor) fn share_pages(&mut self, main: &Self) {
-        self.pages.layout = main.pages.layout.clone();
+        if !Arc::ptr_eq(&self.pages.layout, &main.pages.layout) {
+            self.pages.layout = main.pages.layout.clone();
+            self.profile.reset_pickup();
+            self.profile.clear_decoder();
+        }
     }
 
     /// Follow the device under the knobs. Another device starts on its first page.
@@ -337,19 +374,7 @@ impl Parameter {
         if repeated && ids(&key).is_empty() {
             return None;
         }
-        // A type without pages of its own follows the card's control order.
-        let pages = layout.get(&key).cloned().unwrap_or_else(|| {
-            params
-                .chunks(8)
-                .map(|chunk| Page {
-                    name: None,
-                    params: chunk
-                        .iter()
-                        .map(|(index, name)| Some(reference(&key, *index, name)))
-                        .collect(),
-                })
-                .collect()
-        });
+        let pages = layout.pages(&key, &params);
         let current = focus.filter(|(id, _)| *id == device);
         let page = current.map_or(0, |(_, page)| page.min(pages.len() - 1));
         Some(Self {
@@ -540,6 +565,58 @@ mod tests {
         assert_eq!(session.rack_state(rack).unwrap(), before);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.rack_state(rack).unwrap(), after);
+    }
+
+    #[test]
+    fn f1055_a_plugin_keeps_pages_by_parameter_id_and_a_missing_one_stays_until_replaced() {
+        let plugin = ndms_plugins::PluginId::Vst3([42; 16]);
+        let manifest = json!({"formatVersion":39, "tracks":[{"type":1, "name":"One",
+            "devices":[{"pluginId":plugin, "builtinKind":-1}]}]});
+        let document = ndms_project::ProjectDocument::new();
+        let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let device = hosted::Device {
+            generation: session.stamp().generation,
+            track,
+            id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+            plugin,
+        };
+        // Two parameters share a name, and the plug-in chose ids that are not positions.
+        let named = [("Level", 700), ("Mix", 30), ("Level", 0xf000_0013)];
+        let knobs = named.map(|(name, parameter)| DeviceKnob::Hosted {
+            address: hosted::Address { device, parameter },
+            name: name.into(),
+            value: 0.5,
+        });
+        let mut c = Controller::default();
+        let opened = |c: &Controller| {
+            let request = editor::Request::new("Plug-in".into(), knobs.to_vec());
+            editor::Editor::open(&request, &session, &c.pages.layout).unwrap()
+        };
+        let mut edit = opened(&c);
+        assert_eq!(edit.names(0), ["Level", "Mix", "Level"]);
+        edit.bind(0, 0, Some("id:4026531859"));
+        edit.bind(0, 1, Some("id:99"));
+        edit.bind(0, 2, None);
+        c.apply_page(edit.save());
+
+        assert_eq!(opened(&c).names(0), ["Level", "id:99"]);
+        let page = c.page_at(&session, &knobs);
+        assert_eq!(page.type_key, format!("plugin:{plugin}"));
+        let last = named[2].1;
+        assert!(
+            matches!(&*page.knobs, [DeviceKnob::Hosted { address, .. }, DeviceKnob::Empty]
+                if address.parameter == last)
+        );
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Song.nota");
+        let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+        let saved = ProjectSession::new(saved);
+        c.pages.project_saved(&saved).unwrap();
+        let mut other = Controller::default();
+        other.pages.open(Some(&saved));
+        assert_eq!(opened(&other).names(0), ["Level", "id:99"]);
     }
 
     #[test]

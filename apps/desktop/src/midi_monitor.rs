@@ -46,6 +46,8 @@ mod remote_focus;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) use controller::page_menu;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -710,6 +712,16 @@ impl Monitor {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn finish_profile_ui(&mut self, ctx: &Context) {
         self.controller.finish_profile_ui(ctx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn show_page_editor(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        language: &crate::settings::Translation,
+    ) {
+        self.controller.show_page_editor(ctx, session, language);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

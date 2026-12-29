@@ -517,7 +517,8 @@ impl DeviceKnob {
             Self::Local { index, name, .. } | Self::Macro { index, name, .. } => {
                 Some((*index, name))
             }
-            _ => None,
+            Self::Hosted { address, name, .. } => Some((address.parameter as usize, name)),
+            Self::Empty => None,
         }
     }
 

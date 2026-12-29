@@ -927,6 +927,23 @@ impl Language {
             "Show device" => "デバイスを表示",
             "Device" => "デバイス",
             "Volume" => "音量",
+            "Edit controller pages…" => "コントローラーのページを編集…",
+            "Controller pages" => "コントローラーのページ",
+            "Pages apply to every device of this type, in every project." => {
+                "ページはこの種類のすべてのデバイスに、すべてのプロジェクトで適用されます。"
+            }
+            "The pages in this project could not be read, so they cannot be changed." => {
+                "このプロジェクトのページを読み込めないため、変更できません。"
+            }
+            "Page" => "ページ",
+            "Page name" => "ページ名",
+            "Add page" => "ページを追加",
+            "Remove page" => "ページを削除",
+            "Move page up" => "ページを上へ",
+            "Move page down" => "ページを下へ",
+            "Reset pages" => "ページを初期状態に戻す",
+            "Knob" => "つまみ",
+            "Empty" => "なし",
             "Click to change what the controller knobs move." => {
                 "クリックしてコントローラーのつまみの対象を変更します。"
             }

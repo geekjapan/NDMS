@@ -1349,6 +1349,7 @@ impl DeviceEditor {
                         documentation::Page::Device(card.stage, builtin).open(ui.ctx());
                         ui.close();
                     }
+                    editor.controller_pages_item(ui, chain.session, card, chain.language);
                     if can_compare {
                         let instrument = editor
                             .instrument_values

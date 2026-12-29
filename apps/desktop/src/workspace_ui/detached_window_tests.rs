@@ -11,6 +11,7 @@ use super::*;
 
 mod clip_scope;
 mod controller_focus;
+mod controller_pages;
 mod device_chain;
 mod modular;
 mod worn_paint;

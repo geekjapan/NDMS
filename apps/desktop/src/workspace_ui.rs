@@ -3059,6 +3059,9 @@ impl Desktop {
 
     fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_monitor
+            .show_page_editor(ctx, session, &self.settings.preview().translation());
         if self.remote_visible {
             egui::Window::new("Remote Control")
                 .open(&mut self.remote_visible)
