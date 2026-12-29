@@ -225,7 +225,7 @@ pub fn move_file(source: &Path, destination: &Path, replace: bool) -> io::Result
 /// Opens an absolute local file and retains the directory for relative dependencies.
 pub fn open_source(path: &Path) -> io::Result<(File, File)> {
     let parent = path.parent().ok_or_else(invalid)?;
-    let (_, mut root, parts) = open_drive(parent)?;
+    let (_, mut root, parts) = open_drive(parent, FILE_SHARE_READ)?;
     for part in parts {
         let Component::Normal(name) = part else {
             return Err(invalid());
