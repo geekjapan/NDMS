@@ -404,3 +404,19 @@ fn fold_in_a_mixed_edit_stays_set_when_the_content_edit_is_undone() {
     );
     assert_eq!(session.document().manifest()["tracks"][0]["name"], "Edited");
 }
+
+#[test]
+fn the_master_takes_a_name_and_gives_it_back_on_undo() {
+    let mut session = ProjectSession::new(project(json!([{"type":0,"name":"Vocals"}])));
+    let before = session.document().manifest().clone();
+    let rename = Command::RenameTrack {
+        track: ndms_session::TrackId::MASTER,
+        name: "Mixdown".into(),
+    };
+    session.apply(session.stamp(), &[rename]).unwrap();
+    let after = session.document().manifest();
+    assert_eq!(after["master"]["name"], "Mixdown");
+    assert_eq!(after["tracks"], before["tracks"]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}

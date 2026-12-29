@@ -360,7 +360,11 @@ impl<'a> Candidate<'a> {
             }
             RenameTrack { track, name } => {
                 validate_name(name)?;
-                object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                if *track == TrackId::MASTER {
+                    self.manifest["master"]["name"] = json!(name);
+                } else {
+                    object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+                }
             }
             ResetTrackName { track } => {
                 let row = object(self.track_mut(*track)?, "track")?;

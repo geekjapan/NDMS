@@ -4646,10 +4646,15 @@ impl Desktop {
                             .selection
                             .map(|selection| selection.track)
                     })
-                    && workspace.session.track_index(id).is_some()
-                    && let Some(track) = workspace.song.track(id)
+                    && let Some(value) = if id == TrackId::MASTER {
+                        devices_editor::device_owner(&workspace.session, id).map(|(_, name)| name)
+                    } else {
+                        let track = workspace.song.track(id);
+                        track
+                            .filter(|_| workspace.session.track_index(id).is_some())
+                            .map(|track| track.title.clone())
+                    }
                 {
-                    let value = track.title.clone();
                     if target.is_some() {
                         self.dispatch(Action::SelectTrack(id), ctx);
                     }

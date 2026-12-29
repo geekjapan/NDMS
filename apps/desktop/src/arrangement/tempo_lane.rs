@@ -265,11 +265,20 @@ impl Arrangement {
                     ui.set_clip_rect(ui.clip_rect().intersect(header));
                     let selected = ui
                         .horizontal(|ui| {
-                            let master = ui.selectable_label(self.master_selected, "Master");
+                            let kind = language.text("Master");
+                            let name = crate::devices_editor::master_name(&manifest["master"]);
+                            let title = name.unwrap_or("Master");
+                            let label = egui::Button::selectable(self.master_selected, title);
+                            let master = ui.add(label.truncate());
                             master.context_menu(|ui| {
-                                let name = language.text("Master");
-                                crate::theme::menu::header(ui, name, None, name);
+                                menu::header(ui, name.unwrap_or(kind), None, kind);
                                 self.track_height_presets(ui, None, language);
+                                ui.separator();
+                                let rename = language.text("Rename track…");
+                                if menu::item(ui, menu::Glyph::Edit, rename, true, "") {
+                                    let rename = add_track::TrackNavigation::Rename;
+                                    output.track_navigation = Some((TrackId::MASTER, rename));
+                                }
                             });
                             let selected = master.clicked();
                             let (_, toggle) = ui.allocate_space(vec2(21., 20.));

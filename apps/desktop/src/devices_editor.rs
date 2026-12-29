@@ -2435,11 +2435,18 @@ fn keep_palette_focus(ui: &Ui, title: &egui::Response) {
 pub(crate) fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
     let manifest = session.document().manifest();
     if track == TrackId::MASTER {
-        return Some((&manifest["master"], "Master".into()));
+        let master = &manifest["master"];
+        return Some((master, master_name(master).unwrap_or("Master").into()));
     }
     let index = session.track_index(track)?;
     let node = manifest["tracks"].get(index)?;
     Some((node, track_name(node, index)))
+}
+
+/// The name the project gives its Master, when it has one of its own.
+pub(crate) fn master_name(master: &Value) -> Option<&str> {
+    let name = master["name"].as_str();
+    name.filter(|name| !name.trim().is_empty())
 }
 
 fn track_name(track: &Value, index: usize) -> String {

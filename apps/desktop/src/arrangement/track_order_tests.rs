@@ -1075,3 +1075,34 @@ fn f1933_the_arrangement_master_menu_opens_with_its_name() {
             if text.galley.text() == "Track height" && text.pos.y > header.bottom()
     )));
 }
+
+#[test]
+fn f1933_the_master_can_be_renamed_from_its_menu() {
+    let mut ui = project(json!([{"type":0,"name":"Vocals"}]));
+    let before = manifest(&ui).clone();
+    let initial = ui.frame(vec![]);
+    right_click(&mut ui, row(&initial, "Master").center());
+    let menu = ui.frame(vec![]);
+    let rename = bounds(control(&menu, "Rename track…").1).center();
+    click(&mut ui, rename, Modifiers::NONE);
+    ui.frame(vec![]);
+    ui.frame_with_modifiers(vec![key(egui::Key::A, command(), false)], command());
+    ui.frame(vec![Event::Text("Mixdown".into())]);
+    track_key(&mut ui, egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(manifest(&ui)["master"]["name"], "Mixdown");
+    assert_eq!(manifest(&ui)["tracks"], before["tracks"]);
+
+    let named = ui.frame(vec![]);
+    right_click(&mut ui, row(&named, "Mixdown").center());
+    let menu = ui.frame(vec![]);
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    let header = Some("Mixdown · Master");
+    assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+
+    let session = &ui.workspace().session;
+    let (_, title) = crate::devices_editor::device_owner(session, TrackId::MASTER).unwrap();
+    assert_eq!(title, "Mixdown");
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+}
