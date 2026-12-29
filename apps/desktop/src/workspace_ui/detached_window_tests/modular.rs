@@ -255,10 +255,22 @@ fn f0157_modular_and_scope_ignore_ime_focus_loss_minimize_and_settings() {
 fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     use std::time::{Duration, Instant};
     let mut ui = DesktopWindows::new();
-    let doc = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    for (name, mute) in [("Wet", false), ("Silent", true)] {
+        rack.chains.push(ndms_racks::Chain {
+            name: name.to_owned(),
+            mute,
+            ..Default::default()
+        });
+    }
+    let (doc, path) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let doc = doc.with_manifest(serde_json::json!({
         "formatVersion":39, "bpm":120.0, "tracks":[
             {"name":"Source","type":1,"instrument":{"kind":0,"name":"Voice"},
              "midiClips":[{"startBeat":0,"lengthBeats":8,"notes":[{"pitch":60,"velocity":0.9,"start":1,"length":4}]}],
+             "devices":[{"name":"Split","builtinKind":5,"state":path}],
              "sends":[0.25,0,0,0]},
             {"name":"Sink","type":1,"instrument":{"kind":0,"name":"Receiver"},"midiFromTracks":[0],
              "devices":[{"builtinKind":1,"name":"Compressor","sidechainSource":0}]},
@@ -271,25 +283,30 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     ui.click(ROOT, "Routing graph");
     ui.click(ROOT, "Open Modular window");
     let id = *ui.children.borrow().output.keys().next().unwrap();
+    let wide_frame = |ui: &mut DesktopWindows, events| {
+        let mut input = raw(id, true, events);
+        input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1800., 1200.)));
+        ui.frame(input);
+    };
+    wide_frame(&mut ui, vec![]);
     let cables = |ui: &DesktopWindows| {
         ui.inspect(id, |out| {
-            let center = |text| {
-                let b = control(out, text).1.bounds().unwrap();
-                pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32)
-            };
             [
                 ("Source · Input · MIDI out", "Receiver · MIDI in"),
                 ("Source · Output · Main out", "Master · Audio in"),
                 ("Source · Output · Send out", "Room · Input · Audio in"),
                 ("Source · Input · MIDI out", "Voice · MIDI in"),
-                ("Voice · Audio out", "Source · Output · Audio in"),
+                ("Voice · Audio out", "Split · Audio in"),
+                ("Wet · Out · Audio out", "Split · Out · Audio in"),
+                ("Split · Out · Audio out", "Source · Output · Audio in"),
                 (
                     "Source · Output · Sidechain out",
                     "Compressor · Sidechain in",
                 ),
+                ("Silent · Out · Audio out", "Split · Out · Audio in"),
             ]
             .map(|(a, b)| {
-                let (from, to) = (center(a), center(b));
+                let (from, to) = (center(out, a), center(out, b));
                 out.shapes
                     .iter()
                     .find_map(|shape| {
@@ -321,7 +338,7 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     let mut peak = silent;
     let mut heard = false;
     loop {
-        ui.idle(id);
+        wide_frame(&mut ui, vec![]);
         assert_eq!(ui.app.playback.error, None);
         let values = cables(&ui);
         for (max, value) in peak.iter_mut().zip(values) {
@@ -335,15 +352,23 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(heard);
-    eprintln!("MIDI, Main, Send, fixed MIDI, fixed audio, Sidechain alpha {silent:?} -> {peak:?}");
-    assert!(peak.iter().zip(silent).all(|(a, b)| *a > b));
+    eprintln!(
+        "MIDI, Main, Send, fixed MIDI, fixed audio, wet chain, rack out, detector, muted chain alpha {silent:?} -> {peak:?}"
+    );
+    assert_eq!(peak.last(), silent.last());
+    assert!(
+        peak[..peak.len() - 1]
+            .iter()
+            .zip(silent)
+            .all(|(a, b)| *a > b)
+    );
     assert!(peak[1] > peak[2]);
-    ui.shortcut(id, Key::Enter, Modifiers::NONE);
+    wide_frame(&mut ui, vec![key(Key::Enter, Modifiers::NONE)]);
     while ui.app.playback.playing {
         assert!(Instant::now() < deadline);
-        ui.idle(id);
+        wide_frame(&mut ui, vec![]);
     }
-    ui.idle(id);
+    wide_frame(&mut ui, vec![]);
     assert_eq!(cables(&ui), silent);
 }
 

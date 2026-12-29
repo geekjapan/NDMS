@@ -3544,6 +3544,7 @@ impl Playback {
             && !snapshot.render_faulted
             && !snapshot.faulted
             && !self.output.as_ref()?.status().needs_reconnect
+            && (!snapshot.playing || self.playing)
             && (snapshot.playing
                 || snapshot.session_slots_active
                 || snapshot.peak.iter().any(|v| *v > 0.)))

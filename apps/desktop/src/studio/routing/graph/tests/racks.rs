@@ -245,3 +245,39 @@ fn f0317_empty_bypassed_rack_and_unreadable_state_keep_the_audio_path() {
             .any(|w| w.from.0 == output.id && w.to.0 == missing.id)
     );
 }
+
+#[test]
+fn f0317_nested_detector_uses_the_selected_instrument_part_pre_or_post_effects() {
+    let mut rack = two_chains(RackKind::Instrument);
+    for chain in &mut rack.chains {
+        chain.instrument.kind = 0;
+        chain.effects.push(Child {
+            kind: 4,
+            ..Default::default()
+        });
+    }
+    let mut audio = two_chains(RackKind::Audio);
+    audio.chains[0].effects.push(Child {
+        kind: 1,
+        ..Default::default()
+    });
+    let (doc, path) = fixture(&rack)
+        .with_plugin_state(&audio.encode().unwrap())
+        .unwrap();
+    for tap in [true, false] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type":0,"name":"Bus","devices":[{"builtinKind":5,"state":path}],
+            "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":0,"part":1,"tapPre":tap}]
+        }));
+        let session = ProjectSession::new(doc.clone().with_manifest(manifest).unwrap());
+        let edges = routes(&session);
+        let target = "1/0/0/1/0";
+        assert_eq!(edges.contains(&("0/-1/1/0/-1".into(), target.into())), tap);
+        assert_eq!(
+            edges.contains(&("0/-1/1/3/-1:out".into(), target.into())),
+            !tap
+        );
+        assert!(!edges.contains(&("0/-1/-1/5/-1".into(), target.into())));
+    }
+}
