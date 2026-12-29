@@ -93,6 +93,18 @@ impl Insert {
         }
     }
 
+    fn has_meters(&self) -> bool {
+        matches!(self, Self::Leaf(_) | Self::Rack(_))
+    }
+
+    fn is_settled(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.is_idle(),
+            Self::Rack(rack) => rack.is_settled(),
+            _ => true,
+        }
+    }
+
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
             Self::OnWorker { .. } => false,
@@ -199,7 +211,12 @@ enum Tail {
     Idle,
     Fed,
     Ringing(u64),
+    /// Silent, but the device has not gone to sleep and its meters still move.
+    Settling(u64),
 }
+
+/// Nota stops a silent strip after this time when a device never sleeps (RenderTypes.h:44).
+const MAX_SETTLE_SECONDS: f64 = 30.0;
 
 pub(crate) struct Effects {
     pub(crate) midi_keys: crate::midi_keys::MidiKeys,
@@ -657,7 +674,9 @@ impl Effects {
                     .iter()
                     .map(|insert| {
                         if insert.as_ref().is_some_and(|insert| {
-                            insert.tail_frames() != 0 || insert.latency_frames() != 0
+                            insert.has_meters()
+                                || insert.tail_frames() != 0
+                                || insert.latency_frames() != 0
                         }) {
                             Tail::Idle
                         } else {
@@ -925,6 +944,10 @@ impl Effects {
     }
 
     pub(crate) fn needs_stopped_idle_render(&self, tracks: &[crate::TrackSource]) -> bool {
+        let settling = |tail: &Tail| matches!(tail, Tail::Settling(_));
+        if self.tails.iter().flatten().any(settling) {
+            return true;
+        }
         self.tracks
             .iter()
             .zip(tracks)
@@ -1275,19 +1298,27 @@ impl Effects {
             if effect.sounds_without_input() || frames.iter().any(|frame| *frame != [0.0; 2]) {
                 *tail = Tail::Fed;
             } else if preview {
+                let elapsed = frames.len() as u64;
                 let remaining = match *tail {
                     Tail::Fed => effect
                         .tail_frames()
                         .saturating_add(effect.latency_frames() as u64),
                     Tail::Ringing(remaining) => remaining,
-                    Tail::Untracked | Tail::Idle => 0,
+                    Tail::Untracked | Tail::Idle | Tail::Settling(_) => 0,
                 };
-                *tail = match remaining {
-                    u64::MAX => Tail::Ringing(u64::MAX),
-                    frames_left if frames_left > frames.len() as u64 => {
-                        Tail::Ringing(frames_left - frames.len() as u64)
-                    }
-                    _ => Tail::Idle,
+                let settling = match *tail {
+                    Tail::Idle => 0,
+                    Tail::Settling(remaining) => remaining.saturating_sub(elapsed),
+                    _ => (MAX_SETTLE_SECONDS * f64::from(self.clock.sample_rate)) as u64,
+                };
+                *tail = if remaining == u64::MAX {
+                    Tail::Ringing(u64::MAX)
+                } else if remaining > elapsed {
+                    Tail::Ringing(remaining - elapsed)
+                } else if settling != 0 && !effect.is_settled() {
+                    Tail::Settling(settling)
+                } else {
+                    Tail::Idle
                 };
             }
         }

@@ -215,6 +215,15 @@ impl AudioRack {
         })
     }
 
+    /// Whether every built-in effect in the rack has gone to sleep.
+    pub fn is_settled(&self) -> bool {
+        self.chains
+            .iter()
+            .filter(|chain| chain.active)
+            .flat_map(|chain| &chain.devices)
+            .all(|child| !matches!(child, AudioChild::Effect(effect) if !effect.is_idle()))
+    }
+
     fn any_effect_heard_in_silence(&self, test: fn(&Effect) -> bool) -> bool {
         let selector = if self.selector_follow {
             0.0
