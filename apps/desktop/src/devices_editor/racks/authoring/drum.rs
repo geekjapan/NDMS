@@ -471,6 +471,7 @@ fn pad_grid(
                                 response.rect,
                                 edit.stamp,
                                 target,
+                                usize::from(bank_notes(bank).end() - pitch) + 1,
                             );
                         }
                     }
