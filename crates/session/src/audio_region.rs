@@ -3,8 +3,26 @@
 // Clip edges follow Nota ea4778c2 ClipArrangementOps.cpp:614-720 (resizeAudioClip).
 
 use ndms_transport::TempoMap;
+use serde_json::Value;
 
 use crate::audio_clock::{beat_at_seconds, seconds_at};
+
+/// A tempo mapping leaves a clip on its own timing until the clip's geometry changes
+/// (retainedGeometryChanged, Track.h:142).
+pub fn end_moved_timing(original: &Value, edited: &mut Value) {
+    let moved = [
+        "startBeat",
+        "sourceOffsetFrames",
+        "lengthFrames",
+        "warpPlayStart",
+        "warpPlayEnd",
+    ]
+    .iter()
+    .any(|&key| original[key].as_f64().unwrap_or(0.) != edited[key].as_f64().unwrap_or(0.));
+    if moved && let Some(fields) = edited.as_object_mut() {
+        fields.remove("retainedTiming");
+    }
+}
 
 const MIN_BEATS: f64 = 1e-4;
 

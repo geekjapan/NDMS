@@ -399,3 +399,118 @@ fn unfaded_cuts_play_like_the_uncut_clip_and_survive_undo_and_saving() {
         }
     }
 }
+
+fn trim(session: &mut ProjectSession, start_beat: f64, length_beats: f64) -> Value {
+    let command = Command::SetArrangementClipPlacement {
+        track: session.track_id(0).unwrap(),
+        index: 0,
+        start_beat,
+        length_beats: Some(length_beats),
+    };
+    session.apply(session.stamp(), &[command]).unwrap();
+    clips(session)[0].clone()
+}
+
+fn region(clip: &Value, start: f64, offset: f64, frames: u64) {
+    near(&clip["startBeat"], start);
+    near(&clip["sourceOffsetFrames"], offset);
+    assert_eq!(clip["lengthFrames"], frames);
+}
+
+#[test]
+fn an_edge_is_measured_on_the_clock_that_plays() {
+    let quarter = json!({"startBeat":0.25});
+    let steep = json!([{"beat":0.,"value":40.,"curve":0.9_f32},
+        {"beat":3.,"value":290.,"curve":-0.8_f32}, {"beat":7.,"value":45.,"curve":0.}]);
+    for (lane, reversed, held, [start, length], offset, frames) in [
+        (ramp(), false, false, [0.9, 2.2], 20_800., 66_992),
+        (ramp(), true, false, [0.9, 2.2], 8_208., 66_992),
+        (ramp(), true, false, [0.25, 1.3], 54_554., 41_446),
+        // The held tempo leaves 1.9166 beats. The last frame starts inside the file.
+        (
+            ramp(),
+            false,
+            true,
+            [0.9, 1.916_685_069_444_4],
+            24_311.688_311_688_3,
+            71_689,
+        ),
+        (
+            ramp(),
+            true,
+            true,
+            [0.9, 1.916_658_333_333_3],
+            0.311_688_311_688_3,
+            71_688,
+        ),
+        // Table and curve differ most on a steep curve.
+        (
+            steep,
+            false,
+            false,
+            [2.31, 3.17],
+            23_080.926_416_653,
+            31_923,
+        ),
+    ] {
+        let clip = with(quarter.clone(), json!({"reversed":reversed}));
+        let (root, mut session) = project(clip, &lane);
+        if held {
+            session
+                .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm: 77. }])
+                .unwrap();
+        }
+        let before = session.document().manifest().clone();
+        let uncut = render(session.document());
+        region(&trim(&mut session, start, length), start, offset, frames);
+        assert_reproducible(&mut session, root.path(), &before, &uncut);
+    }
+}
+
+#[test]
+fn an_edge_edit_ends_the_kept_timing_as_nota_does() {
+    let kept = |extra: Value, seconds| with(with(json!({}), extra), retained(0.25, seconds));
+    let natural = [1. / 6., 13. / 6.];
+    for (reversed, [start, length], offset, frames) in [
+        (false, [0.9, 2.2], 20_800., 57_707),
+        (true, [0.9, 2.2], 17_493., 57_707),
+        (false, [0.25, 1.3], 0., 38_216),
+        (true, [0.25, 1.3], 57_784., 38_216),
+    ] {
+        let clip = kept(json!({"startBeat":0.25, "reversed":reversed}), natural);
+        let (root, mut session) = project(clip, &remapped());
+        let before = session.document().manifest().clone();
+        let uncut = render(session.document());
+        let clip = trim(&mut session, start, length);
+        region(&clip, start, offset, frames);
+        assert!(clip["retainedTiming"].is_null());
+        assert_reproducible(&mut session, root.path(), &before, &uncut);
+    }
+    for (reversed, [start, length], window) in [
+        (false, [0.9, 2.2], [0.65, 2.85]),
+        (true, [0.9, 2.2], [3.15, 5.35]),
+        (false, [0.25, 1.3], [0., 1.3]),
+        (true, [0.25, 1.3], [4.7, 6.]),
+    ] {
+        let clip = kept(
+            with(warped(), json!({"reversed":reversed})),
+            [1. / 6., 3.376_031_700_982_149_4],
+        );
+        let (_root, mut session) = project(clip, &remapped());
+        let clip = trim(&mut session, start, length);
+        near(&clip["startBeat"], start);
+        near(&clip["warpPlayStart"], window[0]);
+        near(&clip["warpPlayEnd"], window[1]);
+        assert!(clip["retainedTiming"].is_null());
+    }
+    // A loop's length is not part of the kept geometry, its start is.
+    let looped = json!({"startBeat":0.25,
+        "loop":{"begin":0.25,"end":1.75,"offset":0.5,"duration":5.}});
+    for (start, stays) in [(0.25, true), (0.9, false)] {
+        let (_root, mut session) = project(kept(looped.clone(), natural), &remapped());
+        let clip = trim(&mut session, start, 2.2);
+        near(&clip["loop"]["offset"], 0.25 + start);
+        near(&clip["loop"]["duration"], 2.2);
+        assert_eq!(clip["retainedTiming"].is_object(), stays);
+    }
+}

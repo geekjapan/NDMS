@@ -11,6 +11,7 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::audio_clock::{beat_at_seconds, lane_clock, seconds_at, split_fade_beats, whole_frames};
+use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::section_edit::shape_beats;
@@ -418,8 +419,11 @@ fn trim_audio(
     start: f64,
     length: f64,
 ) -> Result<(), SessionError> {
-    let clip = edit.clip(pos);
-    ensure_simple(clip, &["retainedTiming", "takeId"])?;
+    let original = edit.clip(pos).clone();
+    let clip = &original;
+    ensure_simple(clip, &["takeId"])?;
+    // A kept clip is seen where its timing puts it, so refuse one that cannot be read.
+    shape_beats(clip, length)?;
     let previous_start = beat(clip, "startBeat", 0.)?;
     let delta = start - previous_start;
 
@@ -477,27 +481,38 @@ fn trim_audio(
             set_number(clip, "warpPlayEnd", end, 0.)?;
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
-            let tempo = TempoMap::from_manifest(&edit.manifest)?;
-            let rate =
-                f64::from(geometry.sample_rate) * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2();
-            let from = tempo.seconds_at(start);
-            let change = (from - tempo.seconds_at(previous_start)) * rate;
-            let wanted = ((tempo.seconds_at(start + length) - from) * rate).round();
+            let clock = edit.audio_clock()?;
+            let source = AudioSource {
+                frames: geometry.frames,
+                rate: f64::from(geometry.sample_rate)
+                    * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2(),
+                reversed,
+            };
+            let wanted = ((seconds_at(&clock, start + length) - seconds_at(&clock, start))
+                * source.rate)
+                .round();
             if !wanted.is_finite() || wanted < 1. {
                 return Err(SessionError::InvalidEdit(
                     "trim must span at least one source frame",
                 ));
             }
-            // The audible head of a reversed clip is the end of its source region.
-            let offset = if reversed {
-                offset + frames as f64 - change - wanted
-            } else {
-                offset + change
-            };
-            set_source_region(edit.clip_mut(pos)?, offset, wanted as u64, geometry.frames)?;
+            let region = AudioRegion {
+                start_beat: previous_start,
+                offset,
+                frames: frames as f64,
+            }
+            .resize(&clock, &source, start, length);
+            if (region.start_beat - start).abs() > 1e-9 || region.frames < wanted {
+                return Err(SessionError::InvalidEdit(OUTSIDE_SOURCE));
+            }
+            let clip = edit.clip_mut(pos)?;
+            set_source_region(clip, region.offset, region.frames as u64, geometry.frames)?;
         }
     }
-    set_number(edit.clip_mut(pos)?, "startBeat", start, 0.)
+    let clip = edit.clip_mut(pos)?;
+    set_number(clip, "startBeat", start, 0.)?;
+    end_moved_timing(&original, clip);
+    Ok(())
 }
 
 pub(crate) fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), SessionError> {
@@ -650,6 +665,8 @@ fn ensure_source_geometry_editable(clip: &Value, preserves_adsr: bool) -> Result
     Ok(())
 }
 
+const OUTSIDE_SOURCE: &str = "source trim must stay within the audio file";
+
 pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(), SessionError> {
     if !offset.is_finite()
         || offset < 0.
@@ -657,9 +674,7 @@ pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(
         || length > i64::MAX as u64
         || offset + length as f64 > available as f64
     {
-        return Err(SessionError::InvalidEdit(
-            "source trim must stay within the audio file",
-        ));
+        return Err(SessionError::InvalidEdit(OUTSIDE_SOURCE));
     }
     Ok(())
 }
@@ -670,7 +685,7 @@ fn set_source_region(
     length: u64,
     available: u64,
 ) -> Result<(), SessionError> {
-    check_region(offset, length, available)?;
+    check_region(offset.floor(), length, available)?;
     let effective = if length == 0 {
         available - offset as u64
     } else {

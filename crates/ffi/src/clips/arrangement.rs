@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use ndms_session::{AudioRegion, AudioSource, whole_frames};
+use ndms_session::{AudioRegion, AudioSource, end_moved_timing, whole_frames};
 use serde_json::{Value, json};
 
 use crate::state::Engine;
@@ -474,23 +474,6 @@ pub(super) fn place_clip(clip: &mut Value, start: f64) {
     clip["startBeat"] = json!(start);
 }
 
-/// A tempo mapping keeps a clip's own timing until its geometry changes
-/// (retainedGeometryChanged, Track.h:142).
-fn drop_moved_timing(original: &Value, edited: &mut Value) {
-    let moved = [
-        "startBeat",
-        "sourceOffsetFrames",
-        "lengthFrames",
-        "warpPlayStart",
-        "warpPlayEnd",
-    ]
-    .iter()
-    .any(|&key| field(original, key, 0.0) != field(edited, key, 0.0));
-    if moved && let Some(fields) = edited.as_object_mut() {
-        fields.remove("retainedTiming");
-    }
-}
-
 fn move_placement(
     e: &mut Engine,
     from: i32,
@@ -797,7 +780,7 @@ pub extern "C" fn nota_clip_trim(
         if a.kind == MIDI {
             result["lengthBeats"] = json!(length);
         } else {
-            drop_moved_timing(a.get(e), &mut result);
+            end_moved_timing(a.get(e), &mut result);
         }
         e.edit_manifest(|m| {
             *a.content_mut(m)? = result;
@@ -946,7 +929,7 @@ pub extern "C" fn nota_clip_resize_audio(
             result["sourceOffsetFrames"] = json!(region.offset);
             result["lengthFrames"] = json!(region.frames as i64);
         }
-        drop_moved_timing(a.get(e), &mut result);
+        end_moved_timing(a.get(e), &mut result);
         e.edit_manifest(|m| {
             *a.content_mut(m)? = result;
             Ok(())
