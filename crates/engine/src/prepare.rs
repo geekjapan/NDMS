@@ -58,6 +58,36 @@ impl FrozenAudio {
 /// Track index, rendered PCM and the cumulative latency from the optional FRT1 footer.
 pub type FrozenPlaybackSource = (usize, Arc<Audio<f64>>, Option<usize>);
 
+/// Render-rate PCM with a known delay, or saved captures whose FRT1 footer may be absent.
+#[derive(Default)]
+pub struct FrozenPlaybackSources(pub(crate) Vec<FrozenPlaybackSource>);
+
+impl<I: IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>> From<I> for FrozenPlaybackSources {
+    fn from(prints: I) -> Self {
+        Self(
+            prints
+                .into_iter()
+                .map(|(index, audio, delay)| (index, audio, Some(delay)))
+                .collect(),
+        )
+    }
+}
+
+impl FrozenPlaybackSources {
+    /// Preserve the difference between legacy PCM and an explicit zero-frame delay.
+    pub fn from_states<'a>(
+        states: impl IntoIterator<Item = (usize, &'a Frozen)>,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> Result<Self, RenderError> {
+        states
+            .into_iter()
+            .map(|(index, state)| state.playback_source(index, tempo, rate))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
 impl Frozen {
     pub fn playback_source(
         &self,
