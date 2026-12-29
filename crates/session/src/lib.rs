@@ -671,6 +671,14 @@ impl ProjectSession {
         None
     }
 
+    /// The track that plays an active MIDI clip of the arrangement.
+    pub fn active_midi_clip_track(&self, id: ClipId) -> Option<usize> {
+        let pos = self.current.ids.clip_position(id)?;
+        let clips = &self.document().manifest()["tracks"][pos.track][pos.kind.field()];
+        (pos.kind == ClipKind::Midi && clips[pos.index]["active"].as_bool() != Some(false))
+            .then_some(pos.track)
+    }
+
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
         self.current
             .ids

@@ -143,7 +143,10 @@ impl ClipWarpMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipEnvelopeLane {
     Volume,
+    /// An audio clip only.
     Pan,
+    /// A MIDI clip only. It scales the velocity of the notes.
+    Velocity,
 }
 
 impl ClipEnvelopeLane {
@@ -151,6 +154,7 @@ impl ClipEnvelopeLane {
         match self {
             Self::Volume => "volumeEnvelope",
             Self::Pan => "panEnvelope",
+            Self::Velocity => "velocityEnvelope",
         }
     }
 }

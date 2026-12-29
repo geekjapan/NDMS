@@ -1041,7 +1041,7 @@ fn midi_sources(
         .collect()
 }
 
-fn prepare_midi_clip_volume(
+pub(crate) fn prepare_midi_clip_volume(
     track: &Value,
     tempo: &TempoMap,
     rate: f64,
