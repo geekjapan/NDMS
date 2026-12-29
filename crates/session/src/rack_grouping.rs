@@ -13,6 +13,14 @@ use ndms_racks::{
 
 use crate::{DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, edit::Candidate};
 
+mod cards;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Builtins,
+    DeviceCards,
+}
+
 impl ProjectSession {
     pub fn group_devices(
         &mut self,
@@ -27,7 +35,8 @@ impl ProjectSession {
         let preview = self.build_preview(
             stamp,
             |edit| {
-                receipt = Some(edit.group_devices(track, midi, instrument, effects)?);
+                receipt =
+                    Some(edit.group_devices(track, midi, instrument, effects, Scope::Builtins)?);
                 Ok(())
             },
             false,
@@ -48,7 +57,7 @@ impl ProjectSession {
         let preview = self.build_preview(
             stamp,
             |edit| {
-                receipt = Some(edit.ungroup_rack(track, family, index)?);
+                receipt = Some(edit.ungroup_rack(track, family, index, Scope::Builtins)?);
                 Ok(())
             },
             false,
@@ -65,19 +74,27 @@ impl Candidate<'_> {
         midi: (i32, i32),
         instrument: bool,
         effects: (i32, i32),
+        scope: Scope,
     ) -> Result<(RackKind, usize), SessionError> {
-        let owner = self.rack_owner(track)?;
+        let owner = self.rack_owner(track, scope)?;
         let plan = grouping::plan_group(&self.manifest, owner, midi, instrument, effects)?;
         let node = bus(&self.manifest, owner);
-        if crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()]
-            .iter()
-            .any(unavailable_effect)
-            || instrument && unavailable_instrument(&node["instrument"])
+        if scope == Scope::Builtins
+            && (crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()]
+                .iter()
+                .any(unavailable_effect)
+                || instrument && unavailable_instrument(&node["instrument"]))
         {
             return Err(SessionError::InvalidEdit(
                 "use the desktop to regroup hosted or Custom devices",
             ));
         }
+        let saved = match owner {
+            LinkOwner::Track(index) if scope == Scope::DeviceCards => {
+                cards::wrap(&mut self.manifest["tracks"][index], plan)?
+            }
+            _ => Value::Null,
+        };
         self.document = Cow::Owned(grouping::group_with_budget(
             &self.document,
             &mut self.manifest,
@@ -86,6 +103,15 @@ impl Candidate<'_> {
             self.grouping_budget.as_mut(),
         )?);
         if let LinkOwner::Track(track) = owner {
+            if saved.as_object().is_some_and(|map| !map.is_empty()) {
+                let field = &mut self.manifest["tracks"][track][plan.family.field()];
+                let row = if instrument {
+                    field
+                } else {
+                    &mut field[plan.index]
+                };
+                row[cards::FIELD] = saved;
+            }
             self.sync_track_sidecars()?;
             if instrument {
                 remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
@@ -130,8 +156,9 @@ impl Candidate<'_> {
         track: Option<TrackId>,
         family: Family,
         index: usize,
+        scope: Scope,
     ) -> Result<Ungrouped, SessionError> {
-        let owner = self.rack_owner(track)?;
+        let owner = self.rack_owner(track, scope)?;
         let (kind, field) = match family {
             Family::Effect => (RackKind::Audio, "devices"),
             Family::Midi => (RackKind::Midi, "midiEffects"),
@@ -164,7 +191,8 @@ impl Candidate<'_> {
             Some(budget) => budget.read(&self.document, kind, state)?,
             None => ndms_racks::read_state(&self.document, kind, state)?,
         };
-        if let [chain] = rack.chains.as_slice()
+        if scope == Scope::Builtins
+            && let [chain] = rack.chains.as_slice()
             && (chain
                 .effects
                 .iter()
@@ -175,6 +203,11 @@ impl Candidate<'_> {
                 "use the desktop to ungroup hosted or Custom devices",
             ));
         }
+        let saved = if scope == Scope::DeviceCards {
+            row[cards::FIELD].clone()
+        } else {
+            Value::Null
+        };
         let (document, result) = grouping::ungroup(
             &self.document,
             &mut self.manifest,
@@ -183,8 +216,20 @@ impl Candidate<'_> {
             index,
             &rack,
         )?;
+        if scope == Scope::DeviceCards && (result.macros_dropped || result.chain_mix_dropped) {
+            return Err(SessionError::InvalidEdit(
+                "ungrouping would discard macros or chain settings",
+            ));
+        }
         self.document = Cow::Owned(document);
         if let LinkOwner::Track(track) = owner {
+            cards::restore(
+                &mut self.manifest["tracks"][track],
+                family,
+                index,
+                &result,
+                &saved,
+            );
             self.sync_track_sidecars()?;
             if family == Family::Instrument {
                 remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
@@ -229,10 +274,18 @@ impl Candidate<'_> {
         Ok(result)
     }
 
-    fn rack_owner(&self, track: Option<TrackId>) -> Result<LinkOwner, SessionError> {
-        track.map_or(Ok(LinkOwner::Master), |id| {
-            self.track_index(id).map(LinkOwner::Track)
-        })
+    fn rack_owner(&self, track: Option<TrackId>, scope: Scope) -> Result<LinkOwner, SessionError> {
+        let Some(track) = track else {
+            return Ok(LinkOwner::Master);
+        };
+        let track = self.track_index(track)?;
+        let frozen = &self.manifest["tracks"][track]["frozenState"];
+        if scope == Scope::DeviceCards && !frozen.is_null() && frozen != "" {
+            return Err(SessionError::InvalidEdit(
+                "cannot regroup devices on a frozen track",
+            ));
+        }
+        Ok(LinkOwner::Track(track))
     }
 }
 

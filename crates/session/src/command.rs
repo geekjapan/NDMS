@@ -1331,6 +1331,17 @@ pub enum Command {
         edit: crate::RackEdit,
     },
     #[serde(skip)]
+    GroupDeviceCards {
+        track: TrackId,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+    },
+    #[serde(skip)]
+    UngroupDeviceCard {
+        rack: DeviceId,
+    },
+    #[serde(skip)]
     GroupDevices {
         track: Option<TrackId>,
         midi: (i32, i32),

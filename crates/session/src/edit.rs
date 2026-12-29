@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::command::note_moves;
 use crate::curves::overrides::ManualTarget;
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
+use crate::rack_grouping::Scope;
 use crate::{
     ClipId, ClipKind, Command, DeviceKind, ExpressionDimension, NoteId, PreparedSampleTarget,
     SessionError, TrackId, TrackKind, routing,
@@ -955,20 +956,49 @@ impl<'a> Candidate<'a> {
             EditTrackRack { track, edit } => {
                 crate::rack_edit::apply_track_rack(self, *track, edit)?;
             }
+            GroupDeviceCards {
+                track,
+                midi,
+                instrument,
+                effects,
+            } => {
+                self.group_devices(
+                    Some(*track),
+                    *midi,
+                    *instrument,
+                    *effects,
+                    Scope::DeviceCards,
+                )?;
+            }
+            UngroupDeviceCard { rack } => {
+                let pos = crate::device::position(self, *rack)?;
+                use ndms_racks::grouping::Family;
+                let family = match pos.kind {
+                    crate::DeviceKind::Audio => Family::Effect,
+                    crate::DeviceKind::Midi => Family::Midi,
+                    crate::DeviceKind::Instrument => Family::Instrument,
+                };
+                self.ungroup_rack(
+                    Some(self.ids.0[pos.track].id),
+                    family,
+                    pos.index,
+                    Scope::DeviceCards,
+                )?;
+            }
             GroupDevices {
                 track,
                 midi,
                 instrument,
                 effects,
             } => {
-                self.group_devices(*track, *midi, *instrument, *effects)?;
+                self.group_devices(*track, *midi, *instrument, *effects, Scope::Builtins)?;
             }
             UngroupRack {
                 track,
                 family,
                 index,
             } => {
-                self.ungroup_rack(*track, *family, *index)?;
+                self.ungroup_rack(*track, *family, *index, Scope::Builtins)?;
             }
             EditInsertRack {
                 track,

@@ -443,3 +443,145 @@ fn instrument_rack_keeps_internal_cc_and_nested_drum_plugin_opaque() {
     assert!(session.apply(before, &[paste(from, 0, snapshot)]).is_err());
     assert_eq!(session.stamp(), before);
 }
+
+#[test]
+fn desktop_group_roundtrips_hosted_instrument_and_bypassed_custom_through_save() {
+    use ndms_session::{RackEdit, rack_layout::GroupFamily};
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&[0, 156, 9, 0])
+        .unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":1,"midiEffects":[{"kind":4}],
+            "instrument":{"kind":-1,"pluginId":"opaque","pluginName":"Lead","bypassed":true,
+                "state":reference,"params":[0.75],"folded":true},
+            "devices":[{"builtinKind":28,"state":reference,"ndmsCustomInstance":24,"ndmsCustomProgram":"binding"},
+                {"builtinKind":4}],
+            "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":"width","points":[{"beat":0,"value":0.2}]}]
+        }]})).unwrap());
+    let track = session.track_id(0).unwrap();
+    let old = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let before = session.document().manifest().clone();
+    assert!(
+        session
+            .group_devices(session.stamp(), Some(track), (0, 1), true, (0, 1))
+            .is_err()
+    );
+    let group = Command::GroupDeviceCards {
+        track,
+        midi: (0, 1),
+        instrument: true,
+        effects: (0, 1),
+    };
+    assert!(serde_json::to_value(&group).is_err());
+    session.apply(session.stamp(), &[group]).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    assert_ne!(old, rack);
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].instrument.plugin_id, "opaque");
+    assert_eq!(
+        state.chains[0].instrument.payload.bytes(),
+        Some(&[0, 156, 9, 0][..])
+    );
+    assert!(state.chains[0].effects[0].bypassed);
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChildBypass {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        slot: 0,
+                        bypassed: false
+                    }
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .ungroup_rack(session.stamp(), Some(track), GroupFamily::Instrument, 0)
+            .is_err()
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let mut restored = reopen(&session, temp.path());
+    let track = restored.track_id(0).unwrap();
+    let rack = restored
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    restored
+        .apply(restored.stamp(), &[Command::UngroupDeviceCard { rack }])
+        .unwrap();
+    let flat = &restored.document().manifest()["tracks"][0];
+    assert_eq!(flat["instrument"], before["tracks"][0]["instrument"]);
+    assert_eq!(flat["automation"][0]["pluginParamId"], "width");
+    assert_eq!(flat["automation"][0]["deviceIndex"], -1);
+    assert_eq!(flat["devices"][0]["builtinKind"], 28);
+    assert_eq!(flat["devices"][0]["state"], reference);
+    assert!(flat["devices"][0]["ndmsCustomInstance"].is_null());
+    assert!(flat["devices"][0]["ndmsCustomProgram"].is_null());
+    assert_ne!(flat["devices"][0]["bypassed"], true);
+    assert_eq!(flat["devices"][1], before["tracks"][0]["devices"][1]);
+    restored.undo(restored.stamp()).unwrap();
+    assert_eq!(restored.rack_state(rack).unwrap(), state);
+    restored.redo(restored.stamp()).unwrap();
+    assert_eq!(
+        restored.document().manifest()["tracks"][0]["instrument"],
+        before["tracks"][0]["instrument"]
+    );
+}
+
+#[test]
+fn desktop_group_rejects_unrepresentable_or_unreadable_devices_atomically() {
+    for (row, midi, instrument, effects) in [
+        (
+            json!({"type":1,"instrument":{"kind":20}}),
+            (0, 0),
+            true,
+            (0, 0),
+        ),
+        (
+            json!({"type":1,"midiEffects":[{"kind":7}]}),
+            (0, 1),
+            false,
+            (0, 0),
+        ),
+        (
+            json!({"type":0,"devices":[{"builtinKind":5}]}),
+            (0, 0),
+            false,
+            (0, 1),
+        ),
+        (
+            json!({"type":0,"devices":[{"builtinKind":28},{"builtinKind":-1,"pluginId":"lost","state":"plugin-states/missing.bin"}]}),
+            (0, 0),
+            false,
+            (0, 2),
+        ),
+    ] {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":[row]}))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[Command::GroupDeviceCards {
+                        track,
+                        midi,
+                        instrument,
+                        effects
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
