@@ -307,7 +307,10 @@ impl McpScripts {
                 .publication
                 .host
                 .commit(session, staged, &pending.cancel)
-                .map(|outcome| outcome.result)
+                .map(|outcome| match outcome.result {
+                    serde_json::Value::Null => json!("ok"),
+                    value => value,
+                })
                 .map_err(public_script_error)
         });
         if let Some(invocation) = pending.invocation.take() {
@@ -323,18 +326,9 @@ impl ScriptPublication {
         if declaration.can == ToolAccess::Destroy {
             return Err("Scripts with destructive access cannot be published.".into());
         }
-        let description = declaration.description.trim();
-        let description = if description.is_empty() {
-            format!(
-                "Runs the approved {} project tool.",
-                declaration.name.trim()
-            )
-        } else {
-            description[..description.floor_char_boundary(1024)].to_owned()
-        };
         Ok(UserTool {
             name: declaration.mcp_name(),
-            description,
+            description: declaration.published_description(),
             input_schema: declaration.input_schema(),
             read_only: declaration.can == ToolAccess::Read,
         })

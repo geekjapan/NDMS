@@ -1766,7 +1766,13 @@ fn install_bridge<'js>(
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
         .iter()
-        .map(|(name, tool)| (name, &tool.declaration.description, tool.declaration.can))
+        .map(|(name, tool)| {
+            (
+                name,
+                tool.declaration.published_description(),
+                tool.declaration.can,
+            )
+        })
         .collect();
     let destructive: Vec<_> = DESTROY_OPERATIONS
         .iter()
@@ -2230,7 +2236,7 @@ fn install_bridge<'js>(
         if let Some(tool) = catalog.get(&name) {
             tool_state.borrow_mut().user_tools.record_use(tool);
             return ctx.json_parse(serialize(&serde_json::json!({
-                "description": tool.declaration.description,
+                "description": tool.declaration.published_description(),
                 "inputSchema": tool.declaration.input_schema(),
             }))?);
         }
@@ -2905,9 +2911,21 @@ fn strip_export(source: &str) -> std::borrow::Cow<'_, str> {
 fn registered_argument_names_match_their_published_contracts() {
     use std::collections::BTreeSet;
     let catalog = ndms_mcp::Toolsets::default();
+    let mut registered = BTreeSet::new();
     for &(name, fields) in EDIT_OPERATIONS
         .iter()
         .chain(SESSION_OPERATIONS)
+        .chain(crate::playback::RECORDER_OPERATIONS)
+        .chain(crate::tool_draft::OPERATIONS)
+        .chain(crate::mosaic::import::OPERATIONS)
+        .chain([
+            &crate::project_history::ANNOTATE_OPERATION,
+            &crate::project_history::SAVE_OPERATION,
+            &crate::project_history::SWITCH_OPERATION,
+            &crate::mosaic::LOAD_OPERATION,
+            &crate::factory_presets::APPLY_USER,
+            &project_samples::SIMILAR,
+        ])
         .chain(crate::controller::CHANGE_OPERATIONS)
         .chain(crate::controller::DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
@@ -2923,13 +2941,30 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(crate::sample_info::import::OPERATIONS)
         .chain(DESTROY_OPERATIONS)
     {
-        let definition = script_definition(&catalog, name).unwrap();
+        assert!(registered.insert(name), "duplicate registration for {name}");
+        let definition = if name == project_samples::SIMILAR.0 {
+            catalog.definition(name)
+        } else {
+            script_definition(&catalog, name)
+        }
+        .unwrap_or_else(|| panic!("{name}"));
+        let read = READ_OPERATIONS
+            .iter()
+            .chain(project_samples::READ_OPERATIONS)
+            .chain([&project_samples::SIMILAR])
+            .chain(crate::theme::READ_OPERATIONS)
+            .chain(crate::theme::RENDER_OPERATIONS)
+            .chain(crate::live::READ_OPERATIONS)
+            .chain(crate::source_reads::READ_OPERATIONS)
+            .any(|(operation, _)| *operation == name);
+        assert_eq!(definition["annotations"]["readOnlyHint"], read, "{name}");
         assert_eq!(
             definition["annotations"]["destructiveHint"],
             DESTROY_OPERATIONS
                 .iter()
                 .chain(crate::controller::DESTROY_OPERATIONS)
                 .chain(crate::theme::DESTROY_OPERATIONS)
+                .chain([&crate::project_history::SWITCH_OPERATION])
                 .any(|(operation, _)| *operation == name),
             "{name}"
         );

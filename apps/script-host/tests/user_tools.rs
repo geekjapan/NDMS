@@ -78,6 +78,48 @@ fn grant(host: &ScriptHost, session: &ProjectSession, bundle: &BundleScript) -> 
 }
 
 #[test]
+fn published_tool_catalog_describes_units_and_returns_ok_for_no_result() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let host = host();
+    let tool = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        r#"
+        tool({name:"Wait", description:"Wait time...", can:"read",
+              params:{delay:ms(0,100), wet:percent(), gain:percent().describe("Mix")}, run(){}});
+    "#,
+    );
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        r#"
+        tool({can:"read", run(){
+            const p = nota.describe("user_wait").properties;
+            return [nota.list().find(t=>t.name==="user_wait"),p.delay.description,
+                    p.wet.description,p.gain.description,nota.user_wait()];
+        }});
+    "#,
+    );
+    let tools = [grant(&host, &session, &tool)];
+    host.approve(caller.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), &tools)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!([
+            {"name":"user_wait","description":"Wait time. (User tool)","safety":"read"},
+            "Milliseconds","Percent","Mix","ok"
+        ])
+    );
+}
+
+#[test]
 fn callable_budget_counts_json_escaping_and_leaves_a_working_catalog() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     let host = host();

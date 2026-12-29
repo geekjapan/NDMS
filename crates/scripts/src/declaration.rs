@@ -77,6 +77,16 @@ impl ToolDeclaration {
         format!("user_{}", if slug.is_empty() { "tool" } else { slug })
     }
 
+    pub fn published_description(&self) -> String {
+        const SUFFIX: &str = "(User tool)";
+        let description = self.description.trim().trim_end_matches('.');
+        if description.is_empty() {
+            return SUFFIX.to_owned();
+        }
+        let end = description.floor_char_boundary(1024 - 2 - SUFFIX.len());
+        format!("{}. {SUFFIX}", &description[..end])
+    }
+
     pub fn input_schema(&self) -> Value {
         let properties: Map<_, _> = self
             .params
@@ -163,7 +173,12 @@ impl ToolParameter {
                         Track => Some("Track id".into()),
                         Clip => Some("Clip index".into()),
                         Device => Some("Device index".into()),
-                        _ => self.unit.clone(),
+                        _ => match self.unit.as_deref()? {
+                            "%" => Some("Percent".into()),
+                            "ms" => Some("Milliseconds".into()),
+                            "" => None,
+                            unit => Some(unit.to_owned()),
+                        },
                     })
                     .map(Value::from),
             ),

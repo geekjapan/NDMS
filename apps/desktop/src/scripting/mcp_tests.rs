@@ -43,6 +43,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             can: "change",
             params: { target: number(60, 180, 120) },
             run({target}) {
+                if (target === 120) return;
                 const {tracks, ...overview} = nota.get_overview();
                 const transport = nota.get_transport();
                 nota.set_tempo({bpm: target});
@@ -117,32 +118,64 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
     server.poll(&mut session);
     server.set_loop_record_mode_view(true);
 
-    let client = std::thread::spawn(move || {
-        http(
-            endpoint,
-            json!({
-                "jsonrpc":"2.0","id":2,"method":"tools/call",
-                "params":{"name":"user_set_tempo","arguments":{"target":133}},
-            }),
-        )
-    });
-    let limit = Instant::now() + Duration::from_secs(4);
-    while !client.is_finished() && Instant::now() < limit {
-        server.poll_with_user_tools(
-            &mut session,
-            TransportView {
-                playing: true,
-                position_beats: 9.5,
-            },
-            |session, call| scripts.submit(session, call, &ctx, &panel),
-        );
-        scripts.finish(&mut session);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let response = client.join().unwrap();
-    assert_eq!(response["result"]["isError"], false);
-    let outcome: Value =
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let call = |server: &mut McpServer,
+                session: &mut ProjectSession,
+                scripts: &mut McpScripts,
+                arguments: Value| {
+        let client = std::thread::spawn(move || {
+            http(
+                endpoint,
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"user_set_tempo","arguments":arguments},
+                }),
+            )
+        });
+        let limit = Instant::now() + Duration::from_secs(4);
+        while !client.is_finished() && Instant::now() < limit {
+            server.poll_with_user_tools(
+                session,
+                TransportView {
+                    playing: true,
+                    position_beats: 9.5,
+                },
+                |session, call| scripts.submit(session, call, &ctx, &panel),
+            );
+            scripts.finish(session);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let response = client.join().unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        call(&mut server, &mut session, &mut scripts, json!({})),
+        "ok"
+    );
+    assert!(!session.can_undo());
+    let listed = http(
+        endpoint,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+    );
+    let user = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "user_set_tempo")
+        .unwrap();
+    assert_eq!(
+        user["description"],
+        "Set a synthetic test project's tempo. (User tool)"
+    );
+    assert_eq!(user["annotations"]["destructiveHint"], false);
+    assert_eq!(user["inputSchema"]["properties"]["target"]["default"], 120);
+    let outcome = call(
+        &mut server,
+        &mut session,
+        &mut scripts,
+        json!({"target":133}),
+    );
     assert_eq!(
         outcome,
         json!({
