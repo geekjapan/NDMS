@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{OutputMode, OutputPairs, OutputRoute, host};
-use crate::theme::WARNING;
+use crate::theme::role;
 use eframe::egui::{RichText, Ui};
 use ndms_io::{IoError, OutputSettings};
 
@@ -27,7 +27,7 @@ pub(super) fn select_mode(ui: &mut Ui, mode: &mut OutputMode) {
         };
     }
     if exclusive {
-        ui.label(RichText::new(EXCLUSIVE_IMPACT).color(WARNING));
+        ui.label(RichText::new(EXCLUSIVE_IMPACT).color(role("Warning")));
     }
 }
 

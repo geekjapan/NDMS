@@ -175,8 +175,12 @@ pub(crate) fn select(ui: &mut Ui, label: &str, stamp: Stamp, target: Target) -> 
     else {
         return false;
     };
+    // MidiLearnOverlay.cs:100
     if ui
-        .add(egui::Button::new(format!("Learn {label}")).fill(crate::theme::AMBER_WELL))
+        .add(
+            egui::Button::new(format!("Learn {label}"))
+                .fill(crate::theme::role("Accent").gamma_multiply_u8(0x26)),
+        )
         .clicked()
     {
         ui.data_mut(|data| data.insert_temp(egui::Id::new(PICK), (Pick { stamp, target }, mode)));

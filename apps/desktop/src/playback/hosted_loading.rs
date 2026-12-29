@@ -85,7 +85,7 @@ impl Status {
                 ui.button("Cancel").clicked().then_some(Action::GiveUp)
             }
             Self::TimedOut => {
-                ui.colored_label(WARNING, "Plug-in isn't responding.");
+                ui.colored_label(role("Warning"), "Plug-in isn't responding.");
                 match ui.button("Keep waiting").clicked() {
                     true => Some(Action::KeepWaiting),
                     false => ui.button("Give up").clicked().then_some(Action::GiveUp),
@@ -101,7 +101,7 @@ impl Status {
                 None
             }
             Self::Failed(reason) => {
-                ui.colored_label(WARNING, "Plug-in couldn't load for playback.");
+                ui.colored_label(role("Warning"), "Plug-in couldn't load for playback.");
                 ui.label(secondary(reason));
                 ui.button("Try again").clicked().then_some(Action::Retry)
             }

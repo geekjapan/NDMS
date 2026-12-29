@@ -179,7 +179,7 @@ impl Gamepads {
                         if let Some((action, at)) = self.activity.get(&pad.id) {
                             let label = action.label(language);
                             if at.elapsed() < Duration::from_millis(450) {
-                                ui.colored_label(crate::theme::AMBER, label);
+                                ui.colored_label(crate::theme::role("Accent"), label);
                             } else {
                                 ui.label(label);
                             }
