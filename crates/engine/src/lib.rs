@@ -381,6 +381,29 @@ impl Renderer {
         )
     }
 
+    /// Prepare a graph that the caller renders in blocks and stops itself, so a latched MIDI
+    /// effect needs no known end. Unless `rolling`, built-in instruments hear a stopped transport
+    /// and add no pattern of their own; MIDI effects and devices always run (Audition.cpp 270-300).
+    pub fn prepare_audition(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        rolling: bool,
+    ) -> Result<Self, RenderError> {
+        let mut renderer = prepare::renderer(
+            doc,
+            sample_rate,
+            BTreeMap::new(),
+            HostedInserts::default(),
+            &CustomPrograms::default(),
+            StreamConfig::default(),
+            prepare::RenderMode::BoundedAudition,
+        )?;
+        if let Some(midi) = &mut renderer.midi {
+            midi.instruments_idle = !rolling;
+        }
+        Ok(renderer)
+    }
+
     /// Fill a fixed preview buffer without waiting for a latched MIDI effect to end.
     /// Returns false on cancellation. Discard the partial buffer in that case.
     pub fn render_audition(
@@ -392,15 +415,7 @@ impl Renderer {
         if cancelled() {
             return Ok(false);
         }
-        let mut renderer = prepare::renderer(
-            doc,
-            sample_rate,
-            BTreeMap::new(),
-            HostedInserts::default(),
-            &CustomPrograms::default(),
-            StreamConfig::default(),
-            prepare::RenderMode::BoundedAudition,
-        )?;
+        let mut renderer = Self::prepare_audition(doc, sample_rate, true)?;
         for block in output.chunks_mut(128) {
             if cancelled() {
                 return Ok(false);
