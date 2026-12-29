@@ -896,8 +896,44 @@ mod tests {
         app.device_editor
             .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
         assert!(!app.playback.hosted_plan(session).unwrap().is_active());
-        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-        text_position(&shapes, "Allow this plug-in to process audio");
+        let restored = session.stamp();
+        let press = |app: &mut Desktop, label| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+            let point = text_position(&shapes, label);
+            frame(&ctx, &mut app.device_editor, session, track, Some(point));
+            let mut actions = Vec::new();
+            app.poll_plugin_editor(&ctx, &mut actions);
+            app.dispatch_frame_actions(&ctx, actions);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.device_editor
+                .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
+            assert_eq!(session.stamp(), restored);
+            app.playback.hosted_plan(session).unwrap().is_active()
+        };
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        let replacement = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        app.device_editor
+            .plugins
+            .binaries
+            .approved
+            .get_mut(&plugin)
+            .unwrap()
+            .1 = replacement;
+        app.poll_plugin_editor(&ctx, &mut Vec::new());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        assert!(!press(&mut app, "Revoke processing approval"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert_eq!(
+            session.document().manifest()["tracks"][1]["devices"][0]["bypassed"],
+            false
+        );
     }
 
     #[test]

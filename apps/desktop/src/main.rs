@@ -356,7 +356,7 @@ enum Action {
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
     HostedApproval {
         approval: devices_editor::HostedApproval,
-        enable: bool,
+        processing: devices_editor::HostedProcessing,
     },
     #[cfg(any(
         target_os = "macos",
@@ -1958,8 +1958,34 @@ impl Desktop {
             Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
             None => {}
         }
-        if let Some((approval, enable)) = self.device_editor.poll_runtime_approval() {
-            deferred.push(Action::HostedApproval { approval, enable });
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if let Some(workspace) = &self.workspace
+            && let Some(released) = self
+                .playback
+                .revoke_changed_hosted(&workspace.session, &self.device_editor)
+        {
+            self.cancel_freeze();
+            if released {
+                self.finish_revoked_output(
+                    ctx,
+                    "A plug-in changed. Audio output stopped. Review processing approval.",
+                );
+            } else {
+                self.status("A plug-in changed. Review processing approval.");
+            }
+            ctx.request_repaint();
+        }
+        if let Some((approval, processing)) = self.device_editor.poll_runtime_approval() {
+            deferred.push(Action::HostedApproval {
+                approval,
+                processing,
+            });
         }
     }
 
@@ -3288,19 +3314,44 @@ impl Desktop {
                 )
             ))]
             Action::RackHosted(request, binary) => self.set_rack_hosted(ctx, request, binary),
-            Action::HostedApproval { approval, enable } => {
-                if enable
+            Action::HostedApproval {
+                approval,
+                processing,
+            } => {
+                use devices_editor::HostedProcessing;
+                if processing != HostedProcessing::Allow
                     && (self.device_editing_blocked()
                         || self.strata_busy()
                         || self.recording.busy()
                         || self.recording.holds_transport())
                 {
                     self.status(
-                        "Finish recording or the current edit before enabling this plug-in.",
+                        "Finish recording or the current edit before changing plug-in processing.",
                     );
                     return;
                 }
                 if let Some(workspace) = &self.workspace {
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            any(windows, target_os = "linux"),
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    if processing == HostedProcessing::Revoke {
+                        self.cancel_freeze();
+                        if self
+                            .playback
+                            .revoke_track_hosted(&workspace.session, &approval)
+                        {
+                            self.finish_revoked_output(
+                                ctx,
+                                "Plug-in approval revoked. Audio output stopped.",
+                            );
+                        }
+                        ctx.request_repaint();
+                        return;
+                    }
                     let plugin = approval.plugin_id;
                     match self
                         .playback
@@ -3311,7 +3362,7 @@ impl Desktop {
                                 job.cancel();
                             }
                             self.device_editor.confirm_hosted_processing(&approval);
-                            if enable {
+                            if processing == HostedProcessing::AllowAndEnable {
                                 self.edit(ctx, |session| {
                                     session.apply_manual(
                                         approval.stamp,

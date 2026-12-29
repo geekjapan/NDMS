@@ -16,7 +16,9 @@ use ndms_plugins::{
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId};
 
-use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
+use super::{
+    BinarySelection, Card, DeviceEditorEdit, HostedApproval, HostedProcessing, read_hosted_state,
+};
 use crate::{
     midi_monitor::hosted,
     playback::{hosted_loading, installed_worker as worker, same_binary},
@@ -52,7 +54,7 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
-    approval: Option<(HostedApproval, bool)>,
+    approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
@@ -503,7 +505,7 @@ impl PluginInspector {
         }
     }
 
-    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, bool)> {
+    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, HostedProcessing)> {
         self.approval.take().filter(|(approval, _)| {
             same_binary(
                 approval.binary.as_ref(),
@@ -1020,41 +1022,45 @@ impl PluginInspector {
                 self.binaries.choose_for_device(ui, session, track, plugin);
                 return;
             }
-            if self.processing_allowed(session, card) {
+            let processing = if self.processing_allowed(session, card) {
                 ui.label(theme::secondary(
                     "Processing allowed for this project session.",
                 ));
+                ui.button("Revoke processing approval")
+                    .clicked()
+                    .then_some(HostedProcessing::Revoke)
             } else {
                 ui.label(theme::secondary(if card.stage == DeviceKind::Instrument {
                     "Without approval, this instrument stays silent."
                 } else {
                     "Without approval, audio passes through this effect."
                 }));
-                let enable = card.value["bypassed"] == true
+                if card.value["bypassed"] == true
                     && ui.button("Allow and enable this plug-in")
                         .on_hover_text("Allow audio processing for this device in this project session and turn off bypass.")
-                        .clicked();
-                if enable
-                    || ui
-                        .button(if plugin == APPROVED {
-                            "Allow Apple Lowpass processing"
-                        } else {
-                            "Allow this plug-in to process audio"
-                        })
                         .clicked()
                 {
-                    self.approval = Some((
-                        HostedApproval {
-                            stamp: session.stamp(),
-                            track,
-                            device: card.id,
-                            plugin_id: plugin,
-                            binary: binary.clone(),
-                        },
-                        enable,
-                    ));
-                    ui.ctx().request_repaint();
+                    Some(HostedProcessing::AllowAndEnable)
+                } else {
+                    ui.button(if plugin == APPROVED {
+                        "Allow Apple Lowpass processing"
+                    } else {
+                        "Allow this plug-in to process audio"
+                    }).clicked().then_some(HostedProcessing::Allow)
                 }
+            };
+            if let Some(processing) = processing {
+                self.approval = Some((
+                    HostedApproval {
+                        stamp: session.stamp(),
+                        track,
+                        device: card.id,
+                        plugin_id: plugin,
+                        binary: binary.clone(),
+                    },
+                    processing,
+                ));
+                ui.ctx().request_repaint();
             }
             self.show_editor_notice(ui, card.id);
             if let Some(status) = self.playback_loads.get(&(track, card.id)) {

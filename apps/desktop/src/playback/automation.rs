@@ -245,10 +245,54 @@ impl Playback {
         .map(|()| false)
     }
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+    pub(crate) fn revoke_track_hosted(
+        &mut self,
+        session: &ProjectSession,
+        approval: &crate::devices_editor::HostedApproval,
+    ) -> bool {
+        let owner = HostedOwner::Track {
+            track: approval.track,
+            device: approval.device,
+        };
+        session.stamp() == approval.stamp
+            && self.hosted_permissions.iter().any(|consent| {
+                consent.owner == owner
+                    && consent.id == approval.plugin_id
+                    && same_binary(consent.binary.as_ref(), approval.binary.as_ref())
+            })
+            && self.revoke_hosted_owner(session, owner)
+    }
+
+    pub(crate) fn revoke_changed_hosted(
+        &mut self,
+        session: &ProjectSession,
+        editor: &crate::devices_editor::DeviceEditor,
+    ) -> Option<bool> {
+        let changed: Vec<_> = self
+            .hosted_permissions
+            .iter()
+            .filter_map(|consent| {
+                let binary = consent.binary.as_ref()?;
+                let instrument = match resolve_consent(session, consent)? {
+                    super::HostedTarget::Insert { slot, .. } => slot.is_none(),
+                    super::HostedTarget::Rack(leaf) => leaf.address.slot.is_none(),
+                };
+                let current = editor
+                    .rack_plugin_approval(consent.id, instrument)
+                    .flatten();
+                (!same_binary(Some(binary), current.as_ref())).then_some(consent.owner)
+            })
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let mut released = false;
+        for owner in changed {
+            released |= self.revoke_hosted_owner(session, owner);
+        }
+        Some(released)
+    }
+
     pub(super) fn revoke_hosted_owner(
         &mut self,
         session: &ProjectSession,
@@ -285,6 +329,7 @@ impl Playback {
         self.release_output();
         self.mapped_output = mapped_output;
         self.route = route;
+        self.hosted_loads.refresh = !self.hosted_permissions.is_empty();
         true
     }
 }

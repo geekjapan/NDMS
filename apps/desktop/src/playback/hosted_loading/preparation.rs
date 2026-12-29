@@ -139,7 +139,7 @@ fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
         app.dispatch(
             DesktopAction::HostedApproval {
                 approval: selected.clone(),
-                enable: true,
+                processing: crate::devices_editor::HostedProcessing::AllowAndEnable,
             },
             ctx,
         );
@@ -177,7 +177,7 @@ fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
         app.dispatch(
             DesktopAction::HostedApproval {
                 approval: restored,
-                enable: false,
+                processing: crate::devices_editor::HostedProcessing::Allow,
             },
             ctx,
         );
@@ -227,7 +227,7 @@ fn f1669_duplicate_has_its_own_approval_and_does_not_reload_the_original() {
         app.dispatch(
             DesktopAction::HostedApproval {
                 approval: source.clone(),
-                enable: true,
+                processing: crate::devices_editor::HostedProcessing::AllowAndEnable,
             },
             ctx,
         );
@@ -258,7 +258,7 @@ fn f1669_duplicate_has_its_own_approval_and_does_not_reload_the_original() {
         app.dispatch(
             DesktopAction::HostedApproval {
                 approval: copy,
-                enable: false,
+                processing: crate::devices_editor::HostedProcessing::Allow,
             },
             ctx,
         );
