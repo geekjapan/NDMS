@@ -381,3 +381,88 @@ fn f1748_checking_earlier_scans_adds_no_text_to_the_browser() {
         labels(&studio.frame(Vec::new())).contains(warning)
     });
 }
+
+/// Prints how long the check and the drawing of a large history take. Set
+/// `NDMS_SCAN_HISTORY` to "files,bytes,classes" for another size.
+#[test]
+#[ignore = "measures 500 synthetic scans; run it alone in a release build"]
+fn f1748_time_of_a_large_history() {
+    let sizes = std::env::var("NDMS_SCAN_HISTORY").unwrap_or_else(|_| "500,1048576,1".into());
+    let sizes: Vec<usize> = sizes.split(',').map(|n| n.parse().unwrap()).collect();
+    let [files, bytes, classes] = sizes[..] else {
+        panic!("files,bytes,classes");
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut studio = Studio::open(root.path());
+    let folder = root.path().canonicalize().unwrap().join("vst2");
+    fs::create_dir(&folder).unwrap();
+    studio.app.settings.current = serde_json::from_value(json!({
+        "plugin_scan_paths": {"vst3": [], "vst2": [folder], "au": []}
+    }))
+    .unwrap();
+    let frames = |studio: &mut Studio, name: &str| {
+        let mut times: Vec<_> = (0..40)
+            .map(|_| {
+                let start = Instant::now();
+                studio.frame(Vec::new());
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!("{name}: median {:?}, longest {:?}", times[20], times[39]);
+    };
+    let until = |studio: &mut Studio, name: &str, done: &dyn Fn(&BTreeSet<String>) -> bool| {
+        let start = Instant::now();
+        let mut longest = Duration::ZERO;
+        loop {
+            let frame = Instant::now();
+            let shown = labels(&studio.frame(Vec::new()));
+            longest = longest.max(frame.elapsed());
+            if done(&shown) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "{name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("{name}: {:?}, longest frame {longest:?}", start.elapsed());
+    };
+    frames(&mut studio, "empty browser");
+    for file in 0..files {
+        let path = folder.join(format!("Plug{file:04}.so"));
+        // A sparse file costs no disk space, but is read and hashed in full.
+        fs::write(&path, file.to_le_bytes()).unwrap();
+        let sparse = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        sparse.set_len(bytes as u64).unwrap();
+        let listed: Vec<_> = (0..classes)
+            .map(|class| {
+                let id = PluginId::Vst2((file * classes + class) as u32 + 1);
+                let name = format!("Effect {file:04} {class}");
+                plugin(id, &name, false, Some("Reverb"))
+            })
+            .collect();
+        studio.record(&staged(BinaryFormat::Vst2, &path), true, &listed);
+    }
+    let first = |shown: &BTreeSet<String>| shown.iter().any(|text| text.contains("Effect 0000 0"));
+    until(&mut studio, "browser check", &first);
+    frames(&mut studio, "browser with the list");
+    let start = Instant::now();
+    for _ in 0..40 {
+        studio.app.settings.unreviewed_plugins(&studio.ctx, &[]);
+    }
+    println!("list for the browser: {:?} a frame", start.elapsed() / 40);
+    studio.app.settings.open_plugins();
+    studio.frame(Vec::new());
+    until(&mut studio, "settings check", &|shown| {
+        !shown.contains("Checking previous plug-in scans…")
+    });
+    frames(&mut studio, "settings page with the list");
+    let other = root.path().join("other.so");
+    fs::write(&other, b"synthetic").unwrap();
+    let echo = plugin(PluginId::Vst2(u32::MAX), "Echo Fixture", false, None);
+    studio.record(&staged(BinaryFormat::Vst2, &other), false, &[echo]);
+    studio.frame(Vec::new());
+    until(&mut studio, "both after a new scan", &|shown| {
+        !shown.contains("Checking previous plug-in scans…")
+            && shown.iter().any(|text| text.contains("Echo Fixture"))
+    });
+}
