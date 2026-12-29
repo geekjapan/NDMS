@@ -19,6 +19,10 @@ pub(super) struct Sharing {
 }
 
 impl Sharing {
+    pub(super) fn index_started(&mut self) {
+        self.dirty |= !self.roots.is_empty();
+    }
+
     pub(super) fn invalidate(&mut self) {
         if self.published.take().is_some() {
             self.dirty = true;
@@ -184,11 +188,8 @@ impl BrowserState {
         if !share.dirty {
             return Ok(());
         }
-        if share.roots.is_empty() {
+        if share.roots.is_empty() || self.index.refresh.is_some() {
             server.set_sample_catalog(None)?;
-        } else if self.index.refresh {
-            // A fresh scan will supply both the paths and its priority queue.
-            return Ok(());
         } else {
             share.published = Some(SampleFolderIndex::default());
             for entry in &self.library {

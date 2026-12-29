@@ -135,16 +135,17 @@ impl BrowserState {
     }
 
     pub(crate) fn refresh_sample_packs(&mut self, ctx: &Context, packs: BTreeSet<PathBuf>) {
-        self.index.prioritize(packs.iter().cloned().collect());
-        if self.requests.iter().any(|r| matches!(r, Request::Refresh)) {
-            return;
-        }
+        let refreshing = self.requests.iter().any(|r| matches!(r, Request::Refresh));
         let mut roots = BTreeSet::new();
         for pack in packs {
             let Some(root) = pack.parent().and_then(Path::parent) else {
                 continue;
             };
             if !self.preferences.roots.iter().any(|path| path == root) {
+                continue;
+            }
+            self.index.prioritize([pack.clone()]);
+            if refreshing {
                 continue;
             }
             if let Some(path) = &self.selected

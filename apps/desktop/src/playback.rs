@@ -2340,6 +2340,23 @@ impl Playback {
             .ok_or_else(|| "The audio output could not start the sample preview.".into())
     }
 
+    pub(crate) fn start_stream_preview(
+        &mut self,
+        stream: ndms_io::PreviewStream,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Result<ndms_io::SamplePreview, String> {
+        if !self.browser_preview_output_available() {
+            return Err("Connect an audio output to hear sample previews.".into());
+        }
+        self.output
+            .as_mut()
+            .and_then(|output| output.start_stream_preview(stream, rate, start, repeat, gain))
+            .ok_or_else(|| "The audio output could not start the sample preview.".into())
+    }
+
     pub(crate) fn connecting_output(&self) -> bool {
         self.pending
             .as_ref()

@@ -1445,6 +1445,12 @@ pub enum Command {
         plugin_id: ndms_plugins::PluginId,
         name: String,
     },
+    /// Append a scanned effect to the Master, initially bypassed.
+    #[serde(skip)]
+    AppendMasterHostedEffect {
+        plugin_id: ndms_plugins::PluginId,
+        name: String,
+    },
     /// Replace a track's instrument with a fresh, bypassed plug-in.
     #[serde(skip)]
     ReplaceNamedHostedInstrument {

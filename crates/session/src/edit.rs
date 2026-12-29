@@ -1084,6 +1084,9 @@ impl<'a> Candidate<'a> {
                 Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
                 None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
             },
+            AppendMasterHostedEffect { plugin_id, name } => {
+                crate::hosted::append_master(self, *plugin_id, name)?;
+            }
             ReplaceNamedHostedInstrument {
                 track,
                 plugin_id,

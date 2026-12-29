@@ -35,7 +35,7 @@ mod wasapi;
 mod wasapi_format;
 #[cfg(any(target_os = "macos", test))]
 mod workgroup;
-pub use audition::SamplePreview;
+pub use audition::{PreviewStream, SamplePreview};
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
     InputProblem, InputRoute, InputStatus, RecordingClock,
@@ -649,6 +649,22 @@ impl Output {
         }
         self.audition
             .start_player(samples, rate, start, repeat, gain)
+    }
+
+    /// Start bounded file playback on the same channel pair as in-memory previews.
+    pub fn start_stream_preview(
+        &mut self,
+        stream: PreviewStream,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Option<SamplePreview> {
+        if self.status().needs_reconnect || !self.is_available() || self.config.is_silent() {
+            return None;
+        }
+        self.audition
+            .start_stream(stream, rate, start, repeat, gain)
     }
 
     /// Stop a preview started by play_sample_preview without changing the transport or monitor.

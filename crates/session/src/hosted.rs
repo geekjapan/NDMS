@@ -118,11 +118,7 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if matches!(plugin_id, PluginId::AuInstrument { .. }) {
-        return Err(SessionError::InvalidEdit(
-            "AU instruments require an instrument slot",
-        ));
-    }
+    let effect = effect_row(plugin_id, name)?;
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
     if index > count {
@@ -136,15 +132,41 @@ pub(crate) fn insert(
             .collect();
         device::remap(edit, track, DeviceKind::Audio, &mapping)?;
     }
-    let mut effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
-    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-        effect["pluginName"] = json!(name);
-    }
     list(&mut edit.manifest["tracks"][track], "devices")?.insert(index, effect);
     edit.ids.0[track]
         .device_chain_mut(DeviceKind::Audio)
         .insert(index, DeviceId::new());
     Ok(())
+}
+
+pub(crate) fn append_master(
+    edit: &mut Candidate<'_>,
+    plugin_id: PluginId,
+    name: &str,
+) -> Result<(), SessionError> {
+    let effect = effect_row(plugin_id, Some(name))?;
+    let master = object(&mut edit.manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    list(master, "devices")?.push(effect);
+    edit.ids.master_audio_devices_mut().push(DeviceId::new());
+    Ok(())
+}
+
+fn effect_row(plugin_id: PluginId, name: Option<&str>) -> Result<Value, SessionError> {
+    if matches!(plugin_id, PluginId::AuInstrument { .. }) {
+        return Err(SessionError::InvalidEdit(
+            "AU instruments require an instrument slot",
+        ));
+    }
+    let mut effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        effect["pluginName"] = json!(name);
+    }
+    Ok(effect)
 }
 
 /// Read a bounded, bundle-relative hosted device state without contacting its binary.

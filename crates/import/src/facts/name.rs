@@ -15,7 +15,7 @@ pub(super) struct NameHints {
     pub drum_word: bool,
 }
 
-pub(super) fn hints(path: &Path) -> NameHints {
+pub(super) fn hints(path: &Path, root: Option<&Path>) -> NameHints {
     let text = path.as_os_str().to_string_lossy();
     let text = match path.components().next() {
         Some(Component::Prefix(prefix)) => &text[prefix.as_os_str().to_string_lossy().len()..],
@@ -56,7 +56,22 @@ pub(super) fn hints(path: &Path) -> NameHints {
     };
     let key = key_of(&words, bpm_token, bpm > 0.0);
     let (kind, name_drum) = kind_of(&words);
-    let (folder_kind, folder_drum) = kind_of(&tokens(folder));
+    let mut folder_kind = SampleKind::Unknown;
+    let mut folder_drum = false;
+    let relative = root
+        .and_then(|root| path.parent()?.strip_prefix(root).ok())
+        .filter(|dir| !dir.as_os_str().is_empty() && !dir.starts_with(".."));
+    if let Some(dir) = relative {
+        for segment in dir {
+            let (kind, drum) = kind_of(&tokens(&segment.to_string_lossy()));
+            if kind != SampleKind::Unknown {
+                folder_kind = kind;
+            }
+            folder_drum |= drum;
+        }
+    } else {
+        (folder_kind, folder_drum) = kind_of(&tokens(folder));
+    }
     NameHints {
         kind,
         folder_kind,
