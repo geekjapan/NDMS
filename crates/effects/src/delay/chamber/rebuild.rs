@@ -168,7 +168,7 @@ impl Shared {
 pub(super) struct Convolution {
     pub current: Box<Prepared>,
     shared: Arc<Shared>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: thread::JoinHandle<()>,
     morph: Option<Box<Prepared>>,
     fade: Option<Box<Prepared>>,
     ramp: Option<Box<Prepared>>,
@@ -179,10 +179,9 @@ pub(super) struct Convolution {
 impl Drop for Convolution {
     fn drop(&mut self) {
         self.shared.stop.store(true, Release);
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
+        // Detach on graph disposal. The worker owns its source and an Arc to
+        // Shared until it has finished the current build and drained the slots.
+        self.worker.thread().unpark();
     }
 }
 
@@ -212,7 +211,7 @@ impl Convolution {
         Ok(Self {
             current,
             shared,
-            worker: Some(worker),
+            worker,
             morph: None,
             fade: None,
             ramp: None,
