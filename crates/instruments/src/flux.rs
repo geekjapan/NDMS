@@ -385,20 +385,22 @@ impl Flux {
 
     fn update_timbre(&mut self, connected: bool) {
         let react = if connected { self.react.amount } else { 0.0 };
+        let space_react = if self.target == 2 { react * 0.5 } else { 0.0 };
+        let react = f64::from(react);
         let vector_x = if self.target == 3 { react * 0.32 } else { 0.0 };
         let vector_y = if self.target == 3 {
-            react * ((self.react.tilt - 0.5) * 0.6 + 0.10)
+            react * ((f64::from(self.react.tilt) - 0.5) * 0.6 + 0.10)
         } else {
             0.0
         };
         let x = self.vector[0]
-            + f64::from(vector_x)
-            + self.motion * 0.14 * f64::from(sin_phase_fast(self.motion_phase as f32));
+            + self.motion * 0.14 * f64::from(sin_phase_fast(self.motion_phase as f32))
+            + vector_x;
         let y = self.vector[1]
-            + f64::from(vector_y)
             + self.motion
                 * 0.14
-                * f64::from(sin_phase_fast((self.motion_phase * 0.5 + 1.2 / TAU) as f32));
+                * f64::from(sin_phase_fast((self.motion_phase * 0.5 + 1.2 / TAU) as f32))
+            + vector_y;
         let x = x.clamp(0.0, 1.0);
         let y = y.clamp(0.0, 1.0);
         self.react_vector = [x as f32, y as f32];
@@ -407,8 +409,8 @@ impl Flux {
         let cutoff = (world.cutoff * 0.55
             + (self.cutoff - 0.5) * 0.9
             + world.brightness * 0.18
-            + f64::from(filter_react))
-        .clamp(0.02, 0.99);
+            + filter_react)
+            .clamp(0.02, 0.99);
         let hz = (50.0 * (18_000.0_f64 / 50.0).powf(cutoff))
             .max(40.0)
             .min(self.sample_rate * 0.47);
@@ -426,13 +428,11 @@ impl Flux {
             detune: (unison * (7.0 + self.age * 8.0) / 1200.0).exp2(),
             unison_normalization: 1.0 / (1.0 + unison * unison).sqrt(),
             pitch_multiplier: if self.target == 1 {
-                f64::from(react * 3.0 / 12.0).exp2()
+                (react * 3.0 / 12.0).exp2()
             } else {
                 1.0
             },
-            wet: (self.space_amount + if self.target == 2 { react * 0.5 } else { 0.0 })
-                .clamp(0.0, 1.0)
-                * 0.6,
+            wet: (self.space_amount + space_react).clamp(0.0, 1.0) * 0.6,
         };
     }
 }
