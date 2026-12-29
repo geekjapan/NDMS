@@ -339,6 +339,11 @@ impl Rig {
 
     /// Values of the lane on one device's first parameter.
     fn lane(&self, index: usize) -> Vec<f64> {
+        self.points(index).map(|(_, value)| value).collect()
+    }
+
+    /// The beats and values of a device's lane.
+    fn points(&self, index: usize) -> impl Iterator<Item = (f64, f64)> {
         let device = [-1, 0][index];
         self.owner(index)["automation"]
             .as_array()
@@ -347,8 +352,8 @@ impl Rig {
             .find(|lane| lane["deviceIndex"] == device)
             .into_iter()
             .flat_map(|lane| lane["points"].as_array().unwrap())
-            .map(|point| point["value"].as_f64().unwrap())
-            .collect()
+            .map(|point| ["beat", "value"].map(|key| point[key].as_f64().unwrap()))
+            .map(|[beat, value]| (beat, value))
     }
 
     #[track_caller]
@@ -512,6 +517,24 @@ impl Rig {
         }
         // The new worker is heard shortly before the next frame can reach its controls.
         self.until("both plug-ins to accept controls", |rig| rig.all_play());
+    }
+
+    /// The level that plays from `beat`. The transport moves on while a busy machine misses blocks,
+    /// so every reading starts there again.
+    #[track_caller]
+    fn settle_from(&mut self, beat: f64, expected: f32) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.act(Action::Seek(beat));
+            let level = self.level();
+            if (level - expected).abs() < 1.0e-4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected level {expected} from beat {beat}, played {level}"
+            );
+        }
     }
 
     fn underruns(&self) -> u64 {
@@ -926,8 +949,10 @@ fn moves_record_into_a_lane(format: BinaryFormat, place: Place) {
     rig.app
         .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
     rig.play();
-    rig.settle(full);
-    rig.settle(level);
+    let recorded: Vec<_> = (0..2).flat_map(|index| rig.points(index)).collect();
+    let end = recorded.iter().map(|(beat, _)| *beat).fold(0.0, f64::max);
+    rig.settle_from(0.0, full);
+    rig.settle_from(end + 1.0, level);
 }
 
 #[test]
