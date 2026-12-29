@@ -3087,6 +3087,22 @@ impl BrowserState {
         self.factory_kits.take_revealed_track()
     }
 
+    /// Names of the files indexed in the user's folders and packs, without the synthesized kits.
+    #[cfg(test)]
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
     /// Block until the requested factory kit is prepared. The next pump loads it.
     #[cfg(test)]
     pub(crate) fn wait_for_kit(&mut self) {
