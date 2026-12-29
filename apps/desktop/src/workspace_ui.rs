@@ -9,7 +9,9 @@ use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
 use crate::record::live_midi::MidiTake;
-use crate::settings::{ConnectionPage, Language, Preferences, Shortcut, Translation};
+use crate::settings::{
+    ConnectionPage, Language, Preferences, SessionGridOrientation, Shortcut, Translation,
+};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
@@ -982,6 +984,19 @@ impl Desktop {
                             }
                         }
                         runtime.connectable &= session_can_start;
+                        if self.show_mixer
+                            && !self.detached
+                            && self.settings.current.session_grid == SessionGridOrientation::Down
+                        {
+                            let rows = crate::studio::scene_count(&workspace.session).min(8);
+                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                            let shortfall = (rows + 6) as f32 * row - ui.available_height();
+                            if shortfall > 0. {
+                                ui.spacing_mut().item_spacing.y = (ui.spacing().item_spacing.y
+                                    - shortfall / (rows + 4) as f32)
+                                    .max(1.);
+                            }
+                        }
                         self.studio.show_session_with_layout(
                             ui,
                             &workspace.session,
@@ -1960,34 +1975,46 @@ impl Desktop {
             .as_ref()
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
-        let edge = dock::Edge::Mixer;
         let heights = dock::mixer_heights(ctx);
-        // The Arrangement needs room for its toolbars, rulers and a clickable clip row.
+        let mut fitted = heights;
         let main_height = if self.detail_docked() {
             dock::DETAIL_MAIN_HEIGHT
         } else {
+            let spacing = &ctx.style().spacing;
+            let row = spacing.interact_size.y + spacing.item_spacing.y;
+            let browser = self.browser_visible
+                && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
+            let scenes = self.view == View::Session
+                && self.settings.current.session_grid == SessionGridOrientation::Down;
+            let mut main = dock::MAIN_HEIGHT;
+            if browser {
+                main = main.max(10. * row);
+            }
+            if self.show_inspector {
+                main = main.max(dock::MAIN_HEIGHT + 10. * row);
+            }
+            if scenes {
+                let rows = crate::studio::scene_count(&workspace.session).min(8);
+                main = main.max(dock::MAIN_HEIGHT + (3. + rows as f32) * row);
+            }
+            let space = area.height() - main;
+            if browser || scenes {
+                let short = if browser {
+                    dock::MIXER_HEADER + spacing.item_spacing.y + 2. * row
+                } else {
+                    dock::MIXER_HEADER + 4. * row - spacing.item_spacing.y
+                };
+                fitted.minimum = heights.minimum.min(space.max(short));
+            }
+            fitted.natural = heights.natural.min(space).max(fitted.minimum);
             dock::MAIN_HEIGHT
         };
-        let mut height = edge.size(
+        let edge = dock::Edge::Mixer(fitted);
+        let height = edge.size(
             ctx,
             &mut self.settings.current.dock_sizes.mixer,
             area.height() - main_height,
         );
-        if self.settings.current.dock_sizes.mixer.is_none() && !self.detail_docked() {
-            // Leave room for the selection controls and drop targets above the
-            // mixer until the user chooses an explicit height.
-            let main = if self.show_inspector {
-                let spacing = &ctx.style().spacing;
-                dock::MAIN_HEIGHT + 10. * (spacing.interact_size.y + spacing.item_spacing.y)
-            } else if self.browser_visible
-                && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom
-            {
-                360.
-            } else {
-                main_height
-            };
-            height = height.min((area.height() - main).max(heights.minimum));
-        }
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
             .exact_height(height)
@@ -2084,7 +2111,12 @@ impl Desktop {
                 {
                     ctx.request_discard("fit the mixer to the measured controls");
                 }
-                edge.show(panel, area, height, tr("Reset mixer height"));
+                let layer =
+                    egui::LayerId::new(panel.layer_id().order, panel.id().with("mixer-splitter"));
+                ctx.set_sublayer(panel.layer_id(), layer);
+                let mut grip = panel.new_child(egui::UiBuilder::new().layer_id(layer));
+                grip.set_clip_rect(area);
+                edge.show(&grip, area, height, tr("Reset mixer height"));
             });
     }
 

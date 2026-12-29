@@ -123,6 +123,12 @@ pub(crate) struct Heights {
     pub natural: f32,
 }
 
+impl StripHeights {
+    fn footer_space(self, spacing: &egui::style::Spacing) -> f32 {
+        self.footer.max(spacing.interact_size.y) + spacing.item_spacing.y
+    }
+}
+
 const MAP_MARGIN: f32 = 8.;
 const STRIP_MIN: f32 = 180.;
 
@@ -141,9 +147,7 @@ pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
                 .unwrap_or_default(),
         )
     });
-    let style = ctx.style();
-    let footer =
-        measured.footer.max(style.spacing.interact_size.y) + 2. * style.spacing.item_spacing.y;
+    let footer = measured.footer_space(&ctx.style().spacing);
     let padding = if map_selected(ctx) {
         2. * MAP_MARGIN
     } else {
@@ -277,8 +281,7 @@ pub(crate) fn show_with_stereo(
     let previous = ui
         .data(|data| data.get_temp::<StripHeights>(height_id))
         .unwrap_or_default();
-    let footer =
-        previous.footer.max(ui.spacing().interact_size.y) + 2. * ui.spacing().item_spacing.y;
+    let footer = previous.footer_space(ui.spacing());
     let strip_height = ui
         .available_height()
         .min(ui.clip_rect().bottom() - ui.cursor().top())

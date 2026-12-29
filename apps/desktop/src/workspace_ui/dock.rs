@@ -101,7 +101,7 @@ pub(crate) struct Sizes {
 pub(super) enum Edge {
     Browser(BrowserSide),
     RightDock { scripts: bool },
-    Mixer,
+    Mixer(crate::mixer::Heights),
     Clip(super::detail::Tab),
     DevicesXl,
 }
@@ -114,8 +114,7 @@ impl Edge {
             Self::RightDock { scripts } => {
                 (360.0, if scripts { 320.0 } else { 280.0 }, cap.min(560.0))
             }
-            Self::Mixer => {
-                let heights = mixer_heights(ctx);
+            Self::Mixer(heights) => {
                 if preferred.is_some_and(|height| !height.is_finite() || height <= 0.) {
                     *preferred = None;
                 }
@@ -147,7 +146,7 @@ impl Edge {
                     Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
                         rect.right() - pointer.x
                     }
-                    Self::Mixer | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
+                    Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
                 }));
             }
         }
@@ -161,7 +160,7 @@ impl Edge {
             Self::Browser(BrowserSide::Left) => "resize-browser-left",
             Self::Browser(BrowserSide::Right) => "resize-browser-right",
             Self::RightDock { .. } => "resize-scripts-assistant-dock",
-            Self::Mixer => "resize-mixer-dock",
+            Self::Mixer(_) => "resize-mixer-dock",
             Self::Clip(_) => "resize-clip-dock",
             Self::DevicesXl => "resize-devices-xl-dock",
         })
@@ -180,7 +179,7 @@ impl Edge {
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Mixer | Self::Clip(_) | Self::DevicesXl => {
+            Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => {
                 rect.max.y -= size - radius;
                 rect.min.y = rect.max.y - radius * 2.0;
                 (CursorIcon::ResizeVertical, true)
