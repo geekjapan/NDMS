@@ -346,6 +346,7 @@ fn transport_stop_restores_playback_before_previewing_the_stop_handler() {
     let (_root,_,mut session) = fixture(br#"
         on("transportStart",()=>nota.set_track_volume({trackId:nota.get_overview().tracks[0].id,volume:0.25}));
         on("transportStop",()=>nota.set_track_pan({trackId:nota.get_overview().tracks[0].id,pan:0.75}));
+        on("midiCc",()=>nota.set_track_volume({trackId:nota.get_overview().tracks[0].id,volume:0.5}));
     "#);
     session
         .apply(
@@ -366,6 +367,7 @@ fn transport_stop_restores_playback_before_previewing_the_stop_handler() {
         panel.mix_previews(&session),
         &[(Fader::Volume(track), 0.25)]
     );
+    panel.midi_event(&ctx, Some(track), false, 0, 7, 1);
     poll(&mut panel, &mut session, &ctx, false, 2.).unwrap();
     assert_eq!(panel.mix_previews(&session), &[(Fader::Pan(track), 0.75)]);
     poll(&mut panel, &mut session, &ctx, true, 3.).unwrap();
@@ -554,4 +556,36 @@ fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
     );
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn watching_during_playback_dispatches_one_start_on_the_first_poll() {
+    let (_root, _, mut session) = fixture(
+        br#"
+        on("transportStart",({beat})=>log(["start",beat]));
+        on("transportStop",({beat})=>log(["stop",beat]));
+    "#,
+    );
+    let (mut panel, ctx) = start(&mut session);
+    assert_eq!(
+        poll(&mut panel, &mut session, &ctx, true, 3.5).unwrap(),
+        [r#"["start",3.5]"#]
+    );
+    assert!(
+        poll(&mut panel, &mut session, &ctx, true, 4.5)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        poll(&mut panel, &mut session, &ctx, false, 6.0).unwrap(),
+        [r#"["stop",6]"#]
+    );
+    panel.stop_event_watch();
+    let (mut panel, ctx) = start(&mut session);
+    assert!(
+        poll(&mut panel, &mut session, &ctx, false, 6.0)
+            .unwrap()
+            .is_empty()
+    );
 }
