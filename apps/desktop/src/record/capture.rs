@@ -3567,6 +3567,8 @@ mod tests {
         };
         let tempo = session.playback_tempo().unwrap();
         let track = session.track_id(1).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let fader_track = session.track_id(2).unwrap();
         let pointer_track = session.track_id(3).unwrap();
         let session_stamp = session.stamp();
         app.recording.phase = Phase::Capturing(Box::new(Capture {
@@ -3619,10 +3621,12 @@ mod tests {
             });
         };
         drag(&mut app, -0.25, false);
-        assert!(app.parameter_recording.owns(
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        assert!(app.sample_hardware_fader(
             session_stamp,
-            ndms_session::AutomationTarget::Pan {
-                track: pointer_track
+            &Command::SetVolume {
+                track: fader_track,
+                value: 0.625,
             }
         ));
         output.process(&mut [[0.0; 2]; 16]);
@@ -3644,6 +3648,11 @@ mod tests {
         assert!(capture.stopping());
         assert!(!capture.recorder.audio_frames_ready(start + 32));
         drag(&mut app, 0.75, true);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        app.release_hardware_fader(
+            ndms_session::AutomationTarget::Volume { track: fader_track },
+            &ctx,
+        );
         let mut tail = [[0.0; 2]; 7];
         tail[6] = [-0.625; 2];
         assert_eq!(physical.push(stamp.generation, start + 32, &tail), 7);
@@ -3669,7 +3678,12 @@ mod tests {
         app.finish_recording_save(&ctx, Saved { review, document });
         let saved = ProjectDocument::open(&path).unwrap();
         let rows = &saved.manifest()["tracks"];
-        for (track, target, value) in [(1, 0, 0.5), (3, 1, -0.25)] {
+        for (track, target, value) in [
+            (1, 0, 0.5),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            (2, 0, 0.625),
+            (3, 1, -0.25),
+        ] {
             let lane = &rows[track]["automation"][0];
             assert_eq!(lane["target"], target);
             let points = lane["points"].as_array().unwrap();
