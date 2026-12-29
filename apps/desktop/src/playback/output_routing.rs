@@ -97,21 +97,65 @@ impl OutputPairs {
     }
 
     pub(super) fn available(self, channels: u16) -> Self {
-        let fits = |pair: ChannelPair| {
-            pair.left != pair.right && pair.left < channels && pair.right < channels
-        };
-        let main = if fits(self.main) {
-            self.main
-        } else {
-            ChannelPair::default()
-        };
-        let cue = self.cue.filter(|cue| {
-            fits(*cue)
-                && ![main.left, main.right].contains(&cue.left)
-                && ![main.left, main.right].contains(&cue.right)
-        });
+        let fit = |pair: ChannelPair| pair.available_output(channels);
+        let main = fit(self.main).unwrap_or_else(|| ChannelPair::default().at_width(channels));
+        let cue = self.cue.and_then(fit).filter(|cue| !main.overlaps(*cue));
         Self { main, cue }
     }
+}
+
+pub(super) fn choices(channels: u16) -> impl Iterator<Item = ChannelPair> {
+    (0..channels).step_by(2).map(move |left| {
+        ChannelPair {
+            left,
+            right: left + 1,
+        }
+        .at_width(channels)
+    })
+}
+
+pub(crate) fn channel_label(pair: ChannelPair) -> String {
+    let first = u32::from(pair.left) + 1;
+    if pair.is_mono() {
+        format!("{first} (mono)")
+    } else {
+        format!("{first}/{}", u32::from(pair.right) + 1)
+    }
+}
+
+pub(super) fn pair_picker(
+    ui: &mut Ui,
+    name: &str,
+    pair: &mut ChannelPair,
+    other: Option<ChannelPair>,
+    channels: u16,
+) {
+    let label = |pair| format!("Output {}", channel_label(pair));
+    let current = pair.at_width(channels);
+    let mut text = label(current);
+    if current.available_output(channels).is_none() {
+        text.push_str(" (unavailable)");
+    }
+    ui.horizontal_wrapped(|ui| {
+        let caption = ui.label(secondary(name));
+        egui::ComboBox::from_id_salt(("output-pair", name))
+            .width(170.)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for choice in choices(channels) {
+                    ui.add_enabled_ui(other.is_none_or(|p| !p.overlaps(choice)), |ui| {
+                        if ui
+                            .selectable_label(choice == current, label(choice))
+                            .clicked()
+                        {
+                            *pair = choice;
+                        }
+                    });
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+    });
 }
 
 impl Playback {
@@ -457,6 +501,218 @@ mod tests {
             device_output_channels(Some("wasapi:other"), Some(4), Some(&output)),
             4
         );
+    }
+
+    #[test]
+    fn f0031_select_and_reopen_main_cue_and_click_on_mono_and_odd_devices() {
+        use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role};
+
+        fn button(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(text) && !n.is_disabled())
+                .unwrap_or_else(|| panic!("missing button {text}"))
+                .0
+        }
+        fn combo(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
+            nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::ComboBox
+                        && (n.value() == Some(text) || n.label() == Some(text))
+                        && !n.is_disabled()
+                })
+                .unwrap_or_else(|| panic!("missing picker {text}"))
+                .0
+        }
+
+        let mut storage = Storage::default();
+        for channels in [1, 3, 4, 5] {
+            let ctx = Context::default();
+            crate::theme::install_offscreen(&ctx, false);
+            ctx.enable_accesskit();
+            let mut playback = Playback::default();
+            playback.load_output_pairs(Some(&storage));
+            let mut midi = crate::midi_monitor::Monitor::default();
+            let id = format!("test:{channels}");
+            let device = AudioDeviceInfo {
+                id: id.clone(),
+                name: "Synthetic".into(),
+                is_default_output: true,
+                is_default_input: false,
+                input_channels: None,
+                output_channels: Some(channels),
+                sample_rate: Some(48_000),
+                buffer_frames: Some(128),
+            };
+            let mut devices = Devices {
+                visible: true,
+                inventory: Some(Ok(DeviceInventory {
+                    audio: vec![device.clone()],
+                    midi: ndms_io::MidiInventory {
+                        backend: None,
+                        inputs: vec![],
+                        outputs: vec![],
+                        error: None,
+                    },
+                })),
+                ..Default::default()
+            };
+            let session = ProjectSession::new(ProjectDocument::new());
+            let mut frame = |playback: &mut Playback, target: Option<NodeId>| {
+                let mut action = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        events: target
+                            .into_iter()
+                            .map(|target| {
+                                egui::Event::AccessKitActionRequest(ActionRequest {
+                                    action: Action::Click,
+                                    target,
+                                    data: None,
+                                })
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        action =
+                            devices.show(ctx, playback, Some(&session), None, &mut midi, false);
+                    },
+                );
+                let mut connected = None;
+                match action {
+                    Some(crate::Action::SetOutputPairs(key, pairs)) => {
+                        assert_eq!(key, id);
+                        assert!(playback.set_output_pairs(key, pairs));
+                    }
+                    Some(crate::Action::SetClickOutput(key, click)) => {
+                        playback.set_click_output(key, click)
+                    }
+                    Some(crate::Action::Connect(route)) => {
+                        connected = Some(OutputPairs::from(&route.settings))
+                    }
+                    None => {}
+                    _ => panic!("unexpected device action"),
+                }
+                (
+                    output.platform_output.accesskit_update.unwrap().nodes,
+                    connected,
+                )
+            };
+            frame(&mut playback, None);
+            let (initial, _) = frame(&mut playback, None);
+            if channels == 1 {
+                combo(&initial, "Output 1 (mono)");
+                let (_, route) = frame(&mut playback, Some(button(&initial, "Connect output")));
+                assert_eq!(
+                    route,
+                    Some(OutputPairs {
+                        main: ChannelPair::mono(0),
+                        cue: None
+                    })
+                );
+                continue;
+            }
+            frame(&mut playback, Some(button(&initial, "Separate Cue output")));
+            let (nodes, _) = frame(&mut playback, None);
+            let mut expected = OutputPairs {
+                main: ChannelPair::default(),
+                cue: Some(if channels == 3 {
+                    ChannelPair::mono(2)
+                } else {
+                    ChannelPair { left: 2, right: 3 }
+                }),
+            };
+            assert_eq!(playback.output_pairs.get(&id), Some(&expected));
+            if channels == 5 {
+                frame(&mut playback, Some(combo(&nodes, "Output 3/4")));
+                let (choices, _) = frame(&mut playback, None);
+                assert!(
+                    !choices
+                        .iter()
+                        .any(|(_, node)| node.label() == Some("Output 1/2") && !node.is_disabled())
+                );
+                frame(&mut playback, Some(button(&choices, "Output 5 (mono)")));
+                expected.cue = Some(ChannelPair::mono(4));
+                assert_eq!(playback.output_pairs.get(&id), Some(&expected));
+            }
+            let (nodes, _) = frame(&mut playback, None);
+            frame(&mut playback, Some(combo(&nodes, "Main")));
+            let (choices, _) = frame(&mut playback, None);
+            frame(&mut playback, Some(button(&choices, "Both")));
+            let (nodes, _) = frame(&mut playback, None);
+            let (_, route) = frame(&mut playback, Some(button(&nodes, "Connect output")));
+            assert_eq!(route, Some(expected));
+            playback.save_output_pairs(&mut storage);
+            let mut restored = Playback::default();
+            restored.load_output_pairs(Some(&storage));
+            let mut settings = OutputSettings::default();
+            restored.restore_device_pairs(&mut settings, std::slice::from_ref(&device));
+            assert_eq!(OutputPairs::from(&settings), expected);
+            assert_eq!(
+                restored.output_click[&id].destination,
+                ClickDestination::Both
+            );
+            let (nodes, _) = frame(&mut restored, None);
+            frame(&mut restored, Some(button(&nodes, "Separate Cue output")));
+            assert_eq!(
+                restored.output_click[&id].destination,
+                ClickDestination::Main
+            );
+            if channels % 2 == 1 {
+                let (nodes, _) = frame(&mut restored, None);
+                frame(&mut restored, Some(combo(&nodes, "Output 1/2")));
+                let (choices, _) = frame(&mut restored, None);
+                let mono = format!("Output {channels} (mono)");
+                frame(&mut restored, Some(button(&choices, &mono)));
+                let (nodes, _) = frame(&mut restored, None);
+                frame(&mut restored, Some(button(&nodes, "Separate Cue output")));
+                assert_eq!(
+                    restored.output_pairs[&id],
+                    OutputPairs {
+                        main: ChannelPair::mono(channels - 1),
+                        cue: Some(ChannelPair::default()),
+                    }
+                );
+            }
+            assert!(!session.can_undo());
+        }
+    }
+
+    #[test]
+    fn f0031_restore_narrows_a_saved_pair_without_overwriting_the_profile_or_leaking_cue() {
+        let profile = OutputPairs {
+            main: ChannelPair { left: 4, right: 5 },
+            cue: Some(ChannelPair { left: 2, right: 3 }),
+        };
+        assert_eq!(
+            profile.available(5),
+            OutputPairs {
+                main: ChannelPair::mono(4),
+                ..profile
+            }
+        );
+        assert_eq!(
+            profile.available(3),
+            OutputPairs {
+                main: ChannelPair::default(),
+                cue: Some(ChannelPair::mono(2))
+            }
+        );
+        assert_eq!(
+            profile.available(1),
+            OutputPairs {
+                main: ChannelPair::mono(0),
+                cue: None
+            }
+        );
+        assert_eq!(profile.available(6), profile);
+        let overlap = OutputPairs {
+            cue: Some(ChannelPair::default()),
+            ..profile
+        };
+        assert_eq!(overlap.available(3), OutputPairs::default());
     }
 
     #[test]

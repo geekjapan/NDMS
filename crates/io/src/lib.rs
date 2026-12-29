@@ -218,6 +218,11 @@ impl ChannelPair {
         }
     }
 
+    pub fn available_output(self, channels: u16) -> Option<Self> {
+        let pair = self.at_width(channels);
+        pair.validate_output(Some(channels)).ok().map(|_| pair)
+    }
+
     fn validate(self, channels: u16) -> Result<(), IoError> {
         if self.left == self.right {
             return Err(IoError::DuplicateChannels);

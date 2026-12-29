@@ -103,7 +103,7 @@ pub(super) fn strip(
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
-                    let pair = format!("{}/{}", pair.left + 1, pair.right + 1);
+                    let pair = crate::playback::channel_label(*pair);
                     (
                         secondary(format!("{pair} unavailable")).color(WARNING),
                         format!("Cue output {pair} is configured but unavailable."),
