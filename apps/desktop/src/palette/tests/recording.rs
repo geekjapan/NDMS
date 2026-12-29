@@ -157,7 +157,7 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     select_clip(&mut app);
-    // A take into a Session slot keeps the project it started from.
+    // A slot that waits for its boundary keeps the project it started from.
     let session = &mut app.workspace.as_mut().unwrap().session;
     let track = session.track_id(0).unwrap();
     let stamp = session
