@@ -248,7 +248,10 @@ pub(crate) fn edit(
     } else {
         pins.retain(|p| !matches(&p["target"]));
     }
-    document.prune_empty_controller_overrides();
+    // An explicit empty global copy overrides the workstation defaults, including on undo.
+    if track.is_some() || *change != ControllerOverride::Reset {
+        document.prune_empty_controller_overrides();
+    }
     Ok(())
 }
 

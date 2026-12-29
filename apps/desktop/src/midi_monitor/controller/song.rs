@@ -83,9 +83,27 @@ fn label(target: Target, session: &ProjectSession) -> String {
     .into()
 }
 
+const DEFAULTS_KEY: &str = "midi-controller-track-free-defaults";
+
+fn track_free(target: Target) -> bool {
+    matches!(target, Target::Master | Target::CueLevel)
+        || TRANSPORT.iter().any(|entry| entry.0 == target)
+}
+
+fn same_pin(a: &Change, b: &Change) -> bool {
+    matches!((a,b),(
+        Change::Pin{profile:a,control:x,..},
+        Change::Pin{profile:b,control:y,..}
+    ) if a==b && x==y)
+}
+
 #[derive(Default)]
 pub(super) struct Song {
     changes: Vec<(Target, Change)>,
+    defaults: Vec<(Target, Change)>,
+    inherited: Vec<(Target, Change)>,
+    using_defaults: bool,
+    submitted: Option<(Target, Change)>,
     pub(super) learn: bool,
     learned: Vec<SongMidiMapping>,
     pub(super) routes: mapping::SongRoutes,
@@ -95,6 +113,47 @@ pub(super) struct Song {
 }
 
 impl Song {
+    pub(super) fn load_defaults(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let entries: Vec<(Target, Change)> = storage
+            .and_then(|s| eframe::get_value(s, DEFAULTS_KEY))
+            .unwrap_or_default();
+        for (target, change) in entries {
+            if track_free(target) {
+                self.remember(target, change);
+            }
+        }
+    }
+
+    pub(super) fn save_defaults(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, DEFAULTS_KEY, &self.defaults);
+    }
+
+    fn remember(&mut self, target: Target, change: Change) {
+        self.defaults
+            .retain(|(t, c)| *t != target && !same_pin(c, &change));
+        if track_free(target) && change != Change::Reset {
+            self.defaults.push((target, change));
+        }
+    }
+
+    pub(super) fn stage(&mut self, command: Command, edits: &mut Edits) {
+        if let Command::SetControllerOverride { target, change } = &command {
+            if self.using_defaults {
+                edits.song_mappings.extend(
+                    self.changes
+                        .iter()
+                        .filter(|(t, _)| track_free(*t))
+                        .map(|(t, c)| Command::SetControllerOverride {
+                            target: *t,
+                            change: c.clone(),
+                        }),
+                );
+            }
+            self.submitted = Some((*target, change.clone()));
+        }
+        edits.song_mappings.push(command);
+    }
+
     pub(super) fn sync(&mut self, session: Option<&ProjectSession>, changed_project: bool) -> bool {
         self.learned = session
             .into_iter()
@@ -129,12 +188,34 @@ impl Song {
                 routes.push((target, range));
             }
         }
-        let changes = session
+        let mut changes = session
             .map(ProjectSession::controller_overrides)
             .unwrap_or_default();
         if changed_project {
             self.picker = None;
             self.learn = false;
+            self.submitted = None;
+            self.inherited.clone_from(&self.defaults);
+        } else if let Some((target, change)) = self.submitted.take()
+            && changes
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map_or(&Change::Reset, |(_, c)| c)
+                == &change
+        {
+            self.remember(target, change);
+        }
+        self.using_defaults = session.is_some_and(|s| {
+            s.document()
+                .controller_overrides()
+                .is_none_or(|file| file["global"] != true)
+        });
+        if self.using_defaults {
+            for (target, change) in &self.inherited {
+                if !changes.iter().any(|(_, c)| same_pin(c, change)) {
+                    changes.push((*target, change.clone()));
+                }
+            }
         }
         if changed_project || self.changes != changes {
             self.changes = changes;
@@ -456,6 +537,9 @@ impl Controller {
                     }
                 });
             self.song.picker = Some(target);
+            if track_free(target) {
+                ui.label("Master, cue level and transport changes also set this computer’s defaults for songs without their own assignments.");
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!self.song.unbound(target), quiet_button("Unbind"))

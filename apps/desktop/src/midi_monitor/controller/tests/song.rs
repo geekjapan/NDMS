@@ -865,6 +865,30 @@ fn only_local_track_free_edits_set_defaults_and_the_first_strip_edit_takes_a_son
         poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
         [Command::SetMasterVolume { .. }]
     ));
+    let edits = frame(&mut fresh, &second, &ctx, Some("Back to default"));
+    second.apply_manual(second.stamp(), &edits).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+    second.undo(second.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    second.redo(second.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+    fresh.save(&mut storage);
+    let mut cleared = Controller::load(Some(&storage));
+    cleared.rematch_profile(&Catalog::default());
+    cleared.profile.pickup_choice = Some(false);
+    assert!(matches!(
+        poll(&mut cleared, &song(), &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
     let reopened = ProjectSession::new(copy);
     assert!(matches!(
         poll(&mut controller(), &reopened, &[[0xb0, 105, 0]]).as_slice(),

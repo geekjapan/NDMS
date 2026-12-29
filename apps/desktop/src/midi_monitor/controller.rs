@@ -519,7 +519,9 @@ impl Controller {
     }
 
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        Self::load_at(storage, STORAGE_KEY, PROFILE_KEY)
+        let mut controller = Self::load_at(storage, STORAGE_KEY, PROFILE_KEY);
+        controller.song.load_defaults(storage);
+        controller
     }
 
     pub(super) fn load_at(
@@ -545,6 +547,7 @@ impl Controller {
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         self.save_at(storage, STORAGE_KEY, PROFILE_KEY);
+        self.song.save_defaults(storage);
     }
 
     pub(super) fn save_at(&self, storage: &mut dyn eframe::Storage, mappings: &str, profile: &str) {
@@ -1648,7 +1651,7 @@ impl Controller {
         if let Some((_, command)) = song_mapping_edit {
             *budget = 0;
             ctx.request_repaint();
-            edits.song_mappings.push(command);
+            self.song.stage(command, &mut edits);
         }
         if let Some(routing) = launch_routing {
             if let Some((stamp, command)) = self.mapping_edit.take()
