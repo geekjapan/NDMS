@@ -2475,7 +2475,7 @@ impl Desktop {
                         actions,
                     );
                     if !self.settings.is_open() {
-                        self.settings.updates.notice(ui, &translation);
+                        self.settings.updates.notice(ui, &translation, actions);
                     }
                     if let Some(fps) = self.settings.graphics_fps_label()
                         && ui.available_width() >= 100.0
@@ -2612,7 +2612,7 @@ impl Desktop {
                     .scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
                         mark(ui, 49.0);
                         if !self.settings.is_open() {
-                            self.settings.updates.notice(ui, &translation);
+                            self.settings.updates.notice(ui, &translation, actions);
                         }
                         ui.add_space(17.0);
                         ui.label(strong(tr("Open a project"), 48.0));

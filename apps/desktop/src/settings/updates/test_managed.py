@@ -52,7 +52,7 @@ class DesktopUpdate(unittest.TestCase):
                         puts("{label} {reported or version}");
                         return 0;
                     }}
-                    FILE *out = fopen("restarted", "w");
+                    FILE *out = fopen({json.dumps(str(self.base / "restarted"))}, "w");
                     if (!out) return 1;
                     fprintf(out, "%s\\n", "{version}");
                     for (int i = 1; i < argc; ++i) fprintf(out, "%s\\n", argv[i]);
@@ -165,6 +165,16 @@ class DesktopUpdate(unittest.TestCase):
         self.run_step("apply", version="0.3.0", expected=1)
         self.assertEqual(update.status(self.root)["active"], "0.1.0")
         self.assertIsNone(update.status(self.root)["pending"])
+
+
+def make_fixture(directory, current):
+    case = DesktopUpdate()
+    case.base = Path(directory)
+    old, active = case.package(current)
+    update.initialize(case.base / "sandbox", TARGET, old, active)
+    case.new, _ = case.package("2.1.0")
+    image = case.image()
+    print(active, package.sha256(image))
 
 
 if __name__ == "__main__":
