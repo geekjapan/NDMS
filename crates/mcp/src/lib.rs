@@ -26,9 +26,9 @@ mod sample_load;
 pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
-    GeneratedMultisamplePreset, MAX_SCRIPT_MULTISAMPLE_SOURCES, MultisampleRequest,
-    MultisampleSource, MultisampleWork, PreparedMultisample, ScriptMultisampleCatalog,
-    generated_preset_reference,
+    GeneratedMultisamplePreset, MAX_MULTISAMPLE_SOURCES, MAX_SCRIPT_MULTISAMPLE_SOURCES,
+    MultisampleRequest, MultisampleSource, MultisampleWork, PreparedMultisample,
+    ScriptMultisampleCatalog, generated_preset_reference,
 };
 mod factory_kit;
 pub use factory_kit::{FactoryKitLoad, FactoryKitRequest, PreparedFactoryKitLoad};
@@ -41,7 +41,7 @@ pub use mosaic_packs::{
 };
 mod scene_capture;
 mod script_tools;
-pub use script_tools::{ApprovedUserToolSource, ScriptDraft};
+pub use script_tools::{ApprovedUserToolSource, PendingUserTool, ScriptDraft, UserToolDraft};
 mod server;
 mod theme_preview;
 pub use theme_preview::{ThemePreview, ThemePreviewSurface};

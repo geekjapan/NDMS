@@ -16,7 +16,7 @@ use super::{
     audio_view, edit_waveform_adsr, number, paint_audio_ruler,
     tools::Tool,
 };
-use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
+use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_bar};
 use crate::settings::Language;
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
@@ -467,8 +467,9 @@ pub(super) fn waveform(
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
     language: Language,
     out: &mut Vec<Command>,
-) -> Option<crate::edit_grid::GridScale> {
+) -> Option<GridScale> {
     let meter = audio_tools::local_meter(target);
+    let bar = f64::from(project_bar(target.session));
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
         return None;
     };
@@ -487,8 +488,10 @@ pub(super) fn waveform(
         |ui, pixels| {
             settings.control(
                 ui,
-                pixels / timing.warp.beats,
-                meter.at_beat(0.).marker.beats_per_bar(),
+                GridScale {
+                    zoom: pixels / timing.warp.beats,
+                    bar,
+                },
                 true,
             );
         },
@@ -583,6 +586,7 @@ pub(super) fn waveform(
         meter: &meter,
         settings: *settings,
         zoom: axis.pixels_per_unit,
+        bar,
     };
     let mut window = audio_tools::Window {
         start: begin,
@@ -968,7 +972,7 @@ pub(super) fn waveform(
             warp: Some(timing.warp),
         });
     }
-    (!adsr_handles).then(|| grid.scale(0.))
+    (!adsr_handles).then(|| grid.scale())
 }
 
 pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {

@@ -68,7 +68,7 @@ pub(crate) struct ScriptPanel {
     source_editor: Option<egui::Id>,
     library: library::Library,
     search: String,
-    mcp_draft: Option<authoring::McpDraft>,
+    mcp_drafts: authoring::Pending,
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
     midi_runs: midi_runs::Runs,
@@ -178,8 +178,9 @@ enum Intent {
     UpdateLibrary,
     UseLibraryVersion,
     ExportTool(crate::custom_devices::export::Destination),
-    ReviewMcpDraft,
-    DiscardMcpDraft,
+    ReviewMcpDraft(String),
+    DiscardMcpDraft(String),
+    HoldMcpDraft,
     DiscardDraft,
     SaveDraft,
     ContinueDraft,
@@ -263,7 +264,7 @@ pub(crate) struct SourceShare<'a> {
     pub(crate) bundle: &'a BundleScript,
     pub(crate) declaration: &'a ToolDeclaration,
     pub(crate) id: &'a str,
-    pub(crate) has_draft: bool,
+    pub(crate) draft: Option<(&'a str, &'a str)>,
 }
 
 #[derive(Clone)]
@@ -1228,6 +1229,7 @@ impl ScriptPanel {
 
     fn sync_project(&mut self, session: &ProjectSession) {
         self.clear_stale_draft(session.stamp());
+        self.follow_scripts(session);
         let generation = session.stamp().generation;
         let root = session.document().root();
         if !self
@@ -1237,6 +1239,7 @@ impl ScriptPanel {
         {
             self.reset();
             self.scope = Some((generation, root.to_path_buf()));
+            self.mcp_drafts = authoring::Pending::load(session);
             if let Err(error) = self.remembered.load() {
                 self.feedback = Some(Err(format!(
                     "Could not read local script approvals. {error}"
@@ -1472,7 +1475,7 @@ impl ScriptPanel {
             bundle: &review.bundle,
             declaration: review.shareable_declaration()?,
             id,
-            has_draft: self.has_mcp_draft(id),
+            draft: self.proposal(id),
         })
     }
 
@@ -2431,6 +2434,7 @@ impl ScriptPanel {
                 };
                 if ui
                     .add_enabled(mcp_scripting_available, theme::quiet_button(source_action))
+                    .on_hover_text("Clients can read this source and the draft that waits for it.")
                     .clicked()
                 {
                     intent = Some(Intent::ToggleSourceShare);
@@ -2754,8 +2758,9 @@ impl ScriptPanel {
             | Intent::UpdateLibrary
             | Intent::UseLibraryVersion
             | Intent::ExportTool(_)
-            | Intent::ReviewMcpDraft
-            | Intent::DiscardMcpDraft
+            | Intent::ReviewMcpDraft(_)
+            | Intent::DiscardMcpDraft(_)
+            | Intent::HoldMcpDraft
             | Intent::DiscardDraft
             | Intent::SaveDraft
             | Intent::ContinueDraft
@@ -3034,12 +3039,12 @@ impl ScriptPanel {
                 };
                 let share = matches!(intent, Intent::RunWithSources(_));
                 let require_device = matches!(intent, Intent::RunWithSources(Some(_)));
-                let has_draft = share
-                    && self
-                        .review
-                        .as_ref()
-                        .and_then(|review| source_reads::selected_id(session, review))
-                        .is_some_and(|id| self.has_mcp_draft(id));
+                let draft = share
+                    .then_some(self.review.as_ref())
+                    .flatten()
+                    .and_then(|review| source_reads::selected_id(session, review))
+                    .and_then(|id| self.proposal(id))
+                    .map(|(source, request)| (source.to_owned(), request.to_owned()));
                 let (tool_call, purpose) = match intent {
                     Intent::RunPalette { tool, arguments } => {
                         (Some((tool, arguments)), Purpose::Run)
@@ -3190,8 +3195,16 @@ impl ScriptPanel {
                                 .into(),
                         );
                     }
-                    source_reads::attach(run, session, review, has_draft, device)
-                        .map_err(|error| error.to_string())?
+                    source_reads::attach(
+                        run,
+                        session,
+                        review,
+                        draft
+                            .as_ref()
+                            .map(|(source, request)| (source.as_str(), request.as_str())),
+                        device,
+                    )
+                    .map_err(|error| error.to_string())?
                 } else {
                     run
                 };

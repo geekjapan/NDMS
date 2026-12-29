@@ -14,7 +14,7 @@ use ndms_session::{
 };
 
 use super::{
-    Card, CardLayout, Chain, DeviceEditor, card_name,
+    Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
@@ -296,16 +296,6 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
-                        #[cfg(any(
-                            target_os = "macos",
-                            all(
-                                any(windows, target_os = "linux"),
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            )
-                        ))]
-                        if self.selected == Some(card.id) {
-                            self.plugins.show_master_parameters(ui, session, card);
-                        }
                         if self.is_selected(card.id) && kind(card) == Some(4) && !is_plugin(card) {
                             let observer = self
                                 .device_meters
@@ -324,9 +314,8 @@ impl DeviceEditor {
                                 });
                             }
                         }
-                        if self.selected == Some(card.id) && rack_kind(card).is_some() {
-                            let _text = crate::theme::device_card_text(ui);
-                            self.card_body(ui, card, chain, commands, CardLayout::default());
+                        if self.selected == Some(card.id) {
+                            self.master_card(ui, card, chain, commands);
                         }
                     });
                 }

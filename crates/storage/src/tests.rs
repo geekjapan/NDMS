@@ -587,6 +587,47 @@ fn a_meter_marker_that_loses_its_unknown_fields_is_rejected() {
 }
 
 #[test]
+fn only_the_deleted_meter_marker_may_give_up_its_unknown_fields() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({"transport": {"meterMarkers": [
+            {"bar":0, "numerator":4, "denominator":4},
+            {"bar":2, "numerator":3, "denominator":4, "future":{"tag":7}},
+            {"bar":5, "numerator":3, "denominator":4, "future":{"tag":7}}
+        ]}}),
+    );
+    let deleted = source.manifest()["transport"]["meterMarkers"][2].clone();
+    let edited = |rows: Value| {
+        let mut manifest = source.manifest().clone();
+        manifest["transport"]["meterMarkers"] = rows;
+        source
+            .with_meter_marker_removal(deleted.clone())
+            .with_manifest(manifest)
+            .unwrap()
+    };
+    let first = json!({"bar":0, "numerator":4, "denominator":4});
+    let kept = json!({"bar":2, "numerator":3, "denominator":4, "future":{"tag":7}});
+    let placed = |bar: u32| json!({"bar":bar, "numerator":7, "denominator":8});
+
+    let replaced = root.path().join("replaced.nota");
+    save_as(&edited(json!([first, kept, placed(5)])), &replaced).unwrap();
+
+    // One deletion covers one marker, even beside another with the same fields.
+    let destination = root.path().join("copy.nota");
+    for rows in [
+        json!([first, placed(2), placed(5)]),
+        json!([first, placed(2)]),
+    ] {
+        assert!(matches!(
+            save_as(&edited(rows), &destination),
+            Err(SaveError::Metadata(path)) if path == "/transport/meterMarkers/1"
+        ));
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn ambiguous_edited_device_reorder_with_opaque_metadata_is_rejected() {
     let root = tempdir().unwrap();
     let source = project(

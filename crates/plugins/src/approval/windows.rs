@@ -38,7 +38,7 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8_192;
 const MAX_DEPTH: usize = 24;
 const MAX_RELATIVE_BYTES: usize = 4_096;
-const INVALID_ARTIFACT: &str = "select a Windows VST3 bundle or VST2 DLL";
+const INVALID_ARTIFACT: &str = "select a Windows VST3 bundle, single-file VST3 or VST2 DLL";
 const UNSAFE_ENTRY: &str = "plugin contains a reparse point, link, named stream, or non-local file";
 const LIMIT: &str = "plugin artifact exceeds the snapshot size, file count, or nesting limit";
 const CHANGED_SOURCE: &str = "selected plugin artifact changed; select and approve it again";
@@ -57,7 +57,9 @@ impl StagedBinary {
         let name = source.file_name().ok_or(invalid(INVALID_ARTIFACT))?;
         let directory = match (format, source.extension().and_then(OsStr::to_str)) {
             (BinaryFormat::Vst2, Some("dll")) => false,
-            (BinaryFormat::Vst3, Some("vst3")) => true,
+            // Older VST3 plug-ins are one DLL. It gets the same checks as a VST2 DLL.
+            // `inspect` opens the path again and refuses it if its kind has changed.
+            (BinaryFormat::Vst3, Some("vst3")) => fs::symlink_metadata(source)?.is_dir(),
             _ => return Err(invalid(INVALID_ARTIFACT)),
         };
         #[cfg(target_arch = "x86_64")]
