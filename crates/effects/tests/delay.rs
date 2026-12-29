@@ -478,6 +478,39 @@ fn chamber_longer_queued_user_ir_keeps_the_stopped_tail_budget() {
 }
 
 #[test]
+fn chamber_structural_user_ir_edit_rings_out_old_input_and_feeds_only_the_new_layout() {
+    let params = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0), (14, 1.0)];
+    let mut prior = effect_with_state(20, 48_000, &params, Some(&user_ir()));
+    let mut stereo = b"CHMB".to_vec();
+    for word in [1, 1, 0, 48_000_f32.to_bits(), 2, 4096] {
+        stereo.extend(word.to_le_bytes());
+    }
+    stereo.extend(1.0_f32.to_le_bytes());
+    stereo.extend((-1.0_f32).to_le_bytes());
+    stereo.resize(28 + 4096 * 8, 0);
+    let mut next = effect_with_state(20, 48_000, &params, Some(&stereo));
+    let observer = next.enable_observation().unwrap();
+    // Let the initial dry and wet gain ramps settle before measuring polarity.
+    for i in 0..64 {
+        prior.process(&mut [[0.0; 2]; 128], context(i * 128, 120.0));
+    }
+    prior.process(&mut [[1.0, 0.0]], context(0, 120.0));
+    ALLOCATION_EVENTS.set(Some(0));
+    assert!(next.continue_morph_from(&mut prior));
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    let mut tail = vec![[0.0; 2]; next.tail_frames() as usize];
+    tail[127] = [0.5, 0.5];
+    for chunk in tail.chunks_mut(128) {
+        chamber_block(&mut next, &observer, chunk);
+    }
+    assert!(tail[127][0] > 0.1 && tail[127][1] < -0.1, "{:?}", tail[127]);
+    assert!(tail[2999][0] < -0.03);
+    assert!(tail[3127].iter().all(|s| s.abs() < 1e-5));
+    assert!(!next.has_pending_update());
+    assert_eq!(next.save_state(), Some(stereo));
+}
+
+#[test]
 fn chamber_renaming_identical_audio_does_not_double_the_response() {
     let mut state = user_ir();
     let params = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
