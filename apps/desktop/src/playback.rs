@@ -212,6 +212,7 @@ pub(crate) enum GraphChange {
     Replace,
     MidiNotes,
     Tempo,
+    ListenerTempo,
     StrataTempo {
         source: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -223,6 +224,15 @@ pub(crate) enum GraphChange {
     Routing,
     CustomAudioApproval,
     CustomReplacement,
+}
+
+impl GraphChange {
+    fn changes_tempo(self) -> bool {
+        matches!(
+            self,
+            Self::Tempo | Self::ListenerTempo | Self::StrataTempo { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2567,9 +2577,6 @@ impl Playback {
             }
             change = GraphChange::Replace;
         }
-        if !self.listener_graph.transport.is_empty() {
-            change = GraphChange::Tempo;
-        }
         if matches!(
             change,
             GraphChange::Presentation | GraphChange::PreserveRender
@@ -2596,6 +2603,15 @@ impl Playback {
             // An outstanding or rejected edit must be prepared from the latest document.
             change = GraphChange::Routing;
         }
+        if !self.listener_graph.transport.is_empty() {
+            change = match change {
+                GraphChange::Routing | GraphChange::SessionGates => GraphChange::ListenerTempo,
+                GraphChange::Replace
+                | GraphChange::MidiNotes
+                | GraphChange::SessionSlotLength(_) => GraphChange::Tempo,
+                other => other,
+            };
+        }
         if !self.connecting_output()
             && let Some((receipt, bindings)) = &self.hosted_install
             && bindings.change == GraphChange::CustomAudioApproval
@@ -2604,10 +2620,8 @@ impl Playback {
                 self.hosted_install = None;
                 self.custom_audio_attach.clear();
             } else {
-                let changes_tempo =
-                    |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
                 let change = match self.edit_after_custom_audio_attach {
-                    Some((_, prior)) if changes_tempo(prior) || changes_tempo(change) => {
+                    Some((_, prior)) if prior.changes_tempo() || change.changes_tempo() => {
                         GraphChange::Tempo
                     }
                     Some(_) => GraphChange::Replace,
@@ -2653,10 +2667,14 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            let changes_tempo =
-                |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
-            change = if changes_tempo(change)
-                || self.unpublished_non_routing_edit.is_some_and(changes_tempo)
+            change = if self.unpublished_non_routing_edit == Some(GraphChange::ListenerTempo)
+                && matches!(change, GraphChange::ListenerTempo | GraphChange::Routing)
+            {
+                GraphChange::ListenerTempo
+            } else if change.changes_tempo()
+                || self
+                    .unpublished_non_routing_edit
+                    .is_some_and(GraphChange::changes_tempo)
             {
                 GraphChange::Tempo
             } else {
@@ -2702,7 +2720,9 @@ impl Playback {
                 self.graph_target = Some(target);
                 let hold_continues = matches!(
                     change,
-                    GraphChange::Routing | GraphChange::SessionSlotLength(_)
+                    GraphChange::Routing
+                        | GraphChange::ListenerTempo
+                        | GraphChange::SessionSlotLength(_)
                 );
                 if hold_continues {
                     let slot = previous_release
@@ -3051,6 +3071,9 @@ impl Playback {
                             GraphChange::MidiNotes => control.publish_midi_notes(target, renderer),
                             GraphChange::Replace => control.publish(target, renderer),
                             GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
+                            GraphChange::ListenerTempo => {
+                                control.publish_listener_tempo(target, renderer)
+                            }
                             GraphChange::StrataTempo { source, effect } => {
                                 control
                                     .publish_strata_tempo(prepared, renderer, source, effect)

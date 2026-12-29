@@ -690,7 +690,7 @@ impl ScriptPanel {
             ctx.request_repaint();
         }
         match before {
-            Some(before) if before != clock(session) => GraphChange::Tempo,
+            Some(before) if before != clock(session) => GraphChange::ListenerTempo,
             Some(_) => GraphChange::Routing,
             None => GraphChange::Replace,
         }
