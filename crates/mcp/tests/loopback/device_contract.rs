@@ -582,3 +582,135 @@ fn auto_shift_follow_displays_the_effective_scale_without_rewriting_imported_val
     });
     assert_eq!(session.document().manifest(), &original);
 }
+
+#[test]
+fn auto_shift_mcp_reads_the_playing_scale_and_rejects_past_graphs() {
+    use ndms_engine::{NodeId, Renderer};
+    use ndms_session::DeviceKind;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":0},
+            "midiEffects":[{"kind":2,"params":[5,1]}],
+            "automation":[{"target":4,"deviceIndex":0,"paramIndex":0,
+                "points":[{"beat":0,"value":2}]}],
+            "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+                {"pitch":69,"start":0,"length":2,"velocity":1}
+            ]}],
+            "devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.36,0,0.5,1]}]}
+        ]}))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, 96_000).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let insert = renderer.observe_effects().pop().unwrap();
+    assert_eq!(insert.id.node, NodeId::Track(0));
+    let observer = insert.observer.unwrap();
+    for _ in 0..64 {
+        renderer.process(&mut [[0.; 2]; 256]);
+    }
+    let mut scope = [0.; 32];
+    assert_eq!(observer.read_scope(&mut scope), scope.len());
+    assert_eq!(scope[27], 2.);
+    server.set_effect_observers(
+        session.stamp(),
+        [(device, renderer.sample_rate(), observer)],
+    );
+    owner(&mut server, &mut session, |client| {
+        let address = json!({"track":track,"chain":"audio"});
+        let read = || {
+            result(&client.tool(
+                "get_device_state",
+                json!({"device":address,"raw":true}),
+                None,
+            ))
+        };
+        let live = read();
+        assert!(
+            live["reading"]
+                .as_str()
+                .unwrap()
+                .contains("latency 1536 smp")
+        );
+        assert!(
+            live["summary"].as_str().unwrap().starts_with("D Minor"),
+            "{}",
+            live["summary"]
+        );
+        assert_eq!(live["parameters"][0]["value"], 0.);
+        let edit = result(&client.tool(
+            "set_device_params",
+            json!({"device":address,"raw":[{"index":2,"value":0.75}]}),
+            None,
+        ));
+        assert_eq!(edit["reading"], "");
+        assert_eq!(read(), edit);
+        result(&client.tool("undo", json!({}), None));
+        let restored = read();
+        assert_eq!(restored["reading"], "");
+        assert!(restored["summary"].as_str().unwrap().starts_with("F Minor"));
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(read(), edit);
+    });
+}
+
+#[test]
+fn mcp_delay_summary_uses_running_tempo_and_delay_times() {
+    use ndms_engine::{NodeId, Renderer};
+    use ndms_session::DeviceKind;
+
+    let mut free: Vec<_> = ndms_effects::builtin_parameters(3)
+        .unwrap()
+        .iter()
+        .map(|param| param.default)
+        .collect();
+    free[..3].copy_from_slice(&[0., 0.05, 0.075]);
+    free[23] = 0.;
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":0},"devices":[
+                {"builtinKind":3},{"builtinKind":3,"params":free}
+            ],"midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":1,"velocity":1}
+            ]}]}
+        ]}))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server.set_effect_observers(
+        session.stamp(),
+        renderer.observe_effects().into_iter().map(|insert| {
+            assert_eq!(insert.id.node, NodeId::Track(0));
+            (
+                session
+                    .device_id(track, DeviceKind::Audio, insert.id.slot.unwrap())
+                    .unwrap(),
+                48_000.,
+                insert.observer.unwrap(),
+            )
+        }),
+    );
+    renderer.process(&mut [[0.; 2]; 256]);
+    owner(&mut server, &mut session, |client| {
+        for (index, expected) in ["Sync 1/8 / 1/8", "Free 100 ms / 150 ms"]
+            .into_iter()
+            .enumerate()
+        {
+            let state = result(&client.tool(
+                "get_device_state",
+                json!({"device":{"track":track,"chain":"audio","index":index},"text":[0]}),
+                None,
+            ));
+            assert!(
+                state["summary"].as_str().unwrap().starts_with(expected),
+                "{}",
+                state["summary"]
+            );
+            assert_eq!(state["texts"]["0"], state["summary"]);
+        }
+    });
+}
