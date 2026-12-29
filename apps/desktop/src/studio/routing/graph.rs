@@ -10,6 +10,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 
+pub(crate) mod activity;
 mod cv;
 mod layout;
 mod midi;
@@ -40,6 +41,7 @@ pub(in crate::studio) struct Editor {
     layout: Option<Layout>,
     scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,
+    approval_revision: u64,
     patch: Option<(Stamp, Port)>,
     cv: cv::Editor,
     cv_scopes: scope::Editor,
@@ -151,7 +153,7 @@ impl Editor {
 
     pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
         self.layout = Some(Layout::load(session.document().root(), || {
-            Graph::read(session, &super::strips(session))
+            Graph::read(session, &super::strips(session), None)
         }));
     }
 
@@ -165,7 +167,7 @@ impl Editor {
         }) {
             layout.save(
                 session.document().root(),
-                &Graph::read(session, &super::strips(session)),
+                &Graph::read(session, &super::strips(session), None),
             )?;
         }
         Ok(())
@@ -176,7 +178,7 @@ impl Editor {
         ui: &mut Ui,
         session: &ProjectSession,
         strips: &[Strip<'_>],
-        (selected, language): (Option<TrackId>, Language),
+        (selected, language, header_target): (Option<TrackId>, Language, Option<(TrackId, Rect)>),
         cards: &mut crate::studio::ModularCards<'_>,
         input: &mut StudioInput,
     ) {
@@ -185,6 +187,7 @@ impl Editor {
         let device_edits = cards.editable;
         let cv_readback = cards.cv_readback;
         let scope = selected.filter(|_| self.view == View::Track);
+        let view_changed = self.scope.is_some() != scope.is_some();
         let scope_changed = self.scope != scope;
         if scope_changed {
             self.scope = scope;
@@ -192,10 +195,13 @@ impl Editor {
             self.cv = cv::Editor::default();
             self.focused = None;
         }
-        let graph_changed = self
-            .projection
-            .as_ref()
-            .is_none_or(|(old, _)| *old != stamp);
+        let approval_revision = devices.plugin_approval_revision();
+        let graph_changed = view_changed
+            || self.approval_revision != approval_revision
+            || self
+                .projection
+                .as_ref()
+                .is_none_or(|(old, _)| *old != stamp);
         if graph_changed {
             if self
                 .projection
@@ -212,7 +218,8 @@ impl Editor {
             }
             self.patch = None;
             self.cv = cv::Editor::default();
-            let graph = Graph::read(session, strips);
+            let graph = Graph::project(session, strips, scope.is_none(), Some(devices));
+            self.approval_revision = approval_revision;
             self.cv_scopes.retain(&graph.nodes);
             self.projection = Some((stamp, graph));
         }
@@ -342,11 +349,15 @@ impl Editor {
                 .nodes
                 .iter()
                 .map(|node| {
-                    let placement = layout
+                    let mut placement = layout
                         .positions
                         .get(&node.id)
                         .copied()
                         .unwrap_or_else(|| Placement::default_for(node, node.row));
+                    if graph.rack_details.contains_key(&node.id) {
+                        let ports = node.inputs.len().max(node.outputs.len());
+                        placement.size.y = placement.size.y.max(HEADER + 21. * ports as f32 + 32.);
+                    }
                     (node, placement)
                 })
                 .collect()
@@ -416,16 +427,39 @@ impl Editor {
                     port_anchor(node, *rect, port.1, output)
                 };
 
+                let now = ui.input(|i| i.time);
+                if scope.is_none()
+                    && let Some(activity) = cards.activity
+                {
+                    activity.request();
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 for wire in &graph.wires {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
                     {
                         let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
                             theme::DANGER
-                        } else if wire.editable || wire.from.1 == Jack::Cv {
+                        } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain)
+                        {
                             wire.from.1.color()
                         } else {
                             theme::LINE
+                        };
+                        let color = if scope.is_none()
+                            && wire.from.1 != Jack::Cv
+                            && !matches!(wire.from.0, NodeId::MissingMidi(..))
+                        {
+                            color.gamma_multiply(activity::opacity(
+                                cards.activity,
+                                session,
+                                graph,
+                                wire,
+                                positioned[&wire.from.0].0.owner,
+                                now,
+                            ))
+                        } else {
+                            color
                         };
                         let mut width = 2.0;
                         if let NodeId::Modulator(track, id) = wire.from.0
@@ -522,6 +556,18 @@ impl Editor {
                         theme::readable(13.0),
                         theme::INK,
                     );
+                    if let Some(detail) = graph.rack_details.get(&node.id) {
+                        header_response
+                            .clone()
+                            .on_hover_text(format!("{} · {detail}", node.title));
+                        painter.with_clip_rect(rect.shrink(5.)).text(
+                            rect.left_bottom() + egui::vec2(9., -13.),
+                            Align2::LEFT_CENTER,
+                            detail,
+                            theme::readable(11.0),
+                            theme::MUTED,
+                        );
+                    }
                     for step in [5.0, 9.0, 13.0] {
                         painter.line_segment(
                             [
@@ -979,6 +1025,26 @@ impl Editor {
                             );
                         }
                         if !cancelled
+                            && let Some((id, rect)) = header_target
+                            && let (NodeId::Modulator(Some(source), _), Jack::Cv) = from
+                            && id != source
+                            && let Some(strip) = strips.iter().find(|s| s.id == id)
+                        {
+                            let overlay =
+                                ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(rect);
+                            if let Some(start) = anchor(from, true) {
+                                cable(&overlay, start, pointer, Stroke::new(2., Jack::Cv.color()));
+                            }
+                            overlay.rect_stroke(
+                                rect,
+                                2.,
+                                Stroke::new(2., Jack::Cv.color()),
+                                egui::StrokeKind::Inside,
+                            );
+                            if released {
+                                self.cv.drop_track(graph, from, strip);
+                            }
+                        } else if !cancelled
                             && (released || cv_control.is_some())
                             && ui.clip_rect().contains(pointer)
                             && let Some(to) = nodes.iter().rev().find_map(|(node, _)| {
@@ -1030,6 +1096,27 @@ impl Editor {
                 origin
             });
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        if device_edits
+            && let Some(track) = scope
+            && let Some(insert) =
+                egui::DragAndDrop::payload::<crate::browser::ModularInsert>(ui.ctx())
+            && insert.stamp == stamp
+            && insert.track == track
+            && ui.rect_contains_pointer(viewport.inner_rect)
+        {
+            ui.painter().rect_stroke(
+                viewport.inner_rect,
+                3.,
+                Stroke::new(2., theme::SOLO),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.focused && i.pointer.primary_released()) {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                input
+                    .window_actions
+                    .push(crate::Action::AddBrowserModulator(*insert));
+            }
+        }
         if let Some((id, position)) = palette_node
             && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
         {
@@ -1069,15 +1156,16 @@ impl Editor {
         stamp: Stamp,
         cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
         language: Language,
+        keys: &mut super::detached_keys::ModularKeys<'_>,
     ) -> bool {
         if let Some((current, graph)) = &self.projection
             && *current == stamp
             && let Some(layout) = &mut self.layout
         {
             self.cv_scopes.set_stream(cv);
-            let palette = self
-                .cv_scopes
-                .show_windows(ctx, graph, cv, language, stamp.generation);
+            let palette =
+                self.cv_scopes
+                    .show_windows(ctx, graph, cv, language, stamp.generation, keys);
             if !self.cv_scopes.changed_configs.is_empty() {
                 layout
                     .scope_configs

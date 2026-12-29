@@ -226,6 +226,25 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    pub(crate) fn note_input(&self) -> bool {
+        matches!(
+            self,
+            Self::On { .. }
+                | Self::Off { .. }
+                | Self::X { .. }
+                | Self::Panic
+                | Self::Track { .. }
+                | Self::Follow { .. }
+        )
+    }
+
+    pub(crate) fn performance(&self, phone: Option<&crate::PhoneControls>) -> bool {
+        self.note_input()
+            || matches!(self, Self::Sub { .. } | Self::Cc { .. } | Self::Name { .. })
+            || (phone.is_some_and(|p| p.writing)
+                && matches!(self, Self::Xy { .. } | Self::Mac { .. }))
+    }
+
     pub(crate) fn needs_current_layout(&self) -> bool {
         matches!(
             self,

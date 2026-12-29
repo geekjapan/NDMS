@@ -64,7 +64,7 @@ impl Graph {
             .enumerate()
             .map(|(index, node)| (node.id, index))
             .collect();
-        let mut row = strips.len() + 1;
+        let mut row = self.nodes.iter().map(|n| n.row).max().unwrap_or_default() + 1;
         for (track, key, channel) in owners {
             let mut modulators = BTreeMap::new();
             for entry in array(&channel["modulators"]) {

@@ -152,7 +152,7 @@ fn within([low, high]: [i32; 2], value: i32) -> bool {
     (low..=high).contains(&value)
 }
 
-fn note_name(note: i32) -> String {
+pub(super) fn note_name(note: i32) -> String {
     let names = [
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ];

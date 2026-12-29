@@ -457,6 +457,8 @@ pub(crate) struct Aurora {
     tables: &'static [f32],
     voices: [Voice; VOICES],
     note_sequence: u64,
+    last_voice: usize,
+    envelope_trace: [f32; 4],
     table_serials: [u32; 2],
     custom_sources: u8,
     held: Held<32>,
@@ -648,6 +650,8 @@ impl Aurora {
             tables: builtins(),
             voices: [Voice::default(); VOICES],
             note_sequence: 0,
+            last_voice: 0,
+            envelope_trace: crate::scope::IDLE_ENVELOPE_PAIR,
             table_serials,
             custom_sources,
             held: Held::default(),
@@ -704,6 +708,7 @@ impl Aurora {
         voice.retune(key);
         self.note_sequence = self.note_sequence.saturating_add(1);
         voice.sequence = self.note_sequence;
+        self.last_voice = slot;
         voice.velocity = value;
         voice.expression = Expression::new(self.global);
         voice.random = random(&mut self.rng) * 2.0 - 1.0;
@@ -854,7 +859,21 @@ impl Aurora {
         true
     }
 
+    // Wavetable positions follow the newest surviving voice, envelopes only the last trigger.
+    fn trace_envelopes(&mut self) {
+        let voice = &mut self.voices[self.last_voice];
+        if voice.envelope[0].stage == Stage::Off {
+            self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
+            return;
+        }
+        for (i, env) in voice.envelope.iter_mut().enumerate() {
+            self.envelope_trace[i * 2..i * 2 + 2]
+                .copy_from_slice(&env.trace(self.patch.envelope[i].sustain));
+        }
+    }
+
     fn stop_notes(&mut self) {
+        self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
         self.sustain = crate::dsp::Sustain::default();
         self.voices.fill(Voice::default());
@@ -1150,11 +1169,8 @@ impl VoiceEngine for Aurora {
             let lfo = self.lfo.map(|mut lfo| lfo.tick(0.0));
             let bus = self.patch.modulation_bus(voice, lfo, self.mod_wheel);
             values[..2].copy_from_slice(&self.patch.positions(bus[2], voice.expression.slide()));
-            for (index, envelope) in voice.envelope.iter().enumerate() {
-                values[6 + 2 * index] = envelope.stage as u8 as f32;
-                values[7 + 2 * index] = envelope.stage_progress(self.patch.envelope[index].sustain);
-            }
         }
+        values[6..].copy_from_slice(&self.envelope_trace);
         Some(SynthScope::Aurora(values))
     }
 
@@ -1264,6 +1280,7 @@ impl VoiceEngine for Aurora {
     fn render(&mut self, output: &mut [[f32; 2]]) {
         if let Some(increment) = self.begin_render(output.len()) {
             self.render_linear(output, increment);
+            self.trace_envelopes();
         }
     }
 
@@ -1276,6 +1293,7 @@ impl VoiceEngine for Aurora {
         if self.can_render_parallel(output.len()) {
             if let Some(increment) = self.begin_render(output.len()) {
                 self.render_parallel(output, increment, pool);
+                self.trace_envelopes();
             }
         } else {
             self.render(output);

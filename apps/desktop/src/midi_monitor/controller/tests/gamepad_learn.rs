@@ -89,7 +89,7 @@ fn muted(session: &ProjectSession) -> bool {
 }
 
 #[test]
-fn all_six_gamepad_axes_learn_only_after_settling_and_use_full_travel() {
+fn f0824_all_six_axes_learn_on_motion_while_held_and_use_full_travel() {
     let temp = tempfile::tempdir().unwrap();
     for axis in 0..AXES {
         let mut session = session(&temp.path().join(format!("axis-{axis}.nota")), "Track");
@@ -101,37 +101,62 @@ fn all_six_gamepad_axes_learn_only_after_settling_and_use_full_travel() {
             axes[axis] = value;
             [pad(1, &[], axes)]
         };
-        input.drive(&mut controller, &mut session, 1, &sample(0.95));
+        input.drive(&mut controller, &mut session, 1000, &sample(0.65));
         controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
-        input.drive(&mut controller, &mut session, 50, &sample(0.70));
-        input.drive(&mut controller, &mut session, 5, &sample(0.0));
-        let bounce = if axis < STICK_AXES { -0.62 } else { 0.62 };
-        input.drive(&mut controller, &mut session, 8, &sample(bounce));
+        input.drive(&mut controller, &mut session, 1, &sample(0.65));
         assert!(
             controller.pending.is_some(),
-            "axis {axis} learned a rebound"
+            "axis {axis} learned without motion"
         );
-        assert_eq!(gain(&session), 1.0);
-
-        let jitter = if axis < STICK_AXES { 0.11 } else { 0.02 };
-        input.drive(&mut controller, &mut session, 5, &sample(jitter));
-        input.drive(&mut controller, &mut session, 16, &sample(0.0));
-        input.drive(&mut controller, &mut session, 30, &sample(jitter));
-        input.drive(&mut controller, &mut session, 16, &sample(0.12));
-        assert!(
-            controller.pending.is_some(),
-            "axis {axis} learned below threshold"
-        );
-        let activity = input.drive(&mut controller, &mut session, 16, &sample(0.55));
+        let activity = input.drive(&mut controller, &mut session, 1, &sample(0.70));
         assert!(controller.pending.is_none(), "axis {axis} failed to learn");
         assert_eq!(activity.axes.values().collect::<Vec<_>>(), ["Track · Gain"]);
         assert_eq!(gain(&session), 1.0);
 
-        input.drive(&mut controller, &mut session, 16, &sample(1.0));
+        let mut storage = Storage::default();
+        controller.save(&mut storage);
+        let mut loaded = Controller::load(Some(&storage));
+        input.drive(&mut loaded, &mut session, 16, &sample(0.70));
+        input.drive(&mut loaded, &mut session, 16, &sample(1.0));
         assert_eq!(gain(&session), 1.5);
         let minimum = if axis < STICK_AXES { -1.0 } else { 0.0 };
-        input.drive(&mut controller, &mut session, 16, &sample(minimum));
+        input.drive(&mut loaded, &mut session, 16, &sample(minimum));
         assert_eq!(gain(&session), 0.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(gain(&session), 1.5);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(gain(&session), 0.0);
+    }
+}
+
+#[test]
+fn f0824_axis_learn_uses_the_first_changed_control_24_steps_from_rest() {
+    let temp = tempfile::tempdir().unwrap();
+    for (axis, near, threshold, expected) in [
+        (0, 0.43, 0.45, 88),
+        (1, -0.42, -0.43, 40),
+        (4, 23. / 127., 24. / 127., 24),
+    ] {
+        let mut session = session(&temp.path().join(format!("axis-{axis}.nota")), "Track");
+        let track = session.track_id(0).unwrap();
+        let mut controller = Controller::default();
+        let mut input = Input::new();
+        let sample = |value, other| {
+            let mut axes = [0.0; AXES];
+            axes[axis] = value;
+            axes[5] = other;
+            [pad(1, &[], axes)]
+        };
+        input.drive(&mut controller, &mut session, 1000, &sample(0., 0.));
+        controller.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+        input.drive(&mut controller, &mut session, 1, &sample(near, 0.));
+        assert!(controller.pending.is_some());
+        input.drive(&mut controller, &mut session, 1, &sample(threshold, 1.));
+        assert_eq!(input.source.poll().devices[0].axes[axis], expected);
+        assert!(controller.pending.is_none());
+        assert_eq!(gain(&session), 1.0);
+        input.drive(&mut controller, &mut session, 1, &sample(1., 1.));
+        assert_eq!(gain(&session), 1.5);
     }
 }
 

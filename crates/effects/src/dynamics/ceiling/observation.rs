@@ -104,7 +104,7 @@ impl Meter {
             }
         }
         if integrated {
-            self.loud.clear_integrated();
+            self.loud.clear_measurement();
             for _ in 0..LOUD {
                 for index in 7..10 {
                     self.wave.push(index, -120.0);
@@ -357,14 +357,14 @@ impl Loudness {
         }
     }
 
-    fn clear_integrated(&mut self) {
-        self.integrated.fill([0.0; 2]);
-        self.lra.fill(0.0);
+    fn reset(&mut self) {
+        self.filters = Default::default();
+        self.clear_measurement();
     }
 
-    fn reset(&mut self) {
-        self.clear_integrated();
-        self.filters = Default::default();
+    fn clear_measurement(&mut self) {
+        self.integrated.fill([0.0; 2]);
+        self.lra.fill(0.0);
         self.ring.fill(0.0);
         self.short = 0.0;
         self.momentary = 0.0;

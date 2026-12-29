@@ -13,6 +13,8 @@ use serde_json::json;
 use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
 
 mod grain;
+mod keys;
+mod sampler;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
 const DOCK: &str = "デバイスエディターをドックに戻す";
@@ -746,6 +748,66 @@ fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target
         test.dispatch(vec![late]);
         assert!(test.app.notice.take().unwrap().error);
         assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
+    }
+}
+
+#[test]
+fn dedicated_effect_panels_edit_only_the_open_rack_slot_with_one_undo() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    for (kind, name, button, index, value) in [
+        (6, "Amp", "Bright", 21, 1.),
+        (8, "Vintage", "Character", 14, 0.),
+        (12, "Crush", "Anti-alias", 8, 1.),
+        (27, "Color", "A#", 19, 0.),
+    ] {
+        let mut rack = RackState::empty(RackKind::Audio);
+        let child = Child {
+            kind,
+            ..Default::default()
+        };
+        rack.chains.push(Chain {
+            name: "Two inserts".into(),
+            effects: vec![child.clone(), child],
+            ..Default::default()
+        });
+        let (doc, state) = project()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["devices"][0]["state"] = json!(state);
+        let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+        test.app.settings.current.language = Language::English;
+        test.open_control("Audio Effect Rack");
+        test.open_control("Two inserts");
+        // The access tree does not guarantee insertion order for identical labels.
+        let label = format!("{name}: Dedicated device editor");
+        let (tree, _) = test.until_visible(&label);
+        let (first_slot, _) = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label.as_str()))
+            .min_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+            .unwrap();
+        let actions = test.press(*first_slot);
+        test.dispatch(actions);
+        test.until_visible("Dock device editor");
+        let read = |test: &DesktopTest| test.session().rack_state(test.rack).unwrap();
+        let before = read(&test);
+        let edits = test.click_text(button);
+        assert_eq!(edits.len(), 1, "{name}");
+        test.dispatch(edits);
+        let after = read(&test);
+        let first = &after.chains[0].effects[0];
+        assert_eq!(first.params.get(index), Some(&value), "{name} {after:?}");
+        if kind == 27 {
+            assert_eq!(first.params[1], 1., "Color also switches to Custom");
+        }
+        assert_eq!(after.chains[0].effects[1], before.chains[0].effects[1]);
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(read(&test), before);
+        test.dispatch(vec![Action::Redo]);
+        assert_eq!(read(&test), after);
     }
 }
 
@@ -2315,12 +2377,13 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         let (document, state) = project()
             .with_plugin_state(&root.encode().unwrap())
             .unwrap();
+        let source_pcm: Vec<[f32; 2]> = (0..960)
+            .map(|frame| [0.25 + frame as f32 / 4000.0, -0.5])
+            .collect();
         let staged = ndms_project::PreparedAudio::stage(
             std::sync::Arc::new(ndms_media::Audio {
                 sample_rate: 48_000,
-                frames: (0..960)
-                    .map(|frame| [0.25 + frame as f32 / 4000.0, -0.5])
-                    .collect(),
+                frames: source_pcm.clone(),
             }),
             2,
         )
@@ -2329,12 +2392,12 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         let document = document.with_prepared_audio_asset(staged).unwrap();
         let mut manifest = document.manifest().clone();
         manifest["tracks"][0]["audioClips"] = json!([
-            { "sample": source, "name": "Drop source", "startBeat": 0.0,
-              "lengthFrames": 480, "reversed": true }
+            { "sample": source, "name": "Drop source", "startBeat": 0.0, "gain": 0.5,
+              "sourceOffsetFrames": 240, "lengthFrames": 480, "reversed": true }
         ]);
         manifest["tracks"][0]["sessionSlots"] = json!([
-            { "scene": 0, "audio": { "sample": source, "name": "Loader source",
-              "lengthFrames": 480 } }
+            { "scene": 0, "audio": { "sample": source, "name": "Loader source", "gain": 0.5,
+              "sourceOffsetFrames": 240, "lengthFrames": 480 } }
         ]);
         manifest["tracks"].as_array_mut().unwrap().push(json!({
             "type": 1, "name": "Samples", "instrument": {"kind": 3, "state": state}
@@ -2495,12 +2558,22 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         assert_eq!(imported.mappings, before_samplers.mappings);
         let sample = imported.chains[0].sampler.as_ref().unwrap();
         assert_eq!((sample.channels, sample.frames, sample.root), (2, 480, 60));
-        assert_eq!([sample.samples[1], sample.samples[481]], [0.0, -0.5]);
+        // ClipAudioExport.cs copies the trimmed source frames. Gain and the 3 ms edge fade
+        // belong to clip playback, so neither may be baked into the Sampler's PCM.
+        let mut trimmed = source_pcm[240..720].to_vec();
         if nested {
-            assert!(sample.samples[360] > sample.samples[600]);
-        } else {
-            assert!(sample.samples[360] < sample.samples[600]);
+            trimmed.reverse();
         }
+        assert_eq!(sample.samples, trimmed.as_flattened());
+        let source_audio = |document: &ProjectDocument| {
+            let sample = document.manifest()["tracks"][0]["audioClips"][0]["sample"]
+                .as_str()
+                .unwrap();
+            ndms_media::Audio::read(&document.resolve_sample(sample).unwrap())
+                .unwrap()
+                .frames
+        };
+        assert_eq!(source_audio(test.session().document()), source_pcm);
         let folder = tempfile::tempdir().unwrap();
         let bundle = folder.path().join("Imported Rack Sampler.nota");
         ndms_storage::save_as(test.session().document(), &bundle).unwrap();
@@ -2509,6 +2582,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
             .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
             .unwrap();
         assert_eq!(reopened.rack_state(id).unwrap(), imported_rack);
+        assert_eq!(source_audio(reopened.document()), source_pcm);
         test.until_visible("Zoom in");
         test.dispatch(vec![Action::Undo]);
         assert_eq!(test.session().rack_state(rack).unwrap(), before);
@@ -2791,25 +2865,72 @@ fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
 }
 
 #[test]
-fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
+fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
     use crate::devices_editor::{DeviceEditor, tests::text_position};
     let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
-    for kind in [15, 6, 7] {
+    let kinds = [15, 6, 7, 9, 14, 13, 18, 5, 1, 17, 2];
+    let noise_index = |id: &str| {
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|r| r.kind == 2)
+            .unwrap()
+            .parameters
+            .iter()
+            .position(|p| p.id == id)
+            .unwrap()
+    };
+    for kind in kinds {
+        let bytes = match kind {
+            2 => {
+                // Hold the noise burst through the whole trip around the rack.
+                let loud =
+                    ndms_instruments::with_parameter_value(2, None, noise_index("noisevol"), 0.75)
+                        .unwrap();
+                ndms_instruments::with_parameter_value(2, Some(&loud), noise_index("noisea"), 1.)
+                    .unwrap()
+            }
+            17 => ndms_instruments::with_mosaic_program(
+                None,
+                "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=61 klo=0 khi=127\n",
+            )
+            .unwrap(),
+            _ => vec![],
+        };
         rack.chains.push(ndms_racks::Chain {
             instrument: ndms_racks::Child {
                 kind,
+                payload: ndms_racks::Payload::Bytes(bytes),
                 ..Default::default()
             },
+            sampler: (kind == 1).then(|| ndms_racks::EmbeddedSample {
+                root: 61,
+                loop_enabled: true,
+                channels: 1,
+                frames: 1024,
+                sample_rate: 48000.,
+                samples: vec![0.1; 1024],
+            }),
             ..Default::default()
         });
     }
+    let sample = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48000,
+            frames: vec![[0.1; 2]; 48000],
+        }),
+        1,
+    )
+    .unwrap();
+    let row = json!({"sample":sample.path()});
     let (doc, state) = ProjectDocument::new()
+        .with_prepared_audio_asset(sample)
+        .unwrap()
         .with_plugin_state(&rack.encode().unwrap())
         .unwrap();
-    let session = ProjectSession::new(
+    let mut session = ProjectSession::new(
         doc.with_manifest(json!({
             "formatVersion": 39, "tracks": [{
-                "type": 1, "instrument": {"kind": 3, "state": state},
+                "type": 1, "instrument": {"kind": 3, "state": state, "mosaicSamples":[row]},
                 "midiClips": [{"startBeat": 0, "lengthBeats": 2, "active": true,
                     "notes": [{"pitch": 61, "start": 0, "length": 1, "velocity": 0.8}]}]
             }]
@@ -2844,7 +2965,8 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
     for _ in 0..12 {
         audio.process(&mut [[0.0; 2]; 128]);
     }
-    for chain in [0, 1, 2] {
+    let mut submitted = Vec::new();
+    for (chain, kind) in kinds.into_iter().enumerate() {
         editor.open_child(
             &ctx,
             parent,
@@ -2871,7 +2993,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1280.0, 850.0),
+                        egui::vec2(1280.0, 2100.0),
                     )),
                     events,
                     ..Default::default()
@@ -2886,7 +3008,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
                         &mut actions,
                         |_, _| {},
                     );
-                    assert!(actions.is_empty());
+                    submitted.extend(actions);
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
             );
@@ -2896,11 +3018,28 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
         };
         draw(vec![]);
         draw(vec![]);
-        let out = draw(vec![]);
+        let mut out = draw(vec![]);
+        if kind == 17 {
+            let mut scope = [0.; 138];
+            assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
+            assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
+            // The map and zone tools fill the initial viewport.
+            let zones = text_position(&out.shapes, "Zones");
+            draw(vec![
+                Event::PointerMoved(zones),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -800.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            out = draw(vec![]);
+        }
         if chain == 0 {
             text_position(&out.shapes, &crate::editor::note_name(61));
-            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
-        } else if chain == 2 {
+            text_position(&out.shapes, "Osc · Mix");
+        }
+        if chain == 2 {
             text_position(&out.shapes, "Mod wheel");
             text_position(&out.shapes, "±2 st");
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
@@ -2936,7 +3075,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             draw(vec![button(false)]);
             assert_eq!(pitch(), 0.5);
             assert_eq!(session.stamp(), stamp);
-        } else {
+        } else if matches!(kind, 1 | 5 | 6 | 9 | 14 | 15) {
             let at = text_position(&out.shapes, "Env");
             let click = |pressed| Event::PointerButton {
                 pos: at,
@@ -2946,9 +3085,107 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             };
             draw(vec![Event::PointerMoved(at), click(true), click(false)]);
             let env = draw(vec![]);
-            assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
+            text_position(&env.shapes, "Exp");
+            assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), if matches!(kind,1|9) {1} else {2},"kind {kind}");
+        } else {
+            let expected = match kind {
+                2 | 17 => 1,
+                18 => 3,
+                _ => 2,
+            };
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(),expected,"kind {kind}");
+            let at = text_position(&out.shapes, "Exp");
+            if kind == 2 {
+                let click = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(at), click(true), click(false)]);
+            }
         }
     }
+    assert_eq!(submitted.len(), 1, "{submitted:?}");
+    let before = session.rack_state(device).unwrap();
+    session.apply(session.stamp(), &submitted).unwrap();
+    let after = session.rack_state(device).unwrap();
+    let noise = kinds.len() - 1;
+    assert_eq!(before.chains[..noise], after.chains[..noise]);
+    let physical =
+        ndms_instruments::parameter_values(2, after.chains[noise].instrument.payload.bytes())
+            .unwrap();
+    assert_eq!(physical[noise_index("noiseenvexp")], 1.);
+    assert_eq!(physical[noise_index("noisea")], 1.);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), after);
+}
+
+#[test]
+fn f1257_nested_consort_filters_and_mixer_edit_only_the_open_pad() {
+    let project = child_project_with_pad(
+        ndms_racks::Child {
+            kind: 15,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let mut test = DesktopTest::with_project(project);
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    for label in [
+        "Instrument Rack",
+        "Percussion",
+        "Drum Rack: Dedicated device editor",
+        "Chain",
+        "Consort: Dedicated device editor",
+    ] {
+        test.open_control(label);
+    }
+    let before = test.session().rack_state(rack).unwrap();
+    let mut expected = ndms_instruments::parameter_values(15, None).unwrap();
+    for (label, param) in [
+        ("Mixer drive", Some(38)),
+        ("Filters", None),
+        ("Bass comp", Some(45)),
+    ] {
+        test.until_visible(label);
+        let edits = test.click_text(label);
+        assert_eq!(edits.len(), usize::from(param.is_some()), "{label}");
+        test.dispatch(edits);
+        if let Some(index) = param {
+            expected[index] = 1.;
+        }
+    }
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    assert_eq!(after.chains[2], before.chains[2]);
+    let drum = after.chains[1].instrument.payload.rack().unwrap();
+    let selected = &drum.chains[0].instrument;
+    assert_eq!(selected.kind, 15);
+    assert_eq!(
+        ndms_instruments::parameter_values(15, selected.payload.bytes()).unwrap(),
+        expected
+    );
+    test.dispatch(vec![Action::Undo, Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.dispatch(vec![Action::Redo, Action::Redo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), after);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("consort-pad.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(id).unwrap(), after);
 }
 
 #[test]
@@ -2999,4 +3236,54 @@ fn saved_bass_pad_opens_its_panel_and_edits_only_the_nested_instrument() {
         .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
         .unwrap();
     assert_eq!(reopened.rack_state(id).unwrap(), after);
+}
+
+#[test]
+fn pentad_rack_editor_switches_between_gui_and_named_params_and_preserves_siblings() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for (name, kind) in [("Layer", 14), ("Spare", 0)] {
+        rack.chains.push(Chain {
+            name: name.into(),
+            instrument: Child {
+                kind,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let (doc, state) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":1,"name":"Lab","instrument":{"kind":3,"state":state}
+    }));
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let parent = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Layer");
+    test.open_control("Pentad: Device parameters");
+    test.until_visible("Voice Count");
+    test.open_control("Dedicated device editor");
+    test.until_visible("Oscillators");
+    test.open_control("Poly Mod");
+    test.open_control("Osc A PW");
+    let edited = test.session().rack_state(parent).unwrap();
+    let mut expected = rack.clone();
+    expected.chains[0].instrument = edited.chains[0].instrument.clone();
+    assert_eq!(edited, expected);
+    let data = ndms_instruments::parameter_values(14, edited.chains[0].instrument.payload.bytes())
+        .unwrap();
+    assert_eq!(data[74], 1.);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(parent).unwrap(), rack);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(parent).unwrap(), edited);
 }

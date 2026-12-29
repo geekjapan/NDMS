@@ -109,11 +109,25 @@ fn loop_with_controllers(count: usize, carry: bool) -> MidiTimeline {
     prepare_fixture(json!([{"type":1,"midiClips":clips}]), Value::Null, 48_000)
 }
 
-fn control_value(event: MidiEventKind) -> Option<(u8, f32)> {
-    match event.with_normalized_controller() {
+/// Rounds curve values to the integer units used by the expectations below.
+fn in_midi_units(event: MidiEventKind) -> MidiEventKind {
+    match event {
         MidiEventKind::Controller {
-            controller, value, ..
-        } => Some((controller, value)),
+            controller: 128,
+            value,
+            ..
+        } => MidiEventKind::PitchBend {
+            value: (8192.0 + value * 8192.0).round() as u16,
+        },
+        _ => event.with_wire_controller(),
+    }
+}
+
+fn control_value(event: MidiEventKind) -> Option<(u8, u16)> {
+    match in_midi_units(event) {
+        MidiEventKind::ControlChange { controller, value } => Some((controller, value.into())),
+        MidiEventKind::PitchBend { value } => Some((128, value)),
+        MidiEventKind::ChannelPressure { value } => Some((129, value.into())),
         _ => None,
     }
 }
@@ -132,7 +146,7 @@ fn arrangement_loop_repeats_notes_without_replaying_controller_lanes() {
             .iter()
             .filter_map(|(frame, event)| Some((*frame, control_value(event.kind)?)))
             .collect();
-        let resets = [(108000, (64, 0.0)), (108000, (128, 0.0))];
+        let resets = [(108000, (64, 0)), (108000, (128, 8192))];
         assert_eq!(controls, if count == 17 { &resets[..] } else { &[] });
     }
 }
@@ -146,7 +160,7 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
         let mut events = Vec::new();
         player
             .process(&midi, 16000, |event| {
-                events.push((event.frame_offset, event.kind))
+                events.push((event.frame_offset, in_midi_units(event.kind)))
             })
             .unwrap();
         assert!(
@@ -164,20 +178,12 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
                     (0, MidiEventKind::NoteOn { pitch: 60, .. }),
                     (
                         0,
-                        MidiEventKind::Controller {
+                        MidiEventKind::ControlChange {
                             controller: 64,
-                            value: 1.0,
-                            ..
+                            value: 127
                         }
                     ),
-                    (
-                        0,
-                        MidiEventKind::Controller {
-                            controller: 128,
-                            value: 0.5,
-                            ..
-                        }
-                    ),
+                    (0, MidiEventKind::PitchBend { value: 12288 }),
                     ..
                 ]
             ),
@@ -187,7 +193,7 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
             .iter()
             .filter_map(|(frame, kind)| Some((*frame, control_value(*kind)?)))
             .collect();
-        assert_eq!(controls, [(0, (64, 0.0)), (0, (64, 1.0)), (0, (128, 0.5))]);
+        assert_eq!(controls, [(0, (64, 0)), (0, (64, 127)), (0, (128, 12288))]);
     }
 }
 
@@ -205,9 +211,9 @@ fn starting_exactly_on_a_control_point_dispatches_both_chase_and_recorded_values
                 }
             })
             .unwrap();
-        let pedal = (64, 1.0);
-        let wheel = (128, 0.5);
-        let mut expected = vec![(0, (64, 0.0))];
+        let pedal = (64, 127);
+        let wheel = (128, 12288);
+        let mut expected = vec![(0, (64, 0))];
         if frame == 21000 {
             expected.extend([(0, pedal), (0, pedal), (0, wheel), (0, wheel)]);
         } else {
@@ -216,6 +222,37 @@ fn starting_exactly_on_a_control_point_dispatches_both_chase_and_recorded_values
         }
         assert_eq!(controls, expected, "start {frame}");
     }
+}
+
+#[test]
+fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{
+            "lengthBeats":1,
+            "notes":[{"pitch":60,"start":0.5,"length":0.25}],
+            "events":[{"beat":0.5,"controller":1,"value":19}],
+            "controllers":[{"ctl":128,"beats":[0.5],"values":[0.5]}]
+        }]}]),
+        Value::Null,
+    );
+    let kinds: Vec<_> = arrangement(&midi, 64)
+        .into_iter()
+        .filter_map(|(frame, event)| (frame == 250).then_some(in_midi_units(event.kind)))
+        .collect();
+    assert!(
+        matches!(
+            kinds[..],
+            [
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 19
+                },
+                MidiEventKind::NoteOn { pitch: 60, .. },
+                MidiEventKind::PitchBend { value: 12288 }
+            ]
+        ),
+        "{kinds:?}"
+    );
 }
 
 #[test]
@@ -245,41 +282,6 @@ fn clip_notes_keep_velocity_between_midi_steps() {
         velocities(json!({"lengthBeats":1,"notes":notes,
             "velocityEnvelope":[{"beat":0,"value":0.503}]})),
         [0.001 * 0.503, 0.8 * 0.503]
-    );
-}
-
-#[test]
-fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
-    let midi = timeline(
-        json!([{"type":1,"midiClips":[{
-            "lengthBeats":1,
-            "notes":[{"pitch":60,"start":0.5,"length":0.25}],
-            "events":[{"beat":0.5,"controller":1,"value":19}],
-            "controllers":[{"ctl":128,"beats":[0.5],"values":[0.5]}]
-        }]}]),
-        Value::Null,
-    );
-    let kinds: Vec<_> = arrangement(&midi, 64)
-        .into_iter()
-        .filter_map(|(frame, event)| (frame == 250).then_some(event.kind))
-        .collect();
-    assert!(
-        matches!(
-            kinds[..],
-            [
-                MidiEventKind::ControlChange {
-                    controller: 1,
-                    value: 19
-                },
-                MidiEventKind::NoteOn { pitch: 60, .. },
-                MidiEventKind::Controller {
-                    controller: 128,
-                    value: 0.5,
-                    ..
-                }
-            ]
-        ),
-        "{kinds:?}"
     );
 }
 
@@ -343,7 +345,9 @@ fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
             .iter()
             .filter_map(|e| control_value(e.kind))
             .collect();
-        assert_eq!(controls, [(64, 0.0)]);
+        // RenderMidiAndSynth.cpp skips clipCtlEndResets while seamOffs_ is set, and the
+        // RenderBlockLoop.cpp wrap leaves the instrument's held controllers alone.
+        assert!(controls.is_empty(), "{controls:?}");
     }
 }
 
@@ -367,23 +371,22 @@ fn consolidated_controls_use_the_endpoint_value_for_release() {
         .into_iter()
         .filter_map(|(frame, event)| Some((frame, control_value(event.kind)?)))
         .collect();
-    // The consolidated wheel falls from 0.5 at 57000 to 0 at 108000.
     assert_eq!(
         &controls[..3],
         &[
-            (57000, (64, 1.0)),
-            (57000, (128, 0.5)),
-            (57024, (128, 0.5 * (108000.0 - 57024.0) / 51000.0))
+            (57000, (64, 127)),
+            (57000, (128, 12288)),
+            (57024, (128, 12286))
         ]
     );
     assert_eq!(
         &controls[controls.len() - 5..],
         &[
-            (107968, (128, 0.5 * (108000.0 - 107968.0) / 51000.0)),
-            (132000, (64, 1.0)),
-            (132000, (128, -0.5)),
-            (144000, (64, 0.0)),
-            (144000, (128, 0.0)),
+            (107968, (128, 8195)),
+            (132000, (64, 127)),
+            (132000, (128, 4096)),
+            (144000, (64, 0)),
+            (144000, (128, 8192)),
         ]
     );
 }
@@ -485,11 +488,10 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
     assert_eq!((onsets[0].1, onsets[1].1), (2, 3));
     assert_ne!(onsets[0].0, onsets[1].0);
     assert!(matches!(
-        events.iter().find(|event| event.0 == 500).unwrap().1.kind,
-        MidiEventKind::Controller {
+        in_midi_units(events.iter().find(|event| event.0 == 500).unwrap().1.kind),
+        MidiEventKind::ControlChange {
             controller: 64,
-            value: 1.0,
-            ..
+            value: 127
         }
     ));
     assert!(events.iter().any(|(frame, event)| *frame == 500 && matches!(event.kind,
@@ -506,21 +508,16 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
         )));
     assert!(events.iter().any(|(frame, event)| *frame == 1500
         && matches!(
-            event.kind,
-            MidiEventKind::Controller {
+            in_midi_units(event.kind),
+            MidiEventKind::ControlChange {
                 controller: 64,
-                value: 0.0,
-                ..
+                value: 0
             }
         )));
     assert!(events.iter().any(|(frame, event)| *frame == 1500
         && matches!(
-            event.kind,
-            MidiEventKind::Controller {
-                controller: 128,
-                value: 0.0,
-                ..
-            }
+            in_midi_units(event.kind),
+            MidiEventKind::PitchBend { value: 8192 }
         )));
 }
 
@@ -725,16 +722,15 @@ fn tempo_map_and_track_automation_share_the_same_clock() {
     let events = arrangement(&midi, 31);
     let sustain: Vec<_> = events
         .iter()
-        .filter_map(|(frame, event)| match event.kind {
-            MidiEventKind::Controller {
+        .filter_map(|(frame, event)| match in_midi_units(event.kind) {
+            MidiEventKind::ControlChange {
                 controller: 64,
                 value,
-                ..
             } => Some((*frame, value)),
             _ => None,
         })
         .collect();
-    assert_eq!(sustain, [(0, 1.0), (500, 0.0)]);
+    assert_eq!(sustain, [(0, 127), (500, 0)]);
     let n = notes(&events);
     assert_eq!((n[0].0, n[1].0), (1000, 1500));
     let mut track = Vec::new();
@@ -1322,7 +1318,26 @@ fn weighted_slot_gain_follows_clip_and_stops_quantized_without_resuming_arrangem
             }
         })
         .unwrap();
-    assert_eq!(onsets, [(0, 60, 0.25), (0, 62, 1.0), (125, 61, 0.25)]);
+    // The slot gain is no longer rounded to a MIDI step before the note reaches the instrument.
+    assert_eq!(
+        onsets.iter().map(|on| on.2).collect::<Vec<_>>(),
+        [0.25, 1.0, 0.25]
+    );
+    let onsets: Vec<_> = onsets
+        .into_iter()
+        .map(|(frame, pitch, velocity)| {
+            let byte = crate::velocity_byte(velocity);
+            (frame, pitch, crate::normalized_velocity(byte))
+        })
+        .collect();
+    assert_eq!(
+        onsets,
+        [
+            (0, 60, crate::normalized_velocity(32)),
+            (0, 62, 1.0),
+            (125, 61, crate::normalized_velocity(32))
+        ]
+    );
     assert_eq!(player.stop_scene(&midi, 1).unwrap(), Some(500));
     assert_eq!(player.active_slot(&midi, 0).map(|slot| slot.0), Some(1));
     let mut changes = Vec::new();
@@ -1382,6 +1397,79 @@ fn session_loop_seam_starts_waiting_slot_and_keeps_its_note_through_next_wrap() 
             .collect::<Vec<_>>(),
         [500]
     );
+}
+
+#[test]
+fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating() {
+    use crate::ArticulationAction::{KeyOff, KeyOn};
+    let map = json!({
+        "format":"nota-articulation-map","version":1,"articulations":[
+            {"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":100}]},
+            {"id":2,"trigger":"momentary","actions":[{"kind":"keyswitch","data1":30,"data2":100}]}
+        ]
+    });
+    let midi = timeline(
+        json!([
+            {"type":1,"articulationMap":map,"midiClips":[{"lengthBeats":2,"notes":[
+                {"pitch":60,"start":0,"length":1,"articulation":1}
+            ]}]},
+            {"type":1,"articulationMap":map,"sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[
+                {"pitch":67,"start":0,"length":0.25,"articulation":2}
+            ]}]}
+        ]),
+        json!({"launchQuant":0}),
+    );
+    for session in [false, true] {
+        let mut player = midi.new_player();
+        if session {
+            player.queue_slot(&midi, 1, 0).unwrap();
+        }
+        let mut edges = Vec::with_capacity(16);
+        let collect = |edges: &mut Vec<_>, event: MidiEvent| {
+            if let MidiEventKind::ArticulationAction(action) = event.kind {
+                edges.push((event.track, event.frame_offset, action));
+            }
+        };
+        player
+            .process(&midi, 10, |event| collect(&mut edges, event))
+            .unwrap();
+        assert_eq!(edges.len(), if session { 2 } else { 1 });
+        for _ in 0..4 {
+            edges.clear();
+            ALLOCATOR_CALLS.set(0);
+            if session {
+                player.wrap_session(0);
+            } else {
+                player.wrap_arrangement(0, None);
+            }
+            player
+                .process(&midi, 10, |event| {
+                    assert_ne!(event.kind, MidiEventKind::AllNotesOff);
+                    collect(&mut edges, event);
+                })
+                .unwrap();
+            assert_eq!(ALLOCATOR_CALLS.get(), 0);
+            assert!(
+                matches!(
+                    edges.as_slice(),
+                    [
+                        (0, 0, KeyOff { pitch: 24, .. }),
+                        (0, 0, KeyOn { pitch: 24, .. })
+                    ]
+                ),
+                "{edges:?}"
+            );
+        }
+        edges.clear();
+        player
+            .process(&midi, 100, |event| collect(&mut edges, event))
+            .unwrap();
+        assert_eq!(edges.len(), if session { 2 } else { 1 });
+        assert!(matches!(edges[0], (0, 10, KeyOff { pitch: 24, .. })));
+        if session {
+            assert!(matches!(edges[1], (1, 75, KeyOff { pitch: 30, .. })));
+        }
+    }
 }
 
 #[test]
@@ -1620,6 +1708,73 @@ fn fractional_seek_and_wrap_preserve_the_session_slot_clock() {
 }
 
 #[test]
+fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_launches() {
+    let prepare = |notes| {
+        timeline(
+            json!([{"type":1,"sessionSlots":[
+                {"scene":1,"quant":0,"lengthBeats":1,"notes":notes},
+                {"scene":0,"quant":2,"lengthBeats":1,"notes":[]}
+            ]}]),
+            json!({"launchQuant":0}),
+        )
+    };
+    let old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
+        "velocity":0.8,"mpe":{"pressure":[0.0,0.5,0.75,0.9]}}]));
+    let cleared = prepare(json!([]));
+    let mut player = old.new_player();
+    player.queue_slot(&old, 0, 1).unwrap();
+    let mut events = vec![];
+    player
+        .process(&old, 125, |event| events.push(event))
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        MidiEventKind::Expression {
+            dimension: ExpressionDimension::Pressure,
+            ..
+        }
+    )));
+    player.queue_slot(&old, 0, 0).unwrap();
+    assert!(player.rebind_resized_slot(&old, &cleared, &mut cleared.new_player(), (0, 1)));
+    events.clear();
+    player
+        .process(&cleared, 125, |event| events.push(event))
+        .unwrap();
+    assert_eq!(player.active_slot_position(&cleared, 0), Some(0.5));
+    assert_eq!(player.pending_slot(0), Some(0));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.channel == 6 && matches!(e.kind, MidiEventKind::AllNotesOff))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { .. }))
+    );
+    assert!(player.rebind_resized_slot(&cleared, &old, &mut old.new_player(), (0, 1)));
+    events.clear();
+    player.process(&old, 1, |event| events.push(event)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        MidiEventKind::Expression {
+            dimension: ExpressionDimension::Pressure,
+            ..
+        }
+    )));
+}
+
+#[test]
 fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase() {
     let prepare = |length| {
         timeline(
@@ -1775,5 +1930,62 @@ fn live_follow_scene_uses_current_global_switch_and_scene_interval() {
             player.active_slot(&next, 0),
             Some(expected.map_or((0, 0.), |beat| (1, beat)))
         );
+    }
+}
+
+#[test]
+fn bend_routes_follow_arrangement_and_slot_ids_without_reusing_muted_notes() {
+    use crate::BendRoute;
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{"lengthBeats":1,"notes":[
+            {"pitch":60,"length":1,"muted":true},
+            {"pitch":61,"length":1,"mpe":{"bend":[0,1],"bendRoute":[0,65]}},
+            {"pitch":62,"length":1,"mpe":{"pressure":[0,1],"bendRoute":[0,1536]}},
+            {"pitch":63,"length":1,"mpe":{"bend":[0,1],"bendRoute":[0,31]}}
+        ]}],"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[
+            {"pitch":65,"length":1,"mpe":{"bend":[0,-5],"bendRoute":[0,308736]}}
+        ]}]}]),
+        json!({"launchQuant":0}),
+    );
+    let routes: Vec<_> = notes(&arrangement(&midi, 64))
+        .into_iter()
+        .filter_map(|(_, on, pitch, id)| on.then_some((pitch, midi.bend_route(id))))
+        .collect();
+    assert_eq!(
+        routes,
+        [(61, BendRoute::new(1, 2, None)), (62, None), (63, None)]
+    );
+    let mut player = midi.new_player();
+    player.queue_scene(&midi, 0).unwrap();
+    let mut attacks = Vec::new();
+    player
+        .process(&midi, 1050, |event| {
+            if let MidiEventKind::NoteOn { note_id, .. } = event.kind {
+                attacks.push(midi.bend_route(note_id));
+            }
+        })
+        .unwrap();
+    assert_eq!(attacks, [BendRoute::new(0, 48, Some(74)); 3]);
+    assert_eq!(midi.bend_route(u64::MAX), None);
+}
+
+#[test]
+fn bend_route_packing_matches_nota_channel_range_and_cc_limits() {
+    use crate::BendRoute;
+    for (packed, channel, range, cc) in [
+        (65, 1, 2, None),
+        (1536, 0, 48, None),
+        (4128, 0, 1, Some(0)),
+        (494608, 16, 96, Some(119)),
+    ] {
+        let route = BendRoute::from_packed(packed).unwrap();
+        assert_eq!(
+            (route.channel(), route.range(), route.controller()),
+            (channel, range, cc)
+        );
+        assert_eq!(BendRoute::new(channel, range, cc).unwrap().packed(), packed);
+    }
+    for invalid in [0, 1, 32 + 17, 97 << 5, (121 << 12) + 65, u32::MAX] {
+        assert_eq!(BendRoute::from_packed(invalid), None);
     }
 }

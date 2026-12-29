@@ -8,7 +8,10 @@ use eframe::egui::{self, Align, Layout, Ui};
 use ndms_instruments::{GRAIN_SCOPE_VALUES, REGISTRATIONS};
 use ndms_session::{Command, SampleInstrumentKind};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, instrument_control, record_touch},
+};
 use crate::{mixer, playback::DeviceMeters, song::EXPORT_RATE, theme};
 
 mod graph;
@@ -75,6 +78,7 @@ impl Editor {
         let root = sampler["rootNote"].as_i64().unwrap_or(60).clamp(0, 127) as u8;
         let mut controls = Controls {
             card,
+            chain,
             params,
             commands,
         };
@@ -107,14 +111,7 @@ impl Editor {
                     band: (mode != 2).then_some(controls.parameter("spray").value as f32 * 0.25),
                     rate: density * 1000.0 / size,
                 };
-                let (edit, path) = graph::show(
-                    ui,
-                    stamp,
-                    chain.track,
-                    position.value,
-                    position.default,
-                    display,
-                );
+                let (edit, path) = graph::show(ui, card, chain, &position, display);
                 if let Some(value) = edit {
                     controls.set(position.index, value);
                 }
@@ -269,6 +266,7 @@ impl Editor {
 
 struct Controls<'a> {
     card: Card<'a>,
+    chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
 }
@@ -313,7 +311,9 @@ impl Controls<'_> {
             ui.horizontal_wrapped(|ui| {
                 ui.label(label);
                 for (index, &name) in options.iter().enumerate() {
-                    if ui.selectable_label(index == selected, name).clicked() && index != selected {
+                    let response = ui.selectable_label(index == selected, name);
+                    instrument_control(ui, &response, self.card, self.chain, param.index);
+                    if response.clicked() && index != selected {
                         self.set(param.index, index as f64 / (options.len() - 1) as f64);
                     }
                 }
@@ -330,7 +330,22 @@ impl Controls<'_> {
             ui.spacing().interact_size.y,
         );
         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-            let value = mixer::number(ui, current, min..=max, (max - min) / 250.0, decimals, label);
+            let (value, response, touch) = mixer::number_response_with_touch(
+                ui,
+                current,
+                min..=max,
+                (max - min) / 250.0,
+                decimals,
+                label,
+            );
+            record_touch(
+                ui,
+                self.card,
+                self.chain,
+                param.index,
+                touch.map(|(value, up)| (scale.normalized(value), up)),
+            );
+            instrument_control(ui, &response, self.card, self.chain, param.index);
             ui.add(egui::Label::new(format!("{label}{unit}")).truncate())
                 .on_hover_text(label);
             if let Some(value) = value {

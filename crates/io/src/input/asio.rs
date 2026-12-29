@@ -1,26 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    Device, InputConfig, InputDevice, InputProblem, InputStatus,
-    capture::{Capture, State},
+    Device, InputConfig, InputDevice, InputProblem,
+    shared::{Active, lock},
 };
 use crate::IoError;
-use std::{
-    cell::UnsafeCell,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{
-            AtomicU8,
-            Ordering::{AcqRel, Acquire, Relaxed, Release},
-        },
-    },
-    thread,
-    time::{Duration, Instant},
-};
-
-const MAX_CAPTURES: usize = 16;
-const OPEN: u8 = 1;
-const IN_CALLBACK: u8 = 2;
+use std::sync::{Arc, Mutex};
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     serial: 0,
@@ -43,23 +28,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut registry = lock(&REGISTRY);
-        let mut session = lock(&self.0.session);
-        session.alive = false;
-        let closing = self.0.captures.each_ref().map(CaptureSlot::close);
-        let mut check_problem = lock(&self.0.check_problem);
-        if closing.contains(&true) {
-            let problem = check_problem
-                .as_ref()
-                .and_then(|check| check())
-                .unwrap_or(InputProblem::DeviceUnavailable);
-            for (slot, was_open) in self.0.captures.iter().zip(closing) {
-                // SAFETY: we hold the session guard and have closed all slots.
-                if was_open && let Some(capture) = unsafe { slot.reclaim() } {
-                    capture.state.fail(problem);
-                }
-            }
-        }
-        *check_problem = None;
+        self.0.close();
         registry.active = None;
     }
 }
@@ -76,23 +45,8 @@ pub(crate) struct Writer {
 impl Writer {
     /// Publish the next buffer from the serial ASIO audio callback.
     pub(crate) fn process_at(&mut self, position: Option<i64>, samples: &[f32], callback_ns: u64) {
-        let active = &self.active;
-        if !active.captures.iter().any(CaptureSlot::is_open) {
-            return;
-        }
-        let channels = usize::from(active.config.channels);
-        if !samples.len().is_multiple_of(channels) {
-            for slot in &active.captures {
-                slot.process(|capture| capture.state.fail(InputProblem::StreamInvalidated));
-            }
-            return;
-        }
         let host_time = Some(callback_ns.saturating_sub(self.latency_ns));
-        for slot in &active.captures {
-            slot.process(|capture| {
-                capture.process(position, host_time, samples.len() / channels, Ok(samples));
-            });
-        }
+        self.active.process(position, host_time, samples, |s| s);
     }
 }
 
@@ -128,16 +82,7 @@ pub(crate) fn register(
         .checked_add(1)
         .ok_or_else(|| IoError::AudioDeviceUnavailable(config.device_id.clone()))?;
     config.device_id = format!("{}:{}", config.device_id, registry.serial);
-    let active = Arc::new(Active {
-        config,
-        channels: channels.to_owned(),
-        check_problem: Mutex::new(Some(Box::new(problem))),
-        session: Mutex::new(Session {
-            alive: true,
-            shared: false,
-        }),
-        captures: std::array::from_fn(|_| CaptureSlot::default()),
-    });
+    let active = Active::new(config, channels, problem);
     registry.active = Some(Arc::clone(&active));
     let latency_ns = latency_ns(active.config.latency_frames, active.config.sample_rate);
     Ok((Lease(Arc::clone(&active)), Writer { active, latency_ns }))
@@ -152,187 +97,16 @@ pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
         .ok_or_else(|| IoError::AudioDeviceUnavailable(device_id.to_owned()))?;
     Ok(InputDevice {
         config: active.config.clone(),
-        device: Device::Asio(Arc::clone(active)),
+        device: Device::Shared(Arc::clone(active)),
     })
-}
-
-type CheckProblem = Box<dyn Fn() -> Option<InputProblem> + Send + Sync>;
-
-pub(super) struct Active {
-    config: InputConfig,
-    channels: Vec<bool>,
-    check_problem: Mutex<Option<CheckProblem>>,
-    session: Mutex<Session>,
-    captures: [CaptureSlot; MAX_CAPTURES],
-}
-
-struct Session {
-    alive: bool,
-    shared: bool,
-}
-
-#[derive(Default)]
-struct CaptureSlot {
-    gate: AtomicU8,
-    capture: UnsafeCell<Option<Capture>>,
-}
-
-// SAFETY: session control serializes publication and reclamation with its mutex.
-// The callback has exclusive access between setting and clearing IN_CALLBACK.
-// Control publishes before opening admission and waits for that callback to
-// finish after closing admission before reclaiming.
-unsafe impl Sync for CaptureSlot {}
-
-impl CaptureSlot {
-    fn is_open(&self) -> bool {
-        self.gate.load(Relaxed) & OPEN != 0
-    }
-
-    // SAFETY: the caller holds the session guard and the slot is closed and empty.
-    unsafe fn publish(&self, capture: Capture) {
-        unsafe { *self.capture.get() = Some(capture) };
-        self.gate.store(OPEN, Release);
-    }
-
-    fn process(&self, process: impl FnOnce(&mut Capture)) {
-        if !self.is_open()
-            || self
-                .gate
-                .compare_exchange(OPEN, OPEN | IN_CALLBACK, Acquire, Relaxed)
-                .is_err()
-        {
-            return;
-        }
-        let _admission = CallbackAdmission(&self.gate);
-        // SAFETY: IN_CALLBACK keeps the capture alive and exclusively accessible.
-        if let Some(capture) = unsafe { &mut *self.capture.get() } {
-            process(capture);
-        }
-    }
-
-    fn close(&self) -> bool {
-        self.gate.fetch_and(!OPEN, AcqRel) & OPEN != 0
-    }
-
-    // SAFETY: the caller holds the session guard and has closed this slot.
-    unsafe fn reclaim(&self) -> Option<Capture> {
-        while self.gate.load(Acquire) & IN_CALLBACK != 0 {
-            thread::sleep(Duration::from_millis(1));
-        }
-        unsafe { (*self.capture.get()).take() }
-    }
-}
-
-struct CallbackAdmission<'a>(&'a AtomicU8);
-
-impl Drop for CallbackAdmission<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_and(!IN_CALLBACK, Release);
-    }
-}
-
-impl Active {
-    fn problem(&self) -> Option<InputProblem> {
-        lock(&self.check_problem)
-            .as_ref()
-            .map_or(Some(InputProblem::DeviceUnavailable), |check| check())
-    }
-
-    pub(super) fn accepts(&self, route: super::InputChannels) -> bool {
-        let available = |index: u16| {
-            self.channels
-                .get(usize::from(index))
-                .copied()
-                .unwrap_or(false)
-        };
-        match route {
-            super::InputChannels::Mono(channel) => available(channel),
-            super::InputChannels::Stereo(pair) => available(pair.left) && available(pair.right),
-        }
-    }
-
-    pub(super) fn start(
-        self: Arc<Self>,
-        capture: Capture,
-        share_session: bool,
-    ) -> Result<Stream, IoError> {
-        let state = Arc::clone(&capture.state);
-        if let Some(latency) = self.config.latency_frames {
-            state.latency_frames.store(latency, Relaxed);
-        }
-        let mut session = lock(&self.session);
-        let unavailable = || IoError::AudioDeviceUnavailable(self.config.device_id.clone());
-        let slot = self
-            .captures
-            .iter()
-            .position(|slot| !slot.is_open())
-            .ok_or_else(unavailable)?;
-        if !session.alive
-            || !(session.shared && share_session) && self.captures.iter().any(CaptureSlot::is_open)
-            || self.problem().is_some()
-        {
-            return Err(unavailable());
-        }
-        session.shared = share_session;
-        // SAFETY: the session guard protects the empty, closed slot.
-        unsafe { self.captures[slot].publish(capture) };
-        drop(session);
-        Ok(Stream {
-            active: self,
-            state,
-            slot,
-            started: Instant::now(),
-        })
-    }
-}
-
-pub(super) struct Stream {
-    active: Arc<Active>,
-    state: Arc<State>,
-    slot: usize,
-    started: Instant,
-}
-
-impl Stream {
-    pub(super) fn status(&self) -> InputStatus {
-        if let Some(problem) = self.active.problem() {
-            self.state.fail(problem);
-        } else if self.started.elapsed() >= Duration::from_secs(3)
-            && self.state.status().callbacks == 0
-        {
-            self.state.fail(InputProblem::StartupTimeout);
-        }
-        self.state.status()
-    }
-
-    pub(super) fn stop(self) -> InputStatus {
-        self.status();
-        let state = Arc::clone(&self.state);
-        drop(self);
-        state.status()
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let session = lock(&self.active.session);
-        let slot = &self.active.captures[self.slot];
-        slot.close();
-        // SAFETY: the session guard keeps the slot closed until it is reclaimed.
-        let capture = unsafe { slot.reclaim() };
-        drop(session);
-        drop(capture);
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::capture::Capture;
     use super::*;
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::{thread, time::Duration};
 
     impl Writer {
         fn process(&mut self, position: Option<i64>, samples: &[f32]) {
@@ -387,10 +161,10 @@ mod tests {
         use ndms_recording::{AudioRoute, RecordingConfig, Source};
 
         let _registry = lock(&REGISTRY_TEST);
-        for count_in in [0, 4] {
+        for (quantum, count_in) in [(4_u32, 0), (4, 4), (8, 0), (8, 8)] {
             let root = tempfile::tempdir().unwrap();
             let input_config = InputConfig {
-                buffer_frames: Some(4),
+                buffer_frames: Some(quantum),
                 ..config()
             };
             let (lease, mut writer) = register(input_config, &[true, true], || None).unwrap();
@@ -454,8 +228,8 @@ mod tests {
                     channels: 2,
                     pair: ChannelPair::default(),
                     cue_pair: None,
-                    buffer_frames: Some(4),
-                    latency_frames: Some(4),
+                    buffer_frames: Some(quantum),
+                    latency_frames: Some(quantum),
                     sample_format: "ASIO".into(),
                 },
                 counters: Arc::new(Counters::default()),
@@ -470,20 +244,27 @@ mod tests {
                     .play_after_arrangement_count_in(stamp, 0, count_in as u64, mixer)
                     .unwrap();
             }
-            let mut routing = crate::asio_output::Routing::new(out.config().clone(), 4);
-            // Three frames from capture to switch, four from switch to playback.
-            let first = 7 + count_in as usize;
-            let mut pcm = [0.0; 32];
+            let mut routing = crate::asio_output::Routing::new(out.config().clone());
+            // Capture is three frames ahead of the switch. Output trails it by one buffer.
+            let first = 3 + quantum as usize + count_in as usize;
+            let frames = quantum as usize * 4;
+            let mut pcm = vec![0.0; frames * 2];
+            let mut output = vec![0.0; quantum as usize * 2];
             pcm[first * 2] = 0.5;
             pcm[(first + 4) * 2] = -0.25;
-            for (index, samples) in pcm.chunks_exact(8).enumerate() {
-                let callback_ns = 1_000_000_000 + index as u64 * 4_000_000_000 / 48_000;
+            for (index, samples) in pcm.chunks_exact(output.len()).enumerate() {
+                let callback_ns =
+                    1_000_000_000 + index as u64 * u64::from(quantum) * 1_000_000_000 / 48_000;
                 assert_eq!(
                     heap_ops_during(|| {
-                        writer.process_at(Some((4 * index) as i64), samples, callback_ns);
+                        writer.process_at(
+                            Some(i64::from(quantum) * index as i64),
+                            samples,
+                            callback_ns,
+                        );
                         routing.render(
                             &mut endpoint,
-                            &mut [0.0; 8],
+                            &mut output,
                             &out.counters,
                             &mut monitor_endpoint,
                             callback_ns,
@@ -492,9 +273,12 @@ mod tests {
                     0
                 );
             }
-            assert_eq!(clock.host_time(), Some(1_000_083_333));
+            assert_eq!(
+                clock.host_time(),
+                Some(1_000_000_000 + u64::from(quantum) * 1_000_000_000 / 48_000)
+            );
             let status = input.stop().unwrap();
-            assert_eq!(status.next_frame, (16 - first) as u64);
+            assert_eq!(status.next_frame, (frames - first) as u64);
             assert_eq!(status.device_lost_frames, 0);
             let recording = recorder.finish(5).unwrap();
             let take = &recording.takes()[0];

@@ -3,7 +3,7 @@
 use ndms_racks::{Child, RackKind, RackReadBudget, RackState};
 use serde_json::Value;
 
-use super::{Device, DeviceKind, Kind, ProjectSession, Target, bundle, kind};
+use super::{Device, DeviceKind, Kind, ProjectSession, bundle, kind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ReviewLocation {
@@ -30,14 +30,6 @@ pub(crate) struct ReviewTarget {
 }
 
 impl ReviewLocation {
-    pub(crate) fn approvable(self) -> Option<Target> {
-        match self {
-            Self::Track(device) => Some(Target::Track(device)),
-            Self::Master(slot) => Some(Target::Master(slot)),
-            Self::Rack { .. } => None,
-        }
-    }
-
     pub(crate) fn track_card(self) -> Option<Device> {
         match self {
             Self::Track(device)
@@ -49,53 +41,58 @@ impl ReviewLocation {
         }
     }
 
-    pub(crate) fn saved_source(self, session: &ProjectSession) -> Result<String, String> {
-        let document = session.document();
-        let missing = "This custom device is no longer available.";
-        let stored = match self {
-            Self::Track(_) | Self::Master(_) => return Err(missing.into()),
-            Self::Rack {
-                owner,
-                outer_chain,
-                chain,
-                slot,
-            } => {
-                let rack = match owner {
-                    RackOwner::Track(device) => session
-                        .rack_state(device.id)
-                        .map_err(|error| error.to_string())?,
-                    RackOwner::Master(slot) => {
-                        let (kind, state) = rack_input(
-                            DeviceKind::Audio,
-                            &document.manifest()["master"]["devices"][slot],
-                        )
-                        .ok_or(missing)?;
-                        ndms_racks::read_state(document, kind, Some(state))
-                            .map_err(|error| error.to_string())?
-                    }
-                };
-                let rack = match outer_chain {
-                    Some(outer) => rack
-                        .chains
-                        .get(outer)
-                        .and_then(|chain| chain.instrument.payload.rack())
-                        .ok_or(missing)?,
-                    None => &rack,
-                };
-                let bytes = rack
-                    .chains
-                    .get(chain)
-                    .and_then(|chain| chain.effects.get(slot))
-                    .and_then(custom_effect_state)
-                    .ok_or(missing)?;
-                bundle::read_saved(document, bytes)?
-            }
+    pub(super) fn rack_address(self) -> Option<ndms_racks::HostedEffectAddress> {
+        let Self::Rack {
+            outer_chain,
+            chain,
+            slot,
+            ..
+        } = self
+        else {
+            return None;
         };
-        Ok(bundle::unpack(stored.source).0)
+        Some(ndms_racks::HostedEffectAddress {
+            drum: outer_chain,
+            chain,
+            slot,
+        })
+    }
+
+    pub(super) fn layout(self, session: &ProjectSession) -> u64 {
+        match self {
+            Self::Rack {
+                owner: RackOwner::Track(device),
+                ..
+            } => session.custom_rack_layout(device.id),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn read_child(
+        self,
+        document: &ndms_project::ProjectDocument,
+        row: &Value,
+    ) -> Result<(bundle::Stored, Value), String> {
+        let missing = "This custom rack effect is no longer available.";
+        let stage = self
+            .track_card()
+            .map_or(DeviceKind::Audio, |device| device.stage);
+        let (kind, state) = rack_input(stage, row).ok_or(missing)?;
+        let rack = ndms_racks::read_state(document, kind, Some(state))
+            .map_err(|error| error.to_string())?;
+        let path = self.rack_address().ok_or(missing)?;
+        let address = ndms_session::RackHostedAddress {
+            drum: path.drum,
+            chain: path.chain,
+            slot: Some(path.slot),
+        };
+        let child = address.child(&rack).ok_or(missing)?;
+        let stored = bundle::read_saved(document, custom_effect_state(child).ok_or(missing)?)?;
+        Ok((stored, serde_json::json!({"params":child.params})))
     }
 }
 
-fn rack_input(stage: DeviceKind, row: &Value) -> Option<(RackKind, &str)> {
+pub(super) fn rack_input(stage: DeviceKind, row: &Value) -> Option<(RackKind, &str)> {
     if !row["pluginId"].is_null() {
         return None;
     }
@@ -157,13 +154,13 @@ pub(super) fn collect(session: &ProjectSession) -> Vec<ReviewTarget> {
                         RackKind::Drum => format!("{track_name} · Drum Rack"),
                         _ => format!("{track_name} · Instrument Rack"),
                     };
-                    collect_rack(
+                    visit_rack(
                         document,
                         RackOwner::Track(device),
                         &rack,
                         None,
                         &prefix,
-                        &mut targets,
+                        &mut |target, _, _| targets.push(target),
                     );
                 }
             }
@@ -184,13 +181,13 @@ pub(super) fn collect(session: &ProjectSession) -> Vec<ReviewTarget> {
         if let Some((rack_kind, state)) = rack_input(DeviceKind::Audio, row)
             && let Ok(rack) = rack_budget.read(document, rack_kind, Some(state))
         {
-            collect_rack(
+            visit_rack(
                 document,
                 RackOwner::Master(slot),
                 &rack,
                 None,
                 &format!("Master · Audio Effect Rack {}", slot + 1),
-                &mut targets,
+                &mut |target, _, _| targets.push(target),
             );
         }
     }
@@ -208,13 +205,13 @@ fn custom_name(stage: DeviceKind, row: &Value, slot: usize) -> Option<String> {
     })
 }
 
-fn collect_rack(
+fn visit_rack(
     document: &ndms_project::ProjectDocument,
     owner: RackOwner,
     rack: &RackState,
     outer_chain: Option<usize>,
     prefix: &str,
-    targets: &mut Vec<ReviewTarget>,
+    visit: &mut impl FnMut(ReviewTarget, &Child, bundle::Stored),
 ) {
     for (chain, contents) in rack.chains.iter().enumerate() {
         let label = if contents.name.trim().is_empty() {
@@ -223,31 +220,81 @@ fn collect_rack(
             format!("{prefix} · Chain {} ({})", chain + 1, contents.name)
         };
         for (slot, effect) in contents.effects.iter().enumerate() {
-            if custom_effect_state(effect)
-                .is_some_and(|state| bundle::read_saved(document, state).is_ok())
+            if let Some(state) = custom_effect_state(effect)
+                && let Ok(stored) = bundle::read_saved(document, state)
             {
-                targets.push(ReviewTarget {
-                    location: ReviewLocation::Rack {
-                        owner,
-                        outer_chain,
-                        chain,
-                        slot,
+                visit(
+                    ReviewTarget {
+                        location: ReviewLocation::Rack {
+                            owner,
+                            outer_chain,
+                            chain,
+                            slot,
+                        },
+                        label: format!("{label} · Custom Audio Effect {}", slot + 1),
                     },
-                    label: format!("{label} · Custom Audio Effect {}", slot + 1),
-                });
+                    effect,
+                    stored,
+                );
             }
         }
         if outer_chain.is_none()
             && let Some(nested) = contents.instrument.payload.rack()
         {
-            collect_rack(
+            visit_rack(
                 document,
                 owner,
                 nested,
                 Some(chain),
                 &format!("{label} · Drum Rack"),
-                targets,
+                visit,
             );
         }
     }
+}
+
+// The arrangement picker has already resolved the parent. Decode its rack
+// once, even if several children have their own scripts and control lists.
+pub(crate) fn rack_controls(
+    session: &ProjectSession,
+    owner: RackOwner,
+    row: &Value,
+    slot: usize,
+) -> Vec<(ReviewTarget, super::controller::Controls)> {
+    let stage = match owner {
+        RackOwner::Track(device) => device.stage,
+        RackOwner::Master(_) => DeviceKind::Audio,
+    };
+    let mut controls = Vec::new();
+    let document = session.document();
+    if let Some((kind, state)) = rack_input(stage, row)
+        && let Ok(rack) = ndms_racks::read_state(document, kind, Some(state))
+    {
+        let title = match kind {
+            RackKind::Instrument => "Instrument Rack".into(),
+            RackKind::Drum => "Drum Rack".into(),
+            _ => format!("Rack {}", slot + 1),
+        };
+        visit_rack(
+            document,
+            owner,
+            &rack,
+            None,
+            &title,
+            &mut |target, child, stored| {
+                let review = super::Review::from_bundle(
+                    session,
+                    document,
+                    target.location,
+                    &serde_json::json!({"params":child.params}),
+                    stored,
+                    Kind::Audio,
+                );
+                if let Some(values) = review.controls() {
+                    controls.push((target, values));
+                }
+            },
+        );
+    }
+    controls
 }

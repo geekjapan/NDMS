@@ -91,19 +91,16 @@ impl<W: Write + Seek> Output<W> {
             gain,
             pcm: Quantizer {
                 bits,
-                policy: Quantization::Timeline(
-                    (bits == 16 && options.dither).then_some(0x157c_d4a3),
-                ),
+                dither: (bits == 16 && options.dither).then_some(NotaDither {
+                    random: if options.format == Flac16 {
+                        0x6d2b_79f5
+                    } else {
+                        0x157c_d4a3
+                    },
+                    previous: 0.0,
+                }),
             },
         })
-    }
-
-    pub fn use_nota_flac_quantization(&mut self, dither: bool) {
-        self.pcm.policy =
-            Quantization::NotaFlac((self.pcm.bits == 16 && dither).then_some(NotaDither {
-                random: 0x6d2b_79f5,
-                previous: 0.0,
-            }));
     }
 
     pub fn write(&mut self, frames: &[Frame]) -> Result<(), ExportError> {
@@ -124,13 +121,12 @@ impl<W: Write + Seek> Output<W> {
             }
             Writer::Wav(wav) => {
                 for value in samples {
-                    wav.write_sample(self.pcm.quantize(value))
-                        .map_err(encoding)?;
+                    wav.write_sample(self.pcm.wav(value)).map_err(encoding)?;
                 }
             }
             Writer::Flac(flac) => {
                 for value in samples {
-                    flac.pending.push(self.pcm.quantize(value));
+                    flac.pending.push(self.pcm.flac(value));
                     if flac.pending.len() == 2 * Flac::<W>::BLOCK {
                         flac.write_frame()?;
                     }
@@ -153,12 +149,7 @@ impl<W: Write + Seek> Output<W> {
 
 struct Quantizer {
     bits: u16,
-    policy: Quantization,
-}
-
-enum Quantization {
-    Timeline(Option<u32>),
-    NotaFlac(Option<NotaDither>),
+    dither: Option<NotaDither>,
 }
 
 struct NotaDither {
@@ -167,31 +158,32 @@ struct NotaDither {
 }
 
 impl Quantizer {
-    fn quantize(&mut self, sample: f32) -> i32 {
-        let maximum = (1_i32 << (self.bits - 1)) - 1;
-        let scale = maximum as f32;
-        let sample = sample.clamp(-1.0, 1.0);
-        match &mut self.policy {
-            Quantization::Timeline(random) => {
-                let dither = random
-                    .as_mut()
-                    .map_or(0.0, |state| uniform(state) - uniform(state));
-                (sample * scale + dither)
-                    .round_ties_even()
-                    .clamp(-scale - 1.0, scale) as i32
-            }
-            Quantization::NotaFlac(dither) => {
-                let sample = if let Some(state) = dither {
-                    let current = uniform(&mut state.random);
-                    let noise = current - state.previous;
-                    state.previous = current;
-                    (sample + noise / scale).clamp(-1.0, 1.0)
-                } else {
-                    sample
-                };
-                (sample * scale).round() as i32
-            }
+    fn dithered(&mut self, sample: f32) -> f32 {
+        let Some(state) = &mut self.dither else {
+            return sample;
+        };
+        let current = uniform(&mut state.random);
+        let noise = current - state.previous;
+        state.previous = current;
+        sample + noise / 32767.0
+    }
+
+    // WavWriter rounds ties to even and clips signed 16-bit codes after rounding.
+    fn wav(&mut self, sample: f32) -> i32 {
+        if self.bits == 16 {
+            (self.dithered(sample) * 32767.0)
+                .round_ties_even()
+                .clamp(-32768.0, 32767.0) as i32
+        } else {
+            (sample.clamp(-1.0, 1.0) * 8388607.0).round_ties_even() as i32
         }
+    }
+
+    // Nota's native PcmDitherConverter clips before dither and uses std::lround.
+    fn flac(&mut self, sample: f32) -> i32 {
+        let scale = if self.bits == 16 { 32767.0 } else { 8388607.0 };
+        let sample = self.dithered(sample.clamp(-1.0, 1.0));
+        (sample.clamp(-1.0, 1.0) * scale).round() as i32
     }
 }
 

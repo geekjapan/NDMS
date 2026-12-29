@@ -452,7 +452,7 @@ mod tests {
                     if clip {
                         ui.set_clip_rect(Rect::from_min_size(pos2(0.0, 130.0), vec2(210.0, 20.0)));
                     }
-                    inspector.show(ui, &session, track, card, Some(small));
+                    inspector.show(ui, &session, track, card, Some(small), &mut vec![]);
                 });
             })
         };

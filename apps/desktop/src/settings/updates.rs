@@ -6,6 +6,8 @@ use crate::Action;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{Context, Ui};
 pub(crate) use managed::Ready;
+#[cfg(windows)]
+pub(crate) use managed::apply_pending;
 use managed::{Asset, Download, Installation};
 use semver::Version;
 use serde::Deserialize;
@@ -295,7 +297,12 @@ impl Updates {
                 }
             }
             Transfer::Idle | Transfer::Failed => {
-                ui.label(lang.text(if cfg!(target_os = "macos") {
+                if cfg!(windows) && matches!(self.transfer, Transfer::Failed) {
+                    ui.small(lang.text("Open the release page to update this copy of NDMS."));
+                }
+                ui.label(lang.text(if cfg!(windows) {
+                    "Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit."
+                } else if cfg!(target_os = "macos") {
                     "Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit."
                 } else {
                     "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit."

@@ -16,8 +16,8 @@ use crate::clip::{
 };
 use crate::player::{SessionMeter, SlotMode, SlotRules};
 use crate::{
-    AudioSlot, Destination, MAX_EVENTS, MidiError, MidiEventKind, MidiTimeline, Scene, Slot,
-    SlotContent, Track, TrackKind,
+    AudioSlot, BendRoute, Destination, MAX_EVENTS, MidiError, MidiEventKind, MidiTimeline, Scene,
+    Slot, SlotContent, Track, TrackKind,
 };
 
 static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1);
@@ -59,7 +59,7 @@ pub(crate) fn parse(
     if roles.len() > usize::from(u16::MAX) {
         return Err(MidiError::Field("midiOutputRoles"));
     }
-    let mut id = 0;
+    let mut bend_routes = vec![None];
     let mut tracks = Vec::new();
     for (index, track) in array(value, "tracks")?.iter().enumerate() {
         let external = &track["instrument"]["externalMidi"];
@@ -89,7 +89,7 @@ pub(crate) fn parse(
         });
         let mut arrangements = Vec::new();
         for midi in array(track, "midiClips")? {
-            arrangements.push(read_clip(midi, shift, &art_map, false, &mut id)?);
+            arrangements.push(read_clip(midi, shift, &art_map, false, &mut bend_routes)?);
         }
         let kind = match track["type"].as_u64() {
             Some(0) => TrackKind::Audio,
@@ -114,7 +114,7 @@ pub(crate) fn parse(
                     looped: boolean(slot, "loop", true)?,
                 })
             } else if kind == TrackKind::Midi {
-                SlotContent::Midi(read_clip(slot, shift, &art_map, true, &mut id)?)
+                SlotContent::Midi(read_clip(slot, shift, &art_map, true, &mut bend_routes)?)
             } else {
                 continue;
             };
@@ -220,7 +220,8 @@ pub(crate) fn parse(
         articulation_chase: Default::default(),
         has_articulations: false,
         arrangement_tracks: Vec::new(),
-        arrangement_notes: vec![None; id as usize + 1],
+        arrangement_notes: vec![None; bend_routes.len()],
+        bend_routes,
         edit: Default::default(),
         duration: 0,
         scenes,
@@ -325,7 +326,7 @@ fn read_clip(
     shift_ms: f64,
     art_map: &ArtMap,
     slot: bool,
-    id: &mut u32,
+    bend_routes: &mut Vec<Option<BendRoute>>,
 ) -> Result<Clip, MidiError> {
     let start = number(value, "startBeat", 0.0, 0.0, MAX_BEAT)?;
     let length = number(
@@ -363,10 +364,11 @@ fn read_clip(
     let mut max_shift_ms = shift_ms.abs();
     let mut tail = 0.0_f64;
     for note in array(value, "notes")? {
-        *id += 1;
-        if *id > MAX_EVENTS as u32 {
+        let id = bend_routes.len();
+        if id > MAX_EVENTS {
             return Err(MidiError::Density);
         }
+        bend_routes.push(None);
         if boolean(note, "muted", false)? {
             continue;
         }
@@ -378,6 +380,12 @@ fn read_clip(
         let probability = number(note, "probability", 1.0, 0.0, 1.0)?;
         let mpe = &note["mpe"];
         let routes = flat_points(mpe, "bendRoute", 0.0, 2_f64.powi(19))?;
+        let bend = flat_points(mpe, "bend", -128.0, 128.0)?;
+        if !bend.is_empty()
+            && let Some(point) = routes.first()
+        {
+            bend_routes[id] = BendRoute::from_packed(point.value as u32);
+        }
         let channel = (integer(note, "channel", 0, 16)? as u8)
             .checked_sub(1)
             .or_else(|| {
@@ -396,7 +404,7 @@ fn read_clip(
             tail = tail.max(duration);
         }
         notes.push(Note {
-            id: *id,
+            id: id as u32,
             pitch,
             channel,
             length: duration,
@@ -406,7 +414,7 @@ fn read_clip(
             velocity: number(note, "velocity", 1.0, 0.0, 1.0)? as f32,
             release: clip::velocity(number(note, "releaseVelocity", 0.0, 0.0, 1.0)? as f32),
             expressions: [
-                flat_points(mpe, "bend", -128.0, 128.0)?,
+                bend,
                 flat_points(mpe, "pressure", 0.0, 1.0)?,
                 flat_points(mpe, "slide", 0.0, 1.0)?,
             ],

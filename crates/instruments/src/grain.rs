@@ -11,8 +11,8 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, FilterCoefficients, FilterState, Stage, exp_map, pitch_ratio, rate,
-    sin_phase_fast, steps, voice_slot, xorshift32,
+    Adsr, Envelope, Stage, exp_map, pitch_ratio, rate, release_frames, sin_phase_fast, steps,
+    voice_slot, xorshift32,
 };
 use crate::{
     InstrumentError, Parameter, Registration, VoiceEngine, decode_params, normalized, optional,
@@ -152,6 +152,7 @@ struct CloudGrain {
     active: bool,
     position: f64,
     age: f64,
+    duration: f64,
     rate: f64,
     pan: [f32; 2],
     pan_position: f32,
@@ -169,13 +170,29 @@ struct Voice {
     semitones: f64,
     dry_rate: f64,
     clock: f64,
-    filter: [FilterState; 2],
+    filter: [[f64; 2]; 2],
     grains: [CloudGrain; CLOUD_GRAINS],
 }
 
 pub(crate) struct Grain {
     audio: Arc<Audio>,
     root: i32,
+    sample_rate: f64,
+    source_ratio: f64,
+    dry_end: f64,
+    dry_fade: f64,
+    pub(super) params: [f32; PARAMETERS.len()],
+    controls: Option<Controls>,
+    smoothed_filter: Option<[f64; 2]>,
+    filter_step: f64,
+    voices: [Voice; 8],
+    pedal_channels: u16,
+    pedal_keys: [bool; 128],
+    sequence: u64,
+    rng: u32,
+}
+
+struct Controls {
     position: f64,
     scan_mode: usize,
     scan_rate: f64,
@@ -185,11 +202,8 @@ pub(crate) struct Grain {
     semitones: f64,
     random_pitch: f64,
     random_pan: f64,
-    source_ratio: f64,
-    dry_end: f64,
-    dry_fade: f64,
     env: Adsr,
-    filter: FilterCoefficients,
+    filter: [f64; 2],
     filter_mode: usize,
     grain_shape: usize,
     dry: bool,
@@ -198,11 +212,82 @@ pub(crate) struct Grain {
     wet_gain: f32,
     volume: f64,
     pan: [f64; 2],
-    voices: [Voice; 8],
-    pedal_channels: u16,
-    pedal_keys: [bool; 128],
-    sequence: u64,
-    rng: u32,
+}
+
+impl Controls {
+    fn new(params: [f32; PARAMETERS.len()], sr: f64, source_ratio: f64, length: f64) -> Self {
+        let [
+            position,
+            scan,
+            spray,
+            size,
+            density,
+            coarse,
+            fine,
+            spread,
+            pos_rand,
+            pitch_rand,
+            pan_rand,
+            scan_mode,
+            filter_type,
+            filter_freq,
+            filter_res,
+            attack,
+            decay,
+            sustain,
+            release,
+            volume,
+            pan,
+            grain_shape,
+            wet,
+        ] = params;
+        let duration = (exp_map(size, 0.004, 0.4) * sr).max(64.0);
+        let overlap = 1.0 + f64::from(density) * 7.0;
+        let theta = f64::from(pan) * FRAC_PI_2;
+        let cutoff = exp_map(filter_freq, 60.0, 18000.0).min(sr * 0.49);
+        Self {
+            position: f64::from(position),
+            scan_mode: steps(scan_mode, 2.0),
+            scan_rate: (f64::from(scan) - 0.5) * 8.0 * source_ratio,
+            spray: (f64::from(spray) + f64::from(pos_rand)) * 0.25 * length,
+            duration,
+            interval: (duration / overlap).max(16.0),
+            semitones: (f64::from(coarse) - 0.5) * 48.0 + (f64::from(fine) - 0.5) * 2.0,
+            random_pitch: f64::from(pitch_rand) * 12.0,
+            random_pan: (f64::from(spread) + f64::from(pan_rand)) * 0.5,
+            env: Adsr {
+                attack: rate(attack, 0.001, 3.0, sr),
+                decay: rate(decay, 0.002, 4.0, sr),
+                sustain,
+                release: rate(release, 0.003, 6.0, sr),
+                bends: [0.0; 3],
+            },
+            filter: [(PI * cutoff / sr).tan(), 2.0 - 1.9 * f64::from(filter_res)],
+            filter_mode: steps(filter_type, 2.0),
+            grain_shape: steps(grain_shape, 3.0),
+            dry: f64::from(wet) < 1.0 - 1e-4,
+            wet: f64::from(wet) > 1e-4,
+            dry_gain: ((1.0 - f64::from(wet)) * 0.5) as f32,
+            wet_gain: (1.0 / overlap.sqrt()) as f32 * wet,
+            volume: f64::from(volume),
+            pan: [theta.cos(), theta.sin()],
+        }
+    }
+
+    fn smooth_filter(&self, current: &mut [f64; 2], step: f64) {
+        for (value, target) in current.iter_mut().zip(self.filter) {
+            *value += (target - *value) * step;
+        }
+    }
+
+    fn base(&self, pitch: u8, length: f64) -> f64 {
+        let position = if self.scan_mode == 2 {
+            (self.position + (f64::from(pitch) - 60.0) / 36.0).clamp(0.0, 1.0)
+        } else {
+            self.position
+        };
+        position * length
+    }
 }
 
 impl Grain {
@@ -273,72 +358,17 @@ impl Grain {
         if audio.frames.is_empty() {
             return Err(InstrumentError::Invalid("grain sample is empty"));
         }
-        let [
-            position,
-            scan,
-            spray,
-            size,
-            density,
-            coarse,
-            fine,
-            spread,
-            pos_rand,
-            pitch_rand,
-            pan_rand,
-            scan_mode,
-            filter_type,
-            filter_freq,
-            filter_res,
-            attack,
-            decay,
-            sustain,
-            release,
-            volume,
-            pan,
-            grain_shape,
-            wet,
-        ] = params;
-        let sr = sample_rate;
-        let source_ratio = f64::from(audio.sample_rate) / sr;
-        let length = audio.frames.len() as f64;
-        let duration = (exp_map(size, 0.004, 0.4) * sr).max(64.0);
-        let overlap = 1.0 + f64::from(density) * 7.0;
-        let theta = f64::from(pan) * FRAC_PI_2;
         Ok(Self {
+            source_ratio: f64::from(audio.sample_rate) / sample_rate,
+            dry_end: (audio.frames.len() as f64 - 1.0).max(1.0),
+            dry_fade: (0.004 * f64::from(audio.sample_rate)).max(1.0),
             audio,
             root,
-            position: f64::from(position),
-            scan_mode: steps(scan_mode, 2.0),
-            scan_rate: (f64::from(scan) - 0.5) * 8.0 * source_ratio,
-            spray: (f64::from(spray) + f64::from(pos_rand)) * 0.25 * length,
-            duration,
-            interval: (duration / overlap).max(16.0),
-            semitones: (f64::from(coarse) - 0.5) * 48.0 + (f64::from(fine) - 0.5) * 2.0,
-            random_pitch: f64::from(pitch_rand) * 12.0,
-            random_pan: (f64::from(spread) + f64::from(pan_rand)) * 0.5,
-            source_ratio,
-            dry_end: (length - 1.0).max(1.0),
-            dry_fade: (0.004 * source_ratio * sr).max(1.0),
-            env: Adsr {
-                attack: rate(attack, 0.001, 3.0, sr),
-                decay: rate(decay, 0.002, 4.0, sr),
-                sustain,
-                release: rate(release, 0.003, 6.0, sr),
-                bends: [0.0; 3],
-            },
-            filter: FilterCoefficients::new(
-                exp_map(filter_freq, 60.0, 18000.0),
-                sr,
-                2.0 - 1.9 * f64::from(filter_res),
-            ),
-            filter_mode: steps(filter_type, 2.0) + 1,
-            grain_shape: steps(grain_shape, 3.0),
-            dry: f64::from(wet) < 1.0 - 1e-4,
-            wet: f64::from(wet) > 1e-4,
-            dry_gain: ((1.0 - f64::from(wet)) * 0.5) as f32,
-            wet_gain: (1.0 / overlap.sqrt()) as f32 * wet,
-            volume: f64::from(volume),
-            pan: [theta.cos(), theta.sin()],
+            sample_rate,
+            params,
+            controls: None,
+            smoothed_filter: None,
+            filter_step: 1.0 - (-1.0 / (0.005 * sample_rate)).exp(),
             voices: [Voice::default(); 8],
             pedal_channels: 0,
             pedal_keys: [false; 128],
@@ -349,17 +379,11 @@ impl Grain {
 
     fn note_on(&mut self, pitch: u8, value: f32) {
         let slot = voice_slot(&self.voices, |voice| voice.env);
-        let pos = if self.scan_mode == 2 {
-            (self.position + (f64::from(pitch) - 60.0) / 36.0).clamp(0.0, 1.0)
-        } else {
-            self.position
-        };
-        let base = pos * self.audio.frames.len() as f64;
-        let semitones = if self.scan_mode == 2 {
-            self.semitones
-        } else {
-            f64::from(i32::from(pitch) - self.root) + self.semitones
-        };
+        let length = self.audio.frames.len() as f64;
+        let controls = self.controls.get_or_insert_with(|| {
+            Controls::new(self.params, self.sample_rate, self.source_ratio, length)
+        });
+        let base = controls.base(pitch, length);
         self.sequence = self.sequence.wrapping_add(1);
         let mut voice = Voice {
             pitch,
@@ -367,8 +391,6 @@ impl Grain {
             sequence: self.sequence,
             base,
             dry_position: base,
-            semitones,
-            dry_rate: pitch_ratio(semitones) * self.source_ratio,
             ..Voice::default()
         };
         voice.env.start();
@@ -388,6 +410,15 @@ impl Grain {
 }
 
 impl VoiceEngine for Grain {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if let Some(param) = self.params.get_mut(index)
+            && *param != value
+        {
+            *param = value;
+            self.controls = None;
+        }
+    }
+
     fn has_grain_scope(&self) -> bool {
         true
     }
@@ -399,6 +430,7 @@ impl VoiceEngine for Grain {
         let length = self.audio.frames.len() as f64;
         let mut count = 0;
         let mut records = output[2..].chunks_exact_mut(3);
+        let shape = steps(self.params[21], 3.);
         let mut voices = 0;
         for voice in self
             .voices
@@ -412,8 +444,7 @@ impl VoiceEngine for Grain {
                 };
                 record[0] = ((grain.position + grain.age * grain.rate) / length) as f32;
                 record[1] = grain.pan_position;
-                record[2] =
-                    grain_window(self.grain_shape, grain.age / self.duration) * voice.env.level;
+                record[2] = grain_window(shape, grain.age / grain.duration) * voice.env.level;
                 count += 1;
             }
         }
@@ -497,26 +528,52 @@ impl VoiceEngine for Grain {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let length = self.audio.frames.len() as f64;
-        if self
-            .voices
-            .iter()
-            .all(|voice| voice.env.stage == Stage::Off)
-        {
+        let controls = self.controls.get_or_insert_with(|| {
+            Controls::new(self.params, self.sample_rate, self.source_ratio, length)
+        });
+        let filter = self.smoothed_filter.get_or_insert(controls.filter);
+        if self.voices.iter().all(|v| v.env.stage == Stage::Off) {
+            for _ in output {
+                let previous = *filter;
+                controls.smooth_filter(filter, self.filter_step);
+                if *filter == previous {
+                    break;
+                }
+            }
             return;
         }
+        for voice in self.voices.iter_mut().filter(|v| v.env.stage != Stage::Off) {
+            voice.base = controls.base(voice.pitch, length);
+            if controls.scan_mode != 0 {
+                voice.scan_offset = 0.;
+            }
+            let pitch = if controls.scan_mode == 2 {
+                0.
+            } else {
+                f64::from(i32::from(voice.pitch) - self.root)
+            };
+            let semitones = pitch + controls.semitones;
+            if voice.dry_rate == 0. || voice.semitones != semitones {
+                voice.semitones = semitones;
+                voice.dry_rate = pitch_ratio(semitones) * self.source_ratio;
+            }
+        }
         for frame in output {
+            controls.smooth_filter(filter, self.filter_step);
+            let [g, k] = *filter;
+            let a1 = 1.0 / (1.0 + g * (g + k));
             let mut mix = [0.0_f32; 2];
             for voice in &mut self.voices {
-                voice.env.tick(&self.env);
+                voice.env.tick(&controls.env);
                 if voice.env.stage == Stage::Off {
                     continue;
                 }
-                if self.scan_mode == 0 {
-                    voice.scan_offset = (voice.scan_offset + self.scan_rate).rem_euclid(length);
+                if controls.scan_mode == 0 {
+                    voice.scan_offset = (voice.scan_offset + controls.scan_rate).rem_euclid(length);
                 }
                 let read_position = (voice.base + voice.scan_offset).rem_euclid(length);
                 let mut dry = [0.0; 2];
-                if self.dry {
+                if controls.dry {
                     let fade = (voice.dry_position / self.dry_fade)
                         .min((self.dry_end - voice.dry_position) / self.dry_fade)
                         .min(1.0) as f32;
@@ -528,22 +585,24 @@ impl VoiceEngine for Grain {
                     }
                 }
                 voice.clock += 1.0;
-                if self.wet && voice.clock >= self.interval {
-                    voice.clock -= self.interval;
+                if controls.wet && voice.clock >= controls.interval {
+                    voice.clock -= controls.interval;
                     if let Some(grain) = voice.grains.iter_mut().find(|grain| !grain.active) {
                         let position = read_position
-                            + self.spray * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
+                            + controls.spray * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
                         let semitones = voice.semitones
-                            + self.random_pitch
+                            + controls.random_pitch
                                 * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
                         let pan_position = (0.5
-                            + self.random_pan * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0))
+                            + controls.random_pan
+                                * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0))
                             .clamp(0.0, 1.0);
                         let pan = pan_position * FRAC_PI_2;
                         *grain = CloudGrain {
                             active: true,
                             position: position.clamp(0.0, (length - 2.0).max(0.0)),
                             age: 0.0,
+                            duration: controls.duration,
                             rate: pitch_ratio(semitones) * self.source_ratio,
                             pan: [pan.cos() as f32, pan.sin() as f32],
                             pan_position: pan_position as f32,
@@ -557,31 +616,39 @@ impl VoiceEngine for Grain {
                         grain.active = false;
                         continue;
                     }
-                    let window = grain_window(self.grain_shape, grain.age / self.duration);
+                    let window = grain_window(controls.grain_shape, grain.age / grain.duration);
                     let sample = linear_sample(&self.audio, position, false);
                     for channel in 0..2 {
                         cloud[channel] += sample[channel] * window * grain.pan[channel];
                     }
                     grain.age += 1.0;
-                    grain.active = grain.age < self.duration;
+                    grain.active = grain.age < grain.duration;
                 }
-                if !self.wet {
-                    voice.clock = voice.clock.min(self.interval);
+                if !controls.wet {
+                    voice.clock = voice.clock.min(controls.interval);
                 }
                 let gain = voice.env.level * voice.velocity;
                 for channel in 0..2 {
-                    let sample = cloud[channel] * self.wet_gain + dry[channel] * self.dry_gain;
-                    mix[channel] += self.filter.tick(
-                        &mut voice.filter[channel],
-                        f64::from(sample),
-                        self.filter_mode,
-                    ) as f32
-                        * gain;
+                    let sample =
+                        cloud[channel] * controls.wet_gain + dry[channel] * controls.dry_gain;
+                    let [s1, s2] = &mut voice.filter[channel];
+                    let input = f64::from(sample);
+                    let v1 = a1 * *s1 + a1 * g * (input - *s2);
+                    let v2 = *s2 + g * v1;
+                    *s1 = 2.0 * v1 - *s1;
+                    *s2 = 2.0 * v2 - *s2;
+                    let filtered = match controls.filter_mode {
+                        1 => input - k * v1 - v2,
+                        2 => v1,
+                        _ => v2,
+                    };
+                    mix[channel] += filtered as f32 * gain;
                 }
             }
             for channel in 0..2 {
                 frame[channel] +=
-                    (f64::from(mix[channel]) * self.pan[channel] * self.volume * 2.4) as f32;
+                    (f64::from(mix[channel]) * controls.pan[channel] * controls.volume * 2.4)
+                        as f32;
             }
         }
     }
@@ -594,12 +661,13 @@ impl VoiceEngine for Grain {
 
     fn reset(&mut self) {
         self.release_for_playback_seek();
+        self.smoothed_filter = None;
         self.sequence = 0;
         self.rng = SEED;
     }
 
     fn tail_frames(&self) -> u64 {
-        self.env.tail_frames()
+        release_frames(rate(self.params[18], 0.003, 6.0, self.sample_rate))
     }
 }
 

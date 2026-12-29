@@ -17,9 +17,13 @@ pub struct SamplePublication {
 impl SamplePublication {
     pub(crate) fn capture(owner: &Arc<Mutex<LocalCatalogs>>) -> Option<Self> {
         let state = owner.lock().expect("MCP catalog lock");
+        let catalog = state.samples.as_ref()?;
+        if catalog.folders.is_some() {
+            return None;
+        }
         Some(Self {
             owner: Arc::downgrade(owner),
-            catalog: Arc::downgrade(state.samples.as_ref()?),
+            catalog: Arc::downgrade(catalog),
         })
     }
 

@@ -2,6 +2,7 @@
 // Note-tool behavior adapted from Nota's PianoRollView.Tools, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod generate;
+pub(super) mod note_actions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,7 +78,7 @@ pub(super) struct Tools {
     line_step: f64,
     split_pointer: bool,
     split_all: bool,
-    keep_scale: bool,
+    pub(super) keep_scale: bool,
     stroke: Option<StrokeGesture>,
     pending: Option<PendingSelection>,
     note_mutes: (Option<Stamp>, Vec<bool>),
@@ -209,17 +210,20 @@ impl Tools {
     }
 
     pub(super) fn using_secondary(&mut self, ui: &Ui, focused: bool) -> bool {
+        let keys = editor_keys::bindings(ui.ctx(), Scope::Roll, Modifiers::NONE, Key::Tab);
         self.secondary_held = focused
             && ui.input(|input| {
-                input.key_down(Key::Tab)
-                    && (self.secondary_held
-                        || input.events.iter().any(|event| {
-                            matches!(
-                                event,
-                                egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
-                                    if !modifiers.any()
-                            )
-                        }))
+                if !editor_keys::accept_input(input) {
+                    return false;
+                }
+                keys.into_iter().flatten().any(|binding| {
+                    let pressed = input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::Key { key, pressed: true, modifiers, .. }
+                        if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+                ));
+                    input.key_down(binding.logical_key) && (self.secondary_held || pressed)
+                })
             });
         self.secondary_held
     }
@@ -244,16 +248,30 @@ impl Tools {
         } else {
             self.primary
         };
-        for (index, (tool, _, name)) in TOOLS.into_iter().enumerate() {
-            let number = index + 1;
+        let hold = editor_keys::label(ui.ctx(), Modifiers::NONE, Key::Tab);
+        for (tool, key, name) in TOOLS {
+            let primary = editor_keys::label(ui.ctx(), Modifiers::NONE, key);
+            let alternate = editor_keys::label(ui.ctx(), Modifiers::SHIFT, key);
             let secondary = if self.secondary == tool {
                 " · secondary"
             } else {
                 ""
             };
+            let mut help = format!("{name}{secondary}");
+            if !primary.is_empty() {
+                help.push_str(&format!(" ({primary})"));
+            }
+            help.push_str("\nRight-click");
+            if !alternate.is_empty() {
+                help.push_str(&format!(" or {alternate}"));
+            }
+            help.push_str(" to set the secondary tool.");
+            if !hold.is_empty() {
+                help.push_str(&format!(" Hold {hold} in the grid to use it."));
+            }
             let response = ui
                 .selectable_label(active == tool, name)
-                .on_hover_text(format!("{name} ({number}){secondary}\nRight-click or Shift+{number} to set the secondary tool. Hold Tab in the grid to use it."));
+                .on_hover_text(help);
             if response.clicked() {
                 self.primary = tool;
             }
@@ -311,9 +329,25 @@ impl Tools {
                 }
             }
             if matches!(tool, Tool::Draw | Tool::Paint | Tool::Line) {
-                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in C major");
+                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in the scale");
             }
         });
+    }
+
+    pub(super) fn select_created(&mut self, clip: OpenClip<'_>) {
+        let mut batch = AppendedNotes::new(clip);
+        batch.count = 1;
+        self.pending = Some(PendingSelection {
+            stamp: clip.target.session.stamp(),
+            clips: BTreeMap::from([(clip.target.id, batch)]),
+        });
+    }
+    pub(super) fn exclude_replaced(&mut self, removed: &BTreeSet<NoteId>) {
+        if let Some(pending) = &mut self.pending {
+            for batch in pending.clips.values_mut() {
+                batch.old.retain(|id| !removed.contains(id));
+            }
+        }
     }
 
     pub(super) fn committed_selection(&mut self, clips: &ClipSet<'_>) -> Option<Vec<NoteId>> {
@@ -338,10 +372,6 @@ impl Tools {
             result.extend(appended);
         }
         Some(result)
-    }
-
-    pub(super) fn quantized_start(&self, beat: f64) -> f64 {
-        self.generate.quantized_start(beat)
     }
 }
 
@@ -576,7 +606,7 @@ impl Editor {
                             note.pitch,
                         );
                     }
-                    if released || clips.multi() {
+                    if released || clips.multi() || clips.expand {
                         let clip = clips.source_representative(clip);
                         let notes = &mut batches
                             .entry(clip.target.id)
@@ -635,7 +665,8 @@ impl Editor {
             self.multi_clip.set_preview(stroke.stamp, Vec::new());
             out.extend(edits);
         } else if down {
-            if clips.multi() {
+            if clips.multi() || clips.expand {
+                clips.grow_for_notes(&mut edits);
                 self.multi_clip.set_preview(stroke.stamp, edits);
             }
             self.tools.stroke = Some(stroke);
@@ -644,7 +675,7 @@ impl Editor {
         true
     }
 
-    fn snap_roll(&self, clips: &ClipSet<'_>, beat: f64) -> f64 {
+    pub(super) fn snap_roll(&self, clips: &ClipSet<'_>, beat: f64) -> f64 {
         if self.grid_settings.snap {
             self.edit_grid(clips.active.target)
                 .snap(clips.origin + beat)
@@ -661,7 +692,13 @@ impl Editor {
         clips: &ClipSet<'a>,
         modifiers: Modifiers,
     ) -> Vec<(OpenClip<'a>, SessionNote)> {
-        let end = clips.length;
+        let expand = clips.expand;
+        let left = if expand { -clips.origin } else { 0. };
+        let end = if expand {
+            grid.beat(grid.canvas.right()).max(clips.length) + MIN_LENGTH
+        } else {
+            clips.length
+        };
         let target = clips.active.target;
         let snap = |beat: f64| {
             if modifiers.alt {
@@ -672,13 +709,17 @@ impl Editor {
         };
         let pitch = |pos: Pos2| grid.pitch(pos.y);
         let anchor = grid.beat(stroke.anchor.x);
-        let from = snap(anchor).clamp(0.0, end - MIN_LENGTH);
-        let to = snap(grid.beat(stroke.last.x)).clamp(0.0, end - MIN_LENGTH);
-        let keep = self.tools.keep_scale;
+        let from = snap(anchor).clamp(left, end - MIN_LENGTH);
+        let to = snap(grid.beat(stroke.last.x)).clamp(left, end - MIN_LENGTH);
+        let keep = if self.tools.keep_scale {
+            self.scale
+        } else {
+            scale::Scale::default()
+        };
         let mut notes = Vec::new();
         let mut add = |place: Option<Placement<'a>>, pitch: u8, length: f64, velocity: f64| {
             if let Some(place) = place
-                && place.source_start >= 0.0
+                && (expand || place.source_start >= 0.)
                 && place.remaining >= MIN_LENGTH
             {
                 notes.push((
@@ -911,21 +952,18 @@ fn lasso_takes(path: &[Pos2], rect: Rect) -> bool {
     inside
 }
 
-fn in_scale(pitch: u8) -> bool {
-    matches!(pitch % 12, 0 | 2 | 4 | 5 | 7 | 9 | 11)
+fn keep_pitch(pitch: u8, scale: scale::Scale) -> u8 {
+    let pitch = i32::from(pitch);
+    (0..12)
+        .flat_map(|d| [pitch - d, pitch + d])
+        .find(|&p| (0..128).contains(&p) && scale.contains(p))
+        .unwrap_or(pitch) as u8
 }
 
-fn keep_pitch(pitch: u8, scale: bool) -> u8 {
-    if !scale || in_scale(pitch) {
-        return pitch;
-    }
-    pitch - 1
-}
-
-fn pitch_step(pitch: u8, direction: i16, scale: bool) -> u8 {
+fn pitch_step(pitch: u8, direction: i16, scale: scale::Scale) -> u8 {
     let mut next = i16::from(pitch) + direction;
     while (0..=127).contains(&next) {
-        if !scale || in_scale(next as u8) {
+        if scale.contains(i32::from(next)) {
             return next as u8;
         }
         next += direction;

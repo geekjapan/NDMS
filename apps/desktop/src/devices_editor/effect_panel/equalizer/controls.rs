@@ -1,22 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{DragValue, RichText};
+use eframe::egui::DragValue;
 
 use super::*;
-use crate::{
-    devices_editor::parameters::cv_control,
-    theme::{MUTED, numeric},
-};
+use crate::devices_editor::parameters::cv_control;
 
-const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
+pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
-pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: usize) {
+pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
+    if let Some(track) = super::super::compact::Controls::new(panel).track {
+        let label = ui.label(crate::theme::secondary("Sidechain source"));
+        panel
+            .commands
+            .extend(crate::devices_editor::sidechain::effect(
+                ui,
+                panel.session,
+                track,
+                panel.card.id,
+                panel.card.slot,
+                panel.card.value,
+                (label.id, "Internal"),
+            ));
+    }
+}
+
+pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: Option<usize>) {
     ui.horizontal_wrapped(|ui| {
-        for (value, size) in [(VIEW_SMALL, "S"), (VIEW_LARGE, "L"), (VIEW_XL, "XL")] {
-            if ui.selectable_label(view == value, size).clicked() {
-                panel.set(layout.view, value as f64);
+        if let Some(view) = view {
+            for (value, size) in [(VIEW_SMALL, "S"), (VIEW_LARGE, "L"), (VIEW_XL, "XL")] {
+                if ui.selectable_label(view == value, size).clicked() {
+                    panel.set(layout.view, value as f64);
+                }
             }
         }
         menu(
@@ -43,10 +59,7 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
                     "6 dB/oct",
                 ],
             );
-            if !layout.is_dynamic() {
-                // Dynamic EQ currently publishes analyzer data at its fixed speed.
-                menu(ui, panel, speed, "Speed", &["Slow", "Medium", "Fast"]);
-            }
+            menu(ui, panel, speed, "Speed", &["Slow", "Medium", "Fast"]);
             toggle(ui, panel, peak, "Peak");
             toggle(ui, panel, freeze, "Freeze");
             toggle(ui, panel, collision, "Sidechain collision");
@@ -56,39 +69,33 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
     });
 }
 
-pub(super) fn bands(
+pub(super) fn routing(
     ui: &mut Ui,
     panel: &mut Panel<'_>,
     layout: Layout,
-    bands: &[Band; 8],
-    selected: &mut Selection,
+    selected: usize,
+    labels: Option<&labels::Labels>,
+    rename: bool,
 ) {
+    let inline = ui.available_width() >= 388.;
     ui.horizontal_wrapped(|ui| {
-        for (b, band) in bands.iter().enumerate() {
-            let text = RichText::new((b + 1).to_string())
-                .font(numeric(12.0))
-                .color(if band.on {
-                    graph::channel_color(band.channel)
-                } else {
-                    MUTED
-                });
-            let response = ui
-                .selectable_label(selected.contains(b), text)
-                .on_hover_text(format!(
-                    "Band {} · {} · {} · {}",
-                    b + 1,
-                    SHAPES[band.shape],
-                    hz_text(band.hz),
-                    if band.on { "On" } else { "Off" }
-                ));
-            if response.double_clicked() {
-                panel.set(b * layout.stride, f64::from(!band.on));
-                selected.select(b);
-            } else if response.clicked() {
-                selected.press(b, ui.input(|i| i.modifiers.shift));
-            }
+        menu(ui, panel, layout.channel + selected, "Channel", &CHANNELS);
+        if inline && let Some(labels) = labels {
+            ui.scope(|ui| {
+                ui.set_width((ui.available_width() - 70.).max(140.));
+                labels::show(ui, panel, selected, labels, rename);
+            });
+        }
+        let solo = choice(panel, layout.solo) == selected + 1;
+        let response = ui.selectable_label(solo, "Listen");
+        cv_control(ui, &response, layout.solo);
+        if response.clicked() {
+            panel.set(layout.solo, if solo { 0. } else { (selected + 1) as f64 });
         }
     });
+    if !inline && let Some(labels) = labels {
+        labels::show(ui, panel, selected, labels, rename);
+    }
 }
 
 pub(super) fn band(
@@ -141,15 +148,7 @@ pub(super) fn band(
             let response = choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
             cv_control(ui, &response, base + 1);
             if shape != band.shape {
-                panel.set(base + 1, shape as f64);
-                let edited = Band { shape, ..band };
-                if dynamic && !edited.has_gain() {
-                    panel.set(base + 5, 0.0);
-                }
-                let slopes = edited.slope_choices();
-                if !slopes.is_empty() && !slopes.contains(&band.slope) {
-                    panel.set(layout.slope + selected, 0.0);
-                }
+                actions::Action::Shape(shape).apply(panel, layout, selected);
             }
             let slopes = band.slope_choices();
             if !slopes.is_empty() {
@@ -160,24 +159,15 @@ pub(super) fn band(
                     panel.set(layout.slope + selected, slope as f64);
                 }
             }
-            menu(ui, panel, layout.channel + selected, "Channel", &CHANNELS);
-            if ui
-                .selectable_label(solo == selected + 1, "Listen")
-                .clicked()
-            {
-                panel.set(
-                    layout.solo,
-                    if solo == selected + 1 {
-                        0.0
-                    } else {
-                        (selected + 1) as f64
-                    },
-                );
-            }
         });
         if dynamic && band.has_gain() {
             ui.horizontal_wrapped(|ui| {
-                menu(ui, panel, base + 5, "Mode", &MODES);
+                let mut mode = band.mode;
+                let response = choice_box(ui, "Mode", &MODES, 0..MODES.len(), &mut mode);
+                cv_control(ui, &response, base + 5);
+                if mode != band.mode {
+                    actions::Action::Mode(mode).apply(panel, layout, selected);
+                }
                 let range = band.range;
                 number(ui, panel, base + 7, "Range", range, (1, " dB"), 0.15);
                 let thr = panel.value(base + 6);

@@ -64,7 +64,6 @@ impl Journal {
             let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
                 continue;
             };
-            drop(file);
             let path = if let Some(suffix) = name.strip_prefix(PENDING) {
                 interrupted.push(record.name);
                 let destination = root.join(format!("{HELD}{suffix}"));
@@ -72,6 +71,8 @@ impl Journal {
             } else {
                 path
             };
+            // Release the claim even if another worker forked before closing its descriptors.
+            file.unlock()?;
             journal.held.entry(record.plugin).or_default().push(path);
         }
         journal.root = Some(root);
@@ -154,8 +155,9 @@ mod tests {
         assert!(notice.is_empty());
         assert!(!other.contains(id));
 
-        // Closing only the handle models the lock left behind by an interrupted process.
-        drop(active.file.take());
+        // Parallel worker launches can inherit a copy until exec. Model the point
+        // where the interrupted process has lost its lock but left its marker.
+        active.file.take().unwrap().unlock().unwrap();
         let (held, notice) = Journal::open(profile.path()).unwrap();
         assert_eq!(notice, ["Fixture"]);
         assert!(held.contains(id));

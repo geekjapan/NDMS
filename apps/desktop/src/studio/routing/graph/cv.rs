@@ -90,7 +90,7 @@ enum Pick {
 
 struct Picker {
     pick: Pick,
-    device: CvDevice,
+    devices: Vec<(CvDevice, Option<String>)>,
     title: String,
     query: String,
     selected: usize,
@@ -112,8 +112,29 @@ impl Editor {
         self.patch = None;
         self.picker = Some(Picker {
             pick,
-            device,
+            devices: vec![(device, None)],
             title: title.to_owned(),
+            query: String::new(),
+            selected: 0,
+            started: false,
+        });
+    }
+
+    pub(super) fn drop_track(&mut self, graph: &Graph, from: Port, strip: &super::Strip<'_>) {
+        let Some(patch) = source_patch(from) else {
+            return;
+        };
+        let devices = graph
+            .nodes
+            .iter()
+            .filter(|node| node.owner == Some(strip.id))
+            .filter_map(|node| Some((*graph.cv_devices.get(&node.id)?, Some(node.title.clone()))))
+            .collect();
+        self.patch = None;
+        self.picker = Some(Picker {
+            pick: Pick::Target(patch),
+            devices,
+            title: strip.name.clone(),
             query: String::new(),
             selected: 0,
             started: false,
@@ -331,10 +352,31 @@ impl Editor {
                     picker.selected = 0;
                 }
                 let query = picker.query.trim().to_lowercase();
-                let parameters = session
-                    .cv_parameters(picker.device)
-                    .filter(|(_, info)| info.name.to_lowercase().contains(&query))
-                    .collect::<Vec<_>>();
+                let mut parameters = Vec::new();
+                for (group, (device, _)) in picker.devices.iter().enumerate() {
+                    let append = |(parameter, info): (usize, ndms_effects::ParameterInfo)| {
+                        if query.is_empty() || info.name.to_lowercase().contains(&query) {
+                            parameters.push((
+                                group,
+                                CvParameter {
+                                    device: *device,
+                                    parameter,
+                                },
+                                info.name,
+                            ));
+                        }
+                    };
+                    match picker.pick {
+                        Pick::Source(_) => session.cv_source_parameters(*device).for_each(append),
+                        Pick::Target(_) => session.cv_parameters(*device).for_each(append),
+                    }
+                }
+                if parameters.is_empty() {
+                    ui.label(match language {
+                        Language::English => "No matching parameters",
+                        Language::Japanese => "対象のパラメーターがありません",
+                    });
+                }
                 let move_selection = ui.input_mut(|i| {
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                         1
@@ -350,17 +392,23 @@ impl Editor {
                     .saturating_add_signed(move_selection)
                     .min(parameters.len().saturating_sub(1));
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                    && let Some(&(parameter, _)) = parameters.get(picker.selected)
+                    && let Some(&(_, parameter, _)) = parameters.get(picker.selected)
                 {
                     chosen = Some(parameter);
                 }
                 egui::ScrollArea::vertical()
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        for (index, &(parameter, info)) in parameters.iter().enumerate() {
+                        let mut previous = None;
+                        for (index, &(group, parameter, name)) in parameters.iter().enumerate() {
+                            if previous.replace(group) != Some(group)
+                                && let Some(title) = &picker.devices[group].1
+                            {
+                                ui.strong(title);
+                            }
                             let response = ui
-                                .push_id(parameter, |ui| {
-                                    ui.selectable_label(index == picker.selected, info.name)
+                                .push_id((group, parameter.parameter), |ui| {
+                                    ui.selectable_label(index == picker.selected, name)
                                 })
                                 .inner;
                             if index == picker.selected && previous_selection != picker.selected {
@@ -374,12 +422,8 @@ impl Editor {
             });
         if !open || chosen.is_some() {
             let picker = self.picker.take().expect("open CV picker");
-            let Some(parameter) = chosen.filter(|_| open) else {
+            let Some(endpoint) = chosen.filter(|_| open) else {
                 return;
-            };
-            let endpoint = CvParameter {
-                device: picker.device,
-                parameter,
             };
             match picker.pick {
                 Pick::Source(target) => {

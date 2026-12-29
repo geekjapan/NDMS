@@ -20,6 +20,7 @@ enum Address {
     Macro(usize),
     ChainInstrument(usize, usize),
     ChainMidi(usize, usize, usize),
+    ChainEffect(ndms_racks::HostedEffectAddress, u32),
 }
 
 struct Lane {
@@ -27,11 +28,14 @@ struct Lane {
     curve: Automation,
     applied: Option<f32>,
     can_restart_release: bool,
+    twin_pattern: bool,
+    rhythm_bank: bool,
 }
 
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
     audio_tail: Option<u64>,
+    rhythm_hold_end: f64,
     midi_bounds: crate::midi_automation::RackMidiBounds,
     lanes: Vec<Lane>,
     aurora_bends: Vec<Lane>,
@@ -59,13 +63,14 @@ impl InstrumentAutomation {
         let mut prepared = Self {
             owns_lanes: false,
             audio_tail: None,
+            rhythm_hold_end: 0.,
             midi_bounds: Default::default(),
             lanes: Vec::new(),
             aurora_bends: Vec::new(),
         };
         if !matches!(
             instrument,
-            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..)
+            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..) | TrackInstrument::Custom(_)
         ) {
             return Ok(prepared);
         }
@@ -74,7 +79,10 @@ impl InstrumentAutomation {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|lane| instrument_lane(lane));
+            .filter(|lane| {
+                instrument_lane(lane)
+                    || (matches!(kind, 3 | 4) && instrument_effect(lane).is_some())
+            });
         let mut rack = None;
         let error = |reason| RenderError::InvalidSetting(format!("{location}: {reason}"));
         for lane in lanes {
@@ -93,8 +101,9 @@ impl InstrumentAutomation {
                 continue;
             }
             let midi = lane["target"].as_i64() == Some(4);
+            let effect = instrument_effect(lane);
             let id = match &lane["pluginParamId"] {
-                _ if midi => "",
+                _ if midi || effect.is_some() => "",
                 Value::String(id) if !id.is_empty() => id,
                 Value::String(_) | Value::Null if lane["paramIndex"].as_i64() == Some(-1) => {
                     continue;
@@ -114,7 +123,28 @@ impl InstrumentAutomation {
                     location,
                 )?);
             }
-            let address = if let Some(chain) = lane["chain"].as_u64() {
+            let address = if let Some(path) = effect {
+                let root = rack.as_ref();
+                let rack = match path.drum {
+                    Some(outer) => {
+                        root.and_then(|r| r.chains.get(outer)?.instrument.payload.rack())
+                    }
+                    None => root,
+                };
+                let Some(child) =
+                    rack.and_then(|r| r.chains.get(path.chain)?.effects.get(path.slot))
+                else {
+                    continue;
+                };
+                let index = lane["paramIndex"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| error("invalid rack audio automation parameter"))?;
+                if child.kind != 28 || !child.plugin_id.is_empty() {
+                    return Err(error("unsupported rack audio automation target"));
+                }
+                Some(Address::ChainEffect(path, index))
+            } else if let Some(chain) = lane["chain"].as_u64() {
                 let chain = chain as usize;
                 let Some(branch) = rack.as_ref().and_then(|rack| rack.chains.get(chain)) else {
                     continue;
@@ -148,6 +178,9 @@ impl InstrumentAutomation {
                     parameter_index(i64::from(branch.instrument.kind), id)
                         .map(|index| Address::ChainInstrument(chain, index))
                 }
+            } else if let TrackInstrument::Custom(custom) = instrument {
+                ndms_custom::instrument_parameter_slot(custom.parameters(), id)
+                    .map(Address::Instrument)
             } else if matches!(kind, 3 | 4) {
                 parameter_index(kind, id).map(Address::Macro)
             } else {
@@ -157,8 +190,14 @@ impl InstrumentAutomation {
                 // A lane for a replaced device remains authored.
                 continue;
             };
-            if kind == 18
-                && let Address::Instrument(index) = address
+            let target_kind = match (address, &rack) {
+                (Address::ChainInstrument(chain, _), Some(rack)) => {
+                    i64::from(rack.chains[chain].instrument.kind)
+                }
+                _ => kind,
+            };
+            if target_kind == 18
+                && let Address::Instrument(index) | Address::ChainInstrument(_, index) = address
             {
                 if !twin_automation_parameter_supported(index) {
                     return Err(error(
@@ -211,6 +250,8 @@ impl InstrumentAutomation {
                 curve,
                 applied: None,
                 can_restart_release: false,
+                twin_pattern: target_kind == 18 && id == "seq.pattern",
+                rhythm_bank: target_kind == 12 && id == "bank",
             });
         }
         if !prepared.lanes.is_empty() {
@@ -229,6 +270,7 @@ impl InstrumentAutomation {
                         &bounds,
                         sample_rate,
                         &mut restarts,
+                        &mut prepared.rhythm_hold_end,
                     ))
                 }
                 (TrackInstrument::Rack(rack, _), Some(state)) => Some(rack_tail(
@@ -237,6 +279,7 @@ impl InstrumentAutomation {
                     &prepared.lanes,
                     sample_rate,
                     &mut restarts,
+                    &mut prepared.rhythm_hold_end,
                 )),
                 _ => None,
             };
@@ -267,6 +310,12 @@ impl InstrumentAutomation {
         };
         let release = last_note.checked_add(midi)?;
         let mut end = release.checked_add(audio)?;
+        if self.rhythm_hold_end > 0. {
+            let thaw = tempo
+                .playback_sample_at(self.rhythm_hold_end, sample_rate)
+                .ceil() as u64;
+            end = end.max(thaw.checked_add(audio)?);
+        }
         let mut changes = Vec::new();
         for lane in self.lanes.iter().filter(|lane| lane.can_restart_release) {
             for pair in lane.curve.points().windows(2) {
@@ -403,14 +452,41 @@ impl InstrumentAutomation {
                 |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
                 span,
             );
+            // Twin reads its pattern lane on the nominal step, independently
+            // of swing. Every step rate is a multiple of 1/24 beat. Split at
+            // those beats even when a ramp crosses between control samples.
+            let value = if lane.twin_pattern {
+                let tick = (beat * 24. + 1e-9).floor();
+                let next = clock.instrument_sample((tick + 1.) / 24.) - frame as f64;
+                *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
+                let at = tick / 24.;
+                if frame as f64 - clock.instrument_sample(at) < 1. - 1e-7 {
+                    lane.curve.value_at(at + 1e-7)
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
             let value = if matches!(lane.address, Address::ChainMidi(..)) {
                 value
             } else {
                 value.clamp(0.0, 1.0)
             };
+            lane.applied = Some(value);
+            // RhythmMachine samples a bank lane at the unswung grid beat.
+            // A seek can start inside the delay before an odd step fires.
+            let value = if lane.rhythm_bank {
+                let step = (beat * 4. + 1e-9).floor() * 0.25;
+                let next = clock.instrument_sample(step + 0.25) - frame as f64;
+                *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
+                lane.curve.value_at(step + 1e-7).clamp(0., 1.)
+            } else {
+                value
+            };
             match (lane.address, &mut *instrument) {
-                (Address::Instrument(index), TrackInstrument::Leaf(leaf)) => {
-                    leaf.set_automated_parameter(index, value);
+                (Address::Instrument(index), instrument) => {
+                    instrument.set_cv_parameter(None, index as u32, value);
                 }
                 (Address::Macro(index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_macro(index, value)
@@ -418,12 +494,20 @@ impl InstrumentAutomation {
                 (Address::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_chain_instrument_parameter(chain, index, value);
                 }
+                (Address::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
+                    let rack = match path.drum {
+                        Some(outer) => rack.nested_drum_mut(outer),
+                        None => Some(rack.as_mut()),
+                    };
+                    if let Some(rack) = rack {
+                        rack.set_chain_parameter(path.chain, path.slot, index, value);
+                    }
+                }
                 (Address::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_chain_midi_parameter(chain, slot, index, value);
                 }
                 _ => {}
             }
-            lane.applied = Some(value);
         }
     }
 }
@@ -521,6 +605,7 @@ fn leaf_tail(
     lanes: &TailLanes<'_>,
     sample_rate: f64,
     restarts: &mut Vec<usize>,
+    rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds: AutomationBounds = lanes.iter().map(|(&i, lane)| (i, lane.range)).collect();
     if kind == 15 {
@@ -532,6 +617,21 @@ fn leaf_tail(
         }
     }
     let base = leaf.tail_frames_with_automation(&bounds);
+    if kind == 12 && base == u64::MAX {
+        // A Rhythm macro can hold delay/reverb past the last note. Only a
+        // hold still active after the final macro move has no finite tail.
+        for (&index, &lane) in lanes.range(85..=92) {
+            let last = &lane.points[lane.points.len() - 1..];
+            *rhythm_hold_end = rhythm_hold_end.max(last[0].beat);
+            let terminal = TailLane {
+                points: last,
+                ..lane
+            }
+            .first();
+            bounds.insert(index, [terminal; 2]);
+        }
+        return leaf.tail_frames_with_automation(&bounds);
+    }
     for (&index, lane) in lanes {
         if leaf.can_restart_release(index, &bounds) {
             restarts.push(lane.origin);
@@ -561,6 +661,7 @@ fn rack_tail<'a>(
     lanes: &'a [Lane],
     sample_rate: f64,
     restarts: &mut Vec<usize>,
+    rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds = BTreeMap::<(Option<usize>, usize), TailLanes<'a>>::new();
     // Resolve the same mappings, in the same write order, as set_macro and apply.
@@ -604,6 +705,7 @@ fn rack_tail<'a>(
             values,
             sample_rate,
             restarts,
+            rhythm_hold_end,
         )
     })
 }
@@ -659,17 +761,66 @@ fn instrument_lane(lane: &Value) -> bool {
         }
 }
 
+fn instrument_effect(lane: &Value) -> Option<ndms_racks::HostedEffectAddress> {
+    if lane["target"] != 2 {
+        return None;
+    }
+    let host = i32::try_from(lane["deviceIndex"].as_i64().unwrap_or(-1)).ok()?;
+    let drum = match host {
+        -1 => None,
+        ..=ndms_racks::grouping::DRUM_BASE => {
+            Some((ndms_racks::grouping::DRUM_BASE - host) as usize)
+        }
+        _ => return None,
+    };
+    Some(ndms_racks::HostedEffectAddress {
+        drum,
+        chain: usize::try_from(lane["chain"].as_u64()?).ok()?,
+        slot: usize::try_from(lane["slot"].as_u64()?).ok()?,
+    })
+}
+
+fn suppressed_effect(owner: &Value, lane: &Value) -> bool {
+    if lane["target"] != 2 || lane["suppressRead"] != true {
+        return false;
+    }
+    lane["deviceIndex"].as_u64().is_some_and(|index| {
+        let kind = &owner["devices"][index as usize]["builtinKind"];
+        kind == 28 || (kind == 5 && lane["chain"].is_u64() && lane["slot"].is_u64())
+    })
+}
+
 pub(crate) fn mixer_document(
     document: &ProjectDocument,
     tracks: &[TrackSource],
 ) -> Result<Option<ProjectDocument>, RenderError> {
+    let root = document.manifest();
     let mut projection = None;
-    for (index, track) in tracks.iter().enumerate() {
-        if matches!(track, TrackSource::Instrument(source) if source.automation.owns_lanes) {
-            let manifest = projection.get_or_insert_with(|| document.manifest().clone());
-            if let Some(lanes) = manifest["tracks"][index]["automation"].as_array_mut() {
-                lanes.retain(|lane| !instrument_lane(lane));
+    for index in 0..=tracks.len() {
+        let track = tracks.get(index);
+        let owner = if track.is_some() {
+            &root["tracks"][index]
+        } else {
+            &root["master"]
+        };
+        let Some(lanes) = owner["automation"].as_array() else {
+            continue;
+        };
+        let owns =
+            matches!(track, Some(TrackSource::Instrument(source)) if source.automation.owns_lanes);
+        for (i, lane) in lanes.iter().enumerate() {
+            let skip = (owns && (instrument_lane(lane) || instrument_effect(lane).is_some()))
+                || suppressed_effect(owner, lane);
+            if !skip {
+                continue;
             }
+            let manifest = projection.get_or_insert_with(|| root.clone());
+            let row = if track.is_some() {
+                &mut manifest["tracks"][index]
+            } else {
+                &mut manifest["master"]
+            };
+            row["automation"][i]["points"] = Value::Array(Vec::new());
         }
     }
     projection

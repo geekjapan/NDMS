@@ -244,6 +244,7 @@ impl ScriptPanel {
                             }
                             settings.revert_script_theme();
                         }
+                        ThemeAction::Update(_) => return Err(unavailable),
                         ThemeAction::Save(draft) => {
                             if !destination
                                 .as_ref()

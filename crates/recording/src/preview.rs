@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_midi::MidiEventKind;
+use std::{collections::VecDeque, sync::Arc};
 
 use crate::spool::{AudioFrame, Event};
 
 const PEAKS: usize = 48;
 const NOTES: usize = 128;
+// Loop playback needs the preceding passes, including notes outside the current viewport.
+const LOOP_NOTES: usize = 4096;
+// Budget the key press, release and two expression/controller events per visible note.
+// This cap only limits audition. The writer retains every accepted event for Stop.
+const LOOP_EVENTS: usize = LOOP_NOTES * 4;
 
 #[derive(Clone)]
 pub struct PreviewNote {
     id: u64,
-    channel: u8,
+    pub channel: u8,
+    pub velocity: f32,
     pub pitch: u8,
     pub start: u64,
     pub end: Option<u64>,
@@ -35,6 +42,8 @@ pub struct TakePreview {
     start: u64,
     end: u64,
     content: Content,
+    note_limit: usize,
+    pub(crate) replay: Option<Arc<VecDeque<Event>>>,
 }
 
 #[derive(Clone)]
@@ -53,6 +62,8 @@ impl TakePreview {
             track,
             start,
             end: start,
+            note_limit: NOTES,
+            replay: None,
             content: if let Some(channels) = channels {
                 Content::Audio {
                     peaks: [0.0; PEAKS],
@@ -62,6 +73,14 @@ impl TakePreview {
             } else {
                 Content::Midi(Vec::new())
             },
+        }
+    }
+
+    pub(crate) fn loop_midi(track: usize, start: u64) -> Self {
+        Self {
+            note_limit: LOOP_NOTES,
+            replay: Some(Arc::default()),
+            ..Self::new(track, start, None)
         }
     }
 
@@ -116,6 +135,18 @@ impl TakePreview {
         true
     }
 
+    pub(crate) fn latest_midi(&self, now: u64) -> Option<u64> {
+        let events = self.replay.as_ref()?;
+        if events.is_empty() {
+            None
+        } else if self.end <= now {
+            Some(self.end)
+        } else {
+            // The writer can lead the transport snapshot by a callback.
+            events.iter().map(|e| e.frame()).filter(|&f| f <= now).max()
+        }
+    }
+
     pub(crate) fn midi(&mut self, message: Event) -> bool {
         let Content::Midi(notes) = &mut self.content else {
             return false;
@@ -130,6 +161,16 @@ impl TakePreview {
         };
         if event.track != self.track || frame < self.start {
             return false;
+        }
+        // Only the journal writer mutates the history. UI snapshots can keep reading
+        // an earlier batch while the playback worker folds its controller curves.
+        if let Some(replay) = &mut self.replay {
+            let events = Arc::make_mut(replay);
+            if events.len() == LOOP_EVENTS {
+                events.pop_front();
+            }
+            events.push_back(message);
+            self.end = self.end.max(frame);
         }
         let pickup = pickup_frames.unwrap_or(0);
         let sample = i128::from(frame) - i128::from(pickup);
@@ -152,24 +193,29 @@ impl TakePreview {
             }
             changed
         };
-        match event.kind {
+        let changed = match event.kind {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
                 velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => finish(Some((pitch, note_id))),
-            MidiEventKind::NoteOn { note_id, pitch, .. } => {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } => {
                 let ended = finish(Some((pitch, note_id)));
-                if notes.len() >= NOTES {
+                if notes.len() >= self.note_limit {
                     let Some(oldest) = notes.iter().position(|note| note.end.is_some()) else {
-                        return ended;
+                        return ended || self.replay.is_some();
                     };
                     notes.remove(oldest);
                 }
                 notes.push(PreviewNote {
                     id: note_id,
                     channel,
+                    velocity,
                     pitch,
                     start: frame,
                     end: None,
@@ -188,6 +234,7 @@ impl TakePreview {
                 ..
             } => finish(None),
             _ => false,
-        }
+        };
+        changed || self.replay.is_some()
     }
 }

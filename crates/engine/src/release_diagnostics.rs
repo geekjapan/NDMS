@@ -361,12 +361,26 @@ mod tests {
                 builtin
                     .iter()
                     .filter_map(|event| match event {
-                        Delivery::Event(event) => Some((event.channel, event.kind)),
+                        Delivery::Event(event) => {
+                            Some((event.channel, event.kind.with_wire_controller()))
+                        }
                         Delivery::Render(_) => None,
                     })
                     .eq([
-                        (0, MidiEventKind::controller(controller, 1.0)),
-                        (1, MidiEventKind::controller(controller, 0.0)),
+                        (
+                            0,
+                            MidiEventKind::ControlChange {
+                                controller,
+                                value: 127
+                            }
+                        ),
+                        (
+                            1,
+                            MidiEventKind::ControlChange {
+                                controller,
+                                value: 0
+                            }
+                        ),
                     ])
             );
         }
@@ -527,12 +541,18 @@ fn default_and_addressed_channel_one_hold_one_physical_pedal_until_both_release(
             delivered
                 .iter()
                 .filter_map(|item| match item {
-                    Delivery::Event(event) => Some(event.kind),
+                    Delivery::Event(event) => Some(event.kind.with_wire_controller()),
                     Delivery::Render(_) => None,
                 })
                 .eq([
-                    MidiEventKind::controller(controller, 1.0),
-                    MidiEventKind::controller(controller, 0.0),
+                    MidiEventKind::ControlChange {
+                        controller,
+                        value: 127
+                    },
+                    MidiEventKind::ControlChange {
+                        controller,
+                        value: 0
+                    },
                 ])
         );
     }

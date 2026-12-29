@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{ClipKind, Command, ProjectSession, RecordInput, Stamp, TrackId};
+use ndms_session::{
+    AutomationPoint, ClipKind, Command, ProjectSession, RecordInput, Stamp, TrackId,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{MAX_EDITS, clip_at, items, number, session_error, track_at};
+use super::{clip_at, items, number, session_error, track_at};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,9 +50,70 @@ pub(super) fn controller_name(id: u64) -> String {
 }
 
 fn controller_curves(clip: &Value) -> impl Iterator<Item = &Value> {
-    items(&clip["controllers"])
+    items(&clip["controllers"]).iter().filter(|curve| {
+        curve["channel"].is_null() || matches!(curve["channel"].as_u64(), Some(0 | 1))
+    })
+}
+
+fn controller_points(
+    clip: &Value,
+    controller: u16,
+    input: &Value,
+) -> Result<Vec<(f64, AutomationPoint)>, String> {
+    let mut points = Vec::<ControllerPoint>::deserialize(input)
+        .map_err(|_| "Controller points need beat and value numbers")?;
+    let min = if controller == 128 { -1. } else { 0. };
+    for point in &mut points {
+        if !(min..=1.).contains(&point.value) {
+            return Err("Controller value is outside its range".into());
+        }
+        point.beat = point.beat.max(-64.);
+    }
+    // Nota's normalizeCtlPoints keeps the later point, including chains of close beats.
+    points.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+    points.dedup_by(|next, previous| {
+        if next.beat - previous.beat >= 1e-9 {
+            return false;
+        }
+        std::mem::swap(previous, next);
+        true
+    });
+
+    let mut curves = controller_curves(clip).filter(|curve| curve["ctl"] == controller);
+    let previous = curves.next().unwrap_or(&Value::Null);
+    let beats = items(&previous["beats"]);
+    let shapes = items(&previous["curves"]);
+    if curves.next().is_some()
+        || ["beats", "values", "curves"]
+            .iter()
+            .any(|key| !previous[*key].is_null() && !previous[*key].is_array())
+        || beats.len() != items(&previous["values"]).len()
+        || !beats.iter().all(Value::is_number)
+        || !beats.iter().map(Value::as_f64).is_sorted()
+        || (!shapes.is_empty() && shapes.len() != beats.len())
+    {
+        return Err("Ambiguous or inconsistent MIDI controller curve".into());
+    }
+    // The MCP point has no shape field. Keep bends at retained beats.
+    let mut existing = beats
         .iter()
-        .filter(|curve| curve["channel"].as_u64().unwrap_or(1) == 1)
+        .filter_map(Value::as_f64)
+        .zip(shapes)
+        .peekable();
+    let mut result = Vec::with_capacity(points.len());
+    for ControllerPoint { beat, value } in points {
+        while existing.peek().is_some_and(|(time, _)| *time < beat) {
+            existing.next();
+        }
+        let curve = match existing.peek() {
+            Some((time, shape)) if *time == beat => {
+                shape.as_f64().ok_or("Invalid controller shape")?
+            }
+            _ => 0.,
+        };
+        result.push((beat, AutomationPoint { value, curve }));
+    }
+    Ok(result)
 }
 
 pub(super) fn hardware_pick(node: &Value) -> (u16, u8) {
@@ -108,10 +171,9 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
         "get_session_notes" => {
             let scene = super::index(args, "scene")?;
             let slot = super::launcher::row_at(node, scene);
-            Ok(json!(slot.map_or(&[][..], |slot| items(&slot["notes"])).iter().map(|note| json!({
-                "pitch":note["pitch"],"start":note["start"],"length":note["length"],
-                "velocity":note["velocity"],"articulation":note["articulation"].as_u64().unwrap_or(0)
-            })).collect::<Vec<_>>()))
+            Ok(super::note_rows(
+                slot.map_or(&[], |slot| items(&slot["notes"])),
+            ))
         }
         "get_clip_controllers" => {
             let (kind, _, clip) = clip_at(node, args)?;
@@ -233,7 +295,7 @@ pub(super) fn edit(
         return Ok(Value::Null);
     }
     let (track, node) = track_at(session, args)?;
-    let commands = if name == "set_clip_controller" {
+    let command = if name == "set_clip_controller" {
         let (kind, index, node) = clip_at(node, args)?;
         if kind != ClipKind::Midi {
             return Err("Clip does not contain MIDI controllers".into());
@@ -242,34 +304,12 @@ pub(super) fn edit(
             .clip_id(track, kind, index)
             .ok_or("Unknown MIDI clip")?;
         let controller = controller_id(args["ctl"].as_str().unwrap_or_default())?;
-        let mut points: Vec<ControllerPoint> = serde_json::from_value(args["points"].clone())
-            .map_err(|_| "Controller points need beat and value numbers")?;
-        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        if points.windows(2).any(|pair| pair[0].beat == pair[1].beat) {
-            return Err("Controller point beats must be unique".into());
-        }
-        let previous = controller_curves(node)
-            .find(|curve| curve["ctl"] == controller)
-            .map_or(&[][..], |curve| items(&curve["beats"]));
-        if previous.len() > MAX_EDITS {
-            return Err("Existing curve exceeds the MCP edit limit".into());
-        }
-        let mut commands = Vec::with_capacity(previous.len() + points.len());
-        for beat in previous {
-            commands.push(Command::SetControllerPoint {
-                clip,
-                controller,
-                beat: beat.as_f64().ok_or("Invalid existing controller beat")?,
-                value: None,
-            });
-        }
-        commands.extend(points.into_iter().map(|point| Command::SetControllerPoint {
+        let points = controller_points(node, controller, &args["points"])?;
+        Command::ReplaceClipControllerCurve {
             clip,
             controller,
-            beat: point.beat,
-            value: Some(point.value),
-        }));
-        commands
+            points,
+        }
     } else {
         let (first, width) = hardware_pick(node);
         let input = match name {
@@ -321,8 +361,8 @@ pub(super) fn edit(
             }
             _ => return Err("Unsupported arrangement edit".into()),
         };
-        vec![Command::SetTrackRecordInput { track, input }]
+        Command::SetTrackRecordInput { track, input }
     };
-    session.apply(stamp, &commands).map_err(session_error)?;
+    session.apply(stamp, &[command]).map_err(session_error)?;
     Ok(Value::Null)
 }

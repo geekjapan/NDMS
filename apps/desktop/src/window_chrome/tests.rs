@@ -279,3 +279,73 @@ fn f1941_windows_caption_accepts_pointer_input_above_a_modal() {
     assert!(commands(&output).is_empty());
     assert!(backdrop_clicked.get());
 }
+
+#[test]
+fn f1941_detached_title_and_controls_belong_to_the_child_and_hide_in_fullscreen() {
+    let id = ViewportId::from_hash_of("detached-mixer");
+    for chrome in [Chrome::Windows, Chrome::Mac, Chrome::Native] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let tick = |fullscreen, events| {
+            ctx.run(
+                RawInput {
+                    viewport_id: id,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 460.0))),
+                    viewports: [(
+                        id,
+                        ViewportInfo {
+                            parent: Some(ViewportId::ROOT),
+                            fullscreen: Some(fullscreen),
+                            maximized: Some(true),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    chrome.show(ctx, "Mixer", "Mixer", Language::English, || {});
+                    assert_eq!(
+                        ctx.available_rect().top(),
+                        if chrome == Chrome::Native || fullscreen {
+                            0.
+                        } else {
+                            32.
+                        }
+                    );
+                },
+            )
+        };
+        tick(false, vec![]);
+        let shown = tick(false, vec![]);
+        assert_eq!(control(&shown, "Mixer").is_some(), chrome != Chrome::Native);
+        if chrome == Chrome::Windows {
+            let target = control(&shown, "Close window").unwrap();
+            let click = tick(
+                false,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target,
+                    data: None,
+                })],
+            );
+            assert_eq!(
+                click.viewport_output[&id].commands,
+                [ViewportCommand::Close]
+            );
+            assert!(
+                click
+                    .viewport_output
+                    .get(&ViewportId::ROOT)
+                    .is_none_or(|root| root.commands.is_empty())
+            );
+        }
+        assert!(control(&tick(true, vec![]), "Mixer").is_none());
+        assert_eq!(
+            control(&tick(false, vec![]), "Mixer").is_some(),
+            chrome != Chrome::Native
+        );
+    }
+}

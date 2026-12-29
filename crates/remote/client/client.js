@@ -17,6 +17,7 @@ const padRates = [['1/4', 1], ['1/4T', 1.5], ['1/8', 2], ['1/8T', 3],
 const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+const pairingKey = 'ndms-remote-pairing';
 const keysPrefsStorage = 'ndms-remote-keys';
 const padPrefsStorage = 'ndms-remote-pads';
 const macroFollowStorage = 'ndms-remote-macro-follow';
@@ -38,6 +39,9 @@ const model = {
   openGroups: restoreOpenGroups(),
   clips: new Map(),
   macros: null,
+  mappedPositions: [],
+  learn: null,
+  players: {},
   macroFollow: restoreMacroFollow(),
   macroFrame: null,
   xy: null,
@@ -196,6 +200,9 @@ function clearSnapshots() {
   model.scene = null;
   model.clips.clear();
   model.macros = null;
+  model.mappedPositions = [];
+  model.players = {};
+  model.learn = null;
   model.macroFrame = null;
   model.art = null;
   ccSelection = undefined;
@@ -214,10 +221,10 @@ function savePairing(value) {
   }
 }
 
-function forgetPairing() {
+function forgetPairing({ keepTheme = false } = {}) {
   model.token = '';
   savePairing('');
-  remoteTheme.forget();
+  if (!keepTheme) remoteTheme.forget();
 }
 
 function forgetProject() {
@@ -335,6 +342,7 @@ function receive(message) {
       if (typeof message.token === 'string') model.token = message.token;
       savePairing(model.token);
       model.connection = message.conn;
+      byId('player-name').value = message.name ?? 'NDMS Remote';
       model.host = typeof message.host === 'string' ? message.host : '';
       model.via = message.via === 'usb' ? 'USB' : 'Wi-Fi';
       model.retries = 0;
@@ -392,7 +400,10 @@ function receive(message) {
       if (changed || accessChanged || trackChanged) {
         finishCc(false);
         model.art = null;
-        if (accessChanged) ccEditing = -1;
+        if (accessChanged) {
+          ccEditing = -1;
+          model.learn = null;
+        }
       }
       if (previous?.rev !== message.rev) model.art = null;
       if (changed || previous?.access !== message.access || (trackChanged && model.screen === 'Macros')) {
@@ -455,10 +466,19 @@ function receive(message) {
       }
       return;
     }
+    case 'who':
+      model.players = message.p ?? {};
+      break;
+    case 'learn': {
+      const pending = canControl() && message.on && typeof message.pend === 'string' ? message.pend : null;
+      if (pending !== model.learn && ['XY', 'Macros'].includes(model.screen)) finishGestures(false);
+      model.learn = pending;
+      break;
+    }
     case 'mac': {
       if (message.id !== model.project.you) return;
       const previous = macros();
-      if (model.screen === 'Macros' && previous && (previous.di !== message.di || previous.pg !== message.pg)) {
+      if (model.screen === 'Macros' && previous && (previous.di !== message.di || previous.pg !== message.pg || previous.auto !== message.auto)) {
         finishGestures(false);
         model.macroFrame = null;
       }
@@ -479,7 +499,8 @@ function receive(message) {
       const previous = model.xy;
       model.xy = message.x && message.y ? message : null;
       if (xyShape(previous) !== xyShape(model.xy)) finishXy(false);
-      const point = [message.x?.v, message.y?.v].map(value => Number.isFinite(value) ? clampXy(value) : .5);
+      const point = [message.x, message.y].map((axis, i) =>
+        axis?.map ? xyPoint[i] : Number.isFinite(axis?.v) ? clampXy(axis.v) : .5);
       if (xyMotion?.kind === 'return' && point.some((value, i) => value !== xyMotion.home[i])) finishXy(false);
       if (!xyMotion) xyPoint = point;
       xyRevision = model.project.rev;
@@ -607,11 +628,16 @@ function refresh() {
   const current = track();
   const items = (project?.tracks ?? []).filter(item => playable(item) ||
     (model.screen === 'Macros' && item.id === current?.id));
-  const key = JSON.stringify(items.map(({ id, name }) => [id, name]));
+  const labels = items.map(({ id, name }) => {
+    const players = model.players[id];
+    return [id, Array.isArray(players) && players.length ? name + ' · ' + players.join(', ') : name];
+  });
+  const key = JSON.stringify(labels);
   if (trackKey !== key) {
     trackKey = key;
-    tracks.replaceChildren(...items.map(({ id, name }) => new Option(name, id)));
+    tracks.replaceChildren(...labels.map(([id, name]) => new Option(name, id)));
   }
+  byId('player-name').disabled = !live();
   tracks.value = current?.id ?? '';
   tracks.disabled = !live() || !items.length || Boolean(xySelection || ccSelection);
   byId('follow').checked = project?.follow === true;
@@ -636,8 +662,8 @@ function refresh() {
     view === 'Scenes' ? [sceneShape, model.scene?.n, scenesAcross(), [...model.openGroups],
       project.tracks.map(({ id, kind, grp, name, color }) => [id, kind, grp, name, color])] :
     view === 'Macros' ? [current?.id, current?.name, project.tracks.map(({ id, kind }) => [id, kind]),
-      macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
-    view === 'XY' ? [current?.id, xyShape(model.xy)] :
+      macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => [knob.n, knob.map]), macro?.devs, macro?.pgs, model.learn, macro?.auto] :
+    view === 'XY' ? [current?.id, xyShape(model.xy), model.learn] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
     view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, effectiveKey(), deviceForm()] :
     [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
@@ -1377,8 +1403,17 @@ function makeRange(label, minimum, maximum, message) {
   const macro = message.t === 'mac';
   input.step = macro ? 'any' : '.01';
   input.disabled = !canControl();
-  const sendPhase = ph => !input.disabled && (message.t !== 'mac' || input.isConnected) &&
-    edit({ ...message, v: Number(input.value), ph });
+  const sendPhase = ph => {
+    if (input.disabled || (macro && !input.isConnected)) return false;
+    const v = Number(input.value);
+    if (macro && macros()?.k[message.i]?.map) {
+      model.mappedPositions[message.i] = v;
+      const text = Math.round(v * 100) + '%';
+      input.setAttribute('aria-valuetext', text);
+      input.closest('.macro-row').querySelector('output').textContent = text;
+    }
+    return edit({ ...message, v, ph });
+  };
   if (macro) {
     bindMacroDial(holder, input, sendPhase);
   } else {
@@ -1455,9 +1490,10 @@ function syncRange(input, value) {
 }
 
 const clampXy = value => Math.min(1, Math.max(0, value));
-const xyShape = xy => JSON.stringify([xy?.ok, ...[xy?.x, xy?.y].map(axis =>
-  [axis?.n, axis?.d, axis?.map])]);
-const xyReady = () => model.xy?.ok === true && xyRevision === model.project?.rev;
+const xyShape = xy => JSON.stringify([xy?.ok, xy?.auto, ...[xy?.x, xy?.y].map(axis =>
+  [axis?.n, axis?.d, axis?.map, axis?.tilt])]);
+const xyReady = () => model.xy && xyRevision === model.project?.rev &&
+  (model.xy.ok || model.learn || [model.xy.x, model.xy.y].some(axis => axis?.map || axis?.tilt));
 const canMoveXy = () => canControl() && model.screen === 'XY' && !xySelection && xyReady();
 
 function clearXy() {
@@ -1511,8 +1547,14 @@ async function toggleTilt() {
     if (base?.angle !== angle) base = { lr, fb, angle };
     xyPoint = [clampXy(.5 + (lr - base.lr) / 60), clampXy(.5 - (fb - base.fb) / 50)];
     const now = performance.now();
+    if (model.learn && !motion.began) {
+      // Calibrate first. Small sensor variations must not bind an axis.
+      const dx = Math.abs(xyPoint[0] - .5), dy = Math.abs(xyPoint[1] - .5);
+      if (Math.max(dx, dy) < .05) return;
+      motion.axis = dx >= dy ? 1 : 2;
+    }
     if (now - motion.lastSend >= 30) {
-      if (!editXy(motion.began ? 0 : 1, xyPoint, 0, 'tilt')) return finishXy(false);
+      if (!editXy(motion.began ? 0 : 1, xyPoint, motion.axis, 'tilt')) return finishXy(false);
       motion.began = true;
       motion.lastSend = now;
     }
@@ -1530,9 +1572,9 @@ function finishXy(release, glide = false) {
   xyMotion = undefined;
   if (motion.kind === 'tilt') {
     motion.stop();
-    if (release && motion.began) editXy(2, xyPoint, 0, 'tilt');
+    if (release && motion.began) editXy(2, xyPoint, motion.axis, 'tilt');
   }
-  if (motion.kind === 'drag' && release) {
+  if (motion.kind === 'drag' && release && !motion.waiting) {
     const hold = xyHold || motion.axis !== 0;
     editXy(2, hold ? xyPoint : motion.home, motion.axis);
     if (!hold) {
@@ -1560,10 +1602,11 @@ function finishXy(release, glide = false) {
 }
 
 function startXy(event, point, axis) {
+  const waiting = axis === 0 && Boolean(model.learn);
   if (event.button !== 0 || xyMotion?.kind === 'drag' || tiltActive() || point.some(value => !Number.isFinite(value)) ||
-      !editXy(1, point, axis)) return false;
+      (!waiting && !editXy(1, point, axis))) return false;
   xyMotion = {
-    kind: 'drag', pointer: event.pointerId, axis,
+    kind: 'drag', pointer: event.pointerId, axis, pad: axis === 0, waiting, x: event.clientX, y: event.clientY,
     home: xyMotion?.kind === 'return' ? xyMotion.home : xyPoint, lastSend: performance.now(),
   };
   xyPoint = point;
@@ -1571,10 +1614,18 @@ function startXy(event, point, axis) {
   return true;
 }
 
-function moveXy(point) {
+function moveXy(point, event) {
   if (point.some(value => !Number.isFinite(value))) return;
-  xyPoint = point;
   const now = performance.now();
+  if (xyMotion.waiting) {
+    const dx = Math.abs(event.clientX - xyMotion.x), dy = Math.abs(event.clientY - xyMotion.y);
+    if (Math.max(dx, dy) < 14) return;
+    xyMotion.axis = dx >= dy ? 1 : 2;
+    if (!editXy(1, point, xyMotion.axis)) return finishXy(false);
+    xyMotion.waiting = false;
+    xyMotion.lastSend = now;
+  }
+  xyPoint = point;
   if (now - xyMotion.lastSend >= 30) {
     xyMotion.lastSend = now;
     editXy(0, point, xyMotion.axis);
@@ -1603,7 +1654,7 @@ function buildXy() {
     try { pad.setPointerCapture(event.pointerId); } catch { /* Pointer may already be released. */ }
   });
   pad.addEventListener('pointermove', event => {
-    if (xyMotion?.pointer === event.pointerId && xyMotion.axis === 0 && pad.isConnected) moveXy(pointAt(event));
+    if (xyMotion?.pointer === event.pointerId && xyMotion.pad && pad.isConnected) moveXy(pointAt(event), event);
   });
   pad.addEventListener('lostpointercapture', lost);
 
@@ -1640,7 +1691,8 @@ function buildXy() {
       updateXy();
     });
     row.append(node('span', axisName), value, input);
-    if (knob?.d) row.append(node('small', knob.d));
+    if (knob?.tilt) row.append(node('small', 'Tilt · ' + knob.tilt));
+    else if (!knob?.map && knob?.d) row.append(node('small', knob.d));
     panel.append(row);
   }
 
@@ -1679,7 +1731,7 @@ function updateXy() {
     const index = Number(input.dataset.xyAxis);
     const knob = index ? model.xy?.y : model.xy?.x;
     const value = xyPoint[index];
-    const text = !xyMotion && value === knob?.v && knob.txt ? knob.txt : `${Math.round(value * 100)}%`;
+    const text = !knob?.map && !xyMotion && value === knob?.v && knob.txt ? knob.txt : `${Math.round(value * 100)}%`;
     input.disabled = !finger;
     input.setAttribute('aria-disabled', String(!finger));
     input.value = String(Math.round(value * 100));
@@ -1699,8 +1751,10 @@ function updateXy() {
       : !window.DeviceOrientationEvent ? 'This browser does not provide motion sensors.' : '';
   }
   surface.querySelector('.xy-help').textContent = !model.xy || xyRevision !== model.project?.rev ? 'Waiting for XY controls…'
-    : !model.xy.ok ? 'This track has no Auto Filter or Nota Flux XY controls.'
+    : !xyReady() ? 'This track has no Auto Filter or Nota Flux XY controls.'
     : !enabled ? 'The host allows this device to play notes only.'
+    : model.learn ? 'Learn · ' + model.learn + ' · Move one axis to assign it.'
+    : model.xy.auto ? 'Recording automation'
     : tiltActive() ? 'Tilt moves the point. Tap Tilt again to apply it.'
     : xyHold ? 'The pad previews while you drag and applies the point on release.'
     : 'The pad previews while you drag and returns to its starting point on release.';
@@ -1847,7 +1901,7 @@ function restoreSessionGrid() {
 function restoreOpenGroups() {
   try {
     const saved = JSON.parse(localStorage.getItem(openGroupsStorage));
-    if (Array.isArray(saved)) return new Set(saved.filter(Number.isSafeInteger).slice(0, 128));
+    if (Array.isArray(saved)) return new Set(saved.filter(Number.isSafeInteger));
   } catch { /* Groups start folded. */ }
   return new Set();
 }
@@ -1943,8 +1997,8 @@ function readClips(message) {
     for (const key of model.clips.keys()) changed.add(key);
     model.clips.clear();
   }
-  const ids = new Set(model.project.tracks.filter(playable).slice(0, 128).map(track => track.id));
-  const count = Math.min(128, model.project.scenes ?? model.scene?.n ?? 0);
+  const ids = new Set(model.project.tracks.filter(playable).map(track => track.id));
+  const count = model.project.scenes ?? model.scene?.n ?? 0;
   for (const clip of message.s) {
     if (!Number.isSafeInteger(clip?.id) || !boundedInt(clip.i, 0, count - 1)) continue;
     const key = clipKey(clip.id, clip.i);
@@ -2332,7 +2386,11 @@ function buildMacros() {
     order.length, node('strong', track()?.name ?? 'No track')));
   surface.append(heading, row);
   const macro = macros();
-  if (!macro || !macro.k.length) {
+  if (model.learn || macro?.auto) {
+    const status = model.learn ? 'Learn · ' + model.learn + ' · Move a knob to assign it.' : 'Recording automation';
+    surface.append(node('p', status, 'empty macro-status'));
+  }
+  if (!macro || (!macro.k.length && !model.learn)) {
     surface.append(node('p', 'No macro controls on this track.', 'empty'));
     return;
   }
@@ -2377,10 +2435,11 @@ function buildMacros() {
   }
   const bank = node('div', undefined, 'macro-bank');
   surface.append(display, bank);
-  for (const [i, knob] of macro.k.entries()) {
-    if (!knob.n) continue;
+  const knobs = model.learn ? Array.from({ length: 8 }, (_, i) => macro.k[i] ?? {}) : macro.k;
+  for (const [i, knob] of knobs.entries()) {
+    if (!knob.map && !knob.n && !model.learn) continue;
     const row = node('div', undefined, 'macro-row');
-    const [label, range] = makeRange(knob.n, 0, 1, {
+    const [label, range] = makeRange(knob.map ?? knob.n ?? 'Macro ' + (i + 1), 0, 1, {
       t: 'mac', id: macro.id, di: macro.di, pg: macro.pg ?? 0, i,
     });
     range.dataset.macro = i;
@@ -2442,12 +2501,14 @@ function updateSurface(themeChanged = false) {
     if (macroFullscreen.open) updateMacroFullscreenNavigation();
     const macro = macros();
     for (const control of surface.querySelectorAll('[data-macro]')) {
-      const knob = macro.k[Number(control.dataset.macro)];
-      syncRange(control, knob.v);
+      const i = Number(control.dataset.macro);
+      const knob = macro.k[i] ?? {};
+      syncRange(control, knob.map ? model.mappedPositions[i] ?? .5 : knob.v);
       drawDial(control);
-      if (knob.txt) control.setAttribute('aria-valuetext', knob.txt);
+      const text = knob.map ? Math.round(Number(control.value) * 100) + '%' : knob.txt;
+      if (text) control.setAttribute('aria-valuetext', text);
       else control.removeAttribute('aria-valuetext');
-      control.closest('.macro-row').querySelector('output').textContent = knob.txt ?? '';
+      control.closest('.macro-row').querySelector('output').textContent = text ?? '';
     }
   }
 }
@@ -2458,7 +2519,7 @@ byId('pair-form').addEventListener('submit', event => {
   const code = field.value.trim();
   field.value = '';
   if (/^[0-9]{4}$/.test(code)) {
-    forgetPairing();
+    forgetPairing({ keepTheme: true });
     forgetProject();
     model.code = code;
     connect();
@@ -2610,6 +2671,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+byId('player-name').addEventListener('change', event => {
+  const input = event.currentTarget;
+  input.value = input.value.trim() || 'Phone';
+  send({ t: 'name', s: input.value });
+});
 remoteTheme.bind(byId('theme-mode'), () => updateSurface(true));
 bindSessionGrid(byId('session-grid'));
 
@@ -2617,7 +2683,7 @@ const fragment = new URLSearchParams(location.hash.slice(1));
 const code = fragment.get('p');
 if (code !== null) {
   history.replaceState(null, '', location.pathname + location.search);
-  forgetPairing();
+  forgetPairing({ keepTheme: true });
   if (/^[0-9]{4}$/.test(code)) model.code = code;
 } else {
   try {

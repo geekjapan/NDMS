@@ -67,7 +67,7 @@ pub fn stage_import_with_progress(
     staging_root: &Path,
     mut report: impl FnMut(AudioMetadata, u64) -> Result<(), ImportError>,
 ) -> Result<StagedImport, ImportError> {
-    stage_blocks(source, staging_root, |source, decoded, _| {
+    stage_blocks(source, staging_root, None, |source, decoded, _| {
         report(source, decoded)
     })
 }
@@ -86,55 +86,71 @@ pub struct ImportProgress<'a> {
 pub fn stage_import_with_peaks(
     source: &Path,
     staging_root: &Path,
+    report: impl FnMut(ImportProgress<'_>) -> Result<(), ImportError>,
+) -> Result<StagedImport, ImportError> {
+    stage_library_sample(source, staging_root, None, report)
+}
+
+/// Stage with the same folder hints used by the browser index, even during a scan.
+pub fn stage_library_sample(
+    source: &Path,
+    staging_root: &Path,
+    library_root: Option<&Path>,
     mut report: impl FnMut(ImportProgress<'_>) -> Result<(), ImportError>,
 ) -> Result<StagedImport, ImportError> {
     const BUCKETS: u64 = 2048;
     let mut peaks: Vec<[f32; 2]> = Vec::with_capacity(BUCKETS as usize);
     let mut span = BUCKETS;
-    stage_blocks(source, staging_root, |source, decoded, mut block| {
-        if decoded == 0 {
-            span = source.frames.unwrap_or(BUCKETS).max(1);
-        }
-        let count = span.min(BUCKETS);
-        let mut at = decoded - block.len() as u64;
-        while !block.is_empty() {
-            if at == span {
-                // Lengthless streams double the time per bucket as they grow.
-                for i in 0..peaks.len() / 2 {
-                    let [lo, hi] = peaks[2 * i];
-                    let [l, h] = peaks[2 * i + 1];
-                    peaks[i] = [lo.min(l), hi.max(h)];
+    stage_blocks(
+        source,
+        staging_root,
+        library_root,
+        |source, decoded, mut block| {
+            if decoded == 0 {
+                span = source.frames.unwrap_or(BUCKETS).max(1);
+            }
+            let count = span.min(BUCKETS);
+            let mut at = decoded - block.len() as u64;
+            while !block.is_empty() {
+                if at == span {
+                    // Lengthless streams double the time per bucket as they grow.
+                    for i in 0..peaks.len() / 2 {
+                        let [lo, hi] = peaks[2 * i];
+                        let [l, h] = peaks[2 * i + 1];
+                        peaks[i] = [lo.min(l), hi.max(h)];
+                    }
+                    peaks.truncate(peaks.len() / 2);
+                    span *= 2;
                 }
-                peaks.truncate(peaks.len() / 2);
-                span *= 2;
+                let i = ((at + 1) * count - 1) / span;
+                let end = ((i + 1) * span / count).min(decoded);
+                if i as usize == peaks.len() {
+                    peaks.push([f32::INFINITY, f32::NEG_INFINITY]);
+                }
+                let [low, high] = &mut peaks[i as usize];
+                let (chunk, rest) = block.split_at((end - at) as usize);
+                for &[left, right] in chunk {
+                    let mix = left * 0.5 + right * 0.5;
+                    *low = low.min(mix);
+                    *high = high.max(mix);
+                }
+                at = end;
+                block = rest;
             }
-            let i = ((at + 1) * count - 1) / span;
-            let end = ((i + 1) * span / count).min(decoded);
-            if i as usize == peaks.len() {
-                peaks.push([f32::INFINITY, f32::NEG_INFINITY]);
-            }
-            let [low, high] = &mut peaks[i as usize];
-            let (chunk, rest) = block.split_at((end - at) as usize);
-            for &[left, right] in chunk {
-                let mix = left * 0.5 + right * 0.5;
-                *low = low.min(mix);
-                *high = high.max(mix);
-            }
-            at = end;
-            block = rest;
-        }
-        report(ImportProgress {
-            source,
-            decoded,
-            frames_per_peak: span as f64 / count as f64,
-            peaks: &peaks,
-        })
-    })
+            report(ImportProgress {
+                source,
+                decoded,
+                frames_per_peak: span as f64 / count as f64,
+                peaks: &peaks,
+            })
+        },
+    )
 }
 
 fn stage_blocks(
     source: &Path,
     staging_root: &Path,
+    library_root: Option<&Path>,
     mut report: impl FnMut(AudioMetadata, u64, &[[f32; 2]]) -> Result<(), ImportError>,
 ) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
@@ -202,7 +218,7 @@ fn stage_blocks(
     };
     let summary = probe.finish(frames)?;
     let bpm = summary.bpm;
-    let facts = summary.classify(path);
+    let facts = crate::SampleFacts::classify_in(path, library_root, summary);
     Ok(StagedImport {
         facts,
         tempo_bpm: (bpm > 0.0).then_some(bpm),

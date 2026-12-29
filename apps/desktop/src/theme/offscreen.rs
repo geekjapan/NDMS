@@ -25,7 +25,7 @@ use crate::{
     theme,
 };
 
-use self::raster::Canvas;
+pub(crate) use self::raster::Canvas;
 
 pub(crate) fn render_theme(
     preview: &ThemePreview,

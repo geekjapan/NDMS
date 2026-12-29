@@ -13,7 +13,7 @@ mod velocity;
 
 pub use arp::StepCc;
 pub use observation::MidiEffectObserver;
-pub use scale::SCALE_MASKS;
+pub use scale::{SCALE_MASKS, followed_scale};
 pub use settings::{MidiEffectKind, Parameter};
 
 use ndms_midi::{MidiEvent, MidiEventKind};
@@ -240,7 +240,7 @@ impl Effect {
         match self {
             Self::Arp(fx) => fx.process(settings, block, input, out),
             Self::Chord(fx) => fx.process(settings, block, input, out),
-            Self::Scale(fx) => fx.process(settings, input, out),
+            Self::Scale(fx) => fx.process(settings, block.frames as usize, input, out),
             Self::Length(fx) => fx.process(settings, block, input, out),
             Self::Velocity(fx) => fx.process(settings, input, out),
             Self::Random(fx) => fx.process(settings, block, input, out),
@@ -546,15 +546,16 @@ impl MidiChain {
         self.held.as_ref()?.get(boundary)?.single_notes_by_pitch()
     }
 
-    /// Pitches whose releases may still cross a boundary. All pitches qualify if it was not fully tracked.
-    pub fn held_pitches_at(&self, boundary: usize) -> u128 {
-        match self.held.as_ref().and_then(|held| held.get(boundary)) {
-            Some(held) if !held.overflow => held
-                .notes
-                .iter()
-                .fold(0, |mask, note| mask | 1 << note.pitch.min(127)),
-            _ => u128::MAX,
+    pub fn held_pitch_mask_at(&self, boundary: usize) -> Option<u128> {
+        let held = self.held.as_ref()?.get(boundary)?;
+        if held.overflow {
+            return None;
         }
+        Some(
+            held.notes
+                .iter()
+                .fold(0, |mask, note| mask | (1u128 << note.pitch)),
+        )
     }
 
     /// Reuse playback state for an unchanged chain, retaining its prepared observers.
@@ -580,6 +581,10 @@ impl MidiChain {
         }
         self.clock = previous.clock;
         std::mem::swap(&mut next.effect, &mut old.effect);
+        if let (Effect::Scale(next), Effect::Scale(prepared)) = (&mut next.effect, &mut old.effect)
+        {
+            std::mem::swap(&mut next.window, &mut prepared.window);
+        }
         if let (Effect::Random(next), Effect::Random(prepared)) =
             (&mut next.effect, &mut old.effect)
         {

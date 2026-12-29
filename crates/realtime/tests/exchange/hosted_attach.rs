@@ -27,6 +27,7 @@ fn synthetic_host() {
             Request::Open { id, sample_rate } => {
                 let info = PluginInfo {
                     descriptor: PluginDescriptor {
+                        sidechain: None,
                         instrument: false,
                         id,
                         name: "Synthetic wet output".into(),

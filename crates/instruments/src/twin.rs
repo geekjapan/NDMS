@@ -19,12 +19,12 @@ use serde_json::Value;
 
 use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity};
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
-use crate::{InstrumentError, VoiceEngine};
+use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
 use effects::{FxControls, Inserts};
 pub(crate) use parameters::REGISTRATION;
 use parameters::{
-    DESTINATIONS, Global, MACROS, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,
+    DESTINATIONS, Global, PART_HEAD, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,
     Values, part_index, read_state, side_index, stepped,
 };
 use sequence::{Event as SequenceEvent, Sequence};
@@ -48,10 +48,10 @@ type MotionValues = [Option<(usize, f32)>; 4];
 
 struct Patch {
     index: usize,
-    fixed: [f32; 8],
-    macros: [f32; MACROS],
+    fixed: [f32; PART_HEAD],
     sides: [[f32; SIDE]; 2],
     routes: Vec<Route>,
+    routes_dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -82,30 +82,38 @@ impl Patch {
             let start = side_index(part, side);
             values[start..][..SIDE].try_into().unwrap()
         });
-        let mut routes = Vec::new();
-        for idx in 0..ROUTES {
-            let src = steps(values[start + ROUTE_START + idx * 2], 63.0);
-            let dst = steps(values[start + ROUTE_START + idx * 2 + 1], 255.0);
-            let depth = sides
+        Self {
+            index: part,
+            fixed: values[start..][..PART_HEAD].try_into().unwrap(),
+            sides,
+            routes: Vec::with_capacity(ROUTES),
+            routes_dirty: true,
+        }
+    }
+
+    fn refresh_routes(&mut self) {
+        if !self.routes_dirty {
+            return;
+        }
+        self.routes_dirty = false;
+        self.routes.clear();
+        for (idx, pair) in self.fixed[ROUTE_START..].chunks_exact(2).enumerate() {
+            let source = steps(pair[0], 63.0);
+            let destination = steps(pair[1], 255.0);
+            let depth = self
+                .sides
                 .each_ref()
                 .map(|side| (side[SIDE_HEAD + idx] - 0.5) * 2.0);
-            if (1..29).contains(&src)
-                && (1..6 + DESTINATIONS.len()).contains(&dst)
+            if (1..route_names::TWIN_ROUTE_SOURCES.len()).contains(&source)
+                && (1..6 + DESTINATIONS.len()).contains(&destination)
                 && depth != [0.0; 2]
             {
-                routes.push(Route {
-                    source: src,
-                    destination: dst,
+                self.routes.push(Route {
+                    source,
+                    destination,
                     depth,
                 });
             }
-        }
-        Self {
-            index: part,
-            fixed: values[start..][..8].try_into().unwrap(),
-            macros: values[start + 8..][..MACROS].try_into().unwrap(),
-            sides,
-            routes,
         }
     }
 
@@ -356,17 +364,71 @@ impl Patch {
         controls
     }
 
-    fn prepare_fx(&self, sample_rate: f64) -> Result<Inserts, InstrumentError> {
-        let mut enabled = [false; 5];
-        if self.fixed[PartParam::FxOn as usize] >= 0.5 {
-            for morph in [0.0, 1.0] {
-                let control = self.eval(morph, 0.0, sample_rate, &[0.0; SIDE], &[None; 4]);
-                for (prepared, enabled_on_side) in enabled.iter_mut().zip(control.fx.enabled()) {
-                    *prepared |= enabled_on_side;
-                }
+    fn decay_peak(&self, field: SideParam, bounds: &AutomationBounds, sequence: &Sequence) -> f32 {
+        let destination = DESTINATIONS
+            .iter()
+            .position(|p| p.index() == field.index())
+            .unwrap()
+            + 6;
+        // An automated endpoint can pass through a feedback or size destination
+        // even when neither end of its curve names it.
+        for (slot, pair) in self.fixed[ROUTE_START..].chunks_exact(2).enumerate() {
+            let source = part_index(self.index) + ROUTE_START + 2 * slot;
+            let max_source = bounds.get(&source).map_or(pair[0], |v| pair[0].max(v[1]));
+            if steps(max_source, 63.) == 0 {
+                continue;
+            }
+            let [lo, hi] = bounds.get(&(source + 1)).copied().unwrap_or([pair[1]; 2]);
+            if (steps(lo.min(pair[1]), 255.)..=steps(hi.max(pair[1]), 255.)).contains(&destination)
+                && self.sides.iter().enumerate().any(|(side, values)| {
+                    let depth = SIDE_HEAD + slot;
+                    values[depth] != 0.5
+                        || bounds
+                            .get(&(side_index(self.index, side) + depth))
+                            .is_some_and(|v| *v != [0.5; 2])
+                })
+            {
+                return 1.;
             }
         }
-        Inserts::prepare(enabled, sample_rate)
+        self.sides
+            .iter()
+            .enumerate()
+            .map(|(side, values)| {
+                let index = side_index(self.index, side) + field.index();
+                values[field.index()]
+                    .max(sequence.motion_peak(index))
+                    .max(bounds.get(&index).map_or(0., |range| range[1]))
+            })
+            .fold(0., f32::max)
+    }
+
+    fn possible_inserts(&self, bounds: &AutomationBounds) -> [bool; 5] {
+        use SideParam::*;
+        let peak = |index, saved: f32| {
+            bounds
+                .get(&index)
+                .map_or(saved, |range| saved.max(range[1]))
+        };
+        let fx_on = PartParam::FxOn as usize;
+        if peak(part_index(self.index) + fx_on, self.fixed[fx_on]) < 0.5 {
+            return [false; 5];
+        }
+        let mut enabled = [false; 5];
+        for (side, values) in self.sides.iter().enumerate() {
+            let first = side_index(self.index, side);
+            let on = |p: SideParam| peak(first + p.index(), values[p.index()]) >= 0.5;
+            if on(ModFxOn) {
+                if bounds.contains_key(&(first + ModFxType.index())) {
+                    enabled[..3].fill(true);
+                } else {
+                    enabled[steps(values[ModFxType.index()], 3.) % 3] = true;
+                }
+            }
+            enabled[3] |= on(DlyOn);
+            enabled[4] |= on(RevOn);
+        }
+        enabled
     }
 }
 
@@ -384,7 +446,7 @@ struct Part {
 
 impl Part {
     fn new(patch: Patch, part: usize, tempo: f64, rate: f64) -> Result<Self, InstrumentError> {
-        let fx = patch.prepare_fx(rate)?;
+        let fx = Inserts::prepare(rate)?;
         let controls = patch.eval(
             patch.morph(&[None; 4]),
             tempo,
@@ -436,9 +498,28 @@ impl Part {
             15 => (pad[0] - 0.5) * 2.0,
             16 => (pad[1] - 0.5) * 2.0,
             17 => pad[2],
-            19..=26 => self.patch.macros[source - 19],
+            19..=26 => self.patch.fixed[8 + source - 19],
             27..=28 => sequence[source - 27],
             _ => 0.0,
+        }
+    }
+}
+
+const BEND_RANGES: [f32; 4] = [2.0, 5.0, 12.0, 24.0];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    mode: usize,
+    cap: usize,
+    share: usize,
+}
+
+impl Layout {
+    fn lower(self) -> usize {
+        if self.mode == 0 {
+            self.cap
+        } else {
+            self.share.min(self.cap - 2)
         }
     }
 }
@@ -446,16 +527,14 @@ impl Part {
 pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
-    held_pitches: u128,
     last_key: Option<u8>,
     sustain: Sustain,
     sequence: Sequence,
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
-    layout: usize,
+    layout: Layout,
+    pending: automation::Pending,
     split: u8,
-    cap: usize,
-    share: usize,
     pad: [f32; 3],
     bend_range: f32,
     wheel: f32,
@@ -484,9 +563,11 @@ impl Twin {
         let (values, patterns) = read_state(state)?;
         let global = |i: Global| values[i as usize];
         let sequence = Sequence::new(&values, patterns);
-        let layout = steps(global(Global::GMode), 2.0);
-        let cap = 4 + steps(global(Global::GVoices), 8.0);
-        let share = (2 + 2 * steps(global(Global::GShare), 4.0)).clamp(2, cap - 2);
+        let layout = Layout {
+            mode: steps(global(Global::GMode), 2.0),
+            cap: 4 + steps(global(Global::GVoices), 8.0),
+            share: 2 + 2 * steps(global(Global::GShare), 4.0),
+        };
         let rate = sample_rate;
         let samples_per_beat = rate * 0.5;
         let parts = [
@@ -496,28 +577,26 @@ impl Twin {
         let voices = std::array::from_fn(|index| {
             Voice::new(
                 index,
-                parts[usize::from(layout != 0 && index >= share)].controls,
+                parts[usize::from(layout.mode != 0 && index >= layout.lower())].controls,
             )
         });
         Ok(Self {
             parts,
             voices,
-            held_pitches: 0,
             last_key: None,
             sustain: Sustain::default(),
             sequence,
             quiet_frames: 0,
             upper_quiet_frames: None,
             layout,
-            cap,
-            share,
+            pending: automation::Pending::default(),
             split: steps(global(Global::GSplitKey), 127.0) as u8,
             pad: [
                 global(Global::GPadX),
                 global(Global::GPadY),
                 global(Global::GPadZ),
             ],
-            bend_range: [2.0, 5.0, 12.0, 24.0][steps(global(Global::GBendRange), 3.0)],
+            bend_range: BEND_RANGES[steps(global(Global::GBendRange), 3.0)],
             wheel: 0.0,
             mod_wheel: 0.0,
             pressure: 0.0,
@@ -536,11 +615,10 @@ impl Twin {
     }
 
     fn slice(&self, part: usize) -> Range<usize> {
-        match (self.layout, part) {
-            (0, 0) => 0..self.cap,
-            (0, _) => self.cap..self.cap,
-            (_, 0) => 0..self.share,
-            (_, _) => self.share..self.cap,
+        if part == 0 {
+            0..self.layout.lower()
+        } else {
+            self.layout.lower()..self.layout.cap
         }
     }
 
@@ -580,22 +658,25 @@ impl Twin {
             }
     }
 
-    fn set_layout(&mut self, layout: usize) {
+    fn release_part(&mut self, part: usize) {
+        self.parts[part].held = Held::default();
+        for voice in &mut self.voices {
+            if voice.pending.is_some_and(|note| note.part == part) {
+                voice.pending = None;
+            }
+            if voice.gate && voice.part == part {
+                voice.release(voice.release_velocity);
+            }
+        }
+    }
+
+    fn set_layout(&mut self, layout: Layout) {
         if self.layout == layout {
             return;
         }
         self.layout = layout;
-        self.quiet_frames = 0;
-        self.held_pitches = 0;
-        for part in &mut self.parts {
-            part.held = Held::default();
-        }
-        for voice in &mut self.voices {
-            voice.pending = None;
-            if voice.gate {
-                voice.release(voice.release_velocity);
-            }
-        }
+        self.release_part(0);
+        self.release_part(1);
         if self
             .voices
             .iter()
@@ -627,12 +708,11 @@ impl Twin {
         }
         if self
             .sequence
-            .press(key.pitch, velocity, self.playing, self.samples_per_beat)
+            .press(key, velocity, self.playing, self.samples_per_beat)
         {
             return;
         }
-        self.held_pitches |= 1u128 << key.pitch;
-        let parts = match self.layout {
+        let parts = match self.layout.mode {
             1 => 0..2,
             2 if key.pitch >= self.split => 1..2,
             _ => 0..1,
@@ -673,7 +753,13 @@ impl Twin {
                     note.stack = stack;
                     self.place_note(index, note, false);
                 } else {
-                    self.voices[index].tune(key, glide);
+                    let voice = &mut self.voices[index];
+                    if let Some(pending) = &mut voice.pending {
+                        pending.key = key;
+                        pending.glide = glide;
+                    } else {
+                        voice.tune(key, glide);
+                    }
                 }
             }
         }
@@ -705,7 +791,7 @@ impl Twin {
         let mut events = [None; 64];
         let count = sequence.service(now, self.samples_per_beat, self.playing, &mut events);
         let target = sequence.target;
-        let parts = match (self.layout, target) {
+        let parts = match (self.layout.mode, target) {
             (0, _) | (_, 0) => 0..1,
             (_, 1) => 1..2,
             _ => 0..2,
@@ -773,10 +859,9 @@ impl Twin {
         if key.pitch > 127 {
             return;
         }
-        if self.sequence.release(key.pitch) {
+        if self.sequence.release(key) {
             return;
         }
-        self.held_pitches &= !(1u128 << key.pitch);
         for part in 0..2 {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
@@ -796,6 +881,16 @@ impl Twin {
             } else if held {
                 let fallback = self.parts[part].held.last();
                 for voice in &mut self.voices[slice] {
+                    if let Some(note) = &mut voice.pending
+                        && !note.sequence
+                        && note.key == key
+                    {
+                        if let Some(key) = fallback {
+                            note.key = key;
+                        } else {
+                            voice.pending = None;
+                        }
+                    }
                     if voice.gate && !voice.sequence && voice.note == key {
                         if let Some(key) = fallback {
                             voice.tune(key, ctl.glide > 0.0);
@@ -854,8 +949,9 @@ impl Twin {
                 pad[target] = value;
             }
         }
-        for part_index in 0..if self.layout == 0 { 1 } else { 2 } {
+        for part_index in 0..if self.layout.mode == 0 { 1 } else { 2 } {
             let part = &mut self.parts[part_index];
+            part.patch.refresh_routes();
             let base = part.patch.eval(
                 part.patch.morph(&motion),
                 tempo,
@@ -935,36 +1031,21 @@ impl Twin {
             let mut fx = part.controls.fx;
             // A per-voice route targeted at an insert follows the latest sounding note and holds
             // the parameter through its echo or reverb tail.
-            let mod_fx_target = part.patch.routes.iter().any(|route| {
-                let src = route.source;
-                let per_voice = match src {
-                    1..=3 => !part.controls.lfos[src - 1].global,
-                    4..=12 | 18 => true,
-                    _ => false,
-                };
-                per_voice
-                    && route.destination >= 6
-                    && matches!(
-                        DESTINATIONS[route.destination - 6],
-                        SideParam::ModFxRate
-                            | SideParam::ModFxDepth
-                            | SideParam::ModFxMix
-                            | SideParam::DlyTime
-                            | SideParam::DlyFb
-                            | SideParam::DlyMix
-                            | SideParam::RevSize
-                            | SideParam::RevDamp
-                            | SideParam::RevMix
-                    )
-            });
-            if let Some((_, voice_fx)) = newest {
-                part.held_fx = Some(voice_fx);
+            let held = newest.map(|(_, controls)| controls).or(part.held_fx);
+            let mut routed = false;
+            if let Some(voice_fx) = held {
+                for route in &part.patch.routes {
+                    let per_voice = match route.source {
+                        1..=3 => !part.controls.lfos[route.source - 1].global,
+                        4..=12 | 18 => true,
+                        _ => false,
+                    };
+                    if per_voice && route.destination >= 6 {
+                        routed |= fx.hold(DESTINATIONS[route.destination - 6], voice_fx);
+                    }
+                }
             }
-            if mod_fx_target && let Some(held) = part.held_fx {
-                fx.mod_parameters = held.mod_parameters;
-                fx.delay_parameters = held.delay_parameters;
-                fx.reverb_parameters = held.reverb_parameters;
-            }
+            part.held_fx = held.filter(|_| routed);
             part.fx.update(fx);
             let params = part.controls.lfos[0];
             if params.global {
@@ -1060,10 +1141,6 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
-pub(super) fn supports_live_parameter(index: usize) -> bool {
-    index == Global::GMode as usize || automation::twin_automation_parameter_supported(index)
-}
-
 impl VoiceEngine for Twin {
     fn editor_actions_survive_seek(&self) -> bool {
         true
@@ -1080,15 +1157,11 @@ impl VoiceEngine for Twin {
     }
 
     fn set_live_parameter(&mut self, index: usize, value: f32) {
-        if index == Global::GMode as usize {
-            self.set_layout(steps(value, 2.0));
-        } else {
-            self.apply_automation(index, value);
-        }
+        self.apply_control(index, value, false);
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        self.apply_automation(index, value);
+        self.apply_control(index, value, true);
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
@@ -1148,7 +1221,11 @@ impl VoiceEngine for Twin {
     }
 
     fn held_notes(&self, output: &mut [u8]) -> usize {
-        let mut bits = self.held_pitches;
+        let mut bits = self
+            .parts
+            .iter()
+            .flat_map(|part| part.held.keys())
+            .fold(0u128, |bits, key| bits | (1u128 << key.pitch));
         let mut count = 0;
         for slot in output {
             if bits == 0 {
@@ -1162,6 +1239,7 @@ impl VoiceEngine for Twin {
     }
 
     fn event(&mut self, event: &MidiEvent) {
+        self.commit_controls();
         let key = |id, pitch| Key {
             id,
             pitch,
@@ -1237,6 +1315,7 @@ impl VoiceEngine for Twin {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.commit_controls();
         let hang =
             self.silent_hangover(self.parts.iter().any(|part| part.controls.fx.enabled()[3]));
         if self.quiet_frames > hang && !self.sequence.needs_service(self.playing) {
@@ -1252,7 +1331,7 @@ impl VoiceEngine for Twin {
         };
         let mut cursor = 0;
         while cursor < output.len() {
-            let parts = if self.layout == 0 && self.upper_quiet_frames.is_none() {
+            let parts = if self.layout.mode == 0 && self.upper_quiet_frames.is_none() {
                 1
             } else {
                 2
@@ -1267,7 +1346,8 @@ impl VoiceEngine for Twin {
                     self.sequence_events(self.transport_frame + frame as f64);
                 }
                 let mut mix = [[[0.0; 2]; 2]; 2];
-                for index in 0..self.cap {
+                // A smaller cap limits new notes only. Released slots still render their tails.
+                for index in 0..VOICES {
                     if !self.voices[index].active {
                         continue;
                     }
@@ -1371,11 +1451,11 @@ impl VoiceEngine for Twin {
     }
 
     fn reset(&mut self) {
-        let cap = self.share;
-        self.held_pitches = 0;
-        let split = self.layout != 0;
+        self.commit_controls();
+        let lower = self.layout.lower();
+        let split = self.layout.mode != 0;
         self.voices = std::array::from_fn(|i| {
-            Voice::new(i, self.parts[usize::from(split && i >= cap)].controls)
+            Voice::new(i, self.parts[usize::from(split && i >= lower)].controls)
         });
         self.parts[0].reset(0);
         self.parts[1].reset(1);
@@ -1393,11 +1473,26 @@ impl VoiceEngine for Twin {
     }
 
     fn tail_frames(&self) -> u64 {
+        self.tail_frames_with_automation(&AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &AutomationBounds) -> u64 {
         // A release routed through the matrix can reach the full 15 s mapping.
         ((self.rate * 24.0).ceil() as u64).saturating_add(
             self.parts
                 .iter()
-                .map(|part| part.fx.tail_frames())
+                .map(|part| {
+                    let enabled = part.patch.possible_inserts(bounds);
+                    let decay = [SideParam::DlyFb, SideParam::RevSize];
+                    let peaks = std::array::from_fn(|i| {
+                        if enabled[i + 3] {
+                            part.patch.decay_peak(decay[i], bounds, &self.sequence)
+                        } else {
+                            0.
+                        }
+                    });
+                    part.fx.tail_frames(enabled, peaks)
+                })
                 .max()
                 .unwrap_or(0),
         )

@@ -106,6 +106,57 @@ fn track_double_click_resets_gain_and_pan_with_one_undo_each() {
 }
 
 #[test]
+fn f1898_compact_fader_uses_the_live_accent_only_during_hover_or_drag() {
+    let mut dock = Dock::new(
+        document(json!([{"type":0,"name":"Source","volume":0.1}])),
+        vec2(660.0, 640.0),
+    );
+    dock.app.settings.current.appearance.color_mode = ColorMode::Light;
+    dock.app.settings.current.appearance.accent = Accent::Violet;
+    dock.app.settings.apply_stored_appearance(&dock.ctx);
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "Compact")]);
+    let frame = dock.frame(vec![]);
+    let start = point(&frame, "Source gain, linear multiplier");
+    let accent = dock.ctx.style().visuals.selection.stroke.color;
+    let bounds = control(&frame, "Source gain, linear multiplier")
+        .1
+        .bounds()
+        .unwrap();
+    let triangle = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(p)
+                    if p.points.len() == 3
+                        && (bounds.x0..bounds.x1).contains(&f64::from(p.points[0].x))
+                        && (bounds.y0..bounds.y1).contains(&f64::from(p.points[0].y)) =>
+                {
+                    Some(p.fill)
+                }
+                _ => None,
+            })
+            .expect("gain marker inside its slider")
+    };
+    assert_ne!(triangle(&frame), accent);
+    assert_eq!(
+        triangle(&dock.frame(vec![egui::Event::PointerMoved(start)])),
+        accent
+    );
+    press(&mut dock, start);
+    let end = start - vec2(0., 80.);
+    assert_eq!(
+        triangle(&dock.frame(vec![egui::Event::PointerMoved(end)])),
+        accent
+    );
+    dock.frame(vec![pointer(end, false)]);
+    assert_eq!(
+        triangle(&dock.frame(vec![egui::Event::PointerGone])),
+        triangle(&frame)
+    );
+}
+
+#[test]
 fn compact_meter_is_the_fader_and_cancels_a_stale_drag() {
     let mut dock = Dock::new(
         document(json!([{"type":0,"name":"Source","volume":0.1}])),
@@ -366,7 +417,7 @@ fn midi_overview_filters_direct_and_role_routes_by_the_same_port() {
     let base = document(json!([
         {"type":1,"name":"Rack","instrument":{"kind":19,"externalMidi":{"roleId":"rack","channel":6}}},
         {"type":1,"name":"Direct","instrument":{"kind":19,"externalMidi":{"outputUid":"17","outputName":"DIN","channel":4}}},
-        {"type":1,"name":"Other","instrument":{"kind":19,"externalMidi":{"outputUid":"22","outputName":"Elsewhere","channel":4}}},
+        {"type":1,"name":"Other","instrument":{"kind":19,"externalMidi":{"outputUid":"22","outputName":"Elsewhere"}}},
     ]));
     let mut manifest = base.manifest().clone();
     manifest["midiOutputRoles"] =
@@ -379,6 +430,7 @@ fn midi_overview_filters_direct_and_role_routes_by_the_same_port() {
     control(&frame, "MIDI route for Other");
     dock.frame(vec![click(&frame, "MIDI route destination")]);
     let menu = dock.frame(vec![]);
+    control(&menu, "Out · Elsewhere · Ch 1 · Availability unknown");
     dock.frame(vec![click(
         &menu,
         "Out · DIN · Ch 4 · Availability unknown",

@@ -483,8 +483,8 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
     let mut session = session(json!([
         {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":2}],
             "midiClips":[
-                {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":0.001},
-                    "notes":[{"pitch":60,"start":0,"length":0.0005,"velocity":1}]},
+                {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":0.0004},
+                    "notes":[{"pitch":60,"start":0,"length":0.0002,"velocity":1}]},
                 {"startBeat":4,"lengthBeats":4,"active":true,"notes":[
                     {"pitch":60,"start":2,"length":1,"velocity":0.5,"mpe":{"bend":[0,0]}}
                 ]}
@@ -630,26 +630,32 @@ fn partial_script_consolidation_handles_empty_loops_and_omitted_midi_defaults() 
 
 #[test]
 fn script_consolidation_rejects_controller_growth_without_editing_any_track() {
-    let beats = (0..257).map(|i| i as f64 / 512.).collect::<Vec<_>>();
-    let make = |start| {
-        json!({"startBeat":start,"lengthBeats":1,
-        "controllers":[{"ctl":1,"beats":beats,"values":vec![0.5;257]}]})
-    };
-    let session = session(json!([
-        {"type":1,"midiClips":[{"lengthBeats":2,"loop":{"begin":0,"end":1}}]},
-        {"type":1,"midiClips":[make(0),make(1)]}
-    ]));
-    let before = session.document().manifest().clone();
-    let stamp = session.stamp();
     let source = r#"tool({run(){
         const trackIds = nota.get_overview().tracks.map(t=>t.id);
         nota.consolidate_clips({trackIds,startBeat:0,endBeat:2});
     }})"#;
-    assert!(
-        matches!(stage(&host(), &session, source, &Cancellation::default()),
-        Err(ScriptError::Rejected(message)) if message.contains("snapshot limit"))
-    );
-    assert_eq!(session.document().manifest(), &before);
-    assert_eq!(session.stamp(), stamp);
-    assert!(!session.can_undo());
+    // Two clips join into one lane: 4096 points fill the per-clip limit, 4098 exceed it.
+    for (points, fits) in [(2048_usize, true), (2049, false)] {
+        let beats = (0..points).map(|i| i as f64 / 4096.).collect::<Vec<_>>();
+        let make = |start| {
+            json!({"startBeat":start,"lengthBeats":1,
+            "controllers":[{"ctl":1,"beats":beats,"values":vec![0.5;points]}]})
+        };
+        let session = session(json!([
+            {"type":1,"midiClips":[{"lengthBeats":2,"loop":{"begin":0,"end":1}}]},
+            {"type":1,"midiClips":[make(0),make(1)]}
+        ]));
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let result = stage(&host(), &session, source, &Cancellation::default());
+        if fits {
+            result.unwrap();
+        } else {
+            assert!(matches!(result,
+                Err(ScriptError::Rejected(message)) if message.contains("snapshot limit")));
+        }
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
 }

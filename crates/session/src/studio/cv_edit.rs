@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use ndms_effects::{ParameterInfo, builtin_is_supported, builtin_parameters};
+use ndms_effects::{CvOutput, ParameterInfo, builtin_is_supported, builtin_parameters};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvSource, channel, integer, read_link,
+    CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvSource, Port, channel, integer, read_link,
 };
 use crate::{
     Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId,
@@ -113,6 +113,19 @@ impl ProjectSession {
         Ok(id)
     }
 
+    pub fn cv_source_parameters(
+        &self,
+        device: CvDevice,
+    ) -> impl Iterator<Item = (usize, ParameterInfo)> {
+        locate_device(self.document().manifest(), &self.current.ids, device)
+            .into_iter()
+            .flat_map(|device| {
+                (0..device.parameter_count()).filter_map(move |index| {
+                    Some((index, device.parameter(index, Port::Source, true)?))
+                })
+            })
+    }
+
     pub fn cv_parameters(&self, device: CvDevice) -> impl Iterator<Item = (usize, ParameterInfo)> {
         locate_device(self.document().manifest(), &self.current.ids, device)
             .into_iter()
@@ -122,7 +135,7 @@ impl ProjectSession {
                     if device.is_midi_rack() {
                         rack.as_ref()?.midi_cv_macro(index)?;
                     }
-                    Some((index, device.parameter(index, true)?))
+                    Some((index, device.parameter(index, Port::Target, true)?))
                 })
             })
     }
@@ -137,8 +150,7 @@ impl ProjectSession {
 
 fn audio_parameters(effect: &Value) -> Option<(u32, &'static [ParameterInfo])> {
     let kind = u32::try_from(effect["builtinKind"].as_u64()?).ok()?;
-    (builtin_is_supported(kind) && effect["bypassed"].as_bool() != Some(true))
-        .then_some((kind, builtin_parameters(kind)?))
+    builtin_is_supported(kind).then_some((kind, builtin_parameters(kind)?))
 }
 
 fn audio_parameter(params: &[ParameterInfo], parameter: usize) -> Option<ParameterInfo> {
@@ -166,7 +178,7 @@ fn authorable_parameter(
         }
         "chamber" => matches!(index, 6..=10 | 13 | 14 | 42 | 44),
         "shutter" => {
-            matches!(index, 24 | 27)
+            index == 24
                 || (index == 16
                     && effect["params"][24]
                         .as_f64()
@@ -176,7 +188,6 @@ fn authorable_parameter(
         "ceiling" => matches!(index, 5 | 7),
         "compressor" => index == 7,
         "auto-gain" => matches!(index, 4 | 7),
-        "auto-shift" => matches!(index, 8 | 9),
         "dynamic-eq" => index == 135,
         "color" => matches!(index, 22 | 24 | 28 | 31),
         _ => false,
@@ -236,14 +247,38 @@ impl ParameterDevice<'_> {
             .copied()
     }
 
-    pub(super) fn parameter(self, index: usize, authoring: bool) -> Option<ParameterInfo> {
-        if authoring && self.row["bypassed"].as_bool() == Some(true) {
+    fn output(self, index: usize) -> Option<CvOutput> {
+        if self.kind != DeviceKind::Audio {
+            return None;
+        }
+        CvOutput::from_parameter(audio_parameters(self.row)?.0, index)
+    }
+
+    pub(super) fn parameter(
+        self,
+        index: usize,
+        port: Port,
+        authoring: bool,
+    ) -> Option<ParameterInfo> {
+        if matches!(port, Port::Source) && self.kind != DeviceKind::Audio {
+            return None;
+        }
+        let bypassed = self.row["bypassed"].as_bool() == Some(true);
+        if authoring && bypassed {
             return None;
         }
         match self.kind {
             DeviceKind::Audio => {
                 let (kind, params) = audio_parameters(self.row)?;
-                if authoring {
+                if CvOutput::from_parameter(kind, index).is_some() {
+                    return match port {
+                        Port::Source => audio_parameter(params, index),
+                        Port::Target => None,
+                    };
+                }
+                if bypassed {
+                    None
+                } else if authoring {
                     authorable_parameter(kind, self.row, params, index)
                 } else {
                     audio_parameter(params, index)
@@ -298,7 +333,7 @@ impl ParameterDevice<'_> {
     }
 
     fn value(self, document: &ProjectDocument, index: usize) -> Option<f64> {
-        let info = self.parameter(index, true)?;
+        let info = self.parameter(index, Port::Target, true)?;
         let value = match self.kind {
             DeviceKind::Audio => self.row["params"]
                 .get(index)
@@ -508,10 +543,17 @@ fn connect(
         }
     }
     if let CvSource::Parameter(endpoint) = source {
+        let reaches = |input: CvParameter, output: CvParameter| {
+            input == output
+                || (input.device == output.device
+                    && locate_device(manifest, ids, output.device)
+                        .and_then(|device| device.output(output.parameter))
+                        .is_some_and(|port| port.depends_on(input.parameter)))
+        };
         let mut pending = vec![target];
         let mut visited = Vec::new();
         while let Some(next) = pending.pop() {
-            if next == endpoint {
+            if reaches(next, endpoint) {
                 return Err(CYCLE);
             }
             if !visited.contains(&next) {
@@ -519,7 +561,7 @@ fn connect(
                 pending.extend(
                     edges
                         .iter()
-                        .filter_map(|&(from, to)| (from == next).then_some(to)),
+                        .filter_map(|&(from, to)| reaches(next, from).then_some(to)),
                 );
             }
         }
@@ -536,7 +578,9 @@ fn connect(
             if device.track != owner || device.kind != DeviceKind::Audio {
                 return Err(STALE);
             }
-            device.parameter(endpoint.parameter, true).ok_or(ENDPOINT)?;
+            device
+                .parameter(endpoint.parameter, Port::Source, true)
+                .ok_or(ENDPOINT)?;
             json!({"sourceKind": 1, "sourceDevice": device.slot, "sourceParam": endpoint.parameter})
         }
     };
@@ -592,9 +636,10 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
                 }
                 CvRouteSource::Parameter { endpoint } => {
                     let device = locate_device(&edit.manifest, &edit.ids, endpoint.device)
-                        .filter(|device| device.kind == DeviceKind::Audio)
                         .ok_or(ENDPOINT)?;
-                    device.parameter(endpoint.parameter, true).ok_or(ENDPOINT)?;
+                    device
+                        .parameter(endpoint.parameter, Port::Source, true)
+                        .ok_or(ENDPOINT)?;
                     (device.track, CvSource::Parameter(endpoint))
                 }
             };
@@ -882,5 +927,188 @@ mod tests {
         );
         session.apply(session.stamp(), &[remove]).unwrap();
         assert!(session.cv_link(owner, 0).is_none());
+    }
+
+    fn shutter_session() -> ProjectSession {
+        let project = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":0,"devices":[{"builtinKind":4},{"builtinKind":19},{"builtinKind":19}]},
+                    {"type":0,"devices":[{"builtinKind":4,"params":[-3.0]}]}
+                ]
+            }))
+            .unwrap();
+        ProjectSession::new(project)
+    }
+
+    fn cable(from: crate::DeviceId, output: usize, to: crate::DeviceId, input: usize) -> Command {
+        Command::EditCv {
+            edit: CvEdit::Connect {
+                source: CvRouteSource::Parameter {
+                    endpoint: CvParameter {
+                        device: CvDevice::Track { id: from },
+                        parameter: output,
+                    },
+                },
+                target: CvParameter {
+                    device: CvDevice::Track { id: to },
+                    parameter: input,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn shutter_cv_keeps_stable_ids_and_history_through_bypass_reorder_and_removal() {
+        let mut session = shutter_session();
+        let track = session.track_id(0).unwrap();
+        let other = session.track_id(1).unwrap();
+        let source = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+        let target = session.device_id(other, DeviceKind::Audio, 0).unwrap();
+        let owner = CvOwner::Track { track };
+        let device = CvDevice::Track { id: source };
+        assert!(!session.cv_parameters(device).any(|(index, _)| index == 27));
+        assert!(
+            session
+                .cv_source_parameters(device)
+                .any(|(index, info)| index == 27 && info.name == "Pattern Out")
+        );
+        let before = session.document().manifest().clone();
+        let connect = cable(source, 27, target, 0);
+        session.apply(session.stamp(), &[connect]).unwrap();
+        let (expected, _) = session.cv_link(owner, 0).unwrap();
+        let remove = Command::EditCv {
+            edit: CvEdit::Remove {
+                route: CvRouteRef {
+                    owner,
+                    index: 0,
+                    expected,
+                },
+            },
+        };
+        let connected = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &connected);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCvDepth {
+                    owner,
+                    index: 0,
+                    expected,
+                    depth: -0.25,
+                }],
+            )
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::MoveDevice {
+                        device: source,
+                        index: 2,
+                    },
+                    Command::InsertDevice {
+                        track: other,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 4,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(session.cv_link(owner, 0).unwrap().0, expected);
+        let edited = session.document().manifest().clone();
+        assert_eq!(
+            edited["tracks"][0]["cvLinks"],
+            json!([{
+                "sourceKind":1,"sourceDevice":2,"sourceParam":27,"targetTrack":1,
+                "device":1,"param":0,"base":-3.0,"depth":-0.25
+            }])
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("shutter.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let opened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(opened.manifest()["tracks"], edited["tracks"]);
+        ndms_engine::Renderer::prepare(&opened, 48000).unwrap();
+
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceBypass {
+                    device: source,
+                    bypassed: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(session.cv_link(owner, 0).unwrap().0, expected);
+        assert_eq!(session.cv_source_parameters(device).count(), 0);
+        session
+            .apply(session.stamp(), std::slice::from_ref(&remove))
+            .unwrap();
+        assert!(session.cv_link(owner, 0).is_none());
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        for device in [source, target] {
+            session
+                .apply(session.stamp(), &[Command::RemoveDevice { device }])
+                .unwrap();
+            assert_eq!(
+                session.document().manifest()["tracks"][0]["cvLinks"],
+                json!([])
+            );
+            assert!(
+                session
+                    .apply(session.stamp(), std::slice::from_ref(&remove))
+                    .is_err()
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &edited);
+        }
+    }
+
+    #[test]
+    fn shutter_pattern_dependencies_reject_feedback_in_either_edit_order() {
+        let mut session = shutter_session();
+        let track = session.track_id(0).unwrap();
+        let [gain, a, b] =
+            [0, 1, 2].map(|slot| session.device_id(track, DeviceKind::Audio, slot).unwrap());
+        let before = session.stamp();
+        for edit in [
+            Command::SetDeviceParameter {
+                device: a,
+                index: 27,
+                value: 0.25,
+            },
+            cable(gain, 0, a, 27),
+            cable(a, 24, gain, 0),
+            cable(a, 60, gain, 0),
+            cable(a, 27, a, 27),
+            cable(a, 27, a, 28),
+            cable(a, 27, a, 18),
+            cable(a, 27, a, 6),
+        ] {
+            assert!(session.apply(before, &[edit]).is_err());
+        }
+        assert_eq!(session.stamp(), before);
+        let cycle = [
+            cable(a, 27, gain, 0),
+            cable(gain, 0, b, 59),
+            cable(b, 27, a, 16),
+        ];
+        for start in 0..3 {
+            let mut edits = cycle.clone();
+            edits.rotate_left(start);
+            assert!(session.apply(before, &edits).is_err());
+            assert_eq!(session.stamp(), before);
+        }
+        session
+            .apply(before, &[cable(a, 27, a, 0), cable(a, 27, b, 28)])
+            .unwrap();
+        ndms_engine::Renderer::prepare(session.document(), 48000).unwrap();
     }
 }

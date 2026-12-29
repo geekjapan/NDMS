@@ -55,6 +55,16 @@ pub struct AudioInputView {
 }
 
 impl AudioInputView {
+    fn available(&self, first: u16, width: u8) -> bool {
+        matches!(width, 1 | 2)
+            && first.checked_sub(1).is_some_and(|first| {
+                let start = usize::from(first);
+                self.channels
+                    .get(start..start + usize::from(width))
+                    .is_some_and(|channels| channels.iter().all(Option::is_some))
+            })
+    }
+
     fn listing(&self) -> Value {
         Value::Array(
             self.channels
@@ -123,6 +133,30 @@ fn validate(valid: bool) -> io::Result<()> {
     }
 }
 
+// Check the publication again on the owner thread. An input can disappear after tools/list.
+pub(crate) fn can_monitor(
+    session: &ProjectSession,
+    args: &Value,
+    catalogs: &LocalCatalogs,
+) -> bool {
+    let Some(view) = catalogs
+        .audio_inputs
+        .as_ref()
+        .filter(|v| v.stamp == session.stamp())
+    else {
+        return false;
+    };
+    let Ok((_, track)) = track_at(session, args) else {
+        return false;
+    };
+    let (first, width) = hardware_pick(track);
+    (track["type"].is_null() || track["type"] == 0)
+        && (track["recordInput"].is_null() || track["recordInput"] == 0)
+        && (track["inputFirst"].is_null() || track["inputFirst"] == first)
+        && (track["inputWidth"].is_null() || track["inputWidth"] == width)
+        && view.available(first, width)
+}
+
 pub(crate) fn query(
     name: &str,
     args: &Value,
@@ -161,14 +195,7 @@ pub(crate) fn query(
                 return Ok(json!({"first":1,"width":2,"available":false}));
             }
             let (first, width) = hardware_pick(node);
-            let available = matches!(width, 1 | 2)
-                && first.checked_sub(1).is_some_and(|first| {
-                    let start = usize::from(first);
-                    let end = start + usize::from(width);
-                    view.channels
-                        .get(start..end)
-                        .is_some_and(|channels| channels.iter().all(Option::is_some))
-                });
+            let available = view.available(first, width);
             Ok(json!({"first":first,"width":width,"available":available}))
         }
         "get_engine_info" | "get_cpu_load" => {
@@ -192,6 +219,48 @@ pub(crate) fn query(
 mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn f2248_monitor_requires_a_complete_current_physical_route() {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0,"inputFirst":1,"inputWidth":1},
+                    {"type":0,"inputFirst":1,"inputWidth":2},
+                    {"type":0,"inputFirst":3,"inputWidth":2},
+                    {"type":0,"inputFirst":4,"inputWidth":2},
+                    {"type":0,"inputFirst":1,"inputWidth":1,"recordInput":-1},
+                    {"type":0,"inputFirst":1,"inputWidth":1,"recordInput":1},
+                    {"type":1,"inputFirst":1,"inputWidth":1}
+                ]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(document);
+        let args = |i| json!({"trackId":session.track_id(i).unwrap(), "on": true});
+        let mut catalogs = LocalCatalogs::default();
+        assert!(!can_monitor(&session, &args(0), &catalogs));
+        let mut view = AudioInputView {
+            stamp: session.stamp(),
+            channels: vec![
+                Some(String::new()),
+                None,
+                Some(String::new()),
+                Some(String::new()),
+            ],
+        };
+        view.stamp.revision += 1;
+        catalogs.audio_inputs = Some(view.clone().into());
+        assert!(!can_monitor(&session, &args(0), &catalogs));
+        view.stamp = session.stamp();
+        catalogs.audio_inputs = Some(view.into());
+        for row in 0..7 {
+            assert_eq!(
+                can_monitor(&session, &args(row), &catalogs),
+                matches!(row, 0 | 2),
+                "row {row}"
+            );
+        }
+    }
 
     #[test]
     fn f2068_audio_input_queries_keep_sparse_physical_channels_and_require_current_grant() {

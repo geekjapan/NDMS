@@ -223,6 +223,17 @@ fn utility_gain_smoothing_preserves_signed_zero_and_ramps_when_gain_changes() {
 }
 
 #[test]
+fn utility_gain_match_rejects_silence_and_clamps_both_directions() {
+    use ndms_effects::UtilityGain;
+    for db in [-70.0, -120.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(UtilityGain::measured(db, -10.0), None);
+        assert_eq!(UtilityGain::measured(-10.0, db), None);
+    }
+    assert_eq!(UtilityGain::measured(-69.9, 0.0).unwrap().db(), -24.0);
+    assert_eq!(UtilityGain::measured(0.0, -69.9).unwrap().db(), 24.0);
+}
+
+#[test]
 fn utility_gain_match_uses_the_last_measurement_window() {
     let device = config(4, &[(12, 1.0), (13, -6.0206), (14, 2.0)]);
     let mut effect = Effect::prepare(&device, 48_000, 128).unwrap();

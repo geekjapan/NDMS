@@ -222,3 +222,24 @@ fn effects_switch_between_a_kit_pad_and_an_approved_file_with_the_same_name() {
     assert!(revoked.sample.is_none());
     assert_eq!(std::fs::read(file).unwrap(), original);
 }
+
+#[test]
+fn f1817_midi_effects_play_through_the_short_keys_sound() {
+    let mut keys = ndms_instruments::parameter_values(0, None).unwrap();
+    keys[..8].copy_from_slice(&[0.667, 0.0, 0.55, 0.5, 0.35, 0.7, 0.1, 0.8]);
+    keys[9] = 0.4;
+    keys[16] = 0.8;
+
+    for effect in ndms_midi_effects::MidiEffectKind::ALL {
+        let kind = effect as i32;
+        let params = DeviceKind::Midi.builtin_parameter_defaults(kind).unwrap();
+        let patch = PresetPatch::from_values(DeviceKind::Midi, kind, &params).unwrap();
+        let excerpt = preset_excerpt(patch).unwrap();
+        let session = ProjectSession::new(excerpt.document);
+        let track = session.track_id(0).unwrap();
+        let (host, values) =
+            ndms_session::preset::capture(&session, track, DeviceKind::Instrument, 0).unwrap();
+        assert_eq!(host, 0);
+        assert_eq!(values, keys, "MIDI effect {kind}");
+    }
+}

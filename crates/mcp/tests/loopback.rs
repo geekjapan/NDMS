@@ -12,9 +12,13 @@ use serde_json::{Value, json};
 
 #[path = "loopback/catalog_filter.rs"]
 mod catalog_filter;
+#[path = "loopback/skills.rs"]
+mod skills;
 
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;
+#[path = "loopback/bulk_edits.rs"]
+mod bulk_edits;
 
 #[path = "loopback/instrument_automation.rs"]
 mod instrument_automation;
@@ -24,6 +28,8 @@ mod kit_tools;
 
 #[path = "loopback/device_actions.rs"]
 mod device_actions;
+#[path = "loopback/midi_profiles.rs"]
+mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
 #[path = "loopback/prepared_samples.rs"]
@@ -88,6 +94,15 @@ fn owner<R: Send>(
     session: &mut ProjectSession,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_at(server, session, true, scenario)
+}
+
+fn owner_at<R: Send>(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
@@ -96,7 +111,7 @@ fn owner<R: Send>(
             server.poll_with_transport(
                 session,
                 TransportView {
-                    playing: true,
+                    playing,
                     position_beats: 2.5,
                 },
             );
@@ -1788,6 +1803,9 @@ fn local_library_requires_approval_and_never_resolves_paths() {
     );
 }
 
+#[path = "loopback/session_replacement.rs"]
+mod session_replacement;
+
 #[test]
 fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
     use ndms_mcp::{SessionRuntimeView, SessionSlotState, SessionSlotView};
@@ -1831,9 +1849,10 @@ fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
             true
         );
         assert_eq!(
-            client.tool("copy_session_slot", copy(1, true), None)["result"]["isError"],
+            result(&client.tool("copy_session_slot", copy(1, true), None)),
             true
         );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
             result(&client.tool(
                 "clear_session_slot",
@@ -4480,6 +4499,8 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/keys.rs"]
+mod keys;
 
 #[path = "loopback/script_tools.rs"]
 mod script_tools;
@@ -4793,3 +4814,6 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
         assert_eq!(read(), 0.25);
     });
 }
+
+#[path = "loopback/master.rs"]
+mod master;

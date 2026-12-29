@@ -95,6 +95,17 @@ impl TrackInstrument {
             return prepare_leaf(doc, track, rate, location);
         }
         let state = load(doc, instrument, kind, location)?;
+        let mut hosted = hosted;
+        custom.prepare_rack(
+            crate::EffectId {
+                node: crate::NodeId::Track(track_index),
+                slot: None,
+            },
+            &state,
+            &mut hosted,
+            rate,
+            location,
+        )?;
         let rack = InstrumentRack::prepare_with_hosted(
             doc,
             &state,
@@ -285,6 +296,7 @@ impl TrackInstrument {
 
     pub(crate) fn custom_faulted(&self) -> bool {
         matches!(self, Self::Custom(custom) if custom.faulted())
+            || matches!(self, Self::Rack(rack, _) if rack.custom_faulted())
     }
 
     pub(crate) fn enable_part_tap(&mut self, part: usize) -> Result<(), RenderError> {
@@ -453,7 +465,9 @@ impl TrackInstrument {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, start, events),
+            Self::Hosted(hosted) => {
+                hosted.process_instrument(frames, start, events, keys.notes.expression)
+            }
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, rate * 60.0 / bpm, !keys.stopped);
                 leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
@@ -472,9 +486,9 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed_with_timeline(
+                rack.process_with_routes(
                     frames,
-                    (events, keys.timeline),
+                    (events, keys.notes),
                     ProcessContext {
                         start_frame: start,
                         beat,
@@ -595,11 +609,6 @@ impl TrackMidi {
         }
     }
 
-    pub(crate) fn held_pitches_at(&self, index: usize) -> u128 {
-        self.leaf_at(index)
-            .map_or(0, |(chain, slot)| chain.held_pitches_at(slot))
-    }
-
     pub(crate) fn continue_grouped(
         &mut self,
         old: &mut Self,
@@ -641,7 +650,7 @@ impl TrackMidi {
         }
     }
 
-    fn leaf_at(&self, index: usize) -> Option<(&MidiChain, usize)> {
+    pub(crate) fn leaf_at(&self, index: usize) -> Option<(&MidiChain, usize)> {
         self.stages.iter().find_map(|stage| {
             if let MidiStage::Leaf(first, chain) = stage {
                 let offset = index.checked_sub(*first)?;
@@ -853,11 +862,7 @@ impl TrackMidi {
                         return;
                     }
                 }
-                MidiStage::Custom(slot, custom) if device == *slot && child.is_none() => {
-                    custom.set_parameter(parameter as u32, value);
-                    return;
-                }
-                MidiStage::Rack(slot, _) if device == *slot => {
+                MidiStage::Custom(slot, _) | MidiStage::Rack(slot, _) if device == *slot => {
                     stage.set_automated(0, child, parameter, value);
                     return;
                 }
@@ -974,8 +979,9 @@ impl TrackMidi {
             let automation = match stage {
                 _ if matches!(sampling, Sampling::Stopped) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
-                MidiStage::Rack(slot, _) => std::slice::from_ref(&self.automation[*slot]),
-                MidiStage::Custom(..) => &[],
+                MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
+                    std::slice::from_ref(&self.automation[*slot])
+                }
             };
             let mut offset = 0;
             let mut note_limit = MAX_BLOCK_NOTES;
@@ -1064,6 +1070,7 @@ impl MidiStage {
         value: f32,
     ) {
         match (self, child) {
+            (Self::Custom(_, custom), None) => custom.set_parameter(parameter as u32, value),
             (Self::Leaf(_, chain), None) => {
                 chain.set_parameter(device, parameter, value);
             }

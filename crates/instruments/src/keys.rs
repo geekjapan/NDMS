@@ -3,6 +3,7 @@
 
 // Keys modal resonators and effects from Nota ea4778c2.
 
+pub mod authoring;
 mod effects;
 
 use std::f32::consts::PI;
@@ -494,7 +495,7 @@ impl Keys {
         Ok(Self {
             voices: (0..VOICES).map(|_| Voice::default()).collect(),
             model: steps(params.model, 3.0),
-            voice_limit: [8, 16, 32, 64][steps(params.voices, 3.0)],
+            voice_limit: authoring::VOICE_COUNTS[steps(params.voices, 3.0)],
             sample_rate: sr,
             fx: Effects::new(&params, sr),
             params,
@@ -604,7 +605,7 @@ impl VoiceEngine for Keys {
         }
         match param.id {
             "model" => self.model = steps(value, 3.),
-            "voices" => self.voice_limit = [8, 16, 32, 64][steps(value, 3.)],
+            "voices" => self.voice_limit = authoring::VOICE_COUNTS[steps(value, 3.)],
             id => self.fx.set_control(id, &self.params),
         }
     }

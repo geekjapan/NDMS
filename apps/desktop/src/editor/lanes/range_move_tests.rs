@@ -124,7 +124,7 @@ impl Harness {
         let (output, commands) = self.pointer(end, false, Modifiers::SHIFT);
         assert!(commands.is_empty());
         assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == AMBER_WELL
+            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
                 && (mark.rect.left() - start.x).abs() < 0.1
                 && (mark.rect.right() - end.x).abs() < 0.1)
         }));
@@ -210,7 +210,9 @@ fn plot(output: &FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            Shape::Rect(rect) if rect.fill == WELL && rect.rect.height() > 100.0 => {
+            Shape::Rect(rect)
+                if rect.fill == crate::theme::color(WELL) && rect.rect.height() > 100.0 =>
+            {
                 Some(rect.rect.shrink2(vec2(6.0, 4.0)))
             }
             _ => None,
@@ -345,7 +347,7 @@ fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
     );
     assert!(commands.is_empty());
     assert!(!output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Rect(mark) if mark.fill == AMBER_WELL
+        matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
             && mark.rect.height() > 100.0)
     }));
 }
@@ -414,11 +416,10 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     .unwrap();
     let mut events = Vec::new();
     running.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::Controller {
+        if let MidiEventKind::ControlChange {
             controller: 64,
             value,
-            ..
-        } = event.kind
+        } = event.kind.with_wire_controller()
         {
             assert_eq!((event.track, event.channel), (0, 0));
             events.push((event.frame_offset, value));
@@ -427,12 +428,12 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     assert_eq!(
         events,
         [
-            (0, 0.25),
-            (16_368, 0.25),
-            (16_384, 1.0),
-            (49_152, 1.0),
-            (49_168, 0.25),
-            (65_536, 0.75),
+            (0, 32),
+            (16_368, 32),
+            (16_384, 127),
+            (49_152, 127),
+            (49_168, 32),
+            (65_536, 95),
         ]
     );
     harness.session.undo(harness.stamp()).unwrap();

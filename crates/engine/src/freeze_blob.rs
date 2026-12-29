@@ -66,6 +66,33 @@ impl FrozenState {
         Ok(Self(Arc::new(frozen.encoded().ok_or_else(invalid)?)))
     }
 
+    /// Keep the first playback clock across subsequent tempo edits.
+    pub fn retain_clock(
+        doc: &ProjectDocument,
+        index: usize,
+        reference: &str,
+        bpm: f64,
+        source: Option<&Mapping>,
+    ) -> Result<Option<Self>, RenderError> {
+        Frozen::read_state(doc, index, reference, |bytes| {
+            // Older prints without a rate stored only samples per beat.
+            let rate = Blob(bytes).f64()?.abs() * bpm / 60.;
+            let mut frozen = Frozen::decode_project(bytes, rate)?;
+            if frozen
+                .mapping
+                .as_ref()
+                .is_some_and(|m| m.playback.is_some())
+            {
+                return Some(None);
+            }
+            if !(1.0..=999.0).contains(&bpm) {
+                return None;
+            }
+            frozen.mapping = Some(frozen.retained_mapping(bpm, source));
+            Some(Some(Self(Arc::new(frozen.encoded()?))))
+        })
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
@@ -108,16 +135,28 @@ struct Point {
 impl Frozen {
     /// Read the checked, portable frozen state for an arrangement track.
     pub fn read_track(doc: &ProjectDocument, index: usize, rate: f64) -> Result<Self, RenderError> {
+        let reference = doc.manifest()["tracks"][index]["frozenState"]
+            .as_str()
+            .unwrap_or_default();
+        Self::read_state(doc, index, reference, |bytes| {
+            Self::decode_project(bytes, rate)
+        })
+    }
+
+    fn read_state<T>(
+        doc: &ProjectDocument,
+        index: usize,
+        reference: &str,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T, RenderError> {
         let invalid = |detail: &str| {
             RenderError::InvalidSetting(format!("Track {}.frozenState: {detail}", index + 1))
         };
-        let reference = doc.manifest()["tracks"][index]["frozenState"]
-            .as_str()
-            .filter(|path| path.replace('\\', "/").starts_with("plugin-states/"))
-            .ok_or_else(|| invalid("expected a plugin-states/ bundle reference"))?;
+        if !reference.replace('\\', "/").starts_with("plugin-states/") {
+            return Err(invalid("expected a plugin-states/ bundle reference"));
+        }
         let decode = |bytes: &[u8]| {
-            Self::decode_project(bytes, rate)
-                .ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
+            parse(bytes).ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
         };
         if let Some(bytes) = doc.staged_plugin_bytes(reference) {
             return decode(bytes);
@@ -159,11 +198,9 @@ impl Frozen {
         }))
     }
     pub fn routing_latency(&self, rate: f64) -> usize {
-        self.routing.as_ref().map_or(0, |routing| {
-            (f64::from(routing.latency) * rate / routing.rate)
-                .round()
-                .min(f64::from(i32::MAX)) as usize
-        })
+        self.routing
+            .as_ref()
+            .map_or(0, |routing| routing.at_rate(rate))
     }
 
     pub fn retained_mapping(&self, bpm: f64, source: Option<&Mapping>) -> Arc<Mapping> {
@@ -332,28 +369,66 @@ impl Frozen {
             |clock| clock.beat_at_seconds(origin + frames / capture_rate),
         );
         let length = (playback_clock.seconds_at(end_beat) * rate).ceil();
-        if !(1.0..=max_frames as f64).contains(&length) {
-            return Err(RenderError::InvalidSetting(
-                "frozen audio length is out of range".into(),
-            ));
-        }
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(length as usize)
-            .map_err(RenderError::OutputAllocation)?;
-        for frame in 0..length as u64 {
+        let output = map_frames(&self.audio.frames, length, max_frames, |frame| {
             let beat = playback_clock.frame_to_beat(frame, rate);
-            let source = source_clock.as_ref().map_or_else(
+            source_clock.as_ref().map_or_else(
                 || (beat - start) * self.samples_per_beat,
                 |clock| (clock.seconds_at(beat) - origin) * capture_rate,
-            );
-            output.push(interpolate(&self.audio.frames, source));
-        }
+            )
+        })?;
         Ok(Arc::new(Audio {
             sample_rate: rate,
             frames: output,
         }))
     }
+}
+
+/// Replay an unsaved print on its original timeline, with PCM and delay at the new rate.
+pub fn capture_at_rate(
+    audio: &Arc<Audio>,
+    latency: usize,
+    rate: u32,
+) -> Result<(Arc<Audio>, usize), RenderError> {
+    if rate == 0 || audio.sample_rate == 0 {
+        return Err(RenderError::InvalidSampleRate);
+    }
+    if rate == audio.sample_rate {
+        return Ok((Arc::clone(audio), latency));
+    }
+    let source = f64::from(audio.sample_rate);
+    let target = f64::from(rate);
+    let length = (audio.frames.len() as f64 * target / source).ceil();
+    let frames = map_frames(&audio.frames, length, MAX_FRAMES, |frame| {
+        frame as f64 * source / target
+    })?;
+    Ok((
+        Arc::new(Audio {
+            sample_rate: rate,
+            frames,
+        }),
+        Routing::new(latency, source).at_rate(target),
+    ))
+}
+
+fn map_frames(
+    frames: &[[f32; 2]],
+    length: f64,
+    max_frames: usize,
+    position: impl Fn(u64) -> f64,
+) -> Result<Vec<[f32; 2]>, RenderError> {
+    if !(1.0..=max_frames as f64).contains(&length) {
+        return Err(RenderError::InvalidSetting(
+            "frozen audio length is out of range".into(),
+        ));
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(length as usize)
+        .map_err(RenderError::OutputAllocation)?;
+    for frame in 0..length as u64 {
+        output.push(interpolate(frames, position(frame)));
+    }
+    Ok(output)
 }
 
 pub fn valid_rate(rate: f64) -> Option<f64> {
@@ -397,6 +472,12 @@ impl Mapping {
 }
 
 impl Routing {
+    fn at_rate(&self, rate: f64) -> usize {
+        (f64::from(self.latency) * rate / self.rate)
+            .round()
+            .min(f64::from(i32::MAX)) as usize
+    }
+
     pub fn new(latency: usize, rate: f64) -> Self {
         Self {
             latency: i32::try_from(latency).unwrap_or(i32::MAX),

@@ -34,7 +34,11 @@ fn call(
                     let stamp = app.workspace.as_ref().unwrap().session.stamp();
                     request.finish(Err(HostRequestError::Denied), stamp);
                 }
-                Decision::Apply(path) => app.apply_mcp_history(ctx, request, path),
+                Decision::Apply(path) => app.apply_mcp_history(
+                    ctx,
+                    request,
+                    path.map_or(Destination::Annotation, |p| Destination::Copy(p.to_owned())),
+                ),
                 Decision::None => panic!("unexpected request queued"),
             }
         }
@@ -136,6 +140,233 @@ fn assert_media(bundle: &Path, active: &str) {
         let wav = Audio::read(&file).unwrap();
         assert_eq!(wav.sample_rate, 48_000);
         assert_eq!(wav.frames, [[level, -level], [0.0, 0.0]]);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn confirm(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, button: &str) -> Value {
+    http_tests::call(app, ctx, tool, args, |app| {
+        if app.mcp.host.history.pending.is_some() {
+            http_tests::click_review(app, ctx, button);
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
+    use crate::Action;
+    let temp = tempfile::tempdir().unwrap();
+    let (root, first, second) = fixture(temp.path());
+    let ctx = Context::default();
+    let mut app = open(&ctx, &root);
+    app.update_save_location(false);
+    let original = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let edit = |app: &mut Desktop, bpm| {
+        app.dispatch(Action::Commands(vec![Command::SetTempo { bpm }]), &ctx)
+    };
+    edit(&mut app, 150.);
+    let changed = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    start(&mut app, &ctx, true, true);
+    http_tests::assert_declined(&confirm(
+        &mut app,
+        &ctx,
+        "save_version",
+        json!({}),
+        "Decline",
+    ));
+    assert_eq!(ProjectDocument::open(&root).unwrap().manifest(), &original);
+    assert!(app.dirty());
+    let saved = http_tests::result(&confirm(
+        &mut app,
+        &ctx,
+        "save_version",
+        json!({}),
+        "Save in this project",
+    ));
+    assert_eq!(saved["parent"], second);
+    assert_eq!(saved["changes"]["tempoTo"], 150.);
+    assert_eq!(app.path(), Some(root.as_path()));
+    assert_eq!(ProjectDocument::open(&root).unwrap().manifest(), &changed);
+    assert_media(&root, SAMPLE_B);
+    assert!(!app.dirty());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &original
+    );
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &changed
+    );
+    assert!(!app.dirty());
+    edit(&mut app, 166.);
+    start(&mut app, &ctx, true, true);
+    error_contains(
+        call(
+            &mut app,
+            &ctx,
+            "switch_version",
+            json!({"versionId":first}),
+            Decision::Apply(None),
+        ),
+        "unsaved changes",
+    );
+    let args = json!({"versionId":first, "discardUnsavedChanges":true});
+    http_tests::assert_declined(&confirm(
+        &mut app,
+        &ctx,
+        "switch_version",
+        args.clone(),
+        "Decline",
+    ));
+    assert!(app.dirty());
+    assert_eq!(ProjectDocument::open(&root).unwrap().manifest(), &changed);
+    let switched = http_tests::result(&confirm(
+        &mut app,
+        &ctx,
+        "switch_version",
+        args,
+        "Discard edits and switch here",
+    ));
+    assert_eq!(switched["id"], first);
+    assert_eq!(app.path(), Some(root.as_path()));
+    assert_media(&root, SAMPLE_A);
+    assert!(!app.dirty());
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo() && !session.can_redo());
+    assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.75);
+    edit(&mut app, 133.);
+    start(&mut app, &ctx, true, true);
+    let branch = http_tests::result(&confirm(
+        &mut app,
+        &ctx,
+        "save_version",
+        json!({"note":"  "}),
+        "Save in this project",
+    ));
+    assert_eq!(branch["parent"], first);
+    assert!(branch["note"].is_null());
+    let index = ndms_history::read_history(&root).unwrap();
+    assert_eq!(index.versions.len(), 4);
+    assert_eq!(index.versions[2].id, saved["id"]);
+    assert_eq!(index.head.as_deref(), branch["id"].as_str());
+    assert_media(&root, SAMPLE_A);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, _, second) = fixture(temp.path());
+    let ctx = Context::default();
+    let mut app = open(&ctx, &root);
+    app.update_save_location(false);
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetTempo { bpm: 155. }]),
+        &ctx,
+    );
+    let mut head = None;
+    for (note, expected) in [("  first  ", "first"), ("次のメモ", "first\n次のメモ")] {
+        start(&mut app, &ctx, true, true);
+        let saved = http_tests::result(&confirm(
+            &mut app,
+            &ctx,
+            "save_version",
+            json!({"note":note}),
+            "Save in this project",
+        ));
+        let index = ndms_history::read_history(&root).unwrap();
+        assert_eq!(app.path(), Some(root.as_path()));
+        assert_eq!(index.versions.len(), 3);
+        assert_eq!(saved["parent"], second);
+        assert_eq!(saved["note"], expected);
+        assert_eq!(index.versions[2].note.as_deref(), Some(expected));
+        assert_eq!(head.get_or_insert_with(|| index.head.clone()), &index.head);
+        assert_media(&root, SAMPLE_B);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, first, _) = fixture(temp.path());
+    let ctx = Context::default();
+    let mut app = open(&ctx, &root);
+    app.update_save_location(false);
+    app.settings.current.record_version_history = false;
+    start(&mut app, &ctx, true, true);
+    let list = http_tests::result(&call(
+        &mut app,
+        &ctx,
+        "list_versions",
+        json!({}),
+        Decision::None,
+    ));
+    assert_eq!(list["historyEnabled"], false);
+    assert!(!http_tests::publishes(&mut app, "save_version"));
+    assert!(http_tests::publishes(&mut app, "switch_version"));
+    app.settings.current.record_version_history = true;
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetTempo { bpm: 153. }]),
+        &ctx,
+    );
+    let manifest = fs::read(root.join("project.json")).unwrap();
+    let index = ndms_history::read_history(&root).unwrap();
+    let concurrent = root.join("other-file");
+    fs::write(&concurrent, b"external edit").unwrap();
+    for (tool, args, button) in [
+        ("save_version", json!({}), "Save in this project"),
+        (
+            "switch_version",
+            json!({"versionId":first, "discardUnsavedChanges":true}),
+            "Discard edits and switch here",
+        ),
+    ] {
+        error_contains(
+            confirm(&mut app, &ctx, tool, args, button),
+            "could not complete",
+        );
+        assert_eq!(fs::read(&concurrent).unwrap(), b"external edit");
+        assert_eq!(fs::read(root.join("project.json")).unwrap(), manifest);
+        assert_eq!(ndms_history::read_history(&root).unwrap(), index);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["transport"]["bpm"],
+            153.
+        );
+        assert!(app.dirty());
+        assert_media(&root, SAMPLE_B);
     }
 }
 

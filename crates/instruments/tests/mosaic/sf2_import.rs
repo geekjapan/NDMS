@@ -4,6 +4,7 @@ use std::io::Cursor;
 
 use ndms_instruments::soundfont::{
     Sf2ImportError, Sf2PresetSelector, import_sf2_tsv, inspect_sf2, prepare_mosaic_soundfont,
+    soundfont_presets,
 };
 
 use super::super::{Instrument, REGISTRATIONS, json, state};
@@ -117,6 +118,22 @@ fn synthetic_font(major: u8) -> Vec<u8> {
     form.extend(list(b"sdta", data));
     form.extend(list(b"pdta", hydra));
     chunk(b"RIFF", form)
+}
+
+#[test]
+fn f1273_presets_keep_duplicate_addresses_and_file_indices() {
+    let presets = soundfont_presets(Cursor::new(synthetic_font(2))).unwrap();
+    assert_eq!(
+        presets
+            .iter()
+            .map(|p| (p.index, p.label()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "000:005 First".into()),
+            (2, "000:005 Dupé".into()),
+            (0, "128:000 High".into()),
+        ]
+    );
 }
 
 #[test]

@@ -29,6 +29,36 @@ pub fn bounce_range(
     )
 }
 
+/// Paste Bounced Audio seeks to the selection and chases held notes on a fresh graph.
+/// The returned PCM includes the chain's delay and stops at the selected end.
+pub fn bounce_range_with_progress<R: FreezeRenderer>(
+    doc: &ProjectDocument,
+    track: usize,
+    range: Range<u64>,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Audio, ExportError> {
+    let start = range.start;
+    let options = capture_options(doc, track, range, sample_rate, cancel)?;
+    let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
+    render.renderer.prepare_freeze(track)?;
+    if start != 0 {
+        render.renderer.seek_capture(start)?;
+    }
+    if render.renderer.position() != start {
+        return Err(ExportError::Invalid(
+            "could not seek to the bounce selection",
+        ));
+    }
+    capture(
+        render,
+        |done, end| progress(done.saturating_sub(start), end - start),
+        |renderer, output, tap| renderer.freeze_block(output, track, tap),
+    )
+}
+
 /// An uncommitted frozen playback snapshot. The original document remains editable.
 #[derive(Debug)]
 pub struct FrozenTrack {
@@ -45,10 +75,12 @@ impl FrozenTrack {
 
     /// Replays the captured samples through the original fader, pan and routing.
     pub fn prepare(&self, sample_rate: u32) -> Result<Renderer, RenderError> {
+        let (audio, latency) =
+            ndms_engine::freeze_blob::capture_at_rate(&self.audio, self.latency, sample_rate)?;
         Renderer::prepare_frozen_tracks_with_latency(
             &self.original,
             sample_rate,
-            [(self.track, Arc::clone(&self.audio), self.latency)],
+            [(self.track, audio, latency)],
         )
     }
 
@@ -114,12 +146,9 @@ pub fn freeze_track_with_progress<R: FreezeRenderer>(
         ))?;
     let options = capture_options(doc, track, 0..end, sample_rate, cancel)?;
     let row = &doc.manifest()["tracks"][track];
-    if !row["frozenState"].is_null()
-        || row["instrument"]["builtinKind"].as_i64() == Some(19)
-        || row["instrument"]["kind"].as_i64() == Some(19)
-    {
+    if !row["frozenState"].is_null() {
         return Err(ExportError::Invalid(
-            "an external MIDI instrument or an already frozen track cannot be frozen",
+            "an already frozen track cannot be frozen",
         ));
     }
     let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
@@ -149,6 +178,11 @@ fn capture_options(
     if !matches!(track_value["type"].as_i64().unwrap_or(0), 0 | 1) {
         return Err(ExportError::Invalid(
             "capture requires an audio or instrument track",
+        ));
+    }
+    if track_value["instrument"]["kind"] == 19 || track_value["instrument"]["builtinKind"] == 19 {
+        return Err(ExportError::Invalid(
+            "an external MIDI instrument cannot be captured",
         ));
     }
     if range.is_empty() {
@@ -188,6 +222,13 @@ fn capture<R: ExportRenderer>(
 
 /// A fresh offline graph with a pre-fader tap that ignores the track's mute/solo suppression.
 pub trait FreezeRenderer: ExportRenderer {
+    fn seek_capture(&mut self, _start: u64) -> Result<(), RenderError> {
+        Err(RenderError::Unsupported {
+            location: "Track capture".into(),
+            feature: "seeking to a bounce selection".into(),
+        })
+    }
+
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError>;
     fn freeze_block(
         &mut self,
@@ -198,6 +239,11 @@ pub trait FreezeRenderer: ExportRenderer {
 }
 
 impl FreezeRenderer for Renderer {
+    fn seek_capture(&mut self, start: u64) -> Result<(), RenderError> {
+        self.seek(start);
+        Ok(())
+    }
+
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
         self.prepare_track_capture(track)?;
         self.track_tap_latency(track)
@@ -219,6 +265,10 @@ impl FreezeRenderer for Renderer {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 impl FreezeRenderer for ndms_engine::HostedOfflineRenderer {
+    fn seek_capture(&mut self, start: u64) -> Result<(), RenderError> {
+        self.seek(start)
+    }
+
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
         self.prepare_track_capture(track)
     }

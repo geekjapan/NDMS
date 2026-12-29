@@ -371,7 +371,7 @@ fn mapping_document(looped: bool) -> (tempfile::TempDir, ProjectDocument) {
     .unwrap();
     let mut audio = json!({"name":"Fixed audio","sample":"samples/input.wav","startBeat":2,"lengthFrames":24000});
     if looped {
-        audio["loop"] = json!({"start":0,"end":2,"duration":4});
+        audio["loop"] = json!({"begin":0,"end":2,"duration":4});
     }
     std::fs::write(root.join("project.json"), json!({
         "formatVersion":39,
@@ -424,7 +424,7 @@ fn control_drag_previews_the_grid_and_midi_against_audio_and_commits_once() {
     near(rect(&preview, "Moving MIDI").left(), to.x);
     assert!(preview.shapes.iter().any(
         |shape| matches!(&shape.shape, Shape::LineSegment { points, stroke }
-        if stroke.color == mix(CANVAS, GRID, 0.80)
+        if stroke.color == role_color("GridBeat", Color32::PLACEHOLDER)
             && (points[0].x - to.x).abs() < 0.2 && points[1].y - points[0].y > ROW)
     ));
     assert_eq!(ui.session().stamp(), stamp);
@@ -491,7 +491,7 @@ fn control_drag_escape_preserves_the_manifest_and_keyboard_mapping_uses_focused_
 }
 
 #[test]
-fn looped_audio_refuses_control_drag_without_moving_the_grid() {
+fn control_drag_maps_looped_audio_on_the_original_source_clock() {
     let (_temp, doc) = mapping_document(true);
     let mut ui = Harness::new(doc);
     ui.frame(vec![], Modifiers::NONE);
@@ -507,25 +507,162 @@ fn looped_audio_refuses_control_drag_without_moving_the_grid() {
         ],
         Modifiers::CTRL,
     );
-    let refused = ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
-    let labels = &refused
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .unwrap()
-        .nodes;
-    assert!(labels.iter().any(|(_, node)| {
-        node.label()
-            .or(node.value())
-            .is_some_and(|label| label.contains("looped audio"))
-    }));
-    near(rect(&refused, "Moving MIDI").left(), from.x);
+    let preview = ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
+    near(rect(&preview, "Moving MIDI").left(), to.x);
+    near(rect(&preview, "Fixed audio").left(), from.x);
     ui.frame(
         vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
         Modifiers::CTRL,
     );
-    assert_eq!(ui.session().stamp(), stamp);
+    let audio = &ui.session().document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(audio["retainedTiming"]["startSeconds"], 1.);
+    assert_eq!(audio["retainedTiming"]["endSeconds"], 2.);
+    assert_eq!(audio["loop"]["duration"], 4);
+    assert_eq!(ui.session().stamp().revision, stamp.revision + 1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
     assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert!((ui.session().playback_tempo().unwrap().seconds_at(2.) - 1.25).abs() < 1e-6);
+}
+
+#[test]
+fn control_drag_resumes_the_held_tempo_lane_even_when_cancelled() {
+    for cancel in [true, false] {
+        let (_temp, doc) = mapping_document(false);
+        let mut ui = Harness::new(doc);
+        let session = &mut ui.app.workspace.as_mut().unwrap().session;
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+            .unwrap();
+        assert!(session.tempo_overridden());
+        let original = session.document().manifest().clone();
+        ui.frame(vec![], Modifiers::NONE);
+        let canvas = ui.canvas();
+        let from = position(&ui, canvas, 2.0, 110.0);
+        let to = from + vec2(24.0, 0.0);
+        ui.frame(
+            vec![
+                Event::PointerMoved(from),
+                pointer(from, PointerButton::Primary, true, Modifiers::CTRL),
+            ],
+            Modifiers::CTRL,
+        );
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
+        assert!(ui.session().tempo_automated());
+        assert_eq!(ui.session().document().manifest(), &original);
+        if cancel {
+            ui.frame(
+                vec![key(egui::Key::Escape, Modifiers::NONE)],
+                Modifiers::NONE,
+            );
+        }
+        ui.frame(
+            vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
+            Modifiers::CTRL,
+        );
+        assert!(ui.session().tempo_automated());
+        if !cancel {
+            assert!((ui.session().playback_tempo().unwrap().seconds_at(2.) - 1.25).abs() < 1e-6);
+            ui.app.dispatch(Action::Undo, &ui.ctx);
+        }
+        assert_eq!(ui.session().document().manifest(), &original);
+    }
+}
+
+#[test]
+fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
+    use ndms_midi::{MidiEventKind, MidiTimeline};
+
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":6},
+        "midiClips":[{"startBeat":0,"lengthBeats":320,"notes":[]}]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.app.mcp.port = 0;
+    ui.app.mcp.toolsets = "arrangement".into();
+    ui.app.dispatch(Action::StartMcp, &ui.ctx);
+    let track = ui.session().track_id(0).unwrap();
+    let mut call = |name, args| {
+        let reply = crate::mcp_host::test_call(&mut ui.app, &ui.ctx, name, args, |_| {});
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    };
+    let notes = (4..304)
+        .map(|beat| json!({"pitch":60,"start":beat,"length":0.125,"velocity":0.5}))
+        .collect::<Vec<_>>();
+    call(
+        "set_clip_notes",
+        json!({"trackId":track,"clipIndex":0,"notes":notes}),
+    );
+    let mut cc = (4..304)
+        .map(|beat| json!({"beat":beat,"value":0}))
+        .collect::<Vec<_>>();
+    cc.push(json!({"beat":4,"value":1}));
+    call(
+        "set_clip_controller",
+        json!({"trackId":track,"clipIndex":0,"ctl":"mod","points":cc}),
+    );
+    let mut points = (3..303)
+        .map(|beat| json!({"beat":beat,"value":150,"curve":0}))
+        .collect::<Vec<_>>();
+    points.extend([
+        json!({"beat":2,"value":120,"curve":0}),
+        json!({"beat":0,"value":120,"curve":0}),
+        json!({"beat":2,"value":150,"curve":0}),
+    ]);
+    call(
+        "set_automation_points",
+        json!({"trackId":0,"laneIndex":0,"points":points}),
+    );
+    ui.app.stop_mcp();
+    assert_eq!(ui.tempo_points().len(), 303);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let incoming = position(&ui, canvas, 2., 120.);
+    let outgoing = position(&ui, canvas, 2., 150.);
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    assert!(frame.shapes.iter().any(|s| matches!(
+        &s.shape,
+        Shape::LineSegment { points, .. }
+            if points[0].distance(incoming) < 1. && points[1].distance(outgoing) < 1.
+    )));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(ui.tempo_points().is_empty());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("MCP.nota");
+    ndms_storage::save_as(ui.session().document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    for doc in [ui.session().document(), &reopened] {
+        let tempo = TempoMap::from_manifest(doc.manifest()).unwrap();
+        assert_eq!(tempo.bpm_before(2.), 120.);
+        assert_eq!(tempo.bpm_at(2.), 150.);
+        assert_eq!(
+            doc.manifest()["master"]["automation"][0]["points"]
+                .as_array()
+                .unwrap()
+                .len(),
+            303
+        );
+        let timeline = MidiTimeline::prepare(doc, &tempo, 48000).unwrap();
+        let mut starts = vec![];
+        let mut wheel = vec![];
+        timeline.arrangement_events(0, 48000 * 130, |event| {
+            match event.kind.with_wire_controller() {
+                MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value,
+                } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
+                _ => {}
+            }
+        });
+        // Two beats at 120 BPM, then two at 150 BPM, put beat four at 1.8 s.
+        assert_eq!(starts.len(), 300);
+        assert_eq!(starts[0], 86400);
+        assert_eq!(wheel, [(86400, 127)]);
+    }
 }
 
 mod automation;

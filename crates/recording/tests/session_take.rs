@@ -255,11 +255,9 @@ fn f0996_session_slot_records_track_controllers_in_the_same_undo_step() {
     }));
     for controller in [1, 11, 64, 74] {
         assert!(
-            output.iter().any(|event| matches!(
-                event.kind,
-                MidiEventKind::Controller { controller: played, value: 1.0, .. }
-                    if played == controller
-            )),
+            output
+                .iter()
+                .any(|event| event.kind.with_wire_controller() == cc(controller, 127)),
             "CC {controller}"
         );
     }
