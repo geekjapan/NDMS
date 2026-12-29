@@ -2205,6 +2205,8 @@ impl Page {
 }
 
 pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    use theme::{RadiusStep, color, radius, role_color};
+
     let track = egui::Id::new("settings-switch-track");
     let mut row = egui::AtomLayout::new((egui::Atom::custom(track, [28.0, 16.0]), label))
         .gap(10.0)
@@ -2230,20 +2232,23 @@ pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> 
     let visuals = style.interact(&row.response);
     let palette = ui.visuals();
     row.fallback_text_color = visuals.text_color();
-    let track_fill = if *on {
-        palette.weak_text_color()
-    } else {
-        palette.extreme_bg_color
+    let track_fill = match (*on, ui.is_enabled()) {
+        (true, true) => role_color("TextSecondary", color(theme::MUTED)),
+        (true, false) => role_color("TextDisabled", color(theme::SUBTLE)),
+        (false, _) => role_color("WellTrack", palette.extreme_bg_color),
     };
     let knob_fill = if *on {
-        palette.panel_fill
+        role_color("SurfaceDeep", palette.panel_fill)
     } else {
-        palette.weak_text_color()
+        color(theme::SUBTLE)
     };
     let outline = if row.response.has_focus() {
         palette.selection.stroke
+    } else if *on {
+        egui::Stroke::NONE
     } else {
-        visuals.bg_stroke
+        let opacity = if palette.dark_mode { 128 } else { 38 };
+        egui::Stroke::new(1., egui::Color32::from_black_alpha(opacity))
     };
     let row = row.paint(ui);
     if let Some(track) = row.rect(track) {
@@ -2256,11 +2261,17 @@ pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> 
             egui::pos2(knob_x, track.center().y),
             egui::Vec2::splat(12.0),
         );
+        ui.painter().rect(
+            track,
+            radius(RadiusStep::Switch, 3),
+            track_fill,
+            outline,
+            egui::StrokeKind::Inside,
+        );
         ui.painter()
-            .rect(track, 3, track_fill, outline, egui::StrokeKind::Inside);
-        ui.painter().rect_filled(knob, 2, knob_fill);
+            .rect_filled(knob, radius(RadiusStep::Fine, 2), knob_fill);
     }
-    row.response
+    row.response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn settings_page_button(

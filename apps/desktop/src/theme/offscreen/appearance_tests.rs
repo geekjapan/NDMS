@@ -737,3 +737,35 @@ fn f1916_installed_fonts_change_the_offscreen_png_independently() {
     assert!(both != body, "numeric readouts kept the default face");
     assert!(both != values, "body labels kept the default face");
 }
+
+#[test]
+fn f1984_settings_switch_uses_the_skin_for_both_positions() {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut draft = theme::templates().studio.data().clone();
+    draft["id"] = json!("switch-preview");
+    draft["formatVersion"] = json!(3);
+    draft["colors"]["TextSecondary"] = json!("#BADACE");
+    draft["colors"]["SurfaceDeep"] = json!("#123456");
+    draft["colors"]["WellTrack"] = json!("#252627");
+    draft["colors"]["TextTertiary"] = json!("#D0D1D2");
+    draft["radius"]["steps"]["switch"] = json!(6);
+    draft["radius"]["steps"]["fine"] = json!(4);
+    let draft = ndms_mcp::theme_template(draft).unwrap();
+    let _skin = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, true).unwrap();
+    for (mut on, track, knob) in [
+        (false, [0x25, 0x26, 0x27], [0xd0, 0xd1, 0xd2]),
+        (true, [0xba, 0xda, 0xce], [0x12, 0x34, 0x56]),
+    ] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::settings::settings_switch(ui, &mut on, "Edited only");
+            });
+        });
+        for (size, [r, g, b], radius) in [(vec2(28., 16.), track, 6), (vec2(12., 12.), knob, 4)] {
+            assert!(painted(&output, |s| matches!(s, Shape::Rect(rect)
+                if rect.rect.size() == size && rect.fill == Color32::from_rgb(r,g,b)
+                && rect.corner_radius == egui::CornerRadius::same(radius))));
+        }
+    }
+}
