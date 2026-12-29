@@ -82,7 +82,9 @@ fn main() -> eframe::Result {
     let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
     let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
     let safe_graphics = cli_safe_graphics
-        || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1");
+        || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
+        || std::env::var("NOTA_SAFE_GRAPHICS")
+            .is_ok_and(|value| !value.is_empty() && value.trim() != "0");
     let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
     #[cfg(target_os = "linux")]
     let graphics = settings::graphics::mesa::prepare(graphics);
