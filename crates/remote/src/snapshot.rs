@@ -221,10 +221,18 @@ impl Catalog {
         &self,
         current: Option<TrackId>,
         follow: Option<TrackId>,
+        macros: bool,
     ) -> Option<TrackId> {
+        let selectable = |&id: &TrackId| {
+            if macros {
+                self.macro_track(id)
+            } else {
+                self.playable(id)
+            }
+        };
         follow
-            .filter(|&id| self.playable(id))
-            .or_else(|| current.filter(|&id| self.playable(id)))
+            .filter(selectable)
+            .or_else(|| current.filter(selectable))
             .or_else(|| {
                 self.tracks
                     .iter()
@@ -243,17 +251,25 @@ impl Catalog {
         matches!(track.kind, "inst" | "drum" | "audio")
     }
 
-    pub(crate) fn step_track(&self, track: Option<TrackId>, direction: i32) -> Option<TrackId> {
-        let tracks: Vec<_> = self
+    pub(crate) fn macro_track(&self, id: TrackId) -> bool {
+        self.tracks
+            .iter()
+            .any(|row| row.id == id && row.kind != "return")
+    }
+
+    pub(crate) fn step_track(&self, track: TrackId, direction: i32) -> Option<TrackId> {
+        if direction == 0 {
+            return None;
+        }
+        let current = self
             .tracks
             .iter()
-            .filter(|track| Self::plays(track))
-            .collect();
-        let current = tracks.iter().position(|entry| Some(entry.id) == track)?;
-        tracks
-            .get(current.saturating_add_signed(direction.signum() as isize))
-            .map(|entry| entry.id)
-            .or(track)
+            .position(|row| row.id == track && row.kind != "return")?;
+        let next = current.checked_add_signed(direction.signum() as isize)?;
+        self.tracks
+            .get(next)
+            .filter(|row| row.kind != "return")
+            .map(|row| row.id)
     }
 }
 

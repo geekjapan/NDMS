@@ -142,6 +142,18 @@ pub enum HostAction {
         device: Option<usize>,
         page: Option<usize>,
     },
+    SelectTrack {
+        track: TrackId,
+    },
+    FocusDevice {
+        track: TrackId,
+        device: DeviceId,
+    },
+    SetDevicePage {
+        track: TrackId,
+        device: DeviceId,
+        page: usize,
+    },
     Navigate {
         track: TrackId,
         direction: i32,
@@ -1118,6 +1130,7 @@ impl Core {
                     .follow
                     .then_some(self.selected_track)
                     .flatten(),
+                peer.selection.screen == "Macros",
             );
             let clear_pedals = closed
                 || project_changed
@@ -1231,7 +1244,10 @@ impl Core {
             events.retain(|event| {
                 !matches!(
                     event.action,
-                    HostAction::Scene { .. }
+                    HostAction::SelectTrack { .. }
+                        | HostAction::FocusDevice { .. }
+                        | HostAction::SetDevicePage { .. }
+                        | HostAction::Scene { .. }
                         | HostAction::Launch { .. }
                         | HostAction::StopSlot { .. }
                         | HostAction::StopAll
@@ -1318,6 +1334,15 @@ impl Core {
         use Action as A;
         let track = peer.selection.track;
         let generation = self.generation;
+        // A new controller focus sampled on this tick supersedes the phone's old screen.
+        if peer.selection.follow_controller
+            && matches!(action, A::Nav { .. } | A::Mac { .. })
+            && let Some(focus) = self.macro_focus(session.stamp())
+            && Some(focus) != peer.followed_focus
+        {
+            peer.control_gesture = None;
+            return None;
+        }
         match action {
             A::Track { id } if self.catalog.playable(id) => {
                 if track != Some(id) {
@@ -1330,9 +1355,11 @@ impl Core {
             }
             A::Follow { on } => {
                 peer.selection.follow = on;
-                peer.selection.track = self
-                    .catalog
-                    .choose_track(track, on.then_some(self.selected_track).flatten());
+                peer.selection.track = self.catalog.choose_track(
+                    track,
+                    on.then_some(self.selected_track).flatten(),
+                    peer.selection.screen == "Macros",
+                );
                 if peer.selection.track != track {
                     peer.articulations.revoke();
                     peer.control_gesture = None;
@@ -1397,7 +1424,7 @@ impl Core {
                 }),
             A::Name { s } => self.pairing.rename(&device.id, &s),
             A::On { p, v } if p <= 127 => {
-                let track = track?;
+                let track = track.filter(|&id| self.catalog.playable(id))?;
                 if peer.held.len() >= MAX_HELD || peer.held.contains_key(&p) {
                     return None;
                 }
@@ -1434,6 +1461,7 @@ impl Core {
                 cc,
                 value,
             } if Some(id) == track
+                && self.catalog.playable(id)
                 && (1..=16).contains(&channel)
                 && value <= 127
                 && !matches!(cc, 6 | 38 | 96..=101 | 120..=255) =>
@@ -1692,32 +1720,29 @@ impl Core {
                     });
                 }
             }
-            A::Nav { s, i }
-                if matches!(
-                    s.as_str(),
-                    "track" | "device" | "page" | "deviceAt" | "pageAt"
-                ) && (-1..=127).contains(&i) =>
+            A::Nav {
+                s,
+                i,
+                id,
+                di,
+                pg,
+                rev,
+            } if matches!(
+                s.as_str(),
+                "track" | "device" | "page" | "deviceAt" | "pageAt"
+            ) && (-1..=127).contains(&i) =>
             {
-                if self.controls.stamp.is_some() {
-                    if self.controls.stamp != Some(session.stamp())
-                        || peer.selection.screen != "Macros"
-                    {
+                if peer.selection.screen != "Macros"
+                    || id.is_some_and(|id| Some(id) != track)
+                    || rev.is_some_and(|rev| rev != session.stamp().revision)
+                {
+                    return None;
+                }
+                if let Some(stamp) = self.controls.stamp {
+                    if stamp != session.stamp() {
                         return None;
                     }
-                    if s == "track" {
-                        peer.selection.track = self.catalog.step_track(track, i);
-                        peer.selection.follow = false;
-                        peer.control_cursor = controls::Cursor::default();
-                    } else if let Some(surface) = self.controls.on_track(track) {
-                        peer.control_cursor = peer.control_cursor.choose(
-                            surface,
-                            &s,
-                            i,
-                            peer.selection.macro_pages != 0,
-                        );
-                    }
-                    peer.control_gesture = None;
-                    return None;
+                    return self.navigate(peer, session, &s, i, (di, pg));
                 }
                 return Some(HostAction::Navigate {
                     track: track?,

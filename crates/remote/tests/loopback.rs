@@ -1177,6 +1177,10 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(filter_params(&session), &json!([0.35, 0.6]));
     session.undo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.6]));
+    session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 
     present_controls(&hub, &session);
