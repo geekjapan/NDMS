@@ -821,7 +821,7 @@ impl Desktop {
             self.finish_open_project(project, ctx);
         } else {
             self.replace(project_template::new(), ctx);
-            self.show_welcome = true;
+            self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
         #[cfg(all(target_os = "linux", not(test)))]
         self.playback.probe_startup_output(ctx);
@@ -1011,6 +1011,7 @@ impl Desktop {
             self.modal = None;
         }
         self.show_welcome = false;
+        self.recent.cancel_opening();
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
@@ -3251,6 +3252,7 @@ impl Desktop {
         }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
+            Action::DismissWelcome if self.recent.opening().is_some() => {}
             Action::DismissWelcome => {
                 self.show_welcome = false;
                 ctx.request_repaint();

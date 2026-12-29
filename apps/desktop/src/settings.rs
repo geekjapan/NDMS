@@ -2121,6 +2121,9 @@ impl Language {
                 "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
             }
             "Recent projects" => "最近のプロジェクト",
+            "Show on startup" => "起動時に表示",
+            "Show the start screen on startup" => "起動時に開始画面を表示",
+            "Opening…" => "開いています…",
             "No recent projects" => "最近のプロジェクトはありません",
             "Project format" => "プロジェクト形式",
             "Arrangement clips" => "アレンジのクリップ",
@@ -2608,6 +2611,7 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) show_graphics_fps: bool,
     // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
@@ -2685,6 +2689,7 @@ impl Default for Preferences {
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
+            show_welcome_on_startup: true,
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
@@ -3539,6 +3544,11 @@ impl Page {
                     ui,
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
+                );
+                settings_switch(
+                    ui,
+                    &mut draft.show_welcome_on_startup,
+                    tr("Show the start screen on startup"),
                 );
                 settings_switch(
                     ui,
