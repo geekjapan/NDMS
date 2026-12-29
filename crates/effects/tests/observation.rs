@@ -567,6 +567,63 @@ fn level_response_and_scales_follow_pinned_native_measurements() {
 }
 
 #[test]
+fn ceiling_character_and_release_follow_native_reduction_and_delta_reconstructs_dry() {
+    // Nota ea4778c2, Ceiling::scopeRead after 94 loud blocks and 9 quieter ones.
+    for (character, reduction, release, peak) in [
+        (0., [5.51914, 7.710503], [120., 600.], -6.),
+        (1., [4.125401, 7.405519], [78., 390.], -6.),
+        (2., [7.187251, 8.060335], [312., 1560.], -7.169251),
+    ] {
+        for automatic in 0..2 {
+            let make = |delta| {
+                fx(
+                    14,
+                    &[
+                        (0, -6.),
+                        (3, automatic as f32),
+                        (4, character),
+                        (7, 1.),
+                        (8, delta),
+                    ],
+                    None,
+                )
+            };
+            let run = |effect: &mut Effect| {
+                render(effect, 94, 1000., 1.25, 0);
+                render(effect, 9, 1000., 0.25, 94 * 256)
+            };
+            let mut limiter = make(0.);
+            let observer = limiter.enable_observation().unwrap();
+            let limited = run(&mut limiter);
+            let mut scope = [0.; 40];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            for (index, expected) in [
+                (2, reduction[automatic]),
+                (9, 8.278557),
+                (10, peak),
+                (16, release[automatic]),
+                (22, 144.),
+            ] {
+                assert!(
+                    (scope[index] - expected).abs() < 0.01,
+                    "character {character}, auto {automatic}, slot {index}: {} vs {expected}",
+                    scope[index]
+                );
+            }
+            let delta = run(&mut make(1.));
+            for (i, (wet, difference)) in limited.iter().zip(delta).enumerate() {
+                let dry_at = 102 * 256 + i - limiter.latency_frames();
+                let dry =
+                    (dry_at as f32 * std::f32::consts::TAU * 1000. / RATE as f32).sin() * 0.25;
+                for channel in 0..2 {
+                    assert!((wet[channel] + difference[channel] - dry).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ceiling_loudness_reset_restarts_the_window_but_peak_reset_preserves_it() {
     let mut effect = fx(14, &[(10, -23.0)], None);
     let observer = effect.enable_observation().unwrap();
