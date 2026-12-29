@@ -512,6 +512,8 @@ pub struct ScriptDeviceParameters {
     identity: Value,
     parameters: Vec<Value>,
     profiled: bool,
+    /// The setters in units. A snapshot has no meters, so its state stays raw.
+    units: Option<&'static profiles::Profile>,
 }
 
 impl ScriptDeviceParameters {
@@ -532,18 +534,32 @@ impl ScriptDeviceParameters {
         if profiled {
             eq3::identify(&mut identity);
         }
+        let units = profiles::find(kind, code);
+        if let Some(profile) = units {
+            profile.identify(&mut identity);
+        }
         Ok(Self {
             identity,
             parameters,
             profiled,
+            units,
         })
     }
 
     pub fn describe(self, offset: usize, limit: usize) -> Result<Value, String> {
         let count = self.parameters.len();
         let parameters = page_parameters(self.parameters, offset, limit)?;
+        let profile = match self.units {
+            Some(profile) => {
+                let mut profile = profile.describe();
+                profile["parts"] = json!([]);
+                profile["readouts"] = json!([]);
+                profile
+            }
+            None => json!(self.profiled.then(eq3::profile)),
+        };
         Ok(json!({
-            "identity":self.identity,"profile":self.profiled.then(eq3::profile),"parameterCount":count,
+            "identity":self.identity,"profile":profile,"parameterCount":count,
             "parameters":parameters,"skill":null,"notes":["Raw built-in parameters"]
         }))
     }
@@ -566,6 +582,14 @@ impl ScriptDeviceParameters {
     }
 
     pub fn parse(&self, values: &Value, raw: &Value) -> Result<Vec<(usize, f64)>, String> {
+        if let Some(profile) = self.units.filter(|_| !values.is_null()) {
+            let name = self.identity["name"].as_str().unwrap_or_default();
+            return profile.parameter_changes(
+                name,
+                &self.parameters,
+                &json!({"values":values,"raw":raw}),
+            );
+        }
         parameter_changes(self.profiled, &self.parameters, values, raw)
     }
 }

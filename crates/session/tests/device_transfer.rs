@@ -1448,9 +1448,9 @@ fn routed_rack() -> Value {
 }
 
 #[test]
-fn f1600_replacing_a_rack_takes_only_the_links_of_its_children_along() {
-    // Nota checks nothing here (EngineDevices.cpp:768-800). The links on the instrument keep
-    // driving the next one, and those into the old chains go quiet.
+fn f1600_replacing_a_rack_takes_only_the_routes_of_its_children_along() {
+    // Nota checks nothing here and keeps every lane (EngineDevices.cpp:785-797). The links on
+    // the instrument keep driving the next one, and those into the old chains go quiet.
     for kind in [0, 3] {
         let mut session = fixture(routed_rack(), json!({}));
         let track = session.track_id(0).unwrap();
@@ -1466,7 +1466,7 @@ fn f1600_replacing_a_rack_takes_only_the_links_of_its_children_along() {
         let after = session.document().manifest();
         let (old, new) = (&before["tracks"], &after["tracks"]);
         assert_eq!(new[0]["instrument"]["kind"], kind);
-        assert_eq!(new[0]["automation"], json!([old[0]["automation"][1]]));
+        assert_eq!(new[0]["automation"], old[0]["automation"]);
         assert_eq!(new[0]["nestedSidechains"], json!([]));
         assert_eq!(new[0]["nestedCcRoutes"], json!([]));
         assert_eq!(new[0]["midiEffects"][0]["ccDestDevice"], -2);

@@ -364,3 +364,42 @@ fn eq3_invalid_named_or_raw_arguments_reject_the_script_run() {
         assert!(!session.can_undo());
     }
 }
+
+/// DeviceInterfaceTools.cs:111-154 takes the same values from a script as from a client.
+#[test]
+fn f2211_scripts_set_devices_in_units_as_one_edit() {
+    let host = host();
+    let mut session = session(json!([{"type":0,"devices":[
+        {"builtinKind":18},{"builtinKind":23},{"builtinKind":4}
+    ]}]));
+    let original = session.document().manifest().clone();
+    let source = r#"
+        tool({can: 'change', run() {
+            const track = nota.get_overview().tracks[0].id;
+            const device = index => ({track, chain: 'audio', index});
+            const level = nota.describe_device({device: device(0), limit: 1});
+            nota.set_device_params({device: device(0), values: {targetLufs: -18, scale: 'integrated'}});
+            nota.set_device_params({device: device(1), values: {division: '1/4', sync: false},
+                                    raw: [{index: 2, value: 0.25}]});
+            return [level.profile.slug, level.profile.values.some(({name}) => name === 'targetLufs'),
+                    nota.describe_device({device: device(2)}).profile.values.length];
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!(["nota-level", true, 0]));
+    let params = |index: usize| {
+        session.document().manifest()["tracks"][0]["devices"][index]["params"].clone()
+    };
+    // DeviceTools.cs:922-968 and 1079-1108
+    assert_eq!([&params(0)[0], &params(0)[1]], [0.5, 1.]);
+    assert_eq!(
+        [&params(1)[2], &params(1)[6], &params(1)[7]],
+        [0.25, 1., 0.5]
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+}

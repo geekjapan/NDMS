@@ -72,7 +72,7 @@ impl Profile {
     }
 }
 
-static PROFILES: [Profile; 18] = [
+static PROFILES: [Profile; 17] = [
     Profile::read(
         1,
         "nota-compressor",
@@ -146,15 +146,6 @@ static PROFILES: [Profile; 18] = [
         dynamics::CEILING,
         dynamics::CEILING_SCOPE,
     ),
-    Profile::read(
-        17,
-        "nota-forge",
-        guides::FORGE,
-        color::FORGE,
-        color::FORGE_SCOPE,
-    )
-    .set(color::FORGE_SET)
-    .part(color::FORGE_STAGE),
     Profile::read(LEVEL, "nota-level", guides::LEVEL, dynamics::LEVEL, 21).set(dynamics::LEVEL_SET),
     Profile::read(
         19,
@@ -429,7 +420,7 @@ fn idle_observer(effect: &mut Effect, document: &ProjectDocument) -> Option<Effe
         &mut [[0.; 2]; 128],
         ProcessContext {
             start_frame: 0,
-            beat: f64::NAN,
+            beat: 0.,
             bpm: number("bpm", 120.),
             playing: false,
             beats_per_bar: number("timeSigNumerator", 4.) * 4. / number("timeSigDenominator", 4.),

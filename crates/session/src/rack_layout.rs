@@ -126,9 +126,9 @@ pub fn shared_label(manifest: &serde_json::Value, name: &str, trigger: i32) -> O
 
 /// Pads count from the first one, so that two pads read apart.
 pub fn sample_label(trigger: i32) -> String {
-    let first = i32::from(DRUM_BASE);
-    let ordinal = if (first..first + 64).contains(&trigger) {
-        trigger - first + 1
+    const FIRST_PAD: i32 = 36;
+    let ordinal = if (FIRST_PAD..128).contains(&trigger) {
+        trigger - FIRST_PAD + 1
     } else {
         1
     };

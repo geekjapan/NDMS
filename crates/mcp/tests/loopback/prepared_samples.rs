@@ -385,7 +385,7 @@ fn f1621_a_pad_named_after_a_local_file_reads_as_a_numbered_sample() {
         .unwrap();
     session.commit_preview(edit).unwrap();
     let mut server =
-        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices,instruments").unwrap()).unwrap();
     let names = owner(&mut server, &mut session, move |client| {
         let rack = client.tool("get_rack", json!({"trackId":track}), None);
         let sources = client.tool("list_sidechain_sources", json!({}), None);
@@ -412,7 +412,7 @@ fn f1621_a_pad_named_after_a_local_file_reads_as_a_numbered_sample() {
         )
         .unwrap();
     let mut server =
-        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices,instruments").unwrap()).unwrap();
     let rack = owner(&mut server, &mut session, move |client| {
         result(&client.tool("get_rack", json!({"trackId":track}), None))
     });

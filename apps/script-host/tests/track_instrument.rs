@@ -415,10 +415,7 @@ fn f1600_a_rack_goes_with_the_links_of_its_children() {
     assert_eq!(result.result, json!({"freed":1,"lanes":1}));
     let after = &session.document().manifest()["tracks"];
     assert_eq!(after[1]["nestedSidechains"], json!([]));
-    assert_eq!(
-        after[1]["automation"],
-        json!([before["tracks"][1]["automation"][1]])
-    );
+    assert_eq!(after[1]["automation"], before["tracks"][1]["automation"]);
     assert_eq!(after[2]["nestedCcRoutes"], json!([]));
     assert_eq!(after[4]["cvLinks"], json!([]));
     session.undo(session.stamp()).unwrap();

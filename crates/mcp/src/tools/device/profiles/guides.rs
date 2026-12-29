@@ -190,64 +190,6 @@ pub(super) const CEILING: &str = "\
     run_device_action id 0 to reset the peaks, 1 the loudness; get_device_state text [2] for \
     what each parameter value means.";
 
-pub(super) const FORGE: &str = "\
-    Read a Nota Forge (built-in effect kind 17 — multi-stage saturator): the routing (Serial \
-    1→2→3 / Parallel averaged / Mid/Side — stage 1 the Mid, 2 the Side, 3 the recombined M+S / \
-    Multiband — stage 1 < 180 Hz, 2 the mids, 3 > 2.4 kHz), Amount (dB into the stages), wet, \
-    output; each stage — on, type (Tube / Diode / Tape / Fuzz / Digital / Fold), its role, \
-    drive %, out dB, feedback %, bias %, tone dB, width % and the THD and harmonics 2..9 (dB \
-    against the fundamental) of a −6 dB sine through it alone; the same for the whole device \
-    (Flavor: clean / odd-heavy / even-heavy / mixed) with its transfer curve (output at 17 \
-    inputs from −1 to +1); the modulation (LFO → drive with its rate, env → tone) and its live \
-    values; the master Tone / Bias / Width offsets older projects carry; oversampling with the \
-    aliasing warning (Digital / Fold without it); in / out peak and RMS (dBFS, −120 while \
-    silent), latency and CPU. set_device_params / set_device_params part 'stage' change it in \
-    units; get_device_state text [2] explains each parameter value.";
-pub(super) const FORGE_SET: &str = "\
-    Play a Nota Forge's globals (built-in effect kind 17) in units — only the fields you pass \
-    change; each change is recorded like a hand edit (so it lands in automation while \
-    recording). routing \"Serial\" | \"Parallel\" | \"MidSide\" | \"Multiband\"; amountDb 0..30 \
-    into the stages; wetPercent 0..100; outputDb ±24; lfoDrivePercent 0..100 (the LFO sweeps \
-    every stage's drive by up to ±30 %); envTonePercent 0..100 (loud parts push the tone \
-    brighter); lfoSync with lfoDivision \"2/1\" \"1/1\" \"1/2\" \"1/4\" \"1/8\" \"1/16\" \
-    \"1/32\" \"1/64\", or lfoHz 0.05..20 (sets free run); oversampling 1, 2, 4 or 8; \
-    masterTonePercent / masterBiasPercent ±100 and masterWidthPercent 0..200 are the master \
-    offsets (0 / 0 / 100 = neutral; the per-stage ones are in set_device_params part 'stage'). \
-    Returns the device as read back.";
-pub(super) const FORGE_SET_VALUES: &[Spec] = &[
-    ("routing", "string", None),
-    ("amountDb", "number", None),
-    ("wetPercent", "number", None),
-    ("outputDb", "number", None),
-    ("lfoDrivePercent", "number", None),
-    ("envTonePercent", "number", None),
-    ("lfoSync", "boolean", None),
-    ("lfoDivision", "string", None),
-    ("lfoHz", "number", None),
-    ("oversampling", "integer", None),
-    ("masterTonePercent", "number", None),
-    ("masterBiasPercent", "number", None),
-    ("masterWidthPercent", "number", None),
-];
-pub(super) const FORGE_PART: &str = "\
-    Edit one Nota Forge stage (built-in effect kind 17) in units — only the fields you pass \
-    change; each change is recorded like a hand edit. stage 1..3; on; type \"Tube\" | \"Diode\" \
-    | \"Tape\" | \"Fuzz\" | \"Digital\" | \"Fold\"; drivePercent 0..100 (gain 1 … ×21, level \
-    made up); outDb ±12; feedbackPercent 0..100 (0..85 % of the output back in); biasPercent \
-    ±100 (asymmetry → even harmonics); toneDb ±12 (a tilt after the stage around 800 Hz); \
-    widthPercent 0..200 (the stage's stereo image; in Mid/Side stage 2's width scales the \
-    side). Returns the device as read back.";
-pub(super) const FORGE_PART_VALUES: &[Spec] = &[
-    ("on", "boolean", None),
-    ("type", "string", None),
-    ("drivePercent", "number", None),
-    ("outDb", "number", None),
-    ("feedbackPercent", "number", None),
-    ("biasPercent", "number", None),
-    ("toneDb", "number", None),
-    ("widthPercent", "number", None),
-];
-
 pub(super) const LEVEL: &str = "\
     Read a Nota Level (built-in effect kind 18 — loudness leveler): the mode (Auto rides the \
     gain to the target over the glide; Manual holds ManualGainDb), its state (waiting for \

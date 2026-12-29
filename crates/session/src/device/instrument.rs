@@ -45,7 +45,10 @@ pub(super) fn install_instrument(
     } else if was_rack {
         // Nota leaves these links on the retired chains (EngineDevices.cpp:796). Here they are
         // addressed by position and would drive the chains of the next rack.
-        clear_instrument_controls(manifest, source, false);
+        clear_rack_child_routes(manifest, source, false);
+        if !instrument["state"].is_null() {
+            clear_lanes(manifest, source, false);
+        }
     }
     manifest["tracks"][source]["instrument"] = instrument;
     Ok(())
@@ -111,13 +114,24 @@ fn rack_cc_destination(row: &Value, host: &str, chain: &str) -> bool {
 
 /// Rack child links always go. `direct` also clears controls on the instrument itself.
 pub(super) fn clear_instrument_controls(manifest: &mut Value, source: usize, direct: bool) {
-    let track = &mut manifest["tracks"][source];
-    if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
+    clear_lanes(manifest, source, direct);
+    clear_rack_child_routes(manifest, source, direct);
+}
+
+fn clear_lanes(manifest: &mut Value, source: usize, direct: bool) {
+    if let Some(lanes) = manifest["tracks"][source]
+        .get_mut("automation")
+        .and_then(Value::as_array_mut)
+    {
         lanes.retain(|lane| {
             !super::automation_targets_instrument_slot(lane)
                 || !direct && lane["chain"].as_u64().is_none()
         });
     }
+}
+
+fn clear_rack_child_routes(manifest: &mut Value, source: usize, direct: bool) {
+    let track = &mut manifest["tracks"][source];
     if let Some(routes) = track
         .get_mut("nestedSidechains")
         .and_then(Value::as_array_mut)

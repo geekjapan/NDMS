@@ -24,8 +24,6 @@ pub(super) enum Law {
     },
     /// The option's position is the value: a parameter in its own steps.
     Named(usize, &'static [&'static str]),
-    /// The first name's position over the last one: a normalized parameter.
-    Spread(usize, &'static [&'static str]),
     /// A free rate in Hz: turns Sync off, then writes a log value from the low end over the ratio.
     Rate {
         index: usize,
@@ -117,11 +115,6 @@ impl Edit<'_> {
                 let found = position(names, text())
                     .ok_or_else(|| format!("{name} must be one of: {}", names.join(", ")))?;
                 self.set(index, found as f64);
-            }
-            Spread(index, names) => {
-                let found = position(names, text())
-                    .ok_or_else(|| format!("{name} must be one of {}", names.join(", ")))?;
-                self.set(index, found as f64 / (names.len() - 1) as f64);
             }
             Rate {
                 index,
