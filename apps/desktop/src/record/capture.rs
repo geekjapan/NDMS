@@ -717,8 +717,10 @@ impl Capture {
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
             if performance
-                || track["armed"].as_bool() != Some(true)
-                || slot.is_some_and(|plan| plan.track_index != index)
+                || match slot {
+                    Some(plan) => plan.track_index != index,
+                    None => track["armed"].as_bool() != Some(true),
+                }
             {
                 continue;
             }

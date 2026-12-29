@@ -412,8 +412,7 @@ impl Desktop {
         }
         if !self.recording.can_join_slot(track) {
             return Err(
-                "Choose an empty slot on another armed track while a Session slot is recording."
-                    .into(),
+                "Choose an empty slot on another track while a Session slot is recording.".into(),
             );
         }
         let plan = self.plan_slot_join(track, scene)?;
@@ -2079,7 +2078,8 @@ mod tests {
         app.start_slot_plan(stamp, first, None, None, Capture::synthetic_slot)
             .unwrap();
         assert!(!app.recording.can_join_slot(tracks[0]));
-        assert!(app.plan_slot_join(tracks[3], 0).is_err());
+        // Nota's EngineSession.cpp:450-465 lets any other track join, armed or not.
+        assert!(app.plan_slot_join(tracks[3], 0).is_ok());
 
         clock.step(&mut app);
         let second = app.plan_slot_join(tracks[1], 1).unwrap();
