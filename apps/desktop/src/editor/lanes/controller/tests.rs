@@ -354,7 +354,8 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
     );
     assert!(roll.lane("Sustain · CC 64").height() > 48.0);
     let output = roll.frame(Vec::new()).0;
-    text(&output, "Track automation");
+    text(&output, "Track automation overrides this lane");
+    assert!(text(&output, "On").bottom() < text(&output, "Off").top());
     assert_eq!(
         roll.clip(0),
         &before_move,

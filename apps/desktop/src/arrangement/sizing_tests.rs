@@ -683,3 +683,38 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
     lane(&reopened, "Bus");
     lane(&reopened, "Other");
 }
+
+#[test]
+fn f0996_switch_labels_follow_only_pedal_lanes_even_on_short_rows() {
+    for (cc, name) in [
+        (64, "Sustain · CC 64"),
+        (69, "Hold 2 · CC 69"),
+        (128, "Pitch wheel"),
+    ] {
+        let mut ui = bare();
+        let doc = ui.workspace().session.document();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["automation"] = json!([{
+            "target":7,"paramIndex":cc, "points":[{"beat":0,"value":0.},{"beat":1,"value":1.}]
+        }]);
+        ui.app.workspace = Some(Workspace::new(
+            doc.with_manifest(manifest).unwrap(),
+            &ui.ctx,
+            false,
+        ));
+        ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+        let initial = ui.frame(vec![]);
+        let edge = grip(&initial, "Lead");
+        drag(&mut ui, edge, edge - vec2(0., 42.), Modifiers::NONE);
+        for frame in [initial, ui.frame(vec![])] {
+            let row = widget(&frame, &format!("Lead automation · {name}"));
+            let right = Rect::from_min_max(pos2(row.right() - 40., row.top()), row.max);
+            let mut top = right;
+            top.max.y = row.center().y;
+            let mut bottom = right;
+            bottom.min.y = row.center().y;
+            assert_eq!(paints_text(&frame, "On", top), cc != 128);
+            assert_eq!(paints_text(&frame, "Off", bottom), cc != 128);
+        }
+    }
+}

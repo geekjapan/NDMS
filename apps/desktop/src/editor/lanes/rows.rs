@@ -1281,6 +1281,15 @@ impl Row {
                 }
             }
         }
+        if lane.levels >= 2 {
+            let gap = rect.height() / f32::from(lane.levels - 1);
+            if gap >= 1. {
+                for index in 0..lane.levels {
+                    let y = rect.bottom() - gap * f32::from(index);
+                    painter.hline(rect.x_range(), y, Stroke::new(1., color(GRID)));
+                }
+            }
+        }
         draw_curve(
             &painter,
             &view,
@@ -1293,6 +1302,18 @@ impl Row {
             },
             color(AMBER),
         );
+        if lane.holds_between_points() && area.height() >= 25. {
+            for (text, at, align) in [
+                ("On", area.right_top() - vec2(6., -1.), Align2::RIGHT_TOP),
+                (
+                    "Off",
+                    area.right_bottom() - vec2(6., 1.),
+                    Align2::RIGHT_BOTTOM,
+                ),
+            ] {
+                painter.text(at, align, text, readable(9.), color(SUBTLE));
+            }
+        }
         if let Some((text, span)) = label.zip(selection) {
             painter.text(
                 band(span).center_top(),
