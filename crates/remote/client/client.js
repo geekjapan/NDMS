@@ -80,6 +80,7 @@ let handshakeTimer;
 let lastPong;
 let awake;
 let surfaceKey;
+let macroPageWaits = false;
 let trackKey;
 let sectionKey;
 let xyPoint = [.5, .5];
@@ -608,7 +609,6 @@ function receive(message) {
       if (message.id !== model.project.you) return;
       const previous = macros();
       if (model.screen === 'Macros' && previous && (previous.di !== message.di || previous.pg !== message.pg || previous.auto !== message.auto)) {
-        finishGestures(false);
         model.macroFrame = null;
       }
       model.macros = Array.isArray(message.k) ? message : null;
@@ -919,6 +919,11 @@ function refresh() {
     [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
   // Keys remains playable at either access level. Preserve held pointers across host updates.
   const nextKey = JSON.stringify([view, shape, view !== 'Keys' && canControl()]);
+  // A finger keeps its knob while the controller turns the page (Macros.svelte 131). The new page
+  // comes up when the finger lifts.
+  macroPageWaits = surfaceKey !== nextKey && view === 'Macros' && Boolean(macro) && canControl() &&
+    [...gestures.values()].some(({ input }) => input.isConnected && input.dataset.macro !== undefined);
+  if (macroPageWaits) return;
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
     if (view === 'Keys' || view === 'Pads') clearPresses(true);
@@ -1796,6 +1801,7 @@ function finishGesture(pointer, release) {
   if (!gesture) return;
   gestures.delete(pointer);
   if (release && !gesture.blocked) gesture.sendPhase(2);
+  if (macroPageWaits && !gestures.size) queueMicrotask(refresh);
 }
 
 function finishGestures(release, keepTiltRequest = false) {

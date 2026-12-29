@@ -469,6 +469,38 @@ const cases = {
     assert.deepEqual(host.of('mac').map(({ ph }) => ph).filter(ph => ph !== 0), [1, 2]);
   }),
 
+  // Macros.svelte 131 and RemoteHub.Apply.cs 175-178: a finger keeps its knob while the page turns.
+  'a held knob stays under the finger while the controller turns the page': () => phone(async (page, host) => {
+    await screen(page, 'Macros');
+    const show = (pg, n) => host.send('mac', { id: 5, di: 0, pg, devs: ['Synth'], pgs: ['Main', 'Filter'],
+      k: [{ n, v: .4, txt: '40 %', a: false }] });
+    show(0, 'Cutoff');
+    const knob = await touch(page, page.locator('[data-macro="0"]'));
+    await knob.down(.5, .5);
+    await until(() => host.of('mac').length > 0, 'the knob is held');
+    show(1, 'Drive');
+    await page.waitForFunction(() => document.querySelector('[aria-label="Macro page"]') !== null);
+    await knob.move(.5, .1);
+    await until(() => host.of('mac').some(({ ph }) => ph === 0), 'the knob still turns');
+    assert.equal(await page.getByRole('slider', { name: 'Cutoff' }).count(), 1, 'the held knob stays');
+    await knob.up();
+    await page.getByRole('slider', { name: 'Drive' }).waitFor();
+    const sent = host.of('mac');
+    assert.deepEqual(sent.map(({ ph }) => ph).filter(ph => ph !== 0), [1, 2], 'one touch');
+    assert.ok(sent.at(-1).v > .4, 'the host hears where the knob was left');
+
+    // Another track has other knobs, so the touch ends there. The host keeps what it reached.
+    const next = await touch(page, page.locator('[data-macro="0"]'));
+    await next.down(.5, .5);
+    await until(() => host.of('mac').at(-1).ph === 1, 'the next touch starts');
+    host.project({ you: 6 });
+    await page.locator('[data-macro="0"]').waitFor({ state: 'detached' });
+    const before = host.of('mac').length;
+    await next.move(.5, .2);
+    await next.up();
+    assert.equal(host.of('mac').length, before, 'nothing goes to the other track');
+  }),
+
   // Macros.svelte 175.
   'a dot marks each automated knob': () => phone(async (page, host) => {
     await screen(page, 'Macros');

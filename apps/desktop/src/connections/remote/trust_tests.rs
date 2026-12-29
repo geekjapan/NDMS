@@ -6,6 +6,8 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 use eframe::egui;
@@ -20,8 +22,22 @@ use super::{
 use crate::{Desktop, Transition, theme::ColorMode};
 
 /// A phone's WebSocket. Text frames only, which is all the client sends. The host drops a phone
-/// that is silent for 5 seconds, so it pings as the client does, once it is paired.
-pub(super) struct Phone(TcpStream, Option<std::time::Instant>);
+/// that is silent for 5 seconds, so a paired one pings every second as the client does.
+pub(super) struct Phone {
+    stream: TcpStream,
+    writer: Arc<Mutex<TcpStream>>,
+    beat: Option<mpsc::Sender<()>>,
+}
+
+fn send_frame(writer: &Mutex<TcpStream>, packet: &Value) -> std::io::Result<()> {
+    let body = packet.to_string();
+    // Client frames carry a mask. A zero mask leaves the text as it is.
+    let mut frame = vec![0x81, 0x80 | 126];
+    frame.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
+    frame.extend([0; 4]);
+    frame.extend(body.as_bytes());
+    writer.lock().unwrap().write_all(&frame)
+}
 
 impl Phone {
     fn open(address: SocketAddr) -> Self {
@@ -40,49 +56,48 @@ impl Phone {
             head.push(byte[0]);
         }
         assert!(head.starts_with(b"HTTP/1.1 101"));
-        Self(stream, None)
-    }
-
-    fn stay(&mut self) {
-        if self
-            .1
-            .is_some_and(|last| last.elapsed() > std::time::Duration::from_secs(1))
-        {
-            self.send(json!({"t":"ping","c":1}));
-            self.1 = Some(std::time::Instant::now());
+        Self {
+            writer: Arc::new(Mutex::new(stream.try_clone().unwrap())),
+            stream,
+            beat: None,
         }
     }
 
+    fn stay(&mut self) {
+        let (beat, end) = mpsc::channel();
+        let writer = Arc::clone(&self.writer);
+        std::thread::spawn(move || {
+            let second = Duration::from_secs(1);
+            while end.recv_timeout(second) == Err(mpsc::RecvTimeoutError::Timeout)
+                && send_frame(&writer, &json!({"t":"ping","c":1})).is_ok()
+            {}
+        });
+        self.beat = Some(beat);
+    }
+
     pub(super) fn send(&mut self, packet: Value) {
-        let body = packet.to_string();
-        // Client frames carry a mask. A zero mask leaves the text as it is.
-        let mut frame = vec![0x81, 0x80 | 126];
-        frame.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
-        frame.extend([0; 4]);
-        frame.extend(body.as_bytes());
-        self.0.write_all(&frame).unwrap();
+        send_frame(&self.writer, &packet).unwrap();
     }
 
     pub(super) fn receive(&mut self) -> Value {
-        self.stay();
         loop {
             let mut head = [0; 2];
-            self.0.read_exact(&mut head).unwrap();
+            self.stream.read_exact(&mut head).unwrap();
             let length = match head[1] {
                 126 => {
                     let mut bytes = [0; 2];
-                    self.0.read_exact(&mut bytes).unwrap();
+                    self.stream.read_exact(&mut bytes).unwrap();
                     usize::from(u16::from_be_bytes(bytes))
                 }
                 127 => {
                     let mut bytes = [0; 8];
-                    self.0.read_exact(&mut bytes).unwrap();
+                    self.stream.read_exact(&mut bytes).unwrap();
                     usize::try_from(u64::from_be_bytes(bytes)).unwrap()
                 }
                 short => usize::from(short),
             };
             let mut body = vec![0; length];
-            self.0.read_exact(&mut body).unwrap();
+            self.stream.read_exact(&mut body).unwrap();
             if head[0] == 0x81 {
                 return serde_json::from_slice(&body).unwrap();
             }
@@ -105,7 +120,9 @@ impl Phone {
         loop {
             let packet = self.receive();
             if packet["t"] == "welcome" || packet["t"] == "denied" {
-                self.1 = (packet["t"] == "welcome").then(std::time::Instant::now);
+                if packet["t"] == "welcome" {
+                    self.stay();
+                }
                 return packet;
             }
         }
@@ -811,9 +828,8 @@ fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
-fn level(fixture: &Fixture, app: &mut Desktop, phone: &mut Phone) -> f32 {
+fn level(fixture: &Fixture, app: &mut Desktop) -> f32 {
     (0..60).fold(0.0, |level, _| {
-        phone.stay();
         fixture.frame(app, None);
         std::thread::sleep(std::time::Duration::from_millis(5));
         let session = &app.workspace.as_ref().unwrap().session;
@@ -1132,8 +1148,8 @@ fn f0808_a_held_instrument_or_midi_effect_knob_is_heard_before_its_release() {
         if !playing {
             phone.send(json!({"t":"on","p":72,"v":0.75}));
         }
-        level(&fixture, &mut app, &mut phone);
-        let open = level(&fixture, &mut app, &mut phone);
+        level(&fixture, &mut app);
+        let open = level(&fixture, &mut app);
         assert!(open > 1e-3, "{name}: {open}");
 
         phone.send(json!({"t":"mac","i":knob,"v":0.9,"ph":1}));
@@ -1144,8 +1160,8 @@ fn f0808_a_held_instrument_or_midi_effect_knob_is_heard_before_its_release() {
             held.first().is_some_and(|held| held.value == 0.0)
         });
         // The notes that started before the move still have to end.
-        level(&fixture, &mut app, &mut phone);
-        let closed = level(&fixture, &mut app, &mut phone);
+        level(&fixture, &mut app);
+        let closed = level(&fixture, &mut app);
         assert!(
             closed < open * 0.2,
             "{name}, playing {playing}: {open} -> {closed}"

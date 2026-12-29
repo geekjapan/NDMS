@@ -626,6 +626,10 @@ impl Gesture {
         self.generation == stamp.generation && self.bindings.iter().flatten().all(offered)
     }
 
+    pub(crate) fn held(&self) -> ((TrackId, GestureKind), [f64; 2]) {
+        ((self.track, self.kind), self.live)
+    }
+
     /// What the finger holds now.
     pub(crate) fn moves(&self, stamp: Stamp, phone: &PhoneControls) -> Vec<PhoneMove> {
         if self.generation != stamp.generation {

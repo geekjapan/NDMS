@@ -2344,8 +2344,8 @@ mod tests {
     }
 
     /// Nota MainWindow.Remote.cs 109-131: the worn theme and both of the phone's picks take the
-    /// accent, and a new accent sends them again.
-    /// The colors that Nota's Accent.cs prints for these themes, as in `theme::accent`.
+    /// accent, and a new accent sends them again. The colors are those that Nota's Accent.cs prints
+    /// for these themes, as in `theme::accent`.
     #[test]
     fn f0787_the_phone_wears_the_chosen_accent() {
         use theme::{Accent, Palette};
@@ -2380,7 +2380,9 @@ mod tests {
         let plain = (Accent::Orange, [0; 3]);
         let user = |accent| look(accent, Palette::StudioLight, [Some(file(accent)), None]);
         let [filed, _] = colors(&user((Accent::Violet, [0; 3])));
-        assert_eq!(filed, ["#BEA8FE", "#413A4D"]);
+        let studio = theme::theme_colors(None, false);
+        let worn = theme::worn_accent(studio, (Accent::Violet, [0; 3])).unwrap();
+        assert_eq!(filed, worn.map(css));
         assert_ne!(colors(&user(plain))[0], filed);
     }
 

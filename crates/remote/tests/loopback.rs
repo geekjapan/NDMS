@@ -15,7 +15,7 @@ use ndms_project::ProjectDocument;
 use ndms_remote::{
     Access, Busy, HostAction, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub,
 };
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackKind};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
@@ -2032,7 +2032,8 @@ fn pending_device_controls_and_scene_actions_expire_on_owner_changes() {
     client.close();
     await_client_count(&hub, 0);
     hub.tick(&mut session, &mut transport, |_| {});
-    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    // Nota writes every step, so a lost phone leaves the control where it was (RemoteHub.Apply.cs 395).
+    assert_eq!(filter_params(&session), &json!([0.1, 0.9]));
 }
 
 fn articulation_project() -> ProjectSession {
@@ -2760,6 +2761,80 @@ fn f0772_a_held_control_outlives_edits_elsewhere() {
     pad.received();
     hub.tick(&mut session, &mut transport, |event| panic!("{event:?}"));
     assert_eq!(session.stamp(), gone);
+}
+
+/// Nota writes every step of a touch (RemoteHub.Apply.cs 196), so what the finger reached stays when
+/// the phone follows another track or drops off.
+#[test]
+fn f0772_a_touch_cut_short_keeps_what_it_reached() {
+    let (mut session, mut transport) = presentation_session();
+    let second = Command::CreateTrack {
+        kind: TrackKind::Instrument,
+        name: "Synthetic Keys".into(),
+    };
+    session.apply(session.stamp(), &[second]).unwrap();
+    let tracks = [0, 1].map(|index| session.track_id(index).unwrap());
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        ..Default::default()
+    });
+    hub.set_selected_track(Some(tracks[0]));
+    present_controls(&hub, &session);
+    let before = session.document().manifest().clone();
+    let mut knob = Socket::open(addr);
+    let mut pad = Socket::open(addr);
+    for phone in [&mut knob, &mut pad] {
+        let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+        assert!(hub.set_access(&id, Access::Control));
+    }
+    knob.send(json!({"t":"follow","on":true}));
+    knob.received();
+    knob.send(json!({"t":"sub","s":"Macros","i":0}));
+    knob.received();
+    pad.send(json!({"t":"track","id":tracks[0]}));
+    pad.received();
+    pad.send(json!({"t":"sub","s":"XY"}));
+    pad.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+
+    for (ph, v) in [(1, 0.35), (0, 0.6)] {
+        knob.send(json!({"t":"mac","i":0,"v":v,"ph":ph}));
+        knob.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    assert_eq!(*session.document().manifest(), before);
+    hub.set_selected_track(Some(tracks[1]));
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(*filter_params(&session), json!([0.6, 0.45]));
+    let kept = session.stamp();
+    knob.send(json!({"t":"mac","i":0,"v":0.9,"ph":2}));
+    knob.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(session.stamp(), kept);
+    session.undo(kept).unwrap();
+    assert_eq!(*session.document().manifest(), before);
+
+    present_controls(&hub, &session);
+    hub.tick(&mut session, &mut transport, |_| {});
+    for (ph, v, v2) in [(1, 0.6, 0.6), (0, 0.7, 0.8)] {
+        pad.send(json!({"t":"xy","v":v,"v2":v2,"ph":ph}));
+        pad.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    assert_eq!(*session.document().manifest(), before);
+    drop(pad);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while *session.document().manifest() == before {
+        assert!(Instant::now() < deadline, "the lost touch left nothing");
+        std::thread::sleep(Duration::from_millis(5));
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    assert_eq!(*filter_params(&session), json!([0.7, 0.8]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), before);
 }
 
 /// A phone that moves what a busy host cannot take hears the reason at once, and only once.

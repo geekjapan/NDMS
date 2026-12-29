@@ -1128,6 +1128,17 @@ impl Peer {
         (!moves.is_empty()).then_some(HostAction::PhoneControls { moves, learning })
     }
 
+    /// Keep what a touch reached when its track leaves the screen or its phone drops off. Nota
+    /// writes every step (RemoteHub.Apply.cs 196).
+    fn let_go(
+        &mut self,
+        session: &mut ProjectSession,
+        host: (Option<&PhoneControls>, Option<Busy>, &controls::Catalog),
+    ) -> Option<HostAction> {
+        let (owner, values) = self.control_gesture.as_ref()?.held();
+        self.control(session, host, owner, 2, [None, None], values)
+    }
+
     fn release_pedals(
         &mut self,
         connection: u64,
@@ -1538,6 +1549,15 @@ impl Core {
                     && self.capabilities.notes
                     && session.track_index(track).is_some()
             });
+            if (closed || selected != peer.selection.track) && can_edit && !project_changed {
+                let host = (self.phone.as_ref(), self.capabilities.busy, &self.controls);
+                events.extend(peer.let_go(session, host).map(|action| RemoteEvent {
+                    host_time: None,
+                    connection,
+                    generation,
+                    action,
+                }));
+            }
             if project_changed {
                 peer.macro_gesture = None;
                 peer.control_gesture = None;
