@@ -40,22 +40,13 @@ pub(super) fn motion_target(index: usize) -> bool {
 }
 
 pub fn twin_automation_parameter_supported(index: usize) -> bool {
-    use Global::*;
-    match control(index) {
-        Some(Control::Global(
-            GMode | GSplitKey | GShare | GVoices | GBendRange | GPadX | GPadY | GPadZ | GSeqOn
-            | GSeqLatch | GArpHold | GSeqPattern | GSeqRate,
-        )) => true,
-        Some(Control::Part(..)) => true,
-        Some(Control::Side(..)) => true,
-        _ => false,
-    }
+    index < COUNT && index != Global::GView as usize
 }
 
 impl Twin {
     pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
         use Global::*;
-        if !value.is_finite() {
+        if !value.is_finite() || !twin_automation_parameter_supported(index) {
             return;
         }
         let value = value.clamp(0., 1.);
@@ -75,15 +66,10 @@ impl Twin {
             }),
             Some(Control::Global(GSplitKey)) => self.split = steps(value, 127.) as u8,
             Some(Control::Global(GBendRange)) => self.bend_range = BEND_RANGES[steps(value, 3.)],
-            Some(Control::Global(GSeqOn)) => self.sequence.set_enabled(value >= 0.5),
-            Some(Control::Global(GArpHold | GSeqLatch)) => self
-                .sequence
-                .set_latch(index == GArpHold as usize, value >= 0.5),
-            Some(Control::Global(GSeqPattern)) => self.sequence.select_pattern(value),
-            Some(Control::Global(GSeqRate)) => self.sequence.set_rate(value),
             Some(Control::Global(GPadX | GPadY | GPadZ)) => {
                 self.pad[index - GPadX as usize] = value
             }
+            Some(Control::Global(key)) => self.sequence.set_parameter(key, value),
             Some(Control::Part(part, offset)) => {
                 if offset == PartParam::VoiceMode as usize {
                     let mode = steps(value, 3.);

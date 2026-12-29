@@ -667,7 +667,7 @@ impl Twin {
         }
         if self
             .sequence
-            .press(key.pitch, velocity, self.playing, self.samples_per_beat)
+            .press(key, velocity, self.playing, self.samples_per_beat)
         {
             return;
         }
@@ -818,7 +818,7 @@ impl Twin {
         if key.pitch > 127 {
             return;
         }
-        if self.sequence.release(key.pitch) {
+        if self.sequence.release(key) {
             return;
         }
         for part in 0..2 {

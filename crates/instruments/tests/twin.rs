@@ -874,3 +874,100 @@ fn live_matrix_inserts_and_unison_match_native_intervals() {
     interval(&[], &[on(0, 57)], [0.014340586, 0.021334687]);
     interval(&[("voices", 0.)], &[], [-0.00002594, -0.0001722]);
 }
+
+#[test]
+fn twin_lane_ids_include_every_audio_control_and_exclude_view() {
+    use ndms_instruments::{named_automation_parameter, supports_live_parameter};
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 18).unwrap();
+    for (index, param) in row.parameters.iter().enumerate() {
+        let playable = param.id != "view";
+        assert_eq!(
+            named_automation_parameter(18, index),
+            playable.then_some(param.id),
+            "{}",
+            param.id
+        );
+        assert_eq!(supports_live_parameter(18, index), playable, "{}", param.id);
+    }
+    assert_eq!(named_automation_parameter(18, 1001), None);
+    assert!(!supports_live_parameter(18, usize::MAX));
+}
+
+#[test]
+fn arpeggiator_controls_match_prepared_state_and_stop_after_kind_and_hold_changes() {
+    let arp = [
+        ("seq.on", 1.),
+        ("seq.kind", 1.),
+        ("seq.rate", 1.),
+        ("seq.swing", 0.6),
+        ("seq.target", 0.5),
+        ("arp.mode", 1.),
+        ("arp.oct", 1.),
+        ("arp.gate", 0.35),
+        ("arp.hold", 1.),
+    ];
+    let base = [
+        ("mode", 0.5),
+        ("up.pan", 1.),
+        ("up.a.spread", 0.),
+        ("up.a.aenvr", 0.),
+    ];
+    let run = |state: &[u8], edits: &[(&str, f32)]| {
+        let mut synth = new(Some(state), 48000).unwrap();
+        let mut frames = vec![[0.; 2]; 12000];
+        synth.set_transport(0., 8000., true);
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut frames[..2000], &[on(0, 57), on(0, 63)]);
+            automate(&mut synth, "seq.kind", 0.);
+            synth.process(&mut frames[2000..2400], &[off(0, 57), off(0, 63)]);
+            automate(&mut synth, "seq.kind", 1.);
+            synth.process(&mut frames[2400..6000], &[]);
+            automate(&mut synth, "arp.hold", 0.);
+            synth.process(&mut frames[6000..], &[]);
+        });
+        assert!(frames[2500..6000].iter().any(|v| v[1].abs() > 0.01));
+        assert!(frames.iter().all(|v| v[0].abs() < 1e-6));
+        assert_eq!(synth.active_voices(), Some(0));
+        assert!(frames[9000..].iter().flatten().all(|v| v.abs() < 1e-6));
+        frames
+    };
+    let mut patch = base.to_vec();
+    patch.extend(arp);
+    let expected = run(&layout_state(&patch), &[]);
+    assert_eq!(expected, run(&layout_state(&base), &arp));
+}
+
+#[test]
+fn seq_transpose_keeps_matching_key_releases_after_switching_to_arp() {
+    let mut synth = new(
+        Some(&layout_state(&[("seq.on", 1.), ("lo.a.aenvr", 0.)])),
+        48000,
+    )
+    .unwrap();
+    let mut frames = [[0.; 2]; 1024];
+    synth.set_transport(0., 8000., true);
+    let mut other = on(0, 60);
+    if let MidiEventKind::NoteOn { note_id, .. } = &mut other.kind {
+        *note_id = 1000;
+    }
+    let mut other_off = off(0, 60);
+    if let MidiEventKind::NoteOff { note_id, .. } = &mut other_off.kind {
+        *note_id = 1000;
+    }
+    allocator::assert_no_heap(|| {
+        automate(&mut synth, "seq.transpose", 0.);
+        synth.process(&mut frames, &[on(0, 60)]);
+        assert_eq!(synth.active_voices(), Some(1));
+        automate(&mut synth, "seq.transpose", 1.);
+        synth.process(&mut frames, &[other]);
+        automate(&mut synth, "seq.kind", 1.);
+        synth.process(&mut frames, &[off(0, 60)]);
+        assert_eq!(synth.active_voices(), Some(0));
+        automate(&mut synth, "seq.on", 0.);
+        synth.process(&mut frames, &[other_off]);
+        assert_eq!(synth.held_notes(&mut [0; 128]), 0);
+    });
+}
