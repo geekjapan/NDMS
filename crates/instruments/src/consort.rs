@@ -899,7 +899,7 @@ impl Consort {
             let settings = sequence::Settings::new(&self.params);
             if settings.mode != self.sequence.settings.mode {
                 self.sequenced_note_off();
-                self.sequence.clear();
+                self.sequence.clear_keys();
                 for voice in &mut self.voices {
                     if voice.gate {
                         voice.release();
@@ -1345,6 +1345,10 @@ impl VoiceEngine for Consort {
         let sync = self.params.lfosync > 0.5 && self.transport_known;
         let division = lfo_division(self.params.lforate);
         let lfo_increment = if sync {
+            // The host can set automation after transport, before the first sample.
+            if self.playing && self.transport_frames == 0 {
+                self.lfo.phase = (self.transport_beat / division).rem_euclid(1.0);
+            }
             1.0 / (division * self.samples_per_beat)
         } else {
             f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
@@ -1551,9 +1555,6 @@ impl VoiceEngine for Consort {
         self.playing = playing;
         self.transport_beat = beat;
         self.transport_frames = 0;
-        if playing && self.params.lfosync > 0.5 && self.transport_known {
-            self.lfo.phase = (beat / lfo_division(self.params.lforate)).rem_euclid(1.0);
-        }
     }
 }
 

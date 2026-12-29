@@ -216,11 +216,16 @@ impl Sequence {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    // A mode switch stops the gate but does not cut an active clock pulse.
+    pub(super) fn clear_keys(&mut self) {
         self.live.clear();
         self.latched.clear();
         self.played = None;
         self.stop();
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_keys();
         self.cv_pitch = 0.0;
         self.clock = 0;
     }

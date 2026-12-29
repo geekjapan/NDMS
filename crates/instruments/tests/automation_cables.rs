@@ -545,3 +545,40 @@ fn consort_full_release_tail_ends_at_digital_silence() {
     assert!(pcm[513..540].iter().flatten().any(|s| s.abs() > 0.001));
     assert_eq!(pcm.last(), Some(&[0.; 2]));
 }
+
+#[test]
+fn consort_sync_uses_the_lane_division_from_the_first_span_after_transport() {
+    let mut synth = prepared(15, &[]);
+    let scope = synth.observe_synth_scope().unwrap();
+    synth.set_transport(1.125, 4096., true);
+    synth.set_automated_parameter(55, 9. / 13.);
+    synth.set_automated_parameter(56, 1.);
+    let mut read = [0.; 29];
+    synth.process(&mut [[0.; 2]; 1], &[note(0, 62, 107)]);
+    scope.read(&mut read);
+    assert!((read[9] - 1.).abs() < 1e-6);
+    synth.process(&mut [[0.; 2]; 512], &[]);
+    scope.read(&mut read);
+    assert!(read[9].abs() < 1e-6);
+}
+
+#[test]
+fn consort_a_clock_pulse_finishes_after_the_sequencer_is_switched_off() {
+    let mut synth = prepared(
+        15,
+        &[
+            (6, 0.),
+            (67, 0.5),
+            (109, 12. / 63.),
+            (110, 15. / 63.),
+            (111, 1.),
+        ],
+    );
+    let mut pcm = [[0.; 2]; 512];
+    synth.process(&mut pcm[..113], &[note(0, 62, 107)]);
+    synth.set_automated_parameter(67, 0.);
+    synth.process(&mut pcm[113..], &[]);
+    // A 5 ms clock pulse sent to VCA audio finishes at sample 240 at 48 kHz.
+    assert!(pcm[113..240].iter().all(|s| s[0].abs() > 0.001));
+    assert!(pcm[240..].iter().all(|s| s[0] == 0.));
+}
