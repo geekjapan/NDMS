@@ -99,3 +99,45 @@ fn compressor_native_knob_positions_type_drag_and_save_in_engine_units() {
         assert!((unit.parse(display).unwrap() - position).abs() < 1e-5);
     }
 }
+
+#[test]
+fn compressor_uses_last_hit_in_window_shows_crest_and_clears_history_without_an_edit() {
+    use super::super::tests::{click, scope_frame};
+    use eframe::egui::{self, Modifiers, PointerButton};
+    let ctx = test_context();
+    let song = session(1);
+    let mut data = vec![0.; super::KEY + super::HISTORY];
+    data[..10].copy_from_slice(&[1., 0.5, 0.5, 0.25, 4., 0.5, 10., 120., 48_000., 120.]);
+    data[super::KEY - 601] = 4.;
+    data[super::KEY - 200] = 1.5;
+    data[super::KEY - 11..super::KEY]
+        .copy_from_slice(&[0., 0.6, 1.2, 4., 9., 10., 10., 8., 5., 3., 0.]);
+    let run = |data: &[f32], time, events| {
+        let (out, commands, request) =
+            scope_frame(&ctx, &song, data, 700., time, events, super::show);
+        assert!(commands.is_empty() && request.is_none());
+        out.shapes
+    };
+    let press = |pos| click(pos, PointerButton::Primary, Modifiers::NONE);
+    let first = run(&data, 0., vec![]);
+    text_position(&first, "GR avg −4.0 · peak −4.0 dB · crest 6.0 → 6.0");
+    text_position(&first, "In -6.0 dB · Out -12.0 dB");
+    data[4] = 2.;
+    let next = run(&data, 1. / 60., vec![]);
+    text_position(&next, "GR avg −3.0 · peak −4.0 dB · crest 6.0 → 6.0");
+    let history = text_position(&next, "Gain reduction") - egui::vec2(0., 48.);
+    let cleared = run(&data, 2. / 60., press(history));
+    text_position(&cleared, "GR avg 0.0 · peak 0.0 dB · crest 6.0 → 6.0");
+    let motion = run(&data, 0.1, press(text_position(&first, "Motion")));
+    text_position(&motion, "Rise 3.0 ms · Recovery 3.0 ms · 2 hits");
+    text_position(&motion, "600 ms · Attack 10.0 ms · Release 120 ms");
+    data[super::KEY - 600..super::KEY].fill(3.);
+    text_position(&run(&data, 0.2, vec![]), "Reduction held near −3.0 dB");
+    data[super::KEY - 2..super::KEY].copy_from_slice(&[0., 2.]);
+    text_position(
+        &run(&data, 0.3, vec![]),
+        "Rise 0.5 ms · Recovery – · 2 hits",
+    );
+    let side = run(&data, 0.4, press(text_position(&first, "Sidechain")));
+    text_position(&side, "Key -6.0 dB · 2.0 triggers / bar");
+}
