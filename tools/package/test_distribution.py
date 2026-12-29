@@ -163,6 +163,12 @@ class DistributionTest(unittest.TestCase):
             code = main()
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_the_macos_bundle_lists_the_languages_ndms_shows(self):
+        # Nota.App/MacSystemLanguage.cs 3-11: macOS keeps English for a language that is not listed.
+        source = Path(__file__).parents[2] / "packaging/macos/Info.plist"
+        plist = plistlib.loads(source.read_bytes())
+        self.assertLessEqual({"en", "fr", "ja", "ru"}, set(plist["CFBundleLocalizations"]))
+
     def test_local_check_rejects_prebuilt_and_incomplete_source_packages(self):
         code, stdout, stderr = self.check(tag="v1.2.3")
         self.assertEqual(code, 1, stderr)

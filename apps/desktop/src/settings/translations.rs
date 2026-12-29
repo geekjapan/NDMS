@@ -19,7 +19,7 @@ use std::{
     fmt,
     fs::{File, Metadata},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
 
@@ -102,6 +102,12 @@ struct PackData {
     problems: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repository: Option<catalog::RepositoryVersion>,
+    /// The translator's file, which is read in place at each start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<PathBuf>,
+    /// Why this start could not read that file. The language then runs in English.
+    #[serde(skip)]
+    unreadable: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,8 +360,38 @@ impl Packs {
         self.selected = None;
     }
 
+    /// InstalledLanguages.cs 80-97: a local file is remembered by its path.
+    pub(super) fn reread_local_files(&mut self) {
+        for (code, pack) in &mut self.installed {
+            let Some(path) = pack.0.local.clone() else {
+                continue;
+            };
+            let read = Pack::read_startup(&path).and_then(|pack| {
+                if pack.0.code == *code {
+                    Ok(pack)
+                } else {
+                    Err(format!("The file is for {}.", pack.0.code))
+                }
+            });
+            match read {
+                Ok(fresh) => *pack = fresh,
+                Err(error) => {
+                    let data = Arc::make_mut(&mut pack.0);
+                    data.labels.clear();
+                    data.singular.clear();
+                    data.literals.clear();
+                    data.problems.clear();
+                    data.unreadable = Some(error);
+                }
+            }
+            Arc::make_mut(&mut pack.0).local = Some(path);
+        }
+    }
+
     fn import(&mut self, path: &Path) -> Result<(), String> {
-        let pack = Pack::read(path)?;
+        let mut pack = Pack::read(path)?;
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        Arc::make_mut(&mut pack.0).local = Some(path);
         let code = pack.0.code.clone();
         self.selected = Some(code.clone());
         self.installed.insert(code, pack);
@@ -459,7 +495,11 @@ impl Packs {
                 catalog.discard();
             }
         });
-        if let Some(error) = error {
+        let unreadable = current
+            .pack
+            .as_ref()
+            .and_then(|pack| pack.0.unreadable.as_ref());
+        if let Some(error) = error.as_ref().or(unreadable) {
             ui.label(format!("{} {error}", tr("Could not load translation.")));
         }
         if let Some(pack) = self.translation(*builtin).pack {
@@ -741,6 +781,8 @@ impl Pack {
             literals: BTreeMap::new(),
             problems,
             repository: None,
+            local: None,
+            unreadable: None,
         }))
     }
 }

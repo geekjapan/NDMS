@@ -123,7 +123,35 @@ fn translation_pack_preview_cancel_apply_reload_and_remove() {
 
     let mut store = Store::default();
     eframe::set_value(&mut store, "preferences", &settings.current);
-    std::fs::write(&source, "Changed after import").unwrap();
+    // InstalledLanguages.cs 80-97: each start reads the file in place. While it cannot be read,
+    // the language runs in English and the page says why.
+    for broken in [
+        "Changed after import".to_owned(),
+        FRENCH.replace("fr-ca", "de"),
+    ] {
+        std::fs::write(&source, broken).unwrap();
+        let mut settings = Settings {
+            current: Preferences::load(Some(&store)),
+            ..Settings::default()
+        };
+        assert_eq!(settings.current.translation().text("File"), "File");
+        settings.open();
+        settings.page = Page::Language;
+        frame(&mut settings, vec![]);
+        let page = frame(&mut settings, vec![]);
+        let nodes = page.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|text| text.starts_with("Could not load translation. "))
+        }));
+        // What this start saves still leads to the file.
+        eframe::set_value(&mut store, "preferences", &settings.current);
+    }
+    std::fs::write(&source, FRENCH.replace("Fichier de test", "Dossier")).unwrap();
+    let edited = Preferences::load(Some(&store));
+    assert_eq!(edited.translation().text("File"), "Dossier");
+    std::fs::write(&source, FRENCH).unwrap();
     let current = Preferences::load(Some(&store));
     assert_eq!(current.translation().text("File"), "Fichier de test");
     assert_eq!(current.translation().manual_folder(), "fr/");
@@ -152,6 +180,7 @@ fn translation_pack_preview_cancel_apply_reload_and_remove() {
     settings.remember_startup_translation();
     settings.open();
     settings.page = Page::Language;
+    std::fs::write(&source, "Changed after import").unwrap();
     assert!(
         settings
             .draft

@@ -2906,6 +2906,7 @@ impl Preferences {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.translations.normalize(&mut prefs.language);
+        prefs.translations.reread_local_files();
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
