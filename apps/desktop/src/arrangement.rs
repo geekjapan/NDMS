@@ -2519,31 +2519,51 @@ impl Arrangement {
         let key = Some(track.id);
         let show_key = self.automation_mode
             || self.automation.shows(false, key)
-            || !crate::song::array(&tracks[track.number - 1]["automation"]).is_empty();
-        if show_key && !compact {
-            let rect = Rect::from_min_size(rect.left_top() + vec2(7.0, 36.0), vec2(23.0, 20.0));
-            self.lane_switch(ui, key, rect, session, &track.title);
-        }
-        let title_y = if compact {
-            if frozen {
-                6.0
-            } else {
-                (content_bottom - rect.top()) / 2.0
-            }
-        } else {
-            23.0
-        };
+            || crate::song::array(&route["automation"])
+                .iter()
+                .any(|lane| !crate::song::array(&lane["points"]).is_empty());
         let picker = Rect::from_min_max(
-            rect.min + vec2(33., 35.),
+            rect.min
+                + if compact {
+                    vec2(6., 24.)
+                } else {
+                    vec2(33., 35.)
+                },
             pos2(target.right() - 3., content_bottom),
         );
-        let show_picker = !compact
-            && !frozen
+        let title_center = if picker.height() >= 20. || frozen {
+            12.
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
+        if show_key {
+            let offset = if compact {
+                vec2(6., title_center - 10.)
+            } else {
+                vec2(7., 36.)
+            };
+            let size = vec2(if compact { 20. } else { 23. }, 20.);
+            let button = Rect::from_min_size(rect.min + offset, size);
+            self.lane_switch(ui, key, button, session, &track.title);
+        }
+        let show_picker = !frozen
             && picker.width() >= 44.
+            && picker.height() >= 20.
             && self.automation.shows(self.automation_mode, key);
+        let title_y = if !compact {
+            23.
+        } else if frozen {
+            6.
+        } else if show_picker {
+            title_center
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
         let link_on_title = group_link.is_some() && (compact || show_picker);
-        let short_title =
-            processing_audio || compact && frozen || link_on_title || target.width() < 66.0;
+        let short_title = processing_audio
+            || compact && (frozen || show_key)
+            || link_on_title
+            || target.width() < 66.0;
         if !short_title {
             painter.text(
                 rect.left_top() + vec2(12.0, title_y),
@@ -2553,7 +2573,13 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if short_title { 6.0 } else { 38.0 };
+        let title_x = if compact && show_key {
+            29.
+        } else if short_title {
+            6.
+        } else {
+            38.
+        };
         let link_size = if compact { 36.0 } else { 45.0 };
         let link_rightmost = target.right() - link_size - 3.0;
         let link_left = if show_picker {
@@ -2623,6 +2649,8 @@ impl Arrangement {
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            picker_ui.spacing_mut().interact_size.y =
+                ui.spacing().interact_size.y.min(picker.height());
             self.lanes.picker(
                 &mut picker_ui,
                 session,
@@ -2652,7 +2680,7 @@ impl Arrangement {
         }
         if frozen {
             let (x, y, height, size) = if compact {
-                (6.0, 12.0, 12.0, 10.0)
+                (title_x, 12.0, 12.0, 10.0)
             } else {
                 (title_x, 50.0, 16.0, 11.0)
             };
@@ -2672,7 +2700,7 @@ impl Arrangement {
             );
         }
         let link_rect = if let Some(linked) = group_link {
-            let (y, height) = if show_picker {
+            let (y, height) = if show_picker && !compact {
                 let height = ui.spacing().interact_size.y.max(20.0);
                 (picker.top() - height - 2.0, height)
             } else if compact {
