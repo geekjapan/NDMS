@@ -12,7 +12,7 @@ fn fixture(tracks: Value) -> (Context, Desktop, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let document = ndms_project::ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39, "transport":{"bpm":120}, "tracks":tracks,
+            "formatVersion":39, "uid":"5ff1fa46-931a-493b-9856-693c05f5238d", "transport":{"bpm":120}, "tracks":tracks,
         }))
         .unwrap();
     let mut app = Desktop::empty(None, vec![]);
@@ -58,14 +58,25 @@ fn finish(mut app: Desktop, ctx: &Context) -> Value {
         "{:?}",
         review.report.problem
     );
-    let session = &app.workspace.as_ref().unwrap().session;
-    review
-        .recording
-        .prepare_for_adoption(session, session.stamp())
-        .unwrap()
-        .0
-        .manifest()
-        .clone()
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let path = app.recording.recovery_root.unwrap().join("take.nota");
+    let before = session.document().manifest().clone();
+    let (document, pass) = review.save_to(&path, false).unwrap();
+    session
+        .adopt_recorded_pass(review.origin.stamp, document, &pass)
+        .unwrap();
+    let saved = session.document().manifest().clone();
+    assert_eq!(
+        ndms_project::ProjectDocument::open(&path)
+            .unwrap()
+            .manifest(),
+        &saved
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
+    saved
 }
 
 #[test]
@@ -159,4 +170,42 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["pitch"], 66);
     assert_eq!(notes[0]["channel"], 2);
+}
+
+#[test]
+fn f0691_held_at_start_keeps_its_pitch_and_velocity_until_focus_loss() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true}]));
+    frame(
+        &mut app,
+        &ctx,
+        vec![key(Key::W, true), key(Key::X, true), key(Key::V, true)],
+    );
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(&mut app, &ctx, vec![]);
+    let until = Instant::now() + Duration::from_secs(1);
+    while !app
+        .recording
+        .midi_takes(&app.workspace.as_ref().unwrap().session)
+        .iter()
+        .any(|take| take.has_midi_notes())
+    {
+        assert!(Instant::now() < until, "missing held note in the live take");
+        frame(&mut app, &ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::WindowFocused(false), key(Key::D, true)],
+    );
+    assert_eq!(app.playback.keyboard_pitches(), 0);
+    std::thread::sleep(Duration::from_millis(15));
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 61);
+    assert_eq!(notes[0]["start"], 0.0);
+    assert!((notes[0]["velocity"].as_f64().unwrap() - 100. / 127.).abs() < 1e-6);
+    assert!(notes[0]["length"].as_f64().unwrap() < clip["lengthBeats"].as_f64().unwrap());
 }
