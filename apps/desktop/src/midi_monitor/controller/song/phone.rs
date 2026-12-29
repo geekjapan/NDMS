@@ -13,7 +13,12 @@ impl Controller {
         {
             return None;
         }
-        song_target(session, self.pending.clone()?).ok()
+        // Remote has its own Play, Stop and Record. A phone knob sets values only.
+        let target = self.pending.clone()?;
+        if matches!(target, LearnTarget::Transport(_)) {
+            return None;
+        }
+        song_target(session, target).ok()
     }
 }
 

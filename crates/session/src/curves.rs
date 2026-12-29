@@ -169,8 +169,15 @@ impl LaneAddress {
                 if custom_kind(DeviceKind::Audio, node).is_ok() {
                     return Self::custom(edit, None, DeviceKind::Audio, index, param);
                 }
-                let range = device::parameter_range(node, DeviceKind::Audio, param)?;
-                (None, 2, index as i64, param as i64, range)
+                let code = device::code(node, DeviceKind::Audio)?;
+                let range = device::automation_range(DeviceKind::Audio, code, param)?;
+                parameter_id =
+                    device::rack_macro_id(DeviceKind::Audio, code, param).map(ParameterId::Builtin);
+                if parameter_id.is_some() {
+                    (None, 3, index as i64, -1, range)
+                } else {
+                    (None, 2, index as i64, param as i64, range)
+                }
             }
             HostedDevice {
                 device,
@@ -234,17 +241,14 @@ impl LaneAddress {
                 if custom_kind(pos.kind, node).is_ok() {
                     return Self::custom(edit, Some(pos.track), pos.kind, pos.index, param);
                 }
-                let range = device::parameter_range(node, pos.kind, param)?;
+                let code = device::code(node, pos.kind)?;
+                let range = device::automation_range(pos.kind, code, param)?;
+                parameter_id =
+                    device::automation_id(pos.kind, code, param).map(ParameterId::Builtin);
+                let named = if parameter_id.is_some() { 3 } else { 2 };
                 let (kind, address) = match pos.kind {
-                    DeviceKind::Instrument => {
-                        parameter_id = ndms_instruments::named_automation_parameter(
-                            device::code(node, pos.kind)?,
-                            param,
-                        )
-                        .map(ParameterId::Builtin);
-                        (if parameter_id.is_some() { 3 } else { 2 }, -1)
-                    }
-                    DeviceKind::Audio => (2, pos.index as i64),
+                    DeviceKind::Instrument => (named, -1),
+                    DeviceKind::Audio => (named, pos.index as i64),
                     DeviceKind::Midi => (4, pos.index as i64),
                 };
                 (

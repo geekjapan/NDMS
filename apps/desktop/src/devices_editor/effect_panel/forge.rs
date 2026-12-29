@@ -639,6 +639,7 @@ mod tests {
                                 show(
                                     ui,
                                     &mut Panel {
+                                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(&song, device),
                                         ctx: ui.ctx().clone(),
                                         card: super::super::super::Card {
                                             id: device,

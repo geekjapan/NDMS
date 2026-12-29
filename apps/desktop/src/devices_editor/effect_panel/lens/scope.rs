@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{self, Color32, Id, Painter, Rect, Shape, Stroke, Ui};
+use eframe::egui::{self, Color32, Id, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::{
     CURVE, Controls, Linear, Log, PERCENT, Panel, choices, mark, message, note, on, read, sample,
@@ -101,6 +101,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         });
     }
 }
+
+/// The press, the pointer and the peak that a dragged cursor snapped to.
+type Snap = (ndms_session::Stamp, Pos2, Pos2, f32);
 
 fn span_ms(panel: &Panel<'_>) -> f64 {
     8. * 0.02 * 1000_f64.powf(panel.value(15))
@@ -214,11 +217,25 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
         let db = (g.start.x - x_at(rect, b)).abs();
         if cursors && da.min(db) <= 6.0 {
             let position = x_fraction(rect, g.at.x);
-            let position = if on(panel, 28) {
-                capture.map_or(position, |_| snap(&trace, position))
-            } else {
-                position
+            // LensViews.cs:350-363 snaps as the pointer moves. The running trace, and a release
+            // that does not move, leave the cursor on the peak it already holds.
+            let peak = id.with("snapped-cursor");
+            let position = match ui.data(|data| data.get_temp::<Snap>(peak)) {
+                _ if !on(panel, 28) => position,
+                Some((stamp, start, at, held))
+                    if (stamp, start, at) == (panel.stamp, g.start, g.at) =>
+                {
+                    held
+                }
+                _ => capture.map_or(position, |_| snap(&trace, position)),
             };
+            ui.data_mut(|data| {
+                if g.commit {
+                    data.remove::<Snap>(peak);
+                } else {
+                    data.insert_temp::<Snap>(peak, (panel.stamp, g.start, g.at, position));
+                }
+            });
             if da <= db {
                 a = panel.edit(g, 26, f64::from(position)) as f32;
             } else {

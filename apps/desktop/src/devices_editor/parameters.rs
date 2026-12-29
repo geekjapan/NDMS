@@ -6,11 +6,12 @@ use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind,
+    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind, Stamp,
+    TrackId,
 };
 use serde_json::Value;
 
-use super::{Card, Chain, array, builtin_kind, midi_kind, pentad};
+use super::{Card, Chain, array, builtin_kind, effect_panel::preview::Audition, midi_kind, pentad};
 use crate::{mixer, theme};
 
 pub(super) mod focus;
@@ -146,7 +147,14 @@ impl Parameter {
         }
     }
 
-    fn show(&self, ui: &mut Ui, host: Host<'_>, numbers: &Scope, changed: impl FnOnce(usize, f64)) {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        host: Host<'_>,
+        audition: Option<Audition>,
+        numbers: &Scope,
+        changed: impl FnOnce(usize, f64),
+    ) {
         let label = if self.unit.is_empty() {
             Cow::Borrowed(self.name.as_ref())
         } else {
@@ -236,10 +244,15 @@ impl Parameter {
                 if let Some(label) = &label_response {
                     cv_control(ui, label, self.index);
                 }
+                if audition.is_some_and(|held| !held.follow(&response, self.index, touch)) {
+                    return;
+                }
                 let entry = matches!(self.control, Control::Physical(..)).then_some(response.id);
                 match host {
                     Host::Card(card, chain, eligible) if self.snapshot => {
-                        record_touch(ui, card, chain, self.index, touch);
+                        if card.stage != DeviceKind::Audio {
+                            record_touch(ui, card, chain, self.index, touch);
+                        }
                         match card.stage {
                             DeviceKind::Audio if eligible.contains(&self.index) => {
                                 show_effect_automation(
@@ -293,10 +306,51 @@ pub(super) fn record_touch(
     }
 }
 
+/// A graph held on a rack child. On a track, the same drag is heard when it is saved.
+pub(super) fn child_touch(ui: &Ui, card: Card<'_>, chain: Chain<'_>, index: usize, value: f64) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+        record_touch(ui, card, chain, index, Some((value, false)));
+    }
+}
+
+/// Keep a slider's value to itself until the pointer lets go, so that one drag is one edit.
+pub(super) fn held_slider(
+    ui: &mut Ui,
+    stamp: Stamp,
+    original: f64,
+    add: impl FnOnce(&mut Ui, &mut f64) -> egui::Response,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let key = ui.next_auto_id().with("held-slider");
+    let drag = ui
+        .data_mut(|data| data.remove_temp::<Option<(Stamp, f64)>>(key))
+        .flatten()
+        .filter(|(started, _)| *started == stamp);
+    let mut value = drag.map_or(original, |(_, value)| value);
+    let response = add(ui, &mut value);
+    let stale = (response.dragged() || response.drag_stopped())
+        && !response.drag_started()
+        && drag.is_none();
+    if stale || ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
+        return (None, response, None);
+    }
+    let touch = mixer::pointer_touch(ui, &response, value, original);
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(key, Some((stamp, value))));
+        return (None, response, touch);
+    }
+    let edited = response.changed() || response.drag_stopped();
+    (
+        (edited && value != original).then_some(value),
+        response,
+        touch,
+    )
+}
+
 pub(super) fn parameter_groups(
     ui: &mut Ui,
     params: &[Parameter],
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+    audition: Option<Audition>,
     changed: impl FnMut(usize, f64),
 ) {
     let (host, numbers) = match automation {
@@ -306,7 +360,7 @@ pub(super) fn parameter_groups(
         ),
         None => (Host::Local, Scope::local(ui)),
     };
-    show_groups(ui, params, host, &numbers, changed);
+    show_groups(ui, params, host, audition, &numbers, changed);
 }
 
 /// The same rows for the child of the enclosing [`RackChild`] scope.
@@ -314,23 +368,32 @@ pub(super) fn rack_parameter_groups(
     ui: &mut Ui,
     session: &ndms_session::ProjectSession,
     params: &[Parameter],
+    audition: Audition,
     changed: impl FnMut(usize, f64),
 ) {
     let numbers = Scope::local(ui);
-    show_groups(ui, params, Host::Rack(session), &numbers, changed);
+    show_groups(
+        ui,
+        params,
+        Host::Rack(session),
+        Some(audition),
+        &numbers,
+        changed,
+    );
 }
 
 fn show_groups(
     ui: &mut Ui,
     params: &[Parameter],
     host: Host<'_>,
+    audition: Option<Audition>,
     numbers: &Scope,
     mut changed: impl FnMut(usize, f64),
 ) {
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
             for param in items {
-                param.show(ui, host, numbers, &mut changed);
+                param.show(ui, host, audition, numbers, &mut changed);
             }
         };
         if group == 0 {
@@ -443,24 +506,40 @@ fn effect_automation<'a>(
         }
         DeviceKind::Instrument => return None,
     };
-    let (track, ..) = session.song_midi_device(card.id)?;
-    if session.device_id(track, card.stage, card.slot) != Some(card.id) {
+    let owner = if session.master_audio_device_id(card.slot) == Some(card.id) {
+        TrackId::MASTER
+    } else {
+        session.song_midi_device(card.id)?.0
+    };
+    if session.device_id(owner, card.stage, card.slot) != Some(card.id) {
         return None;
     }
+    let (track, target) = lane_owner(owner, card, index);
     Some(crate::control_automation::Control {
         session,
-        track: Some(track),
+        track,
         key: AutomationLaneKey(kind, card.slot as i64, index as i64),
-        target: AutomationTarget::Device {
-            device: card.id,
-            param: index,
-        },
+        target,
         reset: Command::SetDeviceParameter {
             device: card.id,
             index,
             value: default.into(),
         },
     })
+}
+
+/// Where a device control keeps its lane. The Master has no track of its own.
+pub(super) fn lane_owner(
+    owner: TrackId,
+    card: Card<'_>,
+    param: usize,
+) -> (Option<TrackId>, AutomationTarget) {
+    if owner == TrackId::MASTER {
+        let index = card.slot;
+        return (None, AutomationTarget::MasterDevice { index, param });
+    }
+    let device = card.id;
+    (Some(owner), AutomationTarget::Device { device, param })
 }
 
 pub(super) fn parameters(
@@ -683,6 +762,36 @@ pub(crate) fn learnable_effect_parameters(
     })
 }
 
+/// What a controller's knobs move. Some settings, such as a lookahead, cannot hold a lane.
+pub(super) fn surface_controls(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> Vec<Parameter> {
+    let mut controls: Vec<_> = automatable_controls(document, stage, node).collect();
+    if controls.is_empty() {
+        return controls;
+    }
+    let mut others: Vec<_> = learnable_effect_parameters(stage, node)
+        .map(|(index, ..)| index)
+        .collect();
+    others.retain(|index| !controls.iter().any(|control| control.index == *index));
+    let known = parameters(stage, node, None).unwrap_or_default();
+    controls.extend(known.into_iter().filter(|p| others.contains(&p.index)));
+    controls.sort_by_key(|control| control.index);
+    controls
+}
+
+/// The names a controller page can use.
+pub(crate) fn surface_parameters(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> Vec<(usize, String)> {
+    let controls = surface_controls(document, stage, node).into_iter();
+    controls.map(|p| (p.index, p.name.into_owned())).collect()
+}
+
 /// The lane picker uses the same values and names as the device card.
 pub(crate) fn automation_parameters(
     document: &ProjectDocument,
@@ -831,7 +940,7 @@ impl AutomationEditor {
         &mut self,
         ui: &mut Ui,
         card: Card<'_>,
-        lanes: &Value,
+        chain: Chain<'_>,
         params: &[Parameter],
         support: &[usize],
         commands: &mut Vec<Command>,
@@ -842,6 +951,7 @@ impl AutomationEditor {
         let Some(first) = eligible.next() else {
             return;
         };
+        let lanes = &chain.node["automation"];
         ui.collapsing("Automation", |ui| {
             let selected = self
                 .selection
@@ -896,10 +1006,7 @@ impl AutomationEditor {
             let Some(parameter) = params.iter().find(|parameter| parameter.index == current) else {
                 return;
             };
-            let target = AutomationTarget::Device {
-                device: card.id,
-                param: parameter.index,
-            };
+            let (_, target) = lane_owner(chain.track, card, parameter.index);
             let points = automation_points(lanes, card.slot, parameter.index);
             if !points.is_empty() {
                 ScrollArea::vertical()

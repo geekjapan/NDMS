@@ -216,8 +216,7 @@ impl Playback {
     pub(crate) fn submit_card_action(
         &mut self,
         session: &ProjectSession,
-        track: usize,
-        slot: usize,
+        effect: EffectId,
         kind: u32,
         action: ndms_effects::DeviceAction,
     ) -> Result<SessionRequestId, &'static str> {
@@ -225,8 +224,11 @@ impl Playback {
             return Err("This device does not support the selected action.");
         }
         let target = DeviceActionTarget::Audio {
-            track: Some(track),
-            slot,
+            track: match effect.node {
+                NodeId::Track(track) => Some(track),
+                NodeId::Master => None,
+            },
+            slot: effect.slot.ok_or("Unknown audio effect.")?,
             kind,
             action,
         };

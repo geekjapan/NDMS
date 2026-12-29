@@ -10,6 +10,7 @@ use ndms_session::{
 
 use super::{
     Card, Chain, device_name,
+    effect_panel::preview::Audition,
     factory_kits::{self, Target},
     parameters::Parameter,
     sampler::source,
@@ -912,6 +913,7 @@ fn voice_fx(
                         edit(RhythmEdit::RemoveVoiceFx { voice, index });
                     }
                 });
+                let audition = Audition::rhythm_voice(chain.session, chain.track, voice, index);
                 let metadata = ndms_effects::builtin_parameters(fx.kind).unwrap_or_default();
                 for (parameter, info) in metadata.iter().enumerate().filter(|(_, info)| {
                     info.minimum < info.maximum
@@ -925,14 +927,17 @@ fn voice_fx(
                                 .get(parameter)
                                 .copied()
                                 .unwrap_or(info.default);
-                            if let Some(value) = mixer::number(
+                            let (changed, response, touch) = mixer::number_response_with_touch(
                                 ui,
                                 f64::from(value),
                                 f64::from(info.minimum)..=f64::from(info.maximum),
                                 f64::from(info.maximum - info.minimum) / 250.0,
                                 3,
                                 info.name,
-                            ) {
+                            );
+                            if audition.follow(&response, parameter, touch)
+                                && let Some(value) = changed
+                            {
                                 edit(RhythmEdit::SetVoiceFx {
                                     voice,
                                     index,

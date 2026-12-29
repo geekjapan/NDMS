@@ -8,7 +8,10 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from inventory import collect, collect_notices, dependency_files, release_version, sha256, supplement_notices
+from inventory import (
+    BUNDLED, REGISTER, check_register, collect, collect_notices, dependency_files, release_version, sha256,
+    supplement_notices,
+)
 
 
 class ReleaseVersionTest(unittest.TestCase):
@@ -57,6 +60,21 @@ class LocalDependencyTest(unittest.TestCase):
             for path in files["bundled_skill_notices"]:
                 original = root / "crates/mcp/resources/skills" / Path(path).name
                 self.assertEqual(sha256(Path(out) / path), sha256(original))
+
+    def test_help_register_lists_the_notices_of_this_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        target = "x86_64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as out:
+            resources = Path(out)
+            dependencies = collect(root, target, resources)
+            check_register(root, target, resources, dependencies, collect_notices(root, resources))
+        register = json.loads((root / REGISTER).read_bytes())
+        self.assertGreater(len(dependencies), 300)
+        self.assertEqual([row["name"] for row in register["components"] if "version" not in row],
+                         [name for name, _, _ in BUNDLED])
+        for row in register["components"]:
+            self.assertTrue(row["license"] and row["notices"], row["name"])
+            self.assertTrue(all(register["texts"][key] for _, key in row["notices"]), row["name"])
 
     def test_cross_target_keeps_only_resolved_host_build_dependencies(self):
         root = Path(__file__).resolve().parents[2]

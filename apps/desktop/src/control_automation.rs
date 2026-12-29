@@ -163,8 +163,9 @@ impl Control<'_> {
             response,
             Menu {
                 stamp,
+                target: Some(self.target),
                 controller: Some(&|ui| match page {
-                    Some(page) => crate::midi_monitor::page_menu(ui, page),
+                    Some(page) => crate::midi_monitor::knob_menu(ui, page),
                     None => crate::midi_monitor::controller_menu(ui, &self),
                 }),
                 overridden: resume.is_some(),
@@ -256,6 +257,7 @@ pub(crate) fn menu(
         response,
         Menu {
             stamp,
+            target: None,
             controller: None,
             overridden,
             automated,
@@ -267,6 +269,7 @@ pub(crate) fn menu(
 
 struct Menu<'a> {
     stamp: Stamp,
+    target: Option<AutomationTarget>,
     controller: Option<&'a dyn Fn(&mut Ui)>,
     overridden: bool,
     automated: bool,
@@ -278,6 +281,7 @@ fn menu_inner(
     response: &Response,
     Menu {
         stamp,
+        target,
         controller,
         overridden,
         automated,
@@ -296,6 +300,10 @@ fn menu_inner(
         ui.painter().circle_filled(marker, 2.5, themed(AMBER));
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if let Some(target) = target {
+        crate::midi_monitor::marks::control(ui, response, target);
     }
     popup(ui, response, stamp)?
         .show(|ui| {
@@ -337,10 +345,10 @@ fn menu_inner(
 
 /// The menu of a control without a lane: only its place on the controller's knobs.
 pub(crate) fn show_page(ui: &Ui, response: &Response, page: &PageParameter<'_>) {
-    if crate::midi_monitor::has_page_menu(ui, page)
+    if crate::midi_monitor::has_knob_menu(ui, page)
         && let Some(popup) = popup(ui, response, page.session.stamp())
     {
-        popup.show(|ui| crate::midi_monitor::page_menu(ui, page));
+        popup.show(|ui| crate::midi_monitor::knob_menu(ui, page));
     }
 }
 

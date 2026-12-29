@@ -210,11 +210,11 @@ fn page_parameter(menu: &Menu, parameter: &PageParameter<'_>) -> Option<pages::P
     pages::Parameter::new(parameter, menu.layout.as_ref()?, menu.focus)
 }
 
-pub(in crate::midi_monitor) fn has_page_menu(ui: &Ui, parameter: &PageParameter<'_>) -> bool {
+pub(in crate::midi_monitor) fn has_knob_menu(ui: &Ui, parameter: &PageParameter<'_>) -> bool {
     current_menu(ui, parameter.session).is_some_and(|m| page_parameter(&m, parameter).is_some())
 }
 
-pub(in crate::midi_monitor) fn page_menu(ui: &mut Ui, parameter: &PageParameter<'_>) {
+pub(in crate::midi_monitor) fn knob_menu(ui: &mut Ui, parameter: &PageParameter<'_>) {
     if let Some(menu) = current_menu(ui, parameter.session)
         && let Some(parameter) = page_parameter(&menu, parameter)
     {
@@ -238,7 +238,7 @@ pub(in crate::midi_monitor) fn controller_menu(
         AutomationTarget::Send { track, bus } => Target::Send(track, bus),
         AutomationTarget::Device { .. } => {
             if let Some(parameter) = pages::device_parameter(control) {
-                page_menu(ui, &parameter);
+                knob_menu(ui, &parameter);
             }
             return;
         }

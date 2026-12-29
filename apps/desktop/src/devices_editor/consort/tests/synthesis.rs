@@ -17,7 +17,9 @@ fn f1257_parameter_list_names_the_wave_and_uses_the_synced_rate_without_rewritin
     let out = h.ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             for group in params.chunks(12).take(6) {
-                parameter_groups(ui, group, None, |_, _| panic!("display changed a value"));
+                parameter_groups(ui, group, None, None, |_, _| {
+                    panic!("display changed a value")
+                });
             }
         });
     });

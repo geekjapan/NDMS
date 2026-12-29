@@ -534,17 +534,24 @@ impl RackDetails {
                     match &child.parameters {
                         Ok(params) => {
                             let session = edit.session();
+                            let audition = edit.audition(index, address.kind, address.slot);
                             let scope = edit.child(index, address, child.value.clone());
                             scope.scope(ui, |ui| {
-                                rack_parameter_groups(ui, session, params, |parameter, value| {
-                                    edit.apply(RackEdit::SetDeviceParameter {
-                                        chain: index,
-                                        kind: address.kind,
-                                        slot: address.slot,
-                                        index: parameter,
-                                        value,
-                                    });
-                                });
+                                rack_parameter_groups(
+                                    ui,
+                                    session,
+                                    params,
+                                    audition,
+                                    |parameter, value| {
+                                        edit.apply(RackEdit::SetDeviceParameter {
+                                            chain: index,
+                                            kind: address.kind,
+                                            slot: address.slot,
+                                            index: parameter,
+                                            value,
+                                        });
+                                    },
+                                );
                             });
                         }
                         Err(error) => {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Button, Id, Ui};
+use ndms_engine::RackControl;
 use ndms_racks::{RackKind, RackReadback};
 use ndms_session::{DeviceId, FactoryKitDestination, ProjectSession, RackEdit, Stamp, TrackId};
 
@@ -166,17 +167,20 @@ pub(in crate::devices_editor::racks) fn show(
     }
     if edit.outer_chain.is_none() {
         ui.horizontal_wrapped(|ui| {
-            scalar(ui, "Swing", rack.controls.swing, 0.0..=1.0, |swing| {
+            let held = edit.held(RackControl::Swing);
+            scalar(ui, "Swing", rack.controls.swing, 0.0..=1.0, held, |swing| {
                 edit.apply(RackEdit::SetKitTiming {
                     swing: Some(swing),
                     humanize: None,
                 });
             });
+            let held = edit.held(RackControl::Humanize);
             scalar(
                 ui,
                 "Humanize",
                 rack.controls.humanize,
                 0.0..=1.0,
+                held,
                 |humanize| {
                     edit.apply(RackEdit::SetKitTiming {
                         swing: None,
