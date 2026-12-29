@@ -245,7 +245,8 @@ fn rack_effect_windows_command_the_running_effect() {
     ] {
         let after = |click: bool| {
             let mut window = RackWindow::open(kind);
-            window.play(40_000);
+            // The tone turns quiet at 42,000 frames, so a held peak stands above the signal.
+            window.play(43_000);
             if click {
                 if kind == 8 {
                     window.click("Wear");
