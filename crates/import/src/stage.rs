@@ -169,9 +169,9 @@ fn stage_blocks(
     let mut analysis = WaveformBuilder::default();
     let mut probe = crate::measure::SampleProbe::new(source.sample_rate);
     let mut wav = WavWriter::new(temp.as_file(), source)?;
-    blocks.read(|block| {
+    blocks.read_measured(|block, measured| {
         wav.write(block, |bytes| digest.update(bytes))?;
-        probe.push(block)?;
+        probe.push(measured)?;
         analysis.push(&block.frames)?;
         report(source, wav.frames, &block.frames)
     })?;

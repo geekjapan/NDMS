@@ -266,6 +266,57 @@ fn f0903_an_import_plays_the_first_two_of_any_number_of_channels() {
     assert!(stage_import(&path, root.path()).is_err());
 }
 
+/// SampleAnalysis.cpp:40-49 and TempoDetect.cpp:35-39.
+#[test]
+fn f0903_measurements_hear_every_channel_of_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let rate = 8_000;
+    // Only the third of four channels sounds: a G major chord and two clicks a second.
+    let mono: Vec<f32> = (0..rate * 8)
+        .map(|frame| {
+            let beat = (frame % (rate / 2)) as f32 / rate as f32;
+            let turn = frame as f32 / rate as f32 * 400.0 * std::f32::consts::TAU;
+            let tone: f32 = [1.0, 1.25, 1.5]
+                .map(|ratio| (turn * ratio).sin())
+                .iter()
+                .sum();
+            tone * 0.05 + if beat < 0.005 { 0.2 } else { 0.0 }
+        })
+        .collect();
+    let quad: Vec<_> = mono
+        .iter()
+        .flat_map(|&s| [0.0, 0.0, s * 4.0, 0.0])
+        .collect();
+    let write = |name: &str, channels, samples: &[f32]| {
+        let path = root.path().join(name);
+        let mut source = float_wav(channels, rate, samples);
+        source.rewind().unwrap();
+        std::io::copy(&mut source, &mut File::create(&path).unwrap()).unwrap();
+        path
+    };
+    let (quad, mono) = (write("quad.wav", 4, &quad), write("mono.wav", 1, &mono));
+    let measured = |path: &std::path::Path| {
+        let (summary, head) = ndms_import::inspect_sample(path, || false).unwrap();
+        let tempo = stage_import(path, root.path()).unwrap().tempo_bpm;
+        assert_eq!(tempo, Some(summary.bpm));
+        let head: Vec<_> = head
+            .frames
+            .iter()
+            .map(|frame| frame[0] * 0.5 + frame[1] * 0.5)
+            .collect();
+        (
+            summary.duration,
+            summary.bpm,
+            summary.key,
+            summary.tail_ratio,
+            head,
+        )
+    };
+    let expected = measured(&mono);
+    assert_eq!((expected.0, expected.1, expected.2.0), (8.0, 120.0, 7));
+    assert_eq!(measured(&quad), expected);
+}
+
 #[test]
 fn mono_wav_keeps_first_frames_and_rejects_a_prefix_over_budget() {
     let root = tempfile::tempdir().unwrap();
