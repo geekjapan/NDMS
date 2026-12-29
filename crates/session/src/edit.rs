@@ -963,6 +963,12 @@ impl<'a> Candidate<'a> {
                 index,
                 points,
             } => crate::curves::replace_automation(self, *target, *index, points)?,
+            ReplaceLanePoints {
+                track,
+                index,
+                expected,
+                points,
+            } => crate::curves::replace_lane_points(self, *track, *index, *expected, points)?,
             SetAutomationPoint {
                 target,
                 beat,

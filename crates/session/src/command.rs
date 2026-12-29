@@ -1355,6 +1355,15 @@ pub enum Command {
         index: usize,
         points: Vec<crate::AutomationBreakpoint>,
     },
+    /// Replace the points of a saved lane of a device in a rack, which has no target of its own.
+    /// `expected` is the address from [`crate::saved_lane_address`].
+    #[serde(skip)]
+    ReplaceLanePoints {
+        track: Option<TrackId>,
+        index: usize,
+        expected: Option<[i64; 5]>,
+        points: Vec<crate::AutomationBreakpoint>,
+    },
     SetAutomationPoint {
         target: AutomationTarget,
         beat: f64,

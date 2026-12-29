@@ -110,7 +110,10 @@ impl Catalog {
     #[cfg(feature = "worker")]
     pub(crate) fn enables(&self, operation: &str) -> bool {
         if operation == "add_plugin_param_automation" {
-            return self.automation.is_some();
+            return self
+                .automation
+                .as_ref()
+                .is_some_and(automation::Publication::has_effects);
         }
         let instrument = operation != "add_plugin_effect";
         self.entries

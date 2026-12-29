@@ -14,7 +14,7 @@ pub(super) struct RackMidiLane {
     pub before: f64,
 }
 
-fn control(
+pub(super) fn control(
     state: &RackState,
     chain: usize,
     slot: usize,

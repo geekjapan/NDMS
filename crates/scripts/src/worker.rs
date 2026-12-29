@@ -629,7 +629,13 @@ fn stage_other_edit<'js>(
             &serde_json::json!({"trackId":track,"pads":pads,"warning":""}),
         )?);
     }
-    if matches!(edit, Edit::AddPluginParamAutomation { .. }) {
+    if matches!(edit, Edit::AddPluginParamAutomation { .. })
+        || state
+            .plugin_catalog
+            .automation
+            .as_ref()
+            .is_some_and(|grant| grant.covers(&state.project, &edit))
+    {
         if !state.local_run
             || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),

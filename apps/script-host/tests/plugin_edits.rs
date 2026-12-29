@@ -638,3 +638,74 @@ fn hosted_automation_refuses_missing_revoked_stale_and_tampered_access() {
     );
     assert_eq!(session.document().manifest(), &intervening);
 }
+
+/// AutomationTools.cs:94-95 adds the lane by the stable ID. The grant names the instrument.
+#[test]
+fn f2215_a_shared_plug_in_instrument_takes_a_lane_under_the_script_grant() {
+    let (host, session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    let instrument = json!({"kind":-1,"pluginId":EFFECT,"bypassed":false});
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Shared","instrument":instrument,"automation":[
+            {"target":0,"points":[]},
+            {"target":3,"deviceIndex":-1,"pluginParamId":"9","points":[]}
+        ]},
+        {"type":1,"name":"Other","instrument":instrument}
+    ]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let shared = json!({"plugin_automation":{
+        "stamp":session.stamp(), "effects":[],
+        "instruments":[{"track":track,"device":device,"plugin":EFFECT,
+            "name":"Synthetic synth","parameters":[[9,"Previous"],[41,"Cutoff"]]}],
+    }});
+    let live = || Arc::new(AtomicBool::new(true));
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:"change",run({trackId}) {
+        const desc=nota.describe_device({device:{track:trackId,chain:"instrument"}});
+        const add=paramId=>nota.add_instrument_param_automation({trackId,paramId});
+        return [desc.identity.family,desc.parameters.map(p=>p.id),
+            add("vst2-p41"),add("41"),add("vst2-p9"),typeof nota.add_plugin_param_automation];
+    }})"#;
+    let staged = stage(
+        &host,
+        &session,
+        source,
+        Some(shared.to_string()),
+        live(),
+        &cancel,
+    )
+    .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!(["instrument", ["vst2-p9", "vst2-p41"], 2, 2, 1, "undefined"])
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][2],
+        json!({"target":3,"deviceIndex":-1,"paramIndex":-1,"pluginParamId":"vst2-p41","points":[]})
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    let mut shared = shared;
+    shared["plugin_automation"]["stamp"] = json!(session.stamp());
+    let second = session.track_id(1).unwrap();
+    for (snapshot, track, id) in [
+        (None, track, "vst2-p41"),
+        (Some(&shared), second, "vst2-p41"),
+        (Some(&shared), track, "vst2-p42"),
+    ] {
+        let source = format!(
+            r#"tool({{can:"change",run() {{
+                try {{ nota.add_instrument_param_automation({{trackId:{},paramId:"{id}"}}); }} catch {{}}
+            }}}})"#,
+            json!(track)
+        );
+        let snapshot = snapshot.map(|shared| shared.to_string());
+        assert!(stage(&host, &session, &source, snapshot, live(), &cancel).is_err());
+    }
+    assert_eq!(session.document().manifest(), &before);
+}

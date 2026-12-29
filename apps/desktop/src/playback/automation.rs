@@ -112,7 +112,21 @@ impl Playback {
             .into_iter()
             .filter_map(|item| match item {
                 HostedAutomation::Effect(effect) => Some(effect),
-                HostedAutomation::Instrument { .. } => None,
+                HostedAutomation::Instrument {
+                    device,
+                    plugin,
+                    name,
+                    sample_rate,
+                    sample_offsets,
+                    parameters,
+                } => ApprovedHostedAutomation::new_instrument(
+                    device,
+                    plugin,
+                    name,
+                    sample_rate,
+                    sample_offsets,
+                    parameters.to_vec(),
+                ),
             })
             .collect()
     }

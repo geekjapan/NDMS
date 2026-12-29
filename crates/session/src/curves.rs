@@ -3,9 +3,12 @@
 pub(crate) mod builtin;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
+mod rack_lanes;
 mod rack_midi;
 mod recording;
 use rack_midi::RackMidiLane;
+pub(crate) use rack_lanes::replace_points as replace_lane_points;
+pub use rack_lanes::saved_lane_address;
 pub use recording::{ParameterCheckpoint, RecordedParameters};
 
 use serde_json::{Value, json};
@@ -706,18 +709,39 @@ pub(crate) fn replace_automation(
     {
         return Err(SessionError::InvalidEdit("automation lane is unavailable"));
     }
-    let previous = &lane["points"];
-    if !previous.is_null() && !previous.is_array() {
-        return Err(SessionError::MalformedField("automation points"));
-    }
-    validate_saved_points(items(previous))?;
-    locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
     // The track mixer can interpolate from a point before beat zero. Other
     // targets (including instrument parameters) require nonnegative beats.
     let first_beat = match target {
         AutomationTarget::Volume { .. } | AutomationTarget::Pan { .. } => -1e8,
         _ => 0.,
     };
+    if matches!(target, AutomationTarget::Send { .. }) {
+        edit.validate_audio_routes = true;
+    }
+    write_points(
+        edit,
+        (address.track, index),
+        target == AutomationTarget::Tempo,
+        first_beat,
+        address.range,
+        points,
+    )
+}
+
+fn write_points(
+    edit: &mut Candidate<'_>,
+    (track, index): (Option<usize>, usize),
+    tempo: bool,
+    first_beat: f64,
+    range: (f64, f64),
+    points: &[AutomationBreakpoint],
+) -> Result<(), SessionError> {
+    let previous = &automation_owner(&edit.manifest, track)["automation"][index]["points"];
+    if !previous.is_null() && !previous.is_array() {
+        return Err(SessionError::MalformedField("automation points"));
+    }
+    validate_saved_points(items(previous))?;
+    locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
     let mut sorted = Vec::with_capacity(points.len());
     for &AutomationBreakpoint { beat, value, curve } in points {
         validate_number(
@@ -726,21 +750,14 @@ pub(crate) fn replace_automation(
             1e8,
             "automation beat is outside the timeline",
         )?;
-        validate_point(
-            Some(AutomationPoint { value, curve }),
-            address.range.0,
-            address.range.1,
-        )?;
+        validate_point(Some(AutomationPoint { value, curve }), range.0, range.1)?;
         sorted.push(ClipEnvelopePoint { beat, value, curve });
     }
     // Equal beats retain the incoming and outgoing sides in caller order.
     sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
     let rows = crate::clip_edit::saved_envelope(Some(previous), &sorted)?;
-    if matches!(target, AutomationTarget::Send { .. }) {
-        edit.validate_audio_routes = true;
-    }
-    mapping::edit_lane(edit, target == AutomationTarget::Tempo, |manifest| {
-        let owner = automation_owner_mut(manifest, address.track)?;
+    mapping::edit_lane(edit, tempo, |manifest| {
+        let owner = automation_owner_mut(manifest, track)?;
         owner["automation"][index]["points"] = Value::Array(rows);
         Ok(())
     })

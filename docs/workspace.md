@@ -281,9 +281,9 @@ MCP の `library` と `scripting` を使います。一覧の読み取りに加�
 
 ### プラグインのオートメーションを書く
 
-MCP の `arrangement` と `scripting` を使います。稼働中のエフェクトを承認したうえで、**Share and edit automation for approved running plug-in effects** と **Let approved local scripts describe plug-in parameters and add automation lanes** を有効にします。プラグインの挿入とは別に許可できます。
+MCP の `arrangement` と `scripting` を使います。稼働中のエフェクトや音源を承認したうえで、**Share and edit automation for approved running plug-in effects and instruments** と **Let approved local scripts describe plug-in parameters and add automation lanes** を有効にします。プラグインの挿入とは別に許可できます。
 
-`nota.describe_device({device:{track:trackId, chain:"audio", index:deviceIndex}})` の `parameters` から対象の `id` を選び、`nota.add_plugin_param_automation({trackId,deviceIndex,paramId})` に渡します。マスターは `trackId:0` です。マスターの機器をラックにまとめた直後は、再生側の準備が整ってからスクリプトを再実行します。パラメーター一覧が実行時の共有データ上限に収まらない場合は、この操作を利用できません。
+`nota.describe_device({device:{track:trackId, chain:"audio", index:deviceIndex}})` の `parameters` から対象の `id` を選び、`nota.add_plugin_param_automation({trackId,deviceIndex,paramId})` に渡します。トラックの音源は `chain:"instrument"` で調べ、`nota.add_instrument_param_automation({trackId,paramId})` に渡します。プラグインのレーンのポイントは MCP の `set_automation_points` で書き、スクリプトからは書けません。マスターは `trackId:0` です。マスターの機器をラックにまとめた直後は、再生側の準備が整ってからスクリプトを再実行します。パラメーター一覧が実行時の共有データ上限に収まらない場合は、この操作を利用できません。
 
 ### MIDI 入力と操作を共有する
 

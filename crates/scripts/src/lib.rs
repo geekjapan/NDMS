@@ -1283,7 +1283,11 @@ impl ScriptHost {
                 return Err(ScriptError::Input("MIDI previews cannot make changes"));
             }
             project.sidechains.observe_edit(&edit);
-            if matches!(edit, wire::Edit::AddPluginParamAutomation { .. }) {
+            if matches!(edit, wire::Edit::AddPluginParamAutomation { .. })
+                || plugin_catalog
+                    .current_automation(run.stamp)
+                    .is_some_and(|grant| grant.covers(&project, &edit))
+            {
                 let grant = plugin_catalog
                     .current_automation(run.stamp)
                     .filter(|_| run.live_publication.is_some())
@@ -1626,17 +1630,25 @@ impl ScriptHost {
                 let action =
                     action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;
                 let mut automation = std::mem::take(&mut project.automation);
-                let (key, _) = automation
+                let (staged, _) = automation
                     .stage(&project, id, Some(&action))
                     .map_err(ScriptError::Input)?;
                 project.automation = automation;
-                commands.push(Command::EditBuiltinAutomation {
-                    track: (id != 0)
-                        .then(|| track_order::resolve_track(&ids, id))
-                        .transpose()?,
-                    expected: key.ok_or(ScriptError::Input("unexpected no-op automation edit"))?,
-                    action,
-                });
+                let track = (id != 0)
+                    .then(|| track_order::resolve_track(&ids, id))
+                    .transpose()?;
+                match staged.ok_or(ScriptError::Input("unexpected no-op automation edit"))? {
+                    automation::StagedLane::Builtin(expected) => {
+                        commands.push(Command::EditBuiltinAutomation {
+                            track,
+                            expected,
+                            action,
+                        });
+                    }
+                    automation::StagedLane::Rack(address) => {
+                        commands.extend(automation::rack_lane_commands(track, address, action));
+                    }
+                }
             } else if let Some((staged, _)) = edit
                 .stage_rack_grouping(&mut project)
                 .map_err(ScriptError::Input)?

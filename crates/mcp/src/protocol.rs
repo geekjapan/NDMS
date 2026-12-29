@@ -429,7 +429,10 @@ pub(crate) fn dispatch(
                 };
             }
             let target = if (tool.access == Access::AutomationChange
-                || matches!(tool.name, "describe_device" | "set_automation_points"))
+                || matches!(
+                    tool.name,
+                    "describe_device" | "set_automation_points" | "add_instrument_param_automation"
+                ))
                 && let Some(grant) = &catalogs.host.automation
             {
                 Target::Automation(tool, grant.clone())
@@ -590,6 +593,17 @@ impl Call {
                         if stamp == session.stamp() && tool.name == "set_automation_points" =>
                     {
                         tools::automation::set_points(&self.arguments, session, stamp, automation)
+                    }
+                    Some(stamp)
+                        if stamp == session.stamp()
+                            && tool.name == "add_instrument_param_automation" =>
+                    {
+                        tools::automation::add_instrument_lane(
+                            &self.arguments,
+                            session,
+                            stamp,
+                            automation,
+                        )
                     }
                     Some(stamp)
                         if stamp == session.stamp()

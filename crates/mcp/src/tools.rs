@@ -884,7 +884,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("add_instrument_track", ["instruments"], Change, "Add a track using a supported built-in instrument and return its id.", "kind":"integer"),
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
-    tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for a built-in instrument parameter by the stable id from describe_device.", "trackId":"integer","paramId":"string"),
+    tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for an instrument parameter by the stable id from describe_device. A plug-in instrument must be approved, running and shared by the owner.", "trackId":"integer","paramId":"string"),
     tool!("add_plugin_param_automation", ["arrangement"], AutomationChange, "Add automation for an approved hosted plug-in effect parameter by its stable id from describe_device. Returns the lane index, or -1 if not found.", "trackId":"integer","deviceIndex":"integer","paramId":"string"),
     tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
@@ -1374,7 +1374,7 @@ pub(crate) fn edit(
             )?;
             Ok(Value::Null)
         }
-        "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {
+        "add_automation_lane" | "remove_automation_lane" => {
             automation::edit(name, args, session, expected)
         }
         "set_sections"

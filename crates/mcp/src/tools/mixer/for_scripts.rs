@@ -313,7 +313,7 @@ impl LiveReadPublication {
                 .map(|cpu| json!(cpu)),
         };
         // Stop at the run budget before a large table can displace independent grants.
-        if view.plugin_automation.is_some() {
+        while view.plugin_automation.is_some() {
             let mut out = LimitedSnapshot {
                 bytes: Vec::new(),
                 limit: max_bytes,
@@ -321,7 +321,10 @@ impl LiveReadPublication {
             match serde_json::to_writer(&mut out, &view) {
                 Ok(()) => return String::from_utf8(out.bytes).map_err(|e| e.to_string()),
                 Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
-                    view.plugin_automation = None;
+                    // A large instrument must not take the shared effects along.
+                    view.plugin_automation = view
+                        .plugin_automation
+                        .and_then(|automation| automation.without_instruments());
                 }
                 Err(e) => return Err(e.to_string()),
             }

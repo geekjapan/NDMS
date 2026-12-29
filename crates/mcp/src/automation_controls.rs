@@ -2,16 +2,22 @@
 // Automation tools adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_session::{
-    AutomationTarget, DeviceKind, HostedEffect, PluginId, ProjectSession, Stamp, TrackId,
+    AutomationTarget, DeviceId, HostedEffect, PluginId, ProjectSession, Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
 use crate::tools::{index, session_error};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Owner {
+    Effect(HostedEffect),
+    Instrument(DeviceId),
+}
+
 /// Parameter metadata obtained from a processing worker the owner already approved.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovedHostedAutomation {
-    effect: HostedEffect,
+    owner: Owner,
     plugin: PluginId,
     name: String,
     sample_rate: u32,
@@ -23,6 +29,18 @@ pub struct ApprovedHostedAutomation {
 pub(crate) struct ScriptAutomation {
     stamp: Stamp,
     effects: Vec<ScriptEffect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instruments: Vec<ScriptInstrument>,
+}
+
+impl ScriptAutomation {
+    /// The effects alone, when instruments were shared next to them.
+    pub(crate) fn without_instruments(self) -> Option<Self> {
+        (!self.effects.is_empty() && !self.instruments.is_empty()).then(|| Self {
+            instruments: Vec::new(),
+            ..self
+        })
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -35,9 +53,55 @@ struct ScriptEffect {
     parameters: std::sync::Arc<[(u32, String)]>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ScriptInstrument {
+    device: DeviceId,
+    track: u32,
+    plugin: PluginId,
+    name: String,
+    parameters: std::sync::Arc<[(u32, String)]>,
+}
+
 impl ApprovedHostedAutomation {
     pub fn new(
         effect: HostedEffect,
+        plugin: PluginId,
+        name: String,
+        sample_rate: u32,
+        sample_offsets: bool,
+        parameters: Vec<(u32, String)>,
+    ) -> Option<Self> {
+        Self::owned(
+            Owner::Effect(effect),
+            plugin,
+            name,
+            sample_rate,
+            sample_offsets,
+            parameters,
+        )
+    }
+
+    /// The plug-in instrument of a track.
+    pub fn new_instrument(
+        device: DeviceId,
+        plugin: PluginId,
+        name: String,
+        sample_rate: u32,
+        sample_offsets: bool,
+        parameters: Vec<(u32, String)>,
+    ) -> Option<Self> {
+        Self::owned(
+            Owner::Instrument(device),
+            plugin,
+            name,
+            sample_rate,
+            sample_offsets,
+            parameters,
+        )
+    }
+
+    fn owned(
+        owner: Owner,
         plugin: PluginId,
         name: String,
         sample_rate: u32,
@@ -54,7 +118,7 @@ impl ApprovedHostedAutomation {
             && unique.len() == parameters.len()
             && parameters.iter().all(|(_, label)| valid_label(label)))
         .then_some(Self {
-            effect,
+            owner,
             plugin,
             name,
             sample_rate,
@@ -63,17 +127,35 @@ impl ApprovedHostedAutomation {
         })
     }
 
-    fn for_script(&self, session: &ProjectSession) -> Option<ScriptEffect> {
-        let (track, slot, node) = session.hosted_effect(self.effect, self.plugin)?;
+    fn effect_for_script(&self, session: &ProjectSession) -> Option<ScriptEffect> {
+        let Owner::Effect(effect) = self.owner else {
+            return None;
+        };
+        let (track, slot, node) = session.hosted_effect(effect, self.plugin)?;
         let track = u32::try_from(track.map_or(0, u64::from)).ok()?;
         (node["bypassed"] != true
             && node["sidechainSource"]
                 .as_i64()
                 .is_none_or(|source| source < 0))
         .then(|| ScriptEffect {
-            effect: self.effect,
+            effect,
             track,
             slot,
+            plugin: self.plugin,
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
+        })
+    }
+
+    fn instrument_for_script(&self, session: &ProjectSession) -> Option<ScriptInstrument> {
+        let Owner::Instrument(device) = self.owner else {
+            return None;
+        };
+        let (track, _, node) = session.hosted_automation_device(device, self.plugin)?;
+        let track = u32::try_from(u64::from(track?)).ok()?;
+        (node["bypassed"] != true).then(|| ScriptInstrument {
+            device,
+            track,
             plugin: self.plugin,
             name: self.name.clone(),
             parameters: self.parameters.clone(),
@@ -88,12 +170,26 @@ impl ApprovedHostedAutomation {
         &self.parameters
     }
 
-    pub fn matches(&self, session: &ProjectSession, track: Option<TrackId>, slot: usize) -> bool {
-        session
-            .hosted_effect(self.effect, self.plugin)
-            .is_some_and(|(owner, index, node)| {
-                owner == track && index == slot && node["bypassed"] != true
-            })
+    /// A track instrument has no insert slot.
+    pub fn matches(
+        &self,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        slot: impl Into<Option<usize>>,
+    ) -> bool {
+        let slot = slot.into();
+        match self.owner {
+            Owner::Effect(effect) => session
+                .hosted_effect(effect, self.plugin)
+                .is_some_and(|(owner, index, node)| {
+                    owner == track && Some(index) == slot && node["bypassed"] != true
+                }),
+            Owner::Instrument(device) => session
+                .hosted_automation_device(device, self.plugin)
+                .is_some_and(|(owner, index, node)| {
+                    owner == track && index.is_none() && slot.is_none() && node["bypassed"] != true
+                }),
+        }
     }
 
     pub fn parameter_number(&self, parameter: &Value) -> Option<u32> {
@@ -104,10 +200,17 @@ impl ApprovedHostedAutomation {
         self.parameters
             .iter()
             .any(|(id, _)| *id == parameter)
-            .then_some(AutomationTarget::HostedEffect {
-                effect: self.effect,
-                plugin: self.plugin,
-                parameter,
+            .then_some(match self.owner {
+                Owner::Effect(effect) => AutomationTarget::HostedEffect {
+                    effect,
+                    plugin: self.plugin,
+                    parameter,
+                },
+                Owner::Instrument(device) => AutomationTarget::HostedDevice {
+                    device,
+                    plugin: self.plugin,
+                    parameter,
+                },
             })
     }
 
@@ -115,7 +218,7 @@ impl ApprovedHostedAutomation {
         &self,
         document: &ndms_session::EditPreview,
         track: Option<usize>,
-        slot: usize,
+        slot: impl Into<Option<usize>>,
     ) -> Result<(), String> {
         ndms_session::validate_hosted_automation(
             document.document(),
@@ -142,21 +245,27 @@ impl AutomationPublication {
         if self.stamp != session.stamp() {
             return None;
         }
-        let effects: Vec<_> = self
-            .hosted
-            .iter()
-            .filter_map(|entry| entry.for_script(session))
+        let hosted = || self.hosted.iter();
+        let effects: Vec<_> = hosted()
+            .filter_map(|entry| entry.effect_for_script(session))
             .collect();
-        (!effects.is_empty()).then_some(ScriptAutomation {
+        let instruments: Vec<_> = hosted()
+            .filter_map(|entry| entry.instrument_for_script(session))
+            .collect();
+        (!effects.is_empty() || !instruments.is_empty()).then_some(ScriptAutomation {
             stamp: self.stamp,
             effects,
+            instruments,
         })
     }
 
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "reenable_automation" => self.reenable,
-            "add_plugin_param_automation" => !self.hosted.is_empty(),
+            "add_plugin_param_automation" => self
+                .hosted
+                .iter()
+                .any(|entry| matches!(entry.owner, Owner::Effect(_))),
             _ => false,
         }
     }
@@ -165,7 +274,7 @@ impl AutomationPublication {
         &self,
         session: &ProjectSession,
         track: Option<TrackId>,
-        slot: usize,
+        slot: Option<usize>,
     ) -> Option<&ApprovedHostedAutomation> {
         (self.stamp == session.stamp())
             .then(|| {
@@ -220,10 +329,6 @@ impl AutomationPublication {
             .keys()
             .any(|key| !matches!(key.as_str(), "track" | "chain" | "index" | "rack"))
             || !device["rack"].is_null()
-            || !device["chain"]
-                .as_str()?
-                .trim()
-                .eq_ignore_ascii_case("audio")
         {
             return None;
         }
@@ -233,15 +338,12 @@ impl AutomationPublication {
         } else {
             index(device, "index").ok()?
         };
-        let effect = match track {
-            Some(track) => {
-                HostedEffect::Track(session.device_id(track, DeviceKind::Audio, slot)?)
-            }
-            None => HostedEffect::Master(slot),
+        let slot = match device["chain"].as_str()?.trim() {
+            chain if chain.eq_ignore_ascii_case("audio") => Some(slot),
+            chain if chain.eq_ignore_ascii_case("instrument") && slot == 0 => None,
+            _ => return None,
         };
-        let grant = self
-            .hosted(session, track, slot)
-            .filter(|grant| grant.effect == effect)?;
+        let grant = self.hosted(session, track, slot)?;
         Some(grant.describe_params(args))
     }
 }
@@ -266,8 +368,12 @@ impl ApprovedHostedAutomation {
         let parameters: Vec<_> = self.parameters.iter().enumerate().skip(offset).take(limit)
             .map(|(index, (id, name))| json!({"index":index,"id":self.plugin.automation_parameter_id(*id),"name":name,"min":0.0,"max":1.0}))
             .collect();
+        let family = match self.owner {
+            Owner::Effect(_) => "audio",
+            Owner::Instrument(_) => "instrument",
+        };
         Ok(json!({
-            "identity":{"family":"audio","kind":null,"name":self.name,"profile":null,
+            "identity":{"family":family,"kind":null,"name":self.name,"profile":null,
                 "profileVersion":null,"plugin":{"id":self.plugin,"name":self.name}},
             "profile":null,"parameterCount":self.parameters.len(),"parameters":parameters,
             "skill":null,"notes":["Stable parameter IDs from the approved audio worker"]

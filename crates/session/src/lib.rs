@@ -16,6 +16,7 @@ mod curves;
 pub use curves::builtin::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
     automation_tempo_at, builtin_instrument_parameter_index,
+    sorted_lane_points,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};
@@ -101,7 +102,7 @@ pub use command::{
     ExpressionDimension, HostedEffect, NoteLiltEdit, NoteSnapshot, RecordInput, SessionNote,
     TrackKind, TrackOutput, WarpMarker,
 };
-pub use curves::RackCustomParameter;
+pub use curves::{RackCustomParameter, saved_lane_address};
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,

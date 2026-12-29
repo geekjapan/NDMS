@@ -175,7 +175,7 @@ impl Grants {
             if crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE {
                 ui.checkbox(
                     &mut self.hosted_automation,
-                    "Share and edit automation for approved running plug-in effects",
+                    "Share and edit automation for approved running plug-in effects and instruments",
                 );
                 if server.has_toolset("scripting") {
                     ui.add_enabled(
