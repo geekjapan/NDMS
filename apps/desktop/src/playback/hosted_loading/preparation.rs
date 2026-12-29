@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::{Action as DesktopAction, Desktop, Workspace, devices_editor::HostedApproval};
+use ndms_plugins::{BinaryFormat, StagedBinary};
+use ndms_session::{Command, DeviceKind};
+use serde_json::json;
+use std::{fs, os::unix::fs::PermissionsExt, thread};
+
+const GATE: PluginId = PluginId::Vst2(43);
+
+fn with_host(test: impl FnOnce(&Context, &ApprovedBinary)) {
+    let executable = std::env::current_exe().unwrap();
+    if executable.file_name().unwrap() != "fixture-desktop" {
+        let dir = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+        let desktop = dir.path().join("fixture-desktop");
+        fs::hard_link(executable, &desktop).unwrap();
+        let host = dir.path().join("ndms-plugin-host");
+        fs::write(&host, include_bytes!("fixture.py")).unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(desktop)
+            .current_dir(dir.path())
+            .args(["--exact", thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let source = std::env::current_dir().unwrap().join("fixture.so");
+    fs::write(&source, b"synthetic identity").unwrap();
+    let binary = StagedBinary::stage(BinaryFormat::Vst2, &source)
+        .unwrap()
+        .approve();
+    test(&Context::default(), &binary);
+}
+
+fn events() -> String {
+    fs::read_to_string("events").unwrap_or_default()
+}
+
+fn gate() -> ProjectDocument {
+    ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":-2},"volume":1.0,
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":13.0/24000.0,"length":40.0/24000.0,"velocity":1.0}
+                ]}]}]
+        }))
+        .unwrap()
+}
+
+fn approval(
+    session: &ProjectSession,
+    binary: &ApprovedBinary,
+    kind: DeviceKind,
+    index: usize,
+) -> HostedApproval {
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, kind, index).unwrap();
+    HostedApproval {
+        stamp: session.stamp(),
+        track,
+        device,
+        plugin_id: session.plugin_id(device).unwrap().unwrap(),
+        binary: Some(binary.clone()),
+    }
+}
+
+fn wait_for(app: &mut Desktop, ctx: &Context, condition: impl Fn(&Desktop) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition(app) {
+        assert!(
+            Instant::now() < deadline,
+            "events: {}, playback: {:?}",
+            events(),
+            app.playback.error
+        );
+        app.tick(ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_ready(app: &mut Desktop, ctx: &Context, count: usize) {
+    wait_for(app, ctx, |app| {
+        let entries = &app.playback.hosted_loads.entries;
+        for entry in entries {
+            if let Phase::Failed(error) = &entry.phase {
+                panic!("unexpected failure: {error}");
+            }
+        }
+        entries.len() == count && entries.iter().all(|e| matches!(e.phase, Phase::Ready(_)))
+    });
+    assert!(app.playback.output.is_none() && !app.playback.playing);
+    assert_eq!(
+        app.playback
+            .hosted_load_status(&app.workspace.as_ref().unwrap().session)
+            .len(),
+        count
+    );
+}
+
+#[test]
+fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
+    with_host(|ctx, binary| {
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(gate(), ctx, false));
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::InsertHostedInstrument {
+                track,
+                plugin_id: GATE,
+            }]),
+            ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        let selected = approval(session, binary, DeviceKind::Instrument, 0);
+        app.tick(ctx);
+        assert!(app.playback.hosted_loads.is_empty() && events().is_empty());
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: selected.clone(),
+                enable: true,
+            },
+            ctx,
+        );
+        assert!(
+            !app.playback
+                .hosted_load_status(&app.workspace.as_ref().unwrap().session)
+                .is_empty()
+        );
+        wait_ready(&mut app, ctx, 1);
+        app.dispatch(DesktopAction::Undo, ctx);
+        wait_for(&mut app, ctx, |_| events().contains("close"));
+        assert!(app.playback.hosted_loads.is_empty());
+        app.dispatch(DesktopAction::Redo, ctx);
+        wait_ready(&mut app, ctx, 1);
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::SetHostedPluginState {
+                device: selected.device,
+                expected_state: None,
+                bytes: vec![64],
+            }]),
+            ctx,
+        );
+        wait_ready(&mut app, ctx, 1);
+        assert!(events().contains("restore 0.25"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let saved = std::env::current_dir().unwrap().join("gate.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        app.replace(ProjectDocument::open(&saved).unwrap(), ctx);
+        app.tick(ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_loads.is_empty());
+        assert!(app.playback.approve_hosted(session, selected).is_err());
+        let restored = approval(session, binary, DeviceKind::Instrument, 0);
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: restored,
+                enable: false,
+            },
+            ctx,
+        );
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(events().matches("restore 0.25").count(), 2);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.is_dirty());
+        app.playback
+            .prepare_test_output(ctx, session, Some(0.0))
+            .unwrap();
+        let job = app.playback.pending.take().unwrap();
+        let (_, result) = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (mut graph, _) = result.unwrap();
+        let mut tapped = [[0.0; 2]; 128];
+        for block in tapped.chunks_mut(64) {
+            graph
+                .renderer
+                .process_track_tap(&mut [[0.0; 2]; 64], 0, block)
+                .unwrap();
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+        assert_eq!(tapped[..77], [[0.0; 2]; 77]);
+        assert_eq!(tapped[77..117], [[0.25; 2]; 40]);
+        assert_eq!(tapped[117..], [[0.0; 2]; 11]);
+        assert_eq!(events().matches("open ").count(), 4);
+    });
+}

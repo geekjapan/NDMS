@@ -7,6 +7,8 @@ use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
 use super::*;
 
 mod journal;
+#[cfg(all(test, target_os = "linux"))]
+mod preparation;
 use journal::{Journal, Marker};
 
 const LOAD_WAIT: Duration = Duration::from_secs(30);
@@ -15,6 +17,7 @@ const LOAD_WATCHDOG: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) enum Status {
     Loading,
     TimedOut,
+    Ready,
     Attaching,
     Failed(String),
 }
@@ -46,6 +49,10 @@ impl Status {
                     true => Some(Action::KeepWaiting),
                     false => ui.button("Give up").clicked().then_some(Action::GiveUp),
                 }
+            }
+            Self::Ready => {
+                ui.label(secondary("Plug-in ready for playback."));
+                return None;
             }
             Self::Attaching => {
                 ui.spinner();
@@ -196,7 +203,7 @@ impl Loads {
         self.entries.retain(|entry| {
             !matches!(entry.phase, Phase::Submitted(old) if old != target)
                 && (matches!(entry.phase, Phase::Failed(_))
-                    || (entry.rate == rate && entry.frames == frames))
+                    || (entry.rate == rate && entry.frames >= frames))
                 && !installed(&entry.binding)
                 && plan
                     .inserts
@@ -204,8 +211,10 @@ impl Loads {
                     .any(|binding| binding.same_instance(&entry.binding))
         });
         for entry in &mut self.entries {
-            entry.rate = rate;
-            entry.frames = frames;
+            if matches!(entry.phase, Phase::Failed(_)) {
+                entry.rate = rate;
+                entry.frames = frames;
+            }
         }
         for binding in &plan.inserts {
             if !installed(binding)
@@ -460,6 +469,7 @@ impl Entry {
                 Status::TimedOut
             }
             Phase::Failed(reason) => Status::Failed(reason.clone()),
+            Phase::Ready(_) => Status::Ready,
             Phase::Submitted(_) => Status::Attaching,
             _ => Status::Loading,
         }
@@ -503,7 +513,11 @@ impl Entry {
                         let name = launch
                             .rack
                             .is_none()
-                            .then(|| device["name"].as_str())
+                            .then(|| {
+                                device["pluginName"]
+                                    .as_str()
+                                    .or_else(|| device["name"].as_str())
+                            })
                             .flatten()
                             .filter(|name| !name.is_empty())
                             .unwrap_or(&identifier);
@@ -644,11 +658,7 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> HashMap<(TrackId, DeviceId), Status> {
-        if self.output.is_none() && self.pending.is_none() {
-            HashMap::new()
-        } else {
-            self.hosted_loads.statuses(session)
-        }
+        self.hosted_loads.statuses(session)
     }
 
     pub(crate) fn hosted_load_action(
@@ -697,6 +707,30 @@ impl Playback {
         }
     }
 
+    pub(super) fn prepare_disconnected_hosted(&mut self, ctx: &Context, session: &ProjectSession) {
+        if self.hosted_permissions.is_empty() {
+            self.hosted_loads.clear();
+            return;
+        }
+        let plan = match self.hosted_insert_plan(session) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.hosted_loads.clear();
+                self.error = Some(error);
+                return;
+            }
+        };
+        let settings = &self.route.settings;
+        self.hosted_loads.sync(
+            ctx,
+            session,
+            &plan,
+            &[],
+            settings.sample_rate.unwrap_or(48_000),
+            settings.buffer_frames.unwrap_or(512) as usize,
+        );
+    }
+
     pub(super) fn poll_hosted_loads(
         &mut self,
         ctx: &Context,
@@ -713,6 +747,10 @@ impl Playback {
             return;
         }
         let Some(output) = self.output.as_ref() else {
+            if self.hosted_loads.refresh {
+                self.prepare_disconnected_hosted(ctx, session);
+            }
+            self.hosted_loads.poll(ctx, target, false);
             return;
         };
         let config = output.config();

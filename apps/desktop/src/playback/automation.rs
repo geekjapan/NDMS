@@ -149,9 +149,7 @@ impl Playback {
                             && consent.id == plugin
                             && resolve_consent(session, consent).is_some()
                     });
-                    if (self.output.is_some() || self.pending.is_some())
-                        && let Some(status) = self.hosted_loads.master_status(session, slot, plugin)
-                    {
+                    if let Some(status) = self.hosted_loads.master_status(session, slot, plugin) {
                         ui.label(format!("{}. {plugin}", slot + 1));
                         if let Some(action) = status.show(ui, false) {
                             actions.push(crate::Action::MasterHostedLoad {

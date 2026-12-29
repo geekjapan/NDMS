@@ -2472,7 +2472,13 @@ impl Playback {
         ) {
             self.update_graph(ctx, session);
         }
-        // A live approval does not edit the project. poll_hosted_loads connects the new worker.
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.output.is_none() && self.pending.is_none() {
+            self.prepare_disconnected_hosted(ctx, session);
+        }
         ctx.request_repaint();
     }
 
@@ -2667,6 +2673,11 @@ impl Playback {
             return false;
         }
         let Some(output) = &self.output else {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.prepare_disconnected_hosted(ctx, session);
             return false;
         };
         let rate = output.sample_rate();

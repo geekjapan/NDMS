@@ -1058,7 +1058,7 @@ impl PluginInspector {
                     ui.ctx().request_repaint();
                 }
                 // Keep an already-open editor's controls accessible while playback prepares.
-                if current.is_none() {
+                if current.is_none() && !matches!(status, hosted_loading::Status::Ready) {
                     return;
                 }
             }
