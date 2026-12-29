@@ -1566,6 +1566,44 @@ fn mpe_chord() -> Roll {
     })
 }
 
+// PianoRollView.Expression.cs:48-53 with VizInk and BorderStrong from themes/studio-dark.json.
+#[test]
+fn a_selected_expression_curve_wears_the_neutral_viz_ink() {
+    let viz = egui::Color32::from_rgb(0xD6, 0xD8, 0xDC);
+    let mut roll = mpe_chord();
+    let (canvas, _) = grid(&mut roll);
+    assert!(roll.click(at(canvas, 2.8, 60), Modifiers::NONE).is_empty());
+    expression_lane(&mut roll, "Bend");
+    let (output, _) = roll.frame(vec![]);
+    let painted = |test: &dyn Fn(&Shape) -> bool| output.shapes.iter().any(|s| test(&s.shape));
+    let solid = |stroke: &egui::epaint::PathStroke| match stroke.color {
+        egui::epaint::ColorMode::Solid(ink) => Some(ink),
+        _ => None,
+    };
+    assert!(painted(
+        &|s| matches!(s, Shape::Path(p) if solid(&p.stroke) == Some(viz) && p.stroke.width == 1.5)
+    ));
+    assert!(painted(
+        &|s| matches!(s, Shape::Rect(r) if r.fill == viz && r.rect.size() == vec2(5., 5.))
+    ));
+    assert!(painted(
+        &|s| matches!(s, Shape::Rect(r) if r.fill == viz.gamma_multiply(0.08))
+    ));
+    let zero = crate::theme::role_color("BorderStrong", egui::Color32::PLACEHOLDER);
+    assert_ne!(zero, egui::Color32::PLACEHOLDER);
+    assert!(painted(
+        &|s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == zero)
+    ));
+    // Without a curve the resting value is a dashed line in the same ink, at 0x70 of 0xFF.
+    assert!(roll.control("Slide").1.is_empty());
+    let (output, _) = roll.frame(vec![]);
+    let resting = viz.gamma_multiply(112. / 255.);
+    let dashes = output.shapes.iter().filter(
+        |s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == resting),
+    );
+    assert!(dashes.count() > 3);
+}
+
 #[test]
 fn mpe_draw_edits_only_the_selected_spans_at_press_across_tracks_as_one_undo() {
     let mut roll = mpe_chord();

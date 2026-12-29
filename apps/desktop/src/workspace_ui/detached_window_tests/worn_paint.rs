@@ -141,7 +141,8 @@ fn f1898_docked_timeline_roll_and_mixer_paint_no_stock_colour_in_studio_light() 
     };
     check(&mut ui, "arrangement");
     for alpha in [0.26, 0.10] {
-        let band = color(AMBER).linear_multiply(alpha);
+        // Nota's loop wears AccentBright (ArrangementView.cs:3681-3684), #C46A00 in Studio Light.
+        let band = Color32::from_rgb(0xC4, 0x6A, 0x00).linear_multiply(alpha);
         assert!(
             ui.root
                 .shapes

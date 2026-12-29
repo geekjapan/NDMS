@@ -3563,7 +3563,7 @@ impl Editor {
             painter.vline(
                 edit_frame.x(local),
                 rect.y_range(),
-                Stroke::new(1.0, themed(SUBTLE)),
+                Stroke::new(1.0, themed(AMBER)),
             );
         }
         if self.anchor > 0.0 && (1..length).contains(&split_frame) {
