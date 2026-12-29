@@ -14,6 +14,7 @@ mod pitch_expression;
 mod scale;
 mod side_panel;
 mod tools;
+mod velocity_wheel;
 pub(crate) mod warp;
 
 use std::collections::BTreeSet;
@@ -101,6 +102,7 @@ pub(crate) struct Editor {
     pitch_fraction: f32,
     pitch_row: Option<f32>,
     key_zoom: Option<KeyZoom>,
+    velocity_wheel: Option<velocity_wheel::VelocityWheel>,
     zoom: f64,
     follow_end: f64,
     follow_origin: Option<f64>,
@@ -316,6 +318,7 @@ impl Editor {
         self.pitch_expression.lilt.cancel();
         self.note_press = None;
         self.key_zoom = None;
+        self.velocity_wheel = None;
         self.drag = None;
         self.multi_clip.cancel_drag();
         self.warp_drag = None;
@@ -935,6 +938,7 @@ impl Editor {
             match self.page {
                 Page::Clip if midi => {
                     let clips = clips.as_ref().expect("a MIDI arrangement clip");
+                    self.reset_velocity_wheel(ui, session.stamp());
                     let (bounds, preview_started) = self.midi_side_panel(ui, clips, &mut commands);
                     self.piano_roll(
                         &mut side_panel::canvas(ui, bounds),
@@ -1224,9 +1228,7 @@ impl Editor {
                     palette(ui, self);
                 });
                 if self.note.is_some() {
-                    ui.menu_button("Note properties", |ui| {
-                        self.note_properties(ui, target, out)
-                    });
+                    ui.menu_button("Note properties", |ui| self.note_properties(ui, clips, out));
                 }
             });
         } else {
@@ -1299,7 +1301,7 @@ impl Editor {
         }
         let show_note_row = !compact_tools && !previewing && !self.clip_panel.midi.shown;
         if show_note_row && self.note.is_some() {
-            self.note_properties(ui, target, out);
+            self.note_properties(ui, clips, out);
         } else if show_note_row {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
@@ -1579,7 +1581,12 @@ impl Editor {
                 self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
                 self.first = beat - x / self.zoom;
                 zoomed = true;
-            } else if !zoom_rows {
+            } else if !zoom_rows
+                && !(can_resize
+                    && !previewing
+                    && canvas.contains(pointer)
+                    && self.wheel_velocity(ui, clips, Some(grid), out))
+            {
                 if canvas.contains(pointer) {
                     manual_scroll |= horizontal != 0.0;
                     self.first -= f64::from(horizontal) / self.zoom;
@@ -2414,7 +2421,8 @@ impl Editor {
         }
     }
 
-    fn note_properties(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
+        let target = clips.active.target;
         let Some(note) = self.note else { return };
         let data = &target.data["notes"][self.note_index];
         ui.push_id(note, |ui| {
@@ -2442,13 +2450,18 @@ impl Editor {
                         length: value,
                     });
                 }
-                if let Some(value) = numeric_edit(
+                let (value, _, readout) = live_numeric_edit(
                     ui,
                     "Velocity",
                     number(&data["velocity"], 1.0),
                     0.0..=1.0,
                     0.01,
-                ) {
+                    false,
+                );
+                if readout.hovered() && !readout.has_focus() {
+                    self.wheel_velocity(ui, clips, None, out);
+                }
+                if let Some(value) = value {
                     out.push(Command::SetNoteVelocity {
                         note,
                         velocity: value,
@@ -2555,7 +2568,7 @@ impl Editor {
                 Section::Clip => self.midi_properties(ui, target, out, true),
                 Section::Notes => {
                     if self.note.is_some() {
-                        side_panel::more(ui, 6.0, |ui| self.note_properties(ui, target, out));
+                        side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {
                         ui.label(secondary("Select a note to edit its properties."));
                     }
@@ -3163,7 +3176,7 @@ fn adsr_control(
         let mut adsr = current;
         let mut draft = current;
         let field = |ui: &mut Ui, name, value: &mut f64, draft: &mut f64, range| {
-            let (commit, held) = live_numeric_edit(ui, name, *value, range, 0.01, true);
+            let (commit, held, _) = live_numeric_edit(ui, name, *value, range, 0.01, true);
             if let Some(held) = held {
                 *draft = held;
             }
@@ -3680,7 +3693,7 @@ fn live_numeric_edit(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
     track_adsr_gesture: bool,
-) -> (Option<f64>, Option<f64>) {
+) -> (Option<f64>, Option<f64>, egui::Response) {
     let draft_id = ui.make_persistent_id(("numeric-edit", name));
     type Draft = (f64, f64, Option<Pos2>);
     let draft: Option<Draft> = ui.data(|data| data.get_temp(draft_id));
@@ -3708,12 +3721,12 @@ fn live_numeric_edit(
             ui.ctx().stop_dragging();
         }
         ui.data_mut(|data| data.remove::<Draft>(draft_id));
-        return (None, None);
+        return (None, None, response);
     }
     if response.dragged() {
         let draft = (current, value, response.interact_pointer_pos());
         ui.data_mut(|data| data.insert_temp(draft_id, draft));
-        return (None, value.is_finite().then_some(value));
+        return (None, value.is_finite().then_some(value), response);
     }
     ui.data_mut(|data| data.remove::<Draft>(draft_id));
     if track_adsr_gesture
@@ -3738,6 +3751,7 @@ fn live_numeric_edit(
     (
         (committed && value.is_finite() && value != current).then_some(value),
         None,
+        response,
     )
 }
 
