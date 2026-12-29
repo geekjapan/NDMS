@@ -98,11 +98,13 @@ fn load_chamber_ir(
     let input =
         ndms_import::decode_chamber_ir(source, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
             .map_err(|error| error.to_string())?;
+    let channels = input.retained_channels();
     let asset = PreparedAudio::stage_chamber_ir(
         Arc::new(input.audio),
-        input.metadata.channels,
+        channels,
         input.right_input.map(Arc::new),
     )
+    .and_then(|asset| asset.with_chamber_peaks(input.extra_peaks))
     .map_err(|error| error.to_string())?;
     assignment
         .prepare(asset)

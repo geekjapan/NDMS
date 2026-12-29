@@ -881,37 +881,70 @@ mod capture {
     }
 }
 
+fn write_chamber_wav<const N: usize>(path: &Path, rate: u32, frames: &[[f32; N]]) {
+    let size = std::mem::size_of_val(frames) as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(3_u16.to_le_bytes());
+    wav.extend((N as u16).to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 4 * N as u32).to_le_bytes());
+    wav.extend((4 * N as u16).to_le_bytes());
+    wav.extend(32_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(
+        frames
+            .as_flattened()
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes()),
+    );
+    std::fs::write(path, wav).unwrap();
+}
+
+fn chamber_file_state(app: &Desktop) -> Vec<u8> {
+    let doc = app.workspace.as_ref().unwrap().session.document();
+    let reference = doc.manifest()["tracks"][0]["devices"][0]["state"]
+        .as_str()
+        .unwrap();
+    std::fs::read(doc.resolve_bundle_file(reference).unwrap()).unwrap()
+}
+
+// Chamber.cpp:564–608 at ea4778c2. Three inputs keep the first stereo pair.
+// Exactly eight frames are legal after trimming. A shorter replacement must be atomic.
 #[test]
-fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
+fn chamber_three_channel_wav_saves_stereo_and_rejects_seven_frames_atomically() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pulse.wav");
-    write_wave(&source, audio(), 2).unwrap();
     let mut app = desk(&ctx, 20);
     let load = |app: &mut Desktop| {
         let request = target(app, EffectRequest::LoadIr(Some(source.clone())));
         app.card_request(&ctx, request).unwrap();
     };
+    let mut frames = [[0.; 3]; 8];
+    frames[0] = [0.5, -0.25, 1.0];
+    frames[7] = [-0.375, 0.125, -0.75];
+    write_chamber_wav(&source, 48_000, &frames);
+    assert!(ndms_import::decode(&source).is_err());
     load(&mut app);
     finish(&mut app, &ctx, false);
+    let state = chamber_file_state(&app);
+    assert_eq!(&state[28..32], &2u32.to_le_bytes());
+    assert_eq!(&state[32..36], &8u32.to_le_bytes());
+    assert_eq!(
+        state[36..],
+        frames
+            .iter()
+            .flat_map(|frame| frame[..2].iter().flat_map(|sample| sample.to_le_bytes()))
+            .collect::<Vec<_>>()
+    );
     let session = &app.workspace.as_ref().unwrap().session;
     let previous = session.document().manifest().clone();
     let stamp = session.stamp();
-    let mut wav = b"RIFF".to_vec();
-    wav.extend(132_u32.to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(48_000_u32.to_le_bytes());
-    wav.extend((48_000_u32 * 12).to_le_bytes());
-    wav.extend(12_u16.to_le_bytes());
-    wav.extend(32_u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(96_u32.to_le_bytes());
-    wav.extend(0.5_f32.to_le_bytes());
-    wav.resize(44 + 96, 0);
-    std::fs::write(&source, wav).unwrap();
+    write_chamber_wav(&source, 48_000, &frames[..7]);
     load(&mut app);
     finish(&mut app, &ctx, true);
     assert!(
@@ -919,9 +952,124 @@ fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
             .as_ref()
             .unwrap()
             .message
-            .contains("mono, stereo, or four-channel")
+            .contains("not a valid Chamber impulse response")
     );
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &previous);
+    assert_eq!(chamber_file_state(&app), state);
+}
+
+// Chamber.cpp:568–600 measures the peak and onset across *all* source channels
+// before reducing to four paths. The 20-second cap in Chamber.h:277 starts at first−8.
+#[test]
+fn chamber_wide_wav_measures_all_channels_before_selecting_four_and_capping_length() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("five.wav");
+    let mut frames = vec![[0.0; 5]; 8_000 * 21];
+    frames[2][0] = 0.0009;
+    frames[4][1] = 0.001;
+    frames[32][4] = -1.;
+    frames[52] = [0.1, 0.2, 0.3, 0.4, 0.5];
+    frames[160_023][2] = -0.25;
+    frames[160_024][0] = 0.8;
+    write_chamber_wav(&path, 8000, &frames);
+    let mut app = desk(&ctx, 20);
+    let request = target(&app, EffectRequest::LoadIr(Some(path)));
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, false);
+    let state = chamber_file_state(&app);
+    assert_eq!(&state[28..32], &4u32.to_le_bytes());
+    assert_eq!(&state[32..36], &160_000u32.to_le_bytes());
+    assert!(
+        state[36..]
+            .chunks_exact(4)
+            .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+            .eq(frames[24..160_024]
+                .iter()
+                .flat_map(|frame| frame[..4].iter().copied()))
+    );
+}
+
+// Save the projected paths, never a reference to the multichannel input or discarded samples.
+#[test]
+fn chamber_projected_impulses_replay_after_undo_redo_and_reopen() {
+    use ndms_effects::{Effect, ProcessContext};
+    use ndms_project::ProjectDocument;
+
+    fn replay(document: &ProjectDocument) -> Vec<[f32; 2]> {
+        let mut row = document.manifest()["tracks"][0]["devices"][0].clone();
+        let path = document
+            .resolve_bundle_file(row["state"].as_str().unwrap())
+            .unwrap();
+        let state = std::fs::read(path).unwrap();
+        for (index, value) in [(0, 0.), (3, 0.), (11, 0.), (14, 1.), (43, 1.)] {
+            row["params"][index] = serde_json::json!(value);
+        }
+        let mut effect = Effect::prepare_with_state(&row, Some(&state), 48_000, 128).unwrap();
+        let mut out = vec![[0.; 2]; 4096];
+        out[2048] = [0.75, -0.5];
+        for (block, frames) in out.chunks_mut(128).enumerate() {
+            effect.process(
+                frames,
+                ProcessContext {
+                    start_frame: (block * 128) as u64,
+                    beat: 0.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        out
+    }
+
+    for wide in [false, true] {
+        let ctx = Context::default();
+        let mut app = desk(&ctx, 20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.wav");
+        let mut frames = vec![[0.; 5]; 1024];
+        frames[64][if wide { 4 } else { 2 }] = 1.;
+        frames[128][0] = 0.25;
+        frames[256][1] = -0.5;
+        if wide {
+            frames[384][2] = 0.75;
+            frames[512][3] = -1.;
+            write_chamber_wav(&path, 48000, &frames);
+        } else {
+            let three = frames
+                .iter()
+                .map(|frame| [frame[0], frame[1], frame[2]])
+                .collect::<Vec<_>>();
+            write_chamber_wav(&path, 48000, &three);
+        }
+        let request = target(&app, EffectRequest::LoadIr(Some(path.clone())));
+        app.card_request(&ctx, request).unwrap();
+        finish(&mut app, &ctx, false);
+        std::fs::remove_file(path).unwrap();
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let output = replay(session.document());
+        let offset = 2048 - (64 - 8);
+        assert!(output[offset + 128][0] > 0.01);
+        // Chamber.cpp:805–811 and ChamberKernel.h:81–84 feed summed input to
+        // both stereo paths in True stereo mode. The second tap stays negative.
+        assert!(output[offset + 256][1] < -0.01);
+        if wide {
+            assert!(output[offset + 384][0] < -0.01);
+            assert!(output[offset + 512][1] > 0.01);
+        } else {
+            assert!(output[offset + 64].iter().all(|s| s.abs() < 1e-5));
+        }
+        let saved = dir.path().join("project.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let stamp = session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+        assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+        session.redo(stamp).unwrap();
+        assert_eq!(replay(session.document()), output);
+        assert_eq!(replay(&ProjectDocument::open(&saved).unwrap()), output);
+    }
 }

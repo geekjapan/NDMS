@@ -21,6 +21,7 @@ pub struct PreparedAudio {
     audio: Arc<Audio>,
     channels: u16,
     chamber_right_input: Option<Box<Self>>,
+    chamber_peaks: Option<Arc<[f32]>>,
     info: Arc<OnceLock<PreparedAudioInfo>>,
     backing: Arc<Metadata>,
     _directory: Arc<tempfile::TempDir>,
@@ -127,6 +128,7 @@ impl StreamedAudio {
             audio,
             channels: self.source.channels,
             chamber_right_input: None,
+            chamber_peaks: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::clone(&self._directory),
@@ -189,6 +191,7 @@ impl PreparedAudio {
             audio,
             channels,
             chamber_right_input: None,
+            chamber_peaks: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::new(directory),
@@ -219,6 +222,29 @@ impl PreparedAudio {
         }
     }
 
+    /// Keep only the per-frame peak of unused source channels until Chamber trims the IR.
+    pub fn with_chamber_peaks(mut self, peaks: Vec<f32>) -> Result<Self, ProjectError> {
+        if !peaks.is_empty() {
+            if peaks.len() != self.audio.frames.len()
+                || peaks.iter().any(|v| !v.is_finite() || *v < 0.)
+            {
+                return Err(ProjectError::InvalidManifest(
+                    "invalid Chamber source peaks".into(),
+                ));
+            }
+            self.chamber_peaks = Some(peaks.into());
+        }
+        Ok(self)
+    }
+
+    pub fn chamber_peaks(&self) -> &[f32] {
+        self.chamber_peaks.as_deref().unwrap_or_default()
+    }
+
+    pub fn chamber_only(&self) -> bool {
+        self.chamber_right_input.is_some() || self.chamber_peaks.is_some()
+    }
+
     pub fn chamber_right_input(&self) -> Option<&Audio> {
         self.chamber_right_input
             .as_ref()
@@ -226,9 +252,9 @@ impl PreparedAudio {
     }
 
     fn require_mono_or_stereo(&self) -> Result<(), ProjectError> {
-        if self.chamber_right_input.is_some() {
+        if self.chamber_only() {
             return Err(ProjectError::InvalidManifest(
-                "four-channel audio requires a Chamber device".into(),
+                "multichannel audio requires a Chamber device".into(),
             ));
         }
         Ok(())

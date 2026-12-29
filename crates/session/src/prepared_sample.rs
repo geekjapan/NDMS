@@ -339,14 +339,14 @@ pub(crate) fn assign(
             "prepared sample exceeds frame or MIDI root bounds",
         ));
     }
-    if asset.chamber_right_input().is_some()
+    if asset.chamber_only()
         && !matches!(
             target,
             PreparedSampleTarget::Chamber { .. } | PreparedSampleTarget::RackChamber { .. }
         )
     {
         return Err(SessionError::InvalidEdit(
-            "four-channel audio requires a Chamber device",
+            "multichannel audio requires a Chamber device",
         ));
     }
     match target {
@@ -605,17 +605,15 @@ fn chamber_state(
 ) -> Result<Vec<u8>, SessionError> {
     asset.verify()?;
     let audio = asset.audio();
-    let state = if let Some(right) = asset.chamber_right_input() {
-        let quad = audio
-            .frames
-            .iter()
-            .zip(&right.frames)
-            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
-            .collect::<Vec<_>>();
-        ndms_effects::encode_chamber_ir(name, &quad, audio.sample_rate, 4)
-    } else {
-        ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, asset.channels())
-    }
+    let right = asset.chamber_right_input();
+    let state = ndms_effects::encode_chamber_ir_pairs(
+        name,
+        audio.sample_rate,
+        if right.is_some() { 4 } else { asset.channels() },
+        &audio.frames,
+        right.map(|audio| audio.frames.as_slice()),
+        asset.chamber_peaks(),
+    )
     .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
     ndms_effects::Effect::prepare_with_state(effect, Some(&state), 48_000, 128)
         .map_err(|_| SessionError::InvalidEdit("Chamber could not prepare the impulse response"))?;
