@@ -54,6 +54,16 @@ impl Harness {
             .1
     }
 
+    fn press(&mut self, label: &str) {
+        let shapes = self.frame(vec![]).0;
+        let commands = self.click(editor::text_position(&shapes, label));
+        if !commands.is_empty() {
+            self.session
+                .apply_manual(self.session.stamp(), &commands)
+                .unwrap();
+        }
+    }
+
     fn values(&self) -> Vec<f32> {
         let document = self.session.document();
         ndms_instruments::read_parameter_values(
@@ -62,6 +72,68 @@ impl Harness {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn pendulum_footers_restore_humanize_and_reset_only_spread_in_one_edit() {
+    let mut ui = Harness::new();
+    ui.press("Pendulum");
+    ui.press("+");
+    assert_eq!(ui.values()[0], 0.75);
+    ui.press("Voice");
+    ui.press("Bell");
+    assert_eq!(ui.values()[15], 1.0);
+    let wave = editor::text_position(&ui.frame(vec![]).0, "Wave");
+    ui.frame(vec![
+        Event::PointerMoved(wave),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let device = ui
+        .session
+        .device_id(ui.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let edits = [
+        (8, 0.7),
+        (13, 0.8),
+        (19, 0.9),
+        (20, 0.67),
+        (23, 0.3),
+        (24, 0.6),
+    ]
+    .map(|(index, value)| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    });
+    ui.session.apply(ui.session.stamp(), &edits).unwrap();
+    let custom = ui.values();
+    let voice = ui.frame(vec![]).0;
+    assert!(editor::find_text_position(&voice, "Reset phase").is_none());
+    ui.press("Humanize");
+    assert_eq!(ui.values()[20], 0.0);
+    ui.press("Humanize");
+    assert_eq!(ui.values(), custom);
+    ui.press("Reset spread and scale");
+    let reset = ui.values();
+    assert_eq!(reset[0], 0.75);
+    assert_eq!(reset[15], 1.0);
+    assert_eq!(
+        [8, 13, 19, 20, 23, 24].map(|i| reset[i]),
+        [0.25, 0.3, 0.35, 0.2, 0.0, 0.0]
+    );
+    ui.session.undo(ui.session.stamp()).unwrap();
+    assert_eq!(ui.values(), custom);
+    ui.session.redo(ui.session.stamp()).unwrap();
+    assert_eq!(ui.values(), reset);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Pendulum.nota");
+    ndms_storage::save_as(ui.session.document(), &path).unwrap();
+    ui.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(ui.values(), reset);
 }
 
 #[test]

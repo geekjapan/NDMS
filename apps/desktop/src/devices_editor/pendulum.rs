@@ -107,7 +107,20 @@ pub(super) fn show(
                     });
                     note_strip(ui, live, &meter);
                 }
-                controls.choice(ui, 0, "Ball count", &["2", "3", "4", "5", "6"]);
+                ui.separator();
+                let count = 2 + (controls.value(0) * 4.0).round() as usize;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Ball count · {count}"));
+                    for (button, delta) in [("−", -1), ("+", 1)] {
+                        let next = count as i32 + delta;
+                        if ui
+                            .add_enabled((2..=6).contains(&next), egui::Button::new(button))
+                            .clicked()
+                        {
+                            controls.set(0, f64::from(next - 2) / 4.0);
+                        }
+                    }
+                });
                 controls.choice(ui, 7, "Chord order", &["Ascending", "Descending"]);
                 controls.choice(ui, 6, "Quantize", QUANTIZATIONS);
                 ui.horizontal_wrapped(|ui| {
@@ -126,16 +139,33 @@ pub(super) fn show(
                 if let Some(live) = &live {
                     voices(ui, live);
                 }
-                controls.choice(ui, 15, "Wave", &["Keys", "Glass", "Saw", "Square", "Bell"]);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Wave");
+                    let selected = (controls.value(15) * 4.0).round() as usize;
+                    for (index, wave) in ["Keys", "Glass", "Saw", "Sqr", "Bell"].iter().enumerate()
+                    {
+                        if ui.selectable_label(index == selected, *wave).clicked()
+                            && index != selected
+                        {
+                            controls.set(15, index as f64 / 4.0);
+                        }
+                    }
+                });
                 controls.exponential(ui, 10, "Tone (Hz)", 300.0, 12000.0);
                 controls.number(ui, 16, "Brightness (%)", 0.0, 100.0);
-                controls.number(ui, 17, "FM (cycles)", 0.0, 2.5);
+                controls.number(ui, 17, "FM (%)", 0.0, 100.0);
                 controls.exponential(ui, 9, "Note length (s)", 0.05, 1.5);
                 ui.separator();
                 controls.exponential(ui, 11, "Attack (s)", 0.001, 1.0);
                 controls.exponential(ui, 18, "Decay (s)", 0.01, 2.0);
                 controls.exponential(ui, 12, "Release (s)", 0.02, 3.0);
                 controls.number(ui, 14, "Volume (%)", 0.0, 100.0);
+                let volume = controls.value(14);
+                ui.small(if volume <= 0.001 {
+                    "−∞ dB".to_owned()
+                } else {
+                    format!("{:.1} dB", 20.0 * volume.log10())
+                });
                 ui.separator();
                 controls.number(ui, 8, "Rate spread (%)", 0.0, 100.0);
                 controls.number(ui, 13, "Detune (cents)", 0.0, 14.0);
@@ -155,9 +185,22 @@ pub(super) fn show(
                         "Minor pentatonic",
                     ],
                 );
-                if ui.button("Reset spread and scale").clicked() {
-                    controls.reset(&[8, 13, 19, 20, 23, 24]);
-                }
+                let key = ui.id().with("last-humanize");
+                let human = controls.value(20);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(human > 0.005, "Humanize").clicked() {
+                        let value = if human > 0.005 {
+                            ui.data_mut(|data| data.insert_temp(key, human));
+                            0.0
+                        } else {
+                            ui.data(|data| data.get_temp(key)).unwrap_or(0.3)
+                        };
+                        controls.set(20, value);
+                    }
+                    if ui.button("Reset spread and scale").clicked() {
+                        controls.reset(&[8, 13, 19, 20, 23, 24]);
+                    }
+                });
             }
         }
     });
@@ -208,11 +251,20 @@ impl Controls<'_, '_> {
         let mut value = current;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(label);
-            egui::ComboBox::from_id_salt(index)
+            let response = egui::ComboBox::from_id_salt(index)
                 .width(ui.available_width().min(100.0))
                 .truncate()
                 .show_index(ui, &mut value, options.len(), |index| options[index])
                 .labelled_by(label.id);
+            if index == 24 && response.hovered() {
+                let delta = ui.input(|input| input.raw_scroll_delta.y);
+                if delta != 0.0 {
+                    ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+                    value = value
+                        .saturating_add_signed(-delta.signum() as isize)
+                        .min(options.len() - 1);
+                }
+            }
         });
         if value != current {
             self.set(index, value as f64 / last);
@@ -407,24 +459,34 @@ fn voices(ui: &mut Ui, live: &PendulumSnapshot) {
     let last = live.last_pitch.map_or_else(|| "—".to_owned(), note_name);
     let active = live.levels.iter().filter(|&&level| level > 0.0).count();
     ui.small(format!("Last note · {last}     Active voices · {active}"));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, theme::WELL);
-    let width = rect.width() / live.levels.len() as f32;
-    for (index, level) in live
+    let levels = live
         .levels
         .iter()
-        .enumerate()
-        .filter(|(_, level)| **level > 0.0)
-    {
-        let height = rect.height() * level.sqrt();
+        .copied()
+        .filter(|&level| level > 0.0)
+        .take(8)
+        .filter(|&level| level > 0.002);
+    let max = levels.clone().fold(0.0, f32::max);
+    let start = rect.right() - levels.clone().count() as f32 * 3.0;
+    for (index, level) in levels.enumerate() {
+        let height = (rect.height() * level.sqrt()).max(1.0);
+        let ink = if level >= max - 1e-6 {
+            theme::AMBER
+        } else if level > 0.3 {
+            theme::TRACKS[0]
+        } else {
+            theme::MUTED
+        };
         painter.rect_filled(
             Rect::from_min_size(
-                egui::pos2(rect.left() + index as f32 * width, rect.bottom() - height),
-                egui::vec2((width - 2.0).max(0.0), height),
+                egui::pos2(start + index as f32 * 3.0, rect.bottom() - height),
+                egui::vec2(2.0, height),
             ),
-            1.0,
-            theme::TRACKS[0],
+            0.0,
+            ink,
         );
     }
 }

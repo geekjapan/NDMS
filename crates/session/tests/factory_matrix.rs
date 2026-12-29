@@ -37,7 +37,7 @@ fn shipped_rows() -> impl Iterator<Item = CatalogRow> {
 #[test]
 fn every_shipped_parameter_preset_is_listed_under_its_device() {
     // (group, built-in kind, count), from Nota ea4778c2 FactoryPresetCatalog and VoltPort.
-    // Sample-bearing Grain and Mosaic rows and Twin sequencer programs live outside this inventory.
+    // Sample-bearing Mosaic rows and Twin sequencer programs live outside this inventory.
     type PresetCount = (&'static str, i32, usize);
     let inventory: [(DeviceKind, &[PresetCount]); 3] = [
         (
@@ -51,7 +51,7 @@ fn every_shipped_parameter_preset_is_listed_under_its_device() {
                 ("bass", 7, 25),
                 ("pendulum", 8, 28),
                 ("operator", 9, 25),
-                ("grain", 10, 4),
+                ("grain", 10, 6),
                 ("flux", 11, 25),
                 ("monolith", 13, 20),
                 ("pentad", 14, 40),
