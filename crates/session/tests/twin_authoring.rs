@@ -652,3 +652,109 @@ fn twin_motion_bakes_native_stable_lanes_and_preserves_points_outside_the_clip()
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &manifest);
 }
+
+#[test]
+fn twin_recording_keeps_named_lanes_pattern_bytes_and_held_audio_across_undo_and_reopen() {
+    use ndms_session::{AutomationBreakpoint, DeviceKind};
+    let mut source = FACTORY.to_vec();
+    source.extend(b"opaque suffix");
+    let (s, _) = new(&source);
+    let mut manifest = s.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"] = json!([{"startBeat":0,"lengthBeats":1,
+        "notes":[{"pitch":69,"start":0,"length":0.5,"velocity":0.8}]}]);
+    let original = s.document().clone().with_manifest(manifest).unwrap();
+    let mut s = ProjectSession::new(original.clone());
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let change = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    let params = REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 18)
+        .unwrap()
+        .parameters;
+    for (index, p) in params.iter().enumerate() {
+        assert_eq!(
+            s.recordable_parameter(&change(index, 0.25)).is_some(),
+            p.id != "view",
+            "{}",
+            p.id
+        );
+    }
+    let point = |beat, value| AutomationBreakpoint {
+        beat,
+        value,
+        curve: 0.,
+    };
+    let ids = [
+        "lo.a.o1wave",
+        "lo.m64.src",
+        "lo.m64.dst",
+        "lo.a.m64amt",
+        "lo.macro8",
+        "up.b.menvexp",
+        "seq.swing",
+        "arp.gate",
+    ];
+    let writes = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let value = (i + 1) as f64 / 16.;
+            (
+                change(parameter_index(id), value),
+                vec![point(0.0625, 0.75), point(0.125, value)],
+            )
+        })
+        .collect::<Vec<_>>();
+    let (preview, _) = s
+        .command_snapshot()
+        .prepare_recorded_parameters(&writes)
+        .unwrap();
+    s.apply_recorded_parameters(s.stamp(), &writes).unwrap();
+    let recorded = s.document().clone();
+    let lanes = &recorded.manifest()["tracks"][0]["automation"];
+    assert_eq!(lanes.as_array().unwrap().len(), ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        let lane = lanes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["pluginParamId"] == *id)
+            .unwrap();
+        assert_eq!(lane["points"][0]["beat"], 0.0625);
+        assert_eq!(lane["points"][0]["value"], parameter(&source, id) as f64);
+        assert_eq!(lane["points"][2]["value"], (i + 1) as f64 / 16.);
+    }
+    let render = |doc: &ProjectDocument| {
+        let mut pcm = vec![[0.; 2]; 8192];
+        assert!(ndms_engine::Renderer::render_audition(doc, 48000, &mut pcm, || false).unwrap());
+        pcm
+    };
+    let before = render(&original);
+    let pcm = render(&recorded);
+    assert_eq!(pcm, render(preview.document()));
+    assert_eq!(before[..1500], pcm[..1500]);
+    assert_ne!(before[3000..], pcm[3000..]);
+    let edited = state(&s);
+    assert_eq!(edited[8 + PARAMS * 4..], source[8 + PARAMS * 4..]);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(state(&s), source);
+    assert_eq!(render(s.document()), before);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(state(&s), edited);
+    assert_eq!(render(s.document()), pcm);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Recorded.nota");
+    ndms_storage::save_as(s.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        reopened.document().manifest()["tracks"][0]["automation"],
+        *lanes
+    );
+    assert_eq!(state(&reopened), edited);
+    assert_eq!(render(reopened.document()), pcm);
+}
