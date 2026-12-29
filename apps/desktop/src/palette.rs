@@ -1734,7 +1734,7 @@ impl Form {
             Err("The reviewed tool changed or its approval ended.".into())
         };
         if let Err(error) = &arguments {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::role("Danger"), error);
         }
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
