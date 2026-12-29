@@ -18,7 +18,9 @@ use crate::{Action, Desktop, View, Workspace, theme};
 mod devices;
 mod search;
 mod semantic;
+mod session;
 pub(crate) use devices::{Insert, UndoNotice};
+pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
     generation: u64,
@@ -34,6 +36,7 @@ pub(crate) struct Palette {
     modular: Option<ModularTarget>,
     device_target: devices::Target,
     device_notice: Option<String>,
+    replacement: Option<(String, Insert)>,
     focus_search: bool,
     form: Option<Form>,
 }
@@ -256,6 +259,7 @@ pub(crate) enum SettingsPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandardCommand {
     Arrangement(crate::arrangement::ArrangementCommand),
+    MoveSession(SessionStep),
     Undo,
     Redo,
     Metronome,
@@ -383,6 +387,8 @@ impl StandardCommand {
             Self::Redo if workspace.session.can_redo() => Action::Redo,
             Self::Redo => return Err("Nothing to redo"),
             Self::Arrangement(command) => Action::ArrangementCommand(command),
+            Self::MoveSession(step) if desktop.view == View::Session => Action::MoveSession(step),
+            Self::MoveSession(_) => return Err("Open the Session view first."),
             Self::Metronome => Action::ToggleMetronome,
             Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
             Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
@@ -1014,6 +1020,15 @@ impl Desktop {
             }
         };
         let standard_commands = StandardCommand::ALL.map(standard_item);
+        let session_commands = SessionStep::ALL.map(|(step, shortcut, name, aliases)| {
+            standard_item((
+                StandardCommand::MoveSession(step),
+                name,
+                "Session",
+                aliases,
+                Some(shortcut),
+            ))
+        });
         let arrangement_commands =
             crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
                 standard_item((
@@ -1053,6 +1068,7 @@ impl Desktop {
                 .into_iter()
                 .chain(standard_commands)
                 .chain(arrangement_commands)
+                .chain(session_commands)
                 .chain(envelope_commands)
                 .filter(|item| {
                     !settings_only
@@ -1245,6 +1261,9 @@ impl Contents<'_> {
         if workspace.session.stamp().generation != palette.generation {
             return Some(Action::TogglePalette);
         }
+        if !self.can_insert && palette.replacement.take().is_some() {
+            palette.focus_search = true;
+        }
         if !self.can_edit && palette.form.take().is_some() {
             palette.focus_search = true;
         }
@@ -1254,7 +1273,25 @@ impl Contents<'_> {
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(theme::strong(self.heading, 14.0));
-            if let Some(form) = &mut palette.form {
+            if let Some((question, _)) = &palette.replacement {
+                ui.label(question);
+                ui.horizontal(|ui| {
+                    let focused = ctx.input(input_focused);
+                    let cancel = ui.add_enabled(focused, egui::Button::new("Cancel"));
+                    let replace = ui.add_enabled(focused && !ime, egui::Button::new("Replace"));
+                    if cancel.clicked() && (!ime || cancel.clicked_by(egui::PointerButton::Primary))
+                    {
+                        palette.replacement = None;
+                        palette.focus_search = true;
+                    } else if replace.clicked() {
+                        let (_, insert) = palette.replacement.take()?;
+                        palette.focus_search = true;
+                        return Some(Action::InsertPaletteItem(insert));
+                    }
+                    None
+                })
+                .inner
+            } else if let Some(form) = &mut palette.form {
                 let current = self.tools.iter().find(|tool| **tool == form.tool);
                 let outcome = form.show(ui, current, workspace);
                 if matches!(outcome, FormOutcome::Cancel) {
@@ -1295,7 +1332,7 @@ impl Contents<'_> {
             return Some(Action::TogglePalette);
         }
         if modal.should_close() {
-            if palette.form.take().is_some() {
+            if palette.replacement.take().is_some() || palette.form.take().is_some() {
                 palette.focus_search = true;
                 ctx.request_repaint();
             } else {
@@ -1338,6 +1375,7 @@ impl Palette {
             modular,
             device_target,
             device_notice: None,
+            replacement: None,
             focus_search: true,
             form: None,
         }
@@ -1742,15 +1780,19 @@ impl Palette {
             )),
             ResultItem::Device(entry) => {
                 let workspace = workspace?;
-                self.device_target
+                let destination = self
+                    .device_target
                     .destination(entry, mode, workspace)
                     .ok()?;
-                Some(Action::InsertPaletteItem(Insert::new(
-                    workspace.session.stamp(),
-                    self.device_target,
-                    entry,
-                    mode,
-                )))
+                let insert =
+                    Insert::new(workspace.session.stamp(), self.device_target, entry, mode);
+                if let Some(question) = destination.confirmation(entry, workspace) {
+                    self.replacement = Some((question, insert));
+                    ui.ctx().request_repaint();
+                    None
+                } else {
+                    Some(Action::InsertPaletteItem(insert))
+                }
             }
             ResultItem::Transform {
                 name,

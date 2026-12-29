@@ -79,6 +79,10 @@ pub enum RackEdit {
     AddChain {
         instrument_kind: Option<i32>,
     },
+    #[serde(skip)]
+    AddHostedInstrumentChain {
+        plugin_id: crate::PluginId,
+    },
     RemoveChain {
         chain: usize,
     },
@@ -478,6 +482,7 @@ pub(crate) fn apply(
         RackEdit::SetChainMix { .. }
         | RackEdit::SetChainName { .. }
         | RackEdit::AddChain { .. }
+        | RackEdit::AddHostedInstrumentChain { .. }
         | RackEdit::RemoveChain { .. }
         | RackEdit::SetChainInstrument { .. }
         | RackEdit::SetChainTrigger { .. }

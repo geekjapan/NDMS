@@ -704,7 +704,10 @@ impl Editor {
 pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut) -> bool {
     let key = binding.logical_key;
     let modifiers = binding.modifiers;
-    if id.is_envelope()
+    if (id.is_envelope()
+        || crate::palette::SessionStep::ALL
+            .iter()
+            .any(|(_, shortcut, ..)| id == *shortcut))
         && binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
     {
         return false;

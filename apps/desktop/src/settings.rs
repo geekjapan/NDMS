@@ -112,6 +112,14 @@ pub enum Shortcut {
     EnvelopeResetRange,
     #[serde(rename = "envelope.resetAll")]
     EnvelopeResetAll,
+    #[serde(rename = "session.selectUp")]
+    SessionSelectUp,
+    #[serde(rename = "session.selectDown")]
+    SessionSelectDown,
+    #[serde(rename = "session.selectLeft")]
+    SessionSelectLeft,
+    #[serde(rename = "session.selectRight")]
+    SessionSelectRight,
     UserTool([u8; 16]),
 }
 
@@ -176,6 +184,7 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
     commands()
         .map(|(id, name, _)| (id, name))
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
+        .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
 }
 
@@ -466,6 +475,11 @@ impl Language {
             }
             "Show Arrangement" => "アレンジを表示",
             "Show Session" => "セッションを表示",
+            "Select previous scene" => "前のシーンを選択",
+            "Select next scene" => "次のシーンを選択",
+            "Select previous track" => "前のトラックを選択",
+            "Select next track" => "次のトラックを選択",
+            "Open the Session view first." => "先にセッション画面を開いてください。",
             "Show Modular" => "モジュラーを表示",
             "Settings: Updates" => "設定：アップデート",
             "In use" => "使用中",

@@ -68,22 +68,26 @@ pub(super) fn apply(
             Ok(set(&mut at_mut(rack, *chain)?.name, name.clone()))
         }
         RackEdit::AddChain { instrument_kind } => {
-            let limit = if rack.kind == RackKind::Midi { 16 } else { 128 };
-            if rack.chains.len() >= limit {
-                return Err(SessionError::InvalidEdit("rack chain capacity reached"));
-            }
             let kind = if rack.kind == RackKind::Audio {
                 -1
             } else {
                 instrument_kind.unwrap_or(-1)
             };
-            let instrument = instrument(rack.kind, kind)?;
-            *chain_remap = Some((0..rack.chains.len()).map(Some).collect());
-            rack.chains.push(Chain {
-                instrument,
-                ..Chain::default()
-            });
-            Ok(true)
+            add_chain(rack, instrument(rack.kind, kind)?, chain_remap)
+        }
+        RackEdit::AddHostedInstrumentChain { plugin_id } => {
+            if !matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                || plugin_id.binary_format().is_none()
+            {
+                return Err(SessionError::InvalidEdit(
+                    "expected a rack and a binary instrument",
+                ));
+            }
+            let instrument = Child {
+                plugin_id: plugin_id.to_string(),
+                ..Child::default()
+            };
+            add_chain(rack, instrument, chain_remap)
         }
         RackEdit::RemoveChain { chain } => {
             let count = rack.chains.len();
@@ -176,6 +180,23 @@ pub(super) fn apply(
         | RackEdit::SetChildBypass { .. } => child::apply(rack, manifest, owner, host, edit),
         _ => unreachable!(),
     }
+}
+
+fn add_chain(
+    rack: &mut RackState,
+    instrument: Child,
+    chain_remap: &mut Option<Vec<Option<usize>>>,
+) -> Result<bool, SessionError> {
+    let limit = if rack.kind == RackKind::Midi { 16 } else { 128 };
+    if rack.chains.len() >= limit {
+        return Err(SessionError::InvalidEdit("rack chain capacity reached"));
+    }
+    *chain_remap = Some((0..rack.chains.len()).map(Some).collect());
+    rack.chains.push(Chain {
+        instrument,
+        ..Chain::default()
+    });
+    Ok(true)
 }
 
 fn at_mut(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
