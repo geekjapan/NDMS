@@ -200,6 +200,7 @@ pub(super) fn run_child() -> eframe::Result {
     }
     .to_owned();
     let native = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([740.0, 500.0])
             .with_min_inner_size([360.0, 290.0]),

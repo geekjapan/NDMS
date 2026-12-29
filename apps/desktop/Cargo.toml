@@ -6,7 +6,7 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 base64 = "0.22"
-eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "x11", "wayland"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu", "persistence", "x11", "wayland"] }
 ndms-assistant = { path = "../../crates/assistant" }
 ndms-analysis = { path = "../../crates/analysis", features = ["onnx"] }
 ndms-catalog = { path = "../../crates/catalog" }
@@ -45,6 +45,7 @@ unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSScreen"] }
@@ -53,6 +54,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["dx12", "vulkan"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -64,6 +66,6 @@ async-io = "2.7"
 futures-lite = "2.7"
 url = "2.5"
 zbus = "5.19"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["gles", "vulkan"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }
+x11-dl = "2.21"
