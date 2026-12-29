@@ -139,6 +139,13 @@ struct AxisMove {
 
 pub(super) fn source_label(source: LaunchSource) -> String {
     match source {
+        LaunchSource::Phone { number, .. } => match number {
+            20 => "Remote · XY X".into(),
+            21 => "Remote · XY Y".into(),
+            30 => "Remote · Tilt X".into(),
+            31 => "Remote · Tilt Y".into(),
+            _ => format!("Remote · Macro {number}"),
+        },
         LaunchSource::Gamepad(id @ -2005..=-2000) => {
             format!("Gamepad · {}", PadControl::Axis((-2000 - id) as u8).label())
         }

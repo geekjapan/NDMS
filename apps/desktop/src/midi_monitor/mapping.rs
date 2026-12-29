@@ -69,7 +69,7 @@ impl Control {
         let (kind, channel, number) = match source {
             LaunchSource::Cc { channel, number } => (Kind::Cc, channel, number),
             LaunchSource::Note { channel, number } => (Kind::Note, channel, number),
-            LaunchSource::Gamepad(_) => return None,
+            LaunchSource::Gamepad(_) | LaunchSource::Phone { .. } => return None,
         };
         Some(Self {
             kind,
