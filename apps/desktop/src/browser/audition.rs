@@ -30,7 +30,7 @@ use input::{Input, Phrase};
 
 pub(super) use demo::{Demo, SampleInput};
 
-pub(super) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
+pub(crate) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
 
 #[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {
@@ -1607,11 +1607,9 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let held = plan(1.0);
         let excerpt = preset_excerpt(patch(held.preview.clone())).unwrap();
-        assert!(matches!(
-            ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE),
-            Err(ndms_engine::RenderError::Unsupported { feature, .. })
-                if feature == "unbounded MIDI effect tail"
-        ));
+        // Arpeggiator.cpp:158,184 repeats a latched chord and Nota sets no end for the song.
+        let endless = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE).unwrap();
+        assert_eq!(endless.duration_frames(), u64::MAX);
         let held = held.render(&cancelled).unwrap();
         let released = plan(0.0).render(&cancelled).unwrap();
         assert_eq!(held.sample_rate, released.sample_rate);

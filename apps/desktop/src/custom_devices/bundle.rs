@@ -13,7 +13,7 @@ use super::BundleIdentity;
 
 pub(crate) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
-const MISSING_SOURCE: &str =
+pub(crate) const MISSING_SOURCE: &str =
     "Saved DSP source unavailable. Restore the original program from a backup, then inspect again.";
 pub(super) const SAMPLE_BYTES: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES;
 pub(super) const WAV_HEADER: usize = ndms_custom::sample_wav::HEADER;
