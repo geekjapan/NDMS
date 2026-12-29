@@ -189,11 +189,11 @@ fn cancel_and_stale_confirmation_leave_both_tracks_intact() {
 }
 
 #[test]
-fn rejects_hosted_instruments_and_shows_empty_slot_distinct_from_replacement() {
+fn protects_hosted_destinations_and_allows_pending_instruments_in_empty_slots() {
     for (plugin_source, card) in [(false, "Sampler"), (true, "Hosted source")] {
         let ctx = test_context();
         let mut editor = DeviceEditor::default();
-        let session = ProjectSession::new(fixture(plugin_source));
+        let mut session = ProjectSession::new(fixture(plugin_source));
         let source = session.track_id(0).unwrap();
 
         for label in [
@@ -209,20 +209,23 @@ fn rejects_hosted_instruments_and_shows_empty_slot_distinct_from_replacement() {
         for not_a_destination in ["1 · Source", "3 · Audio"] {
             assert!(find_text_position(&shapes, not_a_destination).is_none());
         }
-        assert_eq!(
-            find_text_position(&shapes, "No compatible destination tracks.").is_some(),
-            plugin_source
-        );
-        assert_eq!(
-            find_text_position(
-                &shapes,
-                "Installs the instrument in the empty destination slot."
-            )
-            .is_some(),
-            !plugin_source
+        assert!(find_text_position(&shapes, "No compatible destination tracks.").is_none());
+        text_position(
+            &shapes,
+            "Installs the instrument in the empty destination slot.",
         );
         if plugin_source {
-            assert!(click(&ctx, &mut editor, &session, source, "Confirm copy").is_empty());
+            let before = session.document().manifest().clone();
+            let commands = click(&ctx, &mut editor, &session, source, "Confirm copy");
+            assert_eq!(commands.len(), 1);
+            session.apply_manual(session.stamp(), &commands).unwrap();
+            let tracks = &session.document().manifest()["tracks"];
+            assert_eq!(tracks[4]["instrument"], before["tracks"][0]["instrument"]);
+            assert_eq!(tracks[3], before["tracks"][3]);
+            assert_eq!(tracks[0], before["tracks"][0]);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            continue;
         }
         let (_, commands) = frame_with_events(
             &ctx,

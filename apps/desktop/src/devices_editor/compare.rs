@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::Ui;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, SessionError, Stamp};
 
-use super::{Card, array, parameters, stage_values};
+use super::{Card, parameters};
 
 type Snapshot = Vec<(usize, f64)>;
 
@@ -32,6 +32,7 @@ impl Side {
     }
 }
 
+#[derive(Clone)]
 struct Banks {
     active: Side,
     values: [Snapshot; 2],
@@ -60,30 +61,75 @@ impl CompareEdit {
     }
 }
 
+struct Wrapped {
+    original: Vec<(DeviceKind, Option<i32>, DeviceId)>,
+    restored: Vec<DeviceId>,
+}
+
 #[derive(Default)]
 pub(super) struct Compare {
     banks: HashMap<DeviceId, Banks>,
+    wrapped: HashMap<DeviceId, Wrapped>,
     pending: Option<CompareEdit>,
 }
 
 impl Compare {
+    pub(super) fn wrap(
+        &mut self,
+        rack: DeviceId,
+        original: Vec<(DeviceKind, Option<i32>, DeviceId)>,
+    ) {
+        if original
+            .iter()
+            .any(|(_, _, id)| self.banks.contains_key(id))
+        {
+            self.wrapped.insert(
+                rack,
+                Wrapped {
+                    original,
+                    restored: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn unwrap_cards(&mut self, rack: DeviceId, restored: &[Card<'_>]) {
+        let Some(group) = self.wrapped.get_mut(&rack) else {
+            return;
+        };
+        group.restored.clear();
+        // Rack edits can insert or reorder other devices. Match each original
+        // at most once, in chain order, like the card signatures in Nota.
+        let mut remaining = group.original.clone();
+        for card in restored {
+            let kind = super::kind(*card);
+            let Some(index) = remaining
+                .iter()
+                .position(|(stage, code, _)| card.stage == *stage && kind == *code)
+            else {
+                continue;
+            };
+            let (_, _, old) = remaining.remove(index);
+            if let Some(banks) = self.banks.get(&old).cloned() {
+                group.restored.push(card.id);
+                self.banks.insert(card.id, banks);
+            }
+        }
+    }
+
     pub(super) fn prune(&mut self, session: &ProjectSession) {
         if self.banks.is_empty() {
             return;
         }
-        let mut live = HashSet::new();
-        for (index, track) in array(&session.document().manifest()["tracks"])
-            .iter()
-            .enumerate()
-        {
-            if let Some(id) = session.track_id(index) {
-                for stage in [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio] {
-                    live.extend(
-                        (0..stage_values(track, stage).len())
-                            .filter_map(|slot| session.device_id(id, stage, slot)),
-                    );
-                }
-            }
+        let mut live: HashSet<_> = session.device_order().collect();
+        self.wrapped.retain(|rack, group| {
+            live.contains(rack)
+                || group.original.iter().any(|(_, _, id)| live.contains(id))
+                || group.restored.iter().any(|id| live.contains(id))
+        });
+        for group in self.wrapped.values() {
+            live.extend(group.original.iter().map(|(_, _, id)| *id));
+            live.extend(&group.restored);
         }
         self.banks.retain(|device, _| live.contains(device));
     }

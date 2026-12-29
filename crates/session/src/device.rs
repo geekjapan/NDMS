@@ -93,7 +93,13 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             clipboard::paste(edit, *destination, snapshot)?;
         }
-        MoveDeviceToTrack {
+        TransferDeviceCard {
+            device,
+            track,
+            index,
+            copy,
+        }
+        | MoveDeviceToTrack {
             device,
             track,
             index,
@@ -101,7 +107,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             let source = position(edit, *device)?;
             let destination = edit.track_index(*track)?;
-            transfer::transfer(edit, source, destination, *index, *copy)?;
+            transfer::transfer(
+                edit,
+                source,
+                destination,
+                *index,
+                *copy,
+                matches!(command, TransferDeviceCard { .. }),
+            )?;
         }
         RemoveDevice { device } => {
             let position = position(edit, *device)?;
@@ -444,7 +457,7 @@ pub(crate) fn get_mut<'a>(
     }
 }
 
-fn field(kind: DeviceKind) -> &'static str {
+pub(crate) fn field(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Audio => "devices",
         DeviceKind::Midi => "midiEffects",
@@ -1391,9 +1404,8 @@ fn automation_address(lane: &Value) -> Option<Address> {
         return Some(Address::Host);
     }
     match target {
-        2 => Some(Address::Plain(DeviceKind::Audio)),
         3 if lane["deviceIndex"].as_i64() == Some(-1) => Some(Address::Host),
-        3 => Some(Address::Plain(DeviceKind::Audio)),
+        2 | 3 => Some(Address::Plain(DeviceKind::Audio)),
         4 => Some(Address::Plain(DeviceKind::Midi)),
         _ => None,
     }

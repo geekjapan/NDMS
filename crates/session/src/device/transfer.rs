@@ -11,8 +11,8 @@ use crate::rack_transactions::midi_learn;
 use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError};
 
 use super::{
-    Address, automation_address, code, decode_index, defaults, field, get, remap,
-    replace_instrument_row, validate_builtin_instrument_replacement,
+    Address, automation_address, clipboard::DeviceSnapshot, code, decode_index, defaults, field,
+    get, instrument::install_instrument, remap, validate_builtin_instrument_replacement,
 };
 
 /// Moving onto the key source would turn the sidechain into a self-connection.
@@ -39,13 +39,31 @@ pub(super) fn transfer(
     destination: usize,
     index: usize,
     copy: bool,
+    desktop: bool,
 ) -> Result<(), SessionError> {
     if source.track == destination {
         return Err(SessionError::InvalidEdit(
             "device transfer needs another track",
         ));
     }
+    if desktop {
+        let tracks = &edit.manifest["tracks"];
+        if [source.track, destination].iter().any(|&track| {
+            let frozen = &tracks[track]["frozenState"];
+            !frozen.is_null() && frozen != ""
+        }) {
+            return Err(SessionError::InvalidEdit(
+                "cannot transfer devices on frozen tracks",
+            ));
+        }
+        if !DeviceSnapshot::supports_track_device(source.kind, get(edit, source)) {
+            return Err(SessionError::InvalidEdit("unsupported device transfer"));
+        }
+    }
     if source.kind == DeviceKind::Instrument {
+        if !desktop {
+            validate_builtin_instrument_replacement(edit, source.track)?;
+        }
         return transfer_instrument(edit, source, destination, copy);
     }
     let target = &edit.manifest["tracks"][destination];
@@ -61,11 +79,10 @@ pub(super) fn transfer(
         ));
     }
     let effect = get(edit, source);
-    let builtin = code(effect, source.kind)?;
-    if defaults(source.kind, builtin).is_none() {
+    if !desktop && defaults(source.kind, code(effect, source.kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
-    let mut effect = effect.clone();
+    let mut effect = transfer_row(effect);
     if source.kind == DeviceKind::Midi && has_cc_destination(&effect) {
         if arp_cc_transfer_slot(&edit.manifest["tracks"][source.track], source.index).is_none() {
             return Err(would_disconnect());
@@ -162,16 +179,25 @@ pub(super) fn transfer(
     Ok(())
 }
 
+// Runtime handles belong to the old track and must never grant access on the new one.
+fn transfer_row(row: &Value) -> Value {
+    let mut row = row.clone();
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("ndmsCustomInstance");
+        fields.remove("ndmsCustomProgram");
+    }
+    row
+}
+
 fn transfer_instrument(
     edit: &mut Candidate<'_>,
     source: DevicePosition,
     destination: usize,
     copy: bool,
 ) -> Result<(), SessionError> {
-    validate_builtin_instrument_replacement(edit, source.track)?;
     validate_builtin_instrument_replacement(edit, destination)?;
     let links = modulation_count(&edit.manifest);
-    let mut instrument = get(edit, source).clone();
+    let mut instrument = transfer_row(get(edit, source));
     if instrument["kind"] == -2 {
         return Err(SessionError::InvalidEdit("source instrument is empty"));
     }
@@ -231,7 +257,7 @@ fn transfer_instrument(
         let moved = midi_learn::take_device_rows(edit, source)?;
         midi_learn::append_device_rows(edit, dest, moved)?;
     }
-    replace_instrument_row(&mut edit.manifest, destination, instrument)?;
+    install_instrument(&mut edit.manifest, destination, instrument)?;
     let target = &mut edit.manifest["tracks"][destination];
     if !lanes.is_empty() {
         let target_lanes = list(target, "automation")?;

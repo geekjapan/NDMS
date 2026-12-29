@@ -273,3 +273,89 @@ fn compare_lifetime_tracks_identity_and_forgets_deleted_banks() {
     let (_replacement_temp, replacement) = fixture();
     inspector.open_compare(&replacement, replacement.track_id(0).unwrap(), "Compare: A");
 }
+
+#[test]
+fn group_keeps_the_inactive_bank_for_ungroup_and_undo() {
+    let (_temp, mut session) = fixture();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut ui = Inspector::new();
+    ui.switch(&mut session, track, "Compare: A", "B");
+    apply(&mut session, &[param(device, 0, -12.0)]);
+    let menu = |ui: &mut Inspector, session: &mut ProjectSession, header: &str, action: &str| {
+        ui.close_menu(session, track);
+        let shapes = ui.draw(session, track, vec![]);
+        ui.draw(
+            session,
+            track,
+            click(text_position(&shapes, header), PointerButton::Secondary),
+        );
+        let shapes = ui.draw(session, track, vec![]);
+        let (_, commands) = frame_with_events(
+            &ui.ctx,
+            &mut ui.editor,
+            session,
+            track,
+            click(text_position(&shapes, action), PointerButton::Primary),
+        );
+        assert_eq!(commands.len(), 1);
+        apply(session, &commands);
+        ui.editor.prune_compare(session);
+    };
+    menu(&mut ui, &mut session, "Utility", "Group into rack");
+    // The Utility is no longer in its original slot after this edit.
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    apply(
+        &mut session,
+        &[
+            Command::EditRack {
+                rack,
+                edit: ndms_session::RackEdit::AddChild {
+                    chain: 0,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 3,
+                },
+            },
+            Command::MoveRackChild {
+                rack,
+                chain: 0,
+                kind: DeviceKind::Audio,
+                slot: 1,
+                index: 0,
+            },
+        ],
+    );
+    ui.editor.prune_compare(&session);
+    menu(&mut ui, &mut session, "Audio Effect Rack", "Ungroup rack");
+    let utility = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][1]["builtinKind"],
+        4
+    );
+    // Bring the restored Utility into the small test viewport.
+    apply(
+        &mut session,
+        &[Command::MoveDevice {
+            device: utility,
+            index: 0,
+        }],
+    );
+    ui.editor.prune_compare(&session);
+    // Ungroup selects both cards. Compare belongs to a single card's menu.
+    let shapes = ui.draw(&session, track, vec![]);
+    ui.draw(
+        &session,
+        track,
+        click(text_position(&shapes, "Utility"), PointerButton::Primary),
+    );
+    ui.switch(&mut session, track, "Compare: B", "A");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][0]["params"][0],
+        0.0
+    );
+    for _ in 0..5 {
+        session.undo(session.stamp()).unwrap();
+        ui.editor.prune_compare(&session);
+    }
+    ui.open_compare(&session, track, "Compare: B");
+}

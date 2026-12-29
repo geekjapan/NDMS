@@ -377,6 +377,9 @@ pub(super) fn stage_with_hosted(
         .as_str()
         .map(str::to_owned);
     stage(edit, position, state)?;
+    if let Some((None, operation)) = change {
+        crate::rack_grouping::cards::remap(device::get_mut(edit, position)?, operation);
+    }
     hosted::update(edit, rack, position, previous.as_deref(), state, change);
     Ok(())
 }

@@ -177,7 +177,7 @@ pub(super) fn effect_transfer_commands(
                 .iter()
                 .filter(move |member| member.stage == stage)
                 .enumerate()
-                .map(move |(index, member)| Command::MoveDeviceToTrack {
+                .map(move |(index, member)| Command::TransferDeviceCard {
                     device: member.id,
                     track,
                     index: offset + index,
@@ -258,12 +258,6 @@ impl DeviceEditor {
 
         if selected
             .iter()
-            .any(|member| crate::custom_devices::kind(member.stage, member.value).is_some())
-        {
-            return Err("Custom devices cannot be transferred.".into());
-        }
-        if selected
-            .iter()
             .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
         {
             return Err("The transfer would disconnect a sidechain.".into());
@@ -331,7 +325,7 @@ impl InstrumentTransfer {
                 }
                 let mut commands = effect_transfer_commands(selected, node, track, copy);
                 // Moving the instrument deletes its track, so move the effects first.
-                commands.push(Command::MoveDeviceToTrack {
+                commands.push(Command::TransferDeviceCard {
                     device: card.id,
                     track,
                     index: 0,
@@ -343,12 +337,7 @@ impl InstrumentTransfer {
                         bus_uses_key(bus, key, part_only, owner != Some(index))
                     })
                 };
-                let unavailable = if selected
-                    .iter()
-                    .any(|member| crate::custom_devices::kind(member.stage, member.value).is_some())
-                {
-                    Some("Custom devices cannot be transferred.".into())
-                } else if disconnects_track_route {
+                let unavailable = if disconnects_track_route {
                     Some("The move would disconnect a track route.".into())
                 } else if count > 1
                     && ((!copy && drops_key(source_index, false))

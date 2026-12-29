@@ -1684,9 +1684,9 @@ impl Desktop {
             }
             drops_arp_link = commands
                 .iter()
-                .all(|command| matches!(command, Command::MoveDeviceToTrack { .. }))
+                .all(|command| matches!(command, Command::MoveDeviceToTrack { .. } | Command::TransferDeviceCard { .. }))
                 && commands.iter().any(|command| {
-                    matches!(*command, Command::MoveDeviceToTrack { device, .. }
+                    matches!(*command, Command::MoveDeviceToTrack { device, .. } | Command::TransferDeviceCard { device, .. }
                         if session.arp_cc_transfer_target(device).is_some())
                 });
             let stamp = stamp.unwrap_or_else(|| session.stamp());
@@ -3892,9 +3892,9 @@ impl Desktop {
                         && let Some(workspace) = &mut self.workspace
                     {
                         workspace.arrangement.select_added_track(reservation.id());
-                    } else if let Some(Command::MoveDeviceToTrack { track, .. }) = commands.last()
+                    } else if let Some(Command::MoveDeviceToTrack { track, .. } | Command::TransferDeviceCard { track, .. }) = commands.last()
                         && commands.iter().all(|command| {
-                            matches!(command, Command::MoveDeviceToTrack { track: target, .. } if target == track)
+                            matches!(command, Command::MoveDeviceToTrack { track: target, .. } | Command::TransferDeviceCard { track: target, .. } if target == track)
                         })
                         && let Some(workspace) = &mut self.workspace
                     {
@@ -5050,6 +5050,13 @@ impl Desktop {
         }
         let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
         let arrangement_visible = self.arrangement_visible();
+        if !self.show_welcome
+            && !popup_open
+            && text_active.is_none()
+            && palette::device_chain_has_focus(ctx, None)
+        {
+            self.device_editor.capture_group_shortcut(ctx, shortcuts);
+        }
         let track_headers_focused = self.view == View::Arrangement
             && self
                 .workspace

@@ -1119,6 +1119,14 @@ pub enum Command {
         index: usize,
         copy: bool,
     },
+    /// Local card transfer, including unavailable plug-ins and dormant Custom state.
+    #[serde(skip)]
+    TransferDeviceCard {
+        device: DeviceId,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+    },
     RemoveDevice {
         device: DeviceId,
     },
@@ -1336,6 +1344,17 @@ pub enum Command {
     EditTrackRack {
         track: TrackId,
         edit: crate::RackEdit,
+    },
+    #[serde(skip)]
+    GroupDeviceCards {
+        track: TrackId,
+        midi: (i32, i32),
+        instrument: bool,
+        effects: (i32, i32),
+    },
+    #[serde(skip)]
+    UngroupDeviceCard {
+        rack: DeviceId,
     },
     #[serde(skip)]
     GroupDevices {

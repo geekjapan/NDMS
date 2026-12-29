@@ -2,6 +2,10 @@
 // Selection gestures follow Nota's DeviceSelection.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::{collections::HashSet, sync::Weak};
+
+use ndms_project::ProjectDocument;
+
 use eframe::egui::{self, Button, Modifiers, Ui};
 use ndms_racks::{grouping, links::LinkOwner};
 use ndms_session::{
@@ -21,9 +25,115 @@ pub(super) struct ChainSelection {
     owner: Option<(u64, TrackId)>,
     members: Vec<DeviceId>,
     anchor: Option<DeviceId>,
+    pending: Option<PendingSelection>,
+    group_shortcut: Option<(u64, egui::Id, bool)>,
+    seen: Option<Stamp>,
+    history: Vec<(Weak<ProjectDocument>, Vec<DeviceId>)>,
+}
+
+// Preview creates different IDs from the committed edit. Resolve the new cards after commit.
+struct PendingSelection {
+    stamp: Stamp,
+    track: TrackId,
+    previous: HashSet<DeviceId>,
+    document: Weak<ProjectDocument>,
+    selection: Vec<DeviceId>,
+    edit: SelectionEdit,
+}
+
+enum SelectionEdit {
+    Group(Vec<(DeviceKind, Option<i32>, DeviceId)>),
+    Ungroup(DeviceId),
+    Insert(usize),
+    Cut(Vec<DeviceId>),
 }
 
 impl DeviceEditor {
+    fn follow_edit(&mut self, chain: Chain<'_>, edit: SelectionEdit) {
+        let cards = chain_cards(chain);
+        self.selection.pending = Some(PendingSelection {
+            stamp: chain.session.stamp(),
+            track: chain.track,
+            previous: cards.iter().map(|card| card.id).collect(),
+            document: chain.session.document_identity(),
+            selection: cards
+                .iter()
+                .filter(|card| self.is_selected(card.id))
+                .map(|card| card.id)
+                .collect(),
+            edit,
+        });
+    }
+
+    pub(super) fn resolve_selection(&mut self, session: &ProjectSession) {
+        let stamp = session.stamp();
+        if self.selection.seen.replace(stamp) == Some(stamp) {
+            return;
+        }
+        self.selection
+            .history
+            .retain(|(doc, _)| doc.strong_count() > 0);
+        let current = session.document_identity();
+        let Some(pending) = self.selection.pending.take() else {
+            if let Some((_, ids)) = self
+                .selection
+                .history
+                .iter()
+                .rev()
+                .find(|(doc, _)| doc.ptr_eq(&current))
+            {
+                self.show_selection(ids.clone());
+            }
+            return;
+        };
+        if stamp.generation != pending.stamp.generation
+            || stamp.revision != pending.stamp.revision + 1
+        {
+            return;
+        }
+        let Some(index) = session.track_index(pending.track) else {
+            return;
+        };
+        let node = &session.document().manifest()["tracks"][index];
+        let cards = track_cards(session, pending.track, node);
+        let added: Vec<_> = cards
+            .iter()
+            .filter(|card| !pending.previous.contains(&card.id))
+            .copied()
+            .collect();
+        let removed = |id| !cards.iter().any(|card| card.id == id);
+        match pending.edit {
+            SelectionEdit::Group(original)
+                if added.len() == 1
+                    && rack_kind(added[0]).is_some()
+                    && original.iter().all(|(_, _, id)| removed(*id)) =>
+            {
+                self.compare.wrap(added[0].id, original);
+            }
+            SelectionEdit::Ungroup(id) if removed(id) => self.compare.unwrap_cards(id, &added),
+            SelectionEdit::Insert(count) if added.len() == count => {}
+            SelectionEdit::Cut(ids) if added.is_empty() && ids.iter().copied().all(removed) => {}
+            _ => return,
+        }
+        if self.selection.owner == Some((stamp.generation, pending.track)) {
+            let ids: Vec<_> = added.iter().map(|card| card.id).collect();
+            self.selection
+                .history
+                .retain(|(doc, _)| !doc.ptr_eq(&pending.document));
+            self.selection
+                .history
+                .push((pending.document, pending.selection));
+            self.selection.history.push((current, ids.clone()));
+            self.show_selection(ids);
+        }
+    }
+
+    fn show_selection(&mut self, ids: Vec<DeviceId>) {
+        self.select_one(ids.first().copied());
+        self.selection.members = ids;
+        self.reveal = self.selected;
+    }
+
     pub(crate) fn selected_for_script(&self, workspace: &crate::Workspace) -> Option<DeviceId> {
         let track = workspace.selected_track()?;
         let session = &workspace.session;
@@ -58,6 +168,7 @@ impl DeviceEditor {
 
     pub(super) fn track_selection(&mut self, owner: Option<(u64, TrackId)>) {
         if self.selection.owner.is_some() && self.selection.owner != owner {
+            self.selection.history.clear();
             self.select_one(None);
             self.last_header_click = None;
         }
@@ -208,6 +319,68 @@ impl DeviceEditor {
         }
     }
 
+    // The shell consumes track grouping before drawing the device cards. Route
+    // the configured shortcut back to the same focused header for this frame.
+    pub(crate) fn capture_group_shortcut(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &crate::settings::Preferences,
+    ) {
+        use crate::settings::Shortcut::{GroupTracks, UngroupTracks};
+        let Some(focus) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let ungroup = ctx.input_mut(|input| {
+            if !input.focused || input.events.contains(&egui::Event::WindowFocused(false)) {
+                return None;
+            }
+            let ungroup = settings.consume(input, UngroupTracks);
+            (ungroup || settings.consume(input, GroupTracks)).then_some(ungroup)
+        });
+        self.selection.group_shortcut =
+            ungroup.map(|value| (ctx.cumulative_frame_nr(), focus, value));
+    }
+
+    fn group_cards(
+        &mut self,
+        ui: &Ui,
+        chain: Chain<'_>,
+        selected: &[Card<'_>],
+        commands: &mut Vec<Command>,
+        group: Command,
+    ) {
+        let custom = selected
+            .iter()
+            .any(|member| member.value["builtinKind"] == 28);
+        let notice = custom.then_some(
+            "Custom audio effects stay bypassed in racks. Ungroup to review and enable them.",
+        );
+        if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
+            self.follow_edit(
+                chain,
+                SelectionEdit::Group(
+                    selected
+                        .iter()
+                        .map(|card| (card.stage, kind(*card), card.id))
+                        .collect(),
+                ),
+            );
+        }
+    }
+
+    fn ungroup_card(
+        &mut self,
+        ui: &Ui,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+        rack: DeviceId,
+    ) {
+        let ungroup = Command::UngroupDeviceCard { rack };
+        if clipboard::apply(ui, chain.session, commands, vec![ungroup], None) {
+            self.follow_edit(chain, SelectionEdit::Ungroup(rack));
+        }
+    }
+
     pub(super) fn header_keys(
         &mut self,
         ui: &Ui,
@@ -228,6 +401,31 @@ impl DeviceEditor {
         {
             self.select_one(None);
             self.last_header_click = None;
+        }
+        if let Some((frame, focus, ungroup)) = self.selection.group_shortcut.take()
+            && frame == ui.ctx().cumulative_frame_nr()
+            && focus == title.id
+        {
+            let selected: Vec<_> = chain_cards(chain)
+                .into_iter()
+                .filter(|card| self.is_selected(card.id))
+                .collect();
+            if ungroup {
+                if let [rack] = selected.as_slice()
+                    && rack_kind(*rack).is_some()
+                {
+                    self.ungroup_card(ui, chain, commands, rack.id);
+                }
+            } else if let Some(group) = group_selection(&selected, chain) {
+                self.group_cards(ui, chain, &selected, commands, group);
+            } else {
+                clipboard::report(
+                    ui,
+                    chain.session.stamp(),
+                    Some("Select adjacent devices that can share a rack.".into()),
+                );
+            }
+            return;
         }
         if let Some(action) = clipboard::key(ui, title) {
             let selected: Vec<_> = chain_cards(chain)
@@ -307,6 +505,10 @@ impl DeviceEditor {
                         .collect();
                     if clipboard::apply(ui, chain.session, commands, removes, None) {
                         clipboard::set(ui.ctx(), stamp, snapshots);
+                        self.follow_edit(
+                            chain,
+                            SelectionEdit::Cut(selected.iter().map(|card| card.id).collect()),
+                        );
                     }
                     return;
                 }
@@ -326,6 +528,10 @@ impl DeviceEditor {
                     .max()
                     .unwrap_or_else(|| stage_values(chain.node, stage).len())
             };
+            let mut runs = selected
+                .chunk_by(|a, b| a.stage == b.stage && a.slot + 1 == b.slot)
+                .filter(|run| run[0].stage == stage)
+                .flat_map(|run| std::iter::repeat_n(run[0].slot + run.len(), run.len()));
             for (index, snapshot) in snapshots
                 .iter()
                 .filter(|clip| {
@@ -334,6 +540,11 @@ impl DeviceEditor {
                 .enumerate()
             {
                 drops_cc |= snapshot.has_midi_route();
+                let at = if action == Action::Duplicate {
+                    runs.next().expect("one snapshot per selected effect")
+                } else {
+                    at
+                };
                 batch.push(Command::PasteDeviceClipboard {
                     destination: DeviceClipboardDestination::Track {
                         track: chain.track,
@@ -353,7 +564,10 @@ impl DeviceEditor {
             );
             return;
         }
-        clipboard::apply(ui, chain.session, commands, batch, notice.as_deref());
+        let inserted = batch.len();
+        if clipboard::apply(ui, chain.session, commands, batch, notice.as_deref()) {
+            self.follow_edit(chain, SelectionEdit::Insert(inserted));
+        }
     }
 
     pub(super) fn bypass_checkbox(
@@ -518,7 +732,21 @@ impl DeviceEditor {
 
         if let Some(group) = group_selection(&selected, chain) {
             if ui.button("Group into rack").clicked() {
-                commands.push(group);
+                self.group_cards(ui, chain, &selected, commands, group);
+                ui.close();
+            }
+        } else if let [rack] = selected.as_slice()
+            && matches!(
+                rack_kind(*rack),
+                Some(
+                    ndms_racks::RackKind::Audio
+                        | ndms_racks::RackKind::Midi
+                        | ndms_racks::RackKind::Instrument
+                )
+            )
+        {
+            if ui.button("Ungroup rack").clicked() {
+                self.ungroup_card(ui, chain, commands, rack.id);
                 ui.close();
             }
         } else if multiple {
@@ -546,13 +774,7 @@ impl DeviceEditor {
                 self.begin_instrument_transfer(*instrument, chain, false);
                 ui.close();
             }
-        } else if !selected.is_empty()
-            && selected.iter().all(|member| {
-                !is_plugin(*member)
-                    && kind(*member).is_some_and(|kind| member.stage.supports_builtin_effect(kind))
-                    && crate::custom_devices::kind(member.stage, member.value).is_none()
-            })
-        {
+        } else if can_copy {
             ui.menu_button("Move to track", |ui| {
                 let mut has_destination = false;
                 for (index, destination) in chain.tracks.iter().enumerate() {
@@ -652,14 +874,22 @@ fn bypassed(card: Card<'_>) -> bool {
 }
 
 fn chain_cards(chain: Chain<'_>) -> Vec<Card<'_>> {
+    track_cards(chain.session, chain.track, chain.node)
+}
+
+fn track_cards<'a>(
+    session: &ProjectSession,
+    track: TrackId,
+    node: &'a serde_json::Value,
+) -> Vec<Card<'a>> {
     [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
         .into_iter()
         .flat_map(|stage| {
-            stage_values(chain.node, stage)
+            stage_values(node, stage)
                 .iter()
                 .enumerate()
                 .filter_map(move |(slot, value)| {
-                    let id = chain.session.device_id(chain.track, stage, slot)?;
+                    let id = session.device_id(track, stage, slot)?;
                     Some(Card {
                         id,
                         stage,
@@ -693,9 +923,9 @@ fn takes_snapshot(
 
 fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Option<Command> {
     if selected.is_empty()
-        || selected.iter().any(|member| {
-            is_plugin(*member) || crate::custom_devices::kind(member.stage, member.value).is_some()
-        })
+        || selected
+            .iter()
+            .any(|member| !DeviceSnapshot::supports_track_device(member.stage, member.value))
     {
         return None;
     }
@@ -730,8 +960,8 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Option<Command> {
         effects,
     )
     .ok()?;
-    Some(Command::GroupDevices {
-        track: Some(chain.track),
+    Some(Command::GroupDeviceCards {
+        track: chain.track,
         midi,
         instrument,
         effects,
