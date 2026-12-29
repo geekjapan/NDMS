@@ -16,7 +16,7 @@ use super::{
     profiles::{MIXER_ID, MIXER_NAME},
 };
 
-fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
+pub(super) fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
     let source = controller.preferences.source.as_ref().filter(|port| {
         controller.input_connected() && controller.verified_profile_port.as_ref() == Some(*port)
     })?;
@@ -109,14 +109,12 @@ fn can_set_profile(
         None => current,
         Some("none" | MIXER_ID) => None,
         Some("auto") => {
-            let matched = controller
-                .preferences
-                .source
-                .as_ref()
-                .and_then(|source| profiles.matched(&source.name));
+            let matched = controller.preferences.source.as_ref().and_then(|source| {
+                profiles.identified(&source.name, controller.profile.identity.as_ref())
+            });
             if !allow_profile_changes
                 && controller.test.is_none()
-                && matched.is_some_and(|p| p.protocol.is_some())
+                && matched.is_some_and(|p| p.takes_over_device())
             {
                 return false;
             }
@@ -137,7 +135,7 @@ fn can_set_profile(
     }
     let switching = current.map(|p| &p.id) != next.map(|p| &p.id);
     [current, next].into_iter().flatten().all(|profile| {
-        profile.protocol.is_none()
+        !profile.takes_over_device()
             || controller.approved_surface(&profile.id, switching, allow_profile_changes)
     })
 }

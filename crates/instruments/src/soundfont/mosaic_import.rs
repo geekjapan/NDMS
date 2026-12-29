@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Read, Seek};
 
 use ndms_media::Audio;
 
@@ -12,8 +12,6 @@ use super::{
     Envelope, Error, MAX_SAMPLE_FRAMES, MappedZone, decode_sample, flatten_preset, parse,
     preset_layout,
 };
-
-pub const MAX_SF2_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Sf2PresetSelector<'a> {
@@ -108,22 +106,18 @@ pub fn soundfont_presets(reader: impl Read + Seek) -> Result<Vec<Sf2Preset>, Sf2
     Ok(presets(&read_font(reader)?))
 }
 
-/// Prepare one preset from caller-supplied SF2 bytes. File records refer to the returned samples
-/// by zero-based bundle index. The caller owns sample staging and project edits.
+/// Prepare one preset, reading only the samples it plays. File records refer to the returned
+/// samples by zero-based bundle index. The caller owns sample staging and project edits.
 pub fn prepare_mosaic_soundfont(
-    bytes: &[u8],
+    mut reader: impl Read + Seek,
     name: &str,
     selector: Sf2PresetSelector<'_>,
 ) -> Result<PreparedSf2Preset, Sf2ImportError> {
-    if bytes.len() > MAX_SF2_INPUT_BYTES {
-        return Err(Sf2ImportError::Limit("128 MiB input"));
-    }
     if name.len() > 4096
         || matches!(selector, Sf2PresetSelector::Name(wanted) if wanted.len() > 4096)
     {
         return Err(Sf2ImportError::Limit("4 KiB name"));
     }
-    let mut reader = Cursor::new(bytes);
     let font = read_font(&mut reader)?;
     let mut ordered = presets(&font);
     let chosen = match selector {
@@ -163,7 +157,7 @@ pub fn prepare_mosaic_soundfont(
         let count = (sample.end + file.post) as u64 - first;
         remaining = remaining
             .checked_sub(count)
-            .ok_or(Sf2ImportError::Limit("16,777,216 decoded sample frames"))?;
+            .ok_or(Sf2ImportError::Limit("33,554,432 decoded sample frames"))?;
         samples.push(decode_sample(
             &mut reader,
             font.sample_offset + first * 2,
@@ -258,6 +252,23 @@ fn parameters(envelope: Option<Envelope>) -> Vec<(&'static str, f32)> {
     }
     parameters.push(("filtertype", 0.0));
     parameters
+}
+
+/// Keep the chosen preset or articulation beside the import report. Nota ignores extra report
+/// fields when it reads a program.
+pub fn label_mosaic_import(program: &mut String, catalog: Option<u64>, label: &str) {
+    let Some(end) = program
+        .find("\nreport ")
+        .and_then(|start| program[start + 1..].find('\n').map(|n| start + 1 + n))
+    else {
+        return;
+    };
+    let mut fields = String::new();
+    if let Some(id) = catalog {
+        write!(fields, " catalog={id}").unwrap();
+    }
+    write!(fields, " label={}", escape_metadata(label)).unwrap();
+    program.insert_str(end, &fields);
 }
 
 fn escape_metadata(value: &str) -> String {

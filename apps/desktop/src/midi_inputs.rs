@@ -6,6 +6,9 @@ use std::rc::{Rc, Weak};
 
 use ndms_io::{IoError, MidiEvent, MidiInput, MidiInputPoll};
 
+mod held;
+pub(crate) use held::{Held, Input};
+
 const CAPACITY: usize = 4096;
 
 thread_local! {
@@ -16,9 +19,9 @@ thread_local! {
 /// What a take that opens now would miss: the keys still down and the last position of every
 /// controller, wheel and channel pressure, oldest first.
 #[derive(Clone, Default)]
-struct Held(Vec<MidiEvent>);
+struct Pressed(Vec<MidiEvent>);
 
-impl Held {
+impl Pressed {
     fn observe(&mut self, packet: MidiEvent) {
         let [header, command, number, value] = packet.words()[0].to_be_bytes();
         if header >> 4 != 2 {
@@ -56,7 +59,7 @@ struct Source {
     #[cfg(test)]
     synthetic: Option<VecDeque<MidiInputPoll>>,
     readers: Vec<Weak<RefCell<Reader>>>,
-    held: Held,
+    held: Pressed,
     surface_claims: usize,
     released_at: Option<u64>,
     disconnected_while_claimed: Option<bool>,
@@ -157,7 +160,7 @@ pub(crate) enum Delivery {
 #[derive(Default)]
 struct Reader {
     since: u64,
-    held: Held,
+    held: Pressed,
     events: VecDeque<Delivery>,
     musical: bool,
     loss: Option<MidiInputPoll>,

@@ -108,8 +108,7 @@ impl Store {
         let mut types = self.layout.project.clone();
         if !self.layout.global.is_empty() {
             for device in session.device_order() {
-                if let Some((_, kind, code)) = session.song_midi_device(device)
-                    && let Some(key) = type_key(kind, code)
+                if let Some(key) = device_key(session, device)
                     && let Some(layout) = self.layout.global.get(&key)
                 {
                     types.entry(key).or_insert_with(|| layout.clone());

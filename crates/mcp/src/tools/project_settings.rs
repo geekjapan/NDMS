@@ -23,10 +23,10 @@ pub(super) fn edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let small_integer = |key: &str| {
+    let meter = |key: &str| {
         args[key]
-            .as_u64()
-            .and_then(|value| u8::try_from(value).ok())
+            .as_i64()
+            .and_then(|value| u8::try_from(value.clamp(1, 32)).ok())
             .ok_or_else(|| format!("Invalid {key}"))
     };
     let command = match name {
@@ -55,26 +55,32 @@ pub(super) fn edit(
             Command::SetSections { sections }
         }
         "set_time_signature" => Command::SetTimeSignature {
-            numerator: small_integer("numerator")?,
-            denominator: small_integer("denominator")?,
+            numerator: meter("numerator")?,
+            denominator: meter("denominator")?,
         },
-        "set_loop" => Command::SetLoop {
-            enabled: args["enabled"] == true,
-            start_beat: number(&args["startBeat"], f64::NAN),
-            end_beat: number(&args["endBeat"], f64::NAN),
-        },
+        "set_loop" => {
+            let beat = |key: &str| {
+                args[key]
+                    .as_f64()
+                    .ok_or_else(|| format!("{key} must be a number"))
+            };
+            let (from, to) = (beat("startBeat")?, beat("endBeat")?);
+            let (start_beat, end_beat) = (from.max(0.0), from.max(to).max(0.0));
+            Command::SetLoop {
+                // A loop with no length is off.
+                enabled: args["enabled"] == true && end_beat > start_beat,
+                start_beat,
+                end_beat,
+            }
+        }
         "set_metronome" => Command::SetMetronome {
             enabled: args["enabled"] == true,
         },
-        "set_master_volume" => {
-            let volume = number(&args["volume"], f64::NAN);
-            if !(0.0..=1.0).contains(&volume) {
-                return Err("volume must be between 0 and 1".into());
-            }
-            Command::SetMasterVolume { volume }
-        }
+        "set_master_volume" => Command::SetMasterVolume {
+            volume: number(&args["volume"], f64::NAN).clamp(0.0, 1.0),
+        },
         "set_master_pan" => Command::SetMasterPan {
-            pan: number(&args["pan"], f64::NAN),
+            pan: number(&args["pan"], f64::NAN).clamp(-1.0, 1.0),
         },
         "set_track_color" => Command::SetTrackColor {
             track: track_id(args)?,

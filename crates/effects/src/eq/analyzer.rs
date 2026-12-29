@@ -2,10 +2,9 @@
 // Adapted from Nota's SpectrumAnalyzer.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-#[cfg(target_os = "macos")]
-use crate::spectral::accelerate::AccelerateFft;
-use rustfft::{Fft, FftPlanner, num_complex::Complex32};
-use std::{f64::consts::PI, sync::Arc, time::Instant};
+use crate::spectral::fft::RealFft;
+use num_complex::Complex32;
+use std::{f64::consts::PI, time::Instant};
 
 pub(crate) const POINTS: usize = 256;
 const FLOOR: f32 = -150.0;
@@ -20,77 +19,10 @@ enum Band {
     Weighted { start: usize, weights: Vec<f32> },
 }
 
-enum AnalyzerFft {
-    #[cfg(target_os = "macos")]
-    Accelerate {
-        fft: AccelerateFft,
-        time: Vec<f32>,
-        bins: Vec<Complex32>,
-    },
-    Portable {
-        fft: Arc<dyn Fft<f32>>,
-        bins: Vec<Complex32>,
-        scratch: Vec<Complex32>,
-    },
-}
-
-impl AnalyzerFft {
-    fn new(size: usize) -> Self {
-        #[cfg(target_os = "macos")]
-        if let Some(fft) = AccelerateFft::new(size, false) {
-            return Self::Accelerate {
-                fft,
-                time: vec![0.0; size],
-                bins: vec![Complex32::default(); size / 2],
-            };
-        }
-        Self::portable(size)
-    }
-
-    fn portable(size: usize) -> Self {
-        let fft = FftPlanner::new().plan_fft_forward(size);
-        Self::Portable {
-            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
-            fft,
-            bins: vec![Complex32::default(); size],
-        }
-    }
-
-    fn power(&mut self, samples: &[f32], window: &[f32], power: &mut [f64]) {
-        let count = samples.len().min(window.len());
-        let windowed = samples
-            .iter()
-            .zip(window)
-            .map(|(sample, gain)| sample * gain);
-        let bins = match self {
-            #[cfg(target_os = "macos")]
-            Self::Accelerate { fft, time, bins } => {
-                for (dest, sample) in time.iter_mut().zip(windowed) {
-                    *dest = sample;
-                }
-                time[count..].fill(0.0);
-                fft.forward(time, bins);
-                // The packed imaginary DC slot holds Nyquist, which the analyzer omits.
-                bins[0].im = 0.0;
-                bins
-            }
-            Self::Portable { fft, bins, scratch } => {
-                for (dest, sample) in bins.iter_mut().zip(windowed) {
-                    *dest = Complex32::new(sample, 0.0);
-                }
-                bins[count..].fill(Complex32::default());
-                fft.process_with_scratch(bins, scratch);
-                bins
-            }
-        };
-        for (power, bin) in power.iter_mut().zip(bins) {
-            *power = f64::from(bin.norm_sqr());
-        }
-    }
-}
-
 pub(crate) struct Analyzer {
-    fft: AnalyzerFft,
+    fft: RealFft,
+    time_domain: Vec<f32>,
+    bins: Vec<Complex32>,
     window: Vec<f32>,
     power: Vec<f64>,
     bands: [Band; POINTS],
@@ -145,7 +77,9 @@ impl Analyzer {
             }
         });
         Self {
-            fft: AnalyzerFft::new(size),
+            fft: RealFft::new(size),
+            time_domain: vec![0.0; size],
+            bins: vec![Complex32::default(); size / 2],
             bin_reference: (window.iter().map(|&x| f64::from(x)).sum::<f64>() * 0.5).powi(2),
             window,
             power: vec![0.0; size / 2],
@@ -195,7 +129,19 @@ impl Analyzer {
             self.stalled = 0.0;
         }
         if cursor >= self.window.len() && self.stalled <= (1.5 * self.gap).clamp(0.03, 0.25) {
-            self.fft.power(samples, &self.window, &mut self.power);
+            let count = samples.len().min(self.window.len());
+            for ((value, sample), gain) in
+                self.time_domain.iter_mut().zip(samples).zip(&self.window)
+            {
+                *value = sample * gain;
+            }
+            self.time_domain[count..].fill(0.0);
+            self.fft.forward(&self.time_domain, &mut self.bins);
+            // The imaginary part of bin zero holds Nyquist, which the analyzer omits.
+            self.bins[0].im = 0.0;
+            for (power, bin) in self.power.iter_mut().zip(&self.bins) {
+                *power = f64::from(bin.norm_sqr());
+            }
         } else {
             self.power.fill(0.0);
         }
@@ -373,9 +319,9 @@ mod tests {
         for rate in [48_000.0, 96_000.0] {
             let size = fft_size(rate);
             let mut analyzer = Analyzer::new(rate);
-            assert!(matches!(analyzer.fft, AnalyzerFft::Accelerate { .. }));
+            assert!(matches!(analyzer.fft, RealFft::Accelerate(_)));
             let mut portable = Analyzer::new(rate);
-            portable.fft = AnalyzerFft::portable(size);
+            portable.fft = RealFft::portable(size);
 
             let mut seed = 42_u32;
             let samples: Vec<_> = (0..size)
@@ -391,22 +337,6 @@ mod tests {
                         + noise) as f32
                 })
                 .collect();
-
-            let mut accelerate = AccelerateFft::new(size, false).unwrap();
-            let mut packed = vec![Complex32::default(); size / 2];
-            let mut reference: Vec<_> = samples.iter().map(|&x| Complex32::new(x, 0.0)).collect();
-            FftPlanner::new()
-                .plan_fft_forward(size)
-                .process(&mut reference);
-            accelerate.forward(&samples, &mut packed);
-            reference[0].im = reference[size / 2].re;
-            for (index, (&actual, &expected)) in packed.iter().zip(&reference).enumerate() {
-                let tolerance = 5e-4 + 2e-6 * expected.norm();
-                assert!(
-                    (actual - expected).norm() <= tolerance,
-                    "FFT {size}, bin {index}: {actual:?} vs {expected:?}"
-                );
-            }
 
             let now = Instant::now();
             analyzer.analyze(&samples, size, true, 1.0, now);
