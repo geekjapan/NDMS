@@ -327,6 +327,7 @@ impl AnalysisPanel {
                 runtime: assets.runtime?,
                 basic_pitch: assets.pitch,
                 ht_demucs: assets.demucs,
+                manual_search: self.manual_search_status(),
             },
         )
     }

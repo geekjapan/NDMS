@@ -350,6 +350,7 @@ mod tests {
             runtime: Verified,
             basic_pitch: Verified,
             ht_demucs: Missing,
+            manual_search: Missing,
         };
         server.set_model_inventory(Some(models)).unwrap();
         assert!(server.script_host_tools(stamp).1.is_empty());

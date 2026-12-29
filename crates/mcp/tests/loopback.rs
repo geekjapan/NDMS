@@ -2014,12 +2014,17 @@ fn model_inventory_is_hidden_until_local_owner_publishes_status() {
             runtime: AssetStatus::Missing,
             basic_pitch: AssetStatus::Missing,
             ht_demucs: AssetStatus::Missing,
+            manual_search: AssetStatus::Missing,
         }))
         .unwrap();
     let inventory = result(&client.tool("list_ai_models", json!({}), None));
     assert_eq!(inventory[0]["id"], "htdemucs");
     assert_eq!(inventory[1]["id"], "basic-pitch");
     assert_eq!(inventory[1]["installed"], false);
+    // ModelCatalog.cs:72.
+    assert_eq!(inventory[2]["id"], "multilingual-e5-small");
+    assert_eq!(inventory.as_array().unwrap().len(), 3);
+    assert!(inventory[2]["downloadMb"].as_f64().unwrap() > 129.1);
     assert!(
         inventory[0]["downloadMb"].as_f64().unwrap() > inventory[1]["downloadMb"].as_f64().unwrap()
     );

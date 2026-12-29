@@ -1143,6 +1143,7 @@ mod tests {
             runtime: AssetStatus::Missing,
             basic_pitch: AssetStatus::Missing,
             ht_demucs: AssetStatus::Missing,
+            manual_search: AssetStatus::Missing,
         };
         server.set_model_inventory(Some(inventory)).unwrap();
         let saved = server.script_live_publication(&session).unwrap();

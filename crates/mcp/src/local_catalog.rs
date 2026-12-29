@@ -240,14 +240,6 @@ fn sample_value(sample: &ApprovedSample) -> Value {
         "key":sample.key,"durationSec":duration,"bpmSource":bpm_source})
 }
 
-fn bound(args: &Value, key: &str) -> Result<f64, String> {
-    let value = args[key].as_f64().unwrap_or(0.0);
-    (0.0..=1000.0)
-        .contains(&value)
-        .then_some(value)
-        .ok_or_else(|| format!("Invalid {key}"))
-}
-
 fn limit(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
     if args[key].is_null() {
         return Ok(default);
@@ -281,11 +273,10 @@ impl Filter {
             "one-shot" | "oneshot" | "one-shots" | "hit" => Some(SampleKind::OneShot),
             _ => return Err("kind must be loop or one-shot".into()),
         };
-        let min = bound(args, "bpmMin")?;
-        let max = bound(args, "bpmMax")?;
-        if max > 0.0 && min > max {
-            return Err("bpmMin must not exceed bpmMax".into());
-        }
+        // A bound of 0 or less is no bound, and a reversed range matches nothing
+        // (SampleFilter.cs:14-30).
+        let bound = |key: &str| args[key].as_f64().unwrap_or(0.0).max(0.0);
+        let (min, max) = (bound("bpmMin"), bound("bpmMax"));
         let key = args["key"]
             .as_str()
             .filter(|key| !key.trim().is_empty())
@@ -342,6 +333,7 @@ pub struct ApprovedModelInventory {
     pub runtime: AssetStatus,
     pub basic_pitch: AssetStatus,
     pub ht_demucs: AssetStatus,
+    pub manual_search: AssetStatus,
 }
 
 #[derive(Clone, Default)]
@@ -391,7 +383,7 @@ impl LocalCatalogs {
             let runtime = runtime_pin().ok_or("No local model runtime on this platform")?;
             return Ok(json!([
                 model_row(
-                    Model::HtDemucs,
+                    Model::HtDemucs.pin().bytes,
                     "htdemucs",
                     "HTDemucs",
                     "Separate stems",
@@ -400,11 +392,20 @@ impl LocalCatalogs {
                     runtime
                 ),
                 model_row(
-                    Model::BasicPitch,
+                    Model::BasicPitch.pin().bytes,
                     "basic-pitch",
                     "Basic Pitch",
                     "Convert audio to MIDI",
                     inventory.basic_pitch,
+                    inventory.runtime,
+                    runtime
+                ),
+                model_row(
+                    MANUAL_SEARCH_BYTES,
+                    "multilingual-e5-small",
+                    "multilingual-e5-small",
+                    "Manual search",
+                    inventory.manual_search,
                     inventory.runtime,
                     runtime
                 )
@@ -422,8 +423,11 @@ impl LocalCatalogs {
     }
 }
 
+/// The model and its tokenizer (ModelCatalog.cs:68-79).
+const MANUAL_SEARCH_BYTES: u64 = 118_308_185 + 17_082_730;
+
 fn model_row(
-    model: Model,
+    bytes: u64,
     id: &str,
     name: &str,
     feature: &str,
@@ -434,7 +438,7 @@ fn model_row(
     let missing = (if status == AssetStatus::Verified {
         0
     } else {
-        model.pin().bytes
+        bytes
     }) + (if runtime_status == AssetStatus::Verified {
         0
     } else {
@@ -488,9 +492,20 @@ mod tests {
                 .collect();
             assert_eq!(names, ["Warm high Loop", "Warm low Loop"], "{key}");
         }
-        let results = catalog
-            .query_metadata("search_samples", json!({"bpmMax":127.95,"text":"low"}))
-            .unwrap();
-        assert_eq!(results["samples"].as_array().unwrap().len(), 1);
+        for (args, count) in [
+            (json!({"bpmMax":127.95,"text":"low"}), 1),
+            (json!({"bpmMin":-5,"bpmMax":0}), 5),
+            (json!({"bpmMin":-5,"bpmMax":5000}), 4),
+            (json!({"bpmMin":130,"bpmMax":120}), 0),
+        ] {
+            let results = catalog
+                .query_metadata("search_samples", args.clone())
+                .unwrap();
+            assert_eq!(
+                results["samples"].as_array().unwrap().len(),
+                count,
+                "{args}"
+            );
+        }
     }
 }
