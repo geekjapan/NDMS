@@ -473,7 +473,7 @@ fn single_layout_preserves_upper_delay_after_its_last_voice() {
 }
 
 #[test]
-fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
+fn new_layer_voice_fades_a_steal_in_its_new_part_without_allocating() {
     let state = layout_state(&[
         ("lo.pan", 0.0),
         ("up.pan", 1.0),
@@ -497,7 +497,10 @@ fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
     });
     assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
     assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
-    assert!(stolen[..100].iter().all(|frame| frame[1].abs() < 1e-6));
+    // The stolen voice belongs to Upper at once (TwinVoices.cpp:378), and takes its pan at the
+    // next control interval.
+    assert!(stolen[..32].iter().all(|frame| frame[1].abs() < 1e-6));
+    assert!(stolen[32..100].iter().any(|frame| frame[1].abs() > 1e-3));
     assert!(stolen[256..].iter().any(|frame| frame[1].abs() > 1e-3));
 }
 
@@ -771,7 +774,13 @@ fn structural_changes_release_all_old_slots_even_above_the_new_cap() {
                 "{id}"
             );
             synth.process(&mut block, &[]);
-            assert_eq!(synth.active_voices(), Some(0), "{id}");
+            // Only sounding voices are released (Twin.cpp:361-365), so the note that still
+            // waited for its stolen voice plays on.
+            assert_eq!(synth.active_voices(), Some(1), "{id}");
+            if id != "lo.voicemode" {
+                synth.process(&mut block, &[off(0, 69)]);
+                assert_eq!(synth.active_voices(), Some(0), "{id}");
+            }
             synth.process(&mut block, &[on(0, 71)]);
             let count = match id {
                 "mode" => 2,
@@ -803,6 +812,9 @@ fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
         automate(&mut synth, "mode", 1.);
         automate(&mut synth, "voices", 0.);
         automate(&mut synth, "share", 1.);
+        // The next control interval releases every voice, the new one too (Twin.cpp:357-365).
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(0));
         synth.process(&mut block, &[on(0, 48)]);
         assert_eq!(synth.active_voices(), Some(2));
         automate(&mut synth, "voices", 1.);
