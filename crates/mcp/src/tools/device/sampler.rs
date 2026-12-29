@@ -156,7 +156,7 @@ pub(super) fn profile() -> Value {
 pub(super) fn sample<'a>(
     target: &Resolved<'_>,
     session: &'a ProjectSession,
-    host: &HostPublications,
+    host: &'a HostPublications,
 ) -> Option<SharedSample<'a>> {
     if !supports(target) {
         return None;
@@ -563,7 +563,7 @@ pub(super) fn state(
         .unwrap_or((0., 1.));
     view["summary"] = json!(summary);
     view["readouts"] = json!({
-        "summary":summary,"guide":GUIDE,"hasSample":asset.is_some(),"sampleName":"",
+        "summary":summary,"guide":GUIDE,"hasSample":asset.is_some(),"sampleName":sample.map_or("",|sample| sample.name),
         "durationSec":rounded(duration,3),"channels":asset.map_or(0,PreparedAudio::channels),
         "sampleRate":asset.map_or(0,|asset| asset.audio().sample_rate),"detectedRoot":detected.as_deref().unwrap_or("—"),
         "soundStartSec":rounded(sound_start*duration,3),"soundEndSec":rounded(sound_end*duration,3),
@@ -1089,6 +1089,7 @@ mod tests {
                 for result in [hidden, readback] {
                     let readout = &result["readouts"];
                     assert_eq!(readout["hasSample"], false);
+                    assert_eq!(readout["sampleName"], "");
                     assert_eq!(readout["channels"], 0);
                     assert_eq!(readout["detectedRoot"], "—");
                     assert_eq!(readout["sampleRate"], 0);
@@ -1178,7 +1179,20 @@ mod tests {
         assert_eq!(original["readouts"]["durationSec"], 1.);
         assert_eq!(original["readouts"]["channels"], 1);
         assert_eq!(original["readouts"]["sampleRate"], 8000);
-        assert_eq!(original["readouts"]["sampleName"], "");
+        // SampleTools.cs:111 returns the loaded sample's name. get_sampler_info shares the same one.
+        assert_eq!(original["readouts"]["sampleName"], "Sample 1");
+        assert!(
+            !original
+                .to_string()
+                .contains(asset.path().to_str().unwrap())
+        );
+        let info = call(
+            &mut session,
+            &catalogs,
+            "get_sampler_info",
+            json!({"trackId":track}),
+        );
+        assert_eq!(info.unwrap()["name"], original["readouts"]["sampleName"]);
         assert_eq!(original["readouts"]["detectedRoot"], "D#4");
         assert_eq!(original["readouts"]["values"]["rootMidi"], 60);
         for (values, expected) in [
