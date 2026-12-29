@@ -96,7 +96,27 @@ impl Instrument {
     }
 }
 
+/// A folder row on its way to a Mosaic card.
+pub(crate) struct Folder(pub PathBuf);
+
 impl BrowserState {
+    pub(crate) fn approved_folders(&self) -> Vec<PathBuf> {
+        self.roots().cloned().collect()
+    }
+
+    /// Where the presets of this computer are kept.
+    pub(crate) fn preset_storage(&self) -> Option<PathBuf> {
+        self.state_root.clone()
+    }
+
+    /// Whether the samples of a folder row can become a multisample.
+    pub(super) fn maps_folder(&self, row: &Path) -> bool {
+        row.is_absolute()
+            && !kit_samples::is_folder(row)
+            && !self.folders.unavailable.contains(row)
+            && self.in_approved_folder(row)
+    }
+
     pub(super) fn show_mosaic_files(&mut self, ui: &mut Ui, stamp: Stamp, blocked: bool) {
         let mut select = None;
         ui.collapsing("Mosaic · SF2 / SFZ", |ui| {

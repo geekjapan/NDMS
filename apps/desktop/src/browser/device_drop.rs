@@ -51,12 +51,15 @@ impl Source {
     }
 
     pub(crate) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
+        self.on(stamp, target).queue(ctx);
+    }
+
+    pub(crate) fn on(self, stamp: Stamp, target: Target) -> Request {
         Request {
             stamp,
             source: self,
             target,
         }
-        .queue(ctx);
     }
 
     pub(crate) fn stage(&self) -> DeviceKind {

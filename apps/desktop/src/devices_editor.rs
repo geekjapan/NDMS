@@ -44,7 +44,10 @@ mod consort;
 mod keys;
 mod midi_panel;
 mod mosaic;
-pub(crate) use mosaic::{FileImport as MosaicFileImport, take_audition as take_mosaic_audition};
+pub(crate) use mosaic::{
+    FileImport as MosaicFileImport, open as open_sample, show_mapping as show_mosaic_mapping,
+    take_audition as take_mosaic_audition,
+};
 mod operator;
 mod pendulum;
 mod pentad;

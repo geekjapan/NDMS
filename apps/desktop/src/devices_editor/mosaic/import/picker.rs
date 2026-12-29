@@ -21,6 +21,8 @@ use super::*;
 pub(super) enum Choice {
     #[default]
     Default,
+    /// One sample across the whole keyboard.
+    Single,
     Preset(usize),
     Restore(Option<usize>, (u16, u16)),
     Articulation(BTreeMap<u8, u8>, Scope),

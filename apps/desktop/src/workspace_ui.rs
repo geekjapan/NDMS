@@ -537,6 +537,7 @@ impl Desktop {
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
+                && !self.multisample_window(ctx)
                 && !self.mosaic_import_window(ctx)
             {
                 self.mcp_reviews(ctx);

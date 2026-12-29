@@ -198,6 +198,79 @@ fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
     }
 }
 
+/// Loads one sample across the keyboard, or opens the Create multisample window for a folder or
+/// several samples. Returns the import of a sample.
+fn drop_samples(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
+    use crate::browser::{BrowserAudio, device_drop, mosaic::Folder};
+    use crate::multisample::{Card, Request, is_audio};
+
+    if !ui.is_enabled() {
+        return None;
+    }
+    let mut from_library = true;
+    let paths = if ui.rect_contains_pointer(rect)
+        && let Some(path) = egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx())
+            .map(|audio| audio.0.clone())
+            .filter(|path| is_audio(path))
+            .or_else(|| {
+                egui::DragAndDrop::payload::<Folder>(ui.ctx()).map(|folder| folder.0.clone())
+            }) {
+        device_drop::highlight(ui, rect, None);
+        if !ui.input(|i| i.pointer.button_released(PointerButton::Primary)) {
+            return None;
+        }
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        vec![path]
+    } else {
+        let wanted = |file: &egui::DroppedFile| {
+            let path = file.path.as_deref();
+            path.is_some_and(|path| is_audio(path) || path.is_dir())
+        };
+        if !ui.input(|i| i.raw.dropped_files.iter().any(wanted)) {
+            return None;
+        }
+        let point = crate::midi_drop::external_drop_position(ui)?;
+        if !ui.clip_rect().intersect(rect).contains(point)
+            || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
+        {
+            return None;
+        }
+        from_library = false;
+        ui.input_mut(|i| {
+            let files = i.raw.dropped_files.extract_if(.., |file| wanted(file));
+            files.filter_map(|file| file.path).collect()
+        })
+    };
+    if let [path] = paths.as_slice()
+        && is_audio(path)
+        && path.is_file()
+    {
+        return Some(Import {
+            choice: Choice::Single,
+            ..Import::choosing(key, async move { Some(paths) })
+        });
+    }
+    Request {
+        stamp: key.0,
+        inputs: paths,
+        card: Some(match key.1 {
+            Target::Track { track, .. } => Card::Track(track),
+            Target::Rack {
+                rack,
+                outer_chain,
+                chain,
+            } => Card::Chain {
+                rack,
+                outer_chain,
+                chain,
+            },
+        }),
+        from_library,
+    }
+    .queue(ui.ctx());
+    None
+}
+
 pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
     use crate::browser::mosaic;
     if let Some(source) = mosaic::Instrument::drop_on(ui, rect, key.0) {
@@ -214,7 +287,7 @@ pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Impor
                 .any(|f| f.path.as_deref().is_some_and(mosaic::supported))
         })
     {
-        return None;
+        return drop_samples(ui, rect, key);
     }
     let point = crate::midi_drop::external_drop_position(ui)?;
     if !ui.clip_rect().intersect(rect).contains(point)
@@ -603,6 +676,11 @@ fn prepare(
         }
         return picker::prepare(paths, source, choice, cancelled, update);
     }
+    if let (Choice::Single, [path]) = (&choice, paths) {
+        let preset = crate::multisample::prepare_single(path, cancelled)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Ok((preset, format!("Ready · {name}")));
+    }
     if !matches!(choice, Choice::Default) {
         return Err("Choose the original SFZ or SoundFont.".into());
     }
@@ -650,15 +728,15 @@ fn prepare(
 }
 
 #[cfg(unix)]
-use crate::mcp_host::mosaic_import::open_file as open;
+pub(crate) use crate::mcp_host::mosaic_import::open_file as open;
 
 #[cfg(windows)]
-fn open(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     ndms_project::windows_files::open_source(path).map(|(file, _)| file)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }

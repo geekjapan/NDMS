@@ -18,8 +18,9 @@ use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
 mod import;
-pub(crate) use import::FileImport;
+pub(crate) use import::{FileImport, open};
 mod map;
+pub(crate) use map::show_mapping;
 mod rail;
 #[cfg(test)]
 mod tests;

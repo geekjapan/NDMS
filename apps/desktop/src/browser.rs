@@ -1959,6 +1959,8 @@ impl BrowserState {
                             Sense::hover()
                         } else if row.file.is_some() {
                             Sense::click_and_drag() - Sense::focusable_noninteractive()
+                        } else if self.maps_folder(row.path) {
+                            Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
                             Sense::click() - Sense::focusable_noninteractive()
                         };
@@ -2074,6 +2076,22 @@ impl BrowserState {
                                     Some(folders::Action::Add(vec![row.path.to_owned()]));
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && self.maps_folder(row.path)
+                                && ui
+                                    .button("Create multisample…")
+                                    .on_hover_text("Map the samples of this folder by their names")
+                                    .clicked()
+                            {
+                                crate::multisample::Request {
+                                    stamp: session.stamp(),
+                                    inputs: vec![row.path.to_owned()],
+                                    card: None,
+                                    from_library: true,
+                                }
+                                .queue(ui.ctx());
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = self.folder_buttons(ui, row.path)
                             {
@@ -2139,6 +2157,9 @@ impl BrowserState {
                                 file_path.unwrap_or(&entry.path).display()
                             ));
                         } else {
+                            if self.maps_folder(row.path) {
+                                response.dnd_set_drag_payload(mosaic::Folder(row.path.to_owned()));
+                            }
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
@@ -4802,6 +4823,7 @@ mod tests {
     }
 
     include!("browser/mosaic_tests.rs");
+    include!("browser/multisample_tests.rs");
 
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
