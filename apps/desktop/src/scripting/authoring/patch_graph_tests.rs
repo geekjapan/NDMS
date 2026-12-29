@@ -968,3 +968,63 @@ fn f2344_block_search_places_and_removes_a_box_with_its_coordinates() {
     app.click("Undo patch edit");
     assert_eq!(app.patch(), data);
 }
+
+#[test]
+fn f2344_typed_fields_and_wires_reject_known_mismatches_before_running() {
+    let mut app = Headless::new();
+    let mut patch: Value = serde_json::from_str(PATCH).unwrap();
+    patch["blocks"].as_array_mut().unwrap().extend([
+        json!({"id":"text","type":"value.text"}),
+        json!({"id":"math","type":"logic.math"}),
+        json!({"id":"len","type":"list.length"}),
+        json!({"id":"toggle","type":"logic.not"}),
+        json!({"id":"range","type":"list.range"}),
+    ]);
+    let before = app.session.stamp();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &patch.to_string(), "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("text\nvalue.text");
+    app.click("Set value");
+    app.type_into("Text", "音量 \"2\"");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][3]["params"]["value"], "音量 \"2\"");
+    app.click("Output out");
+    for (card, input, why) in [
+        ("tempo\nop.set_tempo", "Input bpm", "needs a number"),
+        ("math\nlogic.math", "Input a", "needs a number"),
+        ("len\nlist.length", "Input list", "needs a list"),
+        ("toggle\nlogic.not", "Input a", "needs a Yes/No"),
+    ] {
+        app.click(card);
+        app.click(input);
+        assert!(app.sees(why), "{card}");
+        assert!(app.patch()["wires"].as_array().unwrap().is_empty());
+    }
+    app.click("Cancel connection");
+    app.click("tempo\nop.set_tempo");
+    app.click("Set bpm");
+    app.type_into("Number", "133.75");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["bpm"], 133.75);
+    app.click("range\nlist.range");
+    app.click("Set count");
+    app.type_into("Integer", "4.7");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][7]["params"]["count"], 5);
+    app.click("Output out");
+    app.click("len\nlist.length");
+    app.click("Input list");
+    assert_eq!(app.patch()["wires"][0]["from"], "range.out");
+    assert!(app.control("Set list").1.is_disabled());
+    app.click("Undo patch edit");
+    app.click("Redo patch edit");
+    app.click("start\nevent.run");
+    app.click("Output fired");
+    app.click("tempo\nop.set_tempo");
+    app.click("Input run");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":133.75})"));
+    assert_eq!(app.session.stamp(), before);
+}

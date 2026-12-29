@@ -180,29 +180,35 @@ pub fn tool_patch_ports(kind: &str) -> Option<ToolPatchPorts> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueKind {
+pub enum PatchValueKind {
+    Any,
+    Integer,
     Number,
     Bool,
     Text,
     List,
 }
 
-impl From<ParameterKind> for ValueKind {
+impl From<ParameterKind> for PatchValueKind {
     fn from(kind: ParameterKind) -> Self {
         match kind {
-            ParameterKind::Number
-            | ParameterKind::Int
+            ParameterKind::Number => Self::Number,
+            ParameterKind::Int
             | ParameterKind::Track
             | ParameterKind::Clip
-            | ParameterKind::Device => Self::Number,
+            | ParameterKind::Device => Self::Integer,
             ParameterKind::Bool => Self::Bool,
             ParameterKind::Text | ParameterKind::Choice => Self::Text,
         }
     }
 }
 
-fn output_kind(kind: &str, port: &str, params: Option<&Map<String, Value>>) -> Option<ValueKind> {
-    use ValueKind::*;
+fn output_kind(
+    kind: &str,
+    port: &str,
+    params: Option<&Map<String, Value>>,
+) -> Option<PatchValueKind> {
+    use PatchValueKind::*;
     Some(match (kind, port) {
         ("value.number" | "value.track" | "value.random" | "logic.math" | "list.length", "out")
         | ("logic.forEach" | "logic.repeat", "index") => Number,
@@ -243,18 +249,62 @@ pub fn tool_patch_value_wire_error(
     to_port: &str,
     to_tool: &ToolDeclaration,
 ) -> Option<&'static str> {
-    use ValueKind::*;
-    let from = output_kind(from_kind, from_port, from_params)?;
-    let to = ValueKind::from(to_tool.params.get(to_port)?.kind);
-    if from == to || (from == Bool && to == Number) {
-        return None;
+    PatchValueKind::from(to_tool.params.get(to_port)?.kind).wire_error(
+        from_kind,
+        from_port,
+        from_params,
+    )
+}
+
+impl PatchValueKind {
+    /// Fixed ports from Nota's logic, event and value boxes. Operation schemas and
+    /// callable tools are supplied by the editor's current catalogue.
+    pub fn builtin(kind: &str, field: &str) -> Self {
+        use PatchValueKind::*;
+        match (kind, field) {
+            ("logic.math", "a" | "b")
+            | ("value.random" | "value.param", "min" | "max")
+            | ("value.number", "value") => Number,
+            ("logic.repeat", "times")
+            | ("list.range", "count")
+            | ("list.get", "index")
+            | ("value.track", "value") => Integer,
+            ("logic.not" | "logic.or" | "logic.and", "a" | "b") | ("value.yesNo", "value") => Bool,
+            ("value.text", "value")
+            | ("value.get", "path")
+            | ("value.param", "name" | "kind")
+            | ("logic.if" | "logic.compare" | "logic.math", "op") => Text,
+            ("logic.forEach" | "list.length" | "list.get", "list") => List,
+            (event, "section" | "onStop") if event.starts_with("event.") => Text,
+            (event, _) if event.starts_with("event.") => Integer,
+            _ => Any,
+        }
     }
-    Some(match to {
-        Number => "this input needs a number or Yes/No value",
-        Bool => "this input needs a Yes/No value",
-        Text => "this input needs a text value",
-        List => "this input needs a list value",
-    })
+
+    /// Dynamic results are checked at execution. Boolean outputs can also
+    /// feed numeric inputs, as in Nota's ToolBlocks.Refuse.
+    pub fn wire_error(
+        self,
+        kind: &str,
+        port: &str,
+        params: Option<&Map<String, Value>>,
+    ) -> Option<&'static str> {
+        use PatchValueKind::*;
+        let from = output_kind(kind, port, params)?;
+        if self == from
+            || self == Any
+            || (matches!(self, Integer | Number) && matches!(from, Number | Bool))
+        {
+            return None;
+        }
+        Some(match self {
+            Number | Integer => "this input needs a number or Yes/No value",
+            Bool => "this input needs a Yes/No value",
+            Text => "this input needs a text value",
+            List => "this input needs a list value",
+            Any => return None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -474,15 +524,13 @@ fn lower(
             (None, Some(tool)) => tool.params.contains_key(target.1),
             (None, None) => true,
         } {
-            if let Some(tool) = user_input
-                && let Some(reason) = tool_patch_value_wire_error(
-                    &from.kind,
-                    source.1,
-                    Some(&from.params),
-                    target.1,
-                    tool,
-                )
-            {
+            let expected = user_input
+                .and_then(|tool| tool.params.get(target.1))
+                .map_or_else(
+                    || PatchValueKind::builtin(&to.kind, target.1),
+                    |parameter| parameter.kind.into(),
+                );
+            if let Some(reason) = expected.wire_error(&from.kind, source.1, Some(&from.params)) {
                 return Err(invalid(target.0, reason));
             }
             if graph.values.insert(target, source).is_some() {
@@ -663,13 +711,15 @@ impl<'a> Graph<'a> {
                         {
                             let mut value =
                                 self.expr(id, field, scope, &mut Vec::new(), Value::Null)?;
-                            if ValueKind::from(parameter.kind) == ValueKind::Number
-                                && let Some(&(source, port)) =
-                                    self.values.get(&(id, field.as_str()))
+                            if matches!(
+                                PatchValueKind::from(parameter.kind),
+                                PatchValueKind::Number | PatchValueKind::Integer
+                            ) && let Some(&(source, port)) =
+                                self.values.get(&(id, field.as_str()))
                             {
                                 let source = self.block(source)?;
                                 if output_kind(&source.kind, port, Some(&source.params))
-                                    == Some(ValueKind::Bool)
+                                    == Some(PatchValueKind::Bool)
                                 {
                                     value = format!("Number({value})");
                                 }

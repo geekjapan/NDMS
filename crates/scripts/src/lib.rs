@@ -25,8 +25,8 @@ mod mosaic;
 mod patch;
 mod plugin_edits;
 pub use patch::{
-    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
-    preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
+    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, PatchValueKind, ToolPatchPorts,
+    preview_tool_patch, preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
     tool_patch_value_wire_error, validate_reviewable_tool_patch, validate_tool_patch,
 };
 mod process;

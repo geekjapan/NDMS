@@ -573,3 +573,16 @@ fn a_reviewed_patch_uses_transcription_fields_to_request_a_new_export() {
     let (_, log) = next.unwrap().finish(json!(5)).unwrap();
     assert_eq!(log, ["5"]);
 }
+
+#[test]
+fn f2344_builtin_wires_reject_text_as_a_list_even_in_imported_json() {
+    let mut data = json!({
+        "format":"nota.patch","kind":"tool","formatVersion":1,
+        "blocks":[{"id":"start","type":"event.run"},{"id":"text","type":"value.text"},{"id":"len","type":"list.length"}],
+        "wires":[{"from":"text.out","to":"len.list"}],
+    });
+    let error = ndms_scripts::preview_tool_patch(&data.to_string()).unwrap_err();
+    assert!(error.to_string().contains("needs a list"));
+    data["blocks"][1]["type"] = json!("list.make");
+    ndms_scripts::preview_tool_patch(&data.to_string()).unwrap();
+}
