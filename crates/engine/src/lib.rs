@@ -1033,7 +1033,9 @@ impl Renderer {
         self.loop_armed = true;
         let start = window.frames.start;
         let start_beat = window.beats[0];
-        let old_beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
+        let old_beat = self
+            .tempo
+            .playback_beat_at_sample(self.position as f64, self.sample_rate);
         let phase = window.start_phase;
         if self.midi.as_mut().is_some_and(|midi| {
             midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
@@ -1745,7 +1747,8 @@ impl Renderer {
         }
         if let Some(metronome) = &mut self.metronome {
             metronome.seek(
-                self.tempo.frame_to_beat(frame, self.sample_rate),
+                self.tempo
+                    .playback_beat_at_sample(frame as f64, self.sample_rate),
                 self.midi
                     .as_ref()
                     .and_then(|midi| midi.player.scene_meter()),
@@ -2237,7 +2240,10 @@ impl Renderer {
     }
 
     fn strata_tempo_position(&self, previous: &Self) -> (u64, f64) {
-        let sample = self.tempo.seconds_at(previous.session_beat()) * self.sample_rate;
+        let sample = self
+            .tempo
+            .playback_sample_at(previous.session_beat(), self.sample_rate)
+            + self.tempo.sample_phase();
         let frame = sample.round();
         (frame as u64, sample - frame)
     }

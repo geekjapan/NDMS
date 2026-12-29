@@ -151,8 +151,11 @@ fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
     operator["instrument"]["kind"] = json!(9);
     manifest["tracks"].as_array_mut().unwrap().push(operator);
     let doc = doc.with_manifest(manifest).unwrap();
-    let exact = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
-    assert!(exact.sample_at(step, RATE) > 3548.01);
+    let mut tempo = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    assert!(tempo.sample_at(step, RATE) > 3548.01);
+    // Nota reads every song position from its table (Transport.h 90-91, TempoMap.h 111-130).
+    tempo.prepare_playback();
+    assert_eq!(tempo.playback_beat_at_sample(3548., f64::from(RATE)), step);
     for (frames, expected) in [(3548, 0.125), (3549, 0.875)] {
         for block in [73, 256] {
             let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
@@ -166,7 +169,7 @@ fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
             assert_eq!(renderer.instrument_automation_value(1, 43), Some(expected));
             assert_eq!(
                 renderer.session_beat(),
-                exact.frame_to_beat(frames as u64, RATE)
+                tempo.playback_beat_at_sample(frames as f64, f64::from(RATE))
             );
         }
     }
@@ -211,10 +214,12 @@ fn fractional_seek_and_loop_restore_the_bend_at_the_song_phase() {
     manifest["tracks"][0]["automation"][0]["points"] = json!([
         {"beat":0, "value":0}, {"beat":0.16, "value":1}
     ]);
-    let exact = ndms_transport::TempoMap::from_manifest(&manifest).unwrap();
+    // Nota converts the loop points with its table (Transport.h 90-91, TempoMap.h 111-130).
+    let mut tempo = ndms_transport::TempoMap::from_manifest(&manifest).unwrap();
+    tempo.prepare_playback();
     manifest["transport"]["loopOn"] = json!(true);
-    manifest["transport"]["loopStart"] = json!(exact.beat_at_sample(874.375, rate));
-    manifest["transport"]["loopEnd"] = json!(exact.beat_at_sample(3548.51, rate));
+    manifest["transport"]["loopStart"] = json!(tempo.playback_beat_at_sample(874.375, rate));
+    manifest["transport"]["loopEnd"] = json!(tempo.playback_beat_at_sample(3548.51, rate));
     let doc = doc.with_manifest(manifest).unwrap();
     let mut renderer = Renderer::prepare(&doc, rate).unwrap();
     for (phase, beat) in [

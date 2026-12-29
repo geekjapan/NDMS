@@ -50,7 +50,7 @@ impl AutomationLanes {
             info.descriptor.id,
             info.parameter_timing == ParameterTiming::SampleOffset,
             |id| parameter(id).is_some(),
-            |beat| tempo.sample_at(beat, info.sample_rate),
+            |beat| tempo.playback_sample_at(beat, info.sample_rate),
         )?;
         let mut lanes = Vec::with_capacity(curves.len());
         for curve in curves {
@@ -58,7 +58,7 @@ impl AutomationLanes {
             let breakpoints = curve
                 .points
                 .iter()
-                .map(|point| tempo.sample_at(point.beat, info.sample_rate) - 1e-7)
+                .map(|point| tempo.playback_sample_at(point.beat, info.sample_rate) - 1e-7)
                 .collect();
             let points = curve
                 .points
@@ -124,8 +124,9 @@ impl AutomationLanes {
             let Some(event) = output.get_mut(*count) else {
                 return false;
             };
-            let beat =
-                *beat.get_or_insert_with(|| tempo.beat_at_sample(frame as f64 + phase, self.rate));
+            let beat = *beat.get_or_insert_with(|| {
+                tempo.playback_beat_at_sample(frame as f64 + phase, self.rate)
+            });
             *event = ParameterEvent {
                 id: lane.id,
                 frame_offset: offset as u32,

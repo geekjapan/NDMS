@@ -242,6 +242,63 @@ fn arpeggiator_automation_bounds_extend_the_offline_tail_without_enabling_hold()
     assert!(Renderer::prepare(&fixture(&doc, arp, automation(8, 1.0, false), 57), 48_000).is_err());
 }
 
+// Nota ea4778c2 hands a Session note's own beats to the chain (RenderSessionAndMonitor.cpp 98-101),
+// so half of the length is due before the note's own release.
+#[test]
+fn session_notes_give_note_length_their_beats() {
+    let run = |effects: Value, length: f64| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "session":{"launchQuantBeats":0,"scenes":[{"name":"Synthetic"}]},
+                "tracks":[{"type":1,"instrument":{"kind":0},"midiEffects":effects,
+                    "sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[
+                        {"pitch":57,"start":0.02,"length":length,"velocity":0.7}
+                    ]}]}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        renderer.queue_slot(0, 0).unwrap();
+        let mut pcm = [[0.0; 2]; 8192];
+        for block in pcm.chunks_mut(128) {
+            renderer.process(block);
+        }
+        pcm
+    };
+    let half = json!([{"kind":3,"params":[1,1,2,250,50]}]);
+    let dry = run(json!([]), 0.05);
+    assert!(dry.iter().flatten().any(|sample| sample.abs() > 0.01));
+    match_pcm(&run(half, 0.1), &dry);
+}
+
+// A note chased into the playhead has no length until its release (RenderMidiAndSynth.cpp 150-151).
+#[test]
+fn a_chased_note_waits_for_its_release_in_note_length() {
+    let run = |effects: Value, length: f64| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{"type":1,"instrument":{"kind":0},"midiEffects":effects,
+                    "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                        {"pitch":57,"start":0,"length":length,"velocity":0.7}
+                    ]}]}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        renderer.seek(1200);
+        let mut pcm = [[0.0; 2]; 8192];
+        for block in pcm.chunks_mut(128) {
+            renderer.process(block);
+        }
+        pcm
+    };
+    // The key goes up 1200 frames after the seek. Half of that has passed by then.
+    let half = json!([{"kind":3,"params":[1,1,2,250,50]}]);
+    let dry = run(json!([]), 0.1);
+    assert!(dry.iter().flatten().any(|sample| sample.abs() > 0.01));
+    match_pcm(&run(half, 0.1), &dry);
+}
+
 #[test]
 fn session_slot_reads_midi_automation_at_block_start() {
     let slot = |pitch| {
@@ -556,8 +613,8 @@ fn tempo_automation_keeps_delays_and_arp_lanes_aligned_across_loop_wraps() {
                 "notes":[{"pitch":60,"start":0.012,"length":0.39,"velocity":0.8}]}]
         }]
     })).unwrap();
-    let render = |block, offline| {
-        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+    let render = |doc: &ProjectDocument, block, offline| {
+        let mut renderer = Renderer::prepare(doc, 48_000).unwrap();
         let mut pcm = vec![[0.; 2]; 45000];
         HEAP_OPS.set(Some(0));
         for chunk in pcm.chunks_mut(block) {
@@ -573,9 +630,41 @@ fn tempo_automation_keeps_delays_and_arp_lanes_aligned_across_loop_wraps() {
         assert!(pcm[30_000..].iter().any(|f| f[0].abs() > 0.01));
         pcm
     };
-    let reference = render(128, false);
-    match_pcm(&render(23, false), &reference);
-    match_pcm(&render(379, true), &reference);
+    // Nota passes a MIDI effect one mean tempo per call (RenderBlockLoop.cpp 581-595), so these
+    // notes move by a sample with the block length. PCM of the pinned engine on the left channel.
+    const PINNED: [(usize, [f32; 3]); 11] = [
+        (600, [0.027776815, 0.027776815, 0.027776815]),
+        (1340, [0.0303447135, 0.0302386619, 0.0302386619]),
+        (3350, [0.0198217109, 0.0198217109, 0.0135004176]),
+        (8000, [0.0158272814, 0.0158272814, 0.0158272814]),
+        (15704, [0.0115462216, 0.0114089735, 0.0112717263]),
+        (17512, [0.0135004176, 0.0198217109, 0.0198217109]),
+        (21850, [0.0198217109, 0.0135004176, 0.0198217109]),
+        (29867, [0.0115462216, 0.0112717263, 0.0112717263]),
+        (31675, [0.0135004176, 0.0198217109, 0.0198217109]),
+        (36013, [0.0198217109, 0.0198217109, 0.0135004176]),
+        (44000, [0.00990038272, 0.00990038272, 0.00972688571]),
+    ];
+    for (column, (block, offline)) in [(23, false), (128, false), (379, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let pcm = render(&doc, block, offline);
+        for (frame, expected) in PINNED {
+            let (actual, expected) = (pcm[frame][0], expected[column]);
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "block {block}, frame {frame}: {actual} vs {expected}"
+            );
+        }
+    }
+    // One tempo for the whole song leaves nothing to average.
+    let mut flat = doc.manifest().clone();
+    flat["master"] = json!({});
+    let flat = doc.with_manifest(flat).unwrap();
+    let reference = render(&flat, 128, false);
+    match_pcm(&render(&flat, 23, false), &reference);
+    match_pcm(&render(&flat, 379, true), &reference);
 }
 
 #[test]
@@ -584,16 +673,20 @@ fn a_gate_after_automated_length_uses_the_generated_note_pair() {
     let effects = json!([{"kind":3,"params":[1,1,1,20]}, {"kind":3,"params":[1,1,2,20,150]}]);
     let reference = fixture(&doc, effects.clone(), json!([]), 64);
     let automated = fixture(&doc, effects, json!([constant_lane(3, 20.)]), 64);
-    let expected = render(&reference, 128);
-    let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
-    for note in manual["tracks"][0]["midiClips"][0]["notes"]
-        .as_array_mut()
-        .unwrap()
-    {
-        note["length"] = json!(0.06);
+    let manual = |second: f64| {
+        let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
+        let notes = &mut manual["tracks"][0]["midiClips"][0]["notes"];
+        notes[0]["length"] = json!(0.06);
+        notes[1]["length"] = json!(second);
+        doc.with_manifest(manual).unwrap()
+    };
+    // The second release falls due a rounding error before frame 1920. Nota sends it inside the
+    // call that ends there and one sample later in a call that spans it (MidiNoteLength.h 134-139).
+    for (block, second) in [(31, 0.06), (128, 0.06 - 0.5 / 24_000.)] {
+        let expected = render(&reference, block);
+        match_pcm(&expected, &render(&manual(second), block));
+        match_pcm(&render(&automated, block), &expected);
     }
-    match_pcm(&expected, &render(&doc.with_manifest(manual).unwrap(), 128));
-    match_pcm(&render(&automated, 31), &expected);
 }
 
 #[test]

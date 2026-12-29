@@ -47,21 +47,33 @@ impl HostCall {
         usize::try_from(self.end.saturating_sub(frame)).unwrap_or(usize::MAX)
     }
 
+    /// The beat at the start of the call and the samples in a beat, which hold for all of it.
+    pub(crate) fn line(self, tempo: &TempoMap, rate: f64) -> (f64, f64) {
+        if !tempo.has_tempo_lane() {
+            let samples_per_beat = 60.0 * rate / tempo.bpm_at(0.0);
+            let start = self.start as f64 + tempo.sample_phase();
+            return (start / samples_per_beat, samples_per_beat);
+        }
+        let first = tempo.playback_beat_at_sample(self.start as f64, rate);
+        let last = tempo.playback_beat_at_sample(self.end as f64, rate);
+        let samples_per_beat = if last > first {
+            (self.end - self.start) as f64 / (last - first)
+        } else {
+            60.0 * rate / tempo.bpm_at(first)
+        };
+        (first, samples_per_beat)
+    }
+
     /// The beat at `frame` and the tempo, both on the straight line through the call.
     pub(crate) fn clock(self, tempo: &TempoMap, rate: f64, frame: u64) -> (f64, f64) {
         if !tempo.has_tempo_lane() {
             let beat = tempo.frame_to_beat(frame, rate);
             return (beat, tempo.bpm_at(beat));
         }
-        let first = tempo.playback_beat_at_sample(self.start as f64, rate);
-        let last = tempo.playback_beat_at_sample(self.end as f64, rate);
-        if last <= first {
-            return (first, tempo.bpm_at(first));
-        }
-        let beats_per_frame = (last - first) / (self.end - self.start) as f64;
+        let (first, samples_per_beat) = self.line(tempo, rate);
         (
-            first + (frame - self.start) as f64 * beats_per_frame,
-            60.0 * rate * beats_per_frame,
+            first + (frame - self.start) as f64 / samples_per_beat,
+            60.0 * rate / samples_per_beat,
         )
     }
 }
@@ -108,10 +120,10 @@ mod tests {
             start: 0,
             end: 8192,
         };
-        let end = tempo.frame_to_beat(8192, 48_000.);
+        let end = tempo.playback_beat_at_sample(8192., 48_000.);
         let (beat, bpm) = call.clock(&tempo, 48_000., 4096);
-        assert!((beat - end / 2.).abs() < 1e-9);
+        assert!((beat - end / 2.).abs() < 1e-12);
         assert!((bpm - end / 8192. * 48_000. * 60.).abs() < 1e-6);
-        assert!(beat < tempo.frame_to_beat(4096, 48_000.) + 1.);
+        assert!(beat > tempo.playback_beat_at_sample(4096., 48_000.));
     }
 }

@@ -1520,10 +1520,8 @@ impl EffectClock {
         } else {
             MeterMap::default()
         };
-        let mut tempo = tempo.clone();
-        tempo.prepare_playback();
         Ok(Self {
-            tempo,
+            tempo: tempo.clone(),
             meter,
             sample_rate,
             boundaries,

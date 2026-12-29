@@ -85,7 +85,7 @@ fn arrangement_loop_and_boundaries_are_sample_exact() {
     );
     assert_eq!(n[2].3, n[3].3);
     assert_ne!(n[2].3, n[6].3);
-    assert_eq!(midi.arrangement_note_length_beats(n[2].3), Some(0.25));
+    assert_eq!(midi.note_length_beats(n[2].3, None), Some(0.25));
 }
 
 fn loop_with_controllers(count: usize, carry: bool) -> MidiTimeline {

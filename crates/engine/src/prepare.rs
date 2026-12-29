@@ -152,7 +152,7 @@ pub(super) fn renderer(
                 .map(|meter| Box::new(Metronome::new(meter, sample_rate)))
         })
         .transpose()?;
-    let tempo = TempoMap::from_manifest(manifest)?;
+    let tempo = playback_tempo(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
     let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
@@ -493,7 +493,6 @@ pub(super) fn renderer(
             || modulation.is_some()
             || !effects.is_empty());
     let midi_sources = midi_sources(tracks, &prepared)?;
-    let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
         let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
@@ -537,7 +536,7 @@ pub(super) fn renderer(
             session_audio = Some(by_track);
         }
         let timeline_end = timeline.duration_frames();
-        let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
+        let max_note_beats = tempo.playback_beat_at_sample(timeline_end as f64, sample_rate);
         let mut tail = 0;
         let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
@@ -717,6 +716,13 @@ pub(super) fn renderer(
     Ok(renderer)
 }
 
+/// The song's tempo with the table that Nota reads every position from (Transport.h 90-91).
+pub(super) fn playback_tempo(manifest: &Value) -> Result<TempoMap, ndms_transport::TimeError> {
+    let mut tempo = TempoMap::from_manifest(manifest)?;
+    tempo.prepare_playback();
+    Ok(tempo)
+}
+
 pub(super) struct LoopWindow {
     pub beats: [f64; 2],
     pub frames: Range<u64>,
@@ -744,8 +750,8 @@ pub(super) fn loop_window(
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
     let beats = [start, end];
-    let start_sample = tempo.sample_at(start, rate);
-    let end_sample = tempo.sample_at(end, rate);
+    let start_sample = tempo.playback_sample_at(start, rate);
+    let end_sample = tempo.playback_sample_at(end, rate);
     let start = start_sample.round() as u64;
     let end = end_sample.round() as u64;
     if end <= start || end >= 1_u64 << 53 {

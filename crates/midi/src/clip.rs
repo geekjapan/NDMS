@@ -68,7 +68,7 @@ impl<'a> Clock<'a> {
 
     fn time_at(&self, beat: f64) -> f64 {
         self.override_bpm.map_or_else(
-            || self.map.seconds_at(beat) - self.map.seconds_at(self.beat),
+            || self.map.playback_sample_at(beat, 1.0) - self.map.playback_sample_at(self.beat, 1.0),
             |bpm| (beat - self.beat) * (60.0 / bpm),
         )
     }
@@ -77,8 +77,8 @@ impl<'a> Clock<'a> {
         let elapsed = (frame + self.sample_phase - self.anchor_sample) / self.rate;
         self.override_bpm.map_or_else(
             || {
-                self.map
-                    .beat_at_seconds(self.map.seconds_at(self.beat) + elapsed)
+                let anchor = self.map.playback_sample_at(self.beat, 1.0);
+                self.map.playback_beat_at_sample(anchor + elapsed, 1.0)
             },
             |bpm| self.beat + elapsed * (bpm / 60.0),
         )
@@ -390,6 +390,18 @@ impl Clip {
         let window = self.arrangement_occurrence(occurrence);
         let length = (note.start + note.length).min(window.end) - note.start.max(window.begin);
         (length > 0.0).then_some(length)
+    }
+
+    /// Onset and release on the song's sample axis.
+    pub fn note_span(&self, note: &Note, occurrence: u32, clock: &Clock<'_>) -> Option<(f64, f64)> {
+        self.note_length(note, occurrence)?;
+        let window = self.arrangement_occurrence(occurrence);
+        let shift = self.shift_ms + note.articulation.as_ref().map_or(0.0, |art| art.shift);
+        let at = |beat: f64| clock.sample(window.origin + beat, shift);
+        Some((
+            at(note.start.max(window.begin)),
+            at((note.start + note.length).min(window.end)),
+        ))
     }
 
     pub fn expression_at(

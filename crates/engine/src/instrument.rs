@@ -9,7 +9,7 @@ use ndms_midi::{
     MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource,
     SessionClock, SessionMeter,
 };
-use ndms_midi_effects::MAX_BLOCK_NOTES;
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall};
 use ndms_mixer::Automation;
 use ndms_transport::TempoMap;
 
@@ -78,8 +78,8 @@ impl ClipVolume {
     ) -> Self {
         Self {
             start_beat,
-            frames: tempo.sample_at(start_beat, rate).ceil() as u64
-                ..tempo.sample_at(start_beat + length, rate).ceil() as u64,
+            frames: tempo.playback_sample_at(start_beat, rate).ceil() as u64
+                ..tempo.playback_sample_at(start_beat + length, rate).ceil() as u64,
             curve,
         }
     }
@@ -96,7 +96,7 @@ impl ClipVolume {
             .saturating_sub(start)
             .min(output.len() as u64) as usize;
         for (offset, frame) in output[from..to].iter_mut().enumerate() {
-            let beat = tempo.frame_to_beat(start + (from + offset) as u64, rate);
+            let beat = tempo.playback_beat_at_sample((start + (from + offset) as u64) as f64, rate);
             let gain = self.curve.value_at(beat - self.start_beat).clamp(0.0, 1.0);
             frame[0] *= gain;
             frame[1] *= gain;
@@ -255,6 +255,13 @@ impl PlayedInstrument {
         }
     }
 
+    /// Clock the MIDI effects in a rack's chains. They follow the song only while it plays.
+    fn set_midi_call(&mut self, call: MidiCall, keys: InstrumentKeys<'_>) {
+        if let TrackInstrument::Rack(rack, _) = &mut self.instrument {
+            rack.set_midi_call((!keys.stopped).then_some(call));
+        }
+    }
+
     /// End rack gain ramps with the segment, at a macro edit or before the next event.
     fn set_rack_ramp(&mut self, ramp: usize, frame: u64, events: &[MidiEvent], offset: usize) {
         if let TrackInstrument::Rack(rack, _) = &mut self.instrument {
@@ -301,6 +308,7 @@ impl PlayedInstrument {
             );
             let (beat, bpm) = clock.at(call, frame);
             self.set_rack_ramp(ramp, frame, events, offset);
+            self.set_midi_call(clock.midi_call(call), keys);
             if keys.offline
                 && let TrackInstrument::Rack(rack, _) = &mut self.instrument
             {
@@ -359,6 +367,7 @@ impl PlayedInstrument {
                 let end = frames.len().min(offset.saturating_add(call.left(frame)));
                 let (beat, bpm) = song.at(call, frame);
                 self.set_rack_ramp(call.left(frame), frame, events, offset);
+                self.set_midi_call(song.midi_call(call), keys);
                 let count = events.partition_point(|event| (event.frame_offset as usize) < end);
                 let (current, remaining) = events.split_at_mut(count);
                 for event in current.iter_mut() {
@@ -381,7 +390,7 @@ impl PlayedInstrument {
             return;
         }
         let clock = |frame| {
-            let beat = tempo.frame_to_beat(frame, rate);
+            let beat = tempo.playback_beat_at_sample(frame as f64, rate);
             (beat, tempo.bpm_at(beat))
         };
         let mut cursor = 0;
@@ -714,7 +723,7 @@ impl MidiRender {
             .checked_sub(1)?;
         let (at, clock) = self.captured_clocks[index];
         let beat = if tempo.has_tempo_lane() {
-            tempo.frame_to_beat(frame, rate)
+            tempo.playback_beat_at_sample(frame as f64, rate)
         } else {
             clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * rate)
         };
@@ -1488,9 +1497,19 @@ impl MidiRender {
             TrackInstrument::Custom(_) => true,
             _ => false,
         };
+        // A Session scene may run at its own tempo. A Tempo lane replaces it.
+        let clocks = if !self.live.preview && self.uses_player() && !tempo.has_tempo_lane() {
+            self.clocks.as_slice()
+        } else {
+            &[]
+        };
         if !instrument.chain.process(
             &self.timeline,
-            AutomationClock::Song { tempo, rate },
+            (
+                AutomationClock::Song { tempo, rate },
+                instrument.segment,
+                clocks,
+            ),
             start,
             (frames as u32, track, activity, sampling, track_panic),
             (&mut self.input, &self.live.replayed_notes),
@@ -1706,7 +1725,7 @@ impl MidiRender {
                 render_session(
                     instrument,
                     &self.clocks,
-                    rate,
+                    (AutomationClock::Song { tempo, rate }, rate),
                     start,
                     (frames, keys),
                     events,
@@ -1759,7 +1778,7 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, RenderError> {
 fn render_session(
     instrument: &mut PlayedInstrument,
     clocks: &[ClockPoint],
-    rate: f64,
+    (song, rate): (AutomationClock<'_>, f64),
     start: u64,
     (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
     mut events: &mut [MidiEvent],
@@ -1775,19 +1794,13 @@ fn render_session(
         }
         let origin = start.saturating_add(clock.offset as u64);
         let range = (&mut frames[clock.offset..end], keys.span(clock.offset, end));
-        let session = AutomationClock::Session {
-            start: origin,
-            beat: clock.beat,
-            bpm: clock.bpm,
-            rate,
-        };
+        let session = song.session(origin, clock);
         if instrument.needs_render_spans(keys) {
             instrument.render_automated(session, rate, origin, range, current);
         } else {
-            let ramp = session
-                .call(instrument.segment, origin, end - clock.offset)
-                .left(origin);
-            instrument.set_rack_ramp(ramp, origin, current, 0);
+            let call = session.call(instrument.segment, origin, end - clock.offset);
+            instrument.set_rack_ramp(call.left(origin), origin, current, 0);
+            instrument.set_midi_call(session.midi_call(call), keys);
             instrument.process_range(range, current, rate, origin, clock.beat, clock.bpm);
         }
         events = remaining;
