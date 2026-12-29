@@ -117,6 +117,16 @@ impl Editor {
         self.apply(edits, index, raw);
     }
 
+    fn type_at(&mut self, at: Pos2, text: &str, index: usize, raw: f64) {
+        let (_, edits) = self.frame(click(at, PointerButton::Primary, Modifiers::ALT));
+        assert!(edits.is_empty());
+        self.frame(vec![]);
+        assert!(self.ctx.wants_keyboard_input());
+        self.frame(vec![Event::Text(text.into())]);
+        let (_, edits) = self.frame(key(egui::Key::Enter, Modifiers::NONE));
+        self.apply(edits, index, raw);
+    }
+
     fn signal(&self) -> Vec<[f32; 2]> {
         ndms_engine::Renderer::prepare(self.song.document(), 48_000)
             .unwrap()
@@ -392,25 +402,32 @@ fn prism_ratios_thresholds_and_time_controls_follow_the_selected_band() {
 }
 
 #[test]
+fn filter_and_forge_graphs_accept_physical_values_on_each_tab() {
+    let mut ui = Editor::new(7);
+    let center = plot(&ui.frame(vec![]).0).center();
+    ui.type_at(center, "1.8 kHz", 0, 60f64.ln() / 600f64.ln());
+    ui.tab("Envelope");
+    let center = plot(&ui.frame(vec![]).0).center();
+    ui.type_at(center, "-60 %", 5, 0.2);
+    ui.tab("LFO");
+    let center = plot(&ui.frame(vec![]).0).center();
+    ui.type_at(center, "70%", 9, 0.7);
+    let mut ui = Editor::new(17);
+    let center = plot(&ui.frame(vec![]).0).center();
+    ui.verify_audio_edit(|ui| ui.type_at(center, "18 dB", 0, 0.6));
+}
+
+#[test]
 fn prism_types_crossovers_in_hz_and_the_lower_handle_in_db_without_resetting() {
     let mut ui = Editor::new(21);
-    let type_at = |ui: &mut Editor, at: Pos2, text: &str, index, raw| {
-        let (_, edits) = ui.frame(click(at, PointerButton::Primary, Modifiers::ALT));
-        assert!(edits.is_empty());
-        ui.frame(vec![]);
-        assert!(ui.ctx.wants_keyboard_input());
-        ui.frame(vec![Event::Text(text.into())]);
-        let (_, edits) = ui.frame(key(egui::Key::Enter, Modifiers::NONE));
-        ui.apply(edits, index, raw);
-    };
     let rect = plot(&ui.frame(vec![]).0);
     let cross = egui::pos2(rect.left() + rect.width() * 0.693, rect.center().y);
-    type_at(&mut ui, cross, "2 kHz", 4, 2. / 3.);
+    ui.type_at(cross, "2 kHz", 4, 2. / 3.);
     ui.tab("Band detail");
     let rect = plot(&ui.frame(vec![]).0).shrink(4.);
     let below = egui::pos2(
         rect.left() + rect.width() * 32. / 72.,
         rect.top() + rect.height() * 40. / 72.,
     );
-    type_at(&mut ui, below, "-32 dB", 32, 0.6);
+    ui.type_at(below, "-32 dB", 32, 0.6);
 }

@@ -9,6 +9,7 @@ use ndms_effects::{Effect, ProcessContext};
 
 use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use super::{Panel, oversampling};
+use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 const AMOUNT: usize = 0;
@@ -255,7 +256,7 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
     };
     let original = panel.value(AMOUNT).clamp(0.0, 1.0);
     let mut amount = original;
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         amount = panel.edit(
             g,
             AMOUNT,
@@ -286,6 +287,7 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
     } else {
         ui.label("Transfer unavailable");
     }
+    panel.graph_fields(ui, &plot, [(AMOUNT, plot.rect.center())], Some(0));
 }
 
 fn choice(value: f64, last: usize) -> usize {

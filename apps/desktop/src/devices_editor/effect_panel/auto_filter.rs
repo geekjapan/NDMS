@@ -8,6 +8,7 @@ use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
+use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
 
 const HEADER: usize = 16;
@@ -305,7 +306,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             resonance: panel.value(1),
         };
         let rect = plot.rect.shrink(4.0);
-        if let Some(g) = plot.gesture {
+        if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
             let delta = g.at - g.start;
             base.cutoff = panel.edit(g, 0, base.cutoff + f64::from(delta.x / rect.width()));
             base.resonance = panel.edit(
@@ -428,6 +429,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                 );
             }
         }
+        panel.graph_fields(ui, &plot, [(0, handle), (1, handle)], Some(0));
         ui.label(format!(
             "Cutoff {:.0} Hz · Resonance {:.0}%",
             hz(base.cutoff),
@@ -449,7 +451,7 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         return;
     };
     let mut amount = panel.value(ENV_AMOUNT);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         amount = panel.edit(
             g,
             ENV_AMOUNT,
@@ -513,6 +515,7 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     } else {
         ui.label("No live envelope");
     }
+    panel.graph_fields(ui, &plot, [(ENV_AMOUNT, rect.center())], Some(0));
     ui.label(format!(
         "{window} ms · Envelope {:+.0}%",
         (amount - 0.5) * 200.0
@@ -604,7 +607,7 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     };
     let mut amount = panel.value(LFO_AMOUNT);
     let mut offset = panel.value(LFO_OFFSET);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         let delta = g.at - g.start;
         amount = panel.edit(
             g,
@@ -664,6 +667,12 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     } else {
         ui.label("LFO off");
     }
+    panel.graph_fields(
+        ui,
+        &plot,
+        [(LFO_AMOUNT, rect.center()), (LFO_OFFSET, rect.center())],
+        Some(0),
+    );
     ui.label(format!(
         "{:.2} Hz · {:.2} s · ±{:.0}% · Phase {:.0}°",
         hz,
