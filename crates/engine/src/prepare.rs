@@ -379,11 +379,8 @@ pub(super) fn renderer(
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
     let key_mixer_doc = effects.midi_keys.mixer_document(mixer_doc)?;
     let mixer_doc = key_mixer_doc.as_ref().unwrap_or(mixer_doc);
-    let mixer_input = modulation
-        .as_ref()
-        .is_some_and(Modulation::has_links)
-        .then(|| without_cv_links(mixer_doc))
-        .transpose()?;
+    // Saved cables to disabled Custom processors also belong to the CV layer.
+    let mixer_input = without_cv_links(mixer_doc)?;
     let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
         track["sessionSlots"]
             .as_array()
