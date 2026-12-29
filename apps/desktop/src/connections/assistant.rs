@@ -12,6 +12,7 @@ use crate::{scripting::ScriptPanel, theme};
 mod history;
 mod local;
 pub(crate) mod manual;
+mod markdown;
 mod semantic;
 use local::{Context, LocalPanel, Target};
 

@@ -472,11 +472,13 @@ impl History {
             .max_height(170.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for turn in &self.draft.turns {
-                    ui.label(theme::secondary("You"));
-                    ui.label(&turn.question);
-                    ui.label(theme::secondary("Assistant"));
-                    ui.label(&turn.answer);
+                for (index, turn) in self.draft.turns.iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.label(theme::secondary("You"));
+                        ui.label(&turn.question);
+                        ui.label(theme::secondary("Assistant"));
+                        super::markdown::reply(ui, &turn.answer);
+                    });
                 }
             });
     }

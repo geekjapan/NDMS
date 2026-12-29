@@ -183,7 +183,7 @@ impl LocalPanel {
                         .id_salt("local-answer")
                         .max_height(160.0)
                         .show(ui, |ui| {
-                            ui.label(answer);
+                            super::markdown::reply(ui, answer);
                         });
                 }
             });

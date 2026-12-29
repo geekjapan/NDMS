@@ -104,6 +104,49 @@ impl View {
 }
 
 #[test]
+fn ask_renders_reply_tables_and_copies_the_original_markdown_after_reopening() {
+    let scratch = tempfile::tempdir().unwrap();
+    let doc = project(scratch.path(), "Markdown");
+    let project = ProjectSession::new(doc.clone());
+    let mut panel = AssistantPanel::new(Some(scratch.path()));
+    panel.project_opened(&doc);
+    let mut view = View::new();
+    let question = "**Keep my question literal**";
+    let reply =
+        "| **Action** | Key |\n| --- | --- |\n| Create | `Ctrl N` |\n\n> [!TIP]\n> Save early.";
+    panel
+        .local
+        .stage_reply(None, Some(question), Ok(reply.into()));
+    view.frame(&mut panel, &project);
+    view.frame(&mut panel, &project);
+    assert!(view.node(question).is_some());
+    assert!(view.node("Action").is_some());
+    assert!(view.node("Ctrl N").is_some());
+    assert!(view.node("Tip").is_some());
+    assert!(view.node(reply).is_none());
+    view.click(&mut panel, &project, "Save chat");
+
+    let mut reopened = AssistantPanel::new(Some(scratch.path()));
+    reopened.project_opened(&doc);
+    view.frame(&mut reopened, &project);
+    assert!(view.node("Create").is_some());
+    let target = view.node("Copy reply").unwrap();
+    view.events(
+        &mut reopened,
+        &project,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::Click,
+            data: None,
+        })],
+    );
+    assert_eq!(
+        view.output.unwrap().platform_output.commands,
+        vec![egui::OutputCommand::CopyText(reply.into())]
+    );
+}
+
+#[test]
 fn saved_ask_chats_restore_select_and_remove_without_replaying_act() {
     let scratch = tempfile::tempdir().unwrap();
     let doc = project(scratch.path(), "Original");
