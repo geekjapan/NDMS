@@ -3,6 +3,7 @@
 
 mod catalog;
 mod payload;
+mod saved;
 mod source;
 mod store;
 
@@ -16,6 +17,7 @@ use std::{
 
 pub use catalog::{Catalog, Key, Kind, Package};
 pub use payload::plugin::Skipped;
+pub use saved::Saved;
 pub use source::{Source, sha256};
 pub use store::{Installed, Plan, Progress, Store};
 

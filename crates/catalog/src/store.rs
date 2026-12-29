@@ -185,6 +185,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Only an explicitly selected, registered sample folder is a desktop install target.
     pub fn set_sample_folder(&mut self, root: Option<&Path>) -> bool {
         if self.sample_folder.as_deref() == root {

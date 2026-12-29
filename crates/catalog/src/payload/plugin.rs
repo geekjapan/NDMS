@@ -92,6 +92,11 @@ impl Format {
     }
 }
 
+/// Sample packs come as ZIP or tar archives, as `SampleIndex.ParsePack` in Nota expects.
+pub(crate) fn opens_pack(asset: &Asset) -> bool {
+    matches!(&*asset.archive, "zip" | "tar") && Format::outer(asset).is_some()
+}
+
 pub(crate) fn opens_disk_image(asset: &Asset) -> bool {
     let inner = asset.inner.as_deref().and_then(Format::of);
     [Format::outer(asset), inner].contains(&Some(Format::DiskImage))
@@ -199,7 +204,7 @@ enum Wanted {
     Bundles(Vec<Bundle>),
 }
 
-enum Entry {
+pub(super) enum Entry {
     Directory,
     File(u64),
     Link(String),
@@ -210,6 +215,60 @@ impl Entry {
     fn link(target: &[u8]) -> Self {
         std::str::from_utf8(target).map_or(Self::Other, |target| Self::Link(target.to_owned()))
     }
+}
+
+/// Reads a plain or compressed tar archive. The size of the whole stream is bounded.
+pub(super) fn each_in_tar(
+    file: impl Read,
+    cancel: &Cancellation,
+    mut add: impl FnMut(&str, Entry, &mut dyn Read) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut file = BufReader::new(file);
+    let start = file.fill_buf()?;
+    let data: Box<dyn Read + '_> = if start.starts_with(b"\x1f\x8b") {
+        Box::new(flate2::bufread::MultiGzDecoder::new(file))
+    } else if start.starts_with(b"\xfd7zXZ\0") {
+        Box::new(lzma_rust2::XzReader::new_mem_limit(file, true, 256 * 1024))
+    } else if start.starts_with(b"\x28\xb5\x2f\xfd") {
+        Box::new(
+            ruzstd::decoding::StreamingDecoder::new(file)
+                .map_err(|_| Error::Invalid("The Zstandard data is damaged"))?,
+        )
+    } else if start.starts_with(b"BZh") {
+        return Err(Error::Invalid("bzip2 archives are not supported"));
+    } else {
+        Box::new(file)
+    };
+    let mut tar = tar::Archive::new(Bounded {
+        data,
+        left: MAX_PACK_EXPANDED_BYTES + MAX_PACK_BYTES,
+    });
+    for item in tar.entries()? {
+        cancel.check()?;
+        let mut item = item?;
+        let kind = item.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
+        let name = String::from_utf8(item.path_bytes().into_owned())
+            .map_err(|_| Error::Invalid("Archive paths must use UTF-8"))?;
+        let name = name.strip_prefix("./").unwrap_or(&name);
+        if kind.is_dir() && matches!(name, "" | ".") {
+            continue;
+        }
+        let entry = if kind.is_dir() {
+            Entry::Directory
+        } else if kind.is_file() {
+            Entry::File(item.size())
+        } else if kind.is_symlink() {
+            item.link_name_bytes()
+                .map_or(Entry::Other, |target| Entry::link(&target))
+        } else {
+            Entry::Other
+        };
+        add(name, entry, &mut item)?;
+    }
+    Ok(())
 }
 
 /// Every path is checked, including those that are not installed.
@@ -291,52 +350,9 @@ impl<'a> Tree<'a> {
     }
 
     fn read_tar(&mut self, file: impl Read, cancel: &Cancellation) -> Result<(), Error> {
-        let mut file = BufReader::new(file);
-        let start = file.fill_buf()?;
-        let data: Box<dyn Read + '_> = if start.starts_with(b"\x1f\x8b") {
-            Box::new(flate2::bufread::MultiGzDecoder::new(file))
-        } else if start.starts_with(b"\xfd7zXZ\0") {
-            Box::new(lzma_rust2::XzReader::new_mem_limit(file, true, 256 * 1024))
-        } else if start.starts_with(b"\x28\xb5\x2f\xfd") {
-            Box::new(
-                ruzstd::decoding::StreamingDecoder::new(file)
-                    .map_err(|_| Error::Invalid("The Zstandard data is damaged"))?,
-            )
-        } else if start.starts_with(b"BZh") {
-            return Err(Error::Invalid("bzip2 archives are not supported"));
-        } else {
-            Box::new(file)
-        };
-        let mut tar = tar::Archive::new(Bounded {
-            data,
-            left: MAX_PACK_EXPANDED_BYTES + MAX_PACK_BYTES,
-        });
-        for item in tar.entries()? {
-            cancel.check()?;
-            let mut item = item?;
-            let kind = item.header().entry_type();
-            if kind.is_pax_global_extensions() {
-                continue;
-            }
-            let name = String::from_utf8(item.path_bytes().into_owned())
-                .map_err(|_| Error::Invalid("Archive paths must use UTF-8"))?;
-            let name = name.strip_prefix("./").unwrap_or(&name);
-            if kind.is_dir() && matches!(name, "" | ".") {
-                continue;
-            }
-            let entry = if kind.is_dir() {
-                Entry::Directory
-            } else if kind.is_file() {
-                Entry::File(item.size())
-            } else if kind.is_symlink() {
-                item.link_name_bytes()
-                    .map_or(Entry::Other, |target| Entry::link(&target))
-            } else {
-                Entry::Other
-            };
-            self.add(name, entry, &mut item, cancel)?;
-        }
-        Ok(())
+        each_in_tar(file, cancel, |name, entry, data| {
+            self.add(name, entry, data, cancel)
+        })
     }
 
     fn add(

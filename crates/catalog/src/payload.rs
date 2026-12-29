@@ -19,9 +19,10 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
     Cancellation, Error, Kind, Package, Source,
-    catalog::{MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, MAX_THEME_BYTES, parse_version},
+    catalog::{Asset, MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, MAX_THEME_BYTES, parse_version},
     source,
 };
+use plugin::Entry;
 
 pub(crate) const MAX_FILES: usize = 65_536;
 /// `ndms_plugins::StagedBinary` accepts no larger bundle for approval.
@@ -80,18 +81,17 @@ pub(crate) fn stage(
         let (names, skipped) = plugin::stage(asset, archive, dir, cancel)?;
         Some(Primary::PluginBundles(names, skipped))
     } else {
-        stage_zip(package, archive, dir, cancel)?
+        stage_files(package, archive, dir, cancel)?
     };
     Ok((source.description(), primary))
 }
 
-fn stage_zip(
+fn stage_files(
     package: &Package,
     file: File,
     dir: &Path,
     cancel: &Cancellation,
 ) -> Result<Option<Primary>, Error> {
-    let mut zip = open_zip(file)?;
     let is_skill = package.key.kind == Kind::Skill;
     let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
     let (max_files, max_bytes) = if is_skill {
@@ -99,51 +99,105 @@ fn stage_zip(
     } else {
         (MAX_FILES, MAX_PACK_EXPANDED_BYTES)
     };
-    if zip.len() > max_files {
-        return Err(Error::Invalid("Archive contains too many entries"));
-    }
     let root = if is_skill {
         None
     } else {
         asset.root.as_deref().map(safe_path).transpose()?
     };
-    let mut names = BTreeSet::new();
-    let mut bytes = 0;
-    let mut audio_count = 0;
-    let mut installed_bytes = 0;
-    let mut skill_sha256 = None;
-    for index in 0..zip.len() {
-        cancel.check()?;
-        let mut entry = zip.by_index(index)?;
-        let raw = std::str::from_utf8(entry.name_raw())
-            .map_err(|_| Error::Invalid("ZIP paths must use UTF-8"))?;
-        let path = safe_path(raw.trim_end_matches('/'))?;
-        if !names.insert(folded_path(&path)) {
+    let mut files = Files {
+        package,
+        dir,
+        cancel,
+        root,
+        max_files,
+        max_bytes,
+        names: BTreeSet::new(),
+        bytes: 0,
+        audio_count: 0,
+        installed_bytes: 0,
+        skill_sha256: None,
+    };
+    if !is_skill && asset.archive == "tar" {
+        plugin::each_in_tar(file, cancel, |name, entry, data| {
+            files.add(name, entry, data)
+        })?;
+    } else {
+        let mut zip = open_zip(file)?;
+        if zip.len() > max_files {
+            return Err(TOO_MANY_ENTRIES);
+        }
+        for index in 0..zip.len() {
+            cancel.check()?;
+            let mut item = zip.by_index(index)?;
+            let mut name = std::str::from_utf8(item.name_raw())
+                .map_err(|_| Error::Invalid("ZIP paths must use UTF-8"))?
+                .to_owned();
+            if !is_skill {
+                // Some ZIP files made on Windows separate folders with backslashes.
+                name = name.replace('\\', "/");
+            }
+            let entry = if item.is_symlink()
+                || item
+                    .unix_mode()
+                    .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000))
+            {
+                Entry::Other
+            } else if name.ends_with('/') {
+                Entry::Directory
+            } else {
+                Entry::File(item.size())
+            };
+            files.add(&name, entry, &mut item)?;
+        }
+    }
+    files.finish(asset)
+}
+
+const TOO_MANY_ENTRIES: Error = Error::Invalid("Archive contains too many entries");
+
+/// The files of a sample pack or a skill. ZIP and tar archives follow the same rules.
+struct Files<'a> {
+    package: &'a Package,
+    dir: &'a Path,
+    cancel: &'a Cancellation,
+    root: Option<PathBuf>,
+    max_files: usize,
+    max_bytes: u64,
+    names: BTreeSet<String>,
+    bytes: u64,
+    audio_count: usize,
+    installed_bytes: u64,
+    skill_sha256: Option<String>,
+}
+
+impl Files<'_> {
+    fn add(&mut self, name: &str, entry: Entry, data: &mut dyn Read) -> Result<(), Error> {
+        let path = safe_path(name.trim_end_matches('/'))?;
+        if !self.names.insert(folded_path(&path)) {
             return Err(Error::Invalid(
                 "Archive has duplicate or case-colliding paths",
             ));
         }
-        if entry.is_symlink()
-            || entry
-                .unix_mode()
-                .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000))
-        {
-            return Err(Error::Invalid(
-                "Links and special files are forbidden in packages",
-            ));
+        if self.names.len() > self.max_files {
+            return Err(TOO_MANY_ENTRIES);
         }
-        if entry.is_dir() {
-            continue;
-        }
-        let size = entry.size();
-        bytes = size
-            .checked_add(bytes)
-            .filter(|bytes| *bytes <= max_bytes)
+        let size = match entry {
+            Entry::File(size) => size,
+            Entry::Directory => return Ok(()),
+            Entry::Link(_) | Entry::Other => {
+                return Err(Error::Invalid(
+                    "Links and special files are forbidden in packages",
+                ));
+            }
+        };
+        self.bytes = size
+            .checked_add(self.bytes)
+            .filter(|bytes| *bytes <= self.max_bytes)
             .ok_or(Error::Invalid("Expanded package exceeds its size limit"))?;
-        let path = match &root {
+        let path = match &self.root {
             Some(root) => match path.strip_prefix(root) {
                 Ok(path) if !path.as_os_str().is_empty() => path,
-                _ => continue,
+                _ => return Ok(()),
             },
             None => &path,
         };
@@ -157,88 +211,96 @@ fn stage_zip(
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if is_skill {
-            if hidden
-                || size > MAX_SKILL_FILE_BYTES
-                || !matches!(extension.as_str(), "md" | "txt" | "json")
-            {
-                return Err(Error::Invalid(
-                    "Skill contains a hidden, oversized or unsupported file",
-                ));
-            }
-            let mut content = Vec::new();
-            if source::copy(&mut entry, &mut content, size, cancel, |_| {})? != size {
-                return Err(Error::Invalid("Extracted skill file has the wrong size"));
-            }
-            let text = std::str::from_utf8(&content)
-                .map_err(|_| Error::Invalid("Skill files must be UTF-8 text"))?;
-            if text
-                .chars()
-                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-            {
-                return Err(Error::Invalid("Skill contains non-text data"));
-            }
-            if extension == "json" {
-                serde_json::from_str::<Value>(text)?;
-            }
-            if path == Path::new("SKILL.md") {
-                check_skill(package, text)?;
-                skill_sha256 = Some(source::sha256(&content));
-            }
-            write(dir, path, &content)?;
+        if self.package.key.kind == Kind::Skill {
+            self.add_skill_file(path, hidden, &extension, size, data)
         } else if !hidden {
-            if matches!(extension.as_str(), "wav" | "flac" | "mp3") {
-                let mut header = [0; 12];
-                entry.read_exact(&mut header)?;
-                if !audio_header(&extension, &header) {
-                    return Err(Error::Invalid("A sample has an invalid audio header"));
-                }
-                let mut output = create_file(dir, path)?;
-                output.write_all(&header)?;
-                if size < header.len() as u64
-                    || source::copy(
-                        &mut entry,
-                        &mut output,
-                        size - header.len() as u64,
-                        cancel,
-                        |_| {},
-                    )? != size - header.len() as u64
-                {
-                    return Err(Error::Invalid("Extracted sample has the wrong size"));
-                }
-                output.sync_all()?;
-                audio_count += 1;
-                installed_bytes += size;
-            } else if matches!(extension.as_str(), "txt" | "md" | "json" | "csv" | "nfo")
-                || (extension.is_empty()
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            ["license", "readme", "copying", "notice"]
-                                .contains(&name.to_ascii_lowercase().as_str())
-                        }))
-            {
-                let mut output = create_file(dir, path)?;
-                if source::copy(&mut entry, &mut output, size, cancel, |_| {})? != size {
-                    return Err(Error::Invalid("Extracted pack file has the wrong size"));
-                }
-                output.sync_all()?;
-                installed_bytes += size;
-            }
+            self.add_pack_file(path, &extension, size, data)
+        } else {
+            Ok(())
         }
     }
-    if is_skill && skill_sha256.is_none() {
-        return Err(Error::Invalid(
-            "Skill archive must contain SKILL.md at its root",
-        ));
+
+    fn add_skill_file(
+        &mut self,
+        path: &Path,
+        hidden: bool,
+        extension: &str,
+        size: u64,
+        data: &mut dyn Read,
+    ) -> Result<(), Error> {
+        if hidden || size > MAX_SKILL_FILE_BYTES || !matches!(extension, "md" | "txt" | "json") {
+            return Err(Error::Invalid(
+                "Skill contains a hidden, oversized or unsupported file",
+            ));
+        }
+        let mut content = Vec::new();
+        if source::copy(data, &mut content, size, self.cancel, |_| {})? != size {
+            return Err(Error::Invalid("Extracted skill file has the wrong size"));
+        }
+        let text = std::str::from_utf8(&content)
+            .map_err(|_| Error::Invalid("Skill files must be UTF-8 text"))?;
+        if text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err(Error::Invalid("Skill contains non-text data"));
+        }
+        if extension == "json" {
+            serde_json::from_str::<Value>(text)?;
+        }
+        if path == Path::new("SKILL.md") {
+            check_skill(self.package, text)?;
+            self.skill_sha256 = Some(source::sha256(&content));
+        }
+        write(self.dir, path, &content)
     }
-    if !is_skill && (audio_count != asset.files || installed_bytes > asset.unpacked_size) {
-        return Err(Error::Invalid(
-            "Sample file count or expanded size does not match the catalog",
-        ));
+
+    fn add_pack_file(
+        &mut self,
+        path: &Path,
+        extension: &str,
+        size: u64,
+        data: &mut dyn Read,
+    ) -> Result<(), Error> {
+        let mut header = [0; 12];
+        let mut head = &header[..0];
+        if matches!(extension, "wav" | "flac" | "mp3") {
+            data.read_exact(&mut header)?;
+            if size < header.len() as u64 || !audio_header(extension, &header) {
+                return Err(Error::Invalid("A sample has an invalid audio header"));
+            }
+            head = &header;
+            self.audio_count += 1;
+        } else if !is_document(path, extension) {
+            return Ok(());
+        }
+        let mut output = create_file(self.dir, path)?;
+        output.write_all(head)?;
+        let rest = size - head.len() as u64;
+        if source::copy(data, &mut output, rest, self.cancel, |_| {})? != rest {
+            return Err(Error::Invalid("Extracted pack file has the wrong size"));
+        }
+        output.sync_all()?;
+        self.installed_bytes += size;
+        Ok(())
     }
-    Ok(skill_sha256.map(Primary::DataSha256))
+
+    fn finish(self, asset: &Asset) -> Result<Option<Primary>, Error> {
+        if self.package.key.kind == Kind::Skill {
+            return self
+                .skill_sha256
+                .map(|sha| Some(Primary::DataSha256(sha)))
+                .ok_or(Error::Invalid(
+                    "Skill archive must contain SKILL.md at its root",
+                ));
+        }
+        if self.audio_count != asset.files || self.installed_bytes > asset.unpacked_size {
+            return Err(Error::Invalid(
+                "Sample file count or expanded size does not match the catalog",
+            ));
+        }
+        Ok(None)
+    }
 }
 
 /// A file whose reads can be limited while a ZIP directory is loaded into memory.
@@ -382,6 +444,16 @@ pub(super) fn safe_path(path: &str) -> Result<PathBuf, Error> {
         return Err(Error::Invalid("Archive contains an unsafe path"));
     }
     Ok(path.split('/').collect())
+}
+
+fn is_document(path: &Path, extension: &str) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    matches!(extension, "txt" | "md" | "json" | "csv" | "nfo")
+        || extension.is_empty()
+            && name.is_some_and(|name| {
+                ["license", "readme", "copying", "notice"]
+                    .contains(&name.to_ascii_lowercase().as_str())
+            })
 }
 
 fn audio_header(extension: &str, bytes: &[u8; 12]) -> bool {
