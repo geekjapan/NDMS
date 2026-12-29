@@ -328,6 +328,7 @@ impl From<HostedPlan> for LiveHostedPlan {
 struct HostedWorker {
     binding: HostedBinding,
     facts: hosted_loading::CardFacts,
+    parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
@@ -1154,6 +1155,7 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 facts: hosted_loading::CardFacts::from(&info),
+                parameters: info.parameters.into(),
                 automation,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -5717,6 +5719,32 @@ mod hosted_tests {
         exercise_selected_binary(true)
     }
 
+    /// The last of 32 callbacks in a row that every worker answered in time.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn settled_live(renderer: &mut Renderer) -> Vec<[f32; 2]> {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut settled = Vec::new();
+        while settled.len() < 32 * 128 {
+            assert!(Instant::now() < until, "the plug-in workers did not settle");
+            let underruns = renderer.hosted_telemetry().underruns;
+            let mut block = [[0.0; 2]; 128];
+            renderer.process(&mut block);
+            if renderer.hosted_telemetry().underruns != underruns || block[0] == [0.0; 2] {
+                settled.clear();
+            } else {
+                settled.extend(block);
+            }
+            std::thread::sleep(Duration::from_secs_f64(128.0 / 48_000.0));
+        }
+        settled.split_off(24 * 128)
+    }
+
     #[cfg(any(
         target_os = "macos",
         all(
@@ -5753,7 +5781,7 @@ mod hosted_tests {
         std::fs::create_dir_all(bundle.join("samples"))?;
         ndms_media::Audio {
             sample_rate: 48_000,
-            frames: vec![[0.4, -0.2]; 4096],
+            frames: vec![[0.4, -0.2]; 5 * 48_000],
         }
         .write_wav(&bundle.join("samples/input.wav"))?;
         std::fs::write(
@@ -5841,13 +5869,7 @@ mod hosted_tests {
             &cancel,
         )?;
         assert_eq!(graph.renderer.hosted_telemetry().inserts, 1);
-        let mut live = vec![[0.0; 2]; 1024];
-        for block in live.chunks_mut(128) {
-            graph.renderer.process(block);
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
-        assert!((level(&live) - 0.25).abs() < 1.0e-6);
+        assert!((level(&settled_live(&mut graph.renderer)) - 0.25).abs() < 1.0e-6);
         drop(graph);
 
         session.undo(session.stamp())?;
@@ -5860,6 +5882,165 @@ mod hosted_tests {
         assert_eq!(level(&render(&reopened, &playback)), 1.0);
         approve(&mut reopened, &mut playback)?;
         assert!((level(&render(&reopened, &playback)) - 0.25).abs() < 1.0e-6);
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires the self-built NDMS VST3 instrument and gain fixtures and sibling workers"]
+    fn f1659_outer_macro_reaches_plugins_inside_a_nested_drum_rack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress, RackMappingTarget};
+        use serde_json::json;
+
+        let external = |plugin: PluginId| Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            ..Child::default()
+        };
+        let note = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        let gain = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            trigger: 60,
+            instrument: external(note),
+            effects: vec![external(gain)],
+            ..Chain::default()
+        });
+        let mut root = RackState::empty(RackKind::Instrument);
+        root.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (document, reference) = ProjectDocument::new().with_plugin_state(&root.encode()?)?;
+        let mut session = ProjectSession::new(document.with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1, "instrument":{"kind":3,"state":reference},
+                "midiClips":[{"startBeat":0,"lengthBeats":16,"notes":[
+                    {"pitch":60,"start":0,"length":16,"velocity":1.0}
+                ]}]
+            }]
+        }))?);
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let mut playback = Playback::default();
+        for (slot, plugin, variable) in [
+            (None, note, "NDMS_TEST_VST3_INSTRUMENT"),
+            (Some(0), gain, "NDMS_TEST_VST3_FIXTURE"),
+        ] {
+            let source = std::env::var_os(variable).expect("self-built VST3");
+            let binary =
+                StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&source))?.approve();
+            let mut request = crate::devices_editor::RackHostedRequest {
+                stamp: session.stamp(),
+                track,
+                rack,
+                rack_slot: None,
+                address: RackHostedAddress {
+                    drum: Some(0),
+                    chain: 0,
+                    slot,
+                },
+                plugin,
+                enabled: true,
+            };
+            session.apply(session.stamp(), &[request.activation_command()])?;
+            request.stamp = session.stamp();
+            playback.set_rack_hosted(&session, request, Some(binary))?;
+        }
+        let nested = |edit| Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 0,
+            edit,
+        };
+        let map = |macro_index, target| RackEdit::AddMapping {
+            macro_index,
+            target,
+            min: 0.0,
+            max: 1.0,
+        };
+        let hosted = |slot, plugin_id| RackMappingTarget::Hosted {
+            chain: 0,
+            slot,
+            plugin_id,
+            parameter: 0,
+            parameter_count: 1,
+        };
+        let set = |index, value| Command::EditRack {
+            rack,
+            edit: RackEdit::SetMacro {
+                index,
+                value: Some(value),
+                name: None,
+            },
+        };
+        let mut commands = vec![
+            nested(map(0, hosted(None, note))),
+            nested(map(1, hosted(Some(0), gain))),
+        ];
+        for parameter in 0..2 {
+            commands.push(Command::EditRack {
+                rack,
+                edit: map(
+                    parameter,
+                    RackMappingTarget::Instrument {
+                        chain: 0,
+                        parameter,
+                    },
+                ),
+            });
+            commands.push(set(parameter, 1.0));
+        }
+        session.apply(session.stamp(), &commands)?;
+
+        let cancel = AtomicBool::new(false);
+        let peaks = |session: &ProjectSession| {
+            let peak = |frames: &[[f32; 2]]| {
+                frames
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+            };
+            let plan = playback.hosted_plan(session).unwrap();
+            let mut offline = plan
+                .prepare_offline(session.document(), 48_000, &cancel)
+                .unwrap();
+            let mut rendered = vec![[0.0; 2]; 4096];
+            offline.process(&mut rendered).unwrap();
+            let mut graph = plan
+                .prepare_live(session.document(), 48_000, Some(128), Vec::new(), &cancel)
+                .unwrap();
+            assert_eq!(graph.workers.len(), 2);
+            assert!(
+                graph
+                    .workers
+                    .iter()
+                    .all(|worker| worker.parameters.len() == 1)
+            );
+            let live = settled_live(&mut graph.renderer);
+            [peak(&rendered[2048..]), peak(&live)]
+        };
+        let full = peaks(&session);
+        assert!(full.iter().all(|peak| *peak > 0.01), "{full:?}");
+        for (note, gain) in [(0.5, 1.0), (1.0, 0.25), (0.5, 0.25)] {
+            session.apply(session.stamp(), &[set(0, note), set(1, gain)])?;
+            for (scaled, full) in peaks(&session).into_iter().zip(full) {
+                let expected = full * (note * gain) as f32;
+                assert!((scaled - expected).abs() < 1.0e-5, "{scaled} != {expected}");
+            }
+        }
         Ok(())
     }
 

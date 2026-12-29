@@ -619,6 +619,9 @@ impl DeviceEditor {
         self.plugins.rack_approved = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_approvals(session)
         });
+        self.plugins.rack_parameters = session.map_or_else(Default::default, |session| {
+            playback.rack_hosted_parameters(session)
+        });
     }
 
     #[cfg(any(

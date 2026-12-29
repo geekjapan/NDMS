@@ -159,6 +159,10 @@ impl BinaryInspector {
         (self.generation == Some(generation) && info.instrument).then_some(info.name.as_str())
     }
 
+    pub(super) fn name(&self, id: PluginId) -> Option<&str> {
+        self.approved.get(&id).map(|(info, _)| info.name.as_str())
+    }
+
     pub(super) fn instrument(&self, id: PluginId) -> Option<bool> {
         self.approved.get(&id).map(|(info, _)| info.instrument)
     }

@@ -123,6 +123,36 @@ pub struct RackHostedPosition {
     pub state: Arc<[u8]>,
 }
 
+impl RackHostedPosition {
+    pub fn active_automation_parameter(&self, lane: &Value, plugin: PluginId) -> Option<u32> {
+        let RackHostedAddress { drum, chain, slot } = self.address;
+        drum.is_none()
+            .then(|| lane_parameter(lane, self.rack_slot, chain, slot, plugin))?
+    }
+}
+
+/// Lanes write the missing index of an instrument as -1 or null.
+fn lane_parameter(
+    lane: &Value,
+    rack_slot: Option<usize>,
+    chain: usize,
+    slot: Option<usize>,
+    plugin: PluginId,
+) -> Option<u32> {
+    let is = |value: &Value, index: Option<usize>| match index {
+        Some(index) => value.as_u64() == Some(index as u64),
+        None => value.is_null() || value.as_i64() == Some(-1),
+    };
+    (lane["target"].as_i64() == Some(3)
+        && is(&lane["deviceIndex"], rack_slot)
+        && is(&lane["chain"], Some(chain))
+        && is(&lane["slot"], slot)
+        && lane["suppressRead"] != true
+        && !crate::identity::items(&lane["points"]).is_empty())
+    .then_some(())?;
+    plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)
+}
+
 #[derive(Clone)]
 pub struct RackEffectPosition {
     /// `None` is Master.
@@ -136,14 +166,13 @@ pub struct RackEffectPosition {
 
 impl RackEffectPosition {
     pub fn active_automation_parameter(&self, lane: &Value, plugin: PluginId) -> Option<u32> {
-        (lane["target"].as_i64() == Some(3)
-            && lane["deviceIndex"].as_u64() == Some(self.rack_slot as u64)
-            && lane["chain"].as_u64() == Some(self.chain as u64)
-            && lane["slot"].as_u64() == Some(self.slot as u64)
-            && lane["suppressRead"] != true
-            && !crate::identity::items(&lane["points"]).is_empty())
-        .then_some(())?;
-        plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)
+        lane_parameter(
+            lane,
+            Some(self.rack_slot),
+            self.chain,
+            Some(self.slot),
+            plugin,
+        )
     }
 }
 
