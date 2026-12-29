@@ -1112,8 +1112,10 @@ impl Engine {
         self.cv_identities.get(track, index)
     }
 
+    /// Edit a cable of `document`, a version of the current one with other values.
     pub(crate) fn edit_cv_route_preserving_id<T>(
         &mut self,
+        document: ProjectDocument,
         owner: i32,
         index: usize,
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
@@ -1125,7 +1127,7 @@ impl Engine {
         } else {
             Some(self.track_index(owner).ok_or(NotaResult::InvalidArg)?)
         };
-        let mut manifest = self.document.manifest().clone();
+        let mut manifest = document.manifest().clone();
         let result = edit(&mut manifest)?;
         if manifest == *self.document.manifest() {
             return Ok(result);
@@ -1138,8 +1140,7 @@ impl Engine {
         let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let mut rebound = Arc::clone(&self.cv_identities);
         Arc::make_mut(&mut rebound).rebind(owner, index, route, &ids)?;
-        let document = self
-            .document
+        let document = document
             .with_manifest(manifest)
             .map_err(|_| NotaResult::InvalidArg)?;
         self.commit_authoring_edit(true, document, &ids, rebound, None, None)?;
@@ -4277,7 +4278,7 @@ mod tests {
                 .is_none()
         );
         engine
-            .edit_cv_route_preserving_id(track, 0, |manifest| {
+            .edit_cv_route_preserving_id(engine.document().clone(), track, 0, |manifest| {
                 manifest["tracks"][0]["cvLinks"][0]["targetTrack"] = json!(-2);
                 Ok(())
             })
