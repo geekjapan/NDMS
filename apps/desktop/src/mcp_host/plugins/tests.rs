@@ -401,3 +401,97 @@ fn f2252_failed_restore_preserves_the_opaque_payload_and_history() {
     );
     assert!(!session(&app).can_undo());
 }
+
+#[test]
+#[ignore = "requires self-built Linux VST2 instrument, scanner and host"]
+fn f2204_scanned_vst2_instrument_replacement_and_history_keep_consent_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},"name":"Fixture"}]
+        }))
+        .unwrap();
+    let mut app = start(&ctx, temp.path(), "plugins,instruments", doc);
+    let current = &app.workspace.as_ref().unwrap().session;
+    let track = current.track_id(0).unwrap();
+    let device = json!({"track":track,"chain":"instrument"});
+    let binary = app.device_editor.scan_test_effect(
+        current,
+        BinaryFormat::Vst2,
+        "NDMS_TEST_VST2_INSTRUMENT_FIXTURE",
+    );
+    let plugin = PluginId::Vst2(0x4e444e32);
+    app.mcp.host.plugins.share_catalog = true;
+    app.mcp.host.plugins.parameters = true;
+    app.mcp.host.plugins.permissions.edit_project = true;
+    let listing = result(&rpc(&mut app, &ctx, "list_plugins", json!({})));
+    assert_eq!(listing[0]["id"], json!(plugin));
+    assert!(
+        listing[0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("NDMS Note | VST2 | inst | NDMS | ")
+    );
+    let index = result(&rpc(
+        &mut app,
+        &ctx,
+        "find_plugin",
+        json!({"identifier":plugin}),
+    ));
+    assert_eq!(listing[0]["index"], index);
+    result(&rpc(
+        &mut app,
+        &ctx,
+        "set_track_instrument_plugin",
+        json!({"trackId":track,"catalogIndex":index}),
+    ));
+    rejected(&read(&mut app, &ctx, &device));
+    let current = &app.workspace.as_ref().unwrap().session;
+    let id = current.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    assert_eq!(
+        current.document().manifest()["tracks"][0]["instrument"]["bypassed"],
+        true
+    );
+    app.playback
+        .approve_hosted(
+            current,
+            HostedApproval {
+                stamp: current.stamp(),
+                track,
+                device: id,
+                plugin_id: plugin,
+                binary: Some(binary),
+            },
+        )
+        .unwrap();
+    app.device_editor
+        .sync_hosted_loading(&ctx, Some(current), &mut app.playback);
+    assert_eq!(
+        value(&set(&mut app, &ctx, &device, "vst2-p0", 0.375)),
+        0.375
+    );
+    assert_eq!(value(&read(&mut app, &ctx, &device)), 0.375);
+    let before = session(&app).document().manifest().clone();
+    assert_eq!(
+        result(&rpc(
+            &mut app,
+            &ctx,
+            "set_track_instrument",
+            json!({"trackId":track,"kind":4})
+        )),
+        true
+    );
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert_eq!(
+        session(&app).device_id(track, DeviceKind::Instrument, 0),
+        Some(id)
+    );
+    rejected(&read(&mut app, &ctx, &device));
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(
+        session(&app).document().manifest()["tracks"][0]["instrument"]["kind"],
+        4
+    );
+}

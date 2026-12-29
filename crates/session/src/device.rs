@@ -570,7 +570,9 @@ fn replace_builtin_instrument(
             || !node["frozenState"].is_null() && node["frozenState"] != ""
             || !crate::hosted::supports(&node["instrument"], DeviceKind::Instrument, plugin)
         {
-            return Err(SessionError::InvalidEdit("cannot replace hosted instrument"));
+            return Err(SessionError::InvalidEdit(
+                "cannot replace hosted instrument",
+            ));
         }
     } else {
         validate_builtin_instrument_replacement(edit, track)?;
