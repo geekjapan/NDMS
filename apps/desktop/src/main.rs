@@ -4222,11 +4222,18 @@ impl Desktop {
             let selection = (self.view == View::Session)
                 .then(|| self.studio.session_selection(&workspace.session))
                 .flatten();
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            let controller_focus =
+                self.midi_monitor
+                    .remote_focus(&workspace.session, selected, &self.device_editor);
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            let controller_focus = None;
             self.remote.present(
                 workspace,
                 &self.playback,
                 &self.settings,
                 ctx,
+                controller_focus,
                 connections::RemoteSessionPresentation {
                     selection,
                     orientation: self.settings.current.session_grid,

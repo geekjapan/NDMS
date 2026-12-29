@@ -296,15 +296,19 @@ impl Runtime {
             .is_some_and(|profile| profile.learned_port.is_some())
     }
 
-    pub fn show_knob_mode(&mut self, ui: &mut eframe::egui::Ui) {
-        if !self.active.as_ref().is_some_and(|profile| {
+    pub fn has_knobs(&self) -> bool {
+        self.active.as_ref().is_some_and(|profile| {
             profile.protocol.is_some()
                 || profile
                     .controls
                     .values()
                     .chain(profile.extended.values())
                     .any(|decl| matches!(decl.role, Role::Knob(_)))
-        }) {
+        })
+    }
+
+    pub fn show_knob_mode(&mut self, ui: &mut eframe::egui::Ui) {
+        if !self.has_knobs() {
             return;
         }
         eframe::egui::ComboBox::from_id_salt("controller-profile-knob-mode")

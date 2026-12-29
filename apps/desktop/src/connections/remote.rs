@@ -43,7 +43,6 @@ enum Intent {
 #[derive(Default)]
 pub(crate) struct RemotePanel {
     hub: RemoteHub,
-    pub(crate) controller_focus: Option<ndms_remote::ControllerFocus>,
     pairing_qr: Option<qrcode::QrCode>,
     capabilities: HostCapabilities,
     error: Option<String>,
@@ -326,11 +325,12 @@ impl RemotePanel {
         playback: &Playback,
         settings: &crate::settings::Settings,
         ctx: &egui::Context,
+        controller_focus: Option<ndms_remote::ControllerFocus>,
         session_view: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         self.hub
-            .set_controller_focus(session.stamp(), self.controller_focus.take());
+            .set_controller_focus(session.stamp(), controller_focus);
         let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
         self.presentation

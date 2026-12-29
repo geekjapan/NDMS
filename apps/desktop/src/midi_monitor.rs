@@ -30,6 +30,8 @@ mod profiles;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod rack_learn;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod remote_focus;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
