@@ -25,6 +25,98 @@ fn bare() -> Harness {
     ui
 }
 
+#[test]
+fn lane_seams_resize_tracks_and_returns_without_stealing_a_clip_drag() {
+    let mut ui = bare();
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][1] = json!({"type":2,"name":"Room","returnIndex":0});
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let initial = ui.frame(vec![]);
+    let start = lane(&initial, "Lead").center_bottom() + vec2(0., 2.);
+    let hovered = ui.frame(vec![Event::PointerMoved(start)]);
+    assert_eq!(
+        hovered.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeVertical
+    );
+    drag(&mut ui, start, start - vec2(0., 42.), Modifiers::ALT);
+    let small = ui.frame(vec![]);
+    assert_eq!(lane(&small, "Lead").height(), 30.);
+    assert_eq!(lane(&small, "Other").height(), 30.);
+    assert_eq!(lane(&small, "Room").height(), 72.);
+    let start = lane(&small, "Room").center_bottom() - vec2(0., 1.);
+    drag(&mut ui, start, start + vec2(0., 56.), Modifiers::ALT);
+    let grown = ui.frame(vec![]);
+    assert_eq!(lane(&grown, "Room").height(), 128.);
+    assert_eq!(lane(&grown, "Other").height(), 30.);
+    assert!(!ui.workspace().session.can_undo());
+
+    let from = widget(&grown, "Phrase").center();
+    let edge = pos2(from.x, lane(&grown, "Lead").bottom());
+    press(&mut ui, from, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(edge)]);
+    let to = pos2(from.x, lane(&grown, "Other").center().y);
+    ui.frame(vec![Event::PointerMoved(to)]);
+    release(&mut ui, to, Modifiers::NONE);
+    let moved = ui.frame(vec![]);
+    assert_eq!(lane(&moved, "Lead").height(), 30.);
+    assert!(lane(&moved, "Other").contains(widget(&moved, "Phrase").center()));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let restored = ui.frame(vec![]);
+    assert!(lane(&restored, "Lead").contains(widget(&restored, "Phrase").center()));
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn lane_seams_win_over_automation_and_time_mapping_and_persist_without_edits() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        let mut ui = bare();
+        ui.app.settings.current.dock_placement.track_headers = side;
+        let doc = ui.workspace().session.document();
+        let mut manifest = doc.manifest().clone();
+        manifest["master"] = json!({"automation":[{"target":6,"points":[{"beat":0,"value":120}]}]});
+        let mut ws = Workspace::new(doc.with_manifest(manifest).unwrap(), &ui.ctx, false);
+        ws.arrangement.set_automation_mode(true);
+        ws.arrangement.pixels_per_beat = 48.;
+        ui.app.workspace = Some(ws);
+        let stamp = ui.workspace().session.stamp();
+        let initial = ui.frame(vec![]);
+        let tempo = |frame: &FullOutput| widget(frame, "Master tempo automation lane");
+        let lane = |frame: &FullOutput| widget(frame, "Lead automation · Volume");
+        let edge = lane(&initial).center_bottom() - vec2(0., 2.);
+        drag(&mut ui, edge, edge + vec2(0., 56.), Modifiers::SHIFT);
+        let resized = ui.frame(vec![]);
+        assert_eq!(lane(&resized).height(), 128.);
+        let edge = tempo(&resized).left_bottom() + vec2(192., -2.);
+        drag(&mut ui, edge, edge + vec2(45., -42.), Modifiers::CTRL);
+        let small = ui.frame(vec![]);
+        assert_eq!(tempo(&small).height(), 30.);
+        assert_eq!(tempo(&small).bottom(), tempo(&initial).bottom());
+        drag(&mut ui, edge, edge + vec2(0., 98.), Modifiers::NONE);
+        assert_eq!(tempo(&ui.frame(vec![])).height(), 128.);
+        click(&mut ui, edge, Modifiers::NONE);
+        click(&mut ui, edge, Modifiers::NONE);
+        assert_eq!(tempo(&ui.frame(vec![])).height(), 30.);
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+        assert!(!ui.workspace().session.can_undo());
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Lanes.nota");
+        assert!(ui.app.save_to(&ui.ctx, &bundle, false));
+        ui.app.workspace = Some(Workspace::new(
+            ProjectDocument::open(&bundle).unwrap(),
+            &ui.ctx,
+            false,
+        ));
+        let reopened = ui.frame(vec![]);
+        assert_eq!(tempo(&reopened).height(), 30.);
+        assert_eq!(lane(&reopened).height(), 128.);
+    }
+}
+
 fn press(ui: &mut Harness, at: Pos2, modifiers: Modifiers) {
     ui.frame_with_modifiers(
         vec![

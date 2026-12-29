@@ -1454,7 +1454,7 @@ impl Arrangement {
                     );
                     ui.scroll_to_rect(row, None);
                 }
-                for index in range {
+                for index in range.clone() {
                     let manifest_row = outline.rows[index];
                     let track = &song.tracks[manifest_row];
                     let (row, _) = ui.allocate_exact_size(
@@ -1490,7 +1490,6 @@ impl Arrangement {
                         processing_tracks.contains(&track.id),
                         &mut result,
                     );
-                    self.row_resize_handle(ui, header, track, song, &outline, top);
                     if device_drop::timeline_drop(
                         ui,
                         row,
@@ -1774,6 +1773,17 @@ impl Arrangement {
                         }
                     }
                 }
+                // Register seams after both adjacent lanes so a press on either side resizes.
+                for index in range.start.saturating_sub(1)..range.end {
+                    let track = &song.tracks[outline.rows[index]];
+                    let y = top + rows.top(index);
+                    let (header, mut lane) = columns.split(Rect::from_x_y_ranges(
+                        ui.max_rect().x_range(),
+                        y..=y + rows.clip_height(index),
+                    ));
+                    lane.max.y = top + rows.top(index + 1);
+                    self.row_resize_handles(ui, (header, lane), track, song, &outline, top);
+                }
                 if let Some(drag) = self.drag.filter(|drag| drag.moving()) {
                     self.move_drag(
                         ui,
@@ -1993,7 +2003,7 @@ impl Arrangement {
         if device_drop::drop_on(ui, footer, session, device_drop::Target::Master, None, None) {
             device_drop::highlight(ui, footer_header, None);
         }
-        self.sizing.master_handle(ui, footer_header);
+        self.sizing.master_handles(ui, footer_header, footer_canvas);
         tempo_mapping.paint(
             ui,
             Rect::from_min_max(ruler_canvas.min, footer_canvas.max),
