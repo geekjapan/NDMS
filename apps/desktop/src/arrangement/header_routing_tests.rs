@@ -345,6 +345,35 @@ fn f1006_group_keys_stay_apart_in_pinned_order_at_every_header_size() {
     }
 }
 
+/// Nota draws the mark as lines (ArrangementView.cs:2313, Controls/Glyph.cs:248-256), so it shows
+/// whatever fonts the machine has.
+#[test]
+fn f1006_group_fold_mark_is_a_drawn_chevron_that_turns() {
+    fn chevron(frame: &FullOutput, label: &str) -> [egui::Vec2; 2] {
+        let key = bounds(control(frame, label).1);
+        let marks: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if !path.closed && path.points.len() == 3 => {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .filter(|points| points.iter().all(|&point| key.contains(point)))
+            .collect();
+        assert_eq!(marks.len(), 1, "one mark in {label:?}");
+        [marks[0][1] - marks[0][0], marks[0][2] - marks[0][1]]
+    }
+
+    let mut ui = keyed_group(TrackHeadersSide::Left, false);
+    let [a, b] = chevron(&ui.frame(vec![]), "Collapse Bus in Arrangement");
+    assert!(a.x > 0. && a.y > 0. && b.x > 0. && b.y < 0., "points down");
+    activate(&mut ui, "Collapse Bus in Arrangement");
+    let [a, b] = chevron(&ui.frame(vec![]), "Expand Bus in Arrangement");
+    assert!(a.x > 0. && a.y > 0. && b.x < 0. && b.y > 0., "points right");
+}
+
 #[test]
 fn f1006_header_text_never_runs_over_the_automation_key() {
     for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
