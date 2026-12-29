@@ -1049,6 +1049,7 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
 fn session_only_can_suppress_arrangement_before_first_slot_is_recorded() {
     let mut renderer = Renderer::prepare(&reference(), RATE).unwrap();
     assert!(renderer.arrangement_active());
+    assert!(renderer.session_available());
     renderer.set_session_only();
     assert!(!renderer.arrangement_active());
     let mut audio = [[0.0; 2]; 1024];
