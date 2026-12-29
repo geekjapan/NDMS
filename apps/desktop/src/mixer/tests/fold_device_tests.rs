@@ -707,3 +707,52 @@ fn f0383_keyboard_and_header_clicks_only_toggle_the_focused_group() {
     assert_eq!(dock.session().stamp(), stamp);
     assert!(!dock.session().can_undo());
 }
+
+#[test]
+fn f0383_send_drag_is_relative_live_and_fine_without_an_undo_step() {
+    for compact in [false, true] {
+        let mut dock = Dock::new(scattered(), vec2(1720., 1080.));
+        let frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+        }
+        let frame = dock.frame(vec![]);
+        let name = "Dry send B to Echo";
+        let start = point(&frame, name);
+        let stamp = dock.session().stamp();
+        pointer_click(&mut dock, start);
+        assert_eq!(
+            dock.session().stamp(),
+            stamp,
+            "a click alone does not set a send"
+        );
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let level = |dock: &Dock| {
+            dock.session().document().manifest()["tracks"][3]["sends"][1]
+                .as_f64()
+                .unwrap_or(0.)
+        };
+        dock.frame(vec![pointer(start, true)]);
+        let raised = start - vec2(0., 35.);
+        dock.frame(vec![egui::Event::PointerMoved(raised)]);
+        assert!((level(&dock) - 0.25).abs() < 1e-6);
+        let next = raised - vec2(0., 35.);
+        dock.frame_with_modifiers(
+            vec![egui::Event::PointerMoved(next)],
+            egui::Modifiers::SHIFT,
+        );
+        assert!((level(&dock) - 0.275).abs() < 1e-6);
+        dock.frame(vec![pointer(next, false)]);
+        assert!((level(&dock) - 0.275).abs() < 1e-6);
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][3]["sends"][0],
+            0.
+        );
+        assert!(!dock.session().can_undo());
+    }
+}

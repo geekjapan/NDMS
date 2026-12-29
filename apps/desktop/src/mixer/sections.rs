@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Adapted from Nota StripSection.cs and MixerView.cs at ea4778c2.
+// Adapted from Nota StripSection.cs, MixerView.cs and Controls/ValueDrag.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
@@ -147,24 +147,11 @@ pub(super) fn send_bars(
                     .hline(rect.x_range(), rect.center().y, Stroke::new(2., LINE));
                 continue;
             };
-            let key = ui.id().with(("send-bar", target.id));
-            let preview = track_faders::take_preview(ui, key, stamp);
             let gain = routing["sends"][bus].as_f64().unwrap_or(0.);
-            let start = preview.map_or(gain, |drag| drag.start);
-            let mut value = preview.map_or(gain, |drag| drag.value);
             let name = format!("{} send {letter} to {}", track.title, target.title);
-            let rail = ui.add(
-                egui::Slider::new(&mut value, 0.0..=1.0)
-                    .clamping(egui::SliderClamping::Edits)
-                    .trailing_fill(true)
-                    .show_value(false),
-            );
-            rail.widget_info(|| egui::WidgetInfo::slider(rail.enabled(), value, &name));
-            let rail =
-                project_focus(ui, rail).on_hover_text(format!("{name} · {:.0}%", value * 100.));
-            if let Some(value) =
-                track_faders::edited(ui, key, stamp, start, preview, &rail, value, false, false)
-            {
+            let key = ("send-bar", stamp.generation, bus, target.id);
+            let value = ui.push_id(key, |ui| send_bar(ui, &name, gain)).inner;
+            if value != gain && value.is_finite() {
                 input.commands.push(Command::SetSend {
                     track: track.id,
                     bus: bus as u8,
@@ -173,4 +160,42 @@ pub(super) fn send_bars(
             }
         }
     });
+}
+
+// Keep the slider's keyboard and accessibility support. Pointer edits are relative,
+// so pressing the middle of a quiet send must not raise its level.
+fn send_bar(ui: &mut Ui, name: &str, gain: f64) -> f64 {
+    let (pointer, fine, cancel) = ui.input(|i| {
+        (
+            i.pointer.primary_down() || i.pointer.primary_released(),
+            i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl,
+            !i.focused || i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let mut value = gain;
+    let rail = ui.add(
+        egui::Slider::from_get_set(0.0..=1.0, |edit| {
+            if !pointer && let Some(edit) = edit {
+                value = edit;
+            }
+            value
+        })
+        .clamping(egui::SliderClamping::Edits)
+        .trailing_fill(true)
+        .show_value(false),
+    );
+    if rail.dragged_by(egui::PointerButton::Primary) {
+        let delta = if rail.drag_started() {
+            rail.total_drag_delta().unwrap_or_default()
+        } else {
+            rail.drag_delta()
+        };
+        let step = delta.x / rail.rect.width().max(1.) - delta.y / 140.;
+        if step != 0. {
+            value = (gain + f64::from(step) / if fine { 10. } else { 1. }).clamp(0., 1.);
+        }
+    }
+    rail.widget_info(|| egui::WidgetInfo::slider(rail.enabled(), value, name));
+    project_focus(ui, rail).on_hover_text(format!("{name} · {:.0}%", value * 100.));
+    if cancel { gain } else { value }
 }
