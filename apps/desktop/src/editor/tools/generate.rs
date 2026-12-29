@@ -581,6 +581,7 @@ impl Generate {
             }
         });
         if apply && let Some(Ok(preview)) = self.preview.take() {
+            selected.clear();
             out.extend(preview.edits);
         }
         changed && self.active()

@@ -345,6 +345,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 .selected_notes
                 .extend(&roll.session.note_ids(clip).unwrap()[..3]);
         }
+        let selected = roll.editor.selected_notes.clone();
         roll.generate(tool, transform);
         assert!(roll.control("More…").1.is_empty());
         match tool {
@@ -484,6 +485,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 "{tool}: Add would duplicate existing notes"
             );
         } else {
+            assert!(roll.editor.selected_notes.is_empty());
             roll.apply(&commands);
             assert_eq!(roll.session.document().manifest(), &add, "{tool}: Add");
             roll.undo();
@@ -492,6 +494,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 &before,
                 "{tool}: undo Add"
             );
+            roll.editor.selected_notes = selected.clone();
         }
 
         assert!(roll.control("More…").1.is_empty());
@@ -500,10 +503,12 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
         let (_, commands) = roll.control("Apply");
+        assert!(roll.editor.selected_notes.is_empty());
         roll.apply(&commands);
         assert_eq!(roll.session.document().manifest(), &replace, "{tool}");
         roll.undo();
         assert_eq!(roll.session.document().manifest(), &before, "{tool}");
+        roll.editor.selected_notes = selected;
 
         assert!(roll.control("More…").1.is_empty());
         assert!(roll.control("New seed").1.is_empty());

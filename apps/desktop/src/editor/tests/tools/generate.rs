@@ -313,3 +313,25 @@ fn palette_randomize_resets_an_out_of_range_seed_before_the_first_preview() {
     assert_eq!(preview(&roll), first);
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn applying_a_selection_uses_the_whole_clip_for_the_next_preview() {
+    let mut roll = Roll::new();
+    let id = roll.ids(0)[0];
+    roll.editor.selected_notes.insert(id);
+    roll.generate("Span", true);
+    close(&preview(&roll)[0]["length"], 3.5);
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    assert!(roll.editor.selected_notes.is_empty());
+    assert!(roll.control("Apply").1.is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert!(roll.control("More…").1.is_empty());
+    assert!(roll.control("New seed").1.is_empty());
+    close(&preview(&roll)[0]["length"], 0.25);
+    assert!(roll.control("Cancel").1.is_empty());
+    close(&roll.notes(0)[0]["length"], 3.5);
+    roll.undo();
+    close(&roll.notes(0)[0]["length"], 1.0);
+    assert!(!roll.session.can_undo());
+}
