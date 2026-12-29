@@ -465,3 +465,94 @@ fn pentad_wave_switches_sum_and_a_mixer_drag_commits_once() {
     dock.session.undo(dock.session.stamp()).unwrap();
     assert_eq!(values(&dock.session), before);
 }
+
+#[test]
+fn pentad_wide_card_bends_live_audio_then_returns_to_center_without_a_project_edit() {
+    use crate::devices_editor::VoltBendPreview;
+    use ndms_realtime::GraphStamp;
+    let mut dock = Dock::new();
+    let stamp = dock.session.stamp();
+    let graph = GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let renderer = ndms_engine::Renderer::prepare(dock.session.document(), 48000).unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
+    control.play();
+    let mut preview = VoltBendPreview::default();
+    let track = dock.session.track_id(0);
+    let mut draw = |events| {
+        let mut edits = Vec::new();
+        let out = dock.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(780., 900.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let limit = ui.max_rect().right();
+                    dock.editor.show(ui, &dock.session, track, &mut edits);
+                    assert!(ui.min_rect().right() <= limit + 1.);
+                });
+                preview.update(ctx, Some(&mut control), Some(&dock.session), true);
+            },
+        );
+        assert!(edits.is_empty());
+        audio.process(&mut [[0.; 2]; 128]);
+        (out.shapes, control.delivered_controller(0, 128))
+    };
+    let (open, _) = draw(vec![]);
+    let pitch = editor::text_position(&open, "Pitch");
+    let mid = editor::text_position(&open, "Oscillators");
+    let right = editor::text_position(&open, "Mixer");
+    assert!(pitch.x < mid.x && mid.x < right.x && (right.y - mid.y).abs() < 1.);
+    let up = egui::pos2(pitch.x - 5., pitch.y - 56.);
+    let (_, sent) = draw(vec![Event::PointerMoved(up), button(up, true)]);
+    assert!(sent.is_some_and(|v| v > 0.5), "{sent:?}");
+    let (_, sent) = draw(vec![button(up, false)]);
+    assert_eq!(sent, Some(0.));
+    assert_eq!(dock.session.stamp(), stamp);
+}
+
+#[test]
+fn pentad_filter_drag_is_a_single_history_item() {
+    let mut dock = Dock::new();
+    dock.press("Filter");
+    let plot = dock
+        .frame(vec![])
+        .0
+        .shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            egui::Shape::Rect(r)
+                if r.fill == crate::theme::WELL && (r.rect.height() - 104.).abs() < 0.1 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let before = values(&dock.session);
+    let start = plot.center();
+    let end = plot.lerp_inside(egui::vec2(0.72, 0.33));
+    assert!(
+        dock.frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(dock.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    let edits = dock.frame(vec![button(end, false)]).1;
+    assert_eq!(edits.len(), 2);
+    dock.session.apply(dock.session.stamp(), &edits).unwrap();
+    let edited = values(&dock.session);
+    assert!((edited[index("cutoff")] - 0.72).abs() < 1e-4);
+    assert!((edited[index("reso")] - 0.67).abs() < 1e-4);
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(values(&dock.session), before);
+    dock.session.redo(dock.session.stamp()).unwrap();
+    assert_eq!(values(&dock.session), edited);
+}
