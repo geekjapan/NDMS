@@ -582,6 +582,9 @@ impl RemotePanel {
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
                     );
+                    if ui.add(theme::quiet_button("Copy link")).on_hover_text("Copy the client address without a pairing code").clicked() {
+                        ui.ctx().copy_text(format!("http://{address}/"));
+                    }
                     if ui.add(theme::quiet_button("Stop Remote")).clicked() {
                         action = Some(Intent::Stop);
                     }
@@ -1240,6 +1243,54 @@ mod tests {
         );
         assert_eq!(session.stamp(), stamp);
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_err());
+    }
+
+    #[test]
+    fn f0772_copy_link_requires_a_click_and_omits_pairing_code() {
+        use egui::accesskit::{Action, ActionRequest};
+        let ctx = egui::Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut panel = RemotePanel::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        panel.handle(Intent::StartLoopback(0)).unwrap();
+        panel.handle(Intent::NewCode).unwrap();
+        let url = format!("http://{}/", panel.hub.address().unwrap());
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(panel.show(ui, Some(&session)).is_none());
+                    });
+                },
+            )
+            .platform_output
+        };
+        let initial = frame(vec![]);
+        assert!(initial.commands.is_empty());
+        let tree = initial.accesskit_update.unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label().or_else(|| node.value()) == Some("Copy link")
+                    && node.supports_action(Action::Click)
+            })
+            .unwrap();
+        let click = egui::Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::Click,
+            data: None,
+        });
+        assert!(
+            matches!(&*frame(vec![click]).commands,[egui::OutputCommand::CopyText(text)] if *text==url)
+        );
+        assert!(panel.hub.active_pairing_code().is_some());
+        panel.stop();
     }
 
     #[test]
