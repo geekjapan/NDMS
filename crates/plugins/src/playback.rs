@@ -144,6 +144,7 @@ pub struct PluginEffect {
     id: PluginId,
     sample_rate: u32,
     max_callback_frames: u32,
+    worker: thread::Thread,
     dry: Option<(u64, AudioBlock)>,
     underruns: u64,
     late_blocks: u64,
@@ -212,37 +213,41 @@ impl PluginEffect {
 
     /// Takes the delayed wet tile, if ready, for callers with a separately aligned dry path.
     pub fn take_previous_wet(&mut self) -> Option<AudioBlock> {
+        self.take_previous_wet_until(Instant::now())
+    }
+
+    /// Poll only the reply queue. The renderer shares one deadline across the graph.
+    pub fn take_previous_wet_until(&mut self, deadline: Instant) -> Option<AudioBlock> {
         let revision = self.status.revision.load(Ordering::Acquire);
         let continuity = self.status.continuity.load(Ordering::Relaxed);
         let expected = self.sequence.wrapping_sub(1);
-        let mut wet = None;
-        // Observe at most the queue length at entry even if the worker is adding replies.
-        for _ in 0..self.output.slots() {
-            let Ok(&block) = self.output.peek() else {
-                break;
+        let pending = revision != 0 && self.dry.as_ref().is_some_and(|(sent, _)| *sent == revision);
+        loop {
+            let Ok(block) = self.output.pop() else {
+                if !pending
+                    || Instant::now() >= deadline
+                    || self.status.revision.load(Ordering::Acquire) != revision
+                {
+                    break;
+                }
+                std::hint::spin_loop();
+                continue;
             };
-            if revision == 0 || block.revision != revision || block.continuity != continuity {
-                let _ = self.output.pop();
+            if block.revision != revision || block.continuity != continuity {
                 continue;
             }
-            let age = expected.wrapping_sub(block.sequence);
-            if age > u64::MAX / 2 {
-                break;
-            }
-            let _ = self.output.pop();
-            if age == 0 {
-                wet = Some(block.audio);
-                break;
+            // This endpoint is the sole producer of requests. No future tile can
+            // have been submitted while the previous reply is being collected.
+            if block.sequence == expected {
+                return (pending && self.status.revision.load(Ordering::Acquire) == revision)
+                    .then_some(block.audio);
             }
             self.late_blocks = self.late_blocks.saturating_add(1);
         }
-        if revision != 0
-            && self.dry.as_ref().is_some_and(|(sent, _)| *sent == revision)
-            && wet.is_none()
-        {
+        if pending {
             self.underruns = self.underruns.saturating_add(1);
         }
-        wet
+        None
     }
 
     /// Call after collecting the tile's 64 input frames.
@@ -289,10 +294,15 @@ impl PluginEffect {
                 packet.midi[..midi.len()].copy_from_slice(midi);
                 self.input.push(packet).is_ok()
             };
-        if !queued && revision != 0 && (!midi.is_empty() || !parameters.is_empty()) {
-            self.status.continuity.fetch_add(1, Ordering::Release);
+        if queued {
+            self.worker.unpark();
+        } else if revision != 0 {
+            self.underruns = self.underruns.saturating_add(1);
+            if !midi.is_empty() || !parameters.is_empty() {
+                self.status.continuity.fetch_add(1, Ordering::Release);
+            }
         }
-        self.dry = Some((revision, *input));
+        self.dry = Some((if queued { revision } else { 0 }, *input));
         self.sequence = self.sequence.wrapping_add(1);
         queued
     }
@@ -460,6 +470,7 @@ fn start_worker(
         id,
         sample_rate,
         max_callback_frames: max_callback_frames as u32,
+        worker: worker.thread().clone(),
         dry: None,
         underruns: 0,
         late_blocks: 0,
@@ -637,6 +648,7 @@ mod tests {
             id: PluginId::AppleLowPass,
             sample_rate: 48_000,
             max_callback_frames: 64,
+            worker: thread::current(),
             dry: None,
             underruns: 0,
             late_blocks: 0,
@@ -701,6 +713,7 @@ mod tests {
             id: PluginId::AppleLowPass,
             sample_rate: 48_000,
             max_callback_frames: 512,
+            worker: thread::current(),
             dry: None,
             underruns: 0,
             late_blocks: 0,

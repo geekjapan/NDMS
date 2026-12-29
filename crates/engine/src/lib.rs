@@ -813,6 +813,13 @@ impl Renderer {
         preview_position: Option<u64>,
         (mut monitor, offline): (Option<&mut MonitorSource<'_>>, bool),
     ) {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if !offline && let Some(clock) = &self.hosted_clock {
+            clock.begin_span(output.len());
+        }
         let preview = preview_position.is_some();
         if !preview {
             self.preview_frame = None;

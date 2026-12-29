@@ -4,6 +4,7 @@ use std::collections::{HashMap, TryReserveError, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 mod automation;
+mod budget;
 mod midi;
 mod rack;
 pub use ndms_racks::HostedTelemetry;
@@ -530,6 +531,7 @@ pub(crate) struct HostedClock {
     meter: ndms_transport::MeterMap,
     rate: f64,
     loop_region: Option<ndms_plugins::PluginLoop>,
+    budget: budget::WorkerBudget,
     stopped_at: std::sync::atomic::AtomicU64,
     sample_phase: std::sync::atomic::AtomicU64,
 }
@@ -550,6 +552,7 @@ impl HostedClock {
             meter: ndms_transport::MeterMap::from_manifest(manifest)?,
             rate,
             loop_region,
+            budget: budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
         })
@@ -983,7 +986,7 @@ impl HostedProcessor {
                 self.transport = Some(self.clock.snapshot(absolute));
                 self.append_mapped_parameters();
                 self.wet = match &mut self.host {
-                    Host::Realtime(host) => host.endpoint.take_previous_wet(),
+                    Host::Realtime(host) => self.clock.take_wet(&mut host.endpoint),
                     Host::Offline(host) => host.output.take(),
                     Host::Trace(_) | Host::Pending(_) => None,
                 };
