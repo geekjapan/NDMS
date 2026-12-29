@@ -140,8 +140,53 @@ impl From<native::TwinPattern> for TwinPattern {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TwinSequenceEdit {
+    Length(u8),
+    Rest(u8),
+    AddNote { step: u8, pitch: u8 },
+    RemoveNote { step: u8, pitch: u8 },
+    Velocity { step: u8, velocity: u8 },
+    Gate { step: u8, gate: u8 },
+}
+
+impl TwinSequenceEdit {
+    fn apply(&self, program: &mut TwinProgram, pattern: u8) -> Result<(), SessionError> {
+        // TwinSeq actions encode note and step in the low and high bytes.
+        let note = |step: u8, pitch: u8| i32::from(step) << 8 | i32::from(pitch);
+        let (action, arg, value) = match *self {
+            Self::Length(n @ 1..=64) => (1, i32::from(n), 0.0),
+            Self::Rest(step @ 0..64) => (2, i32::from(step), 0.0),
+            Self::AddNote {
+                step: step @ 0..64,
+                pitch: pitch @ 0..128,
+            } => (3, note(step, pitch), 0.0),
+            Self::RemoveNote {
+                step: step @ 0..64,
+                pitch: pitch @ 0..128,
+            } => (4, note(step, pitch), 0.0),
+            Self::Velocity {
+                step: step @ 0..64,
+                velocity: velocity @ 1..=127,
+            } => (5, i32::from(step), f32::from(velocity) / 127.0),
+            Self::Gate {
+                step: step @ 0..64,
+                gate: gate @ 1..=101,
+            } => (6, i32::from(step), f32::from(gate) / 100.0),
+            _ => return Err(SessionError::InvalidEdit("invalid Twin sequence edit")),
+        };
+        program.edit_pattern_action(usize::from(pattern), action, arg, value)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TwinEdit {
+    Sequence {
+        pattern: u8,
+        change: TwinSequenceEdit,
+    },
     ReplacePattern {
         pattern: u8,
         steps: Vec<TwinStep>,
@@ -313,6 +358,7 @@ pub(crate) fn apply(
     let index = candidate.track_index(track)?;
     let mut program = read_program(&candidate.document, &candidate.manifest["tracks"][index])?;
     match edit {
+        TwinEdit::Sequence { pattern, change } => change.apply(&mut program, *pattern)?,
         TwinEdit::ReplacePattern {
             pattern,
             steps,

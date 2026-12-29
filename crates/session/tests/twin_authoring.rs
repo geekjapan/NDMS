@@ -758,3 +758,87 @@ fn twin_recording_keeps_named_lanes_pattern_bytes_and_held_audio_across_undo_and
     assert_eq!(state(&reopened), edited);
     assert_eq!(render(reopened.document()), pcm);
 }
+
+#[test]
+fn sequence_edits_retain_hidden_steps_extensions_and_only_touch_the_requested_fields() {
+    let mut bytes = ndms_instruments::twin_authoring::TwinProgram::read(None)
+        .unwrap()
+        .capture_state()
+        .unwrap();
+    bytes.extend(b"keep");
+    let (mut session, track) = new(&bytes);
+    let edit = |change| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence { pattern: 7, change },
+    };
+    use TwinSequenceEdit::*;
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(Length(64)),
+                edit(AddNote { step: 63, pitch: 0 }),
+                edit(AddNote {
+                    step: 63,
+                    pitch: 127,
+                }),
+                edit(Velocity {
+                    step: 63,
+                    velocity: 83,
+                }),
+                edit(Gate {
+                    step: 63,
+                    gate: 101,
+                }),
+            ],
+        )
+        .unwrap();
+    let full = state(&session);
+    assert!(full.ends_with(b"keep"));
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[0, 127], 83, 101)
+    );
+    session.apply(session.stamp(), &[edit(Length(4))]).unwrap();
+    assert_eq!(session.twin_pattern(track, 7).unwrap().steps.len(), 4);
+    let stamp = session.stamp();
+    for change in [
+        Length(0),
+        Length(65),
+        Gate { step: 0, gate: 102 },
+        Velocity {
+            step: 0,
+            velocity: 0,
+        },
+        AddNote {
+            step: 0,
+            pitch: 128,
+        },
+        Rest(64),
+    ] {
+        assert!(session.apply(stamp, &[edit(change)]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+    session.apply(stamp, &[edit(Length(64))]).unwrap();
+    assert_eq!(state(&session), full);
+    session
+        .apply(session.stamp(), &[edit(RemoveNote { step: 63, pitch: 0 })])
+        .unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[127], 83, 101)
+    );
+    session.apply(session.stamp(), &[edit(Rest(63))]).unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[], 83, 101)
+    );
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(state(&session), full);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[127], 83, 101)
+    );
+}
