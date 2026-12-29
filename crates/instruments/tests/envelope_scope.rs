@@ -162,6 +162,64 @@ fn legato_keeps_the_envelope_and_monolith_release_follows_its_decay_switch() {
 }
 
 #[test]
+fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
+    let key = note(1, 57, true);
+    let bend = MidiEvent {
+        kind: MidiEventKind::PitchBend { value: 4096 },
+        ..key
+    };
+    let mut audio = [[0.0; 2]; 1024];
+    let mut expected = [[0.0; 2]; 1024];
+    for kind in [6, 7] {
+        let patch = |bend| instrument(kind, &[("bend", bend), ("bendrange", 1.0)]);
+        let mut live = patch(0.375);
+        let wheel = live.enable_pitch_wheel().unwrap();
+        assert!(wheel == live.enable_pitch_wheel().unwrap());
+        for (raw, position) in [
+            (0, 0.0),
+            (8192, 0.5),
+            (12288, 0.75),
+            (u16::MAX, 16383.0 / 16384.0),
+        ] {
+            live.reset();
+            wheel.set(raw);
+            allocation::assert_no_heap(|| live.process(&mut audio, &[key]));
+            patch(position).process(&mut expected, &[key]);
+            assert_eq!(audio, expected, "kind {kind} raw {raw}");
+            patch(0.375).process(&mut expected, &[key]);
+            assert_ne!(audio, expected);
+        }
+        live.reset();
+        allocation::assert_no_heap(|| live.process(&mut [], &[bend]));
+        wheel.release();
+        allocation::assert_no_heap(|| live.process(&mut audio, &[key]));
+        patch(0.375).process(&mut expected, &[bend, key]);
+        assert_eq!(audio, expected);
+        patch(0.375).process(&mut expected, &[key]);
+        assert_ne!(audio, expected);
+    }
+}
+
+#[test]
+fn old_local_wheel_cannot_retune_voices_moved_to_a_new_graph() {
+    let key = note(1, 57, true);
+    let mut audio = [[0.0; 2]; 1024];
+    let mut expected = [[0.0; 2]; 1024];
+    for kind in [6, 7] {
+        let mut previous = instrument(kind, &[]);
+        let wheel = previous.enable_pitch_wheel().unwrap();
+        wheel.set(4096);
+        previous.process(&mut [], &[]);
+        let mut current = instrument(kind, &[]);
+        current.continue_midi_routing_from(&mut previous);
+        wheel.set(16383);
+        allocation::assert_no_heap(|| current.process(&mut audio, &[key]));
+        instrument(kind, &[]).process(&mut expected, &[key]);
+        assert_eq!(audio, expected);
+    }
+}
+
+#[test]
 fn bass_wheels_match_authored_audio_and_report_live_positions() {
     let mut live = instrument(7, &[("bendrange", 1.0)]);
     let scope = live.observe_synth_scope().unwrap();

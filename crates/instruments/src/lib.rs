@@ -17,7 +17,9 @@ mod pedals;
 mod pendulum;
 mod pentad;
 mod physical;
+mod pitch_wheel;
 pub use physical::physical_partials;
+pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::render_rhythm_voice;
 mod sampler;
@@ -145,6 +147,10 @@ pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
 }
 
 pub(crate) trait VoiceEngine: Send {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        None
+    }
+
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None
     }
@@ -290,6 +296,7 @@ register_instruments! {
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
     actions: Option<ActionQueue>,
+    pitch_wheel: Option<PitchWheel>,
     pedals: pedals::Pedals,
     scope: Option<ScopeTiming>,
     mosaic_readback: Option<MosaicReadback>,
@@ -321,6 +328,7 @@ impl Instrument {
         Self {
             device,
             actions: None,
+            pitch_wheel: None,
             pedals: Default::default(),
             scope: None,
             mosaic_readback,
@@ -478,6 +486,11 @@ impl Instrument {
         if let Some(actions) = &mut self.actions {
             actions.drain(|action| device.apply_action(action));
         }
+        // Voices can move between graphs. Always use this graph's current
+        // preview, even if the previous graph had a wheel and this one does not.
+        if let Some(preview) = device.pitch_preview() {
+            *preview = self.pitch_wheel.as_ref().and_then(PitchWheel::read);
+        }
         let mut cursor = 0;
         for event in events {
             if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
@@ -610,6 +623,12 @@ impl Instrument {
         if let Some(device) = &mut self.device {
             device.set_transport(beat, samples_per_beat, playing);
         }
+    }
+
+    /// Bind a wheel to this instance before publishing the graph to audio.
+    pub fn enable_pitch_wheel(&mut self) -> Option<PitchWheel> {
+        self.device.as_deref_mut()?.pitch_preview()?;
+        Some(self.pitch_wheel.get_or_insert_with(PitchWheel::new).clone())
     }
 
     /// Attaches an editor action sender before moving the graph to audio.

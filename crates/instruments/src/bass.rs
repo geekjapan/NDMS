@@ -114,6 +114,7 @@ pub(crate) struct Bass {
     held: Held<32>,
     sustain: Sustain,
     bend: f32,
+    pitch_preview: Option<f32>,
     mod_wheel: f32,
     lfo_phase: f64,
     lfo_hold: f32,
@@ -149,6 +150,7 @@ impl Bass {
                 sample_rate,
             ),
             bend: get(Bend),
+            pitch_preview: None,
             mod_wheel: get(ModWheel),
             sample_rate,
             parameters,
@@ -239,6 +241,10 @@ impl Bass {
 }
 
 impl VoiceEngine for Bass {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         let [amp, amp_progress, filter, filter_progress] = self.envelope_trace;
         Some(SynthScope::Bass([
@@ -246,7 +252,7 @@ impl VoiceEngine for Bass {
             amp_progress,
             filter,
             filter_progress,
-            self.bend,
+            self.pitch_preview.unwrap_or(self.bend),
             self.mod_wheel,
         ]))
     }
@@ -363,8 +369,9 @@ impl VoiceEngine for Bass {
         let glide = glide(get(Glide), self.sample_rate);
         let velocity_amp = get(Velocity);
         let velocity_filter = get(VelocityFilter);
+        let position = self.pitch_preview.unwrap_or(self.bend);
         let bend = pitch_ratio(
-            (f64::from(self.bend) - 0.5) * 2.0 * (1.0 + f64::from(get(BendRange)) * 11.0).round(),
+            (f64::from(position) - 0.5) * 2.0 * (1.0 + f64::from(get(BendRange)) * 11.0).round(),
         );
         let pan = (get(Pan) - 0.5) * 2.0;
         let pan = [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)];

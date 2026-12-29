@@ -305,6 +305,7 @@ pub(crate) struct Volt {
     wheel_lfo: f32,
     bend_range: f32,
     bend_ratio: f64,
+    pitch_preview: Option<f32>,
     expression_coeff: f32,
     global: [f32; 3],
     mod_wheel: f32,
@@ -542,6 +543,7 @@ impl Volt {
             wheel_lfo: get(WheelLfo),
             bend_range,
             bend_ratio: pitch_ratio(bipolar(Bend) * f64::from(bend_range)),
+            pitch_preview: None,
             expression_coeff: expression_coeff(sample_rate),
             global: [0.0; 3],
             mod_wheel: get(ModWheel),
@@ -673,6 +675,10 @@ impl Volt {
 }
 
 impl VoiceEngine for Volt {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         Some(SynthScope::EnvelopePair(self.envelope_trace))
     }
@@ -808,6 +814,9 @@ impl VoiceEngine for Volt {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        let bend_ratio = self.pitch_preview.map_or(self.bend_ratio, |value| {
+            pitch_ratio((f64::from(value) * 2.0 - 1.0) * f64::from(self.bend_range))
+        });
         let lfo_steps = self
             .lfos
             .each_ref()
@@ -926,8 +935,7 @@ impl VoiceEngine for Volt {
                     voice.bend_at = voice.expression.bend();
                     voice.bend_ratio = pitch_ratio(voice.bend_at);
                 }
-                let base =
-                    voice.pitch * vibrato * self.bend_ratio * voice.bend_ratio * rate_inverse;
+                let base = voice.pitch * vibrato * bend_ratio * voice.bend_ratio * rate_inverse;
                 let mut ratio = self.oscillators.each_ref().map(|osc| osc.ratio);
                 if self.pitch_mod {
                     let pitch = (destinations[0] * 2.0).exp2();
