@@ -429,11 +429,14 @@ fn pad_grid(
                         chain.map_or_else(|| note.clone(), |index| rack.chains[index].name.clone());
                     let mut button =
                         Button::selectable(selection.pad == Some(key), &label).truncate();
-                    if chain
-                        .and_then(|index| readback?.chain_level(index))
-                        .is_some_and(|level| level > 0.02)
+                    if let Some(index) = chain
+                        && readback
+                            .and_then(|readback| readback.chain_level(index))
+                            .is_some_and(|level| level > 0.02)
                     {
-                        button = button.fill(theme::AMBER_WELL);
+                        // RackCardView.Drum.cs:265,874-875
+                        let hue = theme::color(theme::TRACKS[index % 8]);
+                        button = button.fill(hue.gamma_multiply_u8(0x38));
                     }
                     let response = ui
                         .add_sized([width, 30.0], button)
@@ -680,7 +683,7 @@ fn show_wave(ui: &mut Ui, peaks: &[[f32; 2]], position: Option<f32>) {
         painter.vline(
             rect.left() + position * rect.width(),
             rect.y_range(),
-            egui::Stroke::new(1.0, theme::AMBER),
+            egui::Stroke::new(1.0, theme::role("AccentBright")),
         );
     }
 }
