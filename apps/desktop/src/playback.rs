@@ -1770,17 +1770,21 @@ impl Playback {
         match &notice {
             custom_devices::Notice::Approved { .. } if already_approved => {}
             custom_devices::Notice::Approved { device, .. }
-                if self.playing
-                    && self.output.is_some()
-                    && !self.connecting_output()
-                    && self.lookahead.is_none()
-                    && self.custom_permissions.defer_live_audio(*device) => {}
+                if self.starts_custom_during_playback(*device) => {}
             custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_) => {
                 self.custom_permissions_changed(Some(session));
             }
             _ => {}
         }
         Ok(Some(notice))
+    }
+
+    fn starts_custom_during_playback(&mut self, device: custom_devices::Target) -> bool {
+        self.playing
+            && self.output.is_some()
+            && !self.connecting_output()
+            && self.lookahead.is_none()
+            && self.custom_permissions.defer_live_audio(device)
     }
 
     /// See [`custom_devices::Approvals::cover_own_edit`].

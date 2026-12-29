@@ -601,7 +601,7 @@ fn f2372_an_approved_midi_effect_takes_over_while_the_track_plays() {
     // The arpeggiator before it keeps its held key and its place.
     let mut graph = prepare(waiting, true, &before);
     live_note(&mut graph, true, 1, 60);
-    let mut heard = |graph: &mut Renderer| {
+    let heard = |graph: &mut Renderer| {
         let mut pitches = Vec::new();
         for frame in (0..100).flat_map(|_| sound(graph)) {
             if frame != [0.0; 2] && !pitches.contains(&frame) {

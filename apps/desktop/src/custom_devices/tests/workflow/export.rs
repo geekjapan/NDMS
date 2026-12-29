@@ -148,11 +148,7 @@ fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_draft
         assert!(
             super::text_positions(
                 &validated,
-                if stage == DeviceKind::Midi {
-                    "Draft validated. Save it to the project, then review it for playback."
-                } else {
-                    "Draft validated. Review and apply it now, or save without approval."
-                },
+                "Draft validated. Review and apply it now, or save without approval.",
             )
             .next()
             .is_some()

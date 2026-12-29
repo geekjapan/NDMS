@@ -744,7 +744,7 @@ impl Approvals {
 
     pub(crate) fn defer_live_audio(&mut self, target: Target) -> bool {
         if let Some(grant) = self.active.get_mut(&target.key())
-            && grant.program.kind() == Kind::Audio
+            && matches!(grant.program.kind(), Kind::Audio | Kind::Midi)
             && grant.program.latency_frames() == 0
         {
             grant.deferred_live_audio = true;

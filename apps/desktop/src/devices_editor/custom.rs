@@ -907,6 +907,8 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
         }
         ui.label(if !review.live() {
             "Approval applies the reviewed source and sample slots to this project in one edit."
+        } else if program.kind == Kind::Midi {
+            "Approval saves this draft and switches during playback. Notes of the old version end. New notes use the approved draft."
         } else if program.kind == Kind::Instrument {
             "Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft."
         } else {
@@ -960,11 +962,9 @@ fn edit_source(
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(if kind == Kind::Midi {
-                "Draft validated. Save it to the project, then review it for playback."
-            } else {
-                "Draft validated. Review and apply it now, or save without approval."
-            })),
+            Ok(()) => ui.label(theme::secondary(
+                "Draft validated. Review and apply it now, or save without approval.",
+            )),
             Err(error) => ui.label(RichText::new(error).color(WARNING)),
         };
     }
@@ -988,13 +988,14 @@ fn edit_source(
             }
             // The replacement preview validates the draft against the current
             // parameter slots and samples before offering approval.
-            let review = matches!(kind, Kind::Audio | Kind::Instrument)
-                && ui
-                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
-                    .on_hover_text(
-                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
-                    )
-                    .clicked();
+            let review = ui
+                .add_enabled(!reverted, egui::Button::new("Review and apply…"))
+                .on_hover_text(if kind == Kind::Midi {
+                    "Validate the draft, then review its source before approving it for this project."
+                } else {
+                    "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved."
+                })
+                .clicked();
             (ui.button("Discard draft").clicked(), review)
         })
         .inner;
