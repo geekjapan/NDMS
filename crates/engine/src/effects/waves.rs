@@ -197,6 +197,11 @@ impl Dry {
 }
 
 pub(crate) struct Waves {
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) hosted: Option<Arc<crate::hosted::HostedClock>>,
     lanes: Vec<Lane>,
     dry: Vec<Vec<Dry>>,
     schedule: Schedule,
@@ -272,6 +277,11 @@ impl Waves {
             })
             .collect();
         Some(Self {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            hosted: None,
             lanes,
             dry,
             schedule: Schedule::default(),
@@ -331,12 +341,20 @@ impl Waves {
     }
 
     fn left(&self) -> Duration {
-        worker_time_left(
+        let left = worker_time_left(
             self.period,
             self.schedule.serial_time(self.period),
             self.start.elapsed(),
             self.waited,
-        )
+        );
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(hosted) = &self.hosted {
+            return left.min(hosted.insert_wait_left());
+        }
+        left
     }
 
     // An overdue result can restore its processor but never its PCM. If any
@@ -387,7 +405,15 @@ impl Waves {
             }
             std::hint::spin_loop();
         };
-        self.waited += began.elapsed();
+        let waited = began.elapsed();
+        self.waited += waited;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(hosted) = &self.hosted {
+            hosted.charge_insert_wait(waited);
+        }
         if let Some(job) = result {
             if !job.failed {
                 self.timing.task(job.elapsed);

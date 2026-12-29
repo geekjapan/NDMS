@@ -338,6 +338,15 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     third["armed"] = json!(false);
     third["audioClips"] = tracks[1]["audioClips"].clone();
     tracks.push(third);
+    // Two live detectors use the same device pool as the clip cache. They
+    // must not add a second tile of delay to the independent hosted routes.
+    for key in [0, 2] {
+        tracks.push(json!({
+            "type":0, "armed":true, "mainOutput":-1,
+            "audioClips":[{"sample":"direct.wav"}],
+            "devices":[{"builtinKind":1, "sidechainSource":key}]
+        }));
+    }
     let document = document.with_manifest(manifest).unwrap();
 
     let inserts = [(0, first), (2, second)]
@@ -367,9 +376,10 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
         .collect();
     let mut renderer = Renderer::prepare_with_hosted_inserts(&document, RATE, inserts).unwrap();
     let observer = renderer
-        .enable_device_hybrid(&document, 0, Default::default())
+        .enable_device_workers(&document, 0, Some(Default::default()), Some(2))
         .unwrap()
         .expect("hosted processing can coexist with arrangement clip workers");
+    assert_eq!(observer.insert_capacity(), 1);
     assert_eq!(renderer.main_latency(), 64 + INTRINSIC);
     assert_eq!(
         renderer.hosted_telemetry().minimum_pipeline_frames,
@@ -382,7 +392,7 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     renderer.finish_device_hybrid_callback(64, began);
     let stats = observer.stats(true);
     assert_eq!(stats.anticipative_tracks, 2);
-    assert_eq!(stats.live_tracks, 1);
+    assert_eq!(stats.live_tracks, 3);
     assert!(stats.cache_hits > 0);
 
     let worker_roots = [root.path(), second_root.as_path()];

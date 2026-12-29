@@ -435,6 +435,13 @@ impl Renderer {
             insert_capacity: inserts.len(),
         };
         self.insert_waves = waves;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(waves) = &mut self.insert_waves {
+            waves.hosted = self.hosted_clock.clone();
+        }
         self.hybrid = Some(HybridLease {
             control,
             counters,
