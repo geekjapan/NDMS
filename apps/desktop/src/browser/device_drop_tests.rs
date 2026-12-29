@@ -71,6 +71,267 @@ fn kinds(session: &ProjectSession, track: usize) -> Vec<i64> {
 }
 
 #[test]
+fn f1799_audio_file_drag_selects_the_destination_after_session_commit() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39, "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
+        }),
+        Tab::Files,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("Shot.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 48_000],
+    }
+    .write_wav(&file)
+    .unwrap();
+    app.browser.preferences.roots.push(root);
+    app.browser.library.push(Entry::new(file, String::new()));
+    app.browser.preferences.sample_player.auto = false;
+    app.view = View::Session;
+    let first = session(&app).track_id(0).unwrap();
+    let second = session(&app).track_id(1).unwrap();
+    app.dispatch(Action::SelectTrack(first), &ctx);
+    let before = session(&app).document().manifest().clone();
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let source = text_position(&frame, "Shot.wav").unwrap();
+    let edit = bounds(&frame, "Edit slot on Second in scene 2");
+    let at = edit.left_center() - vec2(18., 0.);
+    drop(&ctx, &mut app, source, at);
+    app.poll_panels(&ctx);
+    assert!(app.browser.importing_audio());
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(first)
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while app.browser.importing_audio() {
+        assert!(std::time::Instant::now() < until);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 1);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(second)
+    );
+    assert_eq!(
+        app.studio.session_selection(session(&app)),
+        Some(SessionSelection::Slot {
+            track: second,
+            scene: 1
+        })
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
+fn f1799_arrangement_rack_drop_adds_a_track_at_the_drop_beat() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39, "tracks":[{"type":1,"name":"Keep rack","instrument":{"kind":3,"chains":[]}}]
+        }),
+        Tab::Instruments,
+    );
+    let frame = search(&ctx, &mut app, "Vol");
+    let before = session(&app).document().manifest().clone();
+    let at = bounds(&frame, "Keep rack arrangement lane").center();
+    drop(&ctx, &mut app, text_position(&frame, "Volt").unwrap(), at);
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    let created = session(&app).track_id(1).unwrap();
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(created)
+    );
+    assert_eq!(after["tracks"][1]["instrument"]["kind"], 6);
+    assert!(
+        after["tracks"][1]["midiClips"][0]["startBeat"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
+fn f1791_project_tempo_filter_includes_rounded_endpoints() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"transport":{"bpm":123},"tracks":[]}),
+        Tab::Files,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for tempo in [115, 116, 130, 131] {
+        let path = root.join(format!("Loop_{tempo}bpm.wav"));
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 4000],
+        }
+        .write_wav(&path)
+        .unwrap();
+    }
+    app.browser.set_pack_roots(&ctx, vec![root]);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !app.browser.scans.is_empty() || app.browser.index.analysing() {
+        app.poll_panels(&ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&frame, "BPM")]);
+    let menu = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&menu, "Project tempo ±5%")]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    for tempo in [115, 116, 130, 131] {
+        assert_eq!(
+            control(
+                &frame,
+                &format!("Loop_{tempo}bpm.wav"),
+                accesskit::Action::Click
+            )
+            .is_some(),
+            matches!(tempo, 116 | 130),
+            "{tempo}"
+        );
+    }
+}
+
+#[test]
+fn f1791_similar_menu_works_while_the_selected_file_is_waiting_for_analysis() {
+    let ctx = context();
+    let mut app = desktop(&ctx, json!({"formatVersion":39,"tracks":[]}), Tab::Files);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    app.browser.preferences.roots.push(root.clone());
+    for name in ["A_hit.wav", "B_hit.wav", "C_loop.wav"] {
+        let path = root.join(name);
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 4000],
+        }
+        .write_wav(&path)
+        .unwrap();
+        app.browser.library.push(Entry::new(path, String::new()));
+    }
+    app.browser.index.reset(vec![root.clone()]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let at = bounds(&frame, "A_hit.wav").center();
+    for pressed in [true, false] {
+        desktop_draw(
+            &ctx,
+            &mut app,
+            pointer(at, egui::PointerButton::Secondary, pressed),
+        );
+    }
+    let menu = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&menu, "Show similar sounds")]);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_panels(&ctx);
+        if !app.browser.index.analysing() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        app.browser.index.similar().unwrap(),
+        [root.join("B_hit.wav")]
+    );
+    assert!(!app.dirty());
+}
+
+#[test]
+fn f1799_drag_onto_hosted_or_custom_instrument_preserves_track_and_undo() {
+    for instrument in [
+        json!({"kind":-1,"pluginId":PluginId::Vst3([16;16]),"bypassed":true}),
+        json!({"kind":20,"name":"Custom fixture"}),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{
+                "type":1,"name":"Keep track","instrument":instrument,"volume":0.4,
+                "devices":[{"builtinKind":0}],"midiClips":[{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}]
+            }]}),
+            Tab::Instruments,
+        );
+        let frame = search(&ctx, &mut app, "Vol");
+        let before = session(&app).document().manifest().clone();
+        let at = bounds(&frame, "Keep track arrangement lane").center();
+        drop(&ctx, &mut app, text_position(&frame, "Volt").unwrap(), at);
+        assert_eq!(session(&app).document().manifest(), &before);
+        let modal = desktop_draw(&ctx, &mut app, vec![]);
+        desktop_draw(&ctx, &mut app, vec![click(&modal, "Replace")]);
+        let after = session(&app).document().manifest().clone();
+        let row = &after["tracks"][0];
+        assert_eq!(row["instrument"]["kind"], 6);
+        for property in ["volume", "devices", "midiClips"] {
+            assert_eq!(row[property], before["tracks"][0][property]);
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1799_master_accepts_a_bypassed_catalog_effect_and_retains_existing_devices() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Track"}],
+        "master":{"devices":[{"builtinKind":0}]}}),
+        Tab::AudioEffects,
+    );
+    let plugin = PluginId::Vst3([77; 16]);
+    app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        id: plugin,
+        name: "Fixture FX".into(),
+        instrument: false,
+        vendor: None,
+        category: None,
+        version: 1,
+    }];
+    let frame = search(&ctx, &mut app, "Fixture");
+    let before = session(&app).document().manifest().clone();
+    let master = text_position(&frame, "Master").unwrap();
+    drop(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Fixture FX").unwrap(),
+        master,
+    );
+    let after = session(&app).document().manifest().clone();
+    let fx = &after["master"]["devices"];
+    assert_eq!(fx[0], before["master"]["devices"][0]);
+    assert_eq!(fx[1]["pluginId"], plugin.to_string());
+    assert_eq!(fx[1]["bypassed"], true);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
 fn f1799_card_boundaries_insert_and_center_requires_confirmation_to_replace() {
     let ctx = context();
     let mut app = desktop(

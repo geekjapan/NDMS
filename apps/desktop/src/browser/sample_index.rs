@@ -690,6 +690,36 @@ mod tests {
     }
 
     #[test]
+    fn f1791_installed_pack_precedes_older_files_during_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let pack = root.join("Downloaded/Zed");
+        fs::create_dir_all(&pack).unwrap();
+        let first = pack.join("hit.wav");
+        let other = root.join("A.wav");
+        write(&first, 4096, 0.05);
+        write(&other, 4096, 0.03);
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.requests.push(super::super::Request::Refresh);
+        browser.refresh_sample_packs(&ctx, [pack].into());
+        browser.library = vec![
+            Entry::new(other, String::new()),
+            Entry::new(first.clone(), String::new()),
+        ];
+        browser.index.reset(vec![root]);
+        browser.index.pump(&ctx, &browser.library, None);
+        let worker = browser.index.worker.as_ref().unwrap();
+        let Update::File(path, Some(_)) =
+            worker.receive.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected analysed file")
+        };
+        assert_eq!(path, first);
+    }
+
+    #[test]
     fn f1791_registered_folders_bound_one_shots_on_scan_and_cache_reload() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

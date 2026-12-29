@@ -777,6 +777,36 @@ mod tests {
     }
 
     #[test]
+    fn f1769_six_minute_pcm_keeps_the_tail_and_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().canonicalize().unwrap().join("long.wav");
+        let frames = 360 * 48_000;
+        let mut pcm = vec![0; frames * 2];
+        pcm[..2].copy_from_slice(&8192_i16.to_le_bytes());
+        pcm[frames * 2 - 2..].copy_from_slice(&(-16384_i16).to_le_bytes());
+        crate::browser::tests::write_test_wav(&source, 48_000, 1, 1, 16, &pcm);
+        let mut player = Player::default();
+        let mut playback = Playback::default();
+        let ctx = Context::default();
+        player.select(Some(source.clone()), false);
+        let limit = Instant::now() + Duration::from_secs(30);
+        while player.sample.is_none() {
+            player
+                .update(&ctx, &Preferences::default(), &mut playback)
+                .unwrap();
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let sample = player.sample.as_ref().unwrap();
+        assert_eq!(sample.metadata, "6:00.00 · 48k · 16-bit · M");
+        assert_eq!(sample.waveform.frame_count, frames as u64);
+        let peaks = &sample.waveform.levels[0].peaks;
+        assert_eq!(peaks.first().unwrap().max[0], 0.25);
+        assert_eq!(peaks.last().unwrap().min[0], -0.5);
+        assert_eq!(&std::fs::read(source).unwrap()[44..], pcm);
+    }
+
+    #[test]
     fn audition_loads_the_complete_file_and_enforces_the_memory_budget() {
         let seconds = PREVIOUS_PREVIEW_SECONDS + 1;
         let (_scratch, path) = write_sample(8_000, seconds);
