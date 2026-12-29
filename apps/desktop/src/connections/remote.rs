@@ -948,7 +948,9 @@ fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> 
                         if active { "Connected" } else { "Disconnected" },
                     );
                     if !active {
-                        ui.label(theme::secondary(last_connected(trusted)));
+                        // PreferencesWindow.Remote.cs:97
+                        let ink = theme::role("TextTertiary");
+                        ui.label(theme::secondary(last_connected(trusted)).color(ink));
                     }
                 });
                 ui.horizontal(|ui| {

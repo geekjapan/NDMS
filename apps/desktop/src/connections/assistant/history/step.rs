@@ -194,11 +194,11 @@ impl Step {
                         .color(theme::mix(theme::role("TextTertiary"), color, settled)),
                 );
             }
-            ui.label(theme::secondary(if self.read_only {
-                "Read"
-            } else {
-                "Edit"
-            }));
+            // ToolStepView.cs:62-63,119
+            let faint = theme::role("TextTertiary");
+            let kind = if self.read_only { "Read" } else { "Edit" };
+            ui.label(theme::secondary(kind).color(faint));
+            let title = egui::RichText::new(title).color(theme::role("TextSecondary"));
             if ui.add(egui::Button::new(title).frame(false)).clicked() {
                 expanded = !expanded;
             }
@@ -206,9 +206,9 @@ impl Step {
                 ui.label(theme::secondary(subject));
             }
             match &self.outcome {
-                Outcome::Running => ui.label(theme::secondary("Running")),
+                Outcome::Running => ui.label(theme::secondary("Running").color(faint)),
                 Outcome::Completed { duration_ms, .. } => {
-                    ui.label(theme::secondary(format!("{duration_ms} ms")))
+                    ui.label(theme::secondary(format!("{duration_ms} ms")).color(faint))
                 }
                 Outcome::Failed { error } => {
                     let mut message: String = error.chars().take(80).collect();
