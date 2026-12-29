@@ -13,6 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod operator;
+pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
 mod pendulum;
 mod pentad;
@@ -288,6 +289,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn publish_operator_scope(&self, _: &operator::Readback) {}
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }

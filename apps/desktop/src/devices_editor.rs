@@ -1882,7 +1882,24 @@ impl DeviceEditor {
                                 pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
                             },
                         ),
-                        Some(9) => operator::show(ui, card, chain, &params, commands, live),
+                        Some(operator::KIND) => operator::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            operator::Live {
+                                voices: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.active_voices(chain.session, chain.track)
+                                }),
+                                actions: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.instrument_actions(chain.session, chain.track)
+                                }),
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            },
+                        ),
                         Some(rhythm::KIND) => {
                             let live = rhythm::Live {
                                 waveform: &mut self.rhythm_waveform,
@@ -1961,6 +1978,7 @@ impl DeviceEditor {
                                 | volt::KIND
                                 | consort::KIND
                                 | pentad::KIND
+                                | operator::KIND
                         )
                     ) {
                         let stamp = chain.session.stamp();
@@ -1972,16 +1990,14 @@ impl DeviceEditor {
                             commands,
                             live.map_or(&[][..], |(values, _, _)| values),
                         );
-                        if kind(card) != Some(9) {
-                            filter_graph::show(
-                                ui,
-                                card,
-                                chain,
-                                &params,
-                                commands,
-                                live.map(|(_, rate, audio)| (rate, audio)),
-                            );
-                        }
+                        filter_graph::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            live.map(|(_, rate, audio)| (rate, audio)),
+                        );
                     }
                 }
                 if let Some(midi) = (card.stage == DeviceKind::Midi)
@@ -2031,6 +2047,7 @@ impl DeviceEditor {
                                 | grain::KIND
                                 | keys::KIND
                                 | pendulum::KIND
+                                | operator::KIND
                                 | aurora::KIND
                                 | flux::KIND
                                 | volt::KIND

@@ -25,6 +25,7 @@ pub(in crate::devices_editor) enum Quantity {
     Consort(crate::devices_editor::consort::units::Scale),
     Keys(crate::devices_editor::keys::Scale),
     Native(&'static str, usize),
+    Operator(super::super::operator::units::Scale),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
@@ -143,6 +144,7 @@ impl Quantity {
             Self::Keys(scale) => return scale.format(raw),
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
+            Self::Operator(scale) => return scale.format(raw),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
@@ -244,6 +246,7 @@ impl Quantity {
                 }
                 "dB"
             }
+            Self::Operator(scale) => return scale.parse(text),
             Self::SignedHz => "Hz",
             Self::Sixteenths { .. } => {
                 return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
@@ -271,6 +274,7 @@ impl Quantity {
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Consort(_)
+            | Self::Operator(_)
             | Self::Keys(_)
             | Self::VelocityCurve
             | Self::AboveRatio
@@ -293,6 +297,7 @@ impl Quantity {
                 (value * n).round() / n
             }
             Self::Sixteenths { .. } => (value * 16.).round() / 16.,
+            Self::Operator(scale) => scale.snap(value),
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),
             _ => value,
         }

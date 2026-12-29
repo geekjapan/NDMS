@@ -396,7 +396,28 @@ impl Page {
                     filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
-                9 => operator::show(ui, card, chain, params, &mut edits, None),
+                operator::KIND => {
+                    let mut scope = [0.0; 42];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    let wheel = rack
+                        .and_then(|(rack, i)| rack.pitch_wheel(i))
+                        .map(volt::wheel::Route::Rack);
+                    operator::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        operator::Live {
+                            voices: rack
+                                .and_then(|(rack, i)| u32::try_from(rack.voice_count(i)?).ok()),
+                            actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
+                            scope: &scope[..n],
+                            spectrum: None,
+                            pitch_wheel: wheel,
+                        },
+                    );
+                }
                 pentad::KIND => {
                     let mut scope = [0.0; 28];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));

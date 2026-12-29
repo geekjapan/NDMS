@@ -548,7 +548,7 @@ pub(super) fn parameters(
                     } else {
                         (p.id, "normalized", Control::Number { integral: false })
                     };
-                    Parameter {
+                    let mut param = Parameter {
                         index,
                         name: name.into(),
                         value: f64::from(*value),
@@ -557,7 +557,17 @@ pub(super) fn parameters(
                         unit,
                         control,
                         snapshot: p.id != "view",
+                    };
+                    if kind == super::operator::KIND {
+                        use super::operator::units::{bend_range, definition};
+                        let range = values.get(44).map_or(2., |&v| bend_range(f64::from(v)));
+                        let (name, scale) = definition(index, range);
+                        param.name = name;
+                        param.unit = "";
+                        param.control =
+                            Control::Physical(Quantity::Operator(scale), f64::from(p.default));
                     }
+                    param
                 })
                 .collect()
         }
