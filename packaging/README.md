@@ -308,7 +308,16 @@ Geist の Regular・Medium と Geist Mono の Regular・SemiBold は、[固定�
 
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
 
-上流の告知を取得できず、クレートのライセンス宣言から標準文を補う場合は `cargo-notices/declared/index.json` に対象を限定する。名前、版、ロックのチェックサム、宣言と許諾文のハッシュを照合し、`declared_license_source` を記録する。Apache-2.0 は収録済みの標準文、CC0-1.0 は `/usr/share/common-licenses/CC0-1.0`、MIT はリポジトリ内の標準文と Cargo の著者表記を使った。`--all-targets` の `declared_license_only` に出る依存は、上流の著作権表示、追加の告知と配布条件を別途確認する。
+クレートの宣言から許諾文を補う場合は `cargo-notices/declared/index.json` に対象を限定する。名前、版、ロックのチェックサム、宣言と許諾文のハッシュを照合する。`declared_license_source` には Cargo の著者名も記録する。`--all-targets` の `declared_license_only` は、上流の独立した告知がないものだけを数える。著者名から著作権者や年は推定しない。
+
+| 依存と Cargo の著者名 | 照合した一次配布物と同梱物 |
+| --- | --- |
+| gpu-alloc 0.6.2、gpu-alloc-types 0.3.1、gpu-descriptor 0.3.2、gpu-descriptor-types 0.2.0。Zakarum | 各 `.cargo_vcs_info.json` のコミットから、両プロジェクトの開発者の著作権表示を含む `COPYING`、`license/MIT` と `license/APACHE` を収録。最後のファイルは短い告知なので Apache-2.0 の全文も残す。 |
+| spirv 0.3.0+sdk-1.3.268.0。Lei Zhang | [rspirv の該当版](https://github.com/gfx-rs/rspirv/tree/e91a5debc10c395b36db7721dfff6326d697a1e2) の `LICENSE` を収録。`autogen_spirv.rs` は Khronos の SPIR-V 文法から生成された。上流書庫に文法のサブモジュール本体は含まれず、その告知は別途確認する。 |
+| block 0.1.6、malloc_buf 0.0.6。Steven Sheldon | [block](https://github.com/SSheldon/rust-block/tree/47178790cfc9d4a8b092051d8b413b78bd31254a) と [malloc_buf](https://github.com/SSheldon/malloc_buf/tree/a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9) の同版タグと Rust ソースを照合。`malloc_buf` の公開マニフェストには `.gitignore` の除外指定が加わる。独立した告知は見つからず、MIT 標準文と著者表記を収録。 |
+| hexf-parse 0.2.1。Kang Seonghoon | [hexf の該当版](https://github.com/lifthrasiir/hexf/tree/4225763d744183d720f575ae96d04161b4d08ea0) の `parse/Cargo.toml` とソースを照合。独立した告知は見つからず、`/usr/share/common-licenses/CC0-1.0` の標準文を収録。 |
+
+配布前に著作権表示、追加告知と配布条件を別途確認する。
 
 ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。
 
