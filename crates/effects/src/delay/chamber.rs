@@ -807,9 +807,7 @@ impl Processor for Chamber {
             }
         };
         let conv = if p[2] >= 0.5 || self.mix.conv > 0.0 {
-            predelay(p[11], p[12])
-                + (self.convolution.current.kernel.length + self.convolution.current.kernel.latency)
-                    as f64
+            predelay(p[11], p[12]) + self.convolution.tail_frames() as f64
         } else {
             0.0
         };

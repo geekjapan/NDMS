@@ -327,6 +327,49 @@ fn chamber_live_ir_preserves_the_tail_and_retires_without_callback_heap_activity
 }
 
 #[test]
+fn chamber_shorter_ir_does_not_truncate_the_old_tail_budget() {
+    let mut state = user_ir();
+    state[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+    state.resize(28 + 16_000 * 4, 0);
+    state[28 + 14_000 * 4..28 + 14_001 * 4].copy_from_slice(&(-0.4_f32).to_le_bytes());
+    let changes = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    let mut chamber = effect_with_state(20, 48_000, &changes, Some(&state));
+    let observer = chamber.enable_observation().unwrap();
+    chamber_block(&mut chamber, &observer, &mut [[1.0, 0.0]]);
+    chamber.set_parameter(8, 0.1);
+    chamber.set_parameter(44, 0.0);
+    let (scope, elapsed) = wait_for_ir(&mut chamber, &observer);
+    assert_eq!(scope[18], 2.0);
+    assert!(chamber.tail_frames() >= 14_000 - elapsed as u64);
+    let mut tail = vec![[0.0; 2]; 18_000];
+    for block in tail.chunks_mut(128) {
+        chamber_block(&mut chamber, &observer, block);
+    }
+    assert!(tail[14_000 - 1 - elapsed][0] < -0.03);
+    assert!(chamber.tail_frames() < 14_000);
+}
+
+#[test]
+fn chamber_repeated_structural_switches_keep_two_tails_until_reset() {
+    let state = user_ir();
+    let mut chamber = effect_with_state(20, 48_000, &[(3, 0.0), (6, 1.0), (11, 0.0)], Some(&state));
+    let observer = chamber.enable_observation().unwrap();
+    for i in 0..8 {
+        chamber_block(&mut chamber, &observer, &mut [[0.4, 0.0]]);
+        chamber.set_parameter(44, (i % 2) as f32);
+        let (scope, _) = wait_for_ir(&mut chamber, &observer);
+        assert_eq!(scope[18], if i == 0 { 2.0 } else { 3.0 });
+    }
+    ALLOCATION_EVENTS.set(Some(0));
+    chamber.reset();
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    let mut tail = [[0.0; 2]; 128];
+    assert_eq!(chamber_block(&mut chamber, &observer, &mut tail)[18], 1.0);
+    assert_eq!(peak(&tail), 0.0);
+    assert!(!chamber.needs_stopped_idle_render());
+}
+
+#[test]
 fn chamber_drag_coalesces_and_newest_ir_reaches_the_existing_observer() {
     let state = user_ir();
     let mut chamber = effect_with_state(20, 48_000, &[(6, 1.0)], Some(&state));
