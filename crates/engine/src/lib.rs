@@ -106,6 +106,11 @@ pub fn prepare_mixer_automation(
     Ok(Mixer::prepare_track_automation(manifest, target)?)
 }
 
+/// Value of one saved lane at a beat, as playback reads it. None without points.
+pub fn automation_value_at(lane: &serde_json::Value, beat: f64) -> Option<f32> {
+    midi_preview::lane_curve(lane).map(|curve| curve.value_at(beat))
+}
+
 /// Upper bound for authored Master volume and transient Master fader touches.
 pub const MAX_MASTER_VOLUME: f64 = 4.0;
 #[cfg(any(

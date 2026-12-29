@@ -348,73 +348,13 @@ fn f1016_sidechain_effect_still_reports_touch_and_parameter_actions() {
 }
 
 fn check_parameter_touch(sidechain: bool) {
-    use ndms_project::ProjectDocument;
     use serde_json::json;
 
-    let document = ProjectDocument::new();
-    let mut manifest = document.manifest().clone();
-    manifest["tracks"] = json!([{
-        "type": 0, "devices": [{"builtinKind": -1, "pluginId": APPROVED, "bypassed": true}],
-        "automation": [
-            {"target": 0, "points": [{"beat": 1, "value": 0.8}]},
-            {"target": 3, "deviceIndex": 0, "pluginParamId": APPROVED.automation_parameter_id(3),
-                "points": [{"beat": 1, "value": 0.3}]},
-        ],
-    }]);
-    if sidechain {
-        manifest["tracks"][0]["devices"][0]["sidechainSource"] = json!(1);
-        manifest["tracks"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type":0}));
-    }
-    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
-    let track = session.track_id(0).unwrap();
-    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-    let device = hosted::Device {
-        generation: session.stamp().generation,
-        track,
-        id,
-        plugin: APPROVED,
-    };
+    let (mut session, device, mut card) = touchable(sidechain);
+    let id = device.id;
     let ctx = Context::default();
     ctx.enable_accesskit();
     let (request, commands) = mpsc::sync_channel(16);
-    let mut card = ParameterCard {
-        last_read: Some(Instant::now()),
-        watched: vec![3],
-        info: Some(PluginInfo {
-            descriptor: PluginDescriptor {
-                sidechain: None,
-                instrument: false,
-                id: APPROVED,
-                name: "Fixture".into(),
-                vendor: None,
-                category: None,
-                version: 1,
-            },
-            sample_rate: 48_000.0,
-            latency_frames: 0,
-            parameter_timing: ParameterTiming::BlockStart,
-            supports_offline_info: false,
-            instrument: false,
-            parameters: vec![ParameterInfo {
-                id: 3,
-                name: "Band".into(),
-                min: 0.0,
-                max: 1.0,
-                default: 0.4,
-            }],
-        }),
-        ..Default::default()
-    };
-    card.values.insert(
-        3,
-        Some(ParameterReading {
-            value: 0.7,
-            text: None,
-        }),
-    );
     let mut view = ViewState::default();
     let mut draw = |session: &ProjectSession, events| {
         let mut focus = None;
@@ -644,4 +584,172 @@ fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
         panic!("retry should restore this track insert");
     };
     assert_eq!(reference.as_deref(), active.value["state"].as_str());
+}
+
+fn touchable(sidechain: bool) -> (ProjectSession, hosted::Device, ParameterCard) {
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type": 0, "devices": [{"builtinKind": -1, "pluginId": APPROVED, "bypassed": true}],
+        "automation": [
+            {"target": 0, "points": [{"beat": 1, "value": 0.8}]},
+            {"target": 3, "deviceIndex": 0, "pluginParamId": APPROVED.automation_parameter_id(3),
+                "points": [{"beat": 1, "value": 0.3}]},
+        ],
+    }]);
+    if sidechain {
+        manifest["tracks"][0]["devices"][0]["sidechainSource"] = json!(1);
+        manifest["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":0}));
+    }
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let device = hosted::Device {
+        generation: session.stamp().generation,
+        track,
+        id,
+        plugin: APPROVED,
+    };
+    let mut card = ParameterCard {
+        last_read: Some(Instant::now()),
+        watched: vec![3],
+        info: Some(PluginInfo {
+            descriptor: PluginDescriptor {
+                sidechain: None,
+                instrument: false,
+                id: APPROVED,
+                name: "Fixture".into(),
+                vendor: None,
+                category: None,
+                version: 1,
+            },
+            sample_rate: 48_000.0,
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::BlockStart,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![ParameterInfo {
+                id: 3,
+                name: "Band".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.4,
+            }],
+        }),
+        ..Default::default()
+    };
+    card.values.insert(
+        3,
+        Some(ParameterReading {
+            value: 0.7,
+            text: None,
+        }),
+    );
+    (session, device, card)
+}
+
+#[test]
+fn f1028_pressing_a_plugin_knob_or_number_takes_over_its_lane() {
+    for (label, number) in [("Reset Band to default", false), ("Band", true)] {
+        let (session, device, mut card) = touchable(false);
+        let track = Some(device.track);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = crate::Desktop::empty(None, vec![]);
+        app.workspace = Some(crate::Workspace::new(
+            session.document().clone(),
+            &ctx,
+            false,
+        ));
+        let device = {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(0).unwrap();
+            hosted::Device {
+                generation: session.stamp().generation,
+                track,
+                id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+                ..device
+            }
+        };
+        let track = track.map(|_| device.track);
+        let (request, commands) = mpsc::sync_channel(64);
+        let mut view = ViewState::default();
+        let mut time = 0.;
+        let mut frame = |app: &mut crate::Desktop, events| {
+            time += 0.4;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 500.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    CentralPanel::default().show(ctx, |ui| {
+                        card.show(ui, &mut view, &request, None, Some((session, device)));
+                    });
+                },
+            );
+            app.record_parameter_drags(&ctx);
+            app.finish_parameter_pointer(&ctx);
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let overridden = |app: &crate::Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            session.overridden_automation(track).collect::<Vec<_>>()
+        };
+        let tree = frame(&mut app, vec![]);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(label)
+                    && (node.role() == egui::accesskit::Role::SpinButton) == number
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let at = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 * 0.5,
+            (bounds.y0 + bounds.y1) as f32 * 0.5,
+        );
+        let primary = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let before = session.document().manifest().clone();
+        frame(&mut app, vec![Event::PointerMoved(at), primary(at, true)]);
+        assert!(overridden(&app).is_empty(), "{label}");
+        frame(&mut app, vec![primary(at, false)]);
+        // A click opens the number for typing, and leaving it ends the press.
+        assert_eq!(overridden(&app).is_empty(), number, "{label}");
+        let away = egui::pos2(390., 490.);
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(away), primary(away, true)],
+        );
+        frame(&mut app, vec![primary(away, false)]);
+        assert_eq!(overridden(&app), [1], "{label}");
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before, "{label}");
+        assert!(
+            commands
+                .try_iter()
+                .all(|command| matches!(command, HostCommand::ReadParameters(_))),
+            "{label}"
+        );
+    }
 }

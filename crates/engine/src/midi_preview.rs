@@ -444,7 +444,7 @@ fn hosted_plugin(owner: &serde_json::Value, slot: Option<usize>) -> Option<ndms_
         .flatten()
 }
 
-fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {
+pub(crate) fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {
     let points: Vec<ndms_mixer::Point> = serde_json::from_value(lane["points"].clone()).ok()?;
     if points.is_empty() {
         return None;

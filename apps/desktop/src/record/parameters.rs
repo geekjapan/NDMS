@@ -10,7 +10,10 @@ use ndms_session::{
 };
 
 use super::{Capture, Phase, automation_loop::LoopWrites, capture::ParameterPosition};
-use crate::{Action, Desktop};
+use crate::{
+    Action, Desktop,
+    control_automation::{self, Press},
+};
 
 pub(super) type Write = (Command, Vec<Point>);
 
@@ -23,6 +26,13 @@ pub(crate) struct ParameterRecording {
     latched: Vec<Pass>,
     cancelled: Vec<AutomationTarget>,
     custom_drag: Option<(Stamp, Command)>,
+    held: Vec<(Stamp, Id, Held)>,
+}
+
+/// What a press on an automated control leaves in charge when it ends without an edit.
+enum Held {
+    Value(Command),
+    Hosted(crate::devices_editor::HostedFocus),
 }
 
 struct Pass {
@@ -493,6 +503,7 @@ impl Desktop {
         if cancelled {
             self.parameter_recording.cancel_pointer();
         }
+        self.hold_pressed_control(ctx, cancelled);
         let take_beat = self.advance_parameter_lap();
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
@@ -562,6 +573,93 @@ impl Desktop {
             {
                 self.record_trigger(ctx, stamp, command, beat);
             }
+        }
+    }
+
+    fn hold_pressed_control(&mut self, ctx: &Context, cancelled: bool) {
+        let press = control_automation::take_press(ctx);
+        if cancelled {
+            self.parameter_recording.held.clear();
+        }
+        // An armed take writes the lane instead of leaving it.
+        if cancelled || self.parameter_write_available() {
+            return;
+        }
+        let Some((stamp, id, press)) = press else {
+            return;
+        };
+        let Some(session) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| &workspace.session)
+            .filter(|session| session.stamp() == stamp)
+        else {
+            return;
+        };
+        let held = match press {
+            Press::Hosted(focus) => Some(Held::Hosted(focus)),
+            Press::Lane {
+                track,
+                lane,
+                mut command,
+            } => {
+                let manifest = session.document().manifest();
+                let owner = match track {
+                    Some(track) => session
+                        .track_index(track)
+                        .map(|index| &manifest["tracks"][index]),
+                    None => Some(&manifest["master"]),
+                };
+                owner
+                    .and_then(|owner| {
+                        let lane = &owner["automation"][lane];
+                        ndms_engine::automation_value_at(lane, self.playback.beat)
+                    })
+                    .map(|heard| {
+                        match &mut command {
+                            Command::SetDeviceParameter { value, .. } => *value = heard.into(),
+                            Command::SetCustomDeviceParameter { normalized, .. } => {
+                                *normalized = heard;
+                            }
+                            _ => unreachable!("presses set one parameter"),
+                        }
+                        Held::Value(command)
+                    })
+            }
+        };
+        self.parameter_recording
+            .held
+            .extend(held.map(|held| (stamp, id, held)));
+    }
+
+    /// A press that ended without an edit of its own leaves the value it caught.
+    fn release_pressed_controls(&mut self, ctx: &Context) {
+        let current = self.workspace.as_ref().map(|w| w.session.stamp());
+        self.parameter_recording
+            .held
+            .retain(|(stamp, ..)| Some(*stamp) == current);
+        // A click on a number opens it for typing, so that press ends with the entry.
+        let typing = |id: Id| {
+            ctx.memory(|memory| memory.has_focus(id))
+                && egui::text_edit::TextEditState::load(ctx, id).is_some()
+        };
+        let (open, ended) = std::mem::take(&mut self.parameter_recording.held)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, id, _)| typing(*id));
+        self.parameter_recording.held = open;
+        for (_, _, held) in ended {
+            self.edit(ctx, |session| {
+                let stamp = session.stamp();
+                match held {
+                    Held::Value(command) => session.apply_manual(stamp, &[command]),
+                    Held::Hosted(focus) => session.touch_hosted_parameter(
+                        stamp,
+                        focus.device,
+                        focus.plugin,
+                        focus.parameter,
+                    ),
+                }
+            });
         }
     }
 
@@ -662,6 +760,7 @@ impl Desktop {
 
     pub(crate) fn finish_parameter_pointer(&mut self, ctx: &Context) {
         if !self.draining_take_parameters() && !ctx.input(|input| input.pointer.primary_down()) {
+            self.release_pressed_controls(ctx);
             let passes = std::mem::take(&mut self.parameter_recording.pointer);
             self.parameter_recording.cancelled.clear();
             if let Some(workspace) = &self.workspace {

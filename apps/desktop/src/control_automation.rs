@@ -15,6 +15,7 @@ use crate::{
 };
 
 const REQUEST: &str = "control-automation-request";
+const PRESS: &str = "control-automation-press";
 
 #[derive(Clone)]
 pub(crate) enum Request {
@@ -24,6 +25,34 @@ pub(crate) enum Request {
     Resume(Option<TrackId>, usize),
     Reset(Command),
     Delete(Command),
+}
+
+/// An automated control under a primary press. Nota takes over on the press itself, moved or not
+/// (EffectCardEditing.cs:42-46, InstrumentCardEditing.cs:62, PluginCard.cs:446).
+#[derive(Clone)]
+pub(crate) enum Press {
+    Lane {
+        track: Option<TrackId>,
+        lane: usize,
+        /// Sets the parameter. Its value is replaced by the curve's at the press.
+        command: Command,
+    },
+    Hosted(HostedFocus),
+}
+
+/// Remember a press that has not become an edit yet, with the control it landed on.
+pub(crate) fn press(ui: &Ui, response: &Response, stamp: Stamp, press: Press) {
+    if response.enabled()
+        && response.sense.senses_drag()
+        && response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.primary_pressed() && !input.modifiers.alt)
+    {
+        ui.data_mut(|data| data.insert_temp(Id::new(PRESS), Some((stamp, response.id, press))));
+    }
+}
+
+pub(crate) fn take_press(ctx: &Context) -> Option<(Stamp, Id, Press)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(PRESS)).flatten())
 }
 
 pub(crate) fn post(ctx: &Context, stamp: Stamp, request: Request) {
@@ -97,6 +126,25 @@ impl Control<'_> {
             }) else {
                 return;
             };
+            if let (Some(lane), None) = (lane, resume)
+                && matches!(
+                    self.reset,
+                    Command::SetDeviceParameter { .. } | Command::SetCustomDeviceParameter { .. }
+                )
+            {
+                let command = self.reset.clone();
+                let track = self.track;
+                press(
+                    ui,
+                    response,
+                    self.session.stamp(),
+                    Press::Lane {
+                        track,
+                        lane,
+                        command,
+                    },
+                );
+            }
             let delete = lane.map(|index| {
                 if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
                     Command::RemoveAutomationLane {
@@ -317,3 +365,6 @@ fn menu_inner(
 fn has_points(points: &Value) -> bool {
     points.as_array().is_some_and(|points| !points.is_empty())
 }
+
+#[cfg(test)]
+mod tests;

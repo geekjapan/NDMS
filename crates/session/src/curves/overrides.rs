@@ -237,6 +237,21 @@ impl ProjectSession {
         )
     }
 
+    /// A pressed plug-in control takes over its lane. The plug-in keeps the value it last heard.
+    pub fn touch_hosted_parameter(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    ) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            expected,
+            std::iter::once(ManualTarget::HostedParameter(device, plugin, parameter)),
+            |_| Ok(expected),
+        )
+    }
+
     /// A manual control move takes over an existing curve until explicitly re-enabled.
     pub fn apply_manual(
         &mut self,
