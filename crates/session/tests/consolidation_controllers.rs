@@ -667,3 +667,40 @@ fn loop_controls_stay_dormant_until_consolidation_across_seeks_and_reload() {
         same(&after, &render(session.document()));
     }
 }
+
+// Nota keeps controller values and bends of a curve as float (MidiControllerTypes.cpp:97-113,
+// AutomationTypes.cpp:11-37), and pins the release to `b - s` (ClipRangeOps.cpp:592-594).
+#[test]
+fn cut_controller_curves_keep_the_float_values_of_the_pinned_build() {
+    let mut session = fixture(json!([
+        {"startBeat":1.6,"lengthBeats":2.9,"active":true,"controllers":[
+            {"ctl":128,"beats":[0.1,3.7],"values":[0.3,-0.4],"curves":[0.7,0.0]},
+            {"ctl":64,"beats":[0.2],"values":[1.0],"curves":[0.0]}]}
+    ]));
+    consolidate(&mut session, 1.9, 4.1);
+    let merged = clips(&session)
+        .iter()
+        .find(|clip| clip["startBeat"] == json!(1.9))
+        .unwrap();
+    let lane = |ctl: u64| {
+        let lanes = merged["controllers"].as_array().unwrap();
+        let lane = lanes.iter().find(|lane| lane["ctl"] == ctl).unwrap();
+        let numbers = |field: &str| {
+            let rows = lane[field].as_array();
+            rows.map_or(Vec::new(), |rows| {
+                rows.iter().map(|value| value.as_f64().unwrap()).collect()
+            })
+        };
+        (numbers("beats"), numbers("values"), numbers("curves"))
+    };
+    let float = |values: &[f64]| {
+        let rounded = values.iter().map(|&value| f64::from(value as f32));
+        rounded.collect::<Vec<_>>()
+    };
+    for ctl in [64, 128] {
+        let (beats, values, curves) = lane(ctl);
+        assert_eq!(values, float(&values), "{ctl}");
+        assert_eq!(curves, float(&curves), "{ctl}");
+        assert_eq!(beats.last(), Some(&(4.1 - 1.9)), "{ctl}");
+    }
+}

@@ -319,3 +319,87 @@ fn lossy_or_unsupported_consolidation_keeps_history_and_all_tracks_unchanged() {
         stamp
     );
 }
+
+// Every beat is the double Nota's consolidateMidiClips gives (ClipRangeOps.cpp:541-573). Playback
+// floors a note edge to a frame, so the last digit decides which frame it falls on.
+#[test]
+fn merged_note_times_keep_the_last_digit_of_the_pinned_build() {
+    let merged = |clips: Value, start_beat: f64, end_beat: f64| {
+        let mut session = fixture(json!([{"type":1,"midiClips":clips}]));
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ConsolidateMidiClips {
+                    tracks: vec![track],
+                    start_beat,
+                    end_beat,
+                }],
+            )
+            .unwrap();
+        let clip = session.document().manifest()["tracks"][0]["midiClips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|clip| clip["startBeat"] == json!(start_beat))
+            .unwrap()
+            .clone();
+        clip["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| {
+                (
+                    note["pitch"].as_u64().unwrap(),
+                    note["start"].as_f64().unwrap(),
+                    note["length"].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        merged(
+            json!([
+                {"startBeat":1.0,"lengthBeats":1.75,"active":true,"notes":[
+                    {"pitch":60,"start":0.5,"length":0.5,"velocity":0.5}]},
+                {"startBeat":2.75,"lengthBeats":1.75,"active":true,"notes":[
+                    {"pitch":64,"start":0.1,"length":1.5,"velocity":0.5}]}
+            ]),
+            1.0,
+            4.5,
+        ),
+        [(60, 0.5, 0.5), (64, 1.85, 1.4999999999999996)]
+    );
+    assert_eq!(
+        merged(
+            json!([{"startBeat":0.1,"lengthBeats":4.0,"active":true,
+                "loop":{"begin":0.1,"end":0.8,"offset":0.25},"notes":[
+                {"pitch":60,"start":0.15,"length":0.2,"velocity":0.5},
+                {"pitch":67,"start":0.7,"length":0.5,"velocity":0.75}]}]),
+            0.4,
+            3.3,
+        ),
+        [
+            (67, 0.04999999999999993, 0.10000000000000009),
+            (60, 0.20000000000000007, 0.19999999999999996),
+            (67, 0.7499999999999999, 0.10000000000000031),
+            (60, 0.9, 0.19999999999999996),
+            (67, 1.4500000000000002, 0.10000000000000009),
+            (60, 1.6, 0.20000000000000018),
+            (67, 2.15, 0.10000000000000053),
+            (60, 2.3000000000000003, 0.20000000000000018),
+            (67, 2.85, 0.04999999999999982),
+        ]
+    );
+    // 0.3 + 3.9 - 0.3 is more than 3.9 in doubles: the last pass still ends the clip.
+    let note = json!([{"pitch":60,"start":0.25,"length":0.5,"velocity":0.5}]);
+    let mut clip = json!({"startBeat":0.3,"lengthBeats":3.9,"active":true,"notes":note});
+    assert_eq!(
+        merged(json!([clip]), 0.3, 4.2),
+        [(60, 0.25000000000000006, 0.5)]
+    );
+    clip["loop"] = json!({"begin":0,"end":0.5,"offset":0});
+    let repeats = merged(json!([clip]), 0.3, 4.2);
+    assert_eq!(repeats.len(), 8);
+    assert_eq!(repeats[7], (60, 3.75, 0.15000000000000036));
+}
