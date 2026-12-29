@@ -141,6 +141,7 @@ pub struct Arrangement {
     clip_press: Option<ClipPress>,
     pending_copy: Option<PendingCopy>,
     pending_split: Option<Stamp>,
+    narrowed: Option<selection::Narrowed>,
     clip_focus: Option<egui::Id>,
     reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
@@ -201,6 +202,7 @@ impl Default for Arrangement {
             clip_press: None,
             pending_copy: None,
             pending_split: None,
+            narrowed: None,
             clip_focus: None,
             reveal_moved_clip: None,
             drag: None,
@@ -341,6 +343,7 @@ impl Arrangement {
         self.time_range = None;
         self.pending_unique = None;
         self.pending_copy = None;
+        self.narrowed = None;
     }
 
     pub(crate) fn select_added_track(&mut self, track: TrackId) {
@@ -2908,6 +2911,8 @@ impl Arrangement {
         }
         let range_context = response.secondary_clicked()
             && self.range_contains(session, track.number - 1, self.paste_cursor);
+        let detail =
+            (response.clicked() && !shaping).then(|| SelectionDetail::from_click(&response));
         if response.clicked() && modifiers.shift && !shaping {
             self.select_to(
                 session,
@@ -2925,11 +2930,8 @@ impl Arrangement {
             self.headers.reset_selection();
             let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
             let narrow = response.clicked() && !add && !shaping;
-            if narrow {
-                self.additional.clear();
-                if !self.was_playing && response.interact_pointer_pos().is_some() {
-                    input.seek = Some(self.snap_beat(song, self.paste_cursor));
-                }
+            if narrow && !self.was_playing && response.interact_pointer_pos().is_some() {
+                input.seek = Some(self.snap_beat(song, self.paste_cursor));
             }
             let additional = self
                 .additional
@@ -2974,9 +2976,17 @@ impl Arrangement {
                     clip: Some(index),
                 });
                 self.time_range = None;
-                if response.clicked() && !shaping {
-                    input.selection_detail = Some(SelectionDetail::from_click(&response));
+                if narrow {
+                    self.narrow_selection(
+                        session.stamp(),
+                        id,
+                        modifiers.alt,
+                        matches!(detail, Some(SelectionDetail::Open)),
+                    );
+                } else {
+                    self.narrowed = None;
                 }
+                input.selection_detail = detail;
             }
         }
         if let Some(adsr) = adsr_edit.as_ref().and_then(|edit| edit.commit) {

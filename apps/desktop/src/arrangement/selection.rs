@@ -17,7 +17,40 @@ enum Mode {
     Time { bypass: bool },
 }
 
+pub(super) struct Narrowed {
+    stamp: Stamp,
+    clip: ClipId,
+    others: Vec<(ClipId, bool)>,
+}
+
 impl Arrangement {
+    // A single click narrows the selection. On a second click at the same
+    // position, open the original selection together (ArrangementView.cs:1319).
+    pub(super) fn narrow_selection(
+        &mut self,
+        stamp: Stamp,
+        id: ClipId,
+        isolated: bool,
+        open: bool,
+    ) {
+        let previous = self.narrowed.take();
+        if isolated {
+            self.additional.clear();
+        } else if open {
+            if self.additional.is_empty()
+                && let Some(previous) = previous.filter(|p| p.stamp == stamp && p.clip == id)
+            {
+                self.additional = previous.others;
+            }
+        } else if !self.additional.is_empty() {
+            self.narrowed = Some(Narrowed {
+                stamp,
+                clip: id,
+                others: std::mem::take(&mut self.additional),
+            });
+        }
+    }
+
     pub(super) fn begin_selection(
         &mut self,
         response: &egui::Response,
@@ -125,10 +158,14 @@ impl Arrangement {
         for &row in rows {
             let track = &song.tracks[row];
             for (index, clip) in track.clips.iter().enumerate() {
-                if clip.start < to - 1e-6
-                    && clip.end > from + 1e-6
-                    && let Some(id) = clip_id(session, track, index)
-                {
+                // A pending waveform is drawn as a placeholder at its start
+                // beat. It must still be selectable at either endpoint.
+                let hit = if clip.end <= clip.start {
+                    (from..=to).contains(&clip.start)
+                } else {
+                    clip.start < to - 1e-6 && clip.end > from + 1e-6
+                };
+                if hit && let Some(id) = clip_id(session, track, index) {
                     hits.push((track.id, index, id));
                 }
             }
@@ -159,6 +196,7 @@ impl Arrangement {
         let first = outline.position(track);
         let last = outline.position(target.track);
         let clip = &track.clips[index];
+        let previous = std::mem::take(&mut self.additional);
         self.select_intersecting(
             session,
             song,
@@ -169,5 +207,11 @@ impl Arrangement {
             ],
             Some(target.id),
         );
+        // Keep earlier picks when extending a multi-clip edit with Shift.
+        let mut included: std::collections::HashSet<_> =
+            self.additional.iter().map(|&(id, _)| id).collect();
+        included.insert(target.id);
+        self.additional
+            .extend(previous.into_iter().filter(|&(id, _)| included.insert(id)));
     }
 }
