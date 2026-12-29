@@ -176,7 +176,7 @@ impl Grants {
         self.set_script_controls(change, remove, false);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_simulation_for_test(&mut self, enabled: bool) {
         self.synthetic_test_mode = enabled;
         self.share = enabled;
@@ -184,7 +184,7 @@ impl Grants {
         self.simulate = enabled;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_reload_for_test(&mut self) {
         self.set_script_controls(true, false, true);
     }

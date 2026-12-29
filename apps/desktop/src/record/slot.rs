@@ -175,7 +175,13 @@ impl RecordingState {
         self.active_slot.is_some() || !self.joined_slots.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        )
+    ))]
     pub(crate) fn test_pending_join(
         &mut self,
         stamp: Stamp,

@@ -263,7 +263,13 @@ impl RecordingState {
         Some((selected, channels))
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        )
+    ))]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
     }
@@ -281,7 +287,13 @@ impl RecordingState {
         send
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        )
+    ))]
     pub(crate) fn use_test_recording_input(&mut self, recovery: &Path) {
         self.recovery_root = Some(recovery.to_owned());
         self.settings.gamepad = true;

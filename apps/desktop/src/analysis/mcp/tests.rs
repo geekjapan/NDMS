@@ -276,6 +276,7 @@ fn warped_audio_analysis_uses_the_same_play_window_as_the_arrangement() {
 pub(in crate::analysis) const SCRIPT_FIXTURE: &str = "\0script-analysis";
 
 impl AnalysisPanel {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn share_script_fixture_models(&mut self, server: &mut McpServer) {
         use ndms_analysis::AssetStatus::Verified;
         self.assets = Some(jobs::Assets {
