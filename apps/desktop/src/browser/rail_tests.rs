@@ -405,8 +405,45 @@ fn f1765_modular_can_hide_type_tags_and_still_search_by_category() {
     rail.draw(vec![Event::Text("converter".into())]);
     assert!(rail.node("MIDI → CV").is_some());
     assert!(rail.node("1 node").is_some());
-    rail.tab("History");
-    assert!(rail.node("Browser view options").is_none());
+}
+
+#[test]
+fn f1765_view_options_sit_beside_every_search_box_only() {
+    for dock in [190.0, 270.0, 480.0] {
+        let mut rail = Rail::new(project());
+        rail.app.settings.current.dock_sizes =
+            serde_json::from_value(json!({"browser": dock})).unwrap();
+        rail.app.view = View::Modular;
+        rail.draw(vec![]);
+        for (tab, search) in [
+            ("Modular", "Search nodes"),
+            ("Instruments", "Search devices"),
+            ("Audio Effects", "Search devices"),
+            ("MIDI Effects", "Search devices"),
+            ("Files", "Search files and tags"),
+            ("Presets", "Search presets"),
+            ("Projects", "Search projects"),
+        ] {
+            rail.tab(tab);
+            rail.draw(vec![]);
+            let bounds = |label| rail.node(label).unwrap().1.bounds().unwrap();
+            let (field, menu) = (bounds(search), bounds("Browser view options"));
+            assert!(field.x1 <= menu.x0, "{tab}: {field:?} {menu:?}");
+            assert!(menu.y0 < field.y1 && field.y0 < menu.y1, "{tab}: {menu:?}");
+            assert!(menu.x1 <= dock, "{tab} {dock}: {menu:?}");
+            rail.click("Browser view options");
+            rail.draw(vec![]);
+            assert!(rail.node("Show type tags").is_some(), "{tab}");
+            let imports = rail.node("Warp loops to project tempo").is_some();
+            assert_eq!(imports, tab == "Files", "{tab}");
+            rail.draw(vec![key(Key::Escape)]);
+        }
+        for tab in ["Map", "History", "Track inspector"] {
+            rail.tab(tab);
+            rail.draw(vec![]);
+            assert!(rail.node("Browser view options").is_none(), "{tab}");
+        }
+    }
 }
 
 #[test]
