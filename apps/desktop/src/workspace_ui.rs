@@ -247,6 +247,12 @@ impl Desktop {
         if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
+            self.device_editor.sync_midi_outputs(
+                &workspace.session,
+                &mut self.playback,
+                self.settings.midi_inventory(),
+                self.recording.busy(),
+            );
             let progress = self
                 .playback
                 .mosaic_progress(&workspace.session)
