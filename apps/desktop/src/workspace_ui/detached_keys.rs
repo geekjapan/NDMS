@@ -4,7 +4,9 @@ use eframe::egui::{self, Context, Event, Id};
 
 use crate::record::RecordingAction;
 use crate::settings::{Preferences, Shortcut};
-use crate::{Action, WINDOW_SHORTCUTS, arrangement, focused_text, playback::TypingInput};
+use crate::{
+    Action, WINDOW_SHORTCUTS, arrangement::ClipClipboardAction, focused_text, playback::TypingInput,
+};
 
 pub(super) fn transport(
     ctx: &Context,
@@ -60,8 +62,13 @@ pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Ve
                 actions.push(action);
             }
         }
-        if let Some(action) = arrangement::clipboard_shortcut(input) {
-            actions.push(Action::ClipClipboard(action));
+        let keys = [Shortcut::EditCopy, Shortcut::EditCut, Shortcut::EditPaste];
+        if let Some(key) = prefs.cell_key(input, &keys) {
+            actions.push(Action::ClipClipboard(match key {
+                Shortcut::EditCopy => ClipClipboardAction::Copy,
+                Shortcut::EditCut => ClipClipboardAction::Cut,
+                _ => ClipClipboardAction::Paste,
+            }));
         }
         if prefs.consume(input, Shortcut::Metronome) {
             actions.push(Action::ToggleMetronome);

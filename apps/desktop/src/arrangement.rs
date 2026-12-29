@@ -3915,10 +3915,7 @@ pub(crate) fn clipboard_shortcut(input: &mut egui::InputState) -> Option<ClipCli
 }
 
 pub(crate) fn delete_pressed(ui: &Ui) -> bool {
-    ui.input_mut(|i| {
-        i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-    })
+    crate::settings::pressed(ui.ctx(), &[Shortcut::EditDelete]).is_some()
 }
 
 impl TimeRange {

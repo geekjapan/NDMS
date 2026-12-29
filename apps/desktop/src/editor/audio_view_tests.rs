@@ -3066,12 +3066,21 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
 
     let chord = egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7);
     let prefs = serde_json::from_value(json!({
-        "shortcuts": {"envelope.moveUpFine": chord}
+        "shortcuts": {
+            "envelope.moveUpFine": chord,
+            // Nota EnvelopeKeys.cs 20: an envelope takes the edit keys as they are bound.
+            "edit.selectAll": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F3)
+        }
     }))
     .unwrap();
     crate::settings::editor_keys::install(&view.ctx, &prefs);
     let mut keys = |key, mods| view.draw(&session, 0, 0.0, vec![envelope_key(key, mods)]).1;
     assert!(keys(Key::A, Modifiers::COMMAND).is_empty());
+    assert!(
+        keys(Key::F7, Modifiers::NONE).is_empty(),
+        "selected by a fixed key"
+    );
+    assert!(keys(Key::F3, Modifiers::NONE).is_empty());
     assert!(keys(Key::ArrowUp, Modifiers::SHIFT).is_empty());
     let fine = keys(Key::F7, Modifiers::NONE);
     assert_eq!(fine.len(), 1);

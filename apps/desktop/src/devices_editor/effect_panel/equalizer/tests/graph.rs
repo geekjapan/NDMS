@@ -44,6 +44,32 @@ fn f1330_f1433_selection_wheel_and_delete_are_undoable_and_scoped_to_the_plot() 
     }
 }
 
+/// `edit.delete` as it is bound, in Nota Eq8Views.cs 374 and DynamicEqCurve.cs 415.
+#[test]
+fn f2154_a_rebound_delete_key_removes_the_selected_bands() {
+    for (kind, hz, stride) in [(0, 100., 5), (13, 120., 10)] {
+        let ctx = editor::test_context();
+        let prefs = serde_json::from_value(serde_json::json!({"shortcuts":{
+            "edit.delete": egui::KeyboardShortcut::new(Modifiers::NONE, egui::Key::F9)
+        }}));
+        crate::settings::editor_keys::install(&ctx, &prefs.unwrap());
+        let song = session(kind);
+        let a = node(&frame(&ctx, &song, vec![]).0, hz);
+        drag(
+            &ctx,
+            &song,
+            a - egui::vec2(5., 30.),
+            a + egui::vec2(5., 10.),
+        );
+        // The second key, Delete, stays as it was.
+        let old = card::key(egui::Key::Backspace, Modifiers::NONE);
+        assert!(frame(&ctx, &song, old).1.is_empty());
+        let edits = frame(&ctx, &song, card::key(egui::Key::F9, Modifiers::NONE)).1;
+        assert_eq!(edits.len(), 1);
+        assert_eq!(changed(&edits, stride), 0.);
+    }
+}
+
 #[test]
 fn f1330_f1433_labels_focus_the_matching_field_and_replace_unicode_text() {
     for (kind, hz) in [(0, 300.), (13, 800.)] {

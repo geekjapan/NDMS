@@ -714,38 +714,37 @@ impl Controls {
     }
 
     pub fn keyboard(&mut self, response: &Response) {
-        use crate::arrangement::ClipClipboardAction;
-        let shortcut = response.ctx.input_mut(|input| {
-            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
-                input
-                    .events
-                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
-                return Some(Action::Paste {
-                    between: true,
-                    at: None,
-                });
+        use crate::settings::Shortcut::{
+            EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste, EditSelectAll,
+        };
+        let between = response.ctx.input_mut(|input| {
+            let pressed = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+            if pressed {
+                let paste = |event: &egui::Event| matches!(event, egui::Event::Paste(_));
+                input.events.retain(|event| !paste(event));
             }
-            if input.consume_key(Modifiers::COMMAND, Key::A) {
-                return Some(Action::All);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::D) {
-                return Some(Action::Duplicate);
-            }
-            if input.consume_key(Modifiers::NONE, Key::Delete)
-                || input.consume_key(Modifiers::NONE, Key::Backspace)
-            {
-                return Some(Action::Delete);
-            }
-            match crate::arrangement::clipboard_shortcut(input)? {
-                ClipClipboardAction::Copy => Some(Action::Copy),
-                ClipClipboardAction::Cut => Some(Action::Cut),
-                ClipClipboardAction::Paste => Some(Action::Paste {
-                    between: false,
-                    at: None,
-                }),
-                ClipClipboardAction::PasteLinked => None,
-            }
+            pressed
         });
+        let keys = [
+            EditSelectAll,
+            EditDuplicate,
+            EditDelete,
+            EditCopy,
+            EditCut,
+            EditPaste,
+        ];
+        let shortcut = if between {
+            Some(Action::Paste { between, at: None })
+        } else {
+            crate::settings::pressed(&response.ctx, &keys).map(|key| match key {
+                EditSelectAll => Action::All,
+                EditDuplicate => Action::Duplicate,
+                EditDelete => Action::Delete,
+                EditCopy => Action::Copy,
+                EditCut => Action::Cut,
+                _ => Action::Paste { between, at: None },
+            })
+        };
         if self.pending.is_none() {
             self.pending = shortcut;
         }

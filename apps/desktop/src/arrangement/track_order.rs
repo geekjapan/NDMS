@@ -206,24 +206,15 @@ pub(crate) enum TrackEdit {
 }
 
 impl TrackEdit {
-    pub(crate) fn shortcut(input: &mut egui::InputState) -> Option<Self> {
-        if let Some(edit) = clipboard_shortcut(input) {
-            return match edit {
-                ClipClipboardAction::Copy => Some(Self::Copy),
-                ClipClipboardAction::Cut => Some(Self::Cut),
-                ClipClipboardAction::Paste => Some(Self::Paste),
-                ClipClipboardAction::PasteLinked => None,
-            };
-        }
-        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
-            Some(Self::Duplicate)
-        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-        {
-            Some(Self::Delete)
-        } else {
-            None
-        }
+    pub(crate) fn of(key: Shortcut) -> Option<Self> {
+        Some(match key {
+            Shortcut::EditCopy => Self::Copy,
+            Shortcut::EditCut => Self::Cut,
+            Shortcut::EditPaste => Self::Paste,
+            Shortcut::EditDuplicate => Self::Duplicate,
+            Shortcut::EditDelete => Self::Delete,
+            _ => return None,
+        })
     }
 }
 
