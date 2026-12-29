@@ -459,6 +459,10 @@ impl Snapshot {
 
 enum Retired {
     Graph(Box<Graph>),
+    Closed {
+        graph: Option<Box<Graph>>,
+        midi_batch: Box<[ndms_engine::LiveMidiEvent]>,
+    },
     Panic(Box<dyn Any + Send>),
     Custom(Box<dyn Send>),
 }
@@ -1833,6 +1837,10 @@ impl Control {
                     drop(graph);
                     count += 1;
                 }
+                Retired::Closed { graph, midi_batch } => {
+                    count += usize::from(graph.is_some());
+                    drop((graph, midi_batch));
+                }
                 Retired::Panic(payload) => drop(payload),
                 Retired::Custom(runtime) => drop(runtime),
             }
@@ -2875,7 +2883,10 @@ impl Drop for AudioEndpoint {
         self.retired
             .write_chunk_uninit(1)
             .expect("reserved graph teardown slot")
-            .fill_from_iter(self.active.take().map(Retired::Graph));
+            .fill_from_iter([Retired::Closed {
+                graph: self.active.take(),
+                midi_batch: self.live.take_batch(),
+            }]);
     }
 }
 

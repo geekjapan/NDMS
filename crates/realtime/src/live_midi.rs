@@ -89,10 +89,16 @@ impl LiveControl {
 pub(crate) struct LiveAudio {
     pending: Consumer<Queued>,
     loss: Arc<Loss>,
-    batch: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
+    // Allocate the full batch at connection time. Moving the endpoint to a
+    // device thread must not copy a large inline MIDI array onto its stack.
+    batch: Box<[LiveMidiEvent]>,
 }
 
 impl LiveAudio {
+    pub(super) fn take_batch(&mut self) -> Box<[LiveMidiEvent]> {
+        std::mem::take(&mut self.batch)
+    }
+
     pub fn count(&self) -> usize {
         self.pending.slots()
     }
@@ -170,6 +176,13 @@ impl LiveAudio {
 pub(crate) fn connect(renderer: &Renderer) -> (LiveControl, LiveAudio) {
     let (out, input) = RingBuffer::new(LIVE_MIDI_CAPACITY);
     let loss = Arc::new(Loss::default());
+    let empty = LiveMidiEvent::new(MidiWireEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: LiveMidiKind::AllNotesOff,
+    });
     (
         LiveControl {
             pending: out,
@@ -180,13 +193,7 @@ pub(crate) fn connect(renderer: &Renderer) -> (LiveControl, LiveAudio) {
         LiveAudio {
             pending: input,
             loss,
-            batch: [LiveMidiEvent::new(MidiWireEvent {
-                frame_offset: 0,
-                track: 0,
-                role: 0,
-                channel: 0,
-                kind: LiveMidiKind::AllNotesOff,
-            }); LIVE_MIDI_CAPACITY],
+            batch: vec![empty; LIVE_MIDI_CAPACITY].into_boxed_slice(),
         },
     )
 }
