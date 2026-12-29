@@ -636,6 +636,68 @@ fn envelope_shortcuts_are_assignable_persistent_and_reserve_the_palette_chord() 
 }
 
 #[test]
+fn f0268_grid_shortcuts_can_be_reassigned_and_reloaded_by_command_id() {
+    let mut store = super::super::tests::Store::default();
+    for (name, key, id) in [
+        ("Narrow grid", Key::Num1, "grid.narrower"),
+        ("Widen grid", Key::Num2, "grid.wider"),
+        ("Triplets", Key::Num3, "grid.triplets"),
+        ("Snap to grid", Key::Num4, "grid.snap"),
+        ("Adaptive grid", Key::Num5, "grid.adaptive"),
+    ] {
+        let mut pane = SettingsPane::new();
+        pane.ctx
+            .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+        pane.frame(vec![Event::Text(name.to_lowercase())]);
+        let default = pane.ctx.format_shortcut(&command(key));
+        pane.click(&format!("{name} · Primary shortcut · {default}"));
+        pane.press(Key::F6, Modifiers::NONE);
+        pane.click("Confirm");
+        pane.click(&format!("{name} · Alternative shortcut · —"));
+        pane.press(Key::F7, Modifiers::NONE);
+        pane.click("Confirm");
+        pane.click("Apply");
+        eframe::set_value(&mut store, "preferences", &pane.settings.current);
+        let loaded = Preferences::load(Some(&store));
+        let shortcut: Shortcut = serde_json::from_value(serde_json::json!(id)).unwrap();
+        assert!(!loaded.consume(&mut input(command(key)), shortcut));
+        for binding in [Key::F6, Key::F7] {
+            assert!(loaded.consume(
+                &mut input(KeyboardShortcut::new(Modifiers::NONE, binding)),
+                shortcut
+            ));
+        }
+        assert!(!valid_capture(
+            shortcut,
+            Slot::Alternative,
+            KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+        ));
+    }
+}
+
+#[test]
+fn f0268_older_profiles_keep_primary_and_alternative_bindings_on_grid_keys() {
+    let mut store = super::super::tests::Store::default();
+    let mut prefs = Preferences::default();
+    prefs.set_slot(Export, Slot::Primary, Some(command(Key::Num1)));
+    prefs.set_slot(
+        EnvelopeReverseTime,
+        Slot::Alternative,
+        Some(command(Key::Num4)),
+    );
+    eframe::set_value(&mut store, "preferences", &prefs);
+    let loaded = Preferences::load(Some(&store));
+    for (existing, grid, key) in [
+        (Export, GridNarrower, Key::Num1),
+        (EnvelopeReverseTime, GridSnap, Key::Num4),
+    ] {
+        assert!(loaded.consume(&mut input(command(key)), existing));
+        assert!(!loaded.consume(&mut input(command(key)), grid));
+    }
+    assert!(loaded.consume(&mut input(command(Key::Num3)), GridTriplets));
+}
+
+#[test]
 fn session_step_shortcuts_start_unbound_and_survive_capture_apply_and_reload() {
     let mut pane = SettingsPane::new();
     let mut store = super::super::tests::Store::default();
@@ -776,4 +838,205 @@ fn f2043_editor_scope_conflicts_and_modified_keys_survive_preferences_storage() 
         ),
         vec![(RollMoveRight, Slot::Primary)]
     );
+}
+
+#[test]
+fn f2154_mouse_reference_filters_by_gesture_category_and_action_and_hides_for_edited_only() {
+    let ctx = Context::default();
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    let mut visible = |filter: &str, edited, label: &str| {
+        editor.filter = filter.into();
+        editor.edited_only = edited;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut prefs, &[]));
+        });
+        output.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text().contains(label)))
+    };
+    assert!(visible("panel edge", false, "Reset panel size"));
+    assert!(visible(
+        "arrangement linked drag",
+        false,
+        "Create linked copies"
+    ));
+    assert!(visible(
+        "piano roll velocity wheel",
+        false,
+        "Change note velocity"
+    ));
+    assert!(!visible("panel edge", true, "Reset panel size"));
+    for (filter, action) in [
+        ("linked group arm", "Act on that clip or track alone"),
+        ("section marker", "Move only the section marker"),
+        ("copy clip slot", "Copy it to another slot"),
+        ("accent step pattern", "Toggle its accent"),
+        ("wheel pattern velocity", "Nudge step velocity"),
+        ("rhythm quiet", "Toggle the step, its accent or a quiet hit"),
+        ("spectrum peak", "Add a narrow band at the peak"),
+        ("consort jack", "Remove its cables"),
+        ("device onto a track", "Move it there, Alt to copy"),
+        ("demo input wheel", "Step through the demo tracks"),
+        ("unwarped grid", "Change the Arrangement grid"),
+        (
+            "automation range drag",
+            "Raise or lower the whole range, Shift for fine control",
+        ),
+        (
+            "right-click selected headers",
+            "Open commands for all selected tracks",
+        ),
+        (
+            "return headers",
+            "Select several returns to resize together",
+        ),
+        ("return or master edge", "Resize that row"),
+        ("alt+click height", "Set every track to that height"),
+        ("section edge", "Resize the section by bars"),
+        (
+            "renaming a section",
+            "Keep or discard the name, empty for an automatic name",
+        ),
+        ("audio clip out", "Take the clip as a sample"),
+        ("session ←", "Move between slots and scenes"),
+        (
+            "stretch note edge",
+            "Stretch the selected notes, Shift to leave the grid",
+        ),
+        (
+            "click empty grid preferences",
+            "Add a note when single click is set in Preferences",
+        ),
+        ("lane × piano", "Add or remove a controller lane"),
+        (
+            "envelope point toggle",
+            "Add a point to the selection or toggle it",
+        ),
+        (
+            "dragging envelope points",
+            "Hold one axis, move finely or ignore the grid",
+        ),
+        ("audio clip editor playhead", "Seek or scrub in Arrangement"),
+        (
+            "click a device copy",
+            "Select it for copy, cut, duplicate and delete",
+        ),
+        ("delete device", "Remove the selected devices"),
+        ("delete eq band", "Remove the selected bands"),
+        (
+            "tab typing value",
+            "Set it, cancel it or move to the next value",
+        ),
+        ("main out", "Set the track's output"),
+        ("sidechain out", "Key the device from the track"),
+        ("midi out instrument", "Play the instrument from that track"),
+        ("send out return", "Turn the send on"),
+        ("cv out header", "Modulate a parameter"),
+        ("click a cv out", "Choose the parameter to modulate"),
+        (
+            "click a cable delete",
+            "Show its route, then Delete to disconnect it",
+        ),
+        ("right-click output", "Disconnect one of its cables"),
+        ("preview play button", "Play or stop the selected sample"),
+    ] {
+        assert!(visible(filter, false, action), "{filter}");
+        assert!(!visible(filter, true, action), "{filter}");
+    }
+    assert!(!visible("signal cable", false, "Change the connection"));
+    for (filter, action) in [
+        ("gamepad face", "C4  D4  E4  F4"),
+        ("gamepad triggers", "G4  A4  B4  C5"),
+        ("gamepad octave", "Octave ±1"),
+        ("gamepad velocity", "Velocity ±10"),
+        (
+            "gamepad button learn",
+            "Operate the control assigned with MIDI Learn",
+        ),
+        (
+            "gamepad sticks",
+            "Move the control assigned with MIDI Learn",
+        ),
+    ] {
+        assert_eq!(
+            visible(filter, false, action),
+            cfg!(target_os = "macos"),
+            "{filter}"
+        );
+    }
+    assert_eq!(
+        visible("press and release", false, "Open the menu"),
+        cfg!(not(target_os = "macos"))
+    );
+}
+
+#[test]
+fn f2154_mouse_reference_is_translated_to_japanese() {
+    use super::reference::GROUPS;
+    let missing: Vec<_> = GROUPS
+        .iter()
+        .flat_map(|(group, rows)| rows.iter().map(|(_, action)| action).chain([group]))
+        // Pitch names read the same in both languages.
+        .filter(|label| !label.starts_with("C4") && !label.starts_with("G4"))
+        .filter(|label| Language::Japanese.text(label) == **label)
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+#[test]
+fn f2154_context_bindings_are_independent_searchable_resettable_and_reload_both_slots() {
+    let ctx = Context::default();
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    for (index, name) in [
+        "edit.cancel",
+        "view.cycleDetailTab",
+        "session.launchSelection",
+        "session.rename",
+        "devices.group",
+        "devices.ungroup",
+        "roll.joinNotes",
+        "roll.splitNotes",
+        "modular.fit",
+        "modular.bypass",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id: Shortcut = serde_json::from_value(serde_json::json!(name)).unwrap();
+        assert!(
+            shortcut_commands()
+                .any(|(other, label)| other == id && prefs.matches_search(&ctx, id, label, name))
+        );
+        let key = [
+            Key::R,
+            Key::T,
+            Key::Y,
+            Key::U,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::O,
+            Key::N,
+        ][index];
+        let pair = [
+            Modifiers::COMMAND | Modifiers::ALT,
+            Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::ALT,
+        ]
+        .map(|m| KeyboardShortcut::new(m, key));
+        for (slot, binding) in Slot::ALL.into_iter().zip(pair) {
+            propose(&mut editor, &mut prefs, id, slot, binding);
+            editor.confirm(&mut prefs);
+        }
+        let mut store = super::super::tests::Store::default();
+        eframe::set_value(&mut store, "preferences", &prefs);
+        let mut loaded = Preferences::load(Some(&store));
+        assert_eq!(loaded.bindings(id), pair.map(Some), "{name}");
+        loaded.reset_shortcut(id);
+        assert!(!loaded.is_edited(id));
+        assert_eq!(loaded.bindings(id), Preferences::default().bindings(id));
+    }
+    for id in [GroupTracks, UngroupTracks, Rename, ClipToolHoldSecondary] {
+        assert!(!prefs.is_edited(id));
+    }
 }

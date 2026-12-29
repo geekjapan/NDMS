@@ -64,6 +64,21 @@ fn observe(ui: &mut DesktopWindows, input: RawInput) -> Vec<&'static str> {
 }
 
 #[test]
+fn f0268_grid_keys_reach_modular_and_only_main_owned_scopes() {
+    for detached in [false, true] {
+        let mut ui = DesktopWindows::new();
+        let (modular, scope) = open(&mut ui, detached);
+        let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+        ui.shortcut(modular, Key::Num4, Modifiers::COMMAND);
+        assert!(!ui.app.settings.current.arrangement_grid.snap);
+        ui.shortcut(scope, Key::Num4, Modifiers::COMMAND);
+        assert_eq!(ui.app.settings.current.arrangement_grid.snap, !detached);
+        assert!(ui.app.settings.current.clip_grid.snap);
+        assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}
+
+#[test]
 fn f0157_modular_and_main_owned_scope_dispatch_each_transport_key_once() {
     let mut ui = DesktopWindows::new();
     let (modular, scope) = open(&mut ui, false);
@@ -551,6 +566,80 @@ fn f0317_headers_accept_cv_and_group_parameter_results_by_device() {
 }
 
 #[test]
+fn f0317_fitted_canvas_outlines_the_header_under_a_cv_cable_and_accepts_the_drop() {
+    let mut ui = track_diagram();
+    let hold = |ui: &mut DesktopWindows, from: egui::Pos2, to: egui::Pos2| {
+        let press = Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(from),
+            press,
+            Event::PointerMoved(from.lerp(to, 0.5)),
+            Event::PointerMoved(to),
+        ] {
+            ui.frame(raw(ROOT, true, vec![event]));
+        }
+        let outline: Vec<_> = ui
+            .root
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.
+                        && r.fill == egui::Color32::TRANSPARENT
+                        && r.rect.height() < 200.
+                        && shape.clip_rect.intersect(r.rect).contains(to) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        ui.frame(raw(
+            ROOT,
+            true,
+            vec![Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ));
+        ui.idle(ROOT);
+        outline
+    };
+    let from = center(&ui.root, "Macro 3 · CV out");
+    let to = center(&ui.root, "Target");
+    let plain = hold(&mut ui, from, to);
+    control(&ui.root, "First Gain");
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    ui.idle(ROOT);
+
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    let layers: Vec<_> = ui.ctx.memory(|m| m.layer_ids().collect());
+    let fitted = layers
+        .into_iter()
+        .filter_map(|id| ui.ctx.layer_transform_to_global(id))
+        .find(|t| t.scaling != 1.)
+        .expect("the fitted canvas scales its layer");
+    let from = fitted * center(&ui.root, "Macro 3 · CV out");
+    let outline = hold(&mut ui, from, to);
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(outline.len(), 1, "{outline:?}");
+    let (plain, outline) = (plain[0], outline[0]);
+    assert!(
+        plain.min.distance(outline.min) < 1. && plain.max.distance(outline.max) < 1.,
+        "{plain:?} {outline:?}"
+    );
+    control(&ui.root, "First Gain");
+}
+
+#[test]
 fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps_position() {
     let mut ui = track_diagram();
     ui.app.browser_visible = true;
@@ -627,5 +716,104 @@ fn f0157_rebound_keys_change_automation_once_and_never_steal_viewport_focus() {
         assert!(mode(&ui));
         ui.shortcut(id, Key::F6, Modifiers::NONE);
         assert!(!mode(&ui));
+    }
+}
+
+#[test]
+fn f0317_delete_on_a_clicked_cable_keeps_the_selected_clip() {
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"bpm":120,"tracks":[
+                {"type":0,"name":"Source","mainOutput":1},
+                {"type":3,"name":"Bus"},
+                {"type":1,"name":"Keys","midiClips":[
+                    {"name":"Riff","startBeat":0.0,"lengthBeats":4.0,"notes":[]}
+                ]}
+            ]
+        }))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    ui.app.view = View::Arrangement;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Riff");
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Routing graph");
+    let tracks = |ui: &DesktopWindows| {
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"].clone()
+    };
+    let before = tracks(&ui);
+    let check =
+        |ui: &mut DesktopWindows, id: ViewportId, scale: egui::emath::TSTransform, key: Key| {
+            ui.idle(id);
+            let (from, to) = ui.inspect(id, |out| {
+                (
+                    center(out, "Source · Output · Main out"),
+                    center(out, "Bus · Input · Audio in"),
+                )
+            });
+            let at = scale * from.lerp(to, 0.5);
+            for events in [
+                vec![Event::PointerMoved(at)],
+                vec![primary(at, true)],
+                vec![primary(at, false)],
+            ] {
+                ui.frame(raw(id, true, events));
+            }
+            ui.idle(id);
+            ui.inspect(id, |out| {
+                control(out, "Disconnect");
+            });
+            assert_eq!(tracks(ui), before);
+            if key != Key::Delete {
+                ui.shortcut(id, Key::Delete, Modifiers::NONE);
+                assert_eq!(tracks(ui), before, "{id:?}");
+            }
+            ui.shortcut(id, key, Modifiers::NONE);
+            let mut expected = before.clone();
+            expected[0]["mainOutput"] = serde_json::json!(-1);
+            assert_eq!(tracks(ui), expected, "{id:?} {key:?}");
+            ui.shortcut(id, Key::Z, Modifiers::COMMAND);
+            assert_eq!(tracks(ui), before, "{id:?}");
+        };
+    let plain = egui::emath::TSTransform::IDENTITY;
+    check(&mut ui, ROOT, plain, Key::Delete);
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    let layers: Vec<_> = ui.ctx.memory(|m| m.layer_ids().collect());
+    let fitted = layers
+        .into_iter()
+        .filter_map(|id| ui.ctx.layer_transform_to_global(id))
+        .find(|t| t.scaling != 1.)
+        .expect("the fitted canvas scales its layer");
+    check(&mut ui, ROOT, fitted, Key::Delete);
+    ui.click(ROOT, "Fit");
+    ui.click(ROOT, "Open Modular window");
+    let modular = ui
+        .root
+        .viewport_output
+        .iter()
+        .find_map(|(id, out)| {
+            (out.builder.title.as_deref() == Some("Modular · NDMS")).then_some(*id)
+        })
+        .unwrap();
+    check(&mut ui, modular, plain, Key::Delete);
+    // Nota reads the edit.delete binding here (ModularView.cs 2192).
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts":{"edit.delete":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts":{"edit.delete":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)},
+    }))
+    .unwrap();
+    check(&mut ui, modular, plain, Key::F6);
+}
+
+fn primary(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
     }
 }

@@ -10,14 +10,16 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, Sustain, exp_map,
-    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, wheel, xorshift32,
+    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, xorshift32,
 };
+use crate::units::physical::{CONTACT, DECAY, MODES, NOISE_HZ, NOTE_OFF, TUNE_SEMITONES, VOICES};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 const SEED: u32 = 0x2545_F491;
+/// The smallest release gain that is rendered.
 const RELEASE_FLOOR: f32 = 1e-10;
-const MODES: usize = 16;
-const VOICES: usize = 8;
+/// Four meters, two banks of ratio, amplitude and ring rows, and the noise contour.
+pub const PHYSICAL_SCOPE_VALUES: usize = 4 + 6 * MODES + 2;
 
 const PARAMETERS: [Parameter; 41] = [
     Parameter {
@@ -271,7 +273,7 @@ impl Body {
         ]: [f32; 8],
     ) -> Self {
         let kind = steps(kind, 5.0);
-        let decay = exp_map(decay, 0.04, 18.0);
+        let decay = DECAY.display(f64::from(decay));
         let material = exp_map(material, 1.0, 0.45);
         let brightness = exp_map(bright, 0.55, 1.0);
         let stretch = f64::from(inharmonic) * 0.04;
@@ -483,7 +485,7 @@ impl Physical {
             ),
             noise_env_depth: f64::from((params[5] - 0.5) * 2.0) * 3.0,
             noise_mode: [1, 3, 2][steps(params[6], 2.0)],
-            noise_cutoff: exp_map(params[7], 60.0, 12000.0),
+            noise_cutoff: NOISE_HZ.display(f64::from(params[7])),
             noise_resonance: (2.0 - 1.9 * f64::from(params[8])).clamp(0.05, 2.0),
             expression: [0.0; 3],
             expression_coeff: expression_coeff(rate),
@@ -522,11 +524,11 @@ impl Physical {
                     .0
             });
         let p = &self.params;
-        let tune = (f64::from(p[31]) - 0.5) * 48.0 + (f64::from(p[32]) - 0.5) * 2.0;
+        let tune = f64::from(p[31] - 0.5) * (2. * TUNE_SEMITONES) + f64::from((p[32] - 0.5) * 2.0);
         let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + tune);
         self.last_voice = Some(index);
         self.fundamental = fundamental as f32;
-        let contact = exp_map(1. - p[1], 0.0004, 0.010) * self.rate;
+        let contact = CONTACT.display(f64::from(1. - p[1])) * self.rate;
         let mut strike = |index: usize, base: usize| {
             self.bodies[index]
                 .get_or_insert_with(|| Body::new(std::array::from_fn(|i| p[base + i])))
@@ -582,7 +584,7 @@ impl Physical {
 // Expand the resonators on the reader thread. Only the two banks of eight controls,
 // the four meters and the noise contour need to cross the audio thread boundary.
 pub(super) fn read_scope(values: [f32; 22], output: &mut [f32]) -> usize {
-    let mut scope = [0.; 4 + 6 * MODES + 2];
+    let mut scope = [0.; PHYSICAL_SCOPE_VALUES];
     let count = output.len().min(scope.len());
     scope[..4].copy_from_slice(&values[..4]);
     for (bank, row) in values[4..20]
@@ -613,7 +615,7 @@ impl VoiceEngine for Physical {
         match index {
             5 => self.noise_env_depth = f64::from((value - 0.5) * 2.) * 3.,
             6 => self.noise_mode = [1, 3, 2][steps(value, 2.0)],
-            7 => self.noise_cutoff = exp_map(value, 60., 12000.),
+            7 => self.noise_cutoff = NOISE_HZ.display(f64::from(value)),
             8 => self.noise_resonance = (2. - 1.9 * f64::from(value)).clamp(0.05, 2.),
             9..=12 => self.burst.set_subtractive(index - 9, value, self.rate),
             13..=20 => self.bodies[0] = None,
@@ -661,7 +663,7 @@ impl VoiceEngine for Physical {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -678,9 +680,10 @@ impl VoiceEngine for Physical {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 // Instrument has already combined the pedal sources across channels.
                 self.sustain.pedal(0, value);
@@ -688,17 +691,26 @@ impl VoiceEngine for Physical {
                     self.release(released);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
             | MidiEventKind::AllNotesOff => self.stop(),
-            MidiEventKind::PitchBend { value } => self.expression[0] = wheel(value) * 2.0,
-            MidiEventKind::ChannelPressure { value } => self.expression[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.expression[0] = value * 2.0,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.expression[1] = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.expression[2] = velocity(value) - 0.5,
+                ..
+            } => self.expression[2] = value - 0.5,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
                     if voice.strike == Strike::Held
@@ -801,25 +813,34 @@ impl VoiceEngine for Physical {
                     exciter += voice.bow_lp * pressure * pressure * voice.banks[0].bow_gain;
                 }
 
-                let first = voice.banks[0].tick(exciter, false);
-                let mut sample = if second_body {
-                    let input = if serial { first } else { exciter };
-                    mix[0] * first + mix[1] * voice.banks[1].tick(input, serial)
+                // A damped voice is silent, but it keeps its place and its noise until the
+                // peak follower rings out, as in PhysicalSynth.cpp:311-330.
+                let damped = voice.strike == Strike::Released && voice.release < RELEASE_FLOOR;
+                let mut sample = if damped {
+                    0.0
                 } else {
-                    first
-                };
-                if matches!(voice.strike, Strike::Choked | Strike::Released) {
-                    sample *= voice.release;
-                    let (coefficient, floor) = if voice.strike == Strike::Choked {
-                        (self.choke, 1e-4)
+                    let first = voice.banks[0].tick(exciter, false);
+                    if second_body {
+                        let input = if serial { first } else { exciter };
+                        mix[0] * first + mix[1] * voice.banks[1].tick(input, serial)
                     } else {
-                        (self.release, RELEASE_FLOOR)
-                    };
-                    voice.release *= coefficient;
-                    if voice.release < floor {
-                        voice.strike = Strike::Silent;
-                        continue;
+                        first
                     }
+                };
+                match voice.strike {
+                    Strike::Choked => {
+                        sample *= voice.release;
+                        voice.release *= self.choke;
+                        if voice.release < 1e-4 {
+                            voice.strike = Strike::Silent;
+                            continue;
+                        }
+                    }
+                    Strike::Released if !damped => {
+                        sample *= voice.release;
+                        voice.release *= self.release;
+                    }
+                    _ => {}
                 }
                 let sample = sample * voice.velocity * (1.0 + 0.5 * pressure);
                 mono += sample;
@@ -873,7 +894,7 @@ fn coefficient(seconds: f64, rate: f64) -> f32 {
 }
 
 fn release_coefficient(off: f32, rate: f64) -> f32 {
-    coefficient(exp_map(1.0 - off, 0.006, 4.0), rate)
+    coefficient(NOTE_OFF.display(f64::from(1.0 - off)), rate)
 }
 
 pub(super) fn longest_release(rate: f64) -> u64 {

@@ -7,8 +7,8 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
-    ClipId, ClipKind, ClipSnapshot, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
-    SampleInstrumentKind, Stamp, TrackId,
+    AudioRegion, AudioSource, ClipId, ClipKind, ClipSnapshot, Command, DeviceKind,
+    PreparedSampleTarget, ProjectSession, SampleInstrumentKind, Stamp, TrackId,
 };
 use ndms_transport::{MeterMap, TempoMap};
 
@@ -22,7 +22,9 @@ use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars
 use crate::editor::{audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::record::live_midi::MidiTake;
+use crate::settings::{Shortcut, shown_key};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
+use crate::theme::menu::Glyph;
 use crate::theme::{color as themed, *};
 use crate::workspace_ui::dock::TrackHeadersSide;
 use serde_json::Value;
@@ -102,6 +104,19 @@ struct ClipTarget<'a> {
     track: &'a Track,
     clip: &'a Clip,
     partner: bool,
+}
+
+impl ClipTarget<'_> {
+    /// Place the clip as one edit. Its index counts the track's MIDI clips first.
+    fn placement(&self, start_beat: f64, length_beats: f64) -> Command {
+        let is_midi = |clip: &&Clip| matches!(clip.content, ClipContent::Midi(_));
+        Command::SetArrangementClipPlacement {
+            track: self.track.id,
+            index: self.track.clips.iter().filter(is_midi).count() + self.index,
+            start_beat,
+            length_beats: Some(length_beats),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -698,9 +713,9 @@ impl Arrangement {
             (whole_clip || range.is_some()).then_some(true),
         );
         let delete = if whole_clip {
-            menu::delete(ui, "Delete clip", true)
+            menu::delete(ui, object, "Delete clip", true)
         } else {
-            range.is_some() && menu::delete(ui, "Delete selection", true)
+            range.is_some() && menu::delete(ui, object, "Delete selection", true)
         };
         if delete {
             self.apply_clip_edit(session, song, ClipEdit::Delete, commands);
@@ -1079,7 +1094,7 @@ impl Arrangement {
     }
 
     fn content_end(&self, song: &Song) -> f64 {
-        let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+        let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
         ((song.end_beat.max(self.sections.end) / bar).ceil() * bar + 16.0).max(64.0)
     }
 
@@ -1110,7 +1125,7 @@ impl Arrangement {
         let at_playhead = Scale::new(0.0, position, self.pixels_per_beat, &song.tempo);
         let right = at_playhead.beat(width);
         if right > self.content_end(song) {
-            let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+            let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
             self.follow_end = self.follow_end.max(((right + 16.0) / bar).ceil() * bar);
         }
         self.first_beat = at_playhead.beat(-offset).max(0.0);
@@ -1362,7 +1377,10 @@ impl Arrangement {
                 self.grid_settings.control(
                     ui,
                     self.pixels_per_beat,
-                    song.meter.at_beat(self.first_beat).marker.beats_per_bar(),
+                    song.grid_meter()
+                        .at_beat(self.first_beat)
+                        .marker
+                        .beats_per_bar(),
                     false,
                 );
                 if let Some(error) = self.clipboard_error {
@@ -1378,13 +1396,23 @@ impl Arrangement {
                 });
             });
         });
+        // A boundary drag draws on the tempo axis before the song has a tempo lane.
+        let meter = if tempo_mapping.active() {
+            &song.meter
+        } else {
+            song.grid_meter()
+        };
+        let edit_grid = EditGrid {
+            meter,
+            ..self.edit_grid(song)
+        };
         let grid = Grid(
-            self.edit_grid(song).lines(
+            edit_grid.lines(
                 scale.beat(ruler_canvas.left()).max(0.0),
                 scale.beat(ruler_canvas.right()).max(0.0),
                 self.phrase_bars,
             ),
-            &song.meter,
+            meter,
         );
         if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
             GridTarget::Arrangement.activate(ui.ctx());
@@ -1405,7 +1433,7 @@ impl Arrangement {
             grid.ruler(&ruler_painter, ruler_canvas, scale);
         }
         if loop_dragging {
-            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.meter);
+            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.bars);
         }
         let playhead_x = canonical_scale.x(position);
         if ruler_canvas.x_range().contains(playhead_x) {
@@ -1692,7 +1720,7 @@ impl Arrangement {
                         && track.kind == "MIDI"
                     {
                         let start = self.snap_beat(song, scale.beat(pointer.x));
-                        let meter = song.meter.at_beat(start).marker;
+                        let meter = song.bars.at_beat(start).marker;
                         result.commands.push(Command::CreateMidiClip {
                             track: track.id,
                             start_beat: start,
@@ -2139,18 +2167,15 @@ impl Arrangement {
         language: crate::settings::Language,
         paste: &mut Option<(TrackId, f64)>,
     ) {
-        if self.can_paste_bounced(session, track)
-            && ui
-                .add_enabled(
-                    self.freeze_availability
-                        .blocked(crate::freeze::Edit::Freeze)
-                        .is_none(),
-                    Button::new(language.text("Paste bounced audio")),
-                )
-                .clicked()
+        let able = self
+            .freeze_availability
+            .blocked(crate::freeze::Edit::Freeze)
+            .is_none();
+        let label = language.text("Paste bounced audio");
+        let key = shown_key(ui.ctx(), Shortcut::PasteBounced);
+        if self.can_paste_bounced(session, track) && menu::item(ui, Glyph::Paste, label, able, &key)
         {
             *paste = Some((track, self.paste_cursor));
-            ui.close();
         }
     }
 
@@ -2160,18 +2185,16 @@ impl Arrangement {
         } else {
             "Consolidate clips"
         };
-        if ui
-            .add_enabled(self.has_clip_or_range_selection(), Button::new(label))
-            .clicked()
-        {
+        let able = self.has_clip_or_range_selection();
+        let key = shown_key(ui.ctx(), Shortcut::Consolidate);
+        if menu::item(ui, Glyph::Consolidate, label, able, &key) {
             *consolidate = true;
-            ui.close();
         }
     }
 
     fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
         EditGrid {
-            meter: &song.meter,
+            meter: song.grid_meter(),
             settings: self.grid_settings,
             zoom: self.pixels_per_beat,
         }
@@ -2476,7 +2499,7 @@ impl Arrangement {
             };
             TrackMenu::caption(ui, caption, color);
             self.track_color_menu(ui, language, session, &targets, &mut result.commands);
-            self.track_height_menu(ui, &targets, language);
+            self.track_height_menu(ui, song, &targets, language);
 
             if single {
                 ui.separator();
@@ -3165,7 +3188,7 @@ impl Arrangement {
         let edge_at = |point: Pos2| {
             // Keep the existing warp and loop title grip for moves and sampler drops.
             if audio_trim
-                && !audio_trim_supported(authored)
+                && !trims_source_frames(authored)
                 && point.y < (rect.top() + 17.).min(rect.center().y)
             {
                 return None;
@@ -3191,7 +3214,27 @@ impl Arrangement {
         };
         self.clip_keys(ui, &response, session, song, commands);
         response.context_menu(|ui| {
-            menu::header(ui, &clip.title, track.kind);
+            let picked = self.selected_scope(session, song);
+            if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
+                let count = language
+                    .text("{count} clips")
+                    .replace("{count}", &picked.len().to_string());
+                menu::header(ui, &count, None, "");
+            } else {
+                let name = if clip.title.is_empty() {
+                    language.text("Clip")
+                } else {
+                    &clip.title
+                };
+                let kind = if track.kind == "MIDI" {
+                    "MIDI clip"
+                } else {
+                    "Audio clip"
+                };
+                let chip = track_color(track.color);
+                menu::header(ui, name, Some(chip), language.text(kind));
+            }
+            drop(picked);
             let at = self.snap_beat(song, self.paste_cursor);
             let split = self.split_linked(
                 session,
@@ -3205,12 +3248,9 @@ impl Arrangement {
                 }],
                 at,
             );
-            if ui
-                .add_enabled(!split.is_empty(), Button::new("Split here"))
-                .clicked()
-            {
+            let key = shown_key(ui.ctx(), Shortcut::EditSplit);
+            if menu::item(ui, Glyph::Split, "Split here", !split.is_empty(), &key) {
                 commands.extend(split);
-                ui.close();
             }
             if let ClipContent::Audio { reverse, .. } = clip.content {
                 let mut targets = self.selected_scope(session, song);
@@ -3221,16 +3261,12 @@ impl Arrangement {
                 }
                 if self.time_range.is_none() {
                     let fades = clip_fades::commands(session, song, &targets);
-                    if ui
-                        .add_enabled(!fades.is_empty(), Button::new("Fade at splits"))
-                        .clicked()
-                    {
+                    if menu::item(ui, Glyph::Split, "Fade at splits", !fades.is_empty(), "") {
                         commands.extend(fades);
-                        ui.close();
                     }
                 }
                 let label = if reverse { "Un-reverse" } else { "Reverse" };
-                if ui.button(label).clicked() {
+                if menu::item(ui, Glyph::Reverse, label, true, "") {
                     let reversed = targets.iter().any(|target| {
                         matches!(
                             target.clip.content,
@@ -3248,7 +3284,6 @@ impl Arrangement {
                             _ => None,
                         },
                     ));
-                    ui.close();
                 }
                 if targets.len() == 1 {
                     crate::file_reveal::clip_menu(
@@ -3261,21 +3296,34 @@ impl Arrangement {
             }
             self.consolidation_menu(ui, &mut input.consolidate);
             self.bounce_menu(ui, session, track.id, language, &mut input.paste_bounced);
-            if ui.button("Loop selection").clicked() {
+            if self.time_range.is_none() {
+                let label = language.text(if clip.active {
+                    "Deactivate"
+                } else {
+                    "Activate"
+                });
+                let key = shown_key(ui.ctx(), Shortcut::EditToggleActive);
+                if menu::item(ui, Glyph::Bypass, label, true, &key) {
+                    self.apply_clip_edit(session, song, ClipEdit::ToggleActive, commands);
+                }
+            }
+            let key = shown_key(ui.ctx(), Shortcut::Loop);
+            if menu::item(ui, Glyph::Cycle, "Loop selection", true, &key) {
                 commands.push(self.clip_loop(session, song, clip));
-                ui.close();
             }
             if matches!(clip.content, ClipContent::Audio { .. }) {
                 use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
+                if menu::item(ui, Glyph::Stems, "Separate Stems", true, "") {
+                    input.clip_analysis = Some((track.id, index, ClipAnalysis::Stems));
+                }
                 let mut action = |ui: &mut Ui, label: &str, kind| {
                     if ui.button(label).clicked() {
                         input.clip_analysis = Some((track.id, index, kind));
                         ui.close();
                     }
                 };
-                action(ui, "Separate Stems", ClipAnalysis::Stems);
-                ui.menu_button("Convert", |ui| {
+                menu::submenu(ui, Glyph::Arrow, "Convert", |ui| {
                     if self.can_transcribe {
                         ui.strong("Melody and harmony · Basic Pitch");
                         action(
@@ -3309,7 +3357,7 @@ impl Arrangement {
                         }
                     }
                 });
-                ui.menu_button("Estimate MIDI (local DSP)", |ui| {
+                menu::submenu(ui, Glyph::Arrow, "Estimate MIDI (local DSP)", |ui| {
                     ui.label("Playback timing · Up to 30 seconds");
                     ui.label("Lower accuracy · No model required");
                     action(
@@ -3340,13 +3388,13 @@ impl Arrangement {
                 return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
+                let together = "Edit selected clips together";
                 if !self.additional_midi_selections(session, song).is_empty()
-                    && ui.button("Edit selected clips together").clicked()
+                    && menu::item(ui, Glyph::Edit, together, true, "")
                 {
                     input.selection_detail = Some(SelectionDetail::OpenSelectedMidi);
-                    ui.close();
                 }
-                if ui.button("Duplicate linked").clicked() {
+                if menu::item(ui, Glyph::ChainLink, "Duplicate linked", true, "") {
                     commands.extend(
                         self.selected_scope(session, song)
                             .into_iter()
@@ -3357,18 +3405,17 @@ impl Arrangement {
                                 linked: true,
                             }),
                     );
-                    ui.close();
                 }
-                if midi_loop(authored).is_some() && ui.button("Make this repeat unique").clicked() {
+                if midi_loop(authored).is_some()
+                    && menu::item(ui, Glyph::ChainLink, "Make this repeat unique", true, "")
+                {
                     let at_beat = self.paste_cursor.clamp(clip.start, clip.end.next_down());
                     self.pending_unique =
                         Some((track.id, at_beat, clip.end - clip.start, session.stamp()));
                     commands.push(Command::MakeMidiLoopOccurrenceUnique { clip: id, at_beat });
-                    ui.close();
                 }
-                if ui.button("Make unique").clicked() {
+                if menu::item(ui, Glyph::ChainLink, "Make unique", true, "") {
                     commands.push(Command::MakeClipUnique { clip: id });
-                    ui.close();
                 }
             }
             self.clip_menu_edits(ui, session, song, track.id, true, commands);
@@ -4344,7 +4391,7 @@ pub(crate) fn clip_document<'a>(
 }
 
 fn arrangement_trim_supported(clip: &Value) -> bool {
-    if !clip["retainedTiming"].is_null() || !clip["takeId"].is_null() {
+    if !clip["takeId"].is_null() {
         return false;
     }
     if !clip["loop"].is_null() {
@@ -4356,6 +4403,14 @@ fn arrangement_trim_supported(clip: &Value) -> bool {
 
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
     ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+}
+
+/// The clip plays its source at its own speed once, so its edges are source frames.
+fn trims_source_frames(clip: &Value) -> bool {
+    audio_trim_supported(clip)
+        || !clip["retainedTiming"].is_null()
+            && clip["loop"].is_null()
+            && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
@@ -4431,72 +4486,59 @@ fn trim_clip<'a>(
             reference, reverse, ..
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
-            if !audio_trim_supported(authored) {
+            let kept = !authored["retainedTiming"].is_null();
+            if !trims_source_frames(authored) {
                 let audio =
                     AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);
             }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-            let available = (wave.frames as f64 - offset).floor();
+            let available = AudioRegion::frames_after(offset, wave.frames as u64);
             if available < 1.0 {
                 return None;
             }
-            let playback_frames = wave.frames.saturating_sub(offset as usize) as f64;
-            let old_length = authored["lengthFrames"]
+            let frames = authored["lengthFrames"]
                 .as_u64()
                 .filter(|length| *length > 0)
-                .map_or(playback_frames, |length| {
-                    (length as f64).min(playback_frames)
-                });
-            if old_length > available {
-                return None;
-            }
-            let seconds = |beat| song.tempo.seconds_at(beat);
+                .map_or(available, |length| (length as f64).min(available));
             let rate = f64::from(wave.sample_rate)
                 * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
-            let anchor = seconds(clip.start);
-            let old_end = anchor + old_length / rate;
-            let (desired_length, keep_source_end) = match edge {
-                TrimEdge::End => ((seconds(target) - anchor) * rate, *reverse),
-                TrimEdge::Start => ((old_end - seconds(target)) * rate, !*reverse),
+            let source = AudioSource {
+                frames: wave.frames as u64,
+                rate,
+                reversed: *reverse,
             };
-            let mut maximum = if keep_source_end {
-                (offset + old_length).floor()
+            let current = AudioRegion {
+                start_beat: clip.start,
+                offset,
+                frames,
+            };
+            let (start, end) = match edge {
+                TrimEdge::Start => (target, clip.end),
+                TrimEdge::End => (clip.start, target),
+            };
+            let region = current.resize(&song.tempo, &source, start, end - start);
+            let start = region.start_beat;
+            let end = region.end_beat(&song.tempo, &source);
+            let commands = if kept {
+                vec![item.placement(start, end - start)]
             } else {
-                available
-            };
-            if edge == TrimEdge::Start {
-                maximum = maximum.min(old_length + (anchor * rate).floor());
-            }
-            let length = desired_length.round().clamp(1.0, maximum);
-            let new_offset = if keep_source_end {
-                offset + old_length - length
-            } else {
-                offset
-            };
-            let mut commands = vec![Command::SetAudioClipTrim {
-                clip: id,
-                source_offset_frames: new_offset,
-                length_frames: length as u64,
-            }];
-            let start;
-            let end;
-            if edge == TrimEdge::Start {
-                start = song
-                    .tempo
-                    .beat_at_seconds((old_end - length / rate).max(0.0));
-                end = song.tempo.beat_at_seconds(old_end);
-                commands.push(Command::MoveClip {
+                let trim = Command::SetAudioClipTrim {
+                    clip: id,
+                    source_offset_frames: region.offset,
+                    length_frames: region.frames as u64,
+                };
+                let place = Command::MoveClip {
                     clip: id,
                     track: track.id,
                     start_beat: start,
-                });
-            } else {
-                start = clip.start;
-                end = song.tempo.beat_at_seconds(anchor + length / rate);
-            }
+                };
+                std::iter::once(trim)
+                    .chain((edge == TrimEdge::Start).then_some(place))
+                    .collect()
+            };
             let mut audio = AudioWaveform::read(item, wave, authored, start, end - start);
-            audio.set_linear(new_offset, length, rate);
+            audio.set_linear(region.offset, region.frames, rate);
             Some(TrimEdit {
                 start,
                 end,
@@ -4692,7 +4734,12 @@ impl Grid<'_> {
         let bar_ink = role_color("GridBar", grid);
         for beat in &self.0.subdivisions {
             let region = self.1.at_beat(*beat);
-            let pulses = (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0;
+            // Unmarked bars keep quarter-beat lines even in x/8 (ArrangementView.cs 3859-3877).
+            let pulses = if self.1.has_markers() {
+                (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0
+            } else {
+                *beat
+            };
             let color = if (pulses - pulses.round()).abs() < 1e-6 {
                 beat_ink
             } else {
@@ -4875,16 +4922,20 @@ mod tests {
             clip_document(&session, track, 0),
         )
         .unwrap();
-        assert!((trim.start - clip.start).abs() < 1e-9);
-        assert!((trim.end - clip.end).abs() < 1e-9);
-        assert_eq!(
-            trim.commands[0],
-            Command::SetAudioClipTrim {
-                clip: id,
-                source_offset_frames: 800.0,
-                length_frames: 1_000,
-            }
-        );
+        // Nota rounds the new length and pins the source at the right edge
+        // (ClipArrangementOps.cpp:614-720): 1000.6 frames play as 1001.
+        assert!(trim.start.abs() < 1e-9);
+        assert!((trim.end - 1_001.0 / 24_000.0).abs() < 1e-9);
+        let Command::SetAudioClipTrim {
+            clip,
+            source_offset_frames,
+            length_frames,
+        } = trim.commands[0]
+        else {
+            panic!("{:?}", trim.commands);
+        };
+        assert_eq!((clip, length_frames), (id, 1_001));
+        assert!((source_offset_frames - 799.6).abs() < 1e-6);
     }
 
     fn linked_fixture() -> (ProjectSession, egui::Context) {
@@ -5460,6 +5511,8 @@ mod tests {
 
 #[cfg(test)]
 mod consolidation_tests;
+#[cfg(test)]
+mod edge_tests;
 
 #[cfg(test)]
 mod timeline_input_tests;

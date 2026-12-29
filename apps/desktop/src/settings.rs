@@ -11,6 +11,7 @@ use std::{
 mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
+pub(crate) use clip_keys::{default_key, shown_key};
 mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
@@ -18,6 +19,7 @@ pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
+pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use translations::Translation;
@@ -212,6 +214,10 @@ pub enum Shortcut {
     LibrarySettings,
     #[serde(rename = "prefs.appearance")]
     AppearanceSettings,
+    #[serde(rename = "prefs.connections")]
+    ConnectionsSettings,
+    #[serde(rename = "device.editScript")]
+    EditScript,
     #[serde(rename = "prefs.layout")]
     LayoutSettings,
     #[serde(rename = "prefs.graphics")]
@@ -270,12 +276,34 @@ pub enum Shortcut {
     FadeSplits,
     #[serde(rename = "device.importSaved")]
     ImportCustom,
+    #[serde(rename = "device.importPreset")]
+    ImportPreset,
     #[serde(rename = "view.scripts")]
     ShowScripts,
     #[serde(rename = "device.focusNext")]
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "modular.fit")]
+    ModularFit,
+    #[serde(rename = "modular.bypass")]
+    ModularBypass,
+    #[serde(rename = "edit.cancel")]
+    EditCancel,
+    #[serde(rename = "view.cycleDetailTab")]
+    CycleDetailTab,
+    #[serde(rename = "devices.group")]
+    GroupDevices,
+    #[serde(rename = "devices.ungroup")]
+    UngroupDevices,
+    #[serde(rename = "session.launchSelection")]
+    LaunchSelection,
+    #[serde(rename = "session.rename")]
+    RenameSession,
+    #[serde(rename = "roll.splitNotes")]
+    RollSplitNotes,
+    #[serde(rename = "roll.joinNotes")]
+    RollJoinNotes,
     #[serde(rename = "roll.moveLeft")]
     RollMoveLeft,
     #[serde(rename = "roll.moveRight")]
@@ -479,10 +507,30 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
         .map(|(id, name)| (id, name as &'a str))
 }
 
+#[rustfmt::skip]
+const CONTEXT_KEYS: &[(Shortcut, &str, &str, KeyboardShortcut)] = &[
+    (ModularFit,"Fit Modular nodes to view","modular.fit",KeyboardShortcut::new(Modifiers::NONE, Key::F)),
+    (ModularBypass,"Bypass selected Modular device","modular.bypass",KeyboardShortcut::new(Modifiers::NONE, Key::B)),
+    (EditCancel,"Cancel gesture or clear selection","edit.cancel",KeyboardShortcut::new(Modifiers::NONE, Key::Escape)),
+    (CycleDetailTab,"Cycle detail tabs","view.cycleDetailTab",KeyboardShortcut::new(Modifiers::NONE, Key::Tab)),
+    (GroupDevices,"Group devices in a rack","devices.group",KeyboardShortcut::new(Modifiers::COMMAND, Key::G)),
+    (UngroupDevices,"Ungroup devices","devices.ungroup",KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G)),
+    (LaunchSelection,"Launch selected slot or scene","session.launchSelection",KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
+    (RenameSession,"Rename selected slot or scene","session.rename",KeyboardShortcut::new(Modifiers::NONE, Key::F2)),
+];
+
 fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
-    COMMANDS.iter().copied().chain(
-        PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
-    )
+    COMMANDS
+        .iter()
+        .copied()
+        .chain(
+            CONTEXT_KEYS
+                .iter()
+                .map(|&(id, label, _, binding)| (id, label, binding)),
+        )
+        .chain(
+            PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
+        )
 }
 
 const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
@@ -733,6 +781,46 @@ impl Language {
         }
         match english {
             "File" => "ファイル",
+            "Copy" => "コピー",
+            "Cut" => "カット",
+            "Paste" => "ペースト",
+            "Paste and replace" => "ペーストして置き換え",
+            "Launch" => "起動",
+            "Cancel launch" => "起動を取り消す",
+            "Stop scene" => "シーンを停止",
+            "Record here" => "ここに録音",
+            "Insert scene below" => "下にシーンを挿入",
+            "Capture playing clips below" => "再生中のクリップを下に取り込む",
+            "Copy scene to Arrangement" => "シーンをアレンジメントにコピー",
+            "Duplicate scene" => "シーンを複製",
+            "Delete scene" => "シーンを削除",
+            "Copy to Arrangement" => "アレンジメントにコピー",
+            "Bypass follow actions" => "フォローアクションを無効にする",
+            "Restore follow actions" => "フォローアクションを有効に戻す",
+            "New MIDI clip" => "MIDI クリップを作成",
+            "Add stop button" => "停止ボタンを追加",
+            "Remove stop button" => "停止ボタンを外す",
+            "Duplicate below" => "下に複製",
+            "Delete clip" => "クリップを削除",
+            "MIDI clip" => "MIDI クリップ",
+            "Audio clip" => "オーディオクリップ",
+            "{count} clips" => "{count} 個のクリップ",
+            "Activate" => "有効にする",
+            "Deactivate" => "無効にする",
+            "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
+            "Select a Session clip first." => "先にセッションのクリップを選んでください。",
+            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Paste onto another slot of the same kind of track." => {
+                "同じ種類のトラックにある別のスロットに貼り付けてください。"
+            }
+            "The slot below is taken." => "下のスロットは使用中です。",
+            "This scene has no clips." => "このシーンにはクリップがありません。",
+            "The Session has no room for another scene." => {
+                "セッションにはこれ以上シーンを追加できません。"
+            }
+            "A Session keeps at least one scene." => {
+                "セッションには少なくとも 1 つのシーンが必要です。"
+            }
             "Edit" => "編集",
             "Audio envelope" => "オーディオエンベロープ",
             "Select all envelope points" => "エンベロープの全点を選択",
@@ -774,6 +862,7 @@ impl Language {
             "Denominator" => "拍子の分母",
             "Delete marker" => "マーカーを削除",
             "Apply meter" => "拍子を適用",
+            "This bar already has a time signature." => "この小節にはすでに拍子があります。",
             "+ Add" => "+ 追加",
             "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
             "Edit time signature at bar" => "拍子を編集する小節",
@@ -898,6 +987,7 @@ impl Language {
             "Edit selected clips together" => "選択したクリップをまとめて編集",
             "Fade at splits" => "分割点をフェード",
             "Import custom device…" => "カスタムデバイスを読み込み",
+            "Import preset…" => "プリセットを読み込み",
             "Focus next device" => "次のデバイスを選択",
             "Focus previous device" => "前のデバイスを選択",
             "Duplicate clips" => "クリップを複製",
@@ -920,6 +1010,216 @@ impl Language {
             "Fold the piano roll" => "ピアノロールを折り畳む",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
+            "Fit Modular nodes to view" => "モジュラーの全ノードを表示",
+            "Bypass selected Modular device" => "モジュラーで選択したデバイスをバイパス",
+            "Cancel gesture or clear selection" => "操作の中止または選択解除",
+            "Cycle detail tabs" => "詳細タブを切り替え",
+            "Group devices in a rack" => "デバイスをラックにまとめる",
+            "Ungroup devices" => "デバイスのグループ解除",
+            "Launch selected slot or scene" => "選択中のスロットまたはシーンを起動",
+            "Rename selected slot or scene" => "選択中のスロットまたはシーンの名前を変更",
+            "Split notes at playhead" => "再生位置でノートを分割",
+            "Join notes" => "ノートを連結",
+            "Reset panel size (Browser, Mixer or detail panel)" => {
+                "パネルの大きさを初期化（ブラウザー、ミキサー、詳細）"
+            }
+            "Create linked copies" => "リンクされたコピーを作成",
+            "Duplicate the selected clips" => "選択したクリップを複製",
+            "Slip the source without moving the clip" => "クリップを動かさずに開始位置を変更",
+            "Stretch an independent, non-looped clip" => "独立した非ループクリップを伸縮",
+            "Piano roll" => "ピアノロール",
+            "Clip tools" => "クリップツール",
+            "Audio clip editor" => "オーディオクリップエディター",
+            "Racks" => "ラック",
+            "Command palette" => "コマンドパレット",
+            "Navigation" => "移動",
+            "Gamepad" => "ゲームパッド",
+            "Open the track's devices" => "トラックのデバイスを開く",
+            "Open the clip editor" => "クリップエディターを開く",
+            "Resize track headers" => "トラックヘッダーの幅を変更",
+            "Toggle loop playback" => "ループ再生を切り替え",
+            "Move the loop or change its length" => "ループを移動、または長さを変更",
+            "Open loop and selection commands" => "ループと選択範囲のコマンドを開く",
+            "Set the count-in" => "カウントインを設定",
+            "Loop the clip" => "クリップをループ",
+            "Move clips to new tracks" => "クリップを新しいトラックへ移動",
+            "Select a time range" => "時間範囲を選択",
+            "Raise or lower the whole range, Shift for fine control" => {
+                "範囲全体を上下に移動、Shift で微調整"
+            }
+            "Align the grid to audio" => "グリッドをオーディオに合わせる",
+            "Zoom time around the pointer" => "ポインターを中心に時間軸を拡大・縮小",
+            "Resize one track over its header, all tracks elsewhere" => {
+                "ヘッダー上ではそのトラック、ほかの場所では全トラックの高さを変更"
+            }
+            "Select a range or toggle a track" => "範囲を選択、またはトラックの選択を切り替え",
+            "Open commands for all selected tracks" => "選択した全トラックのコマンドを開く",
+            "Select several returns to resize together" => "高さをまとめて変えるリターンを複数選択",
+            "Resize selected tracks or returns" => "選択したトラックまたはリターンの高さを変更",
+            "Resize all tracks" => "全トラックの高さを変更",
+            "Resize that row" => "その行の高さを変更",
+            "Set every track to that height" => "全トラックをその高さに設定",
+            "Reset track height" => "トラックの高さを初期化",
+            "Mark a section" => "セクションを作成",
+            "Jump to the section or rename it" => "セクションへ移動、または名前を変更",
+            "Move the section or open section commands" => "セクションを移動、またはコマンドを開く",
+            "Move only the section marker" => "セクションの印だけを移動",
+            "Resize the section by bars" => "セクションの長さを小節単位で変更",
+            "Keep or discard the name, empty for an automatic name" => {
+                "名前を確定または破棄、空欄なら自動の名前"
+            }
+            "Scroll or zoom the timeline" => "タイムラインをスクロールまたは拡大・縮小",
+            "Fit the project" => "プロジェクト全体を表示",
+            "Link its tracks for arming and clip edits" => {
+                "録音待機とクリップ編集をグループ内のトラックで連動"
+            }
+            "Act on that clip or track alone" => "そのクリップまたはトラックだけを操作",
+            "Take the clip as a sample" => "クリップをサンプルとして使う",
+            "Ignore grid snap" => "グリッドに吸着しない",
+            "Move a meter change" => "拍子の変更位置を移動",
+            "Add a meter change or open its menu" => "拍子の変更を追加、またはメニューを開く",
+            "Change the Arrangement grid" => "アレンジメントのグリッドを変更",
+            "Move a slot or reorder scenes" => "スロットを移動、またはシーンを並べ替え",
+            "Move between slots and scenes" => "スロットとシーンの間を移動",
+            "Copy it to another slot" => "別のスロットへ複製",
+            "Cancel the launch" => "起動を取り消し",
+            "Edit the clip or create one in an empty slot" => {
+                "クリップを編集、空のスロットなら作成"
+            }
+            "Rename the track" => "トラックの名前を変更",
+            "Open track and scene commands" => "トラックとシーンのコマンドを開く",
+            "Change note velocity" => "ノートのベロシティを変更",
+            "Duplicate selected notes" => "選択したノートを複製",
+            "Pan time and pitch" => "時間と音高の表示位置を移動",
+            "Adjust velocity across selected notes" => "選択したノートのベロシティをまとめて調整",
+            "Change start or length" => "開始位置または長さを変更",
+            "Stretch the selected notes, Shift to leave the grid" => {
+                "選択したノートを伸縮、Shift でグリッドに吸着しない"
+            }
+            "Add or delete a note" => "ノートを追加または削除",
+            "Add a note when single click is set in Preferences" => {
+                "環境設定でシングルクリックを選んでいればノートを追加"
+            }
+            "Move the new note, Shift for length, Ctrl for velocity" => {
+                "新しいノートを移動、Shift で長さ、Ctrl でベロシティ"
+            }
+            "Resize the clip or change slot length" => "クリップの長さまたはスロットの長さを変更",
+            "Seek or scrub in Arrangement" => "アレンジメントの再生位置を移動またはスクラブ",
+            "Adjust velocity, Shift+click to extend selection" => {
+                "ベロシティを調整、Shift+クリックで選択を追加"
+            }
+            "Reset velocity or open its menu" => "ベロシティを初期化、またはメニューを開く",
+            "Draw expression or insert a point" => "エクスプレッションを描く、または点を挿入",
+            "Set pitch bend range" => "ピッチベンドの範囲を設定",
+            "Show or choose a controller lane" => "コントローラーレーンを表示または選択",
+            "Add or remove a controller lane" => "コントローラーレーンを追加または削除",
+            "Draw a curve or pedal block" => "カーブまたはペダルの区間を描く",
+            "Resize a lane" => "レーンの高さを変更",
+            "Choose the active clip" => "編集するクリップを選択",
+            "Zoom pitch rows" => "音高の行を拡大・縮小",
+            "Audition the pitch, Ctrl to select its notes" => {
+                "その音高を試聴、Ctrl で同じ音高のノートを選択"
+            }
+            "Zoom rows, Shift to glide" => "行を拡大・縮小、Shift で音をなぞる",
+            "Choose the secondary tool" => "副ツールを選択",
+            "Bend or straighten a curve" => "カーブを曲げる、または直線に戻す",
+            "Select envelope points" => "エンベロープの点を選択",
+            "Add a point to the selection or toggle it" => "点を選択に追加、または選択を切り替え",
+            "Move points, stretch time or scale values" => {
+                "点を移動、時間を伸縮、または値を拡大・縮小"
+            }
+            "Hold one axis, move finely or ignore the grid" => {
+                "軸を固定、微調整、またはグリッドに吸着しない"
+            }
+            "Open point and range commands" => "点と範囲のコマンドを開く",
+            "Toggle a step or paint a row" => "ステップを切り替え、または行に塗る",
+            "Toggle its accent" => "アクセントを切り替え",
+            "Set step velocity" => "ステップのベロシティを設定",
+            "Nudge step velocity" => "ステップのベロシティを少しずつ変更",
+            "Audition or edit a row" => "行を試聴または編集",
+            "Choose the step size" => "ステップの長さを選択",
+            "Adjust attack, decay, sustain or release" => {
+                "アタック、ディケイ、サステイン、リリースを調整"
+            }
+            "Bend an envelope stage" => "エンベロープの区間を曲げる",
+            "Add a warp marker" => "ワープマーカーを追加",
+            "Align audio or adjust segment tempo" => {
+                "オーディオの位置を合わせる、または区間のテンポを調整"
+            }
+            "Select a range or toggle a device" => "範囲を選択、またはデバイスの選択を切り替え",
+            "Select it for copy, cut, duplicate and delete" => {
+                "コピー、カット、複製、削除の対象として選択"
+            }
+            "Remove the selected devices" => "選択したデバイスを削除",
+            "Reorder devices or move them to another chain" => {
+                "デバイスを並べ替え、または別のチェーンへ移動"
+            }
+            "Move it there, Alt to copy" => "そこへ移動、Alt で複製",
+            "Open device commands" => "デバイスのコマンドを開く",
+            "Scroll through devices" => "デバイスの列をスクロール",
+            "Adjust the value, Shift for fine control" => "値を調整、Shift で微調整",
+            "Type a value" => "値を入力",
+            "Reset to default" => "初期値に戻す",
+            "Type or reset its value" => "値を入力、または初期値に戻す",
+            "Set it, cancel it or move to the next value" => "確定、取り消し、または次の値へ移動",
+            "Clear the route" => "接続を消去",
+            "Audition or add a slice" => "スライスを試聴または追加",
+            "Move or remove the marker" => "マーカーを移動または削除",
+            "Zoom the sample" => "サンプルを拡大・縮小",
+            "Add a band" => "バンドを追加",
+            "Adjust Q" => "Q を調整",
+            "Add a narrow band at the peak" => "ピークの位置に狭いバンドを追加",
+            "Fine adjustment" => "微調整",
+            "Adjust dynamic range" => "ダイナミクスの範囲を調整",
+            "Select multiple bands" => "複数のバンドを選択",
+            "Remove the selected bands" => "選択したバンドを削除",
+            "Load the clip as a sample" => "クリップをサンプルとして読み込む",
+            "Toggle the step, its accent or a quiet hit" => {
+                "ステップ、アクセント、弱い打音を切り替え"
+            }
+            "Select and audition it" => "選択して試聴",
+            "Remove its cables" => "つながっているケーブルを外す",
+            "Set a chain's key or velocity range" => "チェーンのキーまたはベロシティの範囲を設定",
+            "Preview the matching chains" => "該当するチェーンを確認",
+            "Rename it" => "名前を変更",
+            "Map a parameter" => "パラメーターを割り当て",
+            "Move the device between chains" => "デバイスを別のチェーンへ移動",
+            "Pan the canvas" => "表示位置を移動",
+            "Connect compatible ports" => "対応する端子をつなぐ",
+            "Set the track's output" => "トラックの出力先を設定",
+            "Turn the send on" => "センドを有効にする",
+            "Key the device from the track" => "そのトラックをデバイスのサイドチェーン入力にする",
+            "Play the instrument from that track" => "そのトラックの MIDI で音源を鳴らす",
+            "Modulate a parameter" => "パラメーターをモジュレーション",
+            "Choose the parameter to modulate" => "モジュレーションするパラメーターを選択",
+            "Show its route, then Delete to disconnect it" => {
+                "接続の内容を表示、続けて Delete で切断"
+            }
+            "Disconnect one of its cables" => "つながっているケーブルを1本切断",
+            "Open the selected folder or item" => "選択したフォルダーまたは項目を開く",
+            "Replace the selected track's instrument" => "選択したトラックの音源を置き換え",
+            "Create a track" => "トラックを作成",
+            "Select and audition the next item with Auto on" => {
+                "次の項目を選択、自動試聴がオンなら試聴"
+            }
+            "Play from the pointer" => "ポインターの位置から再生",
+            "Play or stop the selected sample" => "選択したサンプルを再生または停止",
+            "Step through the demo tracks" => "デモトラックを順に切り替え",
+            "Switch the preview display" => "試聴の表示を切り替え",
+            "Type the preview level" => "試聴の音量を入力",
+            "Navigate results" => "検索結果を移動",
+            "Apply or return to the previous view" => "適用、または前の表示に戻る",
+            "Create a track for an instrument" => "音源用のトラックを作成",
+            "Replace the selected device" => "選択したデバイスを置き換え",
+            "Apply and keep the palette open" => "適用してパレットを開いたままにする",
+            "Change the result filter" => "検索結果の絞り込みを変更",
+            "Filter by category at the start of a query" => "検索語の先頭に付けて種類で絞り込む",
+            "Operate the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを操作"
+            }
+            "Move the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを動かす"
+            }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
             "No track" => "トラックなし",
@@ -1500,6 +1800,10 @@ impl Language {
             "Record" => "録音",
             "Zoom out" => "縮小",
             "Zoom in" => "拡大",
+            "Grid" => "グリッド",
+            "Clip editor grid" => "クリップエディターのグリッド",
+            "Arrangement grid" => "アレンジのグリッド",
+            "Snap off" => "スナップ無効",
             "Octave down" => "オクターブを下げる",
             "Octave up" => "オクターブを上げる",
             "Velocity down" => "ベロシティを下げる",
@@ -1897,7 +2201,20 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history" => "プロジェクトの版履歴",
+            "Project version history and where files are kept" => {
+                "プロジェクトの版履歴とファイルの保存先"
+            }
+            "Where NDMS keeps its files" => "NDMS のファイルの保存先",
+            "No folder is available, so nothing is kept between launches." => {
+                "使えるフォルダーがないため、次の起動まで何も残りません。"
+            }
+            "Logs" => "ログ",
+            "Autosaves and crash recovery" => "自動保存と復旧",
+            "Unfinished recordings" => "途中で終わった録音",
+            "Show in {manager}" => "{manager} で表示",
+            "To keep all of these elsewhere, start NDMS with {variable} set to that folder." => {
+                "別の場所にまとめて移すには、{variable} にそのフォルダーを指定して NDMS を起動します。"
+            }
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
             "Output format, CPU check and audio playback" => {
                 "出力形式、CPU チェックとオーディオ再生"
@@ -1916,6 +2233,13 @@ impl Language {
             "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
             "Start the server to copy the automatically selected port." => {
                 "自動選択されたポートをコピーするにはサーバーを起動してください。"
+            }
+            "MCP is set to start with NDMS, but it is not running." => {
+                "MCP は NDMS と一緒に起動する設定ですが、停止しています。"
+            }
+            "Turn off MCP" => "MCP をオフにする",
+            "It stays on for each project you open and starts with NDMS until you stop it. Optional access is granted again each time." => {
+                "停止するまで、開いたプロジェクトごとに起動し、NDMS の起動時にも再開します。追加の許可は毎回設定し直してください。"
             }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
@@ -2113,6 +2437,31 @@ impl Language {
 pub(crate) struct McpListenerPreferences {
     pub(crate) port: u16,
     pub(crate) toolsets: String,
+    /// The port in use while the user leaves the server on, so it returns where clients expect
+    /// it even when `port` is zero. Settings saved before this existed stay off.
+    #[serde(default)]
+    pub(crate) keep_on: Option<u16>,
+}
+
+/// Remote on this computer. Private network access is approved for each start, so it is not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RemoteListenerPreferences {
+    pub(crate) port: u16,
+    pub(crate) keep_on: Option<u16>,
+    /// The port in use at the last start, tried first when `port` is zero.
+    pub(crate) last: Option<u16>,
+}
+
+impl RemoteListenerPreferences {
+    /// The port the user asked for and the address the listener got.
+    pub(crate) fn started(port: u16, address: std::net::SocketAddr) -> Self {
+        Self {
+            port,
+            keep_on: address.ip().is_loopback().then_some(address.port()),
+            last: Some(address.port()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2230,6 +2579,7 @@ pub struct Preferences {
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
+    pub(crate) remote_listener: RemoteListenerPreferences,
     pub(crate) arrangement_grid: crate::edit_grid::GridSettings,
     #[serde(default = "crate::edit_grid::GridSettings::clip_default")]
     pub(crate) clip_grid: crate::edit_grid::GridSettings,
@@ -2298,13 +2648,15 @@ impl Default for Preferences {
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
+            remote_listener: Default::default(),
             arrangement_grid: crate::edit_grid::GridSettings::default(),
             clip_grid: crate::edit_grid::GridSettings::clip_default(),
             controller_lanes: Default::default(),
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             plugin_visibility: Default::default(),
             plugin_scan_paths: Default::default(),
-            open_plugin_editor_on_insert: false,
+            // On Linux this choice also lets the plug-in reach the user's X11 display.
+            open_plugin_editor_on_insert: !cfg!(target_os = "linux"),
             save_plugin_card_pictures: false,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -2406,6 +2758,15 @@ impl Preferences {
         cfg!(target_os = "macos")
     }
 
+    /// The listeners to bring back at the next launch.
+    pub(crate) fn kept_listeners(&self) -> [Option<u16>; 2] {
+        let mcp = self.mcp_listener.as_ref();
+        [
+            mcp.and_then(|listener| listener.keep_on),
+            self.remote_listener.keep_on,
+        ]
+    }
+
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
         self.gamepad_supported() && self.gamepad_enabled
     }
@@ -2455,6 +2816,11 @@ impl Preferences {
             BrowserForward,
             BrowserUp,
             BrowserEditPath,
+            ModularFit,
+            ModularBypass,
+            RenameSession,
+            GroupDevices,
+            UngroupDevices,
         ]
         .into_iter()
         .chain(crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY.then_some(OpenMenu))
@@ -2599,7 +2965,7 @@ impl Preferences {
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
-        self.consume_binding(input, command, false)
+        self.consume_binding(input, command, false).is_some()
     }
 
     pub fn consume_file_command(
@@ -2608,17 +2974,17 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        self.consume_binding(input, command, text_focused)
+        self.consume_binding(input, command, text_focused).is_some()
     }
 
-    fn consume_binding(
+    pub(crate) fn consume_binding(
         &self,
         input: &mut InputState,
         command: Shortcut,
         text_focused: bool,
-    ) -> bool {
+    ) -> Option<Key> {
         let bindings = self.bindings(command);
-        let mut found = false;
+        let mut found = None;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
             if bindings.into_iter().flatten().any(|binding| {
@@ -2627,13 +2993,23 @@ impl Preferences {
                     && *key == binding.logical_key
                     && modifiers.matches_exact(binding.modifiers)
             }));
-            found |= matches
+            if matches
+                && let Event::Key { key, .. } = event
                 && !(matches!(
                     command,
                     Quit | Fullscreen
                         | OpenMenu
                         | AutomationMode
                         | MaximizeClip
+                        | PopOutDetail
+                        | ModularFit
+                        | ModularBypass
+                        | EditCancel
+                        | CycleDetailTab
+                        | GroupDevices
+                        | UngroupDevices
+                        | LaunchSelection
+                        | RenameSession
                         | ToggleAssistant
                         | PasteBounced
                         | Consolidate
@@ -2648,7 +3024,13 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                ) && matches!(event, Event::Key { repeat: true, .. }));
+                        | GridTriplets
+                        | GridSnap
+                        | GridAdaptive
+                ) && matches!(event, Event::Key { repeat: true, .. }))
+            {
+                found.get_or_insert(*key);
+            }
             !matches
         });
         found
@@ -2677,7 +3059,21 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+    matches!(
+        (a, b),
+        (ModularFit, PianoF)
+            | (PianoF, ModularFit)
+            | (Stop, LaunchSelection)
+            | (LaunchSelection, Stop)
+            | (GroupTracks, GroupDevices)
+            | (GroupDevices, GroupTracks)
+            | (UngroupTracks, UngroupDevices)
+            | (UngroupDevices, UngroupTracks)
+            | (Rename, RenameSession)
+            | (RenameSession, Rename)
+            | (ClipToolHoldSecondary, CycleDetailTab)
+            | (CycleDetailTab, ClipToolHoldSecondary)
+    ) || matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
         && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
         || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
             && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
@@ -2855,7 +3251,11 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => ("Library", "Project version history", '☰'),
+            Self::Library => (
+                "Library",
+                "Project version history and where files are kept",
+                '☰',
+            ),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3206,6 +3606,7 @@ pub struct Settings {
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
+    storage_error: Option<String>,
     themes: theme::user::UserThemes,
     catalog_themes: theme::user::CatalogThemes,
 }
@@ -3980,7 +4381,7 @@ impl Settings {
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
-                                        self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
+                                        self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
                                     ) {
                                         self.plugin_scan_editor.search(roots, lang, true);
                                     }
@@ -4021,6 +4422,15 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                if self.page == Page::Library {
+                                    ui.separator();
+                                    storage::show(
+                                        ui,
+                                        &translation,
+                                        self.plugin_scan_root.as_deref(),
+                                        &mut self.storage_error,
+                                    );
+                                }
                                 if self.page == Page::Midi {
                                     refresh_midi = midi_input_choices(
                                         ui,
@@ -4140,6 +4550,7 @@ impl Settings {
             });
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
@@ -4934,7 +5345,14 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
+                let mut actions = Vec::new();
+                crate::edit_grid::shortcuts(ctx, &prefs, &mut actions);
+                for action in actions {
+                    let crate::Action::Grid(id, _) = action else {
+                        unreachable!()
+                    };
+                    prefs.clip_grid.apply(id);
+                }
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;

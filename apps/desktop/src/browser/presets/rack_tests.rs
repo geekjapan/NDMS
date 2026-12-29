@@ -936,6 +936,9 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             grain: None,
             sampler: None,
             plugin: None,
+            effect_state: None,
+            mosaic: None,
+            custom: None,
             rack: Some(PortableRack(Arc::new(RackPreset {
                 state: rack.encode().unwrap(),
                 samples: Vec::new(),
@@ -1255,6 +1258,9 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
         grain: None,
         sampler: None,
         plugin: None,
+        effect_state: None,
+        mosaic: None,
+        custom: None,
         rack: Some(PortableRack(Arc::new(RackPreset {
             state: incoming.encode().unwrap(),
             samples: vec![],
@@ -1309,20 +1315,16 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let mut rows = crate::browser::audition::rows::Rows::new(None);
-                    browser.show(
-                        ui,
-                        &crate::browser::BrowserTarget {
-                            session,
-                            selected_track: Some(selected),
-                            plugins: &[],
-                            plugin_visibility: &Default::default(),
-                            master_selected: false,
-                            blocked: false,
-                        },
-                        prefs,
-                        false,
-                        &mut rows,
-                    );
+                    let stored = (&prefs.presets[..], &prefs.preset_trash[..]);
+                    let target = crate::browser::BrowserTarget {
+                        session,
+                        selected_track: Some(selected),
+                        plugins: &[],
+                        plugin_visibility: &Default::default(),
+                        master_selected: false,
+                        blocked: false,
+                    };
+                    browser.show(ui, &target, stored, false, &mut rows, |_| {});
                 });
             },
         )

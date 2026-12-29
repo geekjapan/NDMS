@@ -48,6 +48,40 @@ fn inspect_preserves_the_manifest_and_both_time_directions_agree() {
     assert_eq!(fs::read(source).unwrap(), before);
 }
 
+/// ProjectService.cs 855-860.
+#[test]
+fn unreadable_meter_markers_warn_and_use_the_base_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("meters.nota");
+    fs::create_dir(&source).unwrap();
+    let project = json!({"formatVersion":39,"transport":{"bpm":120,"timeSigNumerator":3,
+        "timeSigDenominator":4,"meterMarkers":[{"bar":2,"numerator":5,"denominator":4}]}});
+    fs::write(source.join("project.json"), project.to_string()).unwrap();
+    let run = |operation: &str, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ndms"));
+        success(command.arg(operation).arg(&source).args(args))
+    };
+    let time = run("time", &["--bar", "3"]);
+    assert_eq!(
+        (&time["beat"], &time["meter"]),
+        (&json!(9.0), &json!([3, 4]))
+    );
+    let warnings = json!(["The project's time-signature markers could not be loaded."]);
+    assert_eq!(run("inspect", &[])["warnings"], warnings);
+    let output = dir.path().join("mix.wav");
+    let render = run(
+        "render",
+        &[
+            output.to_str().unwrap(),
+            "--rate",
+            "48000",
+            "--frames",
+            "64",
+        ],
+    );
+    assert_eq!(render["warnings"], warnings);
+}
+
 #[test]
 fn three_block_sizes_match_all_reference_samples() {
     let dir = tempfile::tempdir().unwrap();
@@ -213,7 +247,8 @@ fn import_audio_record_versions_and_checkout_to_independent_copy() {
         cli("render")
             .arg(&restored)
             .arg(&pcm)
-            .args(["--frames", "8192", "--format", "f32le"]),
+            .args(["--frames", "8192", "--format", "f32le"])
+            .args(["--block-size", "128"]),
     );
     let actual = fs::read(pcm).unwrap();
     let expected = include_bytes!("../../../tests/reference/offline128.f32le");
@@ -300,7 +335,8 @@ fn default_render_keeps_float_wav_and_the_exact_arrangement_until_tail_is_reques
         let target = dir.path().join(name);
         let report = success(ndms("render").arg(&target).args(args));
         assert_eq!(report["frames"], frames);
-        assert_eq!(report["block_size"], 128);
+        // AudioExporter.cs 17
+        assert_eq!(report["block_size"], 8192);
         assert_eq!(report["gain"], 1.0);
         let file = if target.is_dir() {
             let mut files = fs::read_dir(target).unwrap();
@@ -329,6 +365,8 @@ fn export_tail_and_raw_range_preserve_position_and_unsupported_options_publish_n
         "--frames",
         "1",
         "--one-bar-tail",
+        "--block-size",
+        "128",
     ]));
     assert_eq!(report["frames"], 96001);
     let data = fs::read(&raw).unwrap();

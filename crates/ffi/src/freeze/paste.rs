@@ -9,6 +9,7 @@ use std::{
 };
 
 use ndms_media::Audio;
+use ndms_session::whole_frames;
 use serde_json::{Value, json};
 
 use crate::{NotaEngine, NotaResult, access, state::Engine};
@@ -217,9 +218,8 @@ impl Clip {
             } => {
                 let anchor = engine.seconds_at_beat(self.beats.start);
                 let cuts = |beat: f64| {
-                    ((engine.seconds_at_beat(beat) - anchor) * per_second)
-                        .trunc()
-                        .clamp(0.0, *frames)
+                    let elapsed = engine.seconds_at_beat(beat) - anchor;
+                    (whole_frames(elapsed * per_second) as f64).min(*frames)
                 };
                 let first = if head_changed { cuts(beats.start) } else { 0.0 };
                 let last = if tail_changed {

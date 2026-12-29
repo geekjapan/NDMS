@@ -340,7 +340,7 @@ impl Key {
             }
             return;
         }
-        let (pitch, down) = match event {
+        let (pitch, down) = match event.with_normalized_controller() {
             MidiEventKind::AllNotesOff => {
                 self.held.fill(0);
                 self.order_len = 0;
@@ -362,9 +362,13 @@ impl Key {
                 }
                 return;
             }
-            MidiEventKind::PitchBend { value } => {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
                 if let MidiKey::Note(note) = &mut self.current {
-                    note.wheel = ndms_midi::normalized_wheel(value);
+                    note.wheel = value;
                 }
                 return;
             }

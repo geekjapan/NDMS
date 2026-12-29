@@ -7,9 +7,10 @@ use crate::settings::{
     Shortcut::{GridAdaptive, GridNarrower, GridSnap, GridTriplets, GridWider},
 };
 use eframe::egui::{self, Ui};
-
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 use serde::{Deserialize, Serialize};
+
+use crate::{Action, theme::MUTED};
 
 pub(crate) const GRID_KEYS: [Shortcut; 5] = [
     GridNarrower,
@@ -18,8 +19,6 @@ pub(crate) const GRID_KEYS: [Shortcut; 5] = [
     GridSnap,
     GridAdaptive,
 ];
-
-use crate::theme::MUTED;
 
 const FIXED: [Step; 8] = [
     Step(0),
@@ -34,6 +33,24 @@ const FIXED: [Step; 8] = [
 const FIRST_BAR: i8 = 5;
 const MIN_ADAPTIVE: i8 = -9;
 const MAX_LINES: usize = 4096;
+const BAR_EPSILON: f64 = 1e-6;
+
+pub(crate) fn shortcuts(ctx: &egui::Context, prefs: &Preferences, actions: &mut Vec<Action>) {
+    let host = ctx.viewport_id();
+    ctx.input_mut(|input| {
+        if !input.focused
+            || input.viewport().minimized == Some(true)
+            || input.events.contains(&egui::Event::WindowFocused(false))
+        {
+            return;
+        }
+        for id in GRID_KEYS {
+            if prefs.consume(input, id) {
+                actions.push(Action::Grid(id, host));
+            }
+        }
+    });
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 enum Density {
@@ -138,7 +155,8 @@ impl GridSettings {
                 .map(Step)
                 .find(|step| {
                     let beats = step.beats(bar, self.feel);
-                    (step.0 >= FIRST_BAR || beats < bar) && beats * pixels_per_beat >= min_pixels
+                    (step.0 >= FIRST_BAR || beats < bar - BAR_EPSILON)
+                        && beats * pixels_per_beat >= min_pixels
                 })
                 .unwrap_or(FIXED[FIXED.len() - 1])
         };
@@ -157,15 +175,22 @@ impl GridSettings {
         }
     }
 
-    pub(crate) fn control(&mut self, ui: &mut Ui, zoom: f64, bar: f64, dotted: bool) {
-        let (snap, draw) = self.resolve(zoom, bar);
+    fn label(self, snap: Step) -> String {
         let division = snap.label(self.feel);
-        let label = if self.auto {
+        if self.auto {
             format!("Auto · {division}")
         } else {
             division
-        };
-        let mut text = egui::RichText::new(label);
+        }
+    }
+
+    pub(crate) fn resolution_label(self, scale: GridScale) -> String {
+        self.label(self.resolve(scale.zoom, scale.bar).0)
+    }
+
+    pub(crate) fn control(&mut self, ui: &mut Ui, zoom: f64, bar: f64, dotted: bool) {
+        let (snap, draw) = self.resolve(zoom, bar);
+        let mut text = egui::RichText::new(self.label(snap));
         if !self.snap || snap != draw {
             text = text.color(MUTED);
         }
@@ -181,6 +206,16 @@ impl GridSettings {
     }
 
     pub(crate) fn menu(&mut self, ui: &mut Ui, dotted: bool) {
+        let height = (ui.ctx().content_rect().height() - 24.).max(32.);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height)
+            .show(ui, |ui| self.options(ui, dotted));
+    }
+
+    fn options(&mut self, ui: &mut Ui, dotted: bool) {
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.spacing_mut().interact_size.y = 24.;
         self.menu_steps(ui, dotted);
         if ui
             .selectable_label(self.feel == Feel::Triplet, "Triplets")
@@ -250,14 +285,6 @@ impl GridSettings {
         } else {
             feel
         };
-    }
-
-    pub(crate) fn shortcut(&mut self, input: &mut egui::InputState, prefs: &Preferences) {
-        for id in GRID_KEYS {
-            if prefs.consume(input, id) {
-                self.apply(id);
-            }
-        }
     }
 
     pub(crate) fn apply(&mut self, id: Shortcut) {
@@ -389,13 +416,33 @@ pub(crate) struct GridLines {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct GridScale {
+    pub(crate) zoom: f64,
+    pub(crate) bar: f64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct EditGrid<'a> {
     pub(crate) meter: &'a MeterMap,
     pub(crate) settings: GridSettings,
     pub(crate) zoom: f64,
 }
 
+struct GridSpan {
+    start: f64,
+    end: f64,
+    interval: f64,
+    last_index: f64,
+}
+
 impl EditGrid<'_> {
+    pub(crate) fn scale(self, beat: f64) -> GridScale {
+        GridScale {
+            zoom: self.zoom,
+            bar: self.meter.at_beat(beat).marker.beats_per_bar(),
+        }
+    }
+
     pub(crate) fn step(self, beat: f64) -> f64 {
         let width = self.meter.at_beat(beat).marker.beats_per_bar();
         self.settings
@@ -409,11 +456,22 @@ impl EditGrid<'_> {
         if !self.settings.snap {
             return beat;
         }
-        let (left, right) = self.neighbours(beat, false);
-        if beat - left < right - beat {
-            left
+        let GridSpan {
+            start,
+            end,
+            interval,
+            last_index,
+        } = self.span(beat, false);
+        // Round within the bar first. The following bar or meter change wins only
+        // when strictly closer than the last interior subdivision (Nota SnapBeat).
+        let index = ((beat - start) / interval)
+            .round_ties_even()
+            .min(last_index);
+        let snapped = start + index * interval;
+        if snapped >= end || end - beat < (snapped - beat).abs() {
+            end
         } else {
-            right
+            snapped
         }
     }
 
@@ -423,7 +481,12 @@ impl EditGrid<'_> {
         if direction < 0.0 { left } else { right }
     }
 
-    fn neighbours(self, beat: f64, draw: bool) -> (f64, f64) {
+    /// The snap lines on either side of a beat.
+    pub(crate) fn around(self, beat: f64) -> [f64; 2] {
+        self.neighbours(beat.max(0.0), false).into()
+    }
+
+    fn span(self, beat: f64, draw: bool) -> GridSpan {
         let regions = self.meter.regions();
         let i = regions
             .partition_point(|region| region.start_beat <= beat)
@@ -436,22 +499,39 @@ impl EditGrid<'_> {
         let step = if draw { visible } else { snap };
         let mut interval = step.beats(width, self.settings.feel);
         let local = (beat - start_beat).max(0.0);
-        let (start, end) = if step.0 >= FIRST_BAR || interval >= width {
-            if step.0 < FIRST_BAR {
-                interval = width;
-            }
+        let (start, end, last_index) = if interval >= width - BAR_EPSILON {
             // Keep the clamped Auto ladder readable when even four bars are narrower than one point.
             if (draw || self.settings.auto) && interval * self.zoom < 1.0 {
                 interval *= (1.0 / (interval * self.zoom)).ceil();
             }
-            (start_beat, f64::INFINITY)
+            (start_beat, f64::INFINITY, f64::INFINITY)
         } else {
             let bar = (local / width).floor();
-            (start_beat + bar * width, start_beat + (bar + 1.0) * width)
+            let last = ((width - BAR_EPSILON) / interval).ceil() - 1.0;
+            (
+                start_beat + bar * width,
+                start_beat + (bar + 1.0) * width,
+                last,
+            )
         };
         let end = regions
             .get(i + 1)
             .map_or(end, |next| end.min(next.start_beat));
+        GridSpan {
+            start,
+            end,
+            interval,
+            last_index,
+        }
+    }
+
+    fn neighbours(self, beat: f64, draw: bool) -> (f64, f64) {
+        let GridSpan {
+            start,
+            end,
+            interval,
+            ..
+        } = self.span(beat, draw);
         let index = ((beat - start).max(0.0) / interval).floor();
         let mut left = start + index * interval;
         let mut right = (start + (index + 1.0) * interval).min(end);
@@ -630,6 +710,51 @@ mod tests {
             zoom: 512.0,
         };
         assert_eq!(dotted.snap(0.18), 0.1875);
+    }
+
+    #[test]
+    fn f0268_midpoint_snaps_use_even_steps_inside_the_bar_and_keep_the_last_subdivision() {
+        let grid = EditGrid {
+            meter: &MeterMap::default(),
+            settings: GridSettings {
+                auto: false,
+                ..GridSettings::default()
+            },
+            zoom: 64.,
+        };
+        assert_eq!(
+            [0.5, 1.5, 2.5, 3.5, 4.5].map(|beat| grid.snap(beat)),
+            [0., 2., 2., 3., 4.]
+        );
+        let bars = EditGrid {
+            settings: GridSettings {
+                fixed: Step(5),
+                ..grid.settings
+            },
+            ..grid
+        };
+        assert_eq!([2., 6., 10.].map(|beat| bars.snap(beat)), [0., 8., 8.]);
+    }
+
+    #[test]
+    fn f0268_fixed_notes_longer_than_a_bar_keep_their_step_until_a_meter_change() {
+        let meter = MeterMap::new(&[MeterMarker::new(0, 1, 4), MeterMarker::new(5, 4, 4)]).unwrap();
+        let grid = EditGrid {
+            meter: &meter,
+            settings: GridSettings {
+                auto: false,
+                fixed: Step(4),
+                ..GridSettings::default()
+            },
+            zoom: 64.,
+        };
+        assert_eq!(grid.snap(1.2), 2.);
+        assert_eq!(grid.snap(4.6), 5.);
+        assert_eq!(grid.nudge(2., 1.), 4.);
+        assert_eq!(
+            grid.lines(0., 5., PhraseBars::Off).bars,
+            [(1, 0.), (3, 2.), (5, 4.), (6, 5.)]
+        );
     }
 
     #[test]

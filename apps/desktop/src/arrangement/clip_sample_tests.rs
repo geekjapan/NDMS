@@ -31,16 +31,23 @@ fn project_with_audio(
     frames: Vec<[f32; 2]>,
     configure: impl FnOnce(&mut Value),
 ) -> (tempfile::TempDir, Desktop) {
+    let audio = Audio {
+        sample_rate: 24_000,
+        frames,
+    };
+    project_with_file(ctx, &audio, configure)
+}
+
+pub(super) fn project_with_file(
+    ctx: &Context,
+    audio: &Audio,
+    configure: impl FnOnce(&mut Value),
+) -> (tempfile::TempDir, Desktop) {
     crate::theme::install_offscreen(ctx, false);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Samples.nota");
     fs::create_dir_all(root.join("samples")).unwrap();
-    Audio {
-        sample_rate: 24_000,
-        frames,
-    }
-    .write_wav(&root.join("samples/input.wav"))
-    .unwrap();
+    audio.write_wav(&root.join("samples/input.wav")).unwrap();
     let mut manifest = json!({
             "formatVersion": 39,
             "transport": {"bpm": 120},

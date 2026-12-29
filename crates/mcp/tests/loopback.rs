@@ -28,22 +28,39 @@ mod kit_tools;
 
 #[path = "loopback/device_actions.rs"]
 mod device_actions;
+#[path = "loopback/device_transfer.rs"]
+mod device_transfer;
 #[path = "loopback/midi_profiles.rs"]
 mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
+#[path = "loopback/mosaic_profile.rs"]
+mod mosaic_profile;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The server ends an unanswered owner review after 90 seconds. Wait for that answer.
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(100);
 
 #[derive(Clone, Copy)]
 struct Client(SocketAddr);
 
 impl Client {
     fn send(self, host: &str, headers: &str, path: &str, body: &str) -> (u16, String) {
+        self.send_within(TIMEOUT, host, headers, path, body)
+    }
+
+    fn send_within(
+        self,
+        reply: Duration,
+        host: &str,
+        headers: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect_timeout(&self.0, TIMEOUT).unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(reply)).unwrap();
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
         write!(
             stream,
@@ -58,8 +75,13 @@ impl Client {
     }
 
     fn request(self, method: &str, params: Value) -> Value {
+        self.request_within(TIMEOUT, method, params)
+    }
+
+    fn request_within(self, reply: Duration, method: &str, params: Value) -> Value {
         let body = json!({"jsonrpc": "2.0", "id": 17, "method": method, "params": params});
-        let (status, reply) = self.send(
+        let (status, reply) = self.send_within(
+            reply,
             &self.0.to_string(),
             "Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n",
             "/",
@@ -3175,7 +3197,7 @@ fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
         let saved = client.tool("get_overview", json!({}), None);
         let stamp = recent(&saved).clone();
         let mut invalid = args(false);
-        invalid["atIndex"] = json!(99);
+        invalid["index"] = json!(99);
         let error = client.tool("move_device_to_track", invalid, Some(&stamp));
         assert_eq!(error["result"]["isError"], true);
         assert_eq!(recent(&error), &stamp);
@@ -4499,6 +4521,8 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/instrument_profiles.rs"]
+mod instrument_profiles;
 #[path = "loopback/keys.rs"]
 mod keys;
 

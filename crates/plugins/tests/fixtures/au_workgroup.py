@@ -9,6 +9,14 @@ import sys
 import time
 
 root = pathlib.Path(__file__).parent
+
+
+def wait_if_slow():
+    """Answer later than the shutdown grace of live playback, as on a busy machine."""
+    if (root / "slow").exists():
+        time.sleep(0.15)
+
+
 (root / "pid").write_text(str(os.getpid()))
 with (root / "events").open("a", encoding="utf-8") as events:
     while True:
@@ -33,6 +41,8 @@ with (root / "events").open("a", encoding="utf-8") as events:
             assert not (root / "legacy").exists()
             uid = args["device_uid"]
             assert list(args) == ["device_uid"]
+            if not uid:
+                wait_if_slow()
             print(uid or "detach", file=events, flush=True)
             while (root / ("hold" if uid else "stall")).exists():
                 time.sleep(0.001)
@@ -41,6 +51,8 @@ with (root / "events").open("a", encoding="utf-8") as events:
                 print("render", file=events, flush=True)
             reply = {"result": "audio", "data": args["input"]}
         elif op in ("close", "set_offline", "open_editor"):
+            if op == "close":
+                wait_if_slow()
             print(op, file=events, flush=True)
             if op == "open_editor":
                 reply = {"result": "editor", "data": {"worker_pid": os.getpid(), "window_number": 42}}

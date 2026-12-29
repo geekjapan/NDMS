@@ -7,21 +7,25 @@ use std::f64::consts::TAU;
 use ndms_effects::DeviceAction;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
+use ndms_transport::MeterMap;
 use serde_json::Value;
 
-use crate::dsp::{Key, Stage, Sustain, exp_map, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::units::pendulum::{
+    ATTACK, DECAY, DETUNE_CENTS, FREE_SECONDS, NOTE_SECONDS, RELEASE, TONE_HZ, VOICES,
+};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 mod observation;
 
-use observation::{Generated, HISTORY};
+use observation::{BarSteps, Clock, Generated, HISTORY};
 pub use observation::{
-    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
+    PendulumWall,
 };
 
 const BALLS: usize = 6;
 const HELD: usize = 16;
-const VOICES: usize = 24;
 const IDLE_SAMPLES: usize = 16_384;
 const SUSTAIN: f64 = 0.62;
 const DIVISION: [f64; 5] = [4.0, 2.0, 1.0, 0.5, 0.25];
@@ -185,6 +189,7 @@ struct Ball {
     phase: f64,
     last_degree: Option<usize>,
     pitch: Option<i32>,
+    frames_since_note: usize,
 }
 
 #[derive(Default)]
@@ -218,12 +223,15 @@ struct Controls {
 
 pub(crate) struct Pendulum {
     rate: f64,
-    spb: f64,
+    meter: MeterMap,
+    clock: Clock,
+    /// The clock of the last block that was not asleep.
+    shown: Clock,
+    steps: BarSteps,
     controls: Controls,
     reset_pending: bool,
     quiet_samples: usize,
     grid_elapsed: f64,
-    beat: f64,
     history: [Option<Generated>; HISTORY],
     last_pitch: Option<i32>,
     balls: [Ball; BALLS],
@@ -237,7 +245,7 @@ pub(crate) struct Pendulum {
 
 impl Pendulum {
     pub(crate) fn prepare(
-        _doc: &ProjectDocument,
+        doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
         sample_rate: f64,
@@ -248,12 +256,15 @@ impl Pendulum {
         }
         let mut pendulum = Self {
             rate: sample_rate,
-            spb: 22050.0,
+            // The meter only labels the readout. The transport reports a broken one.
+            meter: MeterMap::from_manifest(doc.manifest()).unwrap_or_default(),
+            clock: Clock::default(),
+            shown: Clock::default(),
+            steps: BarSteps::default(),
             controls: Controls::default(),
             reset_pending: false,
             quiet_samples: 0,
             grid_elapsed: 0.0,
-            beat: 0.0,
             history: [None; HISTORY],
             last_pitch: None,
             balls: initial_balls(),
@@ -279,17 +290,17 @@ impl Pendulum {
             1 => controls.rate_multiplier = (normalized - 0.5) * 4.0,
             2 => controls.sync = on,
             3 => controls.sync_beats = DIVISION[steps(value, 4.0)],
-            4 => controls.free_seconds = exp_map(value, 0.1, 4.0),
+            4 => controls.free_seconds = FREE_SECONDS.display(normalized),
             5 => controls.motion = steps(value, 3.0),
             6 => controls.grid_beats = [0.0, 0.25, 0.5][steps(value, 2.0)],
             7 => controls.descending = on,
             8 => controls.spread = normalized,
             9 => controls.gate_frames = gate_frames(value, self.rate),
-            10 => controls.filter = 1.0 - (-TAU * exp_map(value, 300.0, 12000.0) / self.rate).exp(),
-            11 => controls.attack = rate(value, 0.001, 1.0, self.rate),
-            12 => controls.release = rate(value, 0.02, 3.0, self.rate),
+            10 => controls.filter = 1.0 - (-TAU * TONE_HZ.display(normalized) / self.rate).exp(),
+            11 => controls.attack = rate(value, ATTACK.0, ATTACK.1, self.rate),
+            12 => controls.release = rate(value, RELEASE.0, RELEASE.1, self.rate),
             13 => {
-                let cents = normalized * 14.0;
+                let cents = normalized * DETUNE_CENTS;
                 controls.detune = [(cents / 1200.0).exp2(), (-cents / 1200.0).exp2()];
             }
             14 => controls.volume = value * 0.22,
@@ -297,7 +308,7 @@ impl Pendulum {
             16 => controls.brightness = 0.3 + normalized,
             17 => controls.fm = normalized * 2.5,
             18 => {
-                controls.decay = ((1.0 - SUSTAIN) / (exp_map(value, 0.01, 2.0) * self.rate)) as f32
+                controls.decay = ((1.0 - SUSTAIN) / (DECAY.display(normalized) * self.rate)) as f32
             }
             19 => controls.pan = normalized,
             20 => controls.humanize = normalized,
@@ -311,9 +322,9 @@ impl Pendulum {
         self.quiet_samples = 0;
     }
 
-    fn cycle_frames(&self) -> f64 {
+    fn cycle_frames(&self, samples_per_beat: f64) -> f64 {
         if self.controls.sync {
-            self.controls.sync_beats * self.spb
+            self.controls.sync_beats * samples_per_beat
         } else {
             self.controls.free_seconds * self.rate
         }
@@ -407,7 +418,7 @@ impl Pendulum {
 }
 
 pub(super) fn gate_frames(value: f32, sample_rate: f64) -> u64 {
-    ((exp_map(value, 0.05, 1.5) * sample_rate) as u64).max(1)
+    ((NOTE_SECONDS.display(f64::from(value)) * sample_rate) as u64).max(1)
 }
 
 impl VoiceEngine for Pendulum {
@@ -456,7 +467,7 @@ impl VoiceEngine for Pendulum {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -474,16 +485,17 @@ impl VoiceEngine for Pendulum {
                 }
                 self.note_on(pitch);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(channel, value);
                 while let Some(released) = self.sustain.release_next() {
                     self.note_off(released.pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
@@ -499,13 +511,18 @@ impl VoiceEngine for Pendulum {
         if std::mem::take(&mut self.reset_pending) {
             self.balls = initial_balls();
         }
-        let base_rate = self.controls.rate_multiplier / self.cycle_frames();
+        let base_rate = self.controls.rate_multiplier / self.cycle_frames(self.clock.spb);
         let increments: [f64; BALLS] = std::array::from_fn(|i| base_rate * self.ball_spread(i));
-        let grid_frames = self.controls.grid_beats * self.spb;
-        let beats_per_sample = self.spb.recip();
-        let end_beat = self.beat + output.len() as f64 * beats_per_sample;
+        let grid_frames = self.controls.grid_beats * self.clock.spb;
+        let beats_per_sample = self.clock.spb.recip();
+        let frames = output.len();
+        for ball in &mut self.balls {
+            ball.frames_since_note = ball.frames_since_note.saturating_add(frames);
+        }
         let mut peak = 0.0_f32;
         for (offset, frame) in output.iter_mut().enumerate() {
+            // Nota adds up single frames, which decides the step of a note on a grid line.
+            self.clock.beat += beats_per_sample;
             let evaluate = if grid_frames > 0.0 {
                 self.grid_elapsed += 1.0;
                 if self.grid_elapsed >= grid_frames {
@@ -538,9 +555,10 @@ impl VoiceEngine for Pendulum {
                         );
                         let pan = ((pos - 0.5) * 2.0 * self.controls.pan).clamp(-1.0, 1.0);
                         ball.pitch = Some(pitch);
+                        ball.frames_since_note = frames - offset - 1;
                         self.last_pitch = Some(pitch);
-                        let beat = self.beat + (offset + 1) as f64 * beats_per_sample;
-                        Generated::record(&mut self.history, beat, pitch);
+                        Generated::record(&mut self.history, self.clock.beat, pitch);
+                        self.steps.record(&self.clock, pitch);
                         self.trigger(pitch, pan as f32);
                     }
                 }
@@ -607,7 +625,7 @@ impl VoiceEngine for Pendulum {
                 *out += value;
             }
         }
-        self.beat = end_beat;
+        self.shown = self.clock;
         // A held or latched chord may generate the next note without another event.
         if self.held_count != 0 || peak > 1e-5 || self.voices.iter().any(|v| v.stage != Stage::Off)
         {
@@ -626,7 +644,6 @@ impl VoiceEngine for Pendulum {
     fn reset(&mut self) {
         self.release_for_playback_seek();
         self.reset_pending = false;
-        self.beat = 0.0;
         self.balls = initial_balls();
         self.grid_elapsed = 0.0;
         self.rng = SEED;
@@ -641,26 +658,31 @@ impl VoiceEngine for Pendulum {
         let gate = bounds
             .get(&9)
             .map_or(self.controls.gate_frames, |v| gate_frames(v[1], self.rate));
-        let release = bounds
-            .get(&12)
-            .map_or(self.controls.release, |v| rate(v[1], 0.02, 3., self.rate));
+        let release = bounds.get(&12).map_or(self.controls.release, |v| {
+            rate(v[1], RELEASE.0, RELEASE.1, self.rate)
+        });
         gate.saturating_add(crate::dsp::release_frames(release))
     }
 
     fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
         self.set_samples_per_beat(samples_per_beat);
+        self.clock.playing = playing;
+        if beat.is_finite() {
+            self.clock
+                .set_meter(self.meter.at_beat(beat + 1e-10).marker);
+        }
         if playing && beat.is_finite() {
-            if beat < self.beat - 2.0 / self.spb {
+            if beat < self.clock.beat - 2.0 / self.clock.spb {
                 self.history.fill(None);
                 self.last_pitch = None;
             }
-            self.beat = beat;
+            self.clock.beat = beat;
         }
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
         if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
-            self.spb = samples_per_beat;
+            self.clock.spb = samples_per_beat;
         }
     }
 }
@@ -670,6 +692,7 @@ fn initial_balls() -> [Ball; BALLS] {
         phase: i as f64 / BALLS as f64,
         last_degree: None,
         pitch: None,
+        frames_since_note: usize::MAX,
     })
 }
 

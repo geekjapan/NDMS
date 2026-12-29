@@ -447,6 +447,45 @@ fn custom_instrument_expression_targets_the_current_note_and_inherits_channel_co
 }
 
 #[test]
+fn custom_instrument_reads_continuous_controls_between_midi_steps() {
+    let bytes = compile(
+        r#"export default device({
+            kind: "instrument", voices: 1,
+            voice: { process() { return [note.hz / 440, note.pressure + 2 * note.slide]; } }
+        });"#,
+    )
+    .unwrap();
+    let render = |kind| {
+        let mut instance = load(&bytes).prepare(RATE, BLOCK).unwrap();
+        let events = [
+            midi(true, 0, 69, 127, 1),
+            MidiEvent {
+                kind,
+                ..midi(true, 0, 69, 127, 1)
+            },
+        ];
+        let mut output = [[0.0; 2]; 1];
+        realtime(|| instance.process_instrument(&mut output, &events, context(0))).unwrap();
+        output[0]
+    };
+    for kind in [
+        MidiEventKind::PitchBend { value: 12_289 },
+        MidiEventKind::ChannelPressure { value: 41 },
+        MidiEventKind::ControlChange {
+            controller: 74,
+            value: 93,
+        },
+    ] {
+        assert_eq!(render(kind), render(kind.with_normalized_controller()));
+    }
+    let bent = render(MidiEventKind::controller(128, 0.500_02));
+    assert!((bent[0] - 2_f32.powf(2.0 * 0.500_02 / 12.0)).abs() < 1e-6);
+    assert_ne!(bent, render(MidiEventKind::controller(128, 0.5)));
+    assert_eq!(render(MidiEventKind::controller(129, 0.503))[1], 0.503);
+    assert_eq!(render(MidiEventKind::controller(74, 0.251))[1], 0.502);
+}
+
+#[test]
 fn midi_preserves_routes_schedules_release_and_cancels_on_revoke() {
     let bytes = event_program();
     let approval = Approval::for_reviewed_digest(ProgramDigest::of(&bytes));

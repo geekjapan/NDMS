@@ -2,7 +2,7 @@
 // Device clipboard semantics follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-mod assets;
+pub(super) mod assets;
 
 use std::{collections::BTreeSet, io, sync::Arc};
 
@@ -562,7 +562,7 @@ fn clipboard_code(kind: DeviceKind, row: &Value) -> Result<i32, SessionError> {
     }
 }
 
-fn custom(kind: DeviceKind, builtin: i32) -> bool {
+pub(super) fn custom(kind: DeviceKind, builtin: i32) -> bool {
     matches!(
         (kind, builtin),
         (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7) | (DeviceKind::Instrument, 20)

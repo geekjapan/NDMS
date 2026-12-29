@@ -3,8 +3,8 @@
 // Legacy transport ABI and meter layout follow Nota ea4778c2.
 
 mod click;
-mod clock;
-mod mapping;
+pub(crate) mod clock;
+pub(crate) mod mapping;
 pub(crate) mod placement;
 mod presentation;
 mod sections;
@@ -105,7 +105,11 @@ fn meter_row(marker: MeterMarker) -> Value {
     })
 }
 
+/// The loaded markers. An unreadable list counts as none, as Nota never loads it.
 fn explicit_meter(manifest: &Value) -> &[Value] {
+    if MeterMap::stored(manifest).is_err() {
+        return &[];
+    }
     manifest["transport"]["meterMarkers"]
         .as_array()
         .map_or(&[], Vec::as_slice)

@@ -7,7 +7,7 @@ pub(super) use input::Input;
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
 use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{AutomationTarget, ProjectSession, TrackId};
 use std::collections::BTreeMap;
 
 use super::{Playback, array, stamp};
@@ -84,13 +84,45 @@ impl Playback {
         touches: &[(Fader, f64)],
         master_pan: Option<f32>,
     ) {
+        let mut values = Vec::new();
+        let mut held_pan = None;
+        for &(target, value) in &self.held_mix {
+            match target {
+                AutomationTarget::Volume { track } => values.push((Fader::Volume(track), value)),
+                AutomationTarget::Pan { track } => values.push((Fader::Pan(track), value)),
+                AutomationTarget::MasterVolume => values.push((Fader::MasterVolume, value)),
+                AutomationTarget::MasterPan => held_pan = Some(value as f32),
+                _ => {}
+            }
+        }
+        // The last value for a fader wins, so a live touch moves a held one.
+        values.extend_from_slice(touches);
+        let master_pan = master_pan.or(held_pan);
         if let Some(output) = &mut self.output {
             let control = output.control();
             // Keep the audible touch until its committed graph arrives, unless preparation failed.
-            if !preview_mix(control, session, touches, master_pan) && self.pending.is_none() {
+            if !preview_mix(control, session, &values, master_pan) && self.pending.is_none() {
                 control.clear_mix_previews();
             }
         }
+    }
+
+    /// Whether the running graph can stand for the next revision once `hold_mix` moves its faders.
+    pub(crate) fn can_hold_mix(&self, session: &ProjectSession) -> bool {
+        self.output.is_some()
+            && self.graph_target == Some(stamp(session))
+            && self.pending.is_none()
+            && self.hosted_install.is_none()
+            && self.custom_replacement.is_none()
+            && self.unpublished_non_routing_edit.is_none()
+            && self.listener_graph.transport.is_empty()
+    }
+
+    /// Keep these faders on the running graph until the next graph brings its own values.
+    pub(crate) fn hold_mix(&mut self, faders: Vec<(AutomationTarget, f64)>) {
+        self.held_mix
+            .retain(|(held, _)| faders.iter().all(|(target, _)| target != held));
+        self.held_mix.extend(faders);
     }
 
     pub(crate) fn clear_mix_previews(&mut self) {
@@ -100,7 +132,7 @@ impl Playback {
     }
 }
 
-fn preview_mix(
+pub(crate) fn preview_mix(
     control: &mut Control,
     session: &ProjectSession,
     touches: &[(Fader, f64)],

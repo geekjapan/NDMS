@@ -169,6 +169,7 @@ impl Desktop {
                 translation.text("Menu"),
             )
         });
+        crate::connections::assistant_manual::outline(ui, &button, "ui:transport.menu");
         let center = button.rect.center();
         let foreground = ui.style().interact(&button).fg_stroke.color;
         for offset in [-4.0, 0.0, 4.0] {
@@ -269,12 +270,15 @@ impl Desktop {
     ) {
         let ctx = &ui.ctx().clone();
         let mut grid = self
-            .grid_target(ctx)
-            .map(|target| (target, *self.settings.current.grid_mut(target)));
+            .grid_target(ctx, ctx.viewport_id())
+            .map(|(target, _)| (target, *self.settings.current.grid_mut(target)));
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();
         let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+        if !self.collapsed_app_menu(ctx) {
+            crate::connections::assistant_manual::outline(ui, &file.response, "ui:transport.menu");
+        }
         if initial_focus {
             file.response.request_focus();
         }
@@ -359,6 +363,7 @@ impl Desktop {
             if self.workspace.is_some() && !self.show_welcome {
                 self.command_menu(ui, ToggleDetail, Some(self.detail_docked()), actions);
                 self.command_menu(ui, ShowDevices, None, actions);
+                self.command_menu(ui, PopOutDetail, None, actions);
                 self.command_menu(
                     ui,
                     ToggleOverview,
@@ -669,16 +674,20 @@ impl Desktop {
             }
             PopOutDetail => {
                 if let Some(ws) = &mut self.workspace {
-                    if !ws.editor.is_floating()
-                        && (self.devices_detail_visible
-                            || ws.arrangement.selection.is_none_or(|s| s.clip.is_none()))
-                    {
-                        prefs.detached_clip_show_devices = true;
+                    if !ws.editor.is_floating() {
+                        let has_clip = if self.view == View::Session {
+                            self.studio.selected_clip_slot(&ws.session).is_some()
+                        } else {
+                            ws.arrangement.selection.is_some_and(|s| s.clip.is_some())
+                        };
+                        if self.devices_detail_visible || !has_clip {
+                            prefs.detached_clip_show_devices = true;
+                        }
+                        self.devices_detail_visible |= !has_clip;
+                        self.editor_visible = !self.devices_detail_visible;
                     }
                     ws.editor.toggle_floating(ctx);
-                    self.editor_visible = true;
                     self.clip_maximized = false;
-                    self.devices_detail_visible = false;
                 }
             }
             ShowScripts => self.toggle_scripts_dock(ctx),

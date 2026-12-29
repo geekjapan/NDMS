@@ -397,10 +397,6 @@ impl Expression {
     }
 }
 
-pub fn wheel(value: u16) -> f32 {
-    ndms_midi::normalized_wheel(value)
-}
-
 pub fn velocity(value: u8) -> f32 {
     f32::from(value.min(127)) / 127.0
 }
@@ -454,9 +450,9 @@ pub struct Sustain {
 }
 
 impl Sustain {
-    pub fn pedal(&mut self, channel: u8, value: u8) {
+    pub fn pedal(&mut self, channel: u8, value: f32) {
         let mask = 1 << channel.min(15);
-        if value >= 64 {
+        if value >= 0.5 {
             self.held |= mask;
         } else {
             self.held &= !mask;

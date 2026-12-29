@@ -15,6 +15,7 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
 mod grain;
 mod keys;
 mod sampler;
+mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
 const DOCK: &str = "デバイスエディターをドックに戻す";
@@ -530,7 +531,8 @@ fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
         .nodes
         .iter()
         .filter_map(|(id, node)| {
-            if node.label() == Some("Position · %") && node.supports_action(AccessAction::SetValue)
+            // Named after the parameter and stored 0–1, as Knob.cs:141-143 types it.
+            if node.label() == Some("Osc1 Position") && node.supports_action(AccessAction::SetValue)
             {
                 Some((*id, node.bounds()?))
             } else {
@@ -543,7 +545,7 @@ fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
         .frame(vec![Event::AccessKitActionRequest(ActionRequest {
             action: AccessAction::SetValue,
             target: position,
-            data: Some(ActionData::NumericValue(65.0)),
+            data: Some(ActionData::NumericValue(0.65)),
         })])
         .1;
     assert_eq!(actions.len(), 1);
@@ -1230,7 +1232,7 @@ fn assert_detached_pad_approval(
         test.app
             .device_editor
             .plugins
-            .seed_reviewed_test_instrument(generation, plugin, binary);
+            .seed_reviewed_test_plugin(generation, plugin, true, binary);
     }
     test.app.settings.current.language = Language::English;
     let track = test.session().track_id(2).unwrap();
@@ -3035,6 +3037,18 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
             ]);
             out = draw(vec![]);
         }
+        if chain == 2 {
+            // Bass keeps its two envelopes on the Mod page: BassInstrumentCard.cs:44.
+            let page = text_position(&out.shapes, "Mod");
+            let button = |pressed| Event::PointerButton {
+                pos: page,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![Event::PointerMoved(page), button(true), button(false)]);
+            out = draw(vec![]);
+        }
         if chain == 0 {
             text_position(&out.shapes, &crate::editor::note_name(61));
             text_position(&out.shapes, "Osc · Mix");
@@ -3286,4 +3300,346 @@ fn pentad_rack_editor_switches_between_gui_and_named_params_and_preserves_siblin
     assert_eq!(test.session().rack_state(parent).unwrap(), rack);
     test.dispatch(vec![Action::Redo]);
     assert_eq!(test.session().rack_state(parent).unwrap(), edited);
+}
+
+#[test]
+fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        name: "Room FX".into(),
+        effects: vec![
+            Child {
+                kind: 4,
+                ..Default::default()
+            },
+            Child {
+                kind: 20,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let (doc, state) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["state"] = json!(state);
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    test.open_control("Audio Effect Rack");
+    test.open_control("Room FX");
+    test.open_control("Chamber: Dedicated device editor");
+    test.until_visible("Load IR…");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.wav");
+    let mut frames = vec![[0.0; 2]; 1024];
+    frames[0] = [0.5, -0.25];
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let before = test.session().stamp();
+    let begin = |test: &mut DesktopTest, path: &std::path::Path, external| {
+        let (tree, _) = test.frame(vec![]);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Impulse response · Drag to trim · Double-click to reset"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap();
+        let point = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.) as f32,
+            ((bounds.y0 + bounds.y1) / 2.) as f32,
+        );
+        if external {
+            let (_, edits) = test.frame_with_drops(
+                vec![Event::PointerMoved(point)],
+                vec![egui::DroppedFile {
+                    path: Some(path.to_owned()),
+                    ..Default::default()
+                }],
+            );
+            assert!(edits.is_empty());
+        } else {
+            let button = |pressed| Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            test.frame(vec![Event::PointerMoved(point), button(true)]);
+            egui::DragAndDrop::set_payload(
+                &test.ctx,
+                crate::browser::BrowserAudio(path.to_owned()),
+            );
+            test.frame(vec![Event::PointerMoved(point)]);
+            let (_, edits) = test.frame(vec![button(false)]);
+            assert!(edits.is_empty());
+        }
+        let request = test
+            .app
+            .device_editor
+            .effect_request
+            .take()
+            .expect("rack IR request");
+        test.app.card_request(&test.ctx, request).unwrap();
+        assert!(test.app.card_job.is_some());
+    };
+    let finish = |test: &mut DesktopTest, error| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while test.app.card_job.is_some() {
+            assert!(Instant::now() < deadline);
+            test.app.tick_card_job(&test.ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let notice = test.app.notice.take().unwrap();
+        assert_eq!(notice.error, error, "{}", notice.message);
+    };
+    begin(&mut test, &path, false);
+    finish(&mut test, false);
+    assert_eq!(test.session().stamp().revision, before.revision + 1);
+    let loaded = test.session().rack_state(test.rack).unwrap();
+    assert_eq!(loaded.chains[0].effects[0], rack.chains[0].effects[0]);
+    let chamber = &loaded.chains[0].effects[1];
+    assert_eq!(chamber.params[6], 1.0);
+    assert_eq!(&chamber.payload.bytes().unwrap()[16..24], b"Sample 2");
+    test.until_visible("Load IR…");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), rack);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
+    test.until_visible("Load IR…");
+    crate::devices_editor::tests::text_position(&test.shapes, "48 kHz · stereo");
+    crate::devices_editor::tests::text_position(&test.shapes, "Sample 2");
+    assert!(
+        crate::devices_editor::tests::find_text_position(&test.shapes, "IR waveform unavailable")
+            .is_none()
+    );
+    // The codec fixtures are sparse synthetic impulses, with four distinct
+    // convolution paths in the FLAC and a gapless mono impulse in the MP3.
+    for (filename, bytes, label, channels) in [
+        (
+            "quad.flac",
+            include_bytes!("../../../../../crates/import/tests/fixtures/chamber-quad.flac")
+                .as_slice(),
+            "48 kHz · 4-ch",
+            4,
+        ),
+        (
+            "mono.mp3",
+            include_bytes!("../../../../../crates/import/tests/fixtures/impulses.mp3").as_slice(),
+            "44.1 kHz · mono",
+            1,
+        ),
+    ] {
+        let source = dir.path().join(filename);
+        std::fs::write(&source, bytes).unwrap();
+        begin(&mut test, &source, true);
+        finish(&mut test, false);
+        std::fs::remove_file(source).unwrap();
+        test.until_visible("Load IR…");
+        crate::devices_editor::tests::text_position(&test.shapes, label);
+        let state = test.session().rack_state(test.rack).unwrap();
+        let bytes = state.chains[0].effects[1].payload.bytes().unwrap();
+        let preview = ndms_effects::ChamberIrPreview::from_state(bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.channels, channels);
+        assert!(preview.peaks.contains(&1.0));
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
+    }
+    begin(&mut test, &path, true);
+    test.app.device_editor.close_window();
+    finish(&mut test, true);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
+}
+
+#[test]
+fn f1547_rack_vocoder_keeps_its_internal_carrier_across_size_changes() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    for kind in [RackKind::Audio, RackKind::Instrument] {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            name: "Test voice".into(),
+            instrument: if kind == RackKind::Instrument {
+                Child {
+                    kind: 0,
+                    ..Default::default()
+                }
+            } else {
+                Child::default()
+            },
+            effects: vec![Child {
+                kind: 26,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (doc, state) = project()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut data = doc.manifest().clone();
+        if kind == RackKind::Audio {
+            data["tracks"][0]["devices"][0]["state"] = json!(state);
+        } else {
+            data["tracks"].as_array_mut().unwrap().push(json!({
+                "type":1, "name":"Keys", "instrument":{"kind":3,"state":state}
+            }));
+        }
+        let mut test = DesktopTest::with_project(doc.with_manifest(data).unwrap());
+        test.app.settings.current.language = Language::English;
+        let id = if kind == RackKind::Audio {
+            test.open_control("Audio Effect Rack");
+            test.rack
+        } else {
+            let track = test.session().track_id(2).unwrap();
+            test.dispatch(vec![Action::SelectTrack(track)]);
+            test.open_control("Instrument Rack");
+            test.session()
+                .device_id(track, DeviceKind::Instrument, 0)
+                .unwrap()
+        };
+        test.open_control("Test voice");
+        test.open_control("Vocoder: Dedicated device editor");
+        let (tree, _) = test.until_visible("Dock device editor");
+        assert!(control(&tree, "Carrier track").is_none());
+        let before = test.session().rack_state(id).unwrap();
+        for (button, carrier, view) in [("Noise", 0.5, 0.), ("S", 0.5, 1.), ("Saw", 0., 1.)] {
+            let edits = test.click_text(button);
+            assert_eq!(edits.len(), 1, "{kind:?} {button}");
+            test.dispatch(edits);
+            test.until_visible("Dock device editor");
+            let state = test.session().rack_state(id).unwrap();
+            let params = &state.chains[0].effects[0].params;
+            assert_eq!(params[8], carrier);
+            assert_eq!(params.get(15).copied().unwrap_or_default(), view);
+        }
+        test.dispatch(vec![Action::Undo, Action::Undo, Action::Undo]);
+        assert_eq!(test.session().rack_state(id).unwrap(), before);
+        test.dispatch(vec![Action::Redo]);
+        assert_eq!(
+            test.session().rack_state(id).unwrap().chains[0].effects[0].params[8],
+            0.5
+        );
+    }
+}
+
+#[test]
+fn f1659_master_rack_plugin_is_approved_from_its_card_and_again_after_reopening() {
+    use ndms_plugins::{BinaryFormat, PluginId, StagedBinary};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    const ALLOW: &str = "Allow this plug-in to process audio";
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory
+        .path()
+        .join(if cfg!(windows) { "Gain.dll" } else { "Gain.so" });
+    std::fs::write(&fixture, b"synthetic binary identity").unwrap();
+    let binary = StagedBinary::stage(BinaryFormat::Vst2, &fixture)
+        .unwrap()
+        .approve();
+    let plugin = PluginId::Vst2(42);
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            payload: Payload::Bytes(b"saved gain".to_vec()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (document, reference) = project()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] =
+        json!([{"builtinKind": 1}, {"builtinKind": 5, "state": reference}]);
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let open = |test: &mut DesktopTest, suffix: &str| {
+        let generation = test.session().stamp().generation;
+        test.app.device_editor.plugins.seed_reviewed_test_plugin(
+            generation,
+            plugin,
+            false,
+            binary.clone(),
+        );
+        test.app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .select_master();
+        test.app.show_devices_detail();
+        let rack = test
+            .session()
+            .device_id(TrackId::MASTER, DeviceKind::Audio, 1)
+            .unwrap();
+        test.open_control("Audio Effect Rack");
+        test.open_control("Chain 1");
+        test.open_control(&format!("{plugin}{suffix}"));
+        rack
+    };
+    let approve = |test: &mut DesktopTest| {
+        let (_, allow) = test.until_visible(ALLOW);
+        assert!(test.press(allow).is_empty());
+        let (request, binary) = test
+            .app
+            .device_editor
+            .take_rack_hosted_request(true)
+            .unwrap();
+        test.dispatch(vec![Action::RackHosted(request, binary)]);
+    };
+    let active = |test: &DesktopTest| {
+        test.app
+            .playback
+            .hosted_plan(test.session())
+            .unwrap()
+            .is_active()
+    };
+
+    let rack = open(&mut test, " · Bypassed");
+    assert!(!active(&test));
+    approve(&mut test);
+    assert!(active(&test));
+    let device = test.session().rack_effect_id(rack, 0, 0).unwrap();
+    assert!(
+        test.app
+            .playback
+            .rack_hosted_approvals(test.session())
+            .contains_key(&device)
+    );
+    test.dispatch(vec![Action::Undo]);
+    assert!(!active(&test));
+    assert_eq!(test.session().rack_state(rack).unwrap(), state);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_effect_id(rack, 0, 0), Some(device));
+    assert!(!active(&test), "Redo must not restore an approval");
+    approve(&mut test);
+    assert!(active(&test));
+
+    let path = directory.path().join("Master.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    test.app
+        .replace(ProjectDocument::open(&path).unwrap(), &test.ctx);
+    test.app.inspector = Inspector::Devices;
+    let rack = open(&mut test, "");
+    let saved = test.session().rack_state(rack).unwrap();
+    assert!(!saved.chains[0].effects[0].bypassed);
+    assert_eq!(
+        saved.chains[0].effects[0].payload,
+        state.chains[0].effects[0].payload
+    );
+    assert!(!active(&test));
+    approve(&mut test);
+    assert!(active(&test));
 }

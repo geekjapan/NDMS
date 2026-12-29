@@ -7,7 +7,8 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use crate::{settings::Language, theme};
 
 use super::{
-    Card, Chain, DeviceEditor, array, card_name, find_card, kind, mosaic, stage_values, track_name,
+    Card, Chain, DeviceEditor, array, card_name, device_owner, find_card, kind, mosaic,
+    stage_values,
 };
 
 mod child;
@@ -39,15 +40,14 @@ impl Target {
         }
     }
 
-    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, usize, &serde_json::Value)> {
+    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let node = array(&session.document().manifest()["tracks"]).get(index)?;
+        let (node, name) = device_owner(session, self.track)?;
         Some((
             find_card(session, self.track, node, self.device)?,
-            index,
+            name,
             node,
         ))
     }
@@ -183,6 +183,51 @@ impl DeviceEditor {
         );
     }
 
+    pub(crate) fn script_target(
+        &self,
+        ws: &crate::Workspace,
+    ) -> Option<crate::custom_devices::Device> {
+        let track = ws.selected_track()?;
+        let session = &ws.session;
+        let row = session.track_index(track)?;
+        let stage = DeviceKind::Audio;
+        let focused = self.palette_anchor(session, track);
+        let device = array(&session.document().manifest()["tracks"][row]["devices"])
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                crate::custom_devices::kind(stage, value)?;
+                let id = session.device_id_at_track_index(row, stage, index)?;
+                session
+                    .plugin_id(id)
+                    .ok()?
+                    .is_none()
+                    .then_some(crate::custom_devices::Device { track, id, stage })
+            })
+            .min_by_key(|d| Some(d.id) != focused)?;
+        self.custom.can_edit_script(device).then_some(device)
+    }
+
+    pub(crate) fn edit_script(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        device: crate::custom_devices::Device,
+    ) {
+        self.select_palette_device(stamp, device.track, device.id);
+        self.custom.edit_script = Some((stamp, device));
+        self.open_detached(
+            ctx,
+            Target {
+                generation: stamp.generation,
+                track: device.track,
+                device: device.id,
+                child: None,
+            },
+            None,
+        );
+    }
+
     pub(super) fn pop_out_control(
         &mut self,
         ui: &mut Ui,
@@ -248,18 +293,25 @@ impl DeviceEditor {
         }
     }
 
-    pub(crate) fn matches_rack_sampler_popup(
+    pub(crate) fn matches_rack_sample_popup(
         &self,
         session: &ProjectSession,
         destination: &ndms_session::PreparedSampleTarget,
     ) -> bool {
-        let ndms_session::PreparedSampleTarget::RackSamplerPopup {
-            rack,
-            outer_chain,
-            chain,
-        } = *destination
-        else {
-            return false;
+        use ndms_session::PreparedSampleTarget;
+        let (rack, outer_chain, chain, stage, slot) = match *destination {
+            PreparedSampleTarget::RackSamplerPopup {
+                rack,
+                outer_chain,
+                chain,
+            } => (rack, outer_chain, chain, DeviceKind::Instrument, 0),
+            PreparedSampleTarget::RackChamber {
+                rack,
+                outer_chain,
+                chain,
+                slot,
+            } => (rack, outer_chain, chain, DeviceKind::Audio, slot),
+            _ => return false,
         };
         let EditorLocation::Detached { target, .. } = self.location else {
             return false;
@@ -269,8 +321,8 @@ impl DeviceEditor {
                 == Some(ChildAddress::Rack {
                     outer_chain,
                     chain,
-                    stage: DeviceKind::Instrument,
-                    slot: 0,
+                    stage,
+                    slot,
                 })
             && target.resolve(session).is_some()
             && self
@@ -279,7 +331,7 @@ impl DeviceEditor {
                 .is_some_and(|child| child.tracks_document(session.document()))
     }
 
-    pub(crate) fn finish_rack_sampler_assignment(
+    pub(crate) fn finish_rack_sample_assignment(
         &mut self,
         session: &ProjectSession,
         previous: &std::sync::Weak<ndms_project::ProjectDocument>,
@@ -318,7 +370,7 @@ impl DeviceEditor {
             EditorLocation::Detached { target, focus_dock } => (target, focus_dock),
         };
         let tracks = array(&session.document().manifest()["tracks"]);
-        let Some((card, index, node)) = target.resolve(session) else {
+        let Some((card, track_name, node)) = target.resolve(session) else {
             self.close_window();
             ctx.request_repaint();
             return;
@@ -346,7 +398,6 @@ impl DeviceEditor {
             ctx.request_repaint();
             return;
         }
-        let track_name = track_name(node, index);
         let (name, location, stage, builtin) = match child_page {
             Some((page, _)) => (
                 &page.name,
@@ -621,12 +672,11 @@ impl DeviceEditor {
                                     ui,
                                     mode,
                                     child::Context {
+                                        effect_request: &mut self.effect_request,
                                         address,
                                         chain,
                                         parent: card,
-                                        rack: self.device_meters.as_ref().and_then(|meters| {
-                                            address.instrument_readback(chain, meters)
-                                        }),
+                                        meters: self.device_meters.as_ref(),
                                     },
                                     edits,
                                     child::Editors {

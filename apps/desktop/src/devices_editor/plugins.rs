@@ -31,6 +31,7 @@ mod mcp;
 mod picture;
 mod presets;
 mod project_save;
+mod remote;
 
 use project_save::{Capture, Snapshot};
 
@@ -59,6 +60,7 @@ pub(super) struct PluginInspector {
     approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
+    pub(super) rack_parameters: HashMap<DeviceId, Arc<[ndms_plugins::ParameterInfo]>>,
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
@@ -413,6 +415,23 @@ impl PluginInspector {
             .map(|binary| Some(binary.clone()))
     }
 
+    /// An open editor reports the current list. Playback keeps the list from its last start.
+    pub(super) fn rack_parameters(
+        &self,
+        device: DeviceId,
+    ) -> Option<&[ndms_plugins::ParameterInfo]> {
+        self.editor
+            .as_ref()
+            .filter(|editor| editor.target.device == device)
+            .and_then(|editor| editor.parameters.info.as_ref())
+            .map(|info| info.parameters.as_slice())
+            .or_else(|| self.rack_parameters.get(&device).map(AsRef::as_ref))
+    }
+
+    pub(super) fn plugin_name(&self, plugin: PluginId) -> Option<&str> {
+        self.binaries.name(plugin)
+    }
+
     pub(super) fn show_rack_effect(
         &mut self,
         ui: &mut Ui,
@@ -467,7 +486,7 @@ impl PluginInspector {
         let Some(device) = device else {
             return;
         };
-        let Some(leaf) = session.hosted_rack_effect(request.track, request.rack, device, plugin)
+        let Some(leaf) = session.hosted_rack_child(request.track, request.rack, device, plugin)
         else {
             return;
         };
@@ -1672,7 +1691,7 @@ fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> 
         }
         SavedState::Rack { rack, .. } => {
             let Some(leaf) =
-                session.hosted_rack_effect(target.track, rack, target.device, target.plugin)
+                session.hosted_rack_child(target.track, rack, target.device, target.plugin)
             else {
                 return Vec::new();
             };

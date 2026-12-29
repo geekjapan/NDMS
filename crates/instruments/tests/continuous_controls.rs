@@ -196,3 +196,59 @@ fn sampler_controls_follow_the_saved_program_and_do_not_seek_the_playhead() {
     }
     eprintln!("sampler: {count} controls");
 }
+
+#[test]
+fn continuous_controllers_match_hardware_at_exact_wire_values() {
+    use ndms_midi::MidiEventKind;
+    use support::{event, pedal};
+    let wire = [
+        event(0, MidiEventKind::PitchBend { value: 12288 }),
+        event(1, MidiEventKind::ChannelPressure { value: 95 }),
+        event(
+            2,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value: 32,
+            },
+        ),
+        event(
+            3,
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value: 92,
+            },
+        ),
+        note(4, 60, 103),
+        pedal(64, 64),
+        note(400, 60, 0),
+        pedal(1456, 63),
+    ];
+    let continuous = [
+        // Nota reads the wire's 14 bits over 8191 steps (MpeInput.cpp:39).
+        event(0, MidiEventKind::controller(128, 4096.0 / 8191.0)),
+        event(1, MidiEventKind::controller(129, 95.0 / 127.0)),
+        event(2, MidiEventKind::controller(1, 32.0 / 127.0)),
+        event(3, MidiEventKind::controller(74, 92.0 / 127.0)),
+        note(4, 60, 103),
+        event(64, MidiEventKind::controller(64, 0.5)),
+        note(400, 60, 0),
+        event(1456, MidiEventKind::controller(64, 0.49999)),
+    ];
+    for kind in [0, 2, 5, 6, 7, 9, 11, 13, 14, 15, 16] {
+        let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
+        let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
+        let render = |events: &[_]| {
+            let mut instrument = prepared(kind, &init);
+            let mut pcm = vec![[0.; 2]; 2048];
+            no_allocations(|| instrument.process(&mut pcm, events));
+            pcm
+        };
+        let expected = render(&wire);
+        assert!(
+            expected.as_flattened().iter().any(|x| x.abs() > 1e-5),
+            "{}",
+            row.slug
+        );
+        assert!(expected == render(&continuous), "{}", row.slug);
+    }
+}

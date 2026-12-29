@@ -140,6 +140,20 @@ fn ids(key: &str) -> &'static [ndms_instruments::Parameter] {
         .map_or(&[], |entry| entry.parameters)
 }
 
+/// The effects' own parameter names, which pages share with Nota. A card may show another label.
+static EFFECTS: LazyLock<BTreeMap<String, &'static [ndms_effects::ParameterInfo]>> =
+    LazyLock::new(|| {
+        (0..)
+            .map_while(|kind| Some((kind, ndms_effects::builtin_parameters(kind)?)))
+            .filter_map(|(kind, own)| Some((type_key(DeviceKind::Audio, kind as i32)?, own)))
+            .collect()
+    });
+
+fn own_name<'a>(key: &str, index: usize, label: &'a str) -> &'a str {
+    let own = EFFECTS.get(key).and_then(|own| own.get(index));
+    own.map_or(label, |parameter| parameter.name)
+}
+
 /// How a page names the parameter at `index`.
 fn reference(key: &str, index: usize, name: &str) -> String {
     if key.starts_with("rack:") {
@@ -148,9 +162,10 @@ fn reference(key: &str, index: usize, name: &str) -> String {
     if key.starts_with(PLUGIN) {
         return format!("{ID}{index}");
     }
-    ids(key)
-        .get(index)
-        .map_or_else(|| name.to_owned(), |entry| format!("{ID}{}", entry.id))
+    ids(key).get(index).map_or_else(
+        || own_name(key, index, name).to_owned(),
+        |entry| format!("{ID}{}", entry.id),
+    )
 }
 
 /// The parameter that a page names.
@@ -174,7 +189,12 @@ fn find<'a>(
         return params.any(|(known, _)| known == index).then_some(index);
     }
     params
-        .find(|(_, name)| name.eq_ignore_ascii_case(reference))
+        .find(|&(index, label)| {
+            // Pages edited here before used the label.
+            [own_name(key, index, label), label]
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(reference))
+        })
         .map(|(index, _)| index)
 }
 
@@ -521,6 +541,18 @@ mod tests {
         };
         let mut left = SHIPPED.iter().filter(|(key, _)| !checked.contains(*key));
         assert!(left.all(|(_, pages)| !named(pages)));
+    }
+
+    #[test]
+    fn f1055_a_page_names_an_effects_parameter_as_nota_does() {
+        let key = type_key(DeviceKind::Audio, 15).unwrap();
+        let knobs = knobs(&device(DeviceKind::Audio, 15));
+        let params = || knobs.iter().filter_map(DeviceKnob::parameter);
+        let (index, label) = params().find(|(_, name)| *name == "Input gain").unwrap();
+        assert_eq!(reference(&key, index, label), "InputGain");
+        for name in ["InputGain", "Input gain"] {
+            assert_eq!(find(&key, name, params()), Some(index), "{name}");
+        }
     }
 
     #[test]

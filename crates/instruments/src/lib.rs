@@ -12,6 +12,8 @@ mod grain;
 mod keys;
 mod monolith;
 mod mosaic;
+mod names;
+pub use names::parameter_name;
 mod operator;
 pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
@@ -19,7 +21,7 @@ mod pendulum;
 mod pentad;
 mod physical;
 mod pitch_wheel;
-pub use physical::physical_partials;
+pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::render_rhythm_voice;
@@ -27,13 +29,14 @@ mod sampler;
 mod sampler_program;
 mod synth;
 mod twin;
+pub mod units;
 pub use twin::authoring as twin_authoring;
 
 mod scope;
 pub mod soundfont;
 mod volt;
 
-pub use scope::InstrumentScope;
+pub use scope::{InstrumentScope, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
@@ -48,7 +51,8 @@ pub use mosaic::{
     read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
-    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
+    PendulumWall,
 };
 
 use std::fs::File;
@@ -198,18 +202,9 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
     dsp::release_frames(dsp::rate(peak.clamp(0.0, 1.0), min, max, sample_rate))
 }
 
-/// Normalized CV targets with a voice-safe setter and a fixed render tail.
+/// Normalized CV targets. EngineCvTopology.cpp accepts every control except the saved card size.
 pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
-    named_automation_parameter(kind, index).filter(|id| {
-        matches!(
-            (kind, *id),
-            (5, "bend" | "cutoff")
-                | (6, "fil1freq")
-                | (12, "bank" | "bank_switch" | "volume")
-                | (18, _)
-                | (16, "sym" | "dist" | "tremdepth")
-        )
-    })
+    named_automation_parameter(kind, index)
 }
 
 pub(crate) trait VoiceEngine: Send {

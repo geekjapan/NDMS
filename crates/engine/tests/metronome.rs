@@ -68,6 +68,31 @@ fn click_respects_meter_accents_and_block_partitioning() {
 }
 
 #[test]
+fn click_uses_the_base_signature_when_the_markers_cannot_be_read() {
+    let render = |markers| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "transport":{"bpm":120,"metronomeOn":true,"timeSigNumerator":3,
+                    "timeSigDenominator":4,"meterMarkers":markers},
+                "tracks":[{"type":1,"devices":[{"builtinKind":0}]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(4 * RATE as usize, 1024)
+            .unwrap()
+            .frames
+    };
+    let base = render(json!(null));
+    assert!((base[72_001][0] - click(1, 1500.0)).abs() < 1e-7);
+    assert_eq!(
+        render(json!([{"bar":1,"numerator":4,"denominator":4}])),
+        base
+    );
+}
+
+#[test]
 fn selected_click_sounds_keep_stereo_level_and_muted_step_ends_the_voice() {
     use ndms_media::Audio;
     use std::sync::Arc;

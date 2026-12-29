@@ -39,6 +39,25 @@ enum Part {
 
 use Part::*;
 
+impl Part {
+    fn manual_anchor(self) -> Option<&'static str> {
+        Some(match self {
+            Loop => "ui:transport.loop",
+            Tap => "ui:transport.tap",
+            Key => "ui:transport.key",
+            Grid => "ui:transport.grid",
+            Follow => "ui:transport.follow",
+            Snap => "ui:transport.snap",
+            MidiLearn => "ui:transport.midi-learn",
+            Remote => "ui:transport.remote",
+            Automation => "ui:transport.automation",
+            TimeSignature => "ui:transport.time-signature",
+            Mixer => "ui:transport.mixer",
+            _ => return None,
+        })
+    }
+}
+
 const BAR_ORDER: [Part; 19] = [
     Loop,
     LoopRecord,
@@ -416,7 +435,18 @@ impl Bar<'_> {
         .inner
     }
 
+    fn mixer_visible(&self) -> bool {
+        self.app.show_mixer && (self.app.detached || !self.app.clip_maximized && self.mixer_fits)
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, fit: Fit, actions: &mut Vec<Action>) {
+        if !self.mixer_visible() {
+            crate::connections::assistant_manual::redirect(
+                ui.ctx(),
+                "ui:mixer",
+                "ui:transport.mixer",
+            );
+        }
         let rect = ui.available_rect_before_wrap();
         let row_height = if fit.rows[1].is_empty() {
             fit.height()
@@ -465,6 +495,16 @@ impl Bar<'_> {
                 );
                 child.set_clip_rect(ui.clip_rect().intersect(slot.expand(1.0)));
                 self.group(&mut child, group, fit.remote_label, actions);
+                if let Group::Optional(part) = group
+                    && !matches!(part, Automation | TimeSignature | Mixer)
+                    && let Some(anchor) = part.manual_anchor()
+                {
+                    crate::connections::assistant_manual::outline_rect(
+                        &child,
+                        child.min_rect(),
+                        anchor,
+                    );
+                }
                 x += width + fit.gap;
             }
         }
@@ -491,9 +531,16 @@ impl Bar<'_> {
                                     .max_height((ui.ctx().content_rect().height() - 90.0).max(40.0))
                                     .show(ui, |ui| {
                                         for part in fit.hidden() {
-                                            ui.push_id(part, |ui| {
+                                            let row = ui.push_id(part, |ui| {
                                                 self.part(ui, part, true, true, actions)
                                             });
+                                            if let Some(anchor) = part.manual_anchor() {
+                                                crate::connections::assistant_manual::outline(
+                                                    ui,
+                                                    &row.response,
+                                                    anchor,
+                                                );
+                                            }
                                         }
                                     });
                                 ui.separator();
@@ -516,6 +563,11 @@ impl Bar<'_> {
             )
             .inner;
         let popup_id = egui::Popup::menu(&button).get_id();
+        if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+            for anchor in fit.hidden().filter_map(Part::manual_anchor) {
+                crate::connections::assistant_manual::outline(ui, &button, anchor);
+            }
+        }
         ui.data_mut(|data| data.insert_temp(egui::Id::new(OVERFLOW_ID), popup_id));
         if !button.enabled() {
             egui::Popup::close_id(ui.ctx(), popup_id);
@@ -780,10 +832,9 @@ impl Bar<'_> {
                 }
             }
             Mixer => {
-                let mut mixer_visible = self.app.show_mixer
-                    && (self.app.detached || !self.app.clip_maximized && self.mixer_fits);
+                let mut mixer_visible = self.mixer_visible();
                 let toggle = ui.checkbox(&mut mixer_visible, tr("Mixer"));
-                crate::connections::assistant_manual::outline(ui, &toggle, "ui:mixer");
+                crate::connections::assistant_manual::outline(ui, &toggle, "ui:transport.mixer");
                 if toggle.changed() {
                     self.app.show_mixer = mixer_visible;
                     if !self.app.detached && mixer_visible {

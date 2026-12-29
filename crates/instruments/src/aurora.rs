@@ -21,7 +21,6 @@ use serde_json::Value;
 use crate::dsp::{
     Adsr, Envelope, Expression, Held, Key, Stage, VOICES, exp_map, expression_coeff,
     note_frequency, phase_wrap, pitch_ratio, rate, sin_phase_fast, steps, velocity, voice_slot,
-    wheel,
 };
 use crate::{InstrumentError, Registration, SynthScope, VoiceEngine};
 
@@ -435,12 +434,16 @@ impl BendBlock {
         self.pending.start = (self.cursor + frames).min(self.pending.end);
     }
 
-    fn next(&mut self, patch: &Patch) -> f64 {
-        if self.cursor == self.pending.start {
+    /// The held rack wheel stands in for the patch and for its automation.
+    fn next(&mut self, patch: &Patch, held: Option<f32>) -> f64 {
+        let value = if let Some(value) = held {
+            value
+        } else if self.cursor == self.pending.start {
             return patch.bend;
-        }
-        let value = self.values[self.cursor].clamp(0.0, 1.0);
-        self.cursor += 1;
+        } else {
+            self.cursor += 1;
+            self.values[self.cursor - 1].clamp(0.0, 1.0)
+        };
         if !value.is_finite() {
             return patch.bend;
         }
@@ -454,6 +457,7 @@ impl BendBlock {
 
 pub(crate) struct Aurora {
     bend_block: BendBlock,
+    pitch_preview: Option<f32>,
     patch: Patch,
     tables: &'static [f32],
     voices: [Voice; VOICES],
@@ -672,6 +676,7 @@ impl Aurora {
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
             midi_bend: 0.,
+            pitch_preview: None,
             bend_block: BendBlock {
                 values: [0.5; AURORA_BEND_FRAMES],
                 pending: 0..0,
@@ -834,7 +839,7 @@ impl Aurora {
 
     fn tick_modulation(&mut self, increment: [f64; 2]) -> Modulation {
         Modulation {
-            bend: self.bend_block.next(&self.patch),
+            bend: self.bend_block.next(&self.patch, self.pitch_preview),
             filters: self.smoothing.tick(),
             lfo: [
                 self.lfo[0].tick(increment[0]),
@@ -1049,6 +1054,10 @@ impl VoiceEngine for Aurora {
         )
     }
 
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
         let values = self.bend_block.values.get_mut(..frames)?;
         self.bend_block.pending = 0..frames;
@@ -1190,7 +1199,7 @@ impl VoiceEngine for Aurora {
             pitch,
             channel: event.channel,
         };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -1204,33 +1213,44 @@ impl VoiceEngine for Aurora {
                     self.release(key);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(event.channel, value);
                 while let Some(key) = self.sustain.release_next() {
                     self.release(key);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
+                ..
             } => {
-                self.mod_wheel = velocity(value);
+                self.mod_wheel = value;
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
+                ..
             } => {
-                self.global[2] = velocity(value) - 0.5;
+                self.global[2] = value - 0.5;
             }
-            MidiEventKind::PitchBend { value } => {
-                self.midi_bend = wheel(value);
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.midi_bend = value;
                 self.global[0] = self.midi_bend * self.patch.bend_range;
             }
-            MidiEventKind::ChannelPressure { value } => {
-                self.global[1] = velocity(value);
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => {
+                self.global[1] = value;
             }
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
@@ -1259,7 +1279,7 @@ impl VoiceEngine for Aurora {
                 }
             }
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.stop_notes(),

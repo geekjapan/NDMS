@@ -10,6 +10,7 @@ use crate::song::array;
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 mod authoring;
+mod cell_edit;
 mod cv;
 mod launcher;
 mod routing;
@@ -289,6 +290,64 @@ impl StudioState {
         }
     }
 
+    pub(crate) fn editing_selection(&self) -> bool {
+        self.authoring.is_open()
+    }
+
+    pub(crate) fn rename_selection(&mut self, session: &ProjectSession) {
+        if let Some(selected) = self
+            .selection
+            .filter(|selection| selection.stamp == session.stamp())
+            && !self.editing_selection()
+        {
+            self.authoring.open(session, selected.target);
+        }
+    }
+
+    pub(crate) fn launch_selection(
+        &mut self,
+        session: &ProjectSession,
+        key: egui::Key,
+        recording: &crate::record::RecordingState,
+    ) -> Option<crate::Action> {
+        use crate::Action;
+        use crate::record::RecordingAction;
+        let action = match self.session_selection(session)? {
+            SessionSelection::Scene(scene) => StudioPlayback::LaunchScene(scene),
+            SessionSelection::Slot { track, scene } => {
+                if recording
+                    .slot_indicators()
+                    .any(|(id, row, _)| id == track && row == scene)
+                {
+                    return Some(Action::Recording(RecordingAction::StopSlot(track)));
+                }
+                if let Some(slot) = filled_slot(session, track, scene) {
+                    if matches!(slot["launchMode"].as_u64(), Some(1 | 3)) {
+                        if self.held.is_some() {
+                            return None;
+                        }
+                        self.held = Some(launcher::HeldSlot::from_key(
+                            session.stamp(),
+                            track,
+                            scene,
+                            key,
+                        ));
+                    }
+                } else {
+                    let row = &project_tracks(session)[session.track_index(track)?];
+                    if row["armed"] == true && matches!(row["type"].as_u64(), Some(0 | 1)) {
+                        return Some(Action::Recording(RecordingAction::RecordSlot {
+                            track,
+                            scene,
+                        }));
+                    }
+                }
+                StudioPlayback::LaunchSlot { track, scene }
+            }
+        };
+        Some(Action::Studio(action))
+    }
+
     pub(crate) fn selected_clip_slot(&self, session: &ProjectSession) -> Option<(TrackId, usize)> {
         let SessionSelection::Slot { track, scene } = self.session_selection(session)? else {
             return None;
@@ -553,6 +612,12 @@ impl StudioState {
             }
             [Command::DuplicateSessionScene { scene }] => {
                 self.select_target(session, authoring::Target::Scene(scene + 1));
+                return None;
+            }
+            [Command::SessionSlotToArrangement { .. }, ..] => {
+                if let Some(selection) = self.selection.filter(|kept| kept.stamp == previous) {
+                    self.select_target(session, selection.target);
+                }
                 return None;
             }
             [Command::EditSessionClip { track, scene, .. }] => authoring::Target::Slot {

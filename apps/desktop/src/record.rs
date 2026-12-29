@@ -3,6 +3,7 @@
 mod arming;
 pub(crate) mod automation_loop;
 mod capture;
+mod history;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
 mod mcp;
@@ -12,6 +13,8 @@ mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
 mod slot;
+#[cfg(test)]
+pub(crate) mod stepped;
 pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;
 
@@ -72,6 +75,7 @@ pub(crate) struct RecordingState {
     slot_landings: Vec<slot::Landing>,
     mcp_authorization: Option<mcp::Authorization>,
     mcp_slots: Vec<TrackId>,
+    mcp_stop: Option<mcp::TakeStop>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
 }
@@ -221,7 +225,7 @@ impl RecordingState {
 
     pub(crate) fn with_recovery_root(root: Option<&Path>) -> Self {
         Self {
-            recovery_root: root.map(|root| root.join("recordings")),
+            recovery_root: root.map(|root| root.join(crate::settings::storage::RECORDINGS)),
             ..Self::default()
         }
     }
@@ -1059,6 +1063,7 @@ impl Desktop {
             });
             receive
         });
+        self.finish_mcp_stop();
         self.update_loop_preview(ctx);
         self.commit_recording_arms(ctx, None);
     }
@@ -1131,7 +1136,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
-        self.poll_slot_recording();
+        self.poll_slot_recording(open_slot);
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
@@ -1224,10 +1229,10 @@ impl Desktop {
         }
 
         match &self.recording.phase {
-            // Committing the take would invalidate the stamp of its own stop request.
+            // Committing the take would invalidate the stamp of a request that is being answered.
             Phase::Finishing(..)
                 if self.recording.active_slot.is_some()
-                    && self.playback.pending_mcp_slot_stop() =>
+                    && self.playback.pending_mcp_session_request() =>
             {
                 ctx.request_repaint_after(Duration::from_millis(12));
             }

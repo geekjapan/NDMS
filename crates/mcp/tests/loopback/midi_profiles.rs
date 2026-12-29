@@ -660,7 +660,10 @@ fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revis
     let check_last = |mut reading: Value, expected: Value| {
         let mut last = reading["lastNote"].take();
         let velocity = last.as_object_mut().unwrap().remove("inVelocity").unwrap();
-        assert_eq!(velocity.as_f64().unwrap() as f32, 64. / 127.);
+        // The reading is the clip's own velocity, which is MIDI step 64 when rounded.
+        let velocity = velocity.as_f64().unwrap() as f32;
+        assert_eq!(velocity, 0.5);
+        assert_eq!((velocity * 127.).round() / 127., 64. / 127.);
         assert_eq!(last, expected);
     };
     renderer.process(&mut [[0.; 2]; 256]);

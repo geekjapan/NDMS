@@ -146,9 +146,15 @@ fn f1880_grid_keys_and_palette_use_the_same_setting_and_remapped_keys_replace_de
     assert!(snap(&app));
     run(&mut app, &ctx, "grid.snap");
     assert!(!snap(&app));
-    frame(&mut app, &ctx, vec![key(Key::Num4, Modifiers::COMMAND)]);
+    let press = |app: &mut Desktop, event| {
+        let (_, actions) = frame(app, &ctx, vec![event]);
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+    };
+    press(&mut app, key(Key::Num4, Modifiers::COMMAND));
     assert!(!snap(&app));
-    frame(&mut app, &ctx, vec![key(Key::K, modifiers)]);
+    press(&mut app, key(Key::K, modifiers));
     assert!(snap(&app));
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }
@@ -532,4 +538,159 @@ fn f1880_output_command_routes_to_the_existing_audio_device_window() {
         Ok(Action::DeviceWindow)
     ));
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2154_connections_opens_the_local_account_status_without_a_network_client() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    run(&mut app, &ctx, "prefs.connections");
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "GitHub");
+    assert!(node(&nodes, "Connect to GitHub").is_disabled());
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2154_edit_script_reveals_the_focused_custom_audio_draft_without_an_edit() {
+    use ndms_session::{Command, DeviceKind};
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(
+            (0..2)
+                .map(|index| Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 28,
+                    index,
+                })
+                .collect(),
+        ),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.stamp();
+    let second = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    app.device_editor
+        .select_palette_device(before, track, second);
+    run(&mut app, &ctx, "device.editScript");
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Validate draft");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    assert_eq!(
+        app.device_editor.palette_anchor(session, track),
+        Some(second)
+    );
+}
+
+#[test]
+fn f2154_script_key_guard_rechecks_selection_before_opening_a_window() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+    app.settings.current = serde_json::from_value(json!({"alternate_shortcuts":{
+        "device.editScript":egui::KeyboardShortcut::new(modifiers,Key::J)
+    }}))
+    .unwrap();
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::J, modifiers)])
+            .1
+            .is_empty()
+    );
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::InsertDevice {
+            track,
+            kind: ndms_session::DeviceKind::Audio,
+            builtin_kind: 28,
+            index: 0,
+        }]),
+        &ctx,
+    );
+    let (_, mut actions) = frame(&mut app, &ctx, vec![key(Key::J, modifiers)]);
+    assert_eq!(actions.len(), 1);
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(actions.pop().unwrap(), &ctx);
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.device_editor.detached_target().is_none());
+    app.dispatch(Action::Redo, &ctx);
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::J, modifiers)]);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        app.device_editor.detached_target().map(|(_, t)| t),
+        Some(track)
+    );
+}
+
+#[test]
+fn f2154_palette_bounce_uses_the_selected_audio_destination_and_undo_redo() {
+    use std::time::{Duration, Instant};
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let project=ndms_project::ProjectDocument::new().with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"Source","instrument":{"kind":0},"midiClips":[
+            {"startBeat":1,"lengthBeats":4,"notes":[{"pitch":60,"start":0.5,"length":2,"velocity":1.0}]}]},
+        {"type":0,"name":"Print"}
+    ]})).unwrap();
+    app.workspace = Some(Workspace::new(project, &ctx, false));
+    let ws = app.workspace.as_mut().unwrap();
+    let start = Instant::now();
+    while ws.assets.validation.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        if ws.assets.poll() {
+            ws.refresh();
+        }
+        std::thread::yield_now();
+    }
+    let source = ws.session.track_id(0).unwrap();
+    let dest = ws.session.track_id(1).unwrap();
+    ws.arrangement.bounce_source = Some(crate::freeze::BounceSource {
+        tracks: vec![source],
+        beats: [2., 3.],
+    });
+    ws.arrangement.select(source);
+    let manifest = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone()
+    };
+    let before = manifest(&app);
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">edit.pasteBounced".into())],
+    );
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    app.workspace.as_mut().unwrap().arrangement.select(dest);
+    app.playback.beat = 5.;
+    run(&mut app, &ctx, "edit.pasteBounced");
+    let start = Instant::now();
+    while app.freeze.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        app.tick_freeze(&ctx);
+        std::thread::yield_now();
+    }
+    let after = manifest(&app);
+    assert_eq!(after["tracks"][1]["audioClips"][0]["startBeat"], 5.);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(manifest(&app), after);
 }

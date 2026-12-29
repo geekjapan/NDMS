@@ -372,14 +372,27 @@ fn unsupported_plugin_manifests_are_reference_only() {
     let fixture = index("1.0", &archive);
     for (field, value) in [
         ("archive", json!("msi")),
-        ("inner", json!("nested.zip")),
+        ("url", json!("test.tar.bz2")),
+        ("inner", json!("nested.exe")),
+        ("inner", json!("nested.tar.bz2")),
+        ("inner", json!("../nested.zip")),
+        ("inner", json!(["nested.zip"])),
         ("bundles", json!([])),
-        ("bundles", json!([BUNDLE, "Other.vst3"])),
+        ("bundles", json!([BUNDLE, 1])),
+        ("bundles", json!([BUNDLE, "other/test.vst3"])),
+        (
+            "bundles",
+            json!([BUNDLE, format!("{BUNDLE}/Contents/Other.vst3")]),
+        ),
         ("bundles", json!(["../Test.vst3"])),
         ("size", json!(64 * 1024 * 1024 + 1)),
     ] {
         let mut invalid = fixture.clone();
-        invalid["plugins"][0]["versions"][0]["assets"][platform()][field] = value;
+        let asset = &mut invalid["plugins"][0]["versions"][0]["assets"][platform()];
+        if field == "url" {
+            asset.as_object_mut().unwrap().remove("archive");
+        }
+        asset[field] = value;
         let catalog = catalog(root.path(), &archive, &invalid);
         let package = &catalog.packages()[0];
         assert!(package.desktop_unavailable_reason().is_some(), "{field}");
@@ -411,5 +424,445 @@ fn unsupported_plugin_manifests_are_reference_only() {
                 .plan_desktop_install(&catalog, std::slice::from_ref(&package.key))
                 .is_err()
         );
+    }
+}
+
+const SECOND: &str = "release/Second.vst3";
+
+fn tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, path, *bytes).unwrap();
+    }
+    tar.into_inner().unwrap()
+}
+
+fn gz(bytes: &[u8]) -> Vec<u8> {
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+fn xz(bytes: &[u8]) -> Vec<u8> {
+    let options = lzma_rust2::XzOptions::with_preset(1);
+    let mut out = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+fn zst(bytes: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn deb(data: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut out = b"!<arch>\n".to_vec();
+    for (name, bytes) in [
+        ("debian-binary", &b"2.0\n"[..]),
+        ("control.tar.gz", b"odd"),
+        (data, bytes),
+    ] {
+        out.extend(
+            format!(
+                "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                0,
+                0,
+                0,
+                100644,
+                bytes.len()
+            )
+            .bytes(),
+        );
+        out.extend(bytes);
+        out.resize(out.len().next_multiple_of(2), b'\n');
+    }
+    out
+}
+
+fn two_bundles() -> [(String, &'static [u8]); 4] {
+    let second = module().replace("Test", "Second");
+    [
+        (format!("{BUNDLE}/{}", module()), b"first module"),
+        (format!("{SECOND}/{second}"), b"second module"),
+        (format!("{SECOND}/Contents/Resources/ゲイン.json"), b"{}"),
+        ("release/README.txt".into(), b"ignored"),
+    ]
+}
+
+fn install(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    edit: impl FnOnce(&mut Value),
+) -> (Store, Key, Result<Vec<ndms_catalog::Installed>, Error>) {
+    fs::create_dir_all(root).unwrap();
+    let mut index = index("1.0", bytes);
+    let asset = &mut index["plugins"][0]["versions"][0]["assets"][platform()];
+    asset.as_object_mut().unwrap().remove("archive");
+    asset["url"] = json!(name);
+    asset["bundles"] = json!([BUNDLE, SECOND]);
+    edit(asset);
+    fs::write(root.join(name), bytes).unwrap();
+    fs::write(root.join("index.json"), index.to_string()).unwrap();
+    let source = Source::file(&root.join("index.json")).unwrap();
+    let catalog = Catalog::load(source, &Cancellation::default()).unwrap();
+    let store = Store::new(root.join("store"));
+    let key = catalog.packages()[0].key.clone();
+    let result = store
+        .plan_desktop_install(&catalog, std::slice::from_ref(&key))
+        .and_then(|plan| store.apply(plan, "INSTALL", &Cancellation::default(), |_| {}));
+    (store, key, result)
+}
+
+#[test]
+fn f1687_every_registry_archive_installs_its_declared_bundles() {
+    let root = tempfile::tempdir().unwrap();
+    let files = two_bundles();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), *bytes))
+        .collect();
+    let dotted: Vec<_> = files.iter().map(|(path, _)| format!("./{path}")).collect();
+    let dotted: Vec<_> = dotted
+        .iter()
+        .map(String::as_str)
+        .zip(files.iter().map(|f| f.1))
+        .collect();
+    let windows: Vec<_> = files
+        .iter()
+        .map(|(path, _)| path.replace('/', "\\"))
+        .collect();
+    let windows: Vec<_> = windows
+        .iter()
+        .map(String::as_str)
+        .zip(files.iter().map(|f| f.1))
+        .collect();
+    let plain = tar(&files);
+    let nested = |name: &str, bytes: &[u8]| {
+        zip(
+            &[
+                ("Read me.txt", b"ignored"),
+                (name, bytes),
+                ("Other.vst3.zip", b"ignored"),
+            ],
+            false,
+        )
+    };
+    for (name, inner, bytes) in [
+        ("a.zip", None, zip(&files, false)),
+        ("a.zip", None, zip(&windows, false)),
+        ("a.tar", None, plain.clone()),
+        ("a.tar.gz", None, gz(&plain)),
+        ("a.tgz", None, gz(&tar(&dotted))),
+        ("a.tar.xz", None, xz(&plain)),
+        ("a.txz", None, xz(&plain)),
+        ("a.deb", None, deb("data.tar.gz", &gz(&tar(&dotted)))),
+        ("a.deb", None, deb("data.tar.xz/", &xz(&tar(&dotted)))),
+        ("a.deb", None, deb("data.tar.zst", &zst(&tar(&dotted)))),
+        (
+            "a.zip",
+            Some("linux/in.zip"),
+            nested("linux/in.zip", &zip(&files, false)),
+        ),
+        ("a.zip", Some("in.tar.xz"), nested("in.tar.xz", &xz(&plain))),
+        (
+            "a.tar.gz",
+            Some("in.deb"),
+            gz(&tar(&[("in.deb", &deb("data.tar", &plain))])),
+        ),
+    ] {
+        let case = format!("{name} {inner:?}");
+        let dir = tempfile::tempdir_in(root.path()).unwrap();
+        let (store, key, installed) = install(dir.path(), name, &bytes, |asset| {
+            if let Some(inner) = inner {
+                asset["inner"] = json!(inner);
+            }
+        });
+        let installed = installed.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(
+            installed[0].plugin_bundles().collect::<Vec<_>>(),
+            ["Test.vst3", "Second.vst3"],
+            "{case}"
+        );
+        for (path, bytes) in &files[..3] {
+            let path = path.strip_prefix("release/").unwrap();
+            let (bundle, file) = path.split_once('/').unwrap();
+            let bundle = store
+                .installed_plugin_bundle(&key, bundle)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fs::read(bundle.join(file)).unwrap(),
+                *bytes,
+                "{case} {path}"
+            );
+        }
+        let folder = store.installed_plugin_path(&key).unwrap().unwrap();
+        assert_eq!(
+            fs::read_dir(folder.parent().unwrap()).unwrap().count(),
+            2,
+            "{case}"
+        );
+        assert_eq!(
+            store.installed_plugin_bundle(&key, "Other.vst3").unwrap(),
+            None
+        );
+        let second = store
+            .installed_plugin_bundle(&key, "Second.vst3")
+            .unwrap()
+            .unwrap();
+        fs::write(second.join("Contents/added"), b"changed").unwrap();
+        assert!(
+            store.installed_plugin_bundle(&key, "Second.vst3").is_err(),
+            "{case}"
+        );
+        assert!(store.installed_plugin_path(&key).is_ok(), "{case}");
+    }
+}
+
+#[test]
+fn f1687_unsafe_or_incomplete_archives_install_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let files = two_bundles();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), *bytes))
+        .collect();
+    let with = |change: &dyn Fn(&mut tar::Builder<Vec<u8>>)| {
+        let mut out = tar::Builder::new(Vec::new());
+        for (path, bytes) in &files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            out.append_data(&mut header, path, *bytes).unwrap();
+        }
+        change(&mut out);
+        out.into_inner().unwrap()
+    };
+    let raw = |path: &str, kind: tar::EntryType, size: u64| {
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_entry_type(kind);
+        header.set_link_name("/etc").unwrap();
+        header.set_size(size);
+        header.set_cksum();
+        header
+    };
+    let entry = |path: &str, kind| {
+        with(&|out| out.append(&raw(path, kind, 0), &b""[..]).map(drop).unwrap())
+    };
+    use tar::EntryType::{Char, Link, Regular, Symlink};
+    let one_bundle = tar(&files[..1]);
+    let cut = gz(&tar(&files));
+    for (case, reason, name, inner, bytes) in [
+        (
+            "traversal",
+            "unsafe path",
+            "a.tar",
+            None,
+            entry("../escaped", Regular),
+        ),
+        (
+            "absolute path",
+            "unsafe path",
+            "a.tar",
+            None,
+            entry("/escaped", Regular),
+        ),
+        (
+            "repeated path",
+            "exactly the declared",
+            "a.tar",
+            None,
+            entry(BUNDLE, Regular),
+        ),
+        (
+            "case collision",
+            "case-colliding",
+            "a.tar",
+            None,
+            entry("release/readme.TXT", Regular),
+        ),
+        (
+            "symlink",
+            "Links and special",
+            "a.tar",
+            None,
+            entry("release/link", Symlink),
+        ),
+        (
+            "hard link",
+            "Links and special",
+            "a.tar",
+            None,
+            entry("release/link", Link),
+        ),
+        (
+            "device",
+            "Links and special",
+            "a.tar",
+            None,
+            entry("release/null", Char),
+        ),
+        (
+            "undeclared bundle",
+            "exactly the declared",
+            "a.tar",
+            None,
+            entry("Third.vst3/module", Regular),
+        ),
+        (
+            "expanded size",
+            "size limit",
+            "a.tar",
+            None,
+            with(&|out| {
+                out.append(&raw("huge", Regular, 1 << 40), &b""[..])
+                    .unwrap();
+            }),
+        ),
+        ("missing bundle", "no module", "a.tar", None, one_bundle),
+        (
+            "truncated",
+            "deflate",
+            "a.tar.gz",
+            None,
+            cut[..cut.len() / 2].to_vec(),
+        ),
+        (
+            "not a package",
+            "fill whole buffer",
+            "a.deb",
+            None,
+            b"!<arch>\n".to_vec(),
+        ),
+        ("damaged package", "damaged", "a.deb", None, tar(&files)),
+        ("bzip2 data", "bzip2", "a.tar", None, b"BZh91AY&SY".to_vec()),
+        (
+            "missing nested archive",
+            "no such nested",
+            "a.zip",
+            Some("in.tar"),
+            zip(&files, false),
+        ),
+        (
+            "nested traversal",
+            "unsafe path",
+            "a.zip",
+            Some("in.tar"),
+            zip(&[("in.tar", &entry("../escaped", Regular))], false),
+        ),
+        (
+            "outer traversal",
+            "unsafe path",
+            "a.zip",
+            Some("in.tar"),
+            zip(&[("in.tar", &tar(&files)), ("../escaped", b"")], false),
+        ),
+    ] {
+        let dir = tempfile::tempdir_in(root.path()).unwrap();
+        let (store, key, result) = install(dir.path(), name, &bytes, |asset| {
+            if let Some(inner) = inner {
+                asset["inner"] = json!(inner);
+            }
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(reason), "{case}: {error}");
+        assert!(store.installed().unwrap().is_empty(), "{case}");
+        assert_eq!(store.installed_plugin_path(&key).unwrap(), None, "{case}");
+        let left: Vec<_> = fs::read_dir(dir.path().join("store"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [".lock"], "{case}");
+        assert!(!dir.path().join("escaped").exists(), "{case}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn f1687_macos_archives_are_reference_only_on_other_systems() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, inner) in [
+        ("a.dmg", None),
+        ("a.pkg", None),
+        ("a.zip", Some("in.dmg")),
+        ("a.zip", Some("in.pkg")),
+    ] {
+        let dir = root.path().join(format!("{name}{inner:?}"));
+        let (_, _, result) = install(&dir, name, b"unused", |asset| {
+            if let Some(inner) = inner {
+                asset["inner"] = json!(inner);
+            }
+        });
+        assert!(result.is_err(), "{name} {inner:?}");
+        assert!(!dir.join("store/installed.json").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f1687_disk_images_and_installers_install_without_running() {
+    use std::process::Command;
+    let root = tempfile::tempdir().unwrap();
+    let payload = root.path().join("payload");
+    for (path, bytes) in two_bundles() {
+        let path = payload.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    std::os::unix::fs::symlink("/Library", payload.join("Install here")).unwrap();
+    let scripts = root.path().join("scripts");
+    let ran = root.path().join("ran");
+    fs::create_dir(&scripts).unwrap();
+    let script = scripts.join("postinstall");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&script, executable).unwrap();
+    let run = |command: &mut Command| assert!(command.status().unwrap().success());
+    let image = root.path().join("a.dmg");
+    run(Command::new("hdiutil")
+        .args(["create", "-quiet", "-fs", "HFS+", "-srcfolder"])
+        .args([&payload, &image]));
+    let package = root.path().join("a.pkg");
+    run(Command::new("pkgbuild")
+        .args([
+            "--quiet",
+            "--identifier",
+            "invalid.example.fixture",
+            "--root",
+        ])
+        .arg(&payload)
+        .arg("--scripts")
+        .args([&scripts, &package]));
+    let (image, package) = (fs::read(image).unwrap(), fs::read(package).unwrap());
+    let in_package = |asset: &mut Value| {
+        asset["bundles"] = json!([format!("Payload/{BUNDLE}"), format!("Payload/{SECOND}")]);
+    };
+    for (name, bytes, inner) in [
+        ("a.dmg", image.clone(), None),
+        ("a.pkg", package.clone(), None),
+        ("a.zip", zip(&[("in.dmg", &image)], false), Some("in.dmg")),
+        ("a.zip", zip(&[("in.pkg", &package)], false), Some("in.pkg")),
+    ] {
+        let dir = root.path().join(format!("{name}{inner:?}"));
+        let (store, key, result) = install(&dir, name, &bytes, |asset| {
+            if name == "a.pkg" || inner == Some("in.pkg") {
+                in_package(asset);
+            }
+            if let Some(inner) = inner {
+                asset["inner"] = json!(inner);
+            }
+        });
+        let installed = result.unwrap_or_else(|error| panic!("{name} {inner:?}: {error}"));
+        assert_eq!(installed[0].plugin_bundles().count(), 2, "{name} {inner:?}");
+        let second = store
+            .installed_plugin_bundle(&key, "Second.vst3")
+            .unwrap()
+            .unwrap();
+        let module = second.join(module().replace("Test", "Second"));
+        assert_eq!(fs::read(module).unwrap(), b"second module");
+        assert!(!ran.exists(), "installer scripts must not run");
     }
 }

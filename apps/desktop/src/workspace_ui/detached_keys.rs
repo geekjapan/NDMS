@@ -15,6 +15,9 @@ pub(super) fn transport(
     let Some(prefs) = prefs.filter(|_| accepts_shortcuts(ctx)) else {
         return;
     };
+    if piano_roll {
+        prefs.route_cancel(ctx);
+    }
     ctx.input_mut(|input| {
         if prefs.consume(input, Shortcut::Play) {
             actions.push(Action::PlayStop);
@@ -31,6 +34,9 @@ pub(super) fn transport(
         if prefs.consume(input, Shortcut::RetryTake) {
             actions.push(Action::Recording(RecordingAction::RetryTake));
         }
+        if piano_roll && prefs.consume(input, Shortcut::PopOutDetail) {
+            actions.push(Action::WindowCommand(Shortcut::PopOutDetail));
+        }
         if piano_roll && prefs.consume(input, Shortcut::ShowPlayhead) {
             actions.push(Action::ShowPlayhead);
         }
@@ -40,13 +46,13 @@ pub(super) fn transport(
     });
 }
 
-pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) -> bool {
+pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
     let id = ime_id(ctx.viewport_id());
     let ime = ctx.data(|data| data.get_temp::<(bool, bool)>(id));
     let Some(prefs) =
         prefs.filter(|_| !ime.is_some_and(|(_, blocked)| blocked) && accepts_shortcuts(ctx))
     else {
-        return false;
+        return;
     };
     ctx.input_mut(|input| {
         for (id, action) in WINDOW_SHORTCUTS {
@@ -61,8 +67,11 @@ pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Ve
             actions.push(Action::ToggleMetronome);
         }
     });
+    // Nota's MixerWindow only forwards transport keys. The other owners use HandleFloatingKeyDown.
+    if ctx.viewport_id() != egui::ViewportId::from_hash_of(super::MIXER_WINDOW_ID) {
+        crate::edit_grid::shortcuts(ctx, prefs, actions);
+    }
     TypingInput::collect_detached(ctx);
-    true
 }
 
 fn accepts_shortcuts(ctx: &Context) -> bool {

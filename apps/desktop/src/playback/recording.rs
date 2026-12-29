@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use ndms_project::ProjectDocument;
+use ndms_session::Stamp;
 use serde_json::Value;
 
 use super::Playback;
@@ -32,6 +33,18 @@ pub(crate) struct ArrangementRolling {
     retake_frame: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
+}
+
+fn graph_stamp(
+    Stamp {
+        generation,
+        revision,
+    }: Stamp,
+) -> ndms_realtime::GraphStamp {
+    ndms_realtime::GraphStamp {
+        generation,
+        revision,
+    }
 }
 
 impl SlotCountIn {
@@ -285,11 +298,9 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    pub(crate) fn arrangement_rolling_playing(
-        &mut self,
-        plan: &ArrangementRolling,
-    ) -> Option<bool> {
-        let snapshot = self.arrangement_count_in_snapshot(plan.stamp)?;
+    /// `take` is the project revision that the take belongs to.
+    pub(crate) fn arrangement_rolling_playing(&mut self, take: Stamp) -> Option<bool> {
+        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
         self.playing.then_some(snapshot.playing)
     }
 
@@ -339,6 +350,49 @@ impl Playback {
         self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
         self.graph_target = Some(stamp);
+        self.unpublished_non_routing_edit = None;
+    }
+
+    /// The transport moves only when the caller steps the returned clock.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_clock(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clock_position(&mut self) -> u64 {
+        self.output.as_mut().unwrap().control().snapshot().position
+    }
+
+    /// Block until the graph being prepared is ready, and leave it for the next tick.
+    #[cfg(test)]
+    pub(crate) fn wait_for_prepared_graph(&mut self) {
+        if let Some(job) = &mut self.pending {
+            crate::record::stepped::wait_for_result(&mut job.result);
+        }
+    }
+
+    /// Reserve a frame that the callback has already played.
+    #[cfg(test)]
+    pub(crate) fn reserve_passed_test_boundary(
+        &mut self,
+        slots: &[(usize, usize)],
+        frame: u64,
+    ) -> ndms_realtime::SessionRequestId {
+        let control = self.output.as_mut().unwrap().control();
+        let snapshot = control.snapshot();
+        assert!(snapshot.position >= frame);
+        control
+            .queue_recording_boundaries(snapshot.stamp, slots, Some(frame))
+            .unwrap()
     }
 
     #[cfg(test)]
@@ -403,9 +457,10 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
+        take: Stamp,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_count_in_snapshot(plan.stamp)?;
+        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
         if pending {
             return Some(false);
         }

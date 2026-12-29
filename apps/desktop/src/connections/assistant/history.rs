@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::egui::{self, Ui};
-use ndms_project::ProjectDocument;
+use ndms_project::{LockedFile, ProjectDocument};
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
@@ -243,6 +243,16 @@ impl History {
         self.draft.turns.len() >= MAX_TURNS
     }
 
+    pub(super) fn refine_manual_result(&mut self, previous: Turn, answer: Turn) {
+        if answer.valid()
+            && self.has_unsaved_turns()
+            && let Some(last) = self.draft.turns.last_mut()
+            && *last == previous
+        {
+            *last = answer;
+        }
+    }
+
     pub(super) fn record(&mut self, turn: Turn) -> Result<(), String> {
         if self.full() || !turn.valid() {
             return Err(turn.answer);
@@ -410,7 +420,9 @@ impl History {
                     current_text_value: Some(title.clone()),
                     ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Chat history")
                 });
-            if ui.add(theme::quiet_button("New chat")).clicked() {
+            let clear=ui.add(theme::quiet_button("New chat"));
+            super::manual::outline(ui,&clear,"ui:assistant.clear");
+            if clear.clicked() {
                 requested = Some(Destination::New);
             }
             let changed = self.pending_first_write || self.pending_migration.is_some()
@@ -601,7 +613,7 @@ fn read_file(path: &Path) -> io::Result<Saved> {
     Ok(saved)
 }
 
-fn lock_for(root: &Path) -> io::Result<File> {
+fn lock_for(root: &Path) -> io::Result<LockedFile> {
     let path = root.join("write.lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || redirected(&m)) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -611,8 +623,7 @@ fn lock_for(root: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    lock.try_lock().map_err(io::Error::from)?;
-    Ok(lock)
+    Ok(LockedFile::try_exclusive(lock)?)
 }
 
 fn write(path: &Path, previous: &Saved, encoded: &[u8]) -> io::Result<()> {

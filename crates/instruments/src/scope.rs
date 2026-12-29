@@ -16,7 +16,7 @@ use ndms_effects::{CpuReadback, CpuTimer, DeviceTelemetryPolicy, Frame};
 use crate::{LfoPlayback, PENDULUM_SCOPE_VALUES, VoiceEngine};
 
 const SCALAR_SCOPE_VALUES: usize = 9;
-const TWIN_SCOPE_VALUES: usize = 38;
+pub const TWIN_SCOPE_VALUES: usize = 38;
 pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
 pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
 pub(crate) const MOSAIC_SCOPE_VALUES: usize = 138;

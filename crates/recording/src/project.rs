@@ -1319,11 +1319,11 @@ impl ControllerSweep {
     }
 }
 
-/// A 7-bit strike keeps the double nearest to `n / 127`. Every other strike keeps its own value.
-fn velocity_value(velocity: f32) -> f64 {
-    let byte = ndms_midi::velocity_byte(velocity);
-    if ndms_midi::normalized_velocity(byte) == velocity {
-        f64::from(byte) / 127.0
+/// Saves the exact float. A 7-bit key keeps the `n / 127` number that earlier takes contain.
+fn saved_velocity(velocity: f32) -> f64 {
+    let step = f64::from(ndms_midi::velocity_byte(velocity)) / 127.0;
+    if step as f32 == velocity {
+        step
     } else {
         f64::from(velocity)
     }
@@ -1331,13 +1331,20 @@ fn velocity_value(velocity: f32) -> f64 {
 
 fn controller_value(event: MidiEventKind) -> Option<(u8, f64)> {
     match event {
-        MidiEventKind::ControlChange {
+        MidiEventKind::Controller {
+            controller: 6 | 38 | 96..=101 | 120..=127,
+            ..
+        }
+        | MidiEventKind::ControlChange {
             controller: 6 | 38 | 96..=101 | 120..=127,
             ..
         } => None,
         MidiEventKind::ControlChange { controller, value } => {
             Some((controller, f64::from(value) / 127.0))
         }
+        MidiEventKind::Controller {
+            controller, value, ..
+        } => Some((controller, f64::from(value))),
         MidiEventKind::ChannelPressure { value } => Some((129, f64::from(value) / 127.0)),
         MidiEventKind::PitchBend { value } => {
             Some((128, f64::from(ndms_midi::normalized_wheel(value))))
@@ -1370,7 +1377,7 @@ fn fold_midi(
             let note_start = beat(note.start);
             let mut value = json!({
                 "start": note_start - start_beat, "length": beat(end) - note_start, "pitch": pitch,
-                "channel": channel + 1, "velocity": velocity_value(note.velocity),
+                "channel": channel + 1, "velocity": saved_velocity(note.velocity),
                 "releaseVelocity": f64::from(release) / 127.0
             });
             if let Some(index) = note.articulation {
@@ -1424,7 +1431,7 @@ fn fold_midi(
                     finish(&mut placement.notes, key, note, end, velocity);
                 }
             }
-            MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } => {
+            MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } | MidiEventKind::Controller { controller: 120 | 123, .. } => {
                 held.retain(|&key, note| {
                     if key.0 != channel {
                         return true;
@@ -1451,7 +1458,7 @@ fn fold_midi(
                     }
                 }
             }
-            MidiEventKind::ControlChange { .. } | MidiEventKind::ChannelPressure { .. } | MidiEventKind::PitchBend { .. } => {
+            MidiEventKind::Controller { .. } | MidiEventKind::ControlChange { .. } | MidiEventKind::ChannelPressure { .. } | MidiEventKind::PitchBend { .. } => {
                 if let Some((number, value)) = controller_value(event) {
                     placement.controllers.entry((channel, number)).or_default().insert(frame, value);
                 }

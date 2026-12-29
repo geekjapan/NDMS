@@ -81,6 +81,8 @@ pub struct ExportOptions {
     pub normalize: bool,
     pub dither: bool,
     pub mp3_bitrate_kbps: u16,
+    /// Frames per render call. Gain ramps can depend on it, so the default is the
+    /// length that Nota uses to export and freeze.
     pub block_size: usize,
 }
 
@@ -96,7 +98,7 @@ impl Default for ExportOptions {
             normalize: false,
             dither: false,
             mp3_bitrate_kbps: 320,
-            block_size: 256,
+            block_size: 8192,
         }
     }
 }
@@ -106,7 +108,7 @@ pub fn one_bar_tail_end(tempo: &TempoMap, meter: &MeterMap, end: u64, sample_rat
     let end_beat = tempo.frame_to_beat(end, sample_rate);
     // A bar line can round down by half a frame at the export rate.
     let marker_beat = tempo.beat_at_seconds((end as f64 + 0.5) / f64::from(sample_rate));
-    let marker = meter.at_beat(marker_beat).marker;
+    let marker = meter.screen_bars().at_beat(marker_beat).marker;
     tempo.beat_to_frame(end_beat + marker.beats_per_bar(), sample_rate)
 }
 

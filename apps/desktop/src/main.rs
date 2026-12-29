@@ -89,7 +89,7 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
+    let state_root = settings::storage::override_root();
     let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
     let safe_graphics = cli_safe_graphics
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
@@ -422,6 +422,7 @@ enum Action {
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
     ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
+    SessionEdit(ndms_session::Stamp, settings::Shortcut),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
@@ -469,7 +470,7 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    Grid(edit_grid::GridTarget, settings::Shortcut),
+    Grid(settings::Shortcut, egui::ViewportId),
     WindowCommand(settings::Shortcut),
     RollCommand(
         ndms_session::Stamp,
@@ -480,6 +481,7 @@ enum Action {
     ShowWorkspaceView(View),
     RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
+    ImportPreset,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
     NavigatePaletteTrack(u64, Option<TrackId>, bool),
@@ -492,6 +494,7 @@ enum Action {
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     AudioEnvelopeCommand(editor::EnvelopeTarget, editor::EnvelopeCommand),
     Script(scripting::ScriptAction),
+    EditCustomScript(ndms_session::Stamp, custom_devices::Device),
     ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
     MasterCustomDevice(custom_devices::Action),
     PlayStop,
@@ -642,8 +645,7 @@ struct Desktop {
     recovery_offer: Option<RecoveryInfo>,
     dirty_since: Option<Instant>,
     autosave_at: Option<Instant>,
-    recent: Vec<workspace_ui::RecentProject>,
-    recent_selection: usize,
+    recent: workspace_ui::RecentProjects,
     modal: Option<Modal>,
     inspector: Inspector,
     articulation: editor::articulation::Panel,
@@ -658,6 +660,7 @@ struct Desktop {
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
+    listener_restore: Option<connections::ListenerRestore>,
     assistant: connections::AssistantPanel,
     browser: browser::BrowserState,
     browser_visible: bool,
@@ -789,6 +792,7 @@ impl Desktop {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
+        app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
@@ -835,7 +839,7 @@ impl Desktop {
                 Ok(_) => {}
                 Err(error) => self.error("Plug-in load recovery unavailable", error),
             }
-            let store = RecoveryStore::new(&root.join("recovery"));
+            let store = RecoveryStore::new(&root.join(settings::storage::RECOVERY));
             let initialized = store
                 .discover()
                 .and_then(|offer| store.begin_session().map(|session| (offer, session)));
@@ -872,11 +876,7 @@ impl Desktop {
             recovery_offer: None,
             dirty_since: None,
             autosave_at: None,
-            recent: recent
-                .into_iter()
-                .map(workspace_ui::RecentProject::new)
-                .collect(),
-            recent_selection: 0,
+            recent: workspace_ui::RecentProjects::read(recent),
             modal: None,
             inspector: Inspector::default(),
             articulation: Default::default(),
@@ -888,9 +888,10 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
-            remote: connections::RemotePanel::default(),
+            remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
+            listener_restore: None,
             assistant: connections::AssistantPanel::new(state_root),
             browser: browser::BrowserState::default(),
             browser_visible: false,
@@ -978,11 +979,7 @@ impl Desktop {
     }
 
     fn remember(&mut self, path: PathBuf) {
-        self.recent.retain(|entry| entry.path != path);
-        self.recent
-            .insert(0, workspace_ui::RecentProject::new(path));
-        self.recent.truncate(10);
-        self.recent_selection = 0;
+        self.recent.record(path);
         self.browser.refresh_projects();
     }
 
@@ -1162,8 +1159,7 @@ impl Desktop {
     ) -> Result<std::fs::File, &'static str> {
         let original = target.original_path();
         let source = original.as_deref().unwrap_or(&target.path);
-        let known =
-            self.recent.iter().any(|entry| entry.path == source) || self.path() == Some(source);
+        let known = self.recent.contains(source) || self.path() == Some(source);
         self.browser.validate_project_target(target, known)
     }
 
@@ -1202,8 +1198,7 @@ impl Desktop {
         match attempt {
             Ok(()) => {
                 self.browser.project_location_changed(&target.path);
-                self.recent.retain(|entry| entry.path != target.path);
-                self.recent_selection = 0;
+                self.recent.forget(&target.path);
                 self.status(format!(
                     "Moved {} to Project Trash.",
                     files::title(&target.path)
@@ -1228,7 +1223,10 @@ impl Desktop {
                     }
                 }
             }
-            Err(error) => self.error("Could not open project", error),
+            Err(error) => {
+                self.recent.refresh();
+                self.error("Could not open project", error);
+            }
         }
     }
 
@@ -1875,7 +1873,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } => {
+            Target::Rack { track, .. } if track != TrackId::MASTER => {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -1883,7 +1881,7 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
-            Target::Master => {
+            Target::Master | Target::Rack { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -2437,24 +2435,40 @@ impl Desktop {
         if self.workspace.is_none() || self.mcp.server.is_some() {
             return;
         }
-        match Toolsets::parse(&self.mcp.toolsets)
-            .and_then(|toolsets| McpServer::start_with_toolsets(self.mcp.port, toolsets))
-        {
-            Ok(mut server) => {
-                server.enable_transport_commands(self.mcp.allow_transport);
-                self.mcp.error = None;
-                self.mcp.server = Some(server);
-                self.status("Local MCP server running");
-                self.tick_mcp(ctx);
-                if self.mcp.server.is_some() {
-                    self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
-                        port: self.mcp.port,
-                        toolsets: self.mcp.toolsets.clone(),
-                    });
-                }
-            }
-            Err(error) => self.mcp.error = Some(error.to_string()),
+        let port = self.mcp.port;
+        let toolsets = self.mcp.toolsets.clone();
+        if let Ok(bound) = self.listen_mcp(port, &toolsets, ctx) {
+            self.status("Local MCP server running");
+            self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                port,
+                toolsets,
+                keep_on: Some(bound),
+            });
         }
+    }
+
+    /// Open the MCP listener and return its port. A failure is also shown in the MCP settings.
+    fn listen_mcp(&mut self, port: u16, toolsets: &str, ctx: &Context) -> Result<u16, String> {
+        let started = Toolsets::parse(toolsets)
+            .and_then(|toolsets| McpServer::start_with_toolsets(port, toolsets));
+        let mut server = match started {
+            Ok(server) => server,
+            Err(error) => {
+                let message =
+                    connections::port_in_use(port, &error).unwrap_or_else(|| error.to_string());
+                self.mcp.error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let bound = server.local_addr().port();
+        server.enable_transport_commands(self.mcp.allow_transport);
+        self.mcp.error = None;
+        self.mcp.server = Some(server);
+        self.tick_mcp(ctx);
+        if self.mcp.server.is_none() {
+            return Err(self.mcp.error.clone().unwrap_or_default());
+        }
+        Ok(bound)
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
@@ -2506,6 +2520,9 @@ impl Desktop {
             let tempo_recording = &mut self.tempo_recording;
             let parameter_recording = &mut self.parameter_recording;
             let before = workspace.session.stamp();
+            let routing = playback
+                .has_graph()
+                .then(|| RoutingEdit::before(&workspace.session));
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             let automation_recording =
@@ -2538,10 +2555,26 @@ impl Desktop {
                                 );
                             }
                             let stamp = session.stamp();
-                            return edit.commit(
+                            return edit.commit_with_playback(
                                 session,
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
+                                |session, track| {
+                                    let sender =
+                                        playback.continuing_meters(session).and_then(|m| {
+                                            m.instrument_actions(session, track).cloned()
+                                        });
+                                    let end = writing.then(|| {
+                                        let rate = playback
+                                            .active_render_sample_rate()
+                                            .unwrap_or(song::EXPORT_RATE);
+                                        tempo.beat_at_sample(
+                                            tempo.sample_at(playback.beat, rate) + 1.,
+                                            rate,
+                                        )
+                                    });
+                                    (sender, end)
+                                },
                             );
                         }
                     };
@@ -2597,7 +2630,7 @@ impl Desktop {
                 let change = if tempo_changed {
                     GraphChange::Tempo
                 } else {
-                    GraphChange::Replace
+                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false)
                 };
                 self.revision_changed_for_graph(ctx, change);
             }
@@ -3137,6 +3170,9 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
+        if self.mixer_history_during_take(&action, ctx) {
+            return;
+        }
         if let Action::PanelCommands(stamp, commands) = &action
             && self.stage_recording_arms(*stamp, commands, ctx)
         {
@@ -3158,6 +3194,7 @@ impl Desktop {
                     | Action::ClipClipboard(_)
                     | Action::PasteBounced(..)
                     | Action::ClipEdit(..)
+                    | Action::SessionEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3222,7 +3259,7 @@ impl Desktop {
             }
             Action::OpenBrowserProject(path) => {
                 if self.can_open_browser_project(ctx) && self.path() != Some(path.as_path()) {
-                    let known = self.recent.iter().any(|entry| entry.path == path);
+                    let known = self.recent.contains(&path);
                     if self.browser.can_open_project(&path, known) {
                         self.request_transition(
                             Transition::BrowserOpen {
@@ -3358,7 +3395,8 @@ impl Desktop {
             Action::Remote(action) => {
                 let running = self.remote.running();
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-                self.remote.dispatch(action, session);
+                self.remote
+                    .dispatch(action, session, &mut self.settings.current.remote_listener);
                 if running && !self.remote.running() {
                     self.tick_remote(ctx, true);
                 }
@@ -3370,8 +3408,13 @@ impl Desktop {
                 let recording = self.recording.capturing()
                     || self.parameter_recording_pending()
                     || (self.tempo_recording.write_armed() && self.playback.playing);
-                if let Some(workspace) = &mut self.workspace
-                    && self.assistant.poll_tool(
+                if let Some(workspace) = &mut self.workspace {
+                    let meters = self.playback.continuing_meters(&workspace.session);
+                    let routing = self
+                        .playback
+                        .has_graph()
+                        .then(|| RoutingEdit::before(&workspace.session));
+                    if self.assistant.poll_tool(
                         &mut workspace.session,
                         (&self.scripts, self.scripts_visible),
                         recording,
@@ -3381,9 +3424,16 @@ impl Desktop {
                             loop_record_replace: self.recording.loop_record_replace(),
                             session_selection: None,
                         },
-                    )
-                {
-                    self.revision_changed(ctx);
+                        meters.as_ref(),
+                    ) {
+                        let change = Self::classify_edit(
+                            routing,
+                            &workspace.session,
+                            self.playback.playing,
+                            false,
+                        );
+                        self.revision_changed_for_graph(ctx, change);
+                    }
                 }
             }
             Action::Assistant(action) => {
@@ -3402,6 +3452,9 @@ impl Desktop {
             Action::StopMcp => {
                 self.stop_mcp();
                 self.mcp.error = None;
+                if let Some(listener) = &mut self.settings.current.mcp_listener {
+                    listener.keep_on = None;
+                }
                 self.status("Local MCP server stopped");
             }
             Action::LocateClip(stamp, location) => {
@@ -3515,6 +3568,26 @@ impl Desktop {
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
                     Err(error) => self.status(error),
+                }
+            }
+            Action::SessionEdit(stamp, id) => {
+                let Some(session) = self
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| &workspace.session)
+                    .filter(|session| session.stamp() == stamp)
+                else {
+                    return;
+                };
+                match self.studio.edit_selection(session, id, self.playback.beat) {
+                    Ok(commands) if !commands.is_empty() => {
+                        self.dispatch(Action::PanelCommands(stamp, commands), ctx)
+                    }
+                    Ok(_) if id != settings::Shortcut::Rename => {
+                        self.status(self.settings.current.ui_language().text("Clip copied"))
+                    }
+                    Ok(_) => ctx.request_repaint(),
+                    Err(reason) => self.status(self.settings.current.ui_language().text(reason)),
                 }
             }
             Action::TrackEdit(stamp, edit, tracks) => {
@@ -3685,7 +3758,7 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
-            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
+            Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
                 if self.recording.busy() || self.view != View::Arrangement {
@@ -3733,6 +3806,7 @@ impl Desktop {
                 self.run_palette_command(command, stamp, host, ctx);
             }
             Action::ImportCustomDevice => self.browser.request_device_import(),
+            Action::ImportPreset => self.browser.request_preset_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
             Action::NavigatePaletteTrack(generation, track, devices) => {
@@ -4462,6 +4536,15 @@ impl Desktop {
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
+            Action::EditCustomScript(stamp, device) => {
+                if !self.device_editing_blocked()
+                    && let Some(ws) = &self.workspace
+                    && ws.session.stamp() == stamp
+                    && self.device_editor.script_target(ws) == Some(device)
+                {
+                    self.device_editor.edit_script(ctx, stamp, device);
+                }
+            }
             Action::ReviewCustomDevice(stamp, target) => {
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.stamp() == stamp
@@ -4710,7 +4793,6 @@ impl Desktop {
     fn script_confirmation_available(&self) -> bool {
         self.scripts_visible
             && !self.show_welcome
-            && !self.clip_maximized
             && self.pending_project_save.is_none()
             && self.modal.is_none()
             && !self.operation_modal_active()
@@ -4847,6 +4929,7 @@ impl Desktop {
         self.remote.reset();
         self.remote_clock = None;
         self.assistant.reset();
+        self.listener_restore = Some(Default::default());
     }
 
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
@@ -4857,6 +4940,7 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.save_devices();
         let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
@@ -4939,8 +5023,12 @@ impl Desktop {
                     selection,
                     orientation: self.settings.current.session_grid,
                     take: self.recording.remote_slot_take(before.generation),
+                    plugin: self.device_editor.remote_plugin(&workspace.session),
                 },
             );
+            let watched = self.remote.watched_plugin_parameters(&workspace.session);
+            self.device_editor
+                .watch_remote_plugin(&workspace.session, &watched);
         }
         let notes = if !recording
             && has_clients
@@ -4987,6 +5075,10 @@ impl Desktop {
                     if writing == self.parameter_write_available()
                         && let Some(workspace) = &self.workspace
                     {
+                        if !writing && !learning {
+                            self.device_editor
+                                .turn_remote_plugin(ctx, &workspace.session, &moves);
+                        }
                         let commands = self.midi_monitor.phone_commands(
                             &workspace.session,
                             moves,
@@ -5226,6 +5318,7 @@ impl Desktop {
         {
             self.poll_midi_controller(ctx);
         }
+        self.restore_listeners(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_strata(ctx);
@@ -5575,7 +5668,6 @@ impl Desktop {
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
-        let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
@@ -5587,6 +5679,91 @@ impl Desktop {
             .and_then(|id| ctx.read_response(id))
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
+        let detail_focus = self.detail_has_focus(ctx);
+        if !self.studio.editing_selection()
+            && !popup_open
+            && !self.show_welcome
+            && text_active.is_none()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
+            if self.view == View::Modular
+                && !detail_focus
+                && !self.device_editing_blocked()
+                && !self.browser.files_have_focus(ctx)
+                && let Some(ws) = &self.workspace
+                && let Some(commands) =
+                    self.studio
+                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.selected_track())
+            {
+                if !commands.is_empty() {
+                    actions.push(Action::PanelCommands(ws.session.stamp(), commands));
+                }
+                return;
+            }
+            if detail_focus
+                && !self.device_editing_blocked()
+                && let Some(ws) = &self.workspace
+            {
+                let grid = !self.devices_detail_visible
+                    && ws.editor.grid_scale.is_some()
+                    && ws
+                        .editor
+                        .roll_grid_id
+                        .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+                if ctx.input_mut(|input| {
+                    if grid
+                        && shortcuts
+                            .bindings(ClipToolHoldSecondary)
+                            .iter()
+                            .flatten()
+                            .any(|key| {
+                                input.key_pressed(key.logical_key)
+                                    && input.modifiers.matches_exact(key.modifiers)
+                            })
+                    {
+                        return false;
+                    }
+                    shortcuts.consume(input, CycleDetailTab)
+                }) {
+                    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("cycle-detail-tab"), true));
+                    return;
+                }
+            }
+            if self.assistant.manual_anchor().is_none()
+                && (detail_focus || self.arrangement_visible() || self.view == View::Session)
+            {
+                self.retain_clip_focus_on_escape(ctx);
+                shortcuts.route_cancel(ctx);
+            }
+            if self.view == View::Session
+                && !self.clip_maximized
+                && !detail_focus
+                && !self.browser.files_have_focus(ctx)
+                && let Some(ws) = &self.workspace
+                && self.studio.session_selection(&ws.session).is_some()
+                && self.studio.session_keys_available(ctx, &ws.session)
+            {
+                if ctx.input_mut(|input| shortcuts.consume(input, RenameSession)) {
+                    if !self.recording.busy() {
+                        self.studio.rename_selection(&ws.session);
+                    }
+                    return;
+                }
+                if !(activation_focused && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                    && let Some(key) = ctx
+                        .input_mut(|input| shortcuts.consume_binding(input, LaunchSelection, false))
+                {
+                    if let Some(action) =
+                        self.studio
+                            .launch_selection(&ws.session, key, &self.recording)
+                    {
+                        actions.push(action);
+                    }
+                    return;
+                }
+            }
+        }
         let track_menu = arrangement::add_track::TrackMenu::active_context(ctx);
         let mut rename_popup = None;
         let transport_overflow_open = workspace_ui::transport_overflow::is_open(ctx);
@@ -5596,11 +5773,8 @@ impl Desktop {
         }
         let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
         let arrangement_visible = self.arrangement_visible();
-        if !self.show_welcome
-            && !popup_open
-            && text_active.is_none()
-            && palette::device_chain_has_focus(ctx, None)
-        {
+        let device_focus = palette::device_chain_has_focus(ctx, None);
+        if !self.show_welcome && !popup_open && text_active.is_none() && device_focus {
             self.device_editor.capture_group_shortcut(ctx, shortcuts);
         }
         let track_headers_focused = self.view == View::Arrangement
@@ -5619,6 +5793,18 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|ws| ws.arrangement.clip_edit_focused(ctx));
+        if clip_focused
+            && self.assistant.manual_anchor().is_none()
+            && !popup_open
+            && text_active.is_none()
+            && !self.studio.editing_selection()
+            && !ctx.input(|i| i.pointer.any_down())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && let Some(ws) = &mut self.workspace
+            && let Some(track) = ws.selected_track()
+        {
+            ws.arrangement.select(track);
+        }
         let clip_key = if clip_focused {
             shortcuts.focused_clip_key(
                 ctx,
@@ -5630,9 +5816,13 @@ impl Desktop {
             && !self.show_welcome
             && !popup_open
             && text_active.is_none()
-            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+            && let Some(workspace) = &self.workspace
         {
-            Some(EditCopyAcross)
+            let keys = self.studio.edit_keys(ctx, &workspace.session);
+            if let Some(id) = ctx.input_mut(|input| shortcuts.cell_key(input, keys)) {
+                actions.push(Action::SessionEdit(workspace.session.stamp(), id));
+            }
+            None
         } else {
             None
         };
@@ -5806,8 +5996,8 @@ impl Desktop {
                             ));
                         }
                     }
-                    let ungroup = shortcuts.consume(input, UngroupTracks);
-                    if ungroup || shortcuts.consume(input, GroupTracks) {
+                    let ungroup = !device_focus && shortcuts.consume(input, UngroupTracks);
+                    if !device_focus && (ungroup || shortcuts.consume(input, GroupTracks)) {
                         let commands = workspace.arrangement.group_selection(
                             &workspace.session,
                             &workspace.song,
@@ -5879,20 +6069,8 @@ impl Desktop {
                 actions.push(action);
             }
         }
-        if !popup_open
-            && !self.show_welcome
-            && text_active.is_none()
-            && let Some(target) = grid_target
-        {
-            ctx.input_mut(|input| {
-                if input.focused {
-                    for id in edit_grid::GRID_KEYS {
-                        if self.settings.current.consume(input, id) {
-                            self.settings.current.grid_mut(target).apply(id);
-                        }
-                    }
-                }
-            });
+        if !popup_open && !self.show_welcome && text_active.is_none() && self.workspace.is_some() {
+            edit_grid::shortcuts(ctx, shortcuts, actions);
         }
         if clip_focused {
             ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));
@@ -5976,6 +6154,8 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
+        let kept_listeners = self.settings.current.kept_listeners();
+        let remote_port = self.settings.current.remote_listener.last;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6024,7 +6204,10 @@ impl WindowApp for Desktop {
                 Ok(prepared) => self.finish_startup(prepared, launch.state_root, ctx),
                 Err(error) => {
                     self.finish_startup(
-                        startup::Prepared::read(Vec::new(), None),
+                        startup::Prepared {
+                            recent: workspace_ui::RecentProjects::unchecked(launch.recent),
+                            project: None,
+                        },
                         launch.state_root,
                         ctx,
                     );
@@ -6148,7 +6331,10 @@ impl WindowApp for Desktop {
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
-                || self.settings.current.show_graphics_fps != showed_fps;
+                || self.settings.current.show_graphics_fps != showed_fps
+                // Saved now, so a crash cannot turn a stopped listener back on.
+                || self.settings.current.kept_listeners() != kept_listeners
+                || self.settings.current.remote_listener.last != remote_port;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
@@ -6240,7 +6426,7 @@ impl eframe::App for Desktop {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.startup.is_none() {
-            let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
+            let recent: Vec<_> = self.recent.paths().collect();
             eframe::set_value(storage, "recent", &recent);
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;

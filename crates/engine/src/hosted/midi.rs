@@ -110,7 +110,7 @@ impl MidiBlock {
         if channel >= 16 || offset >= ndms_plugins::BLOCK_FRAMES {
             return false;
         }
-        let (kind, articulation) = match event.kind {
+        let (kind, articulation) = match event.kind.with_wire_controller() {
             MidiEventKind::ArticulationAction(action) => (action.as_midi(), true),
             MidiEventKind::AddressedPedal { controller, value } => {
                 if !matches!(controller, 64 | 66) {
@@ -237,7 +237,9 @@ impl MidiBlock {
             MidiEventKind::Articulation { .. }
             | MidiEventKind::ArticulationAction(_)
             | MidiEventKind::Expression { .. } => true,
-            MidiEventKind::PitchBend { .. } | MidiEventKind::AddressedPedal { .. } => false,
+            MidiEventKind::Controller { .. }
+            | MidiEventKind::PitchBend { .. }
+            | MidiEventKind::AddressedPedal { .. } => false,
         }
     }
 

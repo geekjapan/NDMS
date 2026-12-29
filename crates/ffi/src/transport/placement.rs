@@ -8,6 +8,12 @@ pub(crate) fn flat_bpm(manifest: &Value) -> f64 {
     manifest["transport"]["bpm"].as_f64().unwrap_or(120.0)
 }
 
+/// Nota's 4 ms split fade, measured at the project BPM instead of the playhead's lane tempo.
+pub(crate) fn split_fade_beats(manifest: &Value) -> f64 {
+    let bpm = flat_bpm(manifest);
+    0.004 * if bpm > 0.0 { bpm } else { 120.0 } / 60.0
+}
+
 pub(crate) fn warped(clip: &Value) -> bool {
     clip["warpEnabled"]
         .as_bool()

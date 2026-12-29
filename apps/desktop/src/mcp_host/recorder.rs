@@ -45,7 +45,7 @@ pub(super) fn allows_playback(
 
 // The Studio stop commands finish any affected slot takes and suppress their landing rules.
 // Require the recording grant and a separate owner confirmation before doing that over MCP.
-pub(crate) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
+pub(super) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
     match action {
         SessionAction::StopSlot { track } => Some(RecorderAction::StopSlot { track }),
         SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => {
@@ -63,21 +63,28 @@ struct Pending {
     take: Option<TakeGuard>,
 }
 
+/// The owner approves these for the take on screen, never for a later one.
 #[derive(PartialEq)]
 pub(super) enum TakeGuard {
     Retry(Vec<PathBuf>),
     Stop(Box<ScriptRecorderSnapshot>),
+    /// The take a transport stop would finish, or `None` once nothing is left to stop.
+    Transport(Option<Vec<PathBuf>>),
 }
 
 impl TakeGuard {
     fn for_request(app: &Desktop, request: &HostRequest) -> Option<Self> {
+        let journals = || {
+            app.recording
+                .active_take_journals()
+                .map(PathBuf::from)
+                .collect()
+        };
         match request.action() {
-            HostAction::Recorder(RecorderAction::RetryTake) => Some(Self::Retry(
-                app.recording
-                    .active_take_journals()
-                    .map(PathBuf::from)
-                    .collect(),
-            )),
+            HostAction::Recorder(RecorderAction::RetryTake) => Some(Self::Retry(journals())),
+            HostAction::Recorder(RecorderAction::StopTransport) => {
+                Some(Self::Transport(app.recording.can_stop().then(journals)))
+            }
             HostAction::Session(_)
             | HostAction::Recorder(RecorderAction::Stop | RecorderAction::StopSlot { .. }) => {
                 // Include pending authorization attempts and all joined takes, even on a reused track.
@@ -145,7 +152,7 @@ impl Review {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         };
-        if take != expected_take {
+        if take != expected_take || matches!(take, Some(TakeGuard::Transport(None))) {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         }
@@ -176,6 +183,9 @@ impl Review {
                 format!("Stop Session recording on {}?", track_label(*track))
             }
             RecorderAction::Stop => "Stop Session recording?".into(),
+            RecorderAction::StopTransport => {
+                "Stop playback and add the current recording to the project?".into()
+            }
             RecorderAction::RetryTake if group_size > 1 => {
                 format!(
                     "Restart all {} recording slots? Their recovery journals will be kept.",
@@ -495,3 +505,11 @@ mod tests {
     )
 ))]
 mod session;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )
+))]
+mod transport_tests;

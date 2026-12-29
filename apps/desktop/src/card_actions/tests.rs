@@ -880,3 +880,48 @@ mod capture {
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pulse.wav");
+    write_wave(&source, audio(), 2).unwrap();
+    let mut app = desk(&ctx, 20);
+    let load = |app: &mut Desktop| {
+        let request = target(app, EffectRequest::LoadIr(Some(source.clone())));
+        app.card_request(&ctx, request).unwrap();
+    };
+    load(&mut app);
+    finish(&mut app, &ctx, false);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let previous = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(132_u32.to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(3_u16.to_le_bytes());
+    wav.extend(3_u16.to_le_bytes());
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend((48_000_u32 * 12).to_le_bytes());
+    wav.extend(12_u16.to_le_bytes());
+    wav.extend(32_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(96_u32.to_le_bytes());
+    wav.extend(0.5_f32.to_le_bytes());
+    wav.resize(44 + 96, 0);
+    std::fs::write(&source, wav).unwrap();
+    load(&mut app);
+    finish(&mut app, &ctx, true);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("mono, stereo, or four-channel")
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &previous);
+}

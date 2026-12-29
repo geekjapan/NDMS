@@ -3,6 +3,8 @@
 pub mod articulation;
 mod assets;
 mod audio_analysis;
+mod audio_clock;
+mod audio_region;
 pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis};
 mod clip_edit;
 mod clipboard;
@@ -37,7 +39,7 @@ pub mod live_freeze;
 mod live_mix;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 use live_mix::LiveMix;
-pub use live_mix::{ListenerEdit, ListenerTarget};
+pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod song_midi;
@@ -87,6 +89,8 @@ mod track_authoring;
 pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
+pub use audio_clock::whole_frames;
+pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
@@ -103,8 +107,8 @@ pub use device::rhythm::{
     ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
-    automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,
-    replace_instrument_row,
+    DeviceTransferResult, automation_targets_instrument_slot, effect_uses_sidechain, preset,
+    pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
     read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
@@ -374,6 +378,20 @@ impl History {
         }
     }
 
+    /// The project on the other side of this step.
+    fn restore(&self, current: &Snapshot) -> Result<Snapshot, SessionError> {
+        match self {
+            Self::Snapshot(previous, mix) => previous.keep_live_mix(current, mix),
+            Self::NoteStarts(patch) => {
+                let mut snapshot = current.clone();
+                let mut patch = patch.as_ref().clone();
+                Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
+                Ok(snapshot)
+            }
+            Self::Fader(edit) => edit.restore(current),
+        }
+    }
+
     fn map_snapshots<'a>(
         current: &Snapshot,
         entries: impl DoubleEndedIterator<Item = &'a History>,
@@ -382,19 +400,10 @@ impl History {
         let mut snapshot = current.clone();
         let mut out = Vec::new();
         for entry in entries.rev() {
-            match entry {
-                Self::Snapshot(previous, mix) => {
-                    snapshot = previous.keep_live_mix(&snapshot, mix)?
-                }
-                Self::NoteStarts(patch) => {
-                    let mut patch = patch.as_ref().clone();
-                    Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
-                }
-                Self::Fader(edit) => {
-                    snapshot = edit.restore(&snapshot)?;
-                    out.push(Self::Fader(edit.clone()));
-                    continue;
-                }
+            snapshot = entry.restore(&snapshot)?;
+            if let Self::Fader(edit) = entry {
+                out.push(Self::Fader(edit.clone()));
+                continue;
             }
             out.push(map(&snapshot)?);
         }

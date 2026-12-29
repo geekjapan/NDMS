@@ -46,9 +46,21 @@ pub struct GraphStamp {
     pub revision: u64,
 }
 
-struct DeviceRoutes {
-    main: [usize; 2],
-    cue: Option<[usize; 2]>,
+/// Physical indices for each stereo bus. Repeated indices fold that bus to mono.
+#[derive(Clone, Copy)]
+pub struct DeviceOutputs {
+    pub main: [usize; 2],
+    pub cue: Option<[usize; 2]>,
+}
+
+impl DeviceOutputs {
+    fn valid(self, channels: usize) -> bool {
+        self.main.iter().all(|&ch| ch < channels)
+            && self.cue.is_none_or(|cue| {
+                cue.iter()
+                    .all(|ch| *ch < channels && !self.main.contains(ch))
+            })
+    }
 }
 
 /// An interleaved callback after it has consumed the published transport commands.
@@ -56,7 +68,7 @@ pub struct DeviceCallback<'a, T> {
     endpoint: &'a mut AudioEndpoint,
     output: &'a mut [T],
     channels: usize,
-    routes: DeviceRoutes,
+    routes: DeviceOutputs,
     valid: bool,
 }
 
@@ -2111,7 +2123,7 @@ impl AudioEndpoint {
         self.process_device(output, channels, None, convert, Some(&mut monitor), None);
     }
 
-    /// Render disjoint Main and Cue buses. A repeated channel folds that bus to mono.
+    /// Render Main and Cue in one pass. Repeated indices within a bus select mono.
     /// Input monitoring and browser previews use Main. The metronome keeps its own route.
     pub fn process_interleaved_with_cue<T: Copy>(
         &mut self,
@@ -2174,26 +2186,27 @@ impl AudioEndpoint {
         channels: usize,
         routes: Option<[usize; 4]>,
     ) -> DeviceCallback<'a, T> {
-        let (main, cue) = match routes {
-            Some([l, r, cl, cr]) => ([l, r], Some([cl, cr])),
-            None => ([0, usize::from(channels > 1)], None),
+        let routes = match routes {
+            Some([l, r, cl, cr]) => DeviceOutputs {
+                main: [l, r],
+                cue: Some([cl, cr]),
+            },
+            None => DeviceOutputs {
+                main: [0, usize::from(channels > 1)],
+                cue: None,
+            },
         };
-        self.begin_routed_device_callback(output, channels, main, cue)
+        self.begin_routed_device_callback(output, channels, routes)
     }
 
-    /// Route before sample conversion so a mono bus averages both sides in floating point.
+    /// Select both output buses before rendering, including a lone Main with no Cue.
     pub fn begin_routed_device_callback<'a, T>(
         &'a mut self,
         output: &'a mut [T],
         channels: usize,
-        main: [usize; 2],
-        cue: Option<[usize; 2]>,
+        routes: DeviceOutputs,
     ) -> DeviceCallback<'a, T> {
-        let valid = main.iter().all(|&index| index < channels)
-            && cue.is_none_or(|pair| {
-                pair.iter()
-                    .all(|index| *index < channels && !main.contains(index))
-            });
+        let valid = routes.valid(channels);
         if valid {
             self.begin_block(output.len().checked_div(channels).unwrap_or(0));
         }
@@ -2201,7 +2214,7 @@ impl AudioEndpoint {
             endpoint: self,
             output,
             channels,
-            routes: DeviceRoutes { main, cue },
+            routes,
             valid,
         }
     }
@@ -2210,7 +2223,7 @@ impl AudioEndpoint {
         &mut self,
         output: &mut [T],
         channels: usize,
-        routes: DeviceRoutes,
+        routes: DeviceOutputs,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
         mut track_monitor: Option<&mut MonitorSource<'_>>,
@@ -2254,22 +2267,35 @@ impl AudioEndpoint {
                     peak = [0.0; 2];
                     break;
                 }
-                let mut interleaved = chunk.chunks_exact_mut(channels);
-                for (i, ([left, right], device_frame)) in
-                    frames.iter().zip(&mut interleaved).enumerate()
-                {
-                    device_frame.fill(silence);
-                    let mut place = |[l, r]: [usize; 2], [a, b]: [f32; 2]| {
-                        if l == r {
-                            device_frame[l] = convert(0.5 * a + 0.5 * b);
+                if routes.cue.is_some() {
+                    let bus = &mut cue[..frames.len()];
+                    for sample in bus.as_flattened_mut() {
+                        *sample = if sample.is_finite() {
+                            sample.clamp(-1.0, 1.0)
                         } else {
-                            device_frame[l] = convert(a);
-                            device_frame[r] = convert(b);
+                            0.0
+                        };
+                    }
+                    self.active
+                        .as_mut()
+                        .expect("active graph")
+                        .renderer
+                        .observe_device_cue(bus);
+                }
+                let mut interleaved = chunk.chunks_exact_mut(channels);
+                for (i, (&frame, device_frame)) in frames.iter().zip(&mut interleaved).enumerate() {
+                    device_frame.fill(silence);
+                    let mut place = |[l, r]: [usize; 2], [left, right]: [f32; 2]| {
+                        if l == r {
+                            device_frame[l] = convert(0.5 * left + 0.5 * right);
+                        } else {
+                            device_frame[l] = convert(left);
+                            device_frame[r] = convert(right);
                         }
                     };
-                    place(routes.main, [*left, *right]);
-                    if let Some(pair) = routes.cue {
-                        place(pair, cue[i]);
+                    place(routes.main, frame);
+                    if let Some(outputs) = routes.cue {
+                        place(outputs, cue[i]);
                     }
                 }
                 interleaved.into_remainder().fill(silence);
@@ -2656,6 +2682,9 @@ impl AudioEndpoint {
         }
 
         if let Some(graph) = &mut self.active {
+            if !self.playing {
+                graph.renderer.end_loop_fade();
+            }
             graph.effect_previews.apply(&mut graph.renderer);
         }
         self.bus.refresh(render_stamp, intent, self.playing);
@@ -2786,12 +2815,13 @@ impl AudioEndpoint {
             }
             if let Some((destination, gain)) = click_output {
                 use ndms_engine::ClickDestination;
+                let cue_gain = graph.renderer.cue_gain();
                 for (index, frame) in prefix.iter_mut().enumerate() {
                     *frame = frame.map(|sample| sample * gain);
                     if destination != ClickDestination::Main
                         && let Some(cue) = &mut cue_prefix
                     {
-                        cue[index] = *frame;
+                        cue[index] = frame.map(|sample| sample * cue_gain);
                     }
                     if destination == ClickDestination::Cue {
                         *frame = [0.0; 2];
@@ -2805,12 +2835,9 @@ impl AudioEndpoint {
                         .as_ref()
                         .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
-                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut(), source.as_deref_mut());
+                self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
-            if let Some(cue) = cue_prefix {
-                sanitize_and_measure(cue, &mut [0.0; 2]);
-            }
             if let Some(hook) = monitor.as_deref_mut() {
                 hook(stamp, position, false, prefix);
                 sanitize_and_measure(prefix, &mut [0.0; 2]);
@@ -2967,13 +2994,9 @@ impl AudioEndpoint {
             && let Some(graph) = &self.active
             && !graph.renderer.faulted()
         {
-            self.click
-                .render(&graph.renderer, frames, cue.as_deref_mut());
+            self.click.render(&graph.renderer, frames, cue);
         }
         sanitize_and_measure(frames, peak);
-        if let Some(cue) = cue {
-            sanitize_and_measure(cue, &mut [0.0; 2]);
-        }
     }
 
     fn run_renderer(

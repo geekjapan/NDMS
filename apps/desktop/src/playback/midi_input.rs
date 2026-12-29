@@ -388,15 +388,14 @@ fn performance_kind(
             },
             value,
         },
-        Performance::Controller { .. } => match status {
+        Performance::Controller { controller, value } => match status {
             0xb0 => MidiEventKind::ControlChange {
                 controller: first,
                 value: second,
             },
             0xd0 => MidiEventKind::ChannelPressure { value: first },
-            0xe0 => MidiEventKind::PitchBend {
-                value: u16::from(first) | (u16::from(second) << 7),
-            },
+            // Nota's decoded float, so the top of the wheel reaches the full range.
+            0xe0 => MidiEventKind::controller(controller, value),
             _ => return None,
         },
     })
@@ -1158,5 +1157,58 @@ mod tests {
         );
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 1 << 60);
         assert!(!control.snapshot().playing);
+    }
+    #[test]
+    fn ordinary_wheel_plays_the_same_value_as_nota_from_center_to_both_ends() {
+        // MpeInput.cpp divides by 8191, so both ends reach the whole bend range.
+        for (raw, position) in [
+            (0_u16, -1.0_f32),
+            (1, -1.0),
+            (4096, -4096.0 / 8191.0),
+            (8192, 0.0),
+            (12288, 4096.0 / 8191.0),
+            (16383, 1.0),
+        ] {
+            let (session, mut control, mut audio) = setup();
+            let (expected_session, mut expected_control, mut expected_audio) = setup();
+            let make_port = |session: &ProjectSession| {
+                let mut config =
+                    bindings(session, [-35].into_iter(), MpeInputPreferences::default());
+                Port::new(-35, config.remove(&-35).unwrap())
+            };
+            let mut port = make_port(&session);
+            let mut expected_port = make_port(&expected_session);
+            let mut held = HeldTracks::default();
+            let mut expected_held = HeldTracks::default();
+            port.packet(
+                &mut control,
+                &mut held,
+                packet(0xe0, (raw & 127) as u8, (raw >> 7) as u8),
+            )
+            .unwrap();
+            expected_control
+                .enqueue_live_midi(
+                    stamp(&expected_session),
+                    &[LiveMidiEvent::new(MidiEvent {
+                        frame_offset: 0,
+                        track: 0,
+                        role: 0,
+                        channel: 0,
+                        kind: MidiEventKind::controller(128, position),
+                    })],
+                )
+                .unwrap();
+            let note = packet(0x90, 60, 100);
+            port.packet(&mut control, &mut held, note).unwrap();
+            expected_port
+                .packet(&mut expected_control, &mut expected_held, note)
+                .unwrap();
+            let mut samples = [[0.; 2]; 512];
+            let mut expected = [[0.; 2]; 512];
+            audio.process(&mut samples);
+            expected_audio.process(&mut expected);
+            assert!(samples.iter().any(|frame| frame[0].abs() > 0.001));
+            assert!(samples == expected, "raw {raw}");
+        }
     }
 }
