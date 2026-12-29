@@ -569,6 +569,7 @@ impl Output {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
         drop(self.stream.take());
+        self.control.reclaim();
         match negotiation.start(renderer, stamp, None, stereo) {
             Ok(replacement) => {
                 *self = replacement;
