@@ -441,3 +441,206 @@ fn stale_or_invalid_map_commands_are_atomic_and_playback_survives_bundle_reopen(
     });
     assert_eq!(output, [(205, 24, 99, 1), (235, 60, 0, 0)]);
 }
+
+// ArticulationMapFile.cs:150-237: a partly broken map loads with repairs and warnings.
+#[test]
+fn a_partly_broken_nota_map_loads_with_its_repairs_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = json!({
+        "format":FORMAT, "version":0, "id":7, "name":"", "description":3, "metadata":[],
+        "futureMapField":{"ext":5}, "defaultArticulationId":99,
+        "groups":[{"id":1,"name":"Main"},{"id":1,"name":"Again"},{"id":0},{"name":"No id"},5],
+        "articulations":[
+            {"id":4,"name":"Legato","groupId":1,"noteOffsetMs":-9000,"triggerLeadMs":-3,"futureField":1,
+             "actions":[
+                {"kind":"keyswitch","data1":24,"data2":100,"extra":"kept"},
+                {"kind":"keyswitch","data1":128,"data2":1},
+                {"kind":"unheard","data1":1},
+                {"kind":"keyswitch","channel":17,"data1":1},
+                {"kind":"keyswitch","channel":0,"data1":1},
+                {"kind":"keyswitch","channel":"2","data1":1},
+                {"kind":"programChange","channel":2.0,"data1":8,"data2":900},
+                {"kind":"bankSelectLsb","data1":-1,"data2":5},
+                {"kind":"controlChange"}
+             ]},
+            {"id":4,"name":"Repeated","trigger":"toggled","groupId":9,"colorArgb":-1,"enabled":"yes"},
+            {"id":0,"name":"Staccato marks","trigger":"momentary"},
+            {"id":6.0,"name":7,"shortName":"","noteOffsetMs":"5"},
+            "not an articulation"
+        ]
+    });
+    let path = write(dir.path(), "Winds.notamap", broken.to_string());
+    let preview = import::read(&path).unwrap();
+    let map = &preview.map;
+    validate_map(map).unwrap();
+    assert_eq!(map["name"], "Winds");
+    assert_eq!(map["version"], 1);
+    assert!(map_id(map).is_some());
+    assert_eq!(map["groups"], json!([{"id":1,"name":"Main"}]));
+    assert!(map["defaultArticulationId"].is_null());
+    assert_eq!(map["futureMapField"], broken["futureMapField"]);
+    assert_eq!(
+        map["articulations"],
+        json!([
+            {"id":4,"name":"Legato","shortName":"Legato","groupId":1,"noteOffsetMs":-2000.,
+             "triggerLeadMs":0.,"futureField":1,"actions":[
+                {"kind":"keyswitch","data1":24,"data2":100,"extra":"kept"},
+                {"kind":"programChange","channel":2,"data1":8,"data2":0},
+                {"kind":"bankSelectLsb","data1":0,"data2":5},
+                {"kind":"controlChange","data1":0,"data2":0}
+             ]},
+            {"id":7,"name":"Repeated","shortName":"Repeat","trigger":"latching","groupId":0,"actions":[]},
+            {"id":8,"name":"Staccato marks","shortName":"Stacca","trigger":"momentary","actions":[]},
+            {"id":6,"name":"#6","shortName":"#6","actions":[]}
+        ])
+    );
+    assert_eq!(
+        preview.messages,
+        [
+            "A group with a missing or repeated id was dropped; its articulations are ungrouped.",
+            "\"Legato\": an offset or lead time out of range was brought into range.",
+            "\"Legato\": an invalid MIDI action was dropped.",
+            "\"Repeated\": its id was missing or repeated and is now 7. Notes that used the old id play the default.",
+            "\"Repeated\": unknown trigger mode \"toggled\"; it plays as Latching.",
+            "\"Staccato marks\": its id was missing or repeated and is now 8. Notes that used the old id play the default.",
+            "The default articulation isn't in the map any more; the map has no default now.",
+        ]
+    );
+    // The repaired map reads back unchanged and without a warning.
+    let repaired = dir.path().join("repaired.notamap");
+    export(&repaired, map).unwrap();
+    let again = import::read(&repaired).unwrap();
+    assert_eq!(again.map, *map);
+    assert!(again.messages.is_empty());
+}
+
+#[test]
+fn a_repaired_id_stays_in_sixteen_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "ids.notamap",
+        json!({"format":FORMAT,"articulations":[
+            {"id":65535,"name":"Last"},{"id":70000,"name":"Over"},{"id":1,"name":"First"},{"name":"None"}
+        ]})
+        .to_string(),
+    );
+    let map = import::read(&path).unwrap().map;
+    let ids: Vec<_> = array(&map["articulations"])
+        .iter()
+        .map(|entry| entry["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [65535, 2, 1, 3]);
+}
+
+fn shared_map() -> Value {
+    json!({
+        "format":FORMAT, "version":1, "name":"Winds", "id":"shared",
+        "articulations":[{"id":1,"name":"Legato","actions":[]},{"id":2,"name":"Short","actions":[]}],
+    })
+}
+
+/// Opens the manager on the shared map and removes one articulation without saving.
+fn edited_manager(ui: &mut UiHarness) -> FullOutput {
+    let mut other = shared_map();
+    other["id"] = json!("other");
+    other["name"] = json!("Brass");
+    ui.app.articulation.library.insert("other".into(), other);
+    let view = ui.frame(vec![], vec![]);
+    let manager = ui.click(label(&view, "Edit maps…"));
+    ui.click(label(&manager, "Remove articulation"))
+}
+
+// ArticulationMapManager.cs:230-262, 304 and 352: leaving unsaved changes asks first.
+#[test]
+fn leaving_unsaved_map_changes_asks_before_it_discards_them() {
+    const QUESTION: &str = "Discard your unsaved changes to \"Winds\"?";
+    let mut ui = UiHarness::new(Some(&shared_map()));
+    let manager = edited_manager(&mut ui);
+    let edited = ui.app.articulation.draft.as_ref().unwrap().map.clone();
+    let draft = |ui: &UiHarness| {
+        let draft = ui.app.articulation.draft.as_ref();
+        draft.map(|draft| draft.map.clone())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "synthetic.keyswitch", KEYSWITCH);
+    let library = ui.app.articulation.library.clone();
+    for control in ["Brass", "New map", "Duplicate map"] {
+        let asked = ui.click(label(&manager, control));
+        label(&asked, QUESTION);
+        ui.click(label(&asked, "Cancel"));
+        assert_eq!(draft(&ui).as_ref(), Some(&edited), "{control}");
+    }
+    let drop = DroppedFile {
+        path: Some(file),
+        ..Default::default()
+    };
+    let target = label(&manager, "Map library");
+    ui.frame(vec![Event::PointerMoved(target)], vec![drop]);
+    let asked = ui.frame(vec![], vec![]);
+    label(&asked, QUESTION);
+    let preview = ui.click(label(&asked, "Discard"));
+    label(&preview, "Import articulation map");
+    ui.click(label(&preview, "Cancel"));
+    assert_eq!(draft(&ui).as_ref(), Some(&edited));
+    assert_eq!(ui.app.articulation.library, library);
+
+    let window = egui::Id::new("Articulation maps");
+    let frame = ui.ctx.memory(|memory| memory.area_rect(window)).unwrap();
+    let close = pos2(frame.right() - 16., frame.top() + 16.);
+    let asked = ui.click(close);
+    label(&asked, QUESTION);
+    ui.click(label(&asked, "Cancel"));
+    assert!(ui.app.articulation.visible);
+
+    // The open map is no other map, so nothing is asked.
+    let manager = ui.frame(vec![], vec![]);
+    ui.click(label(&manager, "Winds"));
+    assert_eq!(draft(&ui).as_ref(), Some(&edited));
+    let asked = ui.click(label(&manager, "Brass"));
+    ui.click(label(&asked, "Discard"));
+    assert_eq!(draft(&ui).unwrap()["name"], "Brass");
+    // Without changes, no question.
+    let manager = ui.frame(vec![], vec![]);
+    let manager = ui.click(label(&manager, "New map"));
+    assert_eq!(draft(&ui).unwrap()["name"], "New articulation map");
+    assert_eq!(ui.app.articulation.library.len(), library.len() + 1);
+    ui.click(label(&manager, "Winds"));
+    let open = ui.app.articulation.draft.as_ref().unwrap();
+    assert_eq!(open.opened, shared_map());
+    assert!(!open.dirty());
+    ui.click(close);
+    assert!(!ui.app.articulation.visible);
+    assert!(!ui.session().can_undo());
+}
+
+// ArticulationMapManager.cs:793: only the map itself decides whether it can be saved.
+#[test]
+fn a_map_can_be_saved_after_another_edit_of_the_song() {
+    let mut ui = UiHarness::new(Some(&shared_map()));
+    edited_manager(&mut ui);
+    let (stamp, track) = (ui.session().stamp(), ui.session().track_id(1).unwrap());
+    let rename = |name: &str| Command::RenameTrack {
+        track,
+        name: name.into(),
+    };
+    ui.app.dispatch(
+        Action::PanelCommands(stamp, vec![rename("Doubled")]),
+        &ui.ctx,
+    );
+    let manager = ui.frame(vec![], vec![]);
+    ui.click(label(&manager, "Save map"));
+    let after = tracks(ui.session());
+    assert_eq!(after[1]["name"], "Doubled");
+    for row in &after[..2] {
+        assert_eq!(array(&row["articulationMap"]["articulations"]).len(), 1);
+    }
+    assert_eq!(ui.session().stamp().revision, stamp.revision + 2);
+
+    // An Undo changes the map of the project. With nothing unsaved, the manager follows it.
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.frame(vec![], vec![]);
+    let draft = ui.app.articulation.draft.as_ref().unwrap();
+    assert_eq!(draft.opened, shared_map());
+    assert!(!draft.dirty());
+}

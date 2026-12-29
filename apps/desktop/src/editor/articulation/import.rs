@@ -11,6 +11,7 @@ use ndms_session::articulation::{FORMAT, MAX_ACTIONS, MAX_ARTICULATIONS, validat
 use roxmltree::{Document, Node, ParsingOptions};
 use serde_json::{Value, json};
 
+use super::repair::repair;
 use super::{new_map, short_name};
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -69,18 +70,8 @@ fn parse(bytes: &[u8], path: &Path) -> Result<Preview, String> {
         if map["format"] != FORMAT {
             return Err("Unrecognized articulation map format.".into());
         }
-        if map["version"].is_null() {
-            map["version"] = json!(1);
-        }
-        if map["name"].is_null()
-            || map["name"]
-                .as_str()
-                .is_some_and(|name| name.trim().is_empty())
-        {
-            map["name"] = json!(fallback);
-        }
-        if map["id"].is_null() || map["id"].as_str().is_some_and(str::is_empty) {
-            map["id"] = new_map(fallback)["id"].clone();
+        if let Some(fields) = map.as_object_mut() {
+            repair(fields, fallback, &mut messages)?;
         }
         map
     } else if text.starts_with('<') {
@@ -123,7 +114,7 @@ pub(super) fn encode(map: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn warn(messages: &mut Vec<String>, warning: impl FnOnce() -> String) {
+pub(super) fn warn(messages: &mut Vec<String>, warning: impl FnOnce() -> String) {
     const LIMIT: usize = 512;
     if messages.len() < LIMIT {
         messages.push(warning());
