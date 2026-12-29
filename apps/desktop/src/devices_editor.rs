@@ -109,6 +109,22 @@ pub(crate) struct HostedFocus {
     pub(crate) normalized: f64,
 }
 
+impl HostedFocus {
+    pub(crate) fn owner(&self) -> Option<TrackId> {
+        (self.track != TrackId::MASTER).then_some(self.track)
+    }
+}
+
+pub(crate) fn parameter_device(
+    session: &ProjectSession,
+    track: TrackId,
+    device: DeviceId,
+    plugin: ndms_session::PluginId,
+) -> Option<(Option<usize>, &serde_json::Value)> {
+    let (owner, slot, node) = session.hosted_automation_device(device, plugin)?;
+    (owner.unwrap_or(TrackId::MASTER) == track).then_some((slot, node))
+}
+
 #[cfg(any(
     target_os = "macos",
     all(

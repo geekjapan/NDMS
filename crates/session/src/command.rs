@@ -397,6 +397,13 @@ pub enum AutomationTarget {
         rack: DeviceId,
         control: crate::RackCustomParameter,
     },
+    /// A local lane bound to the session identity of an installed plug-in.
+    #[serde(skip)]
+    HostedDevice {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    },
     HostedEffect {
         effect: HostedEffect,
         plugin: crate::PluginId,

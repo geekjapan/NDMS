@@ -51,7 +51,7 @@ impl Arrangement {
         playback: &crate::playback::Playback,
         _editor: &crate::devices_editor::DeviceEditor,
     ) {
-        self.lanes.approved = playback.mcp_hosted_automation(session);
+        self.lanes.approved = playback.hosted_automation(session);
         #[cfg(any(
             target_os = "macos",
             all(
@@ -59,10 +59,8 @@ impl Arrangement {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if let Some(surface) = _editor.hosted_midi_surface(session)
-            && self
-                .automation
-                .shows(self.automation_mode, Some(surface.device.track))
+        if let Some(surface) = _editor.hosted_automation_surface(session)
+            && self.hosted_lane_visible(session, surface.device.track)
         {
             self.lanes.prepare_card(session, surface);
         }
@@ -205,22 +203,29 @@ impl Arrangement {
         if !self.lanes.follow(session, track, target) {
             return false;
         }
-        if !self.automation.shows(self.automation_mode, id) {
-            if id.is_none() {
-                self.automation.toggle(None);
-                self.sizing.changed = true;
-            } else {
-                self.toggle_automation_lane(id, session);
-            }
-        }
+        self.reveal_parameter_lane(session, id);
+        true
+    }
+
+    fn reveal_parameter_lane(&mut self, session: &ProjectSession, id: Option<TrackId>) {
         if let Some(id) = id {
+            if !self.automation.shows(self.automation_mode, Some(id)) {
+                self.toggle_automation_lane(Some(id), session);
+            }
             self.select(id);
             self.reveal_track = Some(id);
         } else {
             self.select_master();
-            self.tempo_lane.select_parameter();
+            self.show_master_parameter();
         }
-        true
+    }
+
+    fn show_master_parameter(&mut self) {
+        if !self.automation.shows(self.automation_mode, None) {
+            self.automation.toggle(None);
+            self.sizing.changed = true;
+        }
+        self.tempo_lane.select_parameter();
     }
 
     pub(crate) fn follow_automation_control(
@@ -236,21 +241,19 @@ impl Arrangement {
                         .track(track)
                         .is_some_and(|track| self.lanes.follow(session, Some(track), target))
             }
-            AutomationTarget::Device { .. } | AutomationTarget::RackCustom { .. } => {
-                song.tracks.iter().any(|track| {
-                    self.automation.shows(self.automation_mode, Some(track.id))
-                        && self.lanes.follow(session, Some(track), target)
-                })
-            }
-            AutomationTarget::MasterPan | AutomationTarget::MasterVolume
+            AutomationTarget::Device { .. }
+            | AutomationTarget::HostedDevice { .. }
+            | AutomationTarget::RackCustom { .. } => song.tracks.iter().any(|track| {
+                self.automation.shows(self.automation_mode, Some(track.id))
+                    && self.lanes.follow(session, Some(track), target)
+            }),
+            AutomationTarget::MasterPan
+            | AutomationTarget::MasterVolume
+            | AutomationTarget::MasterDevice { .. }
                 if self.master_lane_visible(session)
                     && self.lanes.follow(session, None, target) =>
             {
-                if !self.automation.shows(self.automation_mode, None) {
-                    self.automation.toggle(None);
-                    self.sizing.changed = true;
-                }
-                self.tempo_lane.select_parameter();
+                self.show_master_parameter();
                 true
             }
             _ => false,
@@ -262,16 +265,20 @@ impl Arrangement {
         session: &ProjectSession,
         focus: crate::devices_editor::HostedFocus,
     ) -> bool {
-        let track = focus.track;
+        let owner = focus.owner();
         if !self.lanes.follow_hosted(session, focus) {
             return false;
         }
-        if !self.automation.shows(self.automation_mode, Some(track)) {
-            self.toggle_automation_lane(Some(track), session);
-        }
-        self.select(track);
-        self.reveal_track = Some(track);
+        self.reveal_parameter_lane(session, owner);
         true
+    }
+
+    fn hosted_lane_visible(&self, session: &ProjectSession, track: TrackId) -> bool {
+        if track == TrackId::MASTER {
+            self.master_lane_visible(session)
+        } else {
+            self.automation.shows(self.automation_mode, Some(track))
+        }
     }
 
     pub(crate) fn follow_hosted_control(
@@ -279,9 +286,14 @@ impl Arrangement {
         session: &ProjectSession,
         focus: crate::devices_editor::HostedFocus,
     ) -> bool {
-        self.automation
-            .shows(self.automation_mode, Some(focus.track))
-            && self.lanes.follow_hosted(session, focus)
+        let track = focus.track;
+        if !self.hosted_lane_visible(session, track) || !self.lanes.follow_hosted(session, focus) {
+            return false;
+        }
+        if track == TrackId::MASTER {
+            self.show_master_parameter();
+        }
+        true
     }
 
     pub(crate) fn automation_preview(

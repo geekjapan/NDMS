@@ -181,6 +181,10 @@ enum HostEvent {
 
 impl ActiveEditor {
     fn midi_enabled(&self) -> bool {
+        self.target.track != TrackId::MASTER && self.parameters_enabled()
+    }
+
+    fn parameters_enabled(&self) -> bool {
         matches!(self.target.saved, SavedState::Insert(_))
             && self.capture.is_none()
             && self.mcp.is_none()
@@ -191,11 +195,6 @@ impl ActiveEditor {
                     | Phase::ParametersOpen
                     | Phase::ParametersClosed
             )
-    }
-
-    fn midi_surface(&self) -> Option<hosted::Surface<'_>> {
-        self.midi_enabled().then_some(())?;
-        self.parameters.midi_surface(self.target.midi_device())
     }
 
     fn show_settings(
@@ -302,12 +301,21 @@ impl super::DeviceEditor {
         &self,
         session: &ProjectSession,
     ) -> Option<hosted::Surface<'_>> {
+        self.hosted_automation_surface(session)
+            .filter(|surface| surface.device.track != TrackId::MASTER)
+    }
+
+    pub(crate) fn hosted_automation_surface(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<hosted::Surface<'_>> {
         let editor = self.plugins.editor.as_ref()?;
         editor
             .target
             .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
             .then_some(())?;
-        editor.midi_surface()
+        editor.parameters_enabled().then_some(())?;
+        editor.parameters.midi_surface(editor.target.midi_device())
     }
 
     pub(crate) fn stage_hosted_midi(
@@ -566,6 +574,38 @@ impl PluginInspector {
             && self.queue_editor(session, track, device, plugin, true)
     }
 
+    pub(super) fn show_master_parameters(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        card: Card<'_>,
+    ) {
+        let Some(plugin) = plugin_id(card) else {
+            return;
+        };
+        if self.effect_approval(plugin).is_none() {
+            return;
+        }
+        self.show_editor_notice(ui, card.id);
+        if self.show_load_failure(ui, session, card.id) {
+            return;
+        }
+        if self.editor.is_some() {
+            let mut view = ViewState::load(ui);
+            view.full = true;
+            self.show_editor_controls(ui, session, card.id, plugin, view);
+        } else if ui
+            .add_enabled(
+                self.pending_open.is_none(),
+                egui::Button::new("Load plug-in parameters"),
+            )
+            .clicked()
+            && self.queue_editor(session, TrackId::MASTER, card.id, plugin, false)
+        {
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn queue_editor(
         &mut self,
         session: &ProjectSession,
@@ -577,7 +617,7 @@ impl PluginInspector {
         if self.editor.is_some() || self.pending_open.is_some() {
             return false;
         }
-        let Some((index, value)) = session.hosted_device(track, device, plugin) else {
+        let Some((index, value)) = super::parameter_device(session, track, device, plugin) else {
             return false;
         };
         let card = Card {
@@ -1445,7 +1485,8 @@ impl Target {
     fn current_state(&self, session: &ProjectSession) -> Option<SavedState> {
         match self.saved {
             SavedState::Insert(_) => {
-                let (_, value) = session.hosted_device(self.track, self.device, self.plugin)?;
+                let (_, value) =
+                    super::parameter_device(session, self.track, self.device, self.plugin)?;
                 Some(SavedState::Insert(state_reference(value).ok()?))
             }
             SavedState::Rack { rack, .. } => {
@@ -1598,14 +1639,19 @@ fn start_editor(
 }
 
 fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> {
-    let Some(track) = session.track_index(target.track) else {
+    let manifest = session.document().manifest();
+    let owner = if target.track == TrackId::MASTER {
+        &manifest["master"]
+    } else if let Some(track) = session.track_index(target.track) {
+        &manifest["tracks"][track]
+    } else {
         return Vec::new();
     };
-    let owner = &session.document().manifest()["tracks"][track];
     let lanes = crate::song::array(&owner["automation"]).iter();
     let parameters = match target.saved {
         SavedState::Insert(_) => {
-            let Some((slot, _)) = session.hosted_device(target.track, target.device, target.plugin)
+            let Some((slot, _)) =
+                super::parameter_device(session, target.track, target.device, target.plugin)
             else {
                 return Vec::new();
             };

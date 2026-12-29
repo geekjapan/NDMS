@@ -3,6 +3,7 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod asio;
 mod automation;
+pub(crate) use automation::HostedAutomation;
 mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
@@ -327,7 +328,7 @@ impl From<HostedPlan> for LiveHostedPlan {
 struct HostedWorker {
     binding: HostedBinding,
     facts: hosted_loading::CardFacts,
-    automation: Option<ndms_mcp::ApprovedHostedAutomation>,
+    automation: Option<HostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }

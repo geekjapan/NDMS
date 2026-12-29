@@ -70,6 +70,17 @@ impl Screen {
                     app.dispatch_frame_actions(ctx, actions);
                     app.tick_project_save(ctx);
                     let session = &app.workspace.as_ref().unwrap().session;
+                    if app.workspace.as_ref().unwrap().arrangement.master_selected {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.device_editor.show_master_chain(
+                                ui,
+                                session,
+                                Default::default(),
+                                &mut vec![],
+                            );
+                        });
+                        return;
+                    }
                     let track = session.track_id(1).unwrap();
                     let id = session.device_id(track, self.stage, 0).unwrap();
                     let (_, value) = session.hosted_device(track, id, self.plugin).unwrap();
@@ -563,4 +574,149 @@ fn f1706_full_instrument_card_saves_and_recalls_without_enabling_processing() {
     screen.wait("25 %");
     screen.input("Close without saving", None);
     screen.wait("Open editor");
+}
+
+#[test]
+#[ignore = "requires private Xvfb, the sibling scanner and host, and a self-built VST3"]
+fn f1016_vst3_master_card_reports_the_parameter_and_saves_its_state() {
+    exercise_touch(true);
+}
+
+#[test]
+#[ignore = "requires private Xvfb, the sibling scanner and host, and a self-built VST3"]
+fn f1016_vst3_sidechain_card_reports_the_parameter_and_preserves_its_routing() {
+    exercise_touch(false);
+}
+
+fn exercise_touch(master: bool) {
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_FIXTURE").unwrap());
+    let binary = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let descriptor = ndms_plugins::scan_binary(
+        &worker("ndms-plugin-scan").unwrap(),
+        &binary,
+        WORKER_TIMEOUT,
+    )
+    .unwrap()
+    .remove(0);
+    let plugin = descriptor.id;
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = Desktop::empty(None, Vec::new());
+    let mut manifest = json!({"formatVersion":39,"tracks":[{"type":0,"name":"Unrelated"}]});
+    let mut owner = json!({
+        "devices":[{"builtinKind":-1,"pluginId":plugin,"pluginName":"Fixture gain"}],
+        "automation":[{"target":3,"deviceIndex":0,"pluginParamId":"0","points":[{"beat":1,"value":0.9}]}]
+    });
+    if master {
+        manifest["master"] = owner;
+    } else {
+        owner["type"] = json!(0);
+        owner["devices"][0]["sidechainSource"] = json!(0);
+        owner["devices"][0]["bypassed"] = json!(true);
+        manifest["tracks"].as_array_mut().unwrap().push(owner);
+    }
+    app.replace(
+        ProjectDocument::new().with_manifest(manifest).unwrap(),
+        &ctx,
+    );
+    let ws = app.workspace.as_mut().unwrap();
+    let (track, device) = if master {
+        ws.arrangement.select_master();
+        (None, ws.session.master_audio_device_id(0).unwrap())
+    } else {
+        let track = ws.session.track_id(1).unwrap();
+        (
+            Some(track),
+            ws.session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        )
+    };
+    let before = ws.session.document().manifest().clone();
+    let binaries = &mut app.device_editor.plugins.binaries;
+    binaries.generation = Some(ws.session.stamp().generation);
+    binaries.approved.insert(plugin, (descriptor, binary));
+    let mut screen = Screen {
+        app,
+        ctx,
+        plugin,
+        stage: DeviceKind::Audio,
+        small: false,
+    };
+    if master {
+        screen.input("Fixture gain", None);
+    }
+    screen.input("Load plug-in parameters", None);
+    screen.wait("50 %");
+    screen.input("Linear gain", Some(0.25));
+    screen.wait("25 %");
+    let focus = screen.app.device_editor.take_hosted_focus().unwrap();
+    assert_eq!(focus.track, track.unwrap_or(TrackId::MASTER));
+    assert_eq!((focus.device, focus.parameter), (device, 0));
+    assert_eq!(focus.normalized, 0.25);
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    assert!(
+        screen
+            .app
+            .device_editor
+            .hosted_automation_surface(session)
+            .is_some()
+    );
+    if master {
+        assert!(
+            screen
+                .app
+                .device_editor
+                .hosted_midi_surface(session)
+                .is_none()
+        );
+    }
+    assert_eq!(session.document().manifest(), &before);
+    screen.input("Save plug-in settings", None);
+    screen.wait("Load plug-in parameters");
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    let after = session.document().manifest().clone();
+    let changed = if master {
+        &after["master"]
+    } else {
+        assert_eq!(after["tracks"][1]["devices"][0]["sidechainSource"], 0);
+        assert_eq!(after["tracks"][0], before["tracks"][0]);
+        &after["tracks"][1]
+    };
+    assert!(changed["devices"][0]["state"].is_string());
+    assert_eq!(
+        session.overridden_automation(track).collect::<Vec<_>>(),
+        [0]
+    );
+    screen.app.dispatch(Action::Undo, &screen.ctx);
+    assert_eq!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    screen.app.dispatch(Action::Redo, &screen.ctx);
+    assert_eq!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &after
+    );
+    screen.input("Load plug-in parameters", None);
+    screen.wait("25 %");
+    screen.input("Close without saving", None);
+    screen.wait("Load plug-in parameters");
 }

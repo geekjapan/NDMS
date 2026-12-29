@@ -172,6 +172,26 @@ impl LaneAddress {
                 let range = device::parameter_range(node, DeviceKind::Audio, param)?;
                 (None, 2, index as i64, param as i64, range)
             }
+            HostedDevice {
+                device,
+                plugin,
+                parameter,
+            } => {
+                let (track, slot, node) =
+                    crate::hosted::automation_at(&edit.manifest, &edit.ids, device, plugin)
+                        .ok_or(SessionError::InvalidEdit("hosted device identity changed"))?;
+                if node["bypassed"] == true {
+                    return Err(SessionError::InvalidEdit("hosted device is bypassed"));
+                }
+                parameter_id = Some(ParameterId::Plugin(plugin, parameter));
+                (
+                    track,
+                    3,
+                    slot.map_or(-1, |index| index as i64),
+                    -1,
+                    (0.0, 1.0),
+                )
+            }
             HostedEffect {
                 effect,
                 plugin,

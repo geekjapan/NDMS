@@ -568,15 +568,25 @@ fn is_graphics_error(error: &eframe::Error) -> bool {
     )
 }
 
+struct StartLock(File);
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        // Closing the file alone leaves the lock with any process that was
+        // launched meanwhile and still inherits the descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 struct Pending {
-    lock: RefCell<Option<File>>,
+    lock: RefCell<Option<StartLock>>,
     path: PathBuf,
 }
 
 impl Pending {
     const FILE_NAME: &str = "graphics-start.pending";
 
-    fn lock(root: &Path) -> io::Result<File> {
+    fn lock(root: &Path) -> io::Result<StartLock> {
         fs::create_dir_all(root)?;
         let file = OpenOptions::new()
             .read(true)
@@ -585,10 +595,10 @@ impl Pending {
             .truncate(false)
             .open(root.join("graphics-start.lock"))?;
         file.try_lock().map_err(io::Error::from)?;
-        Ok(file)
+        Ok(StartLock(file))
     }
 
-    fn begin(root: &Path, lock: File, options: Options) -> io::Result<Option<Self>> {
+    fn begin(root: &Path, lock: StartLock, options: Options) -> io::Result<Option<Self>> {
         let path = root.join(Self::FILE_NAME);
         if Self::read(&path)? == Some(options) {
             // The lock excludes live trials. Re-read the preferences because a
@@ -1488,6 +1498,45 @@ mod tests {
             })
             .unwrap();
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn f2119_a_finished_trial_ends_its_lock_while_another_process_still_inherits_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let saved = Options {
+            presentation: Presentation::Immediate,
+            ..Options::default()
+        };
+        let settings = Startup::load(Some(path), false);
+        settings.save(saved).unwrap();
+        // A process launched during a trial shares its open file until exec.
+        let mut inherited = Vec::new();
+        let mut trial = |result: eframe::Result| {
+            let mut result = Some(result);
+            Startup::load(Some(path), false).launch(|attempt, app_started| {
+                assert_eq!(attempt.mode, Mode::Saved);
+                *app_started = true;
+                let lock = attempt.pending.as_ref().unwrap().lock.borrow();
+                inherited.push(lock.as_ref().unwrap().0.try_clone().unwrap());
+                assert!(Pending::lock(path).is_err());
+                result.take().unwrap()
+            })
+        };
+        trial(Ok(())).unwrap();
+        trial(Err(rejected_open_gl())).unwrap_err();
+        settings.save(saved).unwrap();
+        trial(Ok(())).unwrap();
+
+        let lock = Pending::lock(path).unwrap();
+        inherited.push(lock.0.try_clone().unwrap());
+        drop(Pending::begin(path, lock, saved).unwrap().unwrap());
+        Startup::load(Some(path), false)
+            .launch(|attempt, _| {
+                assert_eq!(attempt.mode, Mode::Interrupted);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

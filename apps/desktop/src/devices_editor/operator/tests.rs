@@ -1000,6 +1000,93 @@ fn coarse_knob_level_and_modulation_have_one_commit_and_cancel_stale_drags() {
 }
 
 #[test]
+fn every_control_that_accepts_a_value_edits_the_patch_and_the_spring_wheel_accepts_none() {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+    let mut session = project();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    let mut frame = |session: &ProjectSession, events| {
+        editor::frame_with_events_at_height(&ctx, &mut devices, session, track, events, 1400.)
+    };
+    let first = frame(&session, vec![]).0;
+    frame(
+        &session,
+        click(editor::text_position(&first.shapes, "Operator")),
+    );
+    let request = |action, target, value| {
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data: Some(ActionData::NumericValue(value)),
+        })]
+    };
+    let nodes = frame(&session, vec![])
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    let original = values(&session);
+    let mut edited = std::collections::BTreeSet::new();
+    for (id, node) in &nodes {
+        if !node.supports_action(Action::SetValue) {
+            continue;
+        }
+        let name = node.label().unwrap();
+        let (min, max) = (
+            node.min_numeric_value().unwrap(),
+            node.max_numeric_value().unwrap(),
+        );
+        let wanted = if node.numeric_value().unwrap() <= (min + max) * 0.5 {
+            max
+        } else {
+            min
+        };
+        let edits = frame(&session, request(Action::SetValue, *id, wanted)).1;
+        let [
+            Command::SetDeviceParameter {
+                device: owner,
+                index,
+                value,
+            },
+        ] = edits.as_slice()
+        else {
+            panic!("{name}: {edits:?}");
+        };
+        assert_eq!((*owner, *value), (device, wanted), "{name}");
+        edited.insert(*index);
+        session.apply_manual(session.stamp(), &edits).unwrap();
+        let mut expected = original.clone();
+        expected[*index] = wanted as f32;
+        assert_eq!(values(&session), expected, "{name}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(values(&session), original, "{name}");
+    }
+    let operators = (0..OUT).flat_map(|op| [2 + op * 8, 3 + op * 8, 4 + op * 8, 60 + op]);
+    assert_eq!(
+        edited,
+        operators.chain([1, 35, 37, 38, 39, 40, 45]).collect()
+    );
+
+    let (wheel, node) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Pitch bend"))
+        .unwrap();
+    assert!(!node.is_disabled() && node.supports_action(Action::Focus));
+    for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+        assert!(!node.supports_action(action), "{action:?}");
+        let (output, edits) = frame(&session, request(action, *wheel, 0.));
+        assert!(edits.is_empty(), "{action:?}: {edits:?}");
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        let (_, after) = nodes.iter().find(|(id, _)| id == wheel).unwrap();
+        assert_eq!(after.numeric_value(), node.numeric_value(), "{action:?}");
+    }
+}
+
+#[test]
 fn factory_operator_patches_display_ratios_and_preserve_all_controls_and_audio() {
     use ndms_session::preset::{PresetTarget, factory_catalog};
     let folder = tempfile::tempdir().unwrap();
