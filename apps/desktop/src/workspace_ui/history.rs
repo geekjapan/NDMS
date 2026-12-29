@@ -25,7 +25,7 @@ pub(crate) struct HistoryBrowser {
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
     source: Option<(PathBuf, ndms_session::Stamp)>,
-    remove: Option<Vec<String>>,
+    remove: Option<Removal>,
     starred_only: bool,
     scroll_to: Option<usize>,
     draft: Option<Draft>,
@@ -38,12 +38,17 @@ struct Draft {
     note: String,
 }
 
+pub(crate) enum Removal {
+    Selected(Vec<String>),
+    All,
+}
+
 pub(crate) enum Choice {
     Copy(String),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
     Annotate(String, VersionAnnotation),
-    Remove(Vec<String>),
+    Remove(Removal),
     Close,
 }
 
@@ -51,6 +56,7 @@ pub(crate) enum Choice {
 pub(crate) struct DockControls {
     language: Translation,
     can_switch: bool,
+    can_clear: bool,
 }
 
 #[derive(Default)]
@@ -98,13 +104,7 @@ impl Docked {
         self.choice = egui::ScrollArea::vertical()
             .id_salt("browser-history")
             .show(ui, |ui| match self.view.as_mut()? {
-                Ok(view) => view.show_contents(
-                    ui,
-                    language,
-                    controls.can_switch,
-                    controls.can_switch,
-                    false,
-                ),
+                Ok(view) => view.show_contents(ui, &controls, false),
                 Err(error) => {
                     ui.label(secondary(error.as_str()).color(DANGER));
                     None
@@ -148,28 +148,58 @@ impl HistoryBrowser {
             )
     }
 
-    fn show(
-        &mut self,
-        ui: &mut Ui,
-        language: &Translation,
-        can_switch: bool,
-        can_remove: bool,
-    ) -> Option<Choice> {
+    fn show(&mut self, ui: &mut Ui, controls: &DockControls) -> Option<Choice> {
         ui.set_width(460.0);
-        self.show_contents(ui, language, can_switch, can_remove, true)
+        self.show_contents(ui, controls, true)
     }
 
     fn show_contents(
         &mut self,
         ui: &mut Ui,
-        language: &Translation,
-        can_switch: bool,
-        can_remove: bool,
+        controls: &DockControls,
         modal: bool,
     ) -> Option<Choice> {
+        let language = &controls.language;
+        let can_switch = controls.can_switch;
+        let can_remove = can_switch && self.source.is_some();
         let tr = |s: &'static str| language.text(s);
         ui.label(strong(tr("Version history"), 21.0));
-        if let Some(ids) = &self.remove {
+        if let Some(Removal::All) = &self.remove {
+            ui.label(tr("Version recording is off."));
+            if let Some((path, _)) = &self.source {
+                ui.label(path.display().to_string());
+            }
+            ui.label(format!(
+                "{} · {}",
+                tr("Versions to remove"),
+                self.index.versions.len()
+            ));
+            ui.label(tr("Remove every version from this project, including starred versions and notes? The current song and audio will stay. A backup will keep the full history."));
+            return ui
+                .horizontal_wrapped(|ui| {
+                    let keep = ui.add(quiet_button(tr("Keep versions")));
+                    if modal && ui.memory(|memory| memory.top_modal_layer() != Some(ui.layer_id()))
+                    {
+                        keep.request_focus();
+                    }
+                    if keep.clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        self.remove = None;
+                        return modal.then_some(Choice::Close);
+                    }
+                    if ui
+                        .add_enabled(
+                            can_remove && controls.can_clear,
+                            Button::new(RichText::new(tr("Remove all versions")).color(DANGER)),
+                        )
+                        .clicked()
+                    {
+                        return self.remove.take().map(Choice::Remove);
+                    }
+                    None
+                })
+                .inner;
+        }
+        if let Some(Removal::Selected(ids)) = &self.remove {
             ui.label(tr("Remove these versions from the history? The current version and audio will be kept."));
             let ids_set: HashSet<_> = ids.iter().collect();
             egui::ScrollArea::vertical()
@@ -232,7 +262,13 @@ impl HistoryBrowser {
                                 )
                                 .clicked()
                             {
-                                self.remove = Some(ids);
+                                self.remove = Some(Removal::Selected(ids));
+                                self.error = None;
+                                ui.close();
+                            }
+                            if controls.can_clear && ui.button(tr("Remove all versions…")).clicked()
+                            {
+                                self.remove = Some(Removal::All);
                                 self.error = None;
                                 ui.close();
                             }
@@ -252,7 +288,7 @@ impl HistoryBrowser {
                         )
                         .clicked()
                     {
-                        self.remove = Some(ids);
+                        self.remove = Some(Removal::Selected(ids));
                         self.error = None;
                     }
                 }
@@ -416,7 +452,7 @@ impl HistoryBrowser {
             self.error = None;
         }
         if let Some(ids) = remove {
-            self.remove = Some(ids);
+            self.remove = Some(Removal::Selected(ids));
             self.error = None;
         }
     }
@@ -629,12 +665,37 @@ impl Desktop {
     }
 
     pub(super) fn history_dock_controls(&self) -> DockControls {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let can_switch = self.history_switch_target().is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let can_switch = false;
         DockControls {
             language: self.settings.preview().translation(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            can_switch: self.history_switch_target().is_some(),
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            can_switch: false,
+            can_switch,
+            can_clear: can_switch
+                && !self.settings.current.record_version_history
+                && self.freeze.is_none()
+                && self.check_version_copy().is_ok(),
+        }
+    }
+
+    pub(super) fn offer_history_cleanup(&mut self) {
+        if self.modal.is_some() || !self.history_dock_controls().can_clear {
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let Some(path) = workspace.path() else { return };
+        match ndms_history::read_history(path) {
+            Ok(index) if !index.versions.is_empty() => {
+                let mut browser = HistoryBrowser::new(index)
+                    .for_project(path.to_owned(), workspace.session.stamp());
+                browser.remove = Some(Removal::All);
+                self.modal = Some(Modal::Versions(Box::new(browser)));
+            }
+            Ok(_) => {}
+            Err(error) => self.error("Could not read version history", error),
         }
     }
 
@@ -652,18 +713,17 @@ impl Desktop {
         actions: &mut Vec<Action>,
         mut browser: Box<HistoryBrowser>,
     ) {
-        let DockControls {
-            language,
-            can_switch,
-        } = self.history_dock_controls();
+        let controls = self.history_dock_controls();
         if !self.history_source_current(&browser) {
-            self.status(language.text("The project changed. Reopen version history."));
+            self.status(
+                controls
+                    .language
+                    .text("The project changed. Reopen version history."),
+            );
             return;
         }
-        let can_remove = can_switch && browser.source.is_some();
-        let result = egui::Modal::new("version-history".into()).show(ctx, |ui| {
-            browser.show(ui, &language, can_switch, can_remove)
-        });
+        let result =
+            egui::Modal::new("version-history".into()).show(ctx, |ui| browser.show(ui, &controls));
         let keep = match result.inner {
             Some(choice) => self.apply_history_choice(ctx, actions, &mut browser, choice),
             None => !result.should_close(),
@@ -768,7 +828,37 @@ impl Desktop {
                     }
                 }
             }
-            Choice::Remove(ids) => {
+            Choice::Remove(Removal::All) => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if browser.source.is_some()
+                    && self.history_dock_controls().can_clear
+                    && let Some(copy) = self.history_switch_target()
+                {
+                    match copy.clear_history(&browser.index) {
+                        Ok((saved, backup)) => {
+                            self.browser.history.invalidate();
+                            if self.adopt_saved_copy(ctx, saved, Some(&backup))
+                                && let Some(notice) = &mut self.notice
+                                && !notice.error
+                            {
+                                notice.message = format!(
+                                    "{} {}",
+                                    language.text("Removed all versions."),
+                                    notice.message
+                                );
+                            }
+                            return false;
+                        }
+                        Err(error) => {
+                            browser.error = Some(format!(
+                                "{}. {error}",
+                                language.text("Could not remove versions")
+                            ));
+                        }
+                    }
+                }
+            }
+            Choice::Remove(Removal::Selected(ids)) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if browser.source.is_some()
                     && self.history_switch_target().is_some()
