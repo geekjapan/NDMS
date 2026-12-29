@@ -185,15 +185,27 @@ impl Dry {
         if self.ring.is_empty() {
             return;
         }
-        for frame in frames {
-            let old = std::mem::replace(&mut self.ring[self.cursor], *frame);
+        let delay = self.ring.len();
+        if !bypass && frames.len() >= delay {
+            self.ring.copy_from_slice(&frames[frames.len() - delay..]);
+            self.cursor = 0;
+            return;
+        }
+        let mut rest = frames;
+        while !rest.is_empty() {
+            let count = rest.len().min(delay - self.cursor);
+            let (chunk, next) = rest.split_at_mut(count);
+            let history = &mut self.ring[self.cursor..self.cursor + count];
             if bypass {
-                *frame = old;
+                history.swap_with_slice(chunk);
+            } else {
+                history.copy_from_slice(chunk);
             }
-            self.cursor += 1;
-            if self.cursor == self.ring.len() {
+            self.cursor += count;
+            if self.cursor == delay {
                 self.cursor = 0;
             }
+            rest = next;
         }
     }
 }
@@ -633,6 +645,36 @@ mod tests {
     use crate::Renderer;
     use ndms_project::ProjectDocument;
     use serde_json::json;
+
+    #[test]
+    fn dry_fallback_preserves_every_sample_across_partial_blocks_and_wraps() {
+        for delay in [0, 1, 48, 96, 257] {
+            let mut dry = Dry {
+                ring: vec![[0.0; 2]; delay],
+                ..Dry::default()
+            };
+            let mut history = vec![[0.0; 2]; delay];
+            for (len, bypass) in [
+                (17, false),
+                (256, true),
+                (3, true),
+                (256, false),
+                (256, true),
+                (1, true),
+            ] {
+                let mut frames: Vec<_> = (0..len)
+                    .map(|i| {
+                        let sample = (history.len() + i + 1) as f32;
+                        [sample, -sample]
+                    })
+                    .collect();
+                let offset = history.len() - if bypass { delay } else { 0 };
+                history.extend_from_slice(&frames);
+                dry.advance(&mut frames, bypass);
+                assert_eq!(frames, history[offset..offset + len]);
+            }
+        }
+    }
 
     fn graph() -> ProjectDocument {
         let mut tracks = vec![];
