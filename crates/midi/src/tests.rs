@@ -219,6 +219,36 @@ fn starting_exactly_on_a_control_point_dispatches_both_chase_and_recorded_values
 }
 
 #[test]
+fn clip_notes_keep_velocity_between_midi_steps() {
+    let velocities = |clip: Value| -> Vec<f32> {
+        arrangement(
+            &timeline(json!([{"type":1,"midiClips":[clip]}]), Value::Null),
+            64,
+        )
+        .into_iter()
+        .filter_map(|(_, event)| match event.kind {
+            MidiEventKind::NoteOn { velocity, .. } => Some(velocity),
+            _ => None,
+        })
+        .collect()
+    };
+    let notes = json!([
+        {"pitch":60,"start":0.0,"length":0.25,"velocity":0.0},
+        {"pitch":61,"start":0.25,"length":0.25,"velocity":0.001},
+        {"pitch":62,"start":0.5,"length":0.25,"velocity":0.8}
+    ]);
+    assert_eq!(
+        velocities(json!({"lengthBeats":1,"notes":notes.clone()})),
+        [0.001, 0.8]
+    );
+    assert_eq!(
+        velocities(json!({"lengthBeats":1,"notes":notes,
+            "velocityEnvelope":[{"beat":0,"value":0.503}]})),
+        [0.001 * 0.503, 0.8 * 0.503]
+    );
+}
+
+#[test]
 fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
     let midi = timeline(
         json!([{"type":1,"midiClips":[{
@@ -1249,14 +1279,7 @@ fn weighted_slot_gain_follows_clip_and_stops_quantized_without_resuming_arrangem
             }
         })
         .unwrap();
-    assert_eq!(
-        onsets,
-        [
-            (0, 60, crate::normalized_velocity(32)),
-            (0, 62, 1.0),
-            (125, 61, crate::normalized_velocity(32))
-        ]
-    );
+    assert_eq!(onsets, [(0, 60, 0.25), (0, 62, 1.0), (125, 61, 0.25)]);
     assert_eq!(player.stop_scene(&midi, 1).unwrap(), Some(500));
     assert_eq!(player.active_slot(&midi, 0).map(|slot| slot.0), Some(1));
     let mut changes = Vec::new();

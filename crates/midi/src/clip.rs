@@ -523,8 +523,8 @@ impl Clip {
                 } else {
                     value_at(&self.velocity_points, note.start, false)
                 };
-                let note_vel = velocity(note.velocity * scale * launch_gain);
-                if note_vel == 0 {
+                let velocity = (note.velocity * scale * launch_gain).clamp(0.0, 1.0);
+                if velocity == 0.0 {
                     continue;
                 }
                 if let Some(art) = art {
@@ -560,7 +560,7 @@ impl Clip {
                         MidiEventKind::NoteOn {
                             note_id,
                             pitch: note.pitch,
-                            velocity: crate::normalized_velocity(note_vel),
+                            velocity,
                         },
                     ),
                 )?;
