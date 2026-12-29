@@ -44,10 +44,17 @@ pub enum SampleDestination {
     },
 }
 
+pub(crate) struct Loadable {
+    pub reference: String,
+    pub name: String,
+    pub stored_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SampleLoadRequest {
     pub reference: String,
     pub display_name: String,
+    pub(crate) stored_name: String,
     pub destination: SampleDestination,
     pub root: u8,
     pub detect_root: bool,
@@ -71,7 +78,7 @@ pub(crate) fn load_tool(name: &str) -> bool {
 pub(crate) fn parse(
     name: &str,
     args: &Value,
-    approved: impl FnOnce(&str) -> Option<(String, String)>,
+    approved: impl FnOnce(&str) -> Option<Loadable>,
 ) -> Result<SampleLoadRequest, String> {
     let source = if name == "set_mosaic_zone" {
         "sampleFile"
@@ -81,8 +88,7 @@ pub(crate) fn parse(
     let reference = args[source]
         .as_str()
         .ok_or("Specify an approved sample reference")?;
-    let (reference, display_name) =
-        approved(reference).ok_or("Unknown approved sample reference")?;
+    let sample = approved(reference).ok_or("Unknown approved sample reference")?;
     let kind = if matches!(name, "add_grain_track" | "load_grain_sample") {
         SampleInstrumentKind::Grain
     } else {
@@ -139,9 +145,14 @@ pub(crate) fn parse(
         }
         _ => (root, args["detectRoot"].as_bool().unwrap_or(false)),
     };
+    let stored_name = match destination {
+        SampleDestination::SessionAudioSlot { .. } => sample.name.clone(),
+        _ => sample.stored_name,
+    };
     Ok(SampleLoadRequest {
-        reference,
-        display_name,
+        reference: sample.reference,
+        display_name: sample.name,
+        stored_name,
         destination,
         root,
         detect_root,
@@ -277,7 +288,7 @@ impl HostRequest {
         };
         let work = target.and_then(|target| {
             session
-                .prepare_sample_assignment(stamp, target, root, &action.display_name)
+                .prepare_sample_assignment(stamp, target, root, &action.stored_name)
                 .map_err(tools::session_error)
         });
         match work {
@@ -541,12 +552,12 @@ pub(crate) fn info(
     } else {
         SampleInstrumentKind::Grain
     };
-    let (_, sample) = approved_sample(session, published, track, kind)
+    let (shared, sample) = approved_sample(session, published, track, kind)
         .ok_or_else(|| METADATA_DENIED.to_owned())?;
     Ok(
         json!({"hasSample":true,"sampleId":sample.sample_id,"rootNote":sample.root,
         "loop":sample.loop_enabled,"channels":sample.channels,"frames":sample.frames,
-        "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {sample.name} else {String::new()}}),
+        "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {shared.name} else {String::new()}}),
     )
 }
 
@@ -670,9 +681,7 @@ pub(crate) fn approved_sample<'a>(
     target.asset.check_backing().ok()?;
     let mut sample = session.sample_instrument_info(track, kind).ok()??;
     let name = if let Some(reference) = &grant.catalog_reference {
-        published
-            .loaded_sample_name(reference)
-            .filter(|name| name == &sample.name)?
+        published.loaded_sample_name(reference, &sample.name)?
     } else {
         sample.name.clear();
         String::new()
@@ -706,7 +715,14 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
     let approved: std::collections::BTreeMap<String, String> =
         [(reference.into(), "Sample 1".into())].into();
     let args = |index, path| json!({"trackId":0,"deviceIndex":index,"path":path});
-    let lookup = |path: &str| Some((path.to_owned(), approved.get(path)?.clone()));
+    let lookup = |path: &str| {
+        let name = approved.get(path)?.clone();
+        Some(Loadable {
+            reference: path.to_owned(),
+            stored_name: name.clone(),
+            name,
+        })
+    };
     assert!(parse(tool, &args(0, "/synthetic-private.wav"), lookup).is_err());
     assert!(parse(tool, &args(0, reference), |_| None).is_err());
     let asset = || {

@@ -585,7 +585,10 @@ fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
     let found = read(&mut app, &ctx, "search_samples", json!({}))["samples"].clone();
     // Sharing the metadata of a folder gives no access to its audio.
     let (reply, reviews) = load(&mut app, &found[0]["path"], "Load sample");
-    assert_eq!((reply["error"]["code"].as_i64(), reviews), (Some(-32602), 0));
+    assert_eq!(
+        (reply["error"]["code"].as_i64(), reviews),
+        (Some(-32602), 0)
+    );
 
     toggle(&mut app, &ctx, REQUESTS);
     let before = app.workspace.as_ref().unwrap().session.stamp();
@@ -609,7 +612,15 @@ fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
     for track in tracks {
         assert_eq!(track["instrument"]["rootNote"], 54, "{track}");
         assert!(!track.to_string().contains(root.to_str().unwrap()));
+        assert!(!track.to_string().contains("Hit_F"));
     }
+    let track = session.track_id(0).unwrap();
+    let info = read(&mut app, &ctx, "get_sampler_info", json!({"trackId":track}));
+    assert_eq!(info["name"], "Hit_F#3");
+    let device = json!({"device":{"track":track,"chain":"instrument","index":0}});
+    let state = read(&mut app, &ctx, "get_device_state", device);
+    assert_eq!(state["readouts"]["sampleName"], "Hit_F#3");
+    assert_eq!(state["readouts"]["detectedRoot"], "F#3");
 
     // A changed file is refused even though the index still lists it.
     let replacement = root.join("new.wav");
@@ -624,7 +635,10 @@ fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
     toggle(&mut app, &ctx, "Share folder · Pack");
     let again = read(&mut app, &ctx, "search_samples", json!({}))["samples"].clone();
     let (reply, reviews) = load(&mut app, &again[0]["path"], "Load sample");
-    assert_eq!((reply["error"]["code"].as_i64(), reviews), (Some(-32602), 0));
+    assert_eq!(
+        (reply["error"]["code"].as_i64(), reviews),
+        (Some(-32602), 0)
+    );
 }
 
 #[test]
@@ -704,8 +718,11 @@ fn f2265_a_shared_folder_becomes_a_mosaic_instrument() {
     ndms_storage::save_as(session.document(), &copy).unwrap();
     fs::remove_dir_all(&pack).unwrap();
     let reopened = ndms_project::ProjectDocument::open(&copy).unwrap();
-    assert_eq!(
-        reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"],
-        instrument["mosaicSamples"]
-    );
+    let saved = &reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"];
+    let saved = saved.as_array().unwrap();
+    assert_eq!(saved.len(), 4);
+    for row in saved {
+        let sample = reopened.resolve_sample(row["sample"].as_str().unwrap());
+        assert!(sample.unwrap().starts_with(&copy));
+    }
 }

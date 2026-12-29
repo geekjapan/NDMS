@@ -525,19 +525,37 @@ pub(crate) struct HostPublications {
 }
 
 impl HostPublications {
-    /// The reference and the shared name of a sample that a client may ask to load.
-    pub(crate) fn loadable_sample(&self, path: &str) -> Option<(String, String)> {
-        match self.sample_loads.get(path) {
-            Some(name) => Some((path.to_owned(), name.clone())),
-            None => self.sample_folders.as_ref()?.folder_sample(path),
+    /// A sample that a client may ask to load.
+    pub(crate) fn loadable_sample(&self, path: &str) -> Option<crate::sample_load::Loadable> {
+        if let Some(name) = self.sample_loads.get(path) {
+            return Some(crate::sample_load::Loadable {
+                reference: path.to_owned(),
+                name: name.clone(),
+                stored_name: name.clone(),
+            });
         }
+        let (reference, name) = self.sample_folders.as_ref()?.folder_sample(path)?;
+        Some(crate::sample_load::Loadable {
+            reference,
+            name,
+            // The song keeps no file name of the owner.
+            stored_name: "Sample 1".into(),
+        })
     }
 
-    /// The shared name behind a reference that was loaded under the current grant.
-    pub(crate) fn loaded_sample_name(&self, reference: &str) -> Option<String> {
+    /// The shared name of a sample that was loaded under the current grant and saved as `stored`.
+    pub(crate) fn loaded_sample_name(&self, reference: &str, stored: &str) -> Option<String> {
         match self.sample_loads.get(reference) {
-            Some(name) => Some(name.clone()),
-            None => self.sample_folders.as_ref()?.folder_sample_name(reference),
+            Some(name) => (name == stored).then(|| name.clone()),
+            // Nota shows the file name without its ending (SampleProvenance.cs:29).
+            None => {
+                let name = self
+                    .sample_folders
+                    .as_ref()?
+                    .folder_sample_name(reference)?;
+                let stem = std::path::Path::new(&name).file_stem()?;
+                Some(stem.to_string_lossy().into_owned())
+            }
         }
     }
 

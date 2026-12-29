@@ -875,6 +875,7 @@ mod tests {
         let sample = SampleLoadRequest {
             reference: "ndms-sample:fixture".into(),
             display_name: "Sample 1".into(),
+            stored_name: "Sample 1".into(),
             destination: SampleDestination::Instrument {
                 track,
                 kind: SampleInstrumentKind::Sampler,
