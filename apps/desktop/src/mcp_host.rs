@@ -58,6 +58,8 @@ pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
+#[cfg(test)]
+mod transfer;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
     SessionActionKind::LaunchScene,

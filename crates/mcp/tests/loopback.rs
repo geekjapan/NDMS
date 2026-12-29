@@ -28,6 +28,8 @@ mod kit_tools;
 
 #[path = "loopback/device_actions.rs"]
 mod device_actions;
+#[path = "loopback/device_transfer.rs"]
+mod device_transfer;
 #[path = "loopback/midi_profiles.rs"]
 mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
@@ -3177,7 +3179,7 @@ fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
         let saved = client.tool("get_overview", json!({}), None);
         let stamp = recent(&saved).clone();
         let mut invalid = args(false);
-        invalid["atIndex"] = json!(99);
+        invalid["index"] = json!(99);
         let error = client.tool("move_device_to_track", invalid, Some(&stamp));
         assert_eq!(error["result"]["isError"], true);
         assert_eq!(recent(&error), &stamp);

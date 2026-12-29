@@ -562,7 +562,7 @@ fn clipboard_code(kind: DeviceKind, row: &Value) -> Result<i32, SessionError> {
     }
 }
 
-fn custom(kind: DeviceKind, builtin: i32) -> bool {
+pub(super) fn custom(kind: DeviceKind, builtin: i32) -> bool {
     matches!(
         (kind, builtin),
         (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7) | (DeviceKind::Instrument, 20)

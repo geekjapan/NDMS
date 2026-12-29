@@ -20,7 +20,7 @@ pub use instrument::replace_instrument_row;
 pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
-pub use transfer::effect_uses_sidechain;
+pub use transfer::{DeviceTransferResult, effect_uses_sidechain};
 
 const MIDI_RACK_BASE: i64 = -1000;
 const DRUM_RACK_BASE: i64 = -100_000;
@@ -129,7 +129,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 *track,
                 *index,
                 *copy,
-                matches!(command, TransferDeviceCard { .. }),
+                if matches!(command, TransferDeviceCard { .. }) {
+                    transfer::Policy::Card
+                } else {
+                    transfer::Policy::Strict
+                },
             )?;
         }
         RemoveDevice { device } => {

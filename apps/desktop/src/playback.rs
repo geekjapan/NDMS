@@ -1277,7 +1277,6 @@ impl HostedPlan {
         capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
-        let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         let mut rack_effects = Vec::new();
         let mut rack_instruments = Vec::new();
@@ -1285,6 +1284,7 @@ impl HostedPlan {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
             }
+            let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
             let mut host = match &binding.binary {
                 Some(binary) => {
                     PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
