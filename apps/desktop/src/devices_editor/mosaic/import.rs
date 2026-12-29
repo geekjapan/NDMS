@@ -375,6 +375,15 @@ mod tests {
     use crate::devices_editor::tests::{test_context, text_position};
     use egui::{Event, Modifiers, RawInput};
 
+    impl Import {
+        pub(in crate::devices_editor::mosaic) fn select_for_test(&mut self, paths: Vec<PathBuf>) {
+            let Phase::Choosing(dialog) = &mut self.phase else {
+                panic!("expected a file chooser")
+            };
+            *dialog = Box::pin(async move { Some(paths) });
+        }
+    }
+
     #[test]
     fn pending_file_dialog_and_in_flight_read_can_be_cancelled_without_an_edit() {
         let session = ProjectSession::new(
