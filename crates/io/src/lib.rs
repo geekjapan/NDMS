@@ -5,6 +5,9 @@ pub mod asio;
 pub mod asio_format;
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 mod asio_output;
+#[cfg(all(test, not(all(windows, target_pointer_width = "64"))))]
+#[path = "asio/driver/session.rs"]
+mod asio_session;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod audio_with_silent;
 mod audition;
