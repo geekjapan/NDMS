@@ -11,7 +11,7 @@ use ndms_assistant::{
 };
 use ndms_mcp::{Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
-use ndms_session::{ProjectSession, Stamp, TrackId};
+use ndms_session::{ProjectSession, Stamp, TrackId, UndoGroup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -172,6 +172,7 @@ pub(super) struct Offer {
     pub tools: Vec<ToolDescriptor>,
     grants: HashMap<String, Grant>,
     stamp: Stamp,
+    undo: UndoGroup,
     track: Option<TrackId>,
     device: Option<Device>,
     pub question: String,
@@ -242,6 +243,7 @@ impl Offer {
             tools,
             grants: published.grants,
             stamp: session.stamp(),
+            undo: UndoGroup::default(),
             track,
             device,
             question: question.into(),
@@ -403,7 +405,7 @@ impl Call {
             return Err("Review the tool call first.".into());
         };
         if let Some(edit) = approved.take() {
-            return match edit {
+            return self.run.offer.undo.commit(session, |session| match edit {
                 Edit::Mix(edit) => {
                     edit.resolve(session, Decision::Confirm, &Cancellation::default())
                         .map_err(|e| e.to_string())?;
@@ -415,17 +417,27 @@ impl Call {
                     edit.commit(session, None, |_| false)?;
                     Ok(Some(state))
                 }
-            };
+            });
         }
         if let Some(grant) = self.run.offer.grants.get(&self.tool.name) {
             let p = grant.current(scripts, session)?;
             if let Some(worker) = worker {
                 return match worker.result.try_recv() {
-                    Ok(staged) => p
-                        .host
-                        .commit_with_transport(session, staged?, &worker.cancel, transport)
-                        .map(|out| Some(out.result))
-                        .map_err(public_script_error),
+                    Ok(staged) => {
+                        let staged = staged?;
+                        let commit = |session: &mut ProjectSession| {
+                            p.host
+                                .commit_with_transport(session, staged, &worker.cancel, transport)
+                        };
+                        let result = if self.tool.read_only {
+                            commit(session)
+                        } else {
+                            self.run.offer.undo.commit(session, commit)
+                        };
+                        result
+                            .map(|out| Some(out.result))
+                            .map_err(public_script_error)
+                    }
                     Err(mpsc::TryRecvError::Empty) => Ok(None),
                     Err(mpsc::TryRecvError::Disconnected) => Err("The tool worker stopped.".into()),
                 };
@@ -608,6 +620,11 @@ impl AssistantPanel {
         } else {
             "Changes the project"
         });
+        if !call.tool.read_only && session.is_some_and(|s| call.run.offer.undo.can_continue(s)) {
+            ui.label(theme::secondary(
+                "Undo will also revert earlier changes in this request.",
+            ));
+        }
         egui::ScrollArea::vertical()
             .max_height(140.)
             .id_salt("tool-args")

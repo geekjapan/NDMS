@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod undo;
+
 use egui::accesskit::{Action, ActionRequest};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -394,6 +396,17 @@ impl Fixture {
         (listener, stream, request)
     }
 
+    fn wait_for_model_idle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.panel.local.model.as_ref().unwrap().is_busy()
+            || self.panel.local.pending.is_some()
+        {
+            self.frame(vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn wait_for(&mut self, name: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while control(&self.frame(vec![]), name).is_none() {
@@ -546,12 +559,7 @@ fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
         }
         let stamp = f.session.stamp();
         suggest(stream, "late", "set_tempo", json!({"bpm":175}));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while f.panel.local.model.as_ref().unwrap().is_busy() || f.panel.local.pending.is_some() {
-            f.frame(vec![]);
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        f.wait_for_model_idle();
         let view = f.frame(vec![]);
         assert!(control(&view, "Preview tool edit").is_none(), "{event}");
         assert!(control(&view, "Continue with result").is_none());
