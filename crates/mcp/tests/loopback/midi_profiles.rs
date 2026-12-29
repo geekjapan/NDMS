@@ -218,3 +218,112 @@ fn random_units_lock_and_reroll_apply_after_the_seed() {
         fx.rejects(json!({"values":{"seed":99,"distribution":"square"}}));
     });
 }
+
+#[test]
+fn chord_type_shift_and_slot_use_their_own_velocity_rules() {
+    exercise(1, |fx| {
+        let original = fx.state();
+        assert_eq!(original["readouts"]["type"], "maj7");
+        let slot =
+            fx.edit(json!({"part":"SLOT","partIndex":6,"values":{"semitones":-15,"velocity":80}}));
+        assert_eq!(slot["readouts"]["type"], "custom");
+        assert_eq!(
+            slot["readouts"]["shifts"][5],
+            json!({"slot":6,"on":true,"semitones":-12,"velocity":63})
+        );
+        fx.undo_redo(&original, &slot);
+        let shifts=fx.edit(json!({"values":{"type":"maj7","shifts":[10,3,7],"strumMs":120,
+            "spreadPercent":67,"fold":true,"foldKey":"f#","foldMode":"minor","keepRoot":false,"view":"S"}}));
+        assert_eq!(shifts["readouts"]["type"], "min7");
+        assert_eq!(shifts["readouts"]["foldKey"], "F#");
+        assert_eq!(
+            shifts["readouts"]["shifts"][5],
+            json!({"slot":6,"on":false,"semitones":0,"velocity":63})
+        );
+        assert_eq!(
+            (
+                raw(&shifts, 6),
+                raw(&shifts, 7),
+                raw(&shifts, 8),
+                raw(&shifts, 9)
+            ),
+            (100., 0., 67., 1.)
+        );
+        let typed = fx.edit(json!({"values":{"type":"Power"}}));
+        assert_eq!(typed["readouts"]["type"], "power");
+        assert_eq!(typed["readouts"]["shifts"][5]["velocity"], 0);
+        let muted=fx.edit(json!({"part":"slot","partIndex":1,"values":{"semitones":11,"on":false,"velocity":-99}}));
+        assert_eq!(
+            muted["readouts"]["shifts"][0],
+            json!({"slot":1,"on":false,"semitones":11,"velocity":-64})
+        );
+        fx.undo_redo(&typed, &muted);
+        for args in [
+            json!({"part":"slot","partIndex":7,"values":{"on":true}}),
+            json!({"part":"slot","partIndex":"2","values":{"velocity":2}}),
+            json!({"part":"slot","values":{"on":true}}),
+            json!({"values":{"shifts":[1,2,3,4,5,6,7]}}),
+            json!({"values":{"type":"min7","foldKey":"Z"}}),
+        ] {
+            fx.rejects(args);
+        }
+    });
+}
+
+#[test]
+fn scale_note_clones_the_active_mask_relative_to_root_and_survives_undo() {
+    exercise(2, |fx| {
+        let named = fx.edit(
+            json!({"values":{"root":"D♭","scale":"Harmonic minor","fold":"up","transpose":40,
+            "rangeLow":48,"rangeHigh":73,"followKey":true,"learn":false,"view":"S"}}),
+        );
+        assert_eq!(named["readouts"]["root"], "C#");
+        assert_eq!(named["readouts"]["degrees"], json!([0, 2, 3, 5, 7, 8, 11]));
+        assert_eq!(
+            named["readouts"]["notes"],
+            json!(["C#", "D#", "E", "F#", "G#", "A", "C"])
+        );
+        assert_eq!(named["readouts"]["foldMap"][2], "D→D#");
+        assert_eq!(
+            (
+                raw(&named, 2),
+                raw(&named, 15),
+                raw(&named, 16),
+                raw(&named, 17),
+                raw(&named, 18)
+            ),
+            (24., 2., 1., 48., 73.)
+        );
+        let custom = fx.edit(json!({"part":"note","partIndex":"D","values":{"on":true}}));
+        assert_eq!(custom["readouts"]["scale"], "custom");
+        assert_eq!(
+            custom["readouts"]["degrees"],
+            json!([0, 1, 2, 3, 5, 7, 8, 11])
+        );
+        fx.undo_redo(&named, &custom);
+        let removed = fx.edit(json!({"part":"NOTE","partIndex":"e♭","values":{"on":false}}));
+        assert_eq!(
+            removed["readouts"]["degrees"],
+            json!([0, 1, 3, 5, 7, 8, 11])
+        );
+        let notes = fx.edit(
+            json!({"values":{"root":"B","notes":["D","F♯","B"],"fold":"down","followKey":false}}),
+        );
+        assert_eq!(notes["readouts"]["degrees"], json!([0, 3, 7]));
+        assert_eq!(notes["readouts"]["foldMap"][0], "C→B");
+        let degrees = fx.edit(json!({"values":{"degrees":[-1,12,2],"notes":["D"],"learn":true}}));
+        assert_eq!(degrees["readouts"]["degrees"], json!([0, 2, 11]));
+        assert_eq!(degrees["readouts"]["learning"], true);
+        let empty = fx.edit(json!({"values":{"notes":[]}}));
+        assert_eq!(empty["readouts"]["degrees"], json!([]));
+        assert_eq!(empty["readouts"]["foldMap"][1], "C#→C#");
+        for args in [
+            json!({"part":"note","partIndex":"G","values":{}}),
+            json!({"part":"note","partIndex":"Q","values":{"on":false}}),
+            json!({"values":{"notes":["A",2]}}),
+            json!({"values":{"root":"C","fold":"random"}}),
+        ] {
+            fx.rejects(args);
+        }
+    });
+}

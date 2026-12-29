@@ -7,6 +7,7 @@ const MODES: &[&str] = &["curve", "compand", "fixed"];
 const DIRECTIONS: &[&str] = &["both", "up", "down"];
 
 pub(super) const PROFILE: Profile = Profile {
+    parts: &[],
     slug: "nota-velocity",
     view: 8,
     guide: "Velocity before Random at inputs 1, 16, 32, 48, 64, 80, 96, 112 and 127. Last 12 input/output pairs are oldest first.",

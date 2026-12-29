@@ -5,8 +5,10 @@
 use super::{Command, DeviceKind, MidiEffectKind, Resolved, Value, json, raw};
 use std::collections::BTreeMap;
 
+mod chord;
 mod length;
 mod random;
+mod scale;
 mod velocity;
 
 pub(super) fn profile(target: &Resolved<'_>) -> Option<&'static Profile> {
@@ -14,6 +16,8 @@ pub(super) fn profile(target: &Resolved<'_>) -> Option<&'static Profile> {
         return None;
     }
     match MidiEffectKind::ALL.get(target.kind as usize)? {
+        MidiEffectKind::Chord => Some(&chord::PROFILE),
+        MidiEffectKind::Scale => Some(&scale::PROFILE),
         MidiEffectKind::NoteLength => Some(&length::PROFILE),
         MidiEffectKind::Random => Some(&random::PROFILE),
         MidiEffectKind::Velocity => Some(&velocity::PROFILE),
@@ -30,6 +34,7 @@ enum Field {
     Object,
     Objects,
     Integers,
+    Strings,
 }
 use Field::*;
 
@@ -43,6 +48,7 @@ impl Field {
             Object => "object",
             Objects => "object[]",
             Integers => "integer[]",
+            Strings => "string[]",
         }
     }
 
@@ -52,14 +58,35 @@ impl Field {
             Integer => value.as_i64().is_some_and(|i| i32::try_from(i).is_ok()),
             Number => value.as_f64().is_some_and(|n| (n as f32).is_finite()),
             Boolean => value.is_boolean(),
-            Object | Objects | Integers => false,
+            Integers => value
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| Integer.accepts(x))),
+            Strings => value
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
+            Object | Objects => false,
         }
     }
 }
 
 type Fields = &'static [(&'static str, Field)];
 
+const PITCH_CLASSES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+struct Part {
+    name: &'static str,
+    count: usize,
+    index: Field,
+    guide: &'static str,
+    values: Fields,
+    required: bool,
+    edit: fn(&mut Patch, &Value, &Value) -> Result<(), String>,
+}
+
 pub(super) struct Profile {
+    parts: &'static [Part],
     slug: &'static str,
     guide: &'static str,
     set_guide: &'static str,
@@ -87,8 +114,12 @@ impl Profile {
             .iter()
             .map(|(name, ty)| json!({"name":name,"type":ty.name()}))
             .collect::<Vec<_>>();
+        let parts = self.parts.iter().map(|part|json!({
+            "name":part.name,"count":part.count,"indexType":part.index.name(),"indexDescription":null,
+            "guide":part.guide,"values":specs(part.values,part.required)
+        })).collect::<Vec<_>>();
         json!({"slug":self.slug,"version":1,"guide":self.guide,"setGuide":self.set_guide,
-            "values":specs(self.values),"parts":[],"readouts":readouts,"readOptions":[],"actions":[]})
+            "values":specs(self.values,false),"parts":parts,"readouts":readouts,"readOptions":[],"actions":[]})
     }
 
     pub(super) fn readouts(
@@ -123,14 +154,28 @@ impl Profile {
             beat: transport.position_beats,
         };
         let values = &args["values"];
-        if !values.is_null() {
-            validate(self.values, values)?;
+        if let Some(name) = args["part"].as_str() {
+            let part = self
+                .parts
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("part: unknown {} part {name}", self.slug))?;
+            let index = &args["partIndex"];
+            if !part.index.accepts(index) {
+                return Err(format!("partIndex: expected {}", part.index.name()));
+            }
+            validate(part.values, values, part.required)?;
+            (part.edit)(&mut patch, index, values)?;
+        } else if !args["partIndex"].is_null() {
+            return Err("partIndex requires part".into());
+        } else if !values.is_null() {
+            validate(self.values, values, false)?;
             (self.edit)(&mut patch, values)?;
             if let Some(view) = values["view"].as_str() {
                 patch.set(self.view, f32::from(view.trim().eq_ignore_ascii_case("s")));
             }
         }
-        if values.is_null() || !args["raw"].is_null() {
+        if (values.is_null() && args["part"].is_null()) || !args["raw"].is_null() {
             patch.writes.extend(raw::parse(&args["raw"], parameters)?);
         }
         Ok(patch
@@ -145,16 +190,23 @@ impl Profile {
     }
 }
 
-fn specs(fields: Fields) -> Vec<Value> {
+fn specs(fields: Fields, required: bool) -> Vec<Value> {
     fields
         .iter()
-        .map(|(name, ty)| json!({"name":name,"type":ty.name(),"description":null,"required":false}))
+        .map(|(name, ty)| json!({"name":name,"type":ty.name(),"description":null,"required":required}))
         .collect()
 }
 
-fn validate(fields: Fields, values: &Value) -> Result<(), String> {
+fn validate(fields: Fields, values: &Value, required: bool) -> Result<(), String> {
     let mut errors = Vec::new();
-    for (name, value) in values.as_object().ok_or("values: expected an object")? {
+    if required {
+        for (name, _) in fields {
+            if values[*name].is_null() {
+                errors.push(format!("values.{name}: required"));
+            }
+        }
+    }
+    for (name, value) in values.as_object().into_iter().flatten() {
         match fields.iter().find(|(key, _)| name == key) {
             None => errors.push(format!("values.{name}: unknown parameter")),
             Some((_, ty)) if !value.is_null() && !ty.accepts(value) => {

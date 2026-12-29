@@ -8,6 +8,7 @@ const DIVISIONS: &[&str] = &["1/32", "1/16", "1/8", "1/4", "1/2", "1/1", "1/8.",
 const BEATS: [f64; 8] = [0.125, 0.25, 0.5, 1., 2., 4., 0.75, 2. / 3.];
 
 pub(super) const PROFILE: Profile = Profile {
+    parts: &[],
     slug: "nota-length",
     view: 12,
     guide: "Base length in ms at the current tempo, using one beat in gate mode. Held ms is -1 while a key is down.",

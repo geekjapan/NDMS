@@ -974,7 +974,10 @@ pub(crate) fn edit_parameters(
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
     let target = resolve(from_args(args, session)?, session)?;
-    if !eq8::supports(&target) && (!args["part"].is_null() || !args["partIndex"].is_null()) {
+    if !eq8::supports(&target)
+        && midi::profile(&target).is_none()
+        && (!args["part"].is_null() || !args["partIndex"].is_null())
+    {
         return Err("This device interface requires raw parameter edits".into());
     }
     let parameters = if let Some(address) = target.address.rack {
@@ -1049,7 +1052,8 @@ pub(crate) fn edit_parameters(
     let staged = Resolved { node, ..target };
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
-        && (midi::profile(&staged).is_none() || args["values"].is_null())
+        && (midi::profile(&staged).is_none()
+            || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null());
     let state = staged.state(raw, transport, &[], document, session, sample)?;
     if !commands.is_empty() {
