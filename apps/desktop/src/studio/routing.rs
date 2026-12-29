@@ -125,7 +125,7 @@ pub(super) fn show(
                             ui.push_id(strip.id, |ui| {
                                 main_route(ui, session, strip, &strips, input);
                                 send_routes(ui, strip, &strips, input);
-                                sidechain_routes(ui, session, strip, input);
+                                sidechain_routes(ui, session, strip, cards.editor, input);
                             });
                         } else {
                             ui.label(theme::secondary(tr("Select a track to edit its routing.")));
@@ -419,6 +419,7 @@ fn sidechain_routes(
     ui: &mut Ui,
     session: &ProjectSession,
     strip: &Strip<'_>,
+    editor: &crate::devices_editor::DeviceEditor,
     input: &mut StudioInput,
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
@@ -429,7 +430,8 @@ fn sidechain_routes(
                 .as_i64()
                 .and_then(|kind| i32::try_from(kind).ok())
                 .filter(|kind| device["pluginId"].is_null() && DeviceKind::builtin_sidechain(*kind))
-                .and_then(|kind| ndms_effects::builtin_id(kind as u32));
+                .and_then(|kind| ndms_effects::builtin_id(kind as u32))
+                .or_else(|| editor.hosted_sidechain_name(session.stamp().generation, device));
             let Some(kind) = kind else {
                 continue;
             };
@@ -437,7 +439,9 @@ fn sidechain_routes(
                 continue;
             };
             found = true;
-            let title = label(&device["name"]).unwrap_or(kind);
+            let title = label(&device["name"])
+                .or_else(|| label(&device["pluginName"]))
+                .unwrap_or(kind);
             ui.push_id(device_id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let caption = ui.label(format!("{} · {}", slot + 1, title));

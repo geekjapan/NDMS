@@ -5603,18 +5603,51 @@ mod hosted_tests {
     #[ignore = "requires self-built NDMS VST2/VST3 fixtures and sibling ndms-plugin-host"]
     fn selected_binary_uses_the_same_approval_and_state_for_live_and_offline_rendering()
     -> Result<(), Box<dyn std::error::Error>> {
+        exercise_selected_binary(false)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires self-built VST2/VST3 sidechain fixtures and sibling ndms-plugin-host"]
+    fn f0442_selected_binary_receives_the_key_in_live_playback_and_wav_export()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_selected_binary(true)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn exercise_selected_binary(keyed: bool) -> Result<(), Box<dyn std::error::Error>> {
         use ndms_plugins::{BinaryFormat, StagedBinary};
         use serde_json::json;
 
         for (format, variable, id) in [
             (
                 BinaryFormat::Vst2,
-                "NDMS_TEST_VST2_FIXTURE",
+                if keyed {
+                    "NDMS_TEST_VST2_KEY"
+                } else {
+                    "NDMS_TEST_VST2_FIXTURE"
+                },
                 "vst2:4e444732",
             ),
             (
                 BinaryFormat::Vst3,
-                "NDMS_TEST_VST3_FIXTURE",
+                if keyed {
+                    "NDMS_TEST_VST3_KEY"
+                } else {
+                    "NDMS_TEST_VST3_FIXTURE"
+                },
                 "vst3:4e444d53544553544741494e56335431",
             ),
         ] {
@@ -5645,6 +5678,15 @@ mod hosted_tests {
             )?;
             let document = ProjectDocument::open(&bundle)?;
             let reference = Renderer::prepare(&document, 48_000)?.render(1024, 128)?;
+            let document = if keyed {
+                let mut manifest = document.manifest().clone();
+                let mut key = manifest["tracks"][0].clone();
+                key["mainOutput"] = json!(-1);
+                manifest["tracks"].as_array_mut().unwrap().push(key);
+                document.with_manifest(manifest)?
+            } else {
+                document
+            };
             let mut session = ProjectSession::new(document);
             let track = session.track_id(0).unwrap();
             session.apply(
@@ -5656,6 +5698,19 @@ mod hosted_tests {
                 }],
             )?;
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            if keyed {
+                session.apply(
+                    session.stamp(),
+                    &[Command::SetTrackSidechain {
+                        track,
+                        device_index: Some(0),
+                        source: session.track_id(1),
+                        part: None,
+                        tap_pre: Some(true),
+                        gain_db: None,
+                    }],
+                )?;
+            }
             let mut plugin = PluginHost::open_binary(
                 &installed_worker("ndms-plugin-host")?,
                 plugin_id,
@@ -5715,8 +5770,14 @@ mod hosted_tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let wet = ndms_media::Audio::read(&destination)?;
+            let live_gain = if keyed { 1.25 } else { 0.25 };
+            let offline_gain = if keyed && format == BinaryFormat::Vst3 {
+                -live_gain
+            } else {
+                live_gain
+            };
             for (sample, dry) in wet.frames[512].iter().zip(reference.frames[512]) {
-                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+                assert!((sample - dry * offline_gain).abs() < 1.0e-6);
             }
             let mut graph = plan.clone().prepare_live(
                 session.document(),
@@ -5736,7 +5797,7 @@ mod hosted_tests {
                 std::thread::sleep(Duration::from_millis(15));
             }
             for (sample, dry) in output[32].iter().zip(reference.frames[512]) {
-                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+                assert!((sample - dry * live_gain).abs() < 1.0e-6);
             }
 
             drop(graph);

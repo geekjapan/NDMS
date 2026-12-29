@@ -1932,8 +1932,7 @@ impl Desktop {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.device_editor
-            .set_plugin_picture_preference(self.settings.current.save_plugin_card_pictures);
+        self.device_editor.set_plugin_preferences(&self.settings);
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         match self.device_editor.poll_plugin(ctx, session) {
             Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {

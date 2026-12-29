@@ -435,6 +435,18 @@ impl PluginHost {
         midi: &[MidiEvent],
         transport: Option<crate::PluginTransport>,
     ) -> Result<AudioBlock, PluginError> {
+        self.process_block_with_sidechain(input, None, events, midi, transport)
+    }
+
+    pub fn process_block_with_sidechain(
+        &mut self,
+        input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+        transport: Option<crate::PluginTransport>,
+    ) -> Result<AudioBlock, PluginError> {
+        let sidechain = sidechain.filter(|_| self.info.descriptor.sidechain.is_some());
         if let Some(position) = transport {
             position.validate()?;
         }
@@ -461,7 +473,11 @@ impl PluginHost {
             || events
                 .windows(2)
                 .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
-            || input.iter().flatten().any(|sample| !sample.is_finite())
+            || input
+                .iter()
+                .chain(sidechain.into_iter().flatten())
+                .flatten()
+                .any(|sample| !sample.is_finite())
         {
             return Err(PluginError::InvalidRequest(
                 "invalid audio or parameter events",
@@ -475,6 +491,7 @@ impl PluginHost {
         }
         let Reply::Audio(output) = self.process.request(&Request::Process {
             input: input.to_vec(),
+            sidechain: sidechain.map(|key| key.to_vec()),
             events: events.to_vec(),
             midi: midi.to_vec(),
             transport,

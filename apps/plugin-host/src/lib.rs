@@ -336,6 +336,7 @@ mod hosted {
             let result = match request {
                 Request::Process {
                     input,
+                    sidechain,
                     events,
                     midi,
                     transport,
@@ -346,8 +347,25 @@ mod hosted {
                         if let Some(position) = transport {
                             position.validate()?;
                         }
+                        let sidechain = sidechain
+                            .as_deref()
+                            .map(|frames| {
+                                if unit.info().descriptor.sidechain.is_none()
+                                    || frames.iter().flatten().any(|v| !v.is_finite())
+                                {
+                                    return Err(PluginError::InvalidRequest(
+                                        "invalid sidechain input",
+                                    ));
+                                }
+                                frames.try_into().map_err(|_| {
+                                    PluginError::InvalidRequest(
+                                        "expected exactly 64 sidechain frames",
+                                    )
+                                })
+                            })
+                            .transpose()?;
                         unit.set_transport(transport);
-                        unit.process_with_midi(&input, &events, &midi)
+                        unit.process(&input, sidechain, &events, &midi)
                     })
                     .map(|output| Reply::Audio(output.to_vec())),
                 Request::GetParameter { id } => unit.parameter(id).map(Reply::Parameter),

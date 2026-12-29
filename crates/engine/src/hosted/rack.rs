@@ -247,7 +247,7 @@ fn rack_state(
     crate::rack::load(document, device, kind, &format!("{node:?} hosted rack")).map(Some)
 }
 
-fn owner_row(manifest: &Value, node: NodeId) -> &Value {
+pub(super) fn owner_row(manifest: &Value, node: NodeId) -> &Value {
     match node {
         NodeId::Track(track) => &manifest["tracks"][track],
         NodeId::Master => &manifest["master"],
@@ -505,7 +505,8 @@ impl HostedEffect for RackPlugin {
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
-        self.processor.process(frames, context.start_frame, &[]);
+        self.processor
+            .process_with_sidechain(frames, context.start_frame, &[], context.sidechain);
         self.capture_error();
     }
 
@@ -625,6 +626,7 @@ mod tests {
         let mut sink = diagnostics::TraceSink::default();
         sink.plugin_info = Some(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -813,6 +815,7 @@ mod tests {
             rack: Some(Target::Effect(first)),
             info: Arc::new(PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     id,
                     name: "Synthetic effect".into(),
                     vendor: None,

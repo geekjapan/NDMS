@@ -120,6 +120,11 @@ impl<'a> RackEditor<'a> {
             )
         ))]
         if let Some(hosted) = self.hosted.as_deref_mut() {
+            let key_slot = slot.filter(|_| {
+                hosted
+                    .sidechain_name(self.stamp.generation, plugin)
+                    .is_some()
+            });
             hosted.show_rack_effect(
                 ui,
                 self.session,
@@ -138,6 +143,9 @@ impl<'a> RackEditor<'a> {
                 },
                 bypassed,
             );
+            if let Some(slot) = key_slot {
+                self.sidechain(ui, chain, slot, -1);
+            }
         }
         #[cfg(not(any(
             target_os = "macos",

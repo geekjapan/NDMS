@@ -292,6 +292,7 @@ fn scanned_vendor_round_trips_as_an_xml_attribute_without_changing_identity() {
         (None, ""),
     ] {
         let descriptor = PluginDescriptor {
+            sidechain: None,
             instrument: false,
             id: PluginId::Vst2(42),
             name: "Gain".into(),

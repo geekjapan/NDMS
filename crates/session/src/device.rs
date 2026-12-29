@@ -309,6 +309,22 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let source = source.map(|id| edit.track_index(id)).transpose()?;
             set_instrument_sidechain(edit, position, source, *part)?;
         }
+        SetHostedSidechainLevels {
+            device,
+            gain_db,
+            mix,
+        } => {
+            let target = position(edit, *device)?;
+            if target.kind != DeviceKind::Audio || !hosted_sidechain(get(edit, target)) {
+                return Err(SessionError::InvalidEdit("expected a hosted audio effect"));
+            }
+            if !gain_db.is_finite() || !mix.is_finite() {
+                return Err(SessionError::InvalidEdit("sidechain levels must be finite"));
+            }
+            let effect = get_mut(edit, target)?;
+            set_number(effect, "sidechainGain", gain_db.clamp(-24., 24.), 0.)?;
+            set_number(effect, "sidechainMix", mix.clamp(0., 1.), 1.)?;
+        }
         SetDeviceSidechain { device, source } => {
             let position = position(edit, *device)?;
             let source = source.map(|id| edit.track_index(id)).transpose()?;
@@ -1181,6 +1197,15 @@ fn remap_bus(
     Ok(())
 }
 
+pub(super) fn hosted_sidechain(effect: &Value) -> bool {
+    use ndms_plugins::PluginId;
+    effect["builtinKind"] == -1
+        && matches!(
+            crate::hosted::id(effect),
+            Ok(Some(PluginId::Vst2(_) | PluginId::Vst3(_)))
+        )
+}
+
 fn set_device_sidechain(
     edit: &mut Candidate<'_>,
     position: DevicePosition,
@@ -1196,20 +1221,24 @@ fn set_device_sidechain(
     }
     let effect = get(edit, position);
     let kind = code(effect, DeviceKind::Audio).ok();
-    if !effect["pluginId"].is_null()
-        || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
-            && !kind.is_some_and(DeviceKind::builtin_sidechain))
+    let hosted = hosted_sidechain(effect);
+    if !hosted
+        && (!effect["pluginId"].is_null()
+            || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
+                && !kind.is_some_and(DeviceKind::builtin_sidechain)))
     {
         return Err(SessionError::InvalidEdit(
             "effect does not support an editable sidechain",
         ));
     }
     if let Some(part) = part {
-        if !kind.is_some_and(|kind| {
-            DeviceKind::builtin_sidechain_part(kind, |index| {
-                effect["params"][index].as_f64().map(|value| value as f32)
+        if !hosted
+            && !kind.is_some_and(|kind| {
+                DeviceKind::builtin_sidechain_part(kind, |index| {
+                    effect["params"][index].as_f64().map(|value| value as f32)
+                })
             })
-        }) {
+        {
             return Err(SessionError::InvalidEdit(
                 "MIDI sidechain keys require a whole track",
             ));
