@@ -5,8 +5,7 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    self, Key, PointerButton, Rect, Sense, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
-    vec2,
+    self, Key, PointerButton, Rect, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
     ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
@@ -437,7 +436,7 @@ pub(super) fn waveform(
 ) {
     settings.control(
         ui,
-        f64::from(ui.available_width()) / timing.warp.beats,
+        f64::from(ui.available_width()) * tools.view.zoom() / timing.warp.beats,
         target
             .song
             .meter
@@ -446,13 +445,23 @@ pub(super) fn waveform(
             .beats_per_bar(),
         false,
     );
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(
-            ui.available_width(),
-            ui.available_height().clamp(55.0, 250.0),
-        ),
-        Sense::click_and_drag(),
+    let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
+        return;
+    };
+    let (adsr_drag, adsr_handles, value_preview) = adsr;
+    let [begin, end] = timing.window();
+    let (axis, response) = tools.view.show(
+        ui,
+        audio_tools::Window {
+            start: begin,
+            end,
+            total: timing.warp.beats,
+            reversed: reverse,
+        },
+        wave.frames,
+        tools.envelope() || adsr_handles,
     );
+    let rect = response.rect;
     let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
     let tool = tools.tool(ui, &response);
     let envelope = tools.envelope();
@@ -478,7 +487,6 @@ pub(super) fn waveform(
             input.modifiers.alt,
         )
     });
-    let (adsr_drag, adsr_handles, value_preview) = adsr;
     let release = audio_view::primary_release(&response);
     let canceled = !focused
         || escape
@@ -536,14 +544,11 @@ pub(super) fn waveform(
         false
     };
     let [begin, end] = timing.window();
-    let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
-        return;
-    };
     let total = timing.warp.beats;
     let grid = EditGrid {
         meter: &target.song.meter,
         settings: *settings,
-        zoom: f64::from(rect.width()) / total,
+        zoom: axis.pixels_per_unit,
     };
     let mut window = audio_tools::Window {
         start: begin,
@@ -556,6 +561,7 @@ pub(super) fn waveform(
         &response,
         target,
         &mut window,
+        axis,
         Some(grid),
         brackets && !segment_owns_pointer,
     );
@@ -568,20 +574,17 @@ pub(super) fn waveform(
     }
     let mapping = &mut timing.warp;
     let mirror = |beat| window.mirror(beat);
-    let screen_x = |played: f64| rect.left() + rect.width() * (played / total) as f32;
+    let screen_x = |played| axis.x(played);
     let x = |content| screen_x(mirror(content));
     let played_start = window.played_start();
     let length = window.end - window.start;
     let frame = audio_view::AdsrFrame {
         rect: Rect::from_min_max(
             pos2(
-                screen_x(played_start).max(rect.left() + 5.0),
+                screen_x(played_start) + 5.0,
                 rect.top() + super::TIME_HEADER + 5.0,
             ),
-            pos2(
-                screen_x(played_start + length).min(rect.right() - 5.0),
-                rect.bottom() - 5.0,
-            ),
+            pos2(screen_x(played_start + length) - 5.0, rect.bottom() - 5.0),
         ),
         length,
     };
@@ -595,7 +598,7 @@ pub(super) fn waveform(
     );
     let mut moved = None;
     let mut commit = false;
-    let played_at = |px: f32| f64::from((px - rect.left()) / rect.width()) * total;
+    let played_at = |px| axis.at(px);
     let snap = |beat| {
         if alt {
             beat
@@ -761,7 +764,13 @@ pub(super) fn waveform(
 
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, WELL);
-    let lines = grid.lines(origin, origin + total, PhraseBars::Off);
+    let left = played_at(rect.left());
+    let right = played_at(rect.right());
+    let lines = grid.lines(
+        origin + mirror(left).min(mirror(right)),
+        origin + mirror(left).max(mirror(right)),
+        PhraseBars::Off,
+    );
     for beat in lines
         .subdivisions
         .into_iter()
@@ -803,7 +812,7 @@ pub(super) fn waveform(
         rect,
         target.song,
         show_time,
-        [first, first + total],
+        [first + left, first + right],
         |beat| screen_x(beat - first),
     );
     if (0.0..=length).contains(&(position - origin)) {
@@ -814,6 +823,9 @@ pub(super) fn waveform(
         );
     }
     for mark in &mapping.markers {
+        if !rect.expand(6.).x_range().contains(x(mark.beat)) {
+            continue;
+        }
         let color = if moved == Some(mark.beat) && drag.is_some() {
             SUBTLE
         } else {
@@ -822,7 +834,7 @@ pub(super) fn waveform(
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
     }
     if brackets {
-        window.paint(&painter, wave_area);
+        window.paint(&painter, wave_area, axis);
     }
     if !envelope && !adsr_handles && rate > 0.0 {
         let stamp = target.session.stamp();
@@ -836,7 +848,7 @@ pub(super) fn waveform(
             };
             let pair = &mapping.markers[index..=index + 1];
             let (a, b) = (x(pair[0].beat), x(pair[1].beat));
-            if (b - a).abs() < SEGMENT_CHIP_MIN_WIDTH {
+            if (b - a).abs() < SEGMENT_CHIP_MIN_WIDTH || !rect.x_range().contains(a.midpoint(b)) {
                 continue;
             }
             let bpm = segment_bpm(pair, rate);
@@ -865,7 +877,7 @@ pub(super) fn waveform(
             } else {
                 builder.disabled()
             });
-            chip.set_clip_rect(bounds.intersect(ui.clip_rect()));
+            chip.set_clip_rect(bounds.intersect(ui.clip_rect()).intersect(rect));
             chip.spacing_mut().interact_size.x = size.x;
             let mut value = bpm;
             let response = chip

@@ -11,6 +11,7 @@ mod commands;
 mod controls;
 mod edits;
 mod trim;
+mod view;
 
 pub(super) use trim::Window;
 
@@ -38,6 +39,7 @@ enum Line {
 
 #[derive(Default)]
 pub(super) struct AudioTools {
+    pub(super) view: view::WaveView,
     primary: Tool,
     lane: Option<Lane>,
     last_lane: Option<Lane>,
@@ -125,6 +127,7 @@ impl AudioTools {
         let identity = (target.id, owner.1.generation);
         if self.target != Some(identity) {
             self.clear_target();
+            self.view = Default::default();
             self.target = Some(identity);
         }
         self.controls.begin_frame(owner);

@@ -2283,3 +2283,82 @@ fn drawing_after_coincident_points_keeps_order_and_a_later_line_keeps_the_new_se
     assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
     assert!(points[2].beat > 1.);
 }
+
+fn wave_wheel(at: Pos2, delta: egui::Vec2, zoom: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(at),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            modifiers: if zoom {
+                Modifiers::CTRL
+            } else {
+                Modifiers::NONE
+            },
+        },
+    ]
+}
+
+#[test]
+fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
+    for warp in [false, true] {
+        let mut clip = json!({"sample":SAMPLE, "startBeat":4, "reversed":true,
+            "lengthFrames":48000, "sourceOffsetFrames":24000});
+        if warp {
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(4);
+            clip["warpPlayStart"] = json!(1);
+            clip["warpPlayEnd"] = json!(3);
+            clip["warpMarkers"] =
+                json!([{"beat":0,"src":24000},{"beat":2,"src":46000},{"beat":4,"src":72000}]);
+        }
+        let session = session(clip);
+        let mut view = EnvelopeView::new();
+        let (output, _) = view.draw(&session, 0, 4., vec![]);
+        let rect = wave_rect(&output);
+        let at = |x| rect.left_center().lerp(rect.right_center(), x);
+        let has_line = |o: &FullOutput, color, x| {
+            o.shapes.iter().any(|s| {
+                matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke}
+                if a.x==b.x && stroke.color==color && (a.x-at(x).x).abs()<0.6)
+            })
+        };
+        let (output, commands) =
+            view.draw(&session, 0, 4., wave_wheel(at(0.25), vec2(0., 1.), true));
+        assert!(commands.is_empty());
+        assert!(has_line(&output, INK, 0.25));
+        assert!(has_line(&output, INK, 0.85));
+        let (output, commands) =
+            view.draw(&session, 0, 4., wave_wheel(at(0.4), vec2(-1., 0.), false));
+        assert!(commands.is_empty());
+        assert!(has_line(&output, INK, 0.13));
+        if warp {
+            assert!(has_line(&output, AMBER, 0.43));
+        }
+        let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
+        assert!(has_line(&output, SUBTLE, 0.0));
+        let (output, _) = view.click(&session, 0, 4., &output, "Sample");
+        assert!(has_line(&output, INK, 0.13));
+        let start = at(0.13);
+        let end = at(0.43);
+        view.draw(
+            &session,
+            0,
+            4.,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        let (_, commands) = view.draw(&session, 0, 4., vec![Event::PointerMoved(end)]);
+        assert!(commands.is_empty());
+        let (_, commands) = view.draw(&session, 0, 4., vec![button(end, false)]);
+        match &commands[..] {
+            [Command::SetAudioClipWarpWindow { play_window, .. }] if warp => {
+                assert!((play_window[1] - 2.).abs() < 1e-5)
+            }
+            [Command::SetAudioClipTrim { length_frames, .. }] if !warp => {
+                assert_eq!(*length_frames, 24000)
+            }
+            _ => panic!("{commands:?}"),
+        }
+        assert_eq!(view.editor.take_seek(), None);
+    }
+}

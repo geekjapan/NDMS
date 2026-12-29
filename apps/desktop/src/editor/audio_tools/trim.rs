@@ -31,22 +31,22 @@ impl Window {
         }
     }
 
-    fn x(self, rect: Rect, at: f64) -> f32 {
-        egui::lerp(rect.x_range(), (self.mirror(at) / self.total) as f32)
+    fn x(self, axis: view::Axis, at: f64) -> f32 {
+        axis.x(self.mirror(at))
     }
 
-    fn hit(self, rect: Rect, pointer: Pos2) -> Option<Edge> {
-        if pointer.y < rect.top() + TIME_HEADER {
+    fn hit(self, axis: view::Axis, top: f32, pointer: Pos2) -> Option<Edge> {
+        if pointer.y < top + TIME_HEADER {
             return None;
         }
-        let start = (pointer.x - self.x(rect, self.start)).abs();
-        let end = (pointer.x - self.x(rect, self.end)).abs();
+        let start = (pointer.x - self.x(axis, self.start)).abs();
+        let end = (pointer.x - self.x(axis, self.end)).abs();
         (start.min(end) <= GRAB).then_some(if start <= end { Edge::Start } else { Edge::End })
     }
 
-    pub(in crate::editor) fn paint(self, painter: &egui::Painter, area: Rect) {
-        let a = self.x(area, self.start);
-        let b = self.x(area, self.end);
+    pub(in crate::editor) fn paint(self, painter: &egui::Painter, area: Rect, axis: view::Axis) {
+        let a = self.x(axis, self.start);
+        let b = self.x(axis, self.end);
         for (x, edge, direction) in [(a.min(b), area.left(), 1.), (a.max(b), area.right(), -1.)] {
             let inactive = Rect::from_x_y_ranges(edge.min(x)..=edge.max(x), area.y_range());
             painter.rect_filled(inactive, 0., egui::Color32::from_black_alpha(120));
@@ -75,11 +75,11 @@ impl AudioTools {
         response: &Response,
         target: SelectedClip<'_>,
         window: &mut Window,
+        axis: view::Axis,
         grid: Option<EditGrid<'_>>,
         enabled: bool,
     ) -> bool {
         let stamp = target.session.stamp();
-        let rect = response.rect;
         let (pressed, down, alt, cancel) = response.ctx.input(|i| {
             (
                 i.pointer.primary_pressed(),
@@ -97,7 +97,9 @@ impl AudioTools {
             self.trim = None;
             return false;
         }
-        let hot = response.hover_pos().and_then(|pos| window.hit(rect, pos));
+        let hot = response
+            .hover_pos()
+            .and_then(|pos| window.hit(axis, response.rect.top(), pos));
         if pressed {
             self.trim = hot
                 .filter(|_| response.is_pointer_button_down_on() || response.clicked())
@@ -121,7 +123,7 @@ impl AudioTools {
                 .map(|(pos, mods)| (pos, mods.alt))
                 .or_else(|| response.interact_pointer_pos().map(|pos| (pos, alt)))
         {
-            let at = window.mirror(window.total * f64::from((pos.x - rect.left()) / rect.width()));
+            let at = window.mirror(axis.at(pos.x));
             if let Some(grid) = grid {
                 let origin = target.clip.start;
                 let (beat, minimum) = if grid.settings.snap && !free {

@@ -2992,13 +2992,23 @@ impl Editor {
             return;
         }
 
-        let (rect, response) = ui.allocate_exact_size(
-            vec2(
-                ui.available_width(),
-                ui.available_height().clamp(55.0, 250.0),
-            ),
-            Sense::click_and_drag(),
-        );
+        let envelope = self.audio_tools.envelope();
+        let brackets = !envelope
+            && !adsr_handles
+            && audio_trim_supported(target.data)
+            && offset >= 0.0
+            && offset + length as f64 <= wave.frames as f64;
+        let mut window = audio_tools::Window {
+            start: offset,
+            end: offset + length as f64,
+            total: wave.frames as f64,
+            reversed: *reverse,
+        };
+        let (axis, response) =
+            self.audio_tools
+                .view
+                .show(ui, window, wave.frames, envelope || adsr_handles);
+        let rect = response.rect;
         response.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -3015,21 +3025,9 @@ impl Editor {
             )
         });
         let tool = self.audio_tools.tool(ui, &response);
-        let envelope = self.audio_tools.envelope();
-        let brackets = !envelope
-            && !adsr_handles
-            && audio_trim_supported(target.data)
-            && offset >= 0.0
-            && offset + length as f64 <= wave.frames as f64;
-        let mut window = audio_tools::Window {
-            start: offset,
-            end: offset + length as f64,
-            total: wave.frames as f64,
-            reversed: *reverse,
-        };
         let trimming = self
             .audio_tools
-            .trim(&response, target, &mut window, None, brackets);
+            .trim(&response, target, &mut window, axis, None, brackets);
         let played = window.end - window.start;
         if trimming
             && audio_view::primary_release(&response).is_some()
@@ -3044,15 +3042,8 @@ impl Editor {
         }
         let rate = f64::from(wave.sample_rate) * ratio;
         let shown_length = tempo.beat_at_seconds(begin + played / rate) - target.clip.start;
-        let view_start = if brackets { 0.0 } else { window.played_start() };
-        let span = if brackets { window.total } else { played };
-        let played_at = |x: f32| {
-            f64::from((x - rect.left()) / rect.width()) * span + view_start - window.played_start()
-        };
-        let x_at = |frames| {
-            rect.left()
-                + rect.width() * ((frames + window.played_start() - view_start) / span) as f32
-        };
+        let played_at = |x| axis.at(x) - window.played_start();
+        let x_at = |frames| axis.x(frames + window.played_start());
         let beat_at = |x| tempo.beat_at_seconds(begin + played_at(x) / rate);
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
@@ -3157,7 +3148,7 @@ impl Editor {
             |beat| x_at((tempo.seconds_at(beat) - begin) * rate),
         );
         if brackets {
-            window.paint(&painter, wave_area);
+            window.paint(&painter, wave_area, axis);
         }
         if (0.0..=shown_length).contains(&(position - target.clip.start)) {
             painter.vline(
