@@ -15,15 +15,10 @@ pub(super) struct Catalog {
     pub(super) used: Option<BTreeSet<[u8; 16]>>,
     calls: usize,
     transferred: usize,
-    budget: Option<Rc<ExecutionBudget>>,
 }
 
 impl Catalog {
-    pub(super) fn from_request(
-        tools: Vec<UserTool>,
-        mode: &RunMode,
-        budget: Rc<ExecutionBudget>,
-    ) -> Result<Self, Failure> {
+    pub(super) fn from_request(tools: Vec<UserTool>, mode: &RunMode) -> Result<Self, Failure> {
         if tools.len() > MAX_USER_TOOLS || (!tools.is_empty() && !mode.allows_user_tools()) {
             return Err("invalid user tool catalogue".into());
         }
@@ -42,7 +37,6 @@ impl Catalog {
         Ok(Self {
             used: (!entries.is_empty()).then(BTreeSet::new),
             tools: Rc::new(entries),
-            budget: Some(budget),
             ..Self::default()
         })
     }
@@ -107,6 +101,7 @@ pub(super) fn invoke<'js>(
     }
     let kept = state.borrow().calls.len();
     let result = call(&ctx, state, tool, value, check_number);
+    let _paused = state.borrow().operation();
     let mut state = state.borrow_mut();
     state.user_tools.active.pop();
     if result.is_err() && state.calls.len() > kept {
@@ -127,6 +122,7 @@ fn call<'js>(
         .json_stringify_replacer(value, check_number)?
         .ok_or_else(|| Exception::throw_type(ctx, "expected user tool arguments object"))?
         .to_string()?;
+    let paused = state.borrow().operation();
     if encoded.len() > MAX_ARGUMENTS {
         return Err(state
             .borrow_mut()
@@ -166,7 +162,9 @@ fn call<'js>(
             std::mem::take(&mut state.listeners),
         )
     };
+    drop(paused);
     let result = run_in_realm(state, tool, arguments);
+    let _paused = state.borrow().operation();
     {
         let mut state = state.borrow_mut();
         (
@@ -197,17 +195,19 @@ fn run_in_realm(
     arguments: Vec<u8>,
 ) -> Result<serde_json::Value, String> {
     // Isolate caller globals and intrinsics while charging the same heap and execution budget.
-    let budget = state.borrow().user_tools.budget.clone().ok_or(FAILED)?;
+    let budget = state.borrow().budget.clone().ok_or(FAILED)?;
     // Account for the new interpreter's interval before its first interrupt check.
     if budget.charge_poll() {
         return Err(FAILED.into());
     }
-    let started = budget
-        .runtime()
-        .and_then(|runtime| Ok((Context::full(&runtime)?, runtime)));
+    let started = budget.uncharged(|| {
+        let runtime = budget.runtime()?;
+        Context::full(&runtime).map(|context| (context, runtime))
+    });
     let (context, runtime) = started.map_err(|error| error.to_string())?;
     let result = context.with(|child| {
-        let reader = super::syntax::error_reader(&child).map_err(|error| error.to_string())?;
+        let reader = budget.uncharged(|| super::syntax::error_reader(&child));
+        let reader = reader.map_err(|error| error.to_string())?;
         let run = || run_tool(&child, state, tool, arguments);
         run().map_err(|error| {
             super::syntax::diagnostic(&child, &reader, error, 0, 512, FAILED)
@@ -218,6 +218,7 @@ fn run_in_realm(
     if runtime.is_job_pending() {
         return Err(FAILED.into());
     }
+    budget.uncharged(|| drop((context, runtime)));
     result
 }
 
@@ -227,7 +228,8 @@ fn run_tool<'js>(
     tool: &UserTool,
     arguments: Vec<u8>,
 ) -> rquickjs::Result<serde_json::Value> {
-    let finish = install_bridge(child, state, false, Some(tool.id))?;
+    let budget = state.borrow().budget.clone().ok_or(Error::Unknown)?;
+    let finish = budget.uncharged(|| install_bridge(child, state, false, Some(tool.id)))?;
     let mut options = EvalOptions::default();
     options.filename = Some("user-tool.js".into());
     let _: Value = child.eval_with_options(strip_export(&tool.source).as_ref(), options)?;

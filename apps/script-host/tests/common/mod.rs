@@ -8,12 +8,13 @@ use ndms_scripts::{ScriptError, StagedRun};
 pub fn in_time(
     mut run: impl FnMut() -> Result<StagedRun, ScriptError>,
 ) -> Result<StagedRun, ScriptError> {
+    let (mut worker, mut script) = (0, 0);
     for _ in 0..200 {
         match run() {
-            Err(ScriptError::Timeout) => {}
-            Err(ScriptError::Rejected(reason)) if reason == "time limit reached" => {}
+            Err(ScriptError::Timeout) => worker += 1,
+            Err(ScriptError::Rejected(reason)) if reason == "time limit reached" => script += 1,
             result => return result,
         }
     }
-    panic!("the script used up its time limit 200 times in a row");
+    panic!("out of time in the worker {worker} times and in the script {script} times");
 }

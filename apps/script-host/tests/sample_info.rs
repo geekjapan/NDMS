@@ -10,6 +10,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -418,11 +419,14 @@ fn sample_catalog_is_hidden_from_published_scripts_and_listeners() {
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "beat", json!({"beat": 1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let event = listener
+            .prepare_event(&host, &session, "beat", json!({"beat": 1}))
+            .unwrap()
+            .unwrap();
+        host.execute(event, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&result.log[0]).unwrap(),

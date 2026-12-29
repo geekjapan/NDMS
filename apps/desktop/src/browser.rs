@@ -3180,6 +3180,39 @@ impl BrowserState {
         self.factory_kits.take_revealed_track()
     }
 
+    /// Names of the files indexed in the user's folders and packs, without the synthesized kits.
+    #[cfg(test)]
+    pub fn library_names(&self) -> Vec<String> {
+        self.library
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// Block until the requested factory kit is prepared. The next pump loads it.
+    #[cfg(test)]
+    pub(crate) fn wait_for_kit(&mut self) {
+        self.factory_kits.wait_for_worker();
+    }
+
+    /// Add every requested file, however long its worker takes.
+    #[cfg(test)]
+    fn finish_import(&mut self, ctx: &Context, session: &mut ProjectSession, track: TrackId) {
+        while !self.pump(ctx, session, Some(track), 0.).unwrap() {
+            let running = &self.pending.as_ref().expect("a running audio import").job;
+            while !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     pub(crate) fn pump(
         &mut self,
         ctx: &Context,
@@ -5348,11 +5381,7 @@ mod tests {
             session.stamp(),
             AudioImportTarget::Arrangement { track, beat: 0. },
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-            assert!(Instant::now() < deadline, "sample import timed out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        browser.finish_import(&ctx, &mut session, track);
         let project = root.join("Song.nota");
         ndms_storage::save_as(session.document(), &project).unwrap();
         let reopened = ProjectDocument::open(&project).unwrap();
@@ -5420,10 +5449,7 @@ mod tests {
                     beat: 4. + i as f64 * 4.,
                 },
             );
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
         }
         let mut app = crate::Desktop::empty(None, Vec::new());
         app.browser.configure(Some(state));
@@ -5546,11 +5572,7 @@ mod tests {
                 before,
                 AudioImportTarget::Arrangement { track, beat: 0. },
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
-                assert!(Instant::now() < deadline, "sample import timed out");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            browser.finish_import(&ctx, &mut session, track);
             assert_eq!(session.stamp().revision, before.revision + 1);
             let path = temp.path().join(format!("song-{case}.nota"));
             ndms_storage::save_as(session.document(), &path).unwrap();
@@ -5953,27 +5975,22 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while block.is_none() {
-                let changed = desktop
-                    .browser
-                    .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
-                        block = audition.render_prepared()?;
-                        Ok(block.is_none())
-                    })
-                    .unwrap();
-                assert!(!changed);
-                assert_eq!(session.stamp(), stamp);
-                assert_eq!(*session.document().manifest(), expected);
-                assert!(!session.is_dirty());
-                assert!(session.can_undo() && session.can_redo());
-                assert!(
-                    Instant::now() < deadline,
-                    "preset \"{label}\" did not reach the synthetic endpoint"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let pcm = block.unwrap();
+            let changed = desktop
+                .browser
+                .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                    audition.wait_until_prepared();
+                    block = audition.render_prepared()?;
+                    Ok(block.is_none())
+                })
+                .unwrap();
+            assert!(!changed);
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(*session.document().manifest(), expected);
+            assert!(!session.is_dirty());
+            assert!(session.can_undo() && session.can_redo());
+            let pcm = block.unwrap_or_else(|| {
+                panic!("preset \"{label}\" did not reach the synthetic endpoint")
+            });
             assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
             assert!(
                 pcm.frames

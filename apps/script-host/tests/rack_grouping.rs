@@ -10,6 +10,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -333,12 +334,14 @@ fn a_listener_cannot_group_devices_even_if_it_catches_the_error() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(event, listener.cancellation()),
+        common::in_time(|| {
+            let event = listener
+                .prepare_event(&host, &session, "bar", json!({"bar":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(event, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(

@@ -10,6 +10,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -342,11 +343,14 @@ fn published_changes_work_but_published_destruction_and_watch_edits_fail() {
             let watch = host
                 .start_listeners(&session, &review, &inspection)
                 .unwrap();
-            let run = watch
-                .prepare_event(&host, &session, "beat", json!({"beat":1}))
-                .unwrap()
-                .unwrap();
-            let result = host.execute(run, watch.cancellation()).map(|_| ());
+            let result = common::in_time(|| {
+                let run = watch
+                    .prepare_event(&host, &session, "beat", json!({"beat":1}))
+                    .unwrap()
+                    .unwrap();
+                host.execute(run, watch.cancellation())
+            })
+            .map(|_| ());
             assert!(
                 matches!(result, Err(ScriptError::Rejected(_))),
                 "{result:?}"

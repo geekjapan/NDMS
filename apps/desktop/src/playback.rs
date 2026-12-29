@@ -4888,9 +4888,13 @@ fn request_slot_state(
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();
+        let filled = !array(&tracks[track]["sessionSlots"]).is_empty();
+        if filled && control.observe_slot(expected, track).is_err() {
+            // The same track is next once the callback has caught up.
+            break;
+        }
         *cursor = (track + 1) % tracks.len();
-        if !array(&tracks[track]["sessionSlots"]).is_empty() {
-            let _ = control.read_slot(expected, track);
+        if filled {
             break;
         }
     }

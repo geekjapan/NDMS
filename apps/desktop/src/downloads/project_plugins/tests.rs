@@ -173,14 +173,13 @@ fn click(app: &mut Desktop, ctx: &Context, label: &str) {
 }
 
 fn settle(app: &mut Desktop, ctx: &Context) {
-    let until = Instant::now() + Duration::from_secs(5);
     loop {
         frame(app, ctx, None);
         if app.downloads.active.is_none() {
             return;
         }
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
+        // The worker always answers or disconnects, and the next frame takes that answer.
+        app.downloads.wait_for_worker();
     }
 }
 

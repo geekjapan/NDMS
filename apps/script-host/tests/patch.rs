@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -101,11 +103,14 @@ fn midi_role_patches_edit_on_run_and_read_on_beat() {
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(result.log, ["Lead"]);
     assert_eq!(

@@ -410,8 +410,6 @@ mod tests {
             unsafe { nota_engine_render_offline_at(engine, pcm.as_mut_ptr(), 128, 48_000.0) },
             ok
         );
-        assert_eq!(nota_transport_seek(engine, 0.0), ok);
-        assert_eq!(nota_transport_play(engine), ok);
         let mut render = |blocks| {
             for i in 0..blocks {
                 assert_eq!(
@@ -447,7 +445,16 @@ mod tests {
             bytes[..count].to_vec()
         };
 
-        render(36);
+        // A worker that joins a sounding note late cannot match it. Start the note again then.
+        for starts in 0.. {
+            assert!(starts < 100, "{:?}", stats());
+            assert_eq!(nota_transport_seek(engine, 0.0), ok);
+            assert_eq!(nota_transport_play(engine), ok);
+            render(36);
+            if stats().cache_hits > 0 {
+                break;
+            }
+        }
         let before = stats();
         drain();
         assert_eq!(

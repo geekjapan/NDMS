@@ -692,6 +692,19 @@ impl Renderer {
         telemetry
     }
 
+    /// Simulated callbacks have no device deadline. Let each one wait for the replies of its
+    /// hosted plug-ins, for `limit` at most, instead of a share of the callback period.
+    #[doc(hidden)]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn wait_for_hosted_replies(&mut self, limit: std::time::Duration) {
+        if let Some(clock) = &self.hosted_clock {
+            clock.wait_for_replies(limit);
+        }
+    }
+
     /// Wait for direct hosted effects between whole-tile simulated callbacks.
     #[doc(hidden)]
     #[cfg(any(

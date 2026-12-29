@@ -9,18 +9,19 @@ use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
 use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
-use super::zones::{Bar, bar};
 use super::{
     ChainControls, RackControls, RackEditor, ask_rename, edit_name, indexed_scalar, keep_open,
     scalar, takes_rename,
 };
 use crate::devices_editor::Audition;
+use crate::devices_editor::range_bar::{Bar, Scale, Unit, bar, swept};
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
 const LOAD_HOSTED: &str = "Allow and load the plug-in to map its parameters.";
 
 pub(super) struct Macros {
+    kind: RackKind,
     names: [String; 8],
     values: [f32; 8],
     mappings: Vec<MacroMapping>,
@@ -77,6 +78,42 @@ struct Target {
     edit: RackMappingTarget,
     min: f32,
     max: f32,
+}
+
+impl Target {
+    fn scale(&self, rack: RackKind) -> Scale {
+        use RackMixParameter::{Decay, Gain, Pan, Tune};
+        let RackMappingTarget::ChainMix { parameter, .. } = self.edit else {
+            return if self.edit == RackMappingTarget::Selector {
+                Scale::SELECTOR
+            } else {
+                Scale::parameter(self.min, self.max)
+            };
+        };
+        // A pad's bar covers the musical part of what the pad can store.
+        match parameter {
+            Gain if rack == RackKind::Drum => Scale::new(0.0, 2.0, Unit::Decibels),
+            Gain => Scale::new(self.min, self.max, Unit::Decibels),
+            Pan => Scale::new(self.min, self.max, Unit::Pan),
+            Tune => Scale::new(-24.0, 24.0, Unit::Semitones),
+            Decay => Scale::PERCENT,
+        }
+    }
+
+    /// The range of a new mapping.
+    fn sweep(&self, rack: RackKind) -> (f32, f32) {
+        match self.edit {
+            RackMappingTarget::ChainMix {
+                parameter: RackMixParameter::Gain,
+                ..
+            } if rack == RackKind::Drum => (0.0, 1.0),
+            RackMappingTarget::ChainMix {
+                parameter: RackMixParameter::Tune,
+                ..
+            } => (-12.0, 12.0),
+            _ => (self.min, self.max),
+        }
+    }
 }
 
 impl RackControls {
@@ -364,6 +401,7 @@ impl Macros {
         }
         targets.truncate(MAPPING_LIMIT);
         Self {
+            kind: rack.kind,
             names: rack.macro_names.clone(),
             values: rack.macro_values,
             mappings: rack.mappings.clone(),
@@ -379,15 +417,17 @@ impl Macros {
             let header = egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    let position = if graphs {
+                    let mut position = self.values[index];
+                    if graphs {
                         let label = ui.label(theme::secondary("Macro level"));
                         let level = bar(
                             ui,
                             edit.stamp,
                             "Macro level",
-                            Bar::Point(self.values[index]),
+                            Bar::Point(position),
                             0.001,
                             theme::AMBER,
+                            Scale::PERCENT,
                         );
                         level.hold(edit.held(RackControl::Macro), index);
                         level.response.labelled_by(label.id);
@@ -398,11 +438,9 @@ impl Macros {
                                 name: None,
                             });
                         }
-                        self.curve(ui, index, level.values[0], edit);
-                        Some(level.values[0])
-                    } else {
-                        None
-                    };
+                        position = level.values[0];
+                        self.curve(ui, index, position, edit);
+                    }
                     if let Some(name) =
                         edit_name(ui, "Macro name", name, edit.stamp, takes_rename(ui, row))
                     {
@@ -729,7 +767,8 @@ impl Macros {
             .add_enabled(enabled, egui::Button::new(title).truncate())
             .clicked()
         {
-            self.assign(index, target, target.min, target.max, edit);
+            let (min, max) = target.sweep(self.kind);
+            self.assign(index, target, min, max, edit);
             ui.close();
         }
     }
@@ -786,7 +825,7 @@ impl Macros {
         index: usize,
         mapping: &MacroMapping,
         edit: &mut RackEditor<'_>,
-        position: Option<f32>,
+        position: f32,
     ) {
         let address = (mapping.chain, mapping.device, mapping.parameter);
         let hosted = self
@@ -814,48 +853,31 @@ impl Macros {
                     let mut range_changed = false;
                     let mut min = f64::from(mapping.min);
                     let mut max = f64::from(mapping.max);
-                    let span = target.max - target.min;
-                    if let Some(position) = position
-                        && span > 0.0
-                    {
-                        let original = [mapping.min, mapping.max]
-                            .map(|value| ((value - target.min) / span).clamp(0.0, 1.0));
-                        let label = ui.label(theme::secondary("Mapping range"));
-                        let range = bar(
-                            ui,
-                            edit.stamp,
-                            "Mapping range",
-                            Bar::Range(original),
-                            0.001,
-                            theme::SOLO,
-                        );
-                        let mut preview = *mapping;
-                        for ((after, before), bound) in range
-                            .values
-                            .into_iter()
-                            .zip(original)
-                            .zip([&mut preview.min, &mut preview.max])
-                        {
-                            if after != before {
-                                *bound = target.min + after * span;
-                            }
+                    let label = ui.label(theme::secondary("Mapping range"));
+                    let (range, changed) = swept(
+                        ui,
+                        edit.stamp,
+                        "Mapping range",
+                        target.scale(self.kind),
+                        [mapping.min, mapping.max],
+                        |[min, max]| {
+                            let preview = MacroMapping {
+                                min,
+                                max,
+                                ..*mapping
+                            };
+                            preview.value(position)
+                        },
+                    );
+                    range.labelled_by(label.id).context_menu(|ui| {
+                        if ui.button("Remove this receiver").clicked() {
+                            edit.remove(title.clone(), RackEdit::RemoveMapping { index });
+                            ui.close();
                         }
-                        let current = preview.value(position);
-                        let fraction = ((current - target.min) / span).clamp(0.0, 1.0);
-                        ui.painter().vline(
-                            range.axis.left() + fraction * range.axis.width(),
-                            range.axis.y_range(),
-                            Stroke::new(2.0, theme::color(theme::AMBER)),
-                        );
-                        range
-                            .response
-                            .labelled_by(label.id)
-                            .on_hover_text(format!("Current: {current:.3}"));
-                        if range.committed.is_some() {
-                            min = f64::from(preview.min);
-                            max = f64::from(preview.max);
-                            range_changed = true;
-                        }
+                    });
+                    if let Some(bounds) = changed {
+                        [min, max] = bounds.map(f64::from);
+                        range_changed = true;
                     }
                     for (name, value) in
                         [("Mapping minimum", &mut min), ("Mapping maximum", &mut max)]

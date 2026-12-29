@@ -98,6 +98,13 @@ impl Screen {
         self.frame(events.collect())
     }
 
+    /// Runs the frames that show a chosen row as opening and then open it.
+    fn finish_opening(&mut self) {
+        while self.app.recent.opening().is_some() {
+            self.frame(vec![]);
+        }
+    }
+
     fn activate(&mut self, label: &str) -> FullOutput {
         let output = self.frame(vec![]);
         let target = node(&output, label)
@@ -251,23 +258,115 @@ fn f0109_start_window_lists_folders_that_exist_and_saves_the_whole_list() {
 
     screen.press(Key::ArrowDown);
     screen.press(Key::Enter);
+    screen.finish_opening();
     assert_eq!(screen.app.path(), Some(recent[3].as_path()));
     let saved = [3, 0, 1, 2, 4].map(|index| recent[index].clone());
     assert_eq!(screen.saved_list(), saved);
 }
 
 #[test]
-fn f0109_start_window_without_a_remaining_project_shows_no_list() {
+fn f0109_start_window_without_a_remaining_project_says_so() {
     let (_temp, root) = folder();
     let recent = [root.join("Deleted.nota")];
     let mut screen = Screen::new(&recent, None);
     let start = screen.frame(vec![]);
     assert!(node(&start, "Open a project").is_some());
-    assert!(node(&start, "Recent projects").is_none());
+    // Nota keeps the list's heading and count, WelcomeWindow.cs lines 107 to 131.
+    assert!(node(&start, "Recent projects").is_some());
+    assert!(node(&start, "0").is_some());
+    assert!(node(&start, "No recent projects").is_some());
     screen.press(Key::ArrowDown);
     screen.press(Key::Enter);
+    screen.finish_opening();
     assert!(screen.app.path().is_none());
     assert_eq!(screen.saved_list(), recent);
+}
+
+#[test]
+fn f0109_start_window_counts_the_projects_that_it_lists() {
+    let (_temp, root) = folder();
+    let recent = [
+        bundle(&root, "First"),
+        root.join("Deleted.nota"),
+        bundle(&root, "Second"),
+    ];
+    let mut screen = Screen::new(&recent, None);
+    let start = screen.frame(vec![]);
+    assert_eq!(rows(&start).len(), 2);
+    assert!(node(&start, "2").is_some());
+    assert!(node(&start, "No recent projects").is_none());
+}
+
+#[test]
+fn f0109_a_chosen_project_says_that_it_is_opening_before_it_opens() {
+    fn shows(output: &FullOutput, text: &str) -> bool {
+        output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+        })
+    }
+
+    let (_temp, root) = folder();
+    let recent = ["First", "Second"].map(|name| bundle(&root, name));
+    let mut screen = Screen::new(&recent, None);
+    let start = screen.frame(vec![]);
+    assert!(!shows(&start, "Opening…"));
+
+    screen.press_all(&[Key::ArrowDown, Key::Enter]);
+    let marked = screen.press_all(&[Key::ArrowUp, Key::Escape]);
+    assert!(shows(&marked, "Opening…"));
+    assert_eq!(rows(&marked), [("First", false), ("Second", true)]);
+    assert!(screen.app.path().is_none() && screen.app.show_welcome);
+
+    screen.frame(vec![]);
+    assert_eq!(screen.app.path(), Some(recent[1].as_path()));
+    assert!(!screen.app.show_welcome);
+}
+
+#[test]
+fn f0109_start_window_stays_closed_on_the_next_launch_when_switched_off() {
+    let (_temp, root) = folder();
+    let recent = [bundle(&root, "Current")];
+    let mut screen = Screen::new(&recent, None);
+    let start = screen.frame(vec![]);
+    let switch = node(&start, "Show on startup").unwrap().1;
+    assert_eq!(switch.toggled(), Some(accesskit::Toggled::True));
+    let switched = screen.activate("Show on startup");
+    let switch = node(&switched, "Show on startup").unwrap().1;
+    assert_eq!(switch.toggled(), Some(accesskit::Toggled::False));
+    assert!(screen.app.show_welcome);
+
+    let mut store = Store::default();
+    eframe::App::save(&mut screen.app, &mut store);
+    let state = root.join("State");
+    let launch = |screen: &mut Screen| {
+        let preferences = eframe::get_value(&store, "preferences").unwrap();
+        screen.app = Desktop::initialize(
+            &screen.ctx,
+            recent.to_vec(),
+            None,
+            Some(state.clone()),
+            preferences,
+        );
+    };
+    launch(&mut screen);
+    let next = screen.frame(vec![]);
+    assert!(node(&next, "Open a project").is_none());
+    assert!(screen.app.workspace.is_some() && screen.app.path().is_none());
+    assert!(screen.app.modal.is_none());
+
+    // Unsaved work of a session that crashed is offered either way, Recoveries.cs lines 22 to 25.
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    screen.app.dispatch(
+        Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
+        &screen.ctx,
+    );
+    screen.app.autosave_at = Some(Instant::now());
+    screen.app.tick(&screen.ctx);
+    screen.app = Desktop::initialize(&screen.ctx, vec![], None, None, Preferences::default());
+    launch(&mut screen);
+    assert!(!screen.app.show_welcome);
+    assert!(matches!(screen.app.modal, Some(Modal::Recovery)));
 }
 
 #[test]
@@ -291,6 +390,7 @@ fn f0109_start_window_follows_moves_when_the_window_regains_focus() {
     });
     assert_eq!(rows(&moved), [("First", false), ("Third", false)]);
     screen.press(Key::Enter);
+    screen.finish_opening();
     assert!(
         screen.app.path().is_none(),
         "Return opened a project that was not selected"
@@ -307,6 +407,7 @@ fn f0109_start_window_follows_moves_when_the_window_regains_focus() {
         [("First", false), ("Second", true), ("Third", false)]
     );
     screen.press(Key::Enter);
+    screen.finish_opening();
     assert_eq!(screen.app.path(), Some(recent[1].as_path()));
 }
 
@@ -378,10 +479,15 @@ fn f0112_menu_reports_no_recent_projects_when_every_folder_is_gone() {
     screen.frame(vec![]);
     fs::remove_dir_all(&recent[0]).unwrap();
     screen.open_recent_menu();
+    // The start window behind the menu says the same as plain text.
     let menu = screen.until("the deleted project is still offered", |output| {
-        node(output, "No recent projects").is_some()
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        tree.nodes.iter().any(|(_, node)| {
+            node.label() == Some("No recent projects")
+                && node.role() == accesskit::Role::Button
+                && node.is_disabled()
+        })
     });
-    assert!(node(&menu, "No recent projects").unwrap().1.is_disabled());
     assert!(node(&menu, "Only").is_none());
     assert_eq!(screen.saved_list(), recent);
 }
@@ -506,6 +612,7 @@ fn f0109_an_arrow_and_return_in_one_frame_open_the_row_the_arrow_reached() {
     let mut screen = Screen::new(&recent, None);
     screen.frame(vec![]);
     screen.press_all(&[Key::ArrowDown, Key::Enter]);
+    screen.finish_opening();
     assert_eq!(screen.app.path(), Some(recent[1].as_path()));
 }
 

@@ -9,6 +9,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -403,20 +404,25 @@ fn listener_reads_but_cannot_stage_rhythm_edits() {
     let mut listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let beat = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let output = host.execute(beat, listener.cancellation()).unwrap();
+    let output = common::in_time(|| {
+        let beat = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(beat, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, output).unwrap();
     assert_eq!(result.log, ["0"]);
 
-    let bar = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(bar, listener.cancellation()),
+        common::in_time(|| {
+            let bar = listener
+                .prepare_event(&host, &session, "bar", json!({"bar":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(bar, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.rhythm_state(track).unwrap().current_bank, 0);

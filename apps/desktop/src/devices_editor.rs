@@ -61,6 +61,7 @@ mod physical;
 ))]
 mod plugins;
 mod racks;
+mod range_bar;
 pub(crate) use racks::take_drum_audition;
 #[cfg(test)]
 #[path = "devices_editor/replacement_tests.rs"]

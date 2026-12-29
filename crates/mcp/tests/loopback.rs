@@ -36,11 +36,14 @@ mod midi_profiles;
 mod mosaic_import;
 #[path = "loopback/mosaic_profile.rs"]
 mod mosaic_profile;
+#[path = "loopback/owner_edits.rs"]
+mod owner_edits;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// The server ends an unanswered owner review after 90 seconds. Wait for that answer.
+/// The server answers every tool call: at once, after 3 seconds without an owner, or after 90
+/// seconds without a decision on a review. Wait for that answer.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(100);
 
 #[derive(Clone, Copy)]
@@ -98,7 +101,7 @@ impl Client {
         if let Some(stamp) = stamp {
             params["_meta"] = json!({"ndms.dev/expectedStamp": stamp});
         }
-        self.request("tools/call", params)
+        self.request_within(REVIEW_TIMEOUT, "tools/call", params)
     }
 }
 
@@ -126,10 +129,11 @@ fn owner_at<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    // An edit that arrives before the owner's first tick has no project to apply to.
+    server.poll(session);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_transport(
                 session,
                 TransportView {
@@ -857,8 +861,7 @@ fn user_tool_requires_explicit_publication_and_owner_dispatch() {
 
     thread::scope(|scope| {
         let handle = scope.spawn(move || client.tool("user_example", json!({}), None));
-        let deadline = Instant::now() + TIMEOUT;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             server.poll_with_user_tools(
                 &mut session,
                 TransportView::default(),
@@ -907,11 +910,11 @@ fn user_tool_updates_keep_only_explicitly_retained_calls() {
         cancelled: bool,
     ) {
         let client = Client(server.local_addr());
+        server.poll(session);
         thread::scope(|scope| {
             let handle = scope.spawn(move || client.tool("user_a", json!({}), None));
-            let deadline = Instant::now() + TIMEOUT;
             let mut invocation = None;
-            while invocation.is_none() && !handle.is_finished() && Instant::now() < deadline {
+            while invocation.is_none() && !handle.is_finished() {
                 server.poll_with_user_tools(session, TransportView::default(), |_, request| {
                     invocation = Some(request)
                 });
@@ -1371,8 +1374,7 @@ fn playback_controls_require_owner_opt_in_and_drive_transport() {
                 false
             );
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
             let view = |transport: &Transport| TransportView {
                 position_beats: transport.position_beats(),
                 playing: transport.state() != ndms_transport::PlaybackState::Stopped,
@@ -2769,6 +2771,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let request = scope.spawn(|| {
             let launch = json!({"trackId":track,"scene":0});
@@ -2846,8 +2849,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
             ));
             assert_eq!(installed, json!([{"id":"synthetic","status":"skipped"}]));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !request.is_finished() && Instant::now() < deadline {
+        while !request.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -2991,6 +2993,7 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
     ]);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let call = |name, args| result(&client.tool(name, args, None));
@@ -3001,8 +3004,7 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
             call("stop_scene", json!({"scene":0}));
             call("stop_all_session", json!({}));
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
+        while !worker.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4071,8 +4073,7 @@ fn sample_roots_persist_without_reopening_metadata_grants() {
             recent(&detected).clone()
         });
         let mut approvals = 0;
-        let limit = Instant::now() + TIMEOUT;
-        while !call.is_finished() && Instant::now() < limit {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4305,8 +4306,7 @@ fn sample_token_requests_refuse_unpublished_sources_and_revoked_commits() {
     let track = thread::scope(|scope| {
         let call = scope
             .spawn(|| result(&client.tool("add_sampler_track", json!({"path":reference}), None)));
-        let limit = Instant::now() + TIMEOUT;
-        while !call.is_finished() && Instant::now() < limit {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -4605,8 +4605,7 @@ fn cancelling_session_launches_preserves_playing_slot_and_clock() {
                 true
             );
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView {

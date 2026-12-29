@@ -38,10 +38,40 @@ pub struct StepClock {
     config: OutputConfig,
     counters: Arc<Counters>,
     buffer: Vec<f32>,
+    host_time: u64,
+    block_ticks: u64,
+}
+
+/// Host clock ticks in one block, whatever the platform's time base.
+fn block_ticks(frames: u32, rate: u32) -> u64 {
+    // The interval is rounded to whole frames, so measure many blocks at once.
+    const BLOCKS: u32 = 1 << 20;
+    let target = i64::from(frames) * i64::from(BLOCKS);
+    let reaches =
+        |ticks| midi_host_delta_frames(0, ticks, rate).is_ok_and(|elapsed| elapsed >= target);
+    let (mut low, mut high) = (0, u64::MAX >> 16);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if reaches(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low / u64::from(BLOCKS)
 }
 
 impl StepClock {
+    /// The host time of the next block. It moves with the transport and not with real time.
+    pub fn host_time(&self) -> u64 {
+        self.host_time
+    }
+
     pub fn step(&mut self) {
+        self.counters
+            .callback_host_time
+            .store(self.host_time, Relaxed);
+        self.host_time += self.block_ticks;
         write_output(
             &mut self.endpoint,
             &mut self.buffer,
@@ -69,6 +99,8 @@ impl Output {
             buffer: vec![0.0; frames as usize * usize::from(config.channels)],
             config: config.clone(),
             counters: counters.clone(),
+            host_time: midi_host_time(),
+            block_ticks: block_ticks(frames, config.sample_rate),
         };
         let output = Self {
             #[cfg(target_os = "macos")]

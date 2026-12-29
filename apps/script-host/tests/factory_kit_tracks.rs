@@ -10,6 +10,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -258,11 +259,14 @@ fn published_tools_and_listeners_do_not_offer_factory_kit_changes() {
     assert_eq!(result.result, Value::Bool(true));
 
     let mut listener = host.start_listeners(&session, &review, &inspected).unwrap();
-    let event = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(event, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let event = listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(event, listener.cancellation())
+    })
+    .unwrap();
     let observed = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(observed.log, ["true"]);
     assert_eq!(session.stamp(), stamp);

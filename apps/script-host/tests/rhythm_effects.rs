@@ -9,6 +9,7 @@
     )
 ))]
 
+mod common;
 mod refused;
 
 use refused::refused;
@@ -322,12 +323,14 @@ fn listener_cannot_edit_rhythm_controls_even_when_it_catches_the_error() {
     let listener = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let beat = listener
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
     assert!(matches!(
-        host.execute(beat, listener.cancellation()),
+        common::in_time(|| {
+            let beat = listener
+                .prepare_event(&host, &session, "beat", json!({"beat":1}))
+                .unwrap()
+                .unwrap();
+            host.execute(beat, listener.cancellation())
+        }),
         Err(ScriptError::Rejected(_))
     ));
     assert_eq!(
