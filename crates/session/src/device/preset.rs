@@ -41,7 +41,7 @@ pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
 
 const TAG: &str = "preset";
 /// An External MIDI instrument has no controls. Its preset only places the device.
-const EXTERNAL_MIDI: i32 = 19;
+pub const EXTERNAL_MIDI: i32 = 19;
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");
 const VIEW_FLAGS: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::NO_PRESET;
 
@@ -653,6 +653,11 @@ impl PresetPatch {
             Some(sample) => Some(GrainInput::Embedded(sample, self.grain_source)),
             None => self.grain_source.map(GrainInput::Factory),
         }
+    }
+
+    /// A device of this kind can take the preset.
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
     }
 
     fn validate(&self) -> Result<(), SessionError> {

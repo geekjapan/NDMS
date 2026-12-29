@@ -218,7 +218,7 @@ impl Receipt {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), SessionError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), SessionError> {
     if name
         .strip_prefix("Sample ")
         .filter(|ordinal| ordinal.bytes().all(|byte| byte.is_ascii_digit()))

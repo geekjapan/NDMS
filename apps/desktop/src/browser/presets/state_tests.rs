@@ -70,6 +70,27 @@ fn first(session: &ProjectSession, kind: DeviceKind) -> Device<'_> {
         .expect("the Browser offers this device")
 }
 
+/// Save the captured device and reopen the settings. A preset with the same name asks first
+/// and is then replaced, because Nota keeps one file for each name (PresetService.cs:261-270).
+pub(super) fn save_capture(
+    panel: &mut PresetState,
+    session: &mut ProjectSession,
+    path: &Path,
+) -> Result<Preset, String> {
+    let mut settings = Preferences::load(path)?;
+    let count = settings.presets.len();
+    let result = panel.pump(session, &mut settings.presets)?;
+    if let Some(PresetDialog::ConfirmReplace { identity, preset }) = panel.dialog.take() {
+        assert_eq!((result, settings.presets.len()), ((false, false), count));
+        StorageAction::Replace { identity, preset }.move_preset(&mut settings, path)?;
+        assert_eq!(Preferences::load(path)?.presets.len(), count);
+    } else {
+        assert_eq!(result, (false, true));
+        settings.save(path)?;
+    }
+    Ok(Preferences::load(path)?.presets.pop().unwrap())
+}
+
 /// Save through the panel, reopen the settings and return the file beside them.
 fn save(session: &mut ProjectSession, kind: DeviceKind, path: &Path) -> (Preset, Value) {
     let device = first(session, kind);
@@ -82,13 +103,7 @@ fn save(session: &mut ProjectSession, kind: DeviceKind, path: &Path) -> (Preset,
         }),
         ..Default::default()
     };
-    let mut settings = Preferences::load(path).unwrap();
-    assert_eq!(
-        panel.pump(session, &mut settings.presets),
-        Ok((false, true))
-    );
-    settings.save(path).unwrap();
-    let saved = Preferences::load(path).unwrap().presets.pop().unwrap();
+    let saved = save_capture(&mut panel, session, path).unwrap();
     let (directory, name, _) = saved.checked_preset_file(path, false).unwrap();
     assert!(name.ends_with(".notapreset"), "{name}");
     let file = std::fs::read(directory.path().join(name)).unwrap();
@@ -119,7 +134,7 @@ fn settings() -> (tempfile::TempDir, std::path::PathBuf) {
 fn import(file: &Value, root: &Path) -> Result<Preset, String> {
     let path = root.join("From Nota.notapreset");
     std::fs::write(&path, serde_json::to_vec_pretty(file).unwrap()).unwrap();
-    Preset::import(&path)
+    Preset::import(&path, &[]).map(|imported| imported.preset)
 }
 
 fn assert_common(file: &Value, kind: &str, builtin: i32, device: &str) {
@@ -274,8 +289,11 @@ fn mosaic_saves_its_program_with_samples_that_nota_can_open() {
         assert_eq!(loaded(&session).as_ref(), Some(&expected));
     }
     std::fs::remove_file(&sample).unwrap();
-    let error = import(&file, temp.path()).err().unwrap();
-    assert!(error.contains("sample"), "{error}");
+    // LoadMosaicProgram (PresetService.cs:712-730) keeps a program whose samples are missing.
+    let bare = import(&file, temp.path()).unwrap();
+    let bare = &bare.mosaic.as_ref().unwrap().0;
+    assert!(bare.samples.is_empty() && !bare.is_complete());
+    assert!(bare.program.contains(&format!("file {reference}")));
 }
 
 #[test]
@@ -316,12 +334,14 @@ fn custom_devices_save_their_script_and_stay_off_until_approved() {
             other.undo(other.stamp()).unwrap();
             assert_eq!(*other.document().manifest(), before);
         }
-        // Nota writes no script for a Custom audio effect (PresetService.cs:88-103).
+        // Nota writes no script for a Custom audio effect (PresetService.cs:88-103). Its file
+        // places a device that waits for a script (917-938).
         let mut bare = file.clone();
         bare["StateBase64"] = json!("");
         bare.as_object_mut().unwrap().remove("CustomScripts");
-        let error = import(&bare, temp.path()).err().unwrap();
-        assert!(error.contains("script"), "{error}");
+        let waiting = import(&bare, temp.path()).unwrap();
+        let waiting = &waiting.custom.as_ref().unwrap().0;
+        assert!(waiting.state.is_empty() && waiting.scripts.is_empty() && !waiting.is_complete());
     }
 }
 
@@ -374,8 +394,15 @@ fn importing_a_file_stores_one_preset_and_a_damaged_file_changes_nothing() {
     for case in [
         json!([]),
         damaged("Type", json!("plugin-effect")),
-        damaged("BuiltinKind", json!(5)),
         damaged("BuiltinKind", json!(9000)),
+    ] {
+        write(&case);
+        assert!(browser.import_preset(&picked).is_err(), "{case}");
+        assert_eq!(browser.preferences.presets.len(), 1);
+    }
+    // Nota loads each of these (PresetService.cs:397-420, 473, 747 and PresetModel.cs:17-104).
+    for case in [
+        damaged("BuiltinKind", json!(5)),
         damaged("NamedParams", json!(null)),
         damaged("NamedParams", json!({"No such control": 1})),
         damaged("DisplayName", json!("../outside")),
@@ -383,8 +410,16 @@ fn importing_a_file_stores_one_preset_and_a_damaged_file_changes_nothing() {
         damaged("SamplerSource", json!({"Name": "Sample 1"})),
     ] {
         write(&case);
-        assert!(browser.import_preset(&picked).is_err(), "{case}");
-        assert_eq!(browser.preferences.presets.len(), 1);
+        let mut browser = super::super::BrowserState::default();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("other");
+        browser.configure(Some(root.clone()));
+        browser.import_preset(&picked).unwrap();
+        // Neither the import nor its name reaches another folder.
+        let folders: Vec<_> = std::fs::read_dir(temp.path()).unwrap().collect();
+        assert_eq!((folders.len(), browser.preferences.presets.len()), (1, 1));
+        let stored = std::fs::read_dir(root.join("browser/presets")).unwrap();
+        assert_eq!(stored.count(), 1, "{case}");
     }
     // Nota drops control characters and cuts long labels when it loads band text.
     write(&damaged(

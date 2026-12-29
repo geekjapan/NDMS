@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The reading rules of Nota's preset files, one by one. Each expected value comes from
+// PresetModel.cs, PresetService.cs or SamplerPresetSource.cs at ea4778c2, worked out by hand.
+
+use ndms_effects::EqAnnotations;
+use ndms_instruments::{aurora_authoring::PresetTable, map_mosaic_files};
+use ndms_media::Audio;
+use ndms_midi_effects::MidiEffectKind;
+use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+use serde_json::json;
+
+use super::*;
+
+#[path = "../../../../../crates/mcp/tests/support/synthetic_sf2.rs"]
+mod synthetic_sf2;
+
+/// A folder for the preset file and its samples.
+struct Folder {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+}
+
+type Read = Result<(Preset, String), String>;
+
+impl Folder {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        Self { _temp: temp, root }
+    }
+
+    fn bytes(&self, file: &[u8]) -> Read {
+        let path = self.root.join("File stem.notapreset");
+        std::fs::write(&path, file).unwrap();
+        let library = self.root.join("Samples");
+        let imported = Preset::import(&path, &[library])?;
+        let notice = imported.notice();
+        Ok((imported.preset, notice))
+    }
+
+    fn read(&self, file: &Value) -> Read {
+        self.bytes(file.to_string().as_bytes())
+    }
+
+    /// Read a file that NDMS takes as it is.
+    fn whole(&self, file: &Value) -> Preset {
+        let (preset, notice) = self.read(file).unwrap();
+        assert_eq!(notice, format!("Imported preset “{}”.", preset.name));
+        preset
+    }
+
+    /// Read a file that NDMS takes only in part. The notice names the cause.
+    fn part(&self, file: &Value, cause: &str) -> Preset {
+        let (preset, notice) = self.read(file).unwrap();
+        assert!(notice.contains(cause), "{notice}");
+        preset
+    }
+
+    fn wav(&self, name: &str, level: f32) -> String {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, tone(level)).unwrap();
+        path.to_str().unwrap().into()
+    }
+}
+
+fn tone(level: f32) -> Vec<u8> {
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: (0..480).map(|i| [(i % 96) as f32 * level; 2]).collect(),
+    };
+    let mut wav = Vec::new();
+    audio.write_wav_to(&mut wav, 1).unwrap();
+    wav
+}
+
+fn base64(bytes: &[u8]) -> Value {
+    STANDARD.encode(bytes).into()
+}
+
+fn instrument(kind: i32) -> Value {
+    json!({"Type": "builtin-instrument", "BuiltinKind": kind})
+}
+
+fn effect(kind: i32) -> Value {
+    json!({"Type": "builtin-effect", "BuiltinKind": kind})
+}
+
+fn with(mut file: Value, members: Value) -> Value {
+    let members = members.as_object().unwrap().clone();
+    file.as_object_mut().unwrap().extend(members);
+    file
+}
+
+/// Place the preset like the browser does and return the project.
+fn place(preset: &Preset) -> ProjectSession {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let kind = preset.family.kind();
+    let mut target = PresetTarget::NewTrack;
+    if kind != DeviceKind::Instrument {
+        let track = Command::CreateInstrumentTrack { kind: 0 };
+        session.apply(session.stamp(), &[track]).unwrap();
+        target = PresetTarget::Append(session.track_id(0).unwrap());
+    }
+    let command = preset.device_command(target).unwrap_or_else(|| {
+        let patch = preset.load_patch().unwrap();
+        let tag = None;
+        Command::ApplyDevicePreset { target, patch, tag }
+    });
+    session.apply(session.stamp(), &[command]).unwrap();
+    session
+}
+
+fn named(preset: &Preset) -> BTreeMap<String, f32> {
+    preset.load_patch().unwrap().named_values().unwrap()
+}
+
+#[test]
+fn a_missing_or_null_member_has_the_default_of_its_property() {
+    // PresetModel.cs:17-104 and PresetService.cs:286-287.
+    let folder = Folder::new();
+    // BuiltinKind is -1, which is a Synth (478-481). The name comes from the file.
+    let bare = folder.whole(&json!({"Type": "builtin-instrument"}));
+    assert_eq!((bare.name(), bare.kind), ("File stem", 0));
+    let defaults = PresetPatch::from_file(DeviceKind::Instrument, 0, &BTreeMap::new(), &[]);
+    assert_eq!(bare.load_patch(), defaults);
+    for name in [json!(null), json!(""), json!("  ")] {
+        let file = json!({"Type": "builtin-instrument", "DisplayName": name});
+        assert_eq!(folder.whole(&file).name(), "File stem");
+    }
+    // Every member but the numbers accepts `null` as if it were missing.
+    let mut nulls = instrument(0);
+    for member in [
+        "DeviceName",
+        "Params",
+        "NamedParams",
+        "GrainSource",
+        "GrainSample",
+        "GrainRootNote",
+        "RackGrainSamples",
+        "MosaicSource",
+        "MosaicProgram",
+        "AuroraTables",
+        "BandText",
+        "SamplerSource",
+        "CustomScripts",
+        "CustomSamples",
+        "PluginId",
+        "StateBase64",
+    ] {
+        nulls[member] = Value::Null;
+    }
+    assert_eq!(folder.whole(&nulls).load_patch(), defaults);
+    // Nota never checks the version, and members that it does not know are kept or ignored.
+    let other = with(
+        nulls,
+        json!({"FormatVersion": 7, "Future": {"a": [1]}, "builtinKind": "x", "NdmsBypassed": 5}),
+    );
+    assert_eq!(folder.whole(&other).load_patch(), defaults);
+    // `Type` has no usable default (548-551).
+    for device in [
+        json!({}),
+        json!({"Type": null}),
+        json!({"Type": "Builtin-Effect"}),
+    ] {
+        assert!(folder.read(&device).is_err(), "{device}");
+    }
+}
+
+#[test]
+fn a_member_of_another_type_refuses_the_file() {
+    // System.Text.Json throws, and the library skips the file (PresetService.cs:283).
+    let folder = Folder::new();
+    for (member, value) in [
+        ("FormatVersion", json!("1")),
+        ("FormatVersion", json!(null)),
+        ("DisplayName", json!(5)),
+        ("Type", json!(5)),
+        ("BuiltinKind", json!("0")),
+        ("BuiltinKind", json!(0.5)),
+        ("BuiltinKind", json!(null)),
+        ("BuiltinKind", json!(4_294_967_296_u64)),
+        ("Params", json!({"0": 1})),
+        ("Params", json!(["1"])),
+        ("Params", json!([null])),
+        ("NamedParams", json!([1])),
+        ("NamedParams", json!({"Gain": "1"})),
+        ("NamedParams", json!({"Gain": null})),
+        ("GrainRootNote", json!(60.5)),
+        ("RackGrainSamples", json!({})),
+        ("RackGrainSamples", json!([{"Chain": "0"}])),
+        ("AuroraTables", json!([{"UseCustom": 1}])),
+        ("AuroraTables", json!([{"Frames": null}])),
+        ("BandText", json!([{"Band": "1"}])),
+        ("SamplerSource", json!({"Channels": 1.5})),
+        ("CustomScripts", json!({"a": 1})),
+        ("CustomSamples", json!([])),
+        ("PluginId", json!(1)),
+        ("StateBase64", json!([])),
+    ] {
+        let mut file = instrument(0);
+        file[member] = value;
+        assert!(folder.read(&file).is_err(), "{file}");
+    }
+    for file in [
+        "",
+        "null",
+        "[]",
+        "5",
+        "{",
+        "{\"Type\":\"builtin-instrument\",}",
+    ] {
+        assert!(folder.bytes(file.as_bytes()).is_err(), "{file}");
+    }
+}
+
+#[test]
+fn text_and_numbers_follow_the_reader_of_nota() {
+    let folder = Folder::new();
+    let text = r#"{"Type":"builtin-effect","BuiltinKind":3,"DisplayName":"Älter"}"#;
+    // File.ReadAllText (PresetService.cs:292) detects a byte order mark.
+    let wide = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
+        let units = text.encode_utf16().flat_map(unit);
+        mark.into_iter().chain(units).collect::<Vec<_>>()
+    };
+    for bytes in [
+        text.as_bytes().to_vec(),
+        [b"\xef\xbb\xbf", text.as_bytes()].concat(),
+        wide(u16::to_le_bytes, [0xff, 0xfe]),
+        wide(u16::to_be_bytes, [0xfe, 0xff]),
+    ] {
+        assert_eq!(folder.bytes(&bytes).unwrap().0.name(), "Älter");
+    }
+    // An invalid byte becomes a replacement character.
+    let latin = text.replace('Ä', "#").replace('#', "\u{1}").into_bytes();
+    let latin: Vec<_> = latin
+        .into_iter()
+        .map(|byte| if byte == 1 { 0xc4 } else { byte })
+        .collect();
+    assert_eq!(folder.bytes(&latin).unwrap().0.name(), "\u{fffd}lter");
+    // The last of two members with one name counts.
+    let twice = r#"{"Type":"builtin-effect","BuiltinKind":3,"BuiltinKind":2}"#;
+    assert_eq!(folder.bytes(twice.as_bytes()).unwrap().0.kind, 2);
+    // A number beyond a float is infinite, and the device setter clamps it.
+    let controls = ndms_effects::builtin_parameters(8).unwrap();
+    let (name, highest) = (controls[0].name, controls[0].maximum);
+    let file = with(effect(8), json!({"NamedParams": {name: 1e300}}));
+    assert_eq!(named(&folder.whole(&file))[name], highest);
+    // Control characters in a name would break the list. Nota has no rule for them.
+    let file = with(effect(3), json!({"DisplayName": " a\u{1}b\n"}));
+    assert_eq!(folder.whole(&file).name(), "a b");
+}
+
+#[test]
+fn base64_follows_convert_from_base64_string() {
+    // White space is skipped and unused bits are ignored. Padding is required.
+    let folder = Folder::new();
+    let fusion = |text: &str| with(effect(29), json!({"StateBase64": text}));
+    for (text, state) in [
+        ("YWJj", "abc"),
+        (" YW\r\n\tJj ", "abc"),
+        ("YWI=", "ab"),
+        ("YWJ=", "ab"),
+        // DecodeEffectState (947-952) returns null, and the device keeps its state.
+        ("YWI", ""),
+        ("YW-j", ""),
+        ("YWJjZ", ""),
+    ] {
+        let patch = folder.whole(&fusion(text)).load_patch().unwrap();
+        assert_eq!(patch.effect_state(), state.as_bytes(), "{text:?}");
+    }
+}
+
+#[test]
+fn every_device_number_reaches_its_device() {
+    let folder = Folder::new();
+    for kind in 0..=30 {
+        // A script is the only thing that a file cannot leave out without a notice.
+        let (preset, _) = folder.read(&effect(kind)).unwrap();
+        let session = place(&preset);
+        let device = &session.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(device["builtinKind"], kind);
+    }
+    for kind in 0..=7 {
+        let file = json!({"Type": "builtin-midi-effect", "BuiltinKind": kind});
+        let (preset, _) = folder.read(&file).unwrap();
+        let session = place(&preset);
+        let device = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+        assert_eq!(device["kind"], kind);
+    }
+    // 478-481: any other number is a Synth.
+    for kind in -2..=22 {
+        let (preset, _) = folder.read(&instrument(kind)).unwrap();
+        let session = place(&preset);
+        let device = &session.document().manifest()["tracks"][0]["instrument"];
+        let expected = if (1..=20).contains(&kind) { kind } else { 0 };
+        assert_eq!(device["kind"], expected, "{kind}");
+    }
+    for file in [
+        effect(-1),
+        effect(31),
+        json!({"Type": "builtin-midi-effect", "BuiltinKind": -1}),
+        json!({"Type": "builtin-midi-effect", "BuiltinKind": 8}),
+    ] {
+        assert!(folder.read(&file).is_err(), "{file}");
+    }
+}
+
+#[test]
+fn controls_are_read_by_name_and_leave_the_rest_as_nota_does() {
+    let folder = Folder::new();
+    // 397-420: names win. Positions set only the first controls of an old file.
+    let controls = ndms_effects::builtin_parameters(8).unwrap();
+    let old = folder.whole(&with(effect(8), json!({"Params": [controls[0].maximum]})));
+    assert_eq!(
+        named(&old),
+        [(controls[0].name.into(), controls[0].maximum)].into()
+    );
+    let mut session = place(&old);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let set = |index, value: f32| Command::SetDeviceParameter {
+        device,
+        index,
+        value: f64::from(value),
+    };
+    let edits = [set(0, controls[0].minimum), set(1, controls[1].maximum)];
+    session.apply(session.stamp(), &edits).unwrap();
+    let target = devices(&session, track)
+        .into_iter()
+        .find(|device| device.family == Family::Audio)
+        .unwrap();
+    let commands = target.commands(&old).unwrap();
+    session.apply(session.stamp(), &commands).unwrap();
+    let params = &session.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert_eq!(
+        [&params[0], &params[1]].map(|value| value.as_f64().unwrap() as f32),
+        [controls[0].maximum, controls[1].maximum]
+    );
+    // 846-852: a MIDI effect without names keeps its values.
+    for kind in 0..MidiEffectKind::ALL.len() {
+        let file = json!({"Type": "builtin-midi-effect", "BuiltinKind": kind});
+        assert!(named(&folder.whole(&file)).is_empty(), "{kind}");
+    }
+    // 816-821: the regions belong to the loaded samples.
+    let rhythm = named(&folder.whole(&instrument(12)));
+    assert!(rhythm.contains_key("bank") && !rhythm.contains_key("v0_start"));
+    let sampler = named(&folder.whole(&instrument(1)));
+    assert!(sampler.contains_key("fattack") && !sampler.contains_key("loopstart"));
+}
+
+#[test]
+fn eq_bands_take_the_first_label_of_their_number() {
+    // 783-791: bands count from 1, and a file without text clears it.
+    let folder = Folder::new();
+    for kind in [0, 13] {
+        let file = with(
+            effect(kind),
+            json!({"BandText": [
+                {"Band": 2, "Label": " Mud\t", "Note": null},
+                {"Band": 2, "Label": "Second"},
+                {"Band": 0, "Label": "None"},
+                {"Band": 9, "Label": "None"},
+                {"Label": "None"},
+            ]}),
+        );
+        let patch = folder.whole(&file).load_patch().unwrap();
+        let text = EqAnnotations::parse(Some(patch.effect_state())).unwrap();
+        let rows: Vec<_> = text.iter().collect();
+        assert_eq!(rows.iter().filter(|row| **row != ("", "")).count(), 1);
+        assert_eq!(rows[1], ("Mud", ""));
+        let patch = folder.whole(&effect(kind)).load_patch().unwrap();
+        assert!(patch.effect_state().is_empty());
+    }
+    // Other effects have no band text.
+    let file = with(effect(3), json!({"BandText": [{"Band": 1, "Label": "x"}]}));
+    assert!(folder.whole(&file).effect_state.is_none());
+}
+
+#[test]
+fn grain_reads_its_sample_file_before_its_factory_sample() {
+    // LoadGrainSample (563-577).
+    let folder = Folder::new();
+    let path = folder.wav("grain.wav", 0.01);
+    let grain = |members: Value| with(instrument(10), members);
+    let read = |file: &Value| folder.whole(file).load_patch().unwrap();
+    let both = read(&grain(json!({
+        "GrainSample": path, "GrainSource": "choir", "GrainRootNote": 48,
+    })));
+    let sample = both.grain_sample.unwrap();
+    assert_eq!((sample.root_note, &sample.wav[..]), (48, &tone(0.01)[..]));
+    // The root note is 60 without a value, and a note is 0 to 127.
+    for (root, note) in [(json!(null), 60), (json!(-1), 0), (json!(200), 127)] {
+        let file = grain(json!({"GrainSample": path, "GrainRootNote": root}));
+        assert_eq!(read(&file).grain_sample.unwrap().root_note, note);
+    }
+    let factory = GrainSource::SawEnsemble;
+    let id = serde_json::to_value(factory).unwrap();
+    let patch = read(&grain(json!({"GrainSource": id, "GrainSample": ""})));
+    assert_eq!(
+        (patch.grain_source, patch.grain_sample),
+        (Some(factory), None)
+    );
+    // A missing file does not fall back to the factory sample.
+    let missing = folder.root.join("gone.wav");
+    let file = grain(json!({"GrainSample": missing, "GrainSource": id}));
+    let patch = folder.part(&file, "gone.wav").load_patch().unwrap();
+    assert_eq!((patch.grain_source, patch.grain_sample), (None, None));
+    let file = grain(json!({"GrainSource": "no such sample"}));
+    let patch = folder.part(&file, "no such sample").load_patch().unwrap();
+    assert!(patch.grain_source.is_none() && patch.grain_sample.is_none());
+}
+
+#[test]
+fn sampler_reads_its_state_with_its_own_audio() {
+    // SamplerPresetSource.cs:29-70 and 105-131.
+    let folder = Folder::new();
+    let sampler = |members: Value| with(instrument(1), members);
+    let empty = place(&folder.whole(&instrument(1)));
+    let state = preset::SamplerPreset::capture(&empty, empty.track_id(0).unwrap());
+    let state = state.unwrap().state;
+    let pcm: Vec<u8> = [0.25_f32, -0.5, 0.75, 1.5]
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    let source = json!({
+        "Name": "Synthetic", "RootNote": 200, "SampleRate": 32000, "Channels": 2,
+        "PcmBase64": base64(&pcm),
+    });
+    let file = sampler(json!({"StateBase64": base64(&state), "SamplerSource": source}));
+    let preset = folder.whole(&file);
+    let PortableSource(audio) = preset.sampler.as_ref().unwrap().source.as_ref().unwrap();
+    // A project shows a neutral label in place of a file name.
+    assert_eq!((&*audio.name, audio.root_note), ("Sample 1", 127));
+    let (audio, channels) = Audio::read_wav_bytes_with_decoded_limit(&audio.wav, 1024).unwrap();
+    assert_eq!((audio.sample_rate, channels), (32_000, 2));
+    assert_eq!(audio.frames, [[0.25, -0.5], [0.75, 1.5]]);
+    place(&preset);
+    // Without a source the state is the preset.
+    let file = sampler(json!({"StateBase64": base64(&state)}));
+    assert!(folder.whole(&file).sampler.unwrap().source.is_none());
+    // Without a state, or with a damaged one, only the controls count.
+    let controls = json!({"NamedParams": {"fattack": 0.25}});
+    let loaded = |preset: &Preset| {
+        assert!(preset.sampler.is_none());
+        assert_eq!(named(preset)["fattack"], 0.25);
+    };
+    loaded(&folder.whole(&sampler(controls.clone())));
+    for state in [json!("@"), base64(&[1; 23])] {
+        let file = with(sampler(json!({"StateBase64": state})), controls.clone());
+        loaded(&folder.part(&file, "Sampler"));
+    }
+    // An invalid source leaves out the state too.
+    for (member, value) in [
+        ("Channels", json!(0)),
+        ("Channels", json!(65)),
+        ("SampleRate", json!(0)),
+        ("SampleRate", json!(768_001)),
+        ("PcmBase64", json!("")),
+        ("PcmBase64", json!(null)),
+        ("PcmBase64", json!("@")),
+        ("PcmBase64", base64(&pcm[..12])),
+    ] {
+        let mut source = source.clone();
+        source[member] = value;
+        let members = json!({"StateBase64": base64(&state), "SamplerSource": source});
+        let file = with(sampler(members), controls.clone());
+        loaded(&folder.part(&file, "Synthetic"));
+    }
+}
+
+#[test]
+fn aurora_reads_one_table_for_each_oscillator() {
+    // LoadAuroraTables (660-705).
+    let folder = Folder::new();
+    let data = |level: f32| {
+        let samples = (0..PresetTable::FRAME_BYTES / 4).map(|i| (i % 32) as f32 * level);
+        base64(&samples.flat_map(f32::to_le_bytes).collect::<Vec<_>>())
+    };
+    let table = |osc: i32, name: &str, data: Value| json!({"Osc": osc, "Name": name, "Origin": 1, "Frames": 1, "Data": data});
+    let aurora = |tables: Value| with(instrument(5), json!({"AuroraTables": tables}));
+    let read = |preset: Preset| preset.aurora.unwrap().0.tables();
+    // The first table of an oscillator counts. `UseCustom` is true without a value.
+    let file = aurora(json!([
+        table(1, "Second", data(0.02)),
+        table(1, "Later", data(0.01)),
+        table(7, "Nowhere", data(0.01)),
+    ]));
+    let [first, second] = read(folder.whole(&file));
+    assert!(first.is_none());
+    let second = second.unwrap();
+    assert_eq!(
+        (&*second.name, second.active, second.origin),
+        ("Second", true, 1)
+    );
+    assert_eq!(base64(&second.bytes), data(0.02));
+    for (origin, expected) in [(-5, 0), (9, 2)] {
+        let mut row = with(table(0, "A", data(0.01)), json!({"UseCustom": false}));
+        row["Origin"] = origin.into();
+        let [first, _] = read(folder.whole(&aurora(json!([row]))));
+        let first = first.unwrap();
+        assert_eq!((first.origin, first.active), (expected, false));
+    }
+    // A damaged table is left out. The other one still loads.
+    for (member, value) in [
+        ("Frames", json!(0)),
+        ("Frames", json!(2)),
+        ("Frames", json!(257)),
+        ("Data", json!("@")),
+        ("Data", json!("AAAA")),
+    ] {
+        let mut damaged = table(0, "Broken", data(0.01));
+        damaged[member] = value;
+        let file = aurora(json!([damaged, table(1, "Whole", data(0.01))]));
+        let [first, second] = read(folder.part(&file, "Broken"));
+        assert!(first.is_none() && second.is_some());
+    }
+    assert!(
+        read(folder.whole(&instrument(5)))
+            .iter()
+            .all(Option::is_none)
+    );
+}
+
+#[test]
+fn mosaic_reads_a_factory_source_a_program_or_neither() {
+    // LoadMosaicProgram (712-730).
+    let folder = Folder::new();
+    let mosaic = |members: Value| with(instrument(17), members);
+    let read = |preset: &Preset| preset.mosaic.as_ref().map(|mosaic| mosaic.0.clone());
+    let loud = folder.wav("Loud one.wav", 0.01);
+    folder.wav("Samples/Pack/kick.wav", 0.005);
+    let program = format!(
+        "mosaic 1\nname Test\nfile {}\nfile samples:Pack/kick.wav\nfile {}\nzone f=0\nzone f=1\nzone f=2\n",
+        loud.replace(' ', "%20"),
+        loud.replace(' ', "%20"),
+    );
+    let preset = folder.whole(&mosaic(json!({"MosaicProgram": program})));
+    let loaded = read(&preset).unwrap();
+    // MosaicPaths.cs:327-367. Two records of one file share its audio.
+    assert_eq!(loaded.samples, [tone(0.01), tone(0.005)]);
+    let slots = |program: &str| {
+        let mut slots = Vec::new();
+        map_mosaic_files(program, |file| {
+            slots.push(file.slot);
+            Ok::<_, ndms_instruments::InstrumentError>(None)
+        })
+        .unwrap();
+        slots
+    };
+    assert_eq!(slots(&loaded.program), [Some(0), Some(1), Some(0)]);
+    place(&preset);
+    // A source wins over a program, and the preset names it.
+    let factory = json!({"MosaicSource": "music-box", "MosaicProgram": program});
+    let preset = folder.whole(&with(
+        mosaic(factory.clone()),
+        json!({"DisplayName": "Mine"}),
+    ));
+    let loaded = read(&preset).unwrap();
+    assert!(
+        loaded.program.contains("\nname Mine\n"),
+        "{}",
+        loaded.program
+    );
+    assert!(loaded.samples.len() > 1 && loaded.is_complete());
+    let loaded = read(&folder.whole(&mosaic(factory))).unwrap();
+    assert!(loaded.program.contains("\nname Music%20Box\n"));
+    let unknown = mosaic(json!({"MosaicSource": "harp", "MosaicProgram": program}));
+    assert!(read(&folder.part(&unknown, "harp")).is_none());
+    // A program of Nota's own renders names them by `data:`.
+    let render = "mosaic 1\nfile data:mosaic-sources/music-box/music-box_c4_mf_rr1.wav\nzone f=0\n";
+    let loaded = read(&folder.whole(&mosaic(json!({"MosaicProgram": render})))).unwrap();
+    assert_eq!((loaded.samples.len(), loaded.is_complete()), (1, true));
+    // Without either, or with a text that is not a program, the device keeps its own.
+    assert!(read(&folder.whole(&instrument(17))).is_none());
+    let damaged = mosaic(json!({"MosaicProgram": "not a program"}));
+    assert!(read(&folder.part(&damaged, "Mosaic program")).is_none());
+}
+
+#[test]
+fn mosaic_keeps_the_zones_of_samples_that_are_missing() {
+    let folder = Folder::new();
+    for (reference, kept, name) in [
+        ("samples:Pack/gone.wav", "samples:Pack/gone.wav", "gone.wav"),
+        (
+            "/no/such/folder/a%20b.wav",
+            "/no/such/folder/a%20b.wav",
+            "a b.wav",
+        ),
+        (
+            "data:mosaic-sources/harp/x.wav",
+            "data:mosaic-sources/harp/x.wav",
+            "x.wav",
+        ),
+        // NDMS can prepare a project only if each reference names one place.
+        ("relative/b.wav", "samples:b.wav", "b.wav"),
+        ("samples:../../c.wav", "samples:c.wav", "c.wav"),
+        ("bundleSample:3", "samples:bundleSample-3", "bundleSample"),
+    ] {
+        let program = format!("mosaic 1\nfile {reference}\nzone f=0 klo=0 khi=127\n");
+        let file = with(instrument(17), json!({"MosaicProgram": program}));
+        let preset = folder.part(&file, name);
+        let mosaic = preset.mosaic.as_ref().unwrap().0.clone();
+        assert!(mosaic.samples.is_empty() && !mosaic.is_complete());
+        assert_eq!(mosaic.program, program.replace(reference, kept));
+        let session = place(&preset);
+        ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        assert!(
+            preset.mcp_complete().is_none(),
+            "scripts get whole presets only"
+        );
+    }
+}
+
+#[test]
+fn mosaic_finds_a_moved_sound_font_by_its_name() {
+    // SoundFontRelink.cs:22-33 looks through the browser's sample folders.
+    let folder = Folder::new();
+    let font = folder.root.join("Samples/Fonts/Deep/Pulse.SF2");
+    std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+    std::fs::write(&font, synthetic_sf2::synthetic_sf2()).unwrap();
+    let program = |path: &str| {
+        let program = format!("mosaic 1\nfile {path} sf2=0 pre=0 post=0\nzone f=0 klo=0 khi=127\n");
+        with(instrument(17), json!({"MosaicProgram": program}))
+    };
+    let direct = folder.whole(&program(font.to_str().unwrap()));
+    let moved = folder.whole(&program("/old/computer/pulse.sf2"));
+    let [direct, moved] = [direct, moved].map(|preset| preset.mosaic.unwrap().0);
+    assert_eq!(direct, moved);
+    assert_eq!((direct.samples.len(), direct.is_complete()), (1, true));
+    let preset = folder.part(&program("/old/computer/other.sf2"), "other.sf2");
+    let kept = &preset.mosaic.as_ref().unwrap().0.program;
+    assert!(kept.contains("file /old/computer/other.sf2 sf2=0 pre=0 post=0\n"));
+    place(&preset);
+}
+
+fn grain_rack() -> RackState {
+    let mut state = RackState::empty(RackKind::Instrument);
+    let grain = || Chain {
+        instrument: Child {
+            kind: 10,
+            ..Child::default()
+        },
+        ..Chain::default()
+    };
+    state.chains = vec![grain(), Chain::default(), grain()];
+    state
+}
+
+#[test]
+fn racks_read_their_state_and_each_grain_sample() {
+    // 498-509 and 602-622.
+    let folder = Folder::new();
+    let paths = [folder.wav("a.wav", 0.01), folder.wav("b.wav", 0.005)];
+    let state = base64(&grain_rack().encode().unwrap());
+    let rack = |rows: Value| {
+        let members = json!({"StateBase64": state, "RackGrainSamples": rows});
+        with(instrument(3), members)
+    };
+    let read = |preset: &Preset| preset.rack.as_ref().unwrap().0.clone();
+    let row = |chain: i32, path: &str| json!({"Chain": chain, "Sample": path});
+    let file = rack(json!([
+        row(0, &paths[0]),
+        with(
+            row(2, &paths[1]),
+            json!({"RootNote": 300, "DeviceIndex": -1})
+        ),
+    ]));
+    let preset = folder.whole(&file);
+    let loaded = read(&preset);
+    assert_eq!(loaded.samples, [tone(0.01), tone(0.005)]);
+    let rows: Vec<_> = loaded
+        .grain_samples
+        .iter()
+        .map(|row| (row.device_index, row.chain, row.sample, row.root_note))
+        .collect();
+    assert_eq!(rows, [(-1, 0, 0, 60), (-1, 2, 1, 127)]);
+    place(&preset);
+    // The last row of a chain wins, and its old audio does not stay behind.
+    let file = rack(json!([row(0, &paths[0]), row(0, &paths[1])]));
+    let loaded = read(&folder.whole(&file));
+    assert_eq!((loaded.samples.len(), loaded.grain_samples.len()), (1, 1));
+    assert_eq!(loaded.samples[0], tone(0.005));
+    // A missing file or a chain without a Grain is skipped. The others still load.
+    for (chain, path, cause) in [
+        (0, "/no/such/gone.wav", "gone.wav"),
+        (1, paths[0].as_str(), "a.wav"),
+        (9, paths[0].as_str(), "a.wav"),
+        (-1, paths[0].as_str(), "a.wav"),
+    ] {
+        let file = rack(json!([row(chain, path), row(2, &paths[1])]));
+        let preset = folder.part(&file, cause);
+        let loaded = read(&preset);
+        assert_eq!((loaded.samples.len(), loaded.grain_samples.len()), (1, 1));
+        place(&preset);
+    }
+}
+
+#[test]
+fn racks_without_a_readable_state_take_their_macros() {
+    let folder = Folder::new();
+    for (file, kind, name) in [
+        (instrument(3), RackKind::Instrument, "macro1"),
+        (instrument(4), RackKind::Drum, "macro1"),
+        (effect(5), RackKind::Audio, "Macro 1"),
+        (
+            json!({"Type": "builtin-midi-effect", "BuiltinKind": 6}),
+            RackKind::Midi,
+            "Macro 1",
+        ),
+    ] {
+        let file = with(file, json!({"NamedParams": {name: 0.25}}));
+        let damaged = [
+            (json!("@"), "damaged"),
+            (base64(b"other"), "rack's contents"),
+        ];
+        let presets = damaged.map(|(state, cause)| {
+            let file = with(file.clone(), json!({"StateBase64": state}));
+            folder.part(&file, cause)
+        });
+        for preset in [folder.whole(&file)].iter().chain(&presets) {
+            let session = place(preset);
+            let track = session.track_id(0).unwrap();
+            let rack = preset::capture_rack(&session, track, preset.family.kind(), 0).unwrap();
+            let state = RackState::decode(kind, &rack.state).unwrap();
+            // Only a new MIDI rack starts with a chain (MidiRack.cpp:36-40, EngineRack.cpp:68-91).
+            let chains = usize::from(kind == RackKind::Midi);
+            assert_eq!((state.macro_values[0], state.chains.len()), (0.25, chains));
+        }
+    }
+}
+
+#[test]
+fn rack_programs_and_scripts_travel_or_stay_missing() {
+    let folder = Folder::new();
+    folder.wav("Samples/Pack/kick.wav", 0.005);
+    let program =
+        "mosaic 1\nfile samples:Pack/kick.wav\nzone f=0\nfile samples:gone.wav\nzone f=1\n";
+    let source = "export default device({params:{gain:percent(50)},process(l,r){return [l,r];}});";
+    let author = custom(DeviceKind::Audio, source);
+    let mut state = RackState::empty(RackKind::Instrument);
+    let mosaic = ndms_instruments::with_mosaic_program(None, program).unwrap();
+    state.chains = vec![Chain {
+        instrument: Child {
+            kind: 17,
+            payload: Payload::Bytes(mosaic),
+            ..Child::default()
+        },
+        effects: vec![Child {
+            kind: 28,
+            payload: Payload::Bytes(author.state.clone()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    }];
+    let state = base64(&state.encode().unwrap());
+    let file = with(
+        instrument(3),
+        json!({"StateBase64": state, "NdmsBypassed": true}),
+    );
+    let waiting = folder.part(&file, "gone.wav");
+    let file = with(file, json!({"CustomScripts": author.scripts}));
+    let whole = folder.part(&file, "gone.wav");
+    for (preset, scripts) in [(&waiting, 0), (&whole, 1)] {
+        let rack = &preset.rack.as_ref().unwrap().0;
+        assert_eq!(rack.samples, [tone(0.005)]);
+        assert!(rack.bypassed && preset.mcp_complete().is_none());
+        let session = place(preset);
+        let devices = &session.document().manifest()["scripting"]["devices"];
+        assert_eq!(devices.as_array().map_or(0, Vec::len), scripts);
+    }
+}
+
+fn custom(kind: DeviceKind, source: &str) -> CustomPreset {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    if kind != DeviceKind::Instrument {
+        let track = Command::CreateInstrumentTrack { kind: 0 };
+        session.apply(session.stamp(), &[track]).unwrap();
+    }
+    let insert = Command::InsertCustomDevice {
+        track: session.track_id(0),
+        kind,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    session.apply(session.stamp(), &[insert]).unwrap();
+    CustomPreset::capture(&session, session.track_id(0).unwrap(), kind, 0).unwrap()
+}
+
+#[test]
+fn custom_devices_wait_for_what_the_file_leaves_out() {
+    // 28-110 write no state for an audio effect. 144-158, 397-420 and 917-938 read the rest.
+    let folder = Folder::new();
+    let synth = "export default device({kind:'instrument',params:{level:percent(50)},voice:{process(){return [level,level];}}});";
+    let midi = "export default device({kind:'midi',params:{up:percent(50)},onNote(n){send(n);}});";
+    let audio = "export default device({params:{gain:percent(50)},process(l,r){return [l,r];}});";
+    for (kind, source, file) in [
+        (DeviceKind::Audio, audio, effect(28)),
+        (
+            DeviceKind::Midi,
+            midi,
+            json!({"Type": "builtin-midi-effect", "BuiltinKind": 7}),
+        ),
+        (DeviceKind::Instrument, synth, instrument(20)),
+    ] {
+        let author = custom(kind, source);
+        let row = |session: &ProjectSession| {
+            let track = &session.document().manifest()["tracks"][0];
+            let row = match kind {
+                DeviceKind::Audio => &track["devices"][0],
+                DeviceKind::Midi => &track["midiEffects"][0],
+                DeviceKind::Instrument => &track["instrument"],
+            };
+            row.clone()
+        };
+        let read = |preset: &Preset| preset.custom.as_ref().unwrap().0.clone();
+        let controls = with(file.clone(), json!({"NamedParams": {"Gain": 2.0}}));
+        let bare = folder.part(&controls, "no script");
+        assert!(read(&bare).state.is_empty() && read(&bare).scripts.is_empty());
+        assert!(row(&place(&bare))["state"].is_null());
+        for state in [json!("@"), base64(b"damaged")] {
+            let file = with(file.clone(), json!({"StateBase64": state}));
+            let preset = folder.part(&file, "damaged");
+            assert!(read(&preset).state.is_empty());
+            place(&preset);
+        }
+        // A script that is missing, null, or not the one of the state leaves the device off.
+        let digest = author.scripts.keys().next().unwrap();
+        let state = with(file, json!({"StateBase64": base64(&author.state)}));
+        for scripts in [json!(null), json!({digest: null}), json!({digest: "other"})] {
+            let file = with(state.clone(), json!({"CustomScripts": scripts}));
+            let preset = folder.part(&file, "no script");
+            assert_eq!(read(&preset).state, author.state);
+            let session = place(&preset);
+            assert!(row(&session)["state"].is_string());
+            let sources = &session.document().manifest()["scripting"]["devices"];
+            assert_eq!(sources.as_array().map_or(0, Vec::len), 0);
+            assert!(preset.mcp_complete().is_none());
+        }
+        // Damaged samples stay missing (926-930).
+        let whole = with(
+            state,
+            json!({
+                "CustomScripts": author.scripts,
+                "CustomSamples": {"a": "@", "b": null, "c": "AAAA"},
+            }),
+        );
+        let preset = folder.whole(&whole);
+        assert_eq!(read(&preset).scripts, author.scripts);
+        assert_eq!(read(&preset).samples.keys().collect::<Vec<_>>(), ["c"]);
+        place(&preset);
+    }
+}
+
+#[test]
+fn plug_in_presets_name_their_plug_in() {
+    // 532-551 and 940-945.
+    use ndms_plugins::PluginId;
+    let folder = Folder::new();
+    let id = "vst2:4e444732";
+    for (device, stage) in [
+        ("plugin-effect", DeviceKind::Audio),
+        ("plugin-instrument", DeviceKind::Instrument),
+    ] {
+        let file = json!({"Type": device, "PluginId": id, "DeviceName": "Gain"});
+        let state = with(file.clone(), json!({"StateBase64": "AAf/"}));
+        let preset = folder.whole(&state);
+        assert_eq!(preset.family.kind(), stage);
+        assert_eq!(preset.plugin_state().unwrap().as_bytes(), [0, 7, 255]);
+        assert_eq!(preset.device_label(), "Gain");
+        // A state that is missing or damaged leaves the plug-in's own settings.
+        let damaged = with(file.clone(), json!({"StateBase64": "@"}));
+        for preset in [folder.whole(&file), folder.part(&damaged, "damaged")] {
+            assert!(preset.plugin_state().is_none());
+            let text = serde_json::to_string(&preset).unwrap();
+            let stored: Preset = serde_json::from_str(&text).unwrap();
+            assert_eq!(stored.plugin.unwrap().id, id.parse::<PluginId>().unwrap());
+        }
+    }
+    for id in [json!(""), json!("vst9:1"), json!(null)] {
+        let file = json!({"Type": "plugin-effect", "PluginId": id});
+        assert!(folder.read(&file).is_err());
+    }
+}

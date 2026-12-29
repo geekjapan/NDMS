@@ -27,6 +27,12 @@ pub struct SamplerSource {
 }
 
 impl SamplerSource {
+    /// The name that a project shows for a sample from elsewhere. File names stay out of it.
+    pub fn display_label(name: &str) -> String {
+        let shown = crate::prepared_sample::validate_name(name).is_ok();
+        if shown { name } else { "Sample 1" }.into()
+    }
+
     fn capture(
         session: &ProjectSession,
         track: TrackId,

@@ -512,6 +512,7 @@ impl BrowserState {
         self.preferences
             .presets
             .iter()
+            .filter(|preset| ndms_session::preset::valid_preset_name(preset.name()))
             .filter_map(|preset| Some((preset.name(), preset.palette_patch()?)))
     }
 
@@ -3025,9 +3026,15 @@ impl BrowserState {
             .settings_path()
             .filter(|_| self.mcp_preset_store_available())
             .ok_or("Saved preset storage is unavailable.")?;
-        let preset = presets::Preset::import(file)?;
-        let notice = format!("Imported preset “{}”.", preset.name());
-        self.preferences.presets.push(preset);
+        let mut folders: Vec<_> = self
+            .samples_location()
+            .map(Into::into)
+            .into_iter()
+            .collect();
+        folders.extend(self.preferences.roots.iter().cloned());
+        let imported = presets::Preset::import(file, &folders)?;
+        let notice = imported.notice();
+        self.preferences.presets.push(imported.preset);
         if let Err(error) = self.preferences.save(&settings) {
             self.preferences.presets.pop();
             return Err(error);

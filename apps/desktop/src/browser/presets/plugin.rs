@@ -8,8 +8,9 @@ use ndms_plugins::{PluginId, PluginState};
 #[serde(try_from = "PluginFile", into = "PluginFile")]
 pub(super) struct PortablePlugin {
     pub(super) name: String,
-    state: Arc<PluginState>,
-    pub(super) bytes: Arc<[u8]>,
+    pub(super) id: PluginId,
+    /// Without a state the plug-in starts with its own settings.
+    state: Option<(Arc<PluginState>, Arc<[u8]>)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -17,18 +18,26 @@ pub(super) struct PortablePlugin {
 struct PluginFile {
     id: PluginId,
     name: String,
-    state_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_base64: Option<String>,
 }
 
 impl TryFrom<PluginFile> for PortablePlugin {
     type Error = &'static str;
 
     fn try_from(file: PluginFile) -> Result<Self, Self::Error> {
-        if file.state_base64.len() > (32 * 1024usize).div_ceil(3) * 4 {
+        let Some(state) = file.state_base64 else {
+            return Ok(Self {
+                name: file.name,
+                id: file.id,
+                state: None,
+            });
+        };
+        if state.len() > (32 * 1024usize).div_ceil(3) * 4 {
             return Err("Plug-in preset exceeds the state size limit");
         }
         let bytes = STANDARD
-            .decode(file.state_base64)
+            .decode(state)
             .map_err(|_| "Invalid plug-in preset data")?;
         let state =
             PluginState::from_bytes(file.id, bytes).map_err(|_| "Invalid plug-in preset state")?;
@@ -38,11 +47,27 @@ impl TryFrom<PluginFile> for PortablePlugin {
 
 impl PortablePlugin {
     fn new(name: String, state: PluginState) -> Self {
+        let bytes = state.as_bytes().into();
         Self {
             name,
-            bytes: state.as_bytes().into(),
-            state: Arc::new(state),
+            id: state.plugin_id(),
+            state: Some((Arc::new(state), bytes)),
         }
+    }
+
+    /// A plug-in from a preset file. An empty state leaves the plug-in's own settings.
+    pub(super) fn imported(name: String, id: PluginId, state: Vec<u8>) -> Result<Self, String> {
+        if state.is_empty() {
+            let state = None;
+            return Ok(Self { name, id, state });
+        }
+        PluginState::from_bytes(id, state)
+            .map(|state| Self::new(name, state))
+            .map_err(|_| "The plug-in state in this preset is too large for NDMS.".into())
+    }
+
+    pub(super) fn bytes(&self) -> Option<&Arc<[u8]>> {
+        self.state.as_ref().map(|(_, bytes)| bytes)
     }
 
     /// The saved state of the hosted device that an MCP save request addresses.
@@ -75,15 +100,20 @@ impl PortablePlugin {
 impl From<PortablePlugin> for PluginFile {
     fn from(plugin: PortablePlugin) -> Self {
         Self {
-            id: plugin.state.plugin_id(),
+            id: plugin.id,
             name: plugin.name,
-            state_base64: STANDARD.encode(plugin.state.as_bytes()),
+            state_base64: plugin.state.map(|(_, bytes)| STANDARD.encode(bytes)),
         }
     }
 }
 
 impl Preset {
     pub(super) fn plugin_state(&self) -> Option<&Arc<PluginState>> {
+        let (state, _) = self.placeable_plugin()?.state.as_ref()?;
+        Some(state)
+    }
+
+    fn placeable_plugin(&self) -> Option<&PortablePlugin> {
         let plugin = self.plugin.as_ref()?;
         (self.kind == -1
             && matches!(self.family, Family::Instrument | Family::Audio)
@@ -92,23 +122,27 @@ impl Preset {
             && self.grain.is_none()
             && self.aurora.is_none()
             && preset::valid_preset_name(&self.name))
-        .then_some(&plugin.state)
+        .then_some(plugin)
     }
 
     pub(super) fn plugin_source(&self, browser: &BrowserTarget<'_>) -> Option<device_drop::Source> {
-        let state = self.plugin_state()?;
+        let plugin = self.placeable_plugin()?;
         let stage = self.family.kind();
-        let id = state.plugin_id();
+        let id = plugin.id;
         let descriptor = browser.plugins.iter().find(|item| {
             item.id == id
                 && browser.plugin_visibility.enabled(id)
                 && crate::settings::plugin_visibility::plugin_stage(item) == Some(stage)
         })?;
-        Some(device_drop::Source::PluginPreset {
-            stage,
-            plugin_name: descriptor.name.clone(),
-            preset_name: self.name.clone(),
-            state: state.clone(),
+        let plugin_name = descriptor.name.clone();
+        Some(match &plugin.state {
+            Some((state, _)) => device_drop::Source::PluginPreset {
+                stage,
+                plugin_name,
+                preset_name: self.name.clone(),
+                state: state.clone(),
+            },
+            None => device_drop::Source::Plugin(stage, id, plugin_name),
         })
     }
 }
@@ -137,25 +171,10 @@ impl BrowserState {
             .settings_path()
             .filter(|_| self.mcp_preset_store_available())
             .ok_or("Saved preset storage is unavailable.")?;
-        let name = name.trim();
-        if !preset::valid_preset_name(name) {
-            return Err("Enter a valid preset name.".into());
-        }
-        let key = normalize(name);
-        if self
-            .preferences
-            .presets
-            .iter()
-            .any(|preset| normalize(preset.name()) == key)
-        {
+        let preset = plugin_preset(name, stage, plugin_name, state)?;
+        if self.preset_named(name).is_some() {
             return Err("That preset name is already in use.".into());
         }
-        state
-            .validate_for(state.plugin_id())
-            .map_err(|error| error.to_string())?;
-        let preset = PortablePlugin::new(plugin_name, state)
-            .preset(name.into(), stage)
-            .ok_or("Not a hosted plug-in.")?;
         self.preferences.presets.push(preset);
         if let Err(error) = self.preferences.save(&path) {
             self.preferences.presets.pop();
@@ -166,6 +185,52 @@ impl BrowserState {
         self.presets.reveal = self.presets.active;
         Ok(())
     }
+
+    /// The saved preset that keeps a plug-in preset from using this name.
+    fn preset_named(&self, name: &str) -> Option<&Preset> {
+        let key = normalize(name.trim());
+        let mut presets = self.preferences.presets.iter();
+        presets.rfind(|preset| normalize(preset.name()) == key)
+    }
+
+    pub(crate) fn has_preset(&self, name: &str) -> bool {
+        self.preset_named(name).is_some()
+    }
+
+    /// Save after the user confirmed it. The preset that had the name moves to Preset Trash.
+    pub(crate) fn replace_with_plugin_preset(
+        &mut self,
+        name: &str,
+        stage: DeviceKind,
+        plugin_name: String,
+        state: PluginState,
+    ) -> Result<(), String> {
+        let preset = Box::new(plugin_preset(name, stage, plugin_name, state)?);
+        let identity = self
+            .preset_named(name)
+            .ok_or("The saved preset changed. Select it again.")?
+            .identity
+            .clone();
+        self.pump_preset_storage(StorageAction::Replace { identity, preset })
+    }
+}
+
+fn plugin_preset(
+    name: &str,
+    stage: DeviceKind,
+    plugin_name: String,
+    state: PluginState,
+) -> Result<Preset, String> {
+    let name = name.trim();
+    if !preset::valid_preset_name(name) {
+        return Err("Enter a valid preset name.".into());
+    }
+    state
+        .validate_for(state.plugin_id())
+        .map_err(|error| error.to_string())?;
+    PortablePlugin::new(plugin_name, state)
+        .preset(name.into(), stage)
+        .ok_or_else(|| "Not a hosted plug-in.".into())
 }
 
 #[cfg(test)]

@@ -16,10 +16,11 @@ use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAdd
 use ndms_racks::{Child, Payload, RackKind, RackState, links};
 use serde_json::{Value, json};
 
+use crate::device::{self, Location};
 use crate::{
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
 };
-use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
+use crate::{edit::Candidate, identity::DevicePosition, rack_edit};
 
 use super::PresetTarget;
 use super::mosaic::{Samples, is_complete, renumber};
@@ -121,15 +122,16 @@ impl RackPreset {
         })
     }
 
-    /// Point the Mosaic programs at other references. Preset files name samples by path.
-    pub fn state_with_mosaic(
-        &self,
+    /// Point the Mosaic programs of a rack state at other references. Preset files name samples
+    /// by path.
+    pub fn map_mosaic(
         kind: DeviceKind,
         builtin: i32,
+        state: &[u8],
         mosaic: &mut impl FnMut(&str) -> Result<String, SessionError>,
     ) -> Result<Vec<u8>, SessionError> {
         let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
-        let mut state = RackState::decode(rack_kind, &self.state)?;
+        let mut state = RackState::decode(rack_kind, state)?;
         visit_mosaic(&mut state, mosaic)?;
         Ok(state.encode()?)
     }
@@ -198,7 +200,7 @@ impl RackPreset {
             .custom_sources
             .values()
             .all(|source| !source.is_empty());
-        let read = self.state_with_mosaic(kind, builtin, &mut |program| {
+        let read = Self::map_mosaic(kind, builtin, &self.state, &mut |program| {
             complete &= is_complete(program);
             Ok(program.to_owned())
         });
@@ -459,18 +461,12 @@ fn apply_preset(
         edit.prepared_samples.push(asset);
     }
 
-    let (track, index) = match target {
+    let position = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
-            edit.create_track(TrackKind::Instrument, label)?;
-            let track = edit.ids.0.len() - 1;
-            device::insert(edit, track, kind, builtin, 0)?;
-            (track, 0)
+            new_track(edit, kind, builtin, label)?
         }
         PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
-            let track = edit.track_index(track)?;
-            let index = edit.ids.0[track].devices(kind).len();
-            device::insert(edit, track, kind, builtin, index)?;
-            (track, index)
+            append(edit, track, kind, builtin)?
         }
         PresetTarget::InPlace { track, index } => {
             let track = edit.track_index(track)?;
@@ -527,11 +523,10 @@ fn apply_preset(
             )?;
             edit.sync_track_sidecars()?;
             clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
-            (track, index)
+            position.into()
         }
         _ => return Err(UNSUPPORTED),
     };
-    let position = DevicePosition { track, kind, index };
     for (digest, source) in &preset.custom_sources {
         if !source.is_empty() {
             custom::stage(edit, digest, source)?;
@@ -542,7 +537,7 @@ fn apply_preset(
     } else {
         rack_edit::stage(edit, position, &state)?;
     }
-    let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
+    let row = crate::edit::object(position.get_mut(edit)?, "rack")?;
     // Ungroup must not restore old labels, bypass settings or parameters by slot.
     row.remove(crate::rack_grouping::cards::FIELD);
     row.insert("bypassed".into(), json!(preset.bypassed));
@@ -559,6 +554,39 @@ fn apply_preset(
     Ok(())
 }
 
+fn new_track(
+    edit: &mut Candidate<'_>,
+    kind: DeviceKind,
+    builtin: i32,
+    label: &str,
+) -> Result<Location, SessionError> {
+    edit.create_track(TrackKind::Instrument, label)?;
+    let track = edit.ids.0.len() - 1;
+    device::insert(edit, track, kind, builtin, 0)?;
+    let index = 0;
+    Ok(DevicePosition { track, kind, index }.into())
+}
+
+/// Nota's Master takes audio effect racks like any track (DeviceInsertService.cs:134 and 603-638).
+fn append(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    kind: DeviceKind,
+    builtin: i32,
+) -> Result<Location, SessionError> {
+    if track == TrackId::MASTER {
+        if kind != DeviceKind::Audio {
+            return Err(UNSUPPORTED);
+        }
+        let row = device::effect_row(kind, builtin)?;
+        return device::append_master(edit, row);
+    }
+    let track = edit.track_index(track)?;
+    let index = edit.ids.0[track].devices(kind).len();
+    device::insert(edit, track, kind, builtin, index)?;
+    Ok(DevicePosition { track, kind, index }.into())
+}
+
 fn apply_macros(
     edit: &mut Candidate<'_>,
     target: PresetTarget,
@@ -569,20 +597,10 @@ fn apply_macros(
 ) -> Result<(), SessionError> {
     let position = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
-            edit.create_track(TrackKind::Instrument, label)?;
-            let track = edit.ids.0.len() - 1;
-            device::insert(edit, track, kind, builtin, 0)?;
-            DevicePosition {
-                track,
-                kind,
-                index: 0,
-            }
+            new_track(edit, kind, builtin, label)?
         }
         PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
-            let track = edit.track_index(track)?;
-            let index = edit.ids.0[track].devices(kind).len();
-            device::insert(edit, track, kind, builtin, index)?;
-            DevicePosition { track, kind, index }
+            append(edit, track, kind, builtin)?
         }
         PresetTarget::InPlace { track, index } => {
             let track = edit.track_index(track)?;
@@ -596,11 +614,11 @@ fn apply_macros(
             if kind == DeviceKind::Instrument {
                 return Ok(());
             }
-            position
+            position.into()
         }
         _ => return Err(UNSUPPORTED),
     };
-    let mut state = rack_edit::read_at(&edit.document, device::get(edit, position), position)?;
+    let mut state = rack_edit::read_at(&edit.document, position.node(&edit.manifest), position)?;
     let mut changed = false;
     for (index, value) in values.into_iter().enumerate() {
         if let Some(value) = value {
@@ -608,7 +626,11 @@ fn apply_macros(
         }
     }
     if changed {
-        let rack = edit.ids.0[position.track].devices(kind)[position.index];
+        let rack = match position {
+            Location::Track(at) => Some(edit.ids.0[at.track].devices(kind)[at.index]),
+            Location::Master(index) => edit.ids.master_audio_device_id(index),
+        };
+        let rack = rack.ok_or(UNSUPPORTED)?;
         rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
     }
     Ok(())

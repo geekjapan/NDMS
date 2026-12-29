@@ -4,427 +4,236 @@
 
 //! Preset files that Nota can also read. Device state uses the same fields in both programs.
 
-use std::{ffi::OsStr, io, path::PathBuf};
-
 use ndms_custom::ProgramDigest;
 use ndms_effects::EqAnnotations;
-use ndms_mcp::{mosaic_escape, mosaic_unescape};
-use ndms_media::Audio;
-use ndms_scripts::LibraryDirectory;
+use ndms_instruments::map_mosaic_files;
 use ndms_session::preset::{CustomPreset, MosaicPreset};
 
 use super::*;
-use crate::custom_devices::{open_regular, read_bounded};
+
+mod read;
+mod samples;
+mod write;
 
 pub(super) const EXTENSION: &str = "notapreset";
-const BUNDLED: &str = ndms_instruments::MOSAIC_SAMPLE_PREFIX;
-const FILE_LIMIT: usize = 2 * ndms_project::MAX_STATE_BYTES;
-/// Fields for devices whose files NDMS does not read yet.
-const UNREAD: [&str; 6] = [
-    "GrainSource",
-    "GrainSample",
-    "RackGrainSamples",
-    "MosaicSource",
-    "AuroraTables",
-    "SamplerSource",
-];
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+/// PresetModel.cs:17-104. A missing member has the default of its C# property. `null` is an
+/// error for a number and an empty value for the rest.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub(super) struct Document {
-    #[serde(default = "first_version")]
-    format_version: u32,
-    #[serde(default)]
+    format_version: i32,
+    #[serde(deserialize_with = "nullable")]
     display_name: String,
-    #[serde(default, rename = "Type")]
+    #[serde(rename = "Type", deserialize_with = "nullable")]
     device_type: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "nullable")]
     device_name: String,
-    #[serde(default = "no_kind")]
     builtin_kind: i32,
-    #[serde(default)]
+    #[serde(deserialize_with = "nullable")]
     params: Vec<f32>,
-    #[serde(default)]
     named_params: Option<BTreeMap<String, f32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grain_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grain_sample: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grain_root_note: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rack_grain_samples: Option<Vec<RackGrain>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mosaic_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mosaic_program: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aurora_tables: Option<Vec<AuroraTable>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     band_text: Option<Vec<BandText>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    custom_scripts: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    custom_samples: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampler_source: Option<SamplerPcm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_scripts: Option<BTreeMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_samples: Option<BTreeMap<String, Option<String>>>,
+    #[serde(deserialize_with = "nullable")]
     plugin_id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "nullable")]
     state_base64: String,
-    #[serde(flatten, skip_serializing)]
-    extra: BTreeMap<String, Value>,
+    /// Nota keeps members that it does not know, and ignores them. Its racks have no bypass.
+    #[serde(
+        rename = "NdmsBypassed",
+        deserialize_with = "flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    bypassed: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            format_version: 1,
+            display_name: String::new(),
+            device_type: String::new(),
+            device_name: String::new(),
+            builtin_kind: -1,
+            params: Vec::new(),
+            named_params: None,
+            grain_source: None,
+            grain_sample: None,
+            grain_root_note: None,
+            rack_grain_samples: None,
+            mosaic_source: None,
+            mosaic_program: None,
+            aurora_tables: None,
+            band_text: None,
+            sampler_source: None,
+            custom_scripts: None,
+            custom_samples: None,
+            plugin_id: String::new(),
+            state_base64: String::new(),
+            bypassed: false,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
 struct BandText {
-    band: i64,
-    #[serde(default)]
+    band: i32,
+    #[serde(deserialize_with = "nullable")]
     label: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "nullable")]
     note: String,
 }
 
-fn first_version() -> u32 {
-    1
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct RackGrain {
+    device_index: i32,
+    chain: i32,
+    #[serde(deserialize_with = "nullable")]
+    sample: String,
+    root_note: i32,
+    /// The factory sample that the audio came from. Nota ignores it.
+    #[serde(
+        rename = "NdmsSource",
+        deserialize_with = "name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source: Option<String>,
 }
 
-fn no_kind() -> i32 {
-    -1
-}
-
-fn device_name(kind: DeviceKind, builtin: i32) -> &'static str {
-    match (kind, builtin) {
-        (DeviceKind::Audio, 0) => "Nota EQ-8",
-        (DeviceKind::Audio, 13) => "Nota Dynamic EQ-8",
-        (DeviceKind::Audio, 29) => "Nota Fusion",
-        (DeviceKind::Instrument, 12) => "Nota Rhythm",
-        (DeviceKind::Instrument, 17) => "Nota Mosaic",
-        _ => "Custom",
+impl Default for RackGrain {
+    fn default() -> Self {
+        Self {
+            device_index: -1,
+            chain: 0,
+            sample: String::new(),
+            root_note: 60,
+            source: None,
+        }
     }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct AuroraTable {
+    osc: i32,
+    #[serde(deserialize_with = "nullable")]
+    name: String,
+    origin: i32,
+    frames: i32,
+    use_custom: bool,
+    #[serde(deserialize_with = "nullable")]
+    data: String,
+}
+
+impl Default for AuroraTable {
+    fn default() -> Self {
+        Self {
+            osc: 0,
+            name: String::new(),
+            origin: 0,
+            frames: 0,
+            use_custom: true,
+            data: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct SamplerPcm {
+    #[serde(deserialize_with = "nullable")]
+    name: String,
+    root_note: i32,
+    sample_rate: i32,
+    channels: i32,
+    #[serde(deserialize_with = "nullable")]
+    pcm_base64: String,
+}
+
+fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+/// Members that only NDMS writes. Another program may use the name for something else.
+fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Value::deserialize(deserializer)? == Value::Bool(true))
+}
+
+fn name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(name) => Some(name),
+        _ => None,
+    })
 }
 
 fn sample_name(wav: &[u8]) -> String {
     format!("{}.wav", ProgramDigest::of(wav))
 }
 
-/// Replace the reference of every `file` record.
-fn map_files<E>(
-    program: &str,
-    mut map: impl FnMut(&str, bool) -> Result<String, E>,
-) -> Result<String, E> {
-    let mut mapped = String::with_capacity(program.len());
-    for line in program.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        match (fields.next(), fields.next()) {
-            (Some("file"), Some(reference)) => {
-                mapped.push_str("file ");
-                mapped.push_str(&map(reference, fields.next().is_some())?);
-            }
-            _ => mapped.push_str(line),
-        }
-        mapped.push('\n');
-    }
-    Ok(mapped)
-}
-
 /// Compare files without the folder of their samples. The names are content digests.
 pub(super) fn comparable(text: &str) -> serde_json::Result<Value> {
+    fn without_folder(value: &mut Value) {
+        if let Some(path) = value.as_str() {
+            *value = samples::file_name(path).into();
+        }
+    }
+    fn program(text: &str) -> Result<String, ndms_session::SessionError> {
+        map_mosaic_files(text, |file| {
+            Ok(Some(samples::file_name(&file.reference).to_owned()))
+        })
+    }
     let mut value: Value = serde_json::from_str(text)?;
-    if let Some(program) = value["MosaicProgram"].as_str() {
-        let names = map_files(program, |reference, _| {
-            let name = reference.rsplit(['/', '\\']).next().unwrap_or_default();
-            Ok::<_, std::convert::Infallible>(name.to_owned())
-        });
-        let Ok(names) = names;
+    if let Some(text) = value["MosaicProgram"].as_str()
+        && let Ok(names) = program(text)
+    {
         value["MosaicProgram"] = names.into();
     }
+    if value.get("GrainSample").is_some() {
+        without_folder(&mut value["GrainSample"]);
+    }
+    if let Some(rows) = value
+        .get_mut("RackGrainSamples")
+        .and_then(Value::as_array_mut)
+    {
+        for row in rows {
+            if row.get("Sample").is_some() {
+                without_folder(&mut row["Sample"]);
+            }
+        }
+    }
+    if value["Type"] == "builtin-instrument"
+        && let Some(kind) = value["BuiltinKind"].as_i64().filter(|k| matches!(k, 3 | 4))
+        && let Some(state) = value["StateBase64"].as_str()
+        && let Ok(state) = STANDARD.decode(state)
+        && let Ok(state) =
+            RackPreset::map_mosaic(DeviceKind::Instrument, kind as i32, &state, &mut program)
+    {
+        value["StateBase64"] = STANDARD.encode(state).into();
+    }
     Ok(value)
-}
-
-/// Keep exactly the text Nota would keep (SlotAnnotationState::cleanText).
-fn clean_text(text: &str, limit: usize, multiline: bool) -> String {
-    let text: String = text
-        .chars()
-        .filter_map(|ch| match ch {
-            '\n' if multiline => Some('\n'),
-            '\t' | '\n' => Some(' '),
-            '\0'..='\u{1f}' | '\u{7f}' => None,
-            _ => Some(ch),
-        })
-        .take(limit)
-        .collect();
-    let trimmed = text.trim_matches([' ', '\n']);
-    if multiline && !trimmed.is_empty() {
-        text
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn band_state(rows: &[BandText]) -> Result<Vec<u8>, String> {
-    let mut state = Vec::new();
-    for band in 0..8 {
-        let Some(row) = rows.iter().find(|row| row.band == band as i64 + 1) else {
-            continue;
-        };
-        let label = clean_text(&row.label, EqAnnotations::LABEL_LIMIT, false);
-        let note = clean_text(&row.note, 2000, true);
-        let next = EqAnnotations::parse(Some(&state))
-            .and_then(|text| text.with_text(band, Some(&label), Some(&note)))
-            .map_err(|error| error.to_string())?;
-        state = next.unwrap_or(state);
-    }
-    Ok(state)
-}
-
-fn read_samples(program: &str) -> Result<MosaicPreset, String> {
-    let mut samples = Vec::new();
-    let mut slots = BTreeMap::new();
-    let mut remaining = ndms_project::MAX_STATE_BYTES;
-    let program = map_files(program, |reference, soundfont| {
-        let path = mosaic_unescape(reference)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && !soundfont)
-            .ok_or(
-                "This Mosaic preset uses a SoundFont or an installed sample pack. Import that first.",
-            )?;
-        if let Some(slot) = slots.get(&path) {
-            return Ok(format!("{BUNDLED}{slot}"));
-        }
-        let missing = |error: &dyn fmt::Display| {
-            format!(
-                "Could not read the Mosaic sample {}: {error}",
-                path.display()
-            )
-        };
-        let file = open_regular(&path).map_err(|error| missing(&error))?;
-        if !file.metadata().is_ok_and(|data| data.is_file()) {
-            return Err(missing(&"not a file"));
-        }
-        let (audio, channels) =
-            Audio::read_wav_file_with_decoded_limit(&file, Some(remaining as u64))
-                .map_err(|error| missing(&error))?;
-        remaining = audio
-            .frames
-            .len()
-            .checked_mul(8)
-            .and_then(|size| remaining.checked_sub(size + 44))
-            .ok_or("This Mosaic preset exceeds the sample size limit.")?;
-        let mut wav = Vec::new();
-        audio
-            .write_wav_to(&mut wav, channels)
-            .map_err(|error| missing(&error))?;
-        samples.push(wav);
-        slots.insert(path, samples.len() - 1);
-        Ok::<_, String>(format!("{BUNDLED}{}", samples.len() - 1))
-    })?;
-    Ok(MosaicPreset { program, samples })
-}
-
-impl Document {
-    fn state(&self) -> Result<Vec<u8>, String> {
-        STANDARD
-            .decode(&self.state_base64)
-            .map_err(|_| "The preset's device state is damaged.".to_owned())
-    }
-
-    fn custom(&self, kind: DeviceKind) -> Result<CustomPreset, String> {
-        let state = self.state()?;
-        let scripts = self.custom_scripts.clone().unwrap_or_default();
-        if state.is_empty() || scripts.is_empty() {
-            return Err(
-                "This preset holds no script. Nota leaves it out for Custom audio effects.".into(),
-            );
-        }
-        // Damaged samples stay missing, as in Nota.
-        let samples = self.custom_samples.iter().flatten();
-        let samples = samples
-            .filter_map(|(name, wav)| Some((name.clone(), STANDARD.decode(wav).ok()?)))
-            .collect();
-        let custom = CustomPreset {
-            state,
-            scripts,
-            samples,
-            controls: BTreeMap::new(),
-        };
-        custom.check(kind).map_err(|error| error.to_string())?;
-        Ok(custom)
-    }
-
-    fn preset(self, fallback: &str) -> Result<Preset, String> {
-        const UNSUPPORTED: &str = "NDMS cannot import this type of Nota preset yet.";
-        if self.format_version != 1 {
-            return Err("This preset needs a newer version of NDMS.".into());
-        }
-        let family = match self.device_type.as_str() {
-            "builtin-effect" => Family::Audio,
-            "builtin-midi-effect" => Family::Midi,
-            "builtin-instrument" => Family::Instrument,
-            _ => return Err(UNSUPPORTED.into()),
-        };
-        let (kind, builtin) = (family.kind(), self.builtin_kind);
-        let custom = preset::is_custom(kind, builtin);
-        let readable = match kind {
-            DeviceKind::Audio => builtin != 5,
-            DeviceKind::Midi => custom,
-            DeviceKind::Instrument => custom || matches!(builtin, 0 | 2 | 6..=9 | 11..=17),
-        };
-        if !readable || UNREAD.iter().any(|field| self.extra.contains_key(*field)) {
-            return Err(UNSUPPORTED.into());
-        }
-        let name = if self.display_name.trim().is_empty() {
-            fallback
-        } else {
-            &self.display_name
-        };
-        if !preset::valid_preset_name(name) {
-            return Err("Invalid preset name.".into());
-        }
-        let mut preset = Preset::new(name.into(), family, builtin);
-        if custom {
-            preset.custom = Some(PortableCustom(Arc::new(self.custom(kind)?)));
-            return Ok(preset);
-        }
-        let named = self
-            .named_params
-            .as_ref()
-            .ok_or("This preset is from an old version of Nota. Save it again there first.")?;
-        if named.values().any(|value| !value.is_finite()) {
-            return Err("The preset has invalid parameter values.".into());
-        }
-        let patch = PresetPatch::factory(kind, builtin, named, true).ok_or(UNSUPPORTED)?;
-        let defaults = kind
-            .builtin_parameter_defaults(builtin)
-            .ok_or(UNSUPPORTED)?;
-        preset.params = patch
-            .values
-            .iter()
-            .zip(defaults)
-            .map(|(value, default)| value.map_or(default, f64::from))
-            .collect();
-        let state = match (kind, builtin) {
-            (DeviceKind::Audio, 0 | 13) => band_state(self.band_text.as_deref().unwrap_or(&[]))?,
-            (DeviceKind::Audio, 29) => self.state()?,
-            _ => Vec::new(),
-        };
-        preset.effect_state = PortableState::new(state.into());
-        if builtin == 17 && kind == DeviceKind::Instrument {
-            let program = self.mosaic_program.as_deref().unwrap_or_default();
-            if !program.is_empty() {
-                preset.mosaic = Some(PortableMosaic(Arc::new(read_samples(program)?)));
-            }
-        }
-        preset.load_patch().ok_or(UNSUPPORTED)?;
-        Ok(preset)
-    }
-}
-
-impl Preset {
-    /// Kinds that use Nota's file format. Earlier kinds keep their NDMS files.
-    pub(super) fn uses_document(&self) -> bool {
-        self.effect_state.is_some()
-            || self.mosaic.is_some()
-            || self.custom.is_some()
-            || (self.family == Family::Instrument && matches!(self.kind, 12 | 17))
-    }
-
-    pub(super) fn document(&self, samples: &Path) -> io::Result<Document> {
-        let invalid = || io::Error::other("The saved preset is damaged.");
-        let kind = self.family.kind();
-        let builtin = i32::try_from(self.kind).map_err(|_| invalid())?;
-        let mut document = Document {
-            format_version: 1,
-            display_name: self.name.clone(),
-            device_type: match kind {
-                DeviceKind::Audio => "builtin-effect",
-                DeviceKind::Midi => "builtin-midi-effect",
-                DeviceKind::Instrument => "builtin-instrument",
-            }
-            .into(),
-            device_name: device_name(kind, builtin).into(),
-            builtin_kind: builtin,
-            params: Vec::new(),
-            named_params: None,
-            mosaic_program: None,
-            band_text: None,
-            custom_scripts: None,
-            custom_samples: None,
-            plugin_id: String::new(),
-            state_base64: String::new(),
-            extra: BTreeMap::new(),
-        };
-        if let Some(PortableCustom(custom)) = &self.custom {
-            let values = custom.named_values(kind).map_err(io::Error::other)?;
-            document.named_params = Some(values.into_iter().collect());
-            document.state_base64 = STANDARD.encode(&custom.state);
-            document.custom_scripts = Some(custom.scripts.clone());
-            if kind == DeviceKind::Instrument {
-                let samples = custom.samples.iter();
-                let samples = samples.map(|(name, wav)| (name.clone(), STANDARD.encode(wav)));
-                document.custom_samples = Some(samples.collect());
-            }
-            return Ok(document);
-        }
-        let patch = self.load_patch().ok_or_else(invalid)?;
-        document.named_params = Some(patch.named_values().ok_or_else(invalid)?);
-        let state = patch.effect_state();
-        if builtin == 29 {
-            document.state_base64 = STANDARD.encode(state);
-        } else if !state.is_empty() {
-            let text = EqAnnotations::parse(Some(state)).map_err(|_| invalid())?;
-            let rows = text
-                .iter()
-                .zip(1..)
-                .filter(|((label, note), _)| !label.is_empty() || !note.is_empty())
-                .map(|((label, note), band)| BandText {
-                    band,
-                    label: label.into(),
-                    note: note.into(),
-                });
-            document.band_text = Some(rows.collect());
-        }
-        if let Some(mosaic) = patch.mosaic() {
-            let program = map_files(&mosaic.program, |reference, _| {
-                reference
-                    .strip_prefix(BUNDLED)
-                    .and_then(|slot| mosaic.samples.get(slot.parse::<usize>().ok()?))
-                    .and_then(|wav| Some(mosaic_escape(samples.join(sample_name(wav)).to_str()?)))
-                    .ok_or_else(invalid)
-            })?;
-            document.mosaic_program = Some(program);
-        }
-        Ok(document)
-    }
-
-    /// Write each Mosaic sample once. The file name is its digest.
-    pub(super) fn store_samples(&self, folder: &Path) -> io::Result<()> {
-        let Some(PortableMosaic(mosaic)) = &self.mosaic else {
-            return Ok(());
-        };
-        let directory = LibraryDirectory::open(folder, true)?;
-        for wav in &mosaic.samples {
-            let name = sample_name(wav);
-            if directory.exists(&name)? {
-                let (file, _) = directory.open_file_with_identity(OsStr::new(&name))?;
-                let mut stored = Vec::new();
-                io::Read::read_to_end(
-                    &mut io::Read::take(file, wav.len() as u64 + 1),
-                    &mut stored,
-                )?;
-                if stored != *wav {
-                    return Err(io::Error::other(format!(
-                        "{} changed on disk.",
-                        folder.join(name).display()
-                    )));
-                }
-                continue;
-            }
-            directory
-                .stage_with(|file| io::Write::write_all(file, wav))?
-                .publish_new(&name)?;
-        }
-        Ok(())
-    }
-
-    /// Read a Nota or NDMS `.notapreset` file. Custom scripts stay unapproved.
-    pub(in crate::browser) fn import(path: &Path) -> Result<Self, String> {
-        let unreadable = |error: &dyn fmt::Display| format!("Could not read the preset: {error}");
-        let path = path.canonicalize().map_err(|error| unreadable(&error))?;
-        let file = open_regular(&path).map_err(|error| unreadable(&error))?;
-        let bytes = read_bounded(file, "Preset", FILE_LIMIT)?;
-        // Some editors add a byte order mark.
-        let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let document: Document =
-            serde_json::from_slice(text).map_err(|error| unreadable(&error))?;
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        document.preset(&stem)
-    }
 }
