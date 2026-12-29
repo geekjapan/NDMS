@@ -560,7 +560,7 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
+    pub(crate) fn rack_effect(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -570,13 +570,13 @@ impl DeviceMeters {
     ) -> Option<(
         f64,
         &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
+        Option<&ndms_effects::ActionSender>,
     )> {
         let rack = self.rack(session, track, address)?;
         Some((
             self.rate,
             rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
+            rack.effect_actions(chain, slot),
         ))
     }
 

@@ -153,7 +153,9 @@ fn rack_chamber_quad_replaces_only_the_addressed_ir_and_replays_after_reopen() {
         .into_iter()
         .filter(|peak| *peak > 0.)
         .collect();
-    assert_eq!(peaks, [0.5, 0.5, 0.75, 1.]);
+    // Chamber.cpp 516-534 and ChamberViews.cs 168-175 at ea4778c2 draw the first and fourth
+    // channels, each against its own peak.
+    assert_eq!(peaks, [1., 1.]);
     assert!(ndms_effects::ChamberIrPreview::from_state(&bytes[..bytes.len() - 1]).is_err());
 }
 
@@ -204,7 +206,7 @@ fn rack_chamber_keeps_the_decoded_cut_of_a_source_with_other_channels() {
             let ir = ndms_effects::ChamberIrPreview::from_state(bytes);
             let ir = ir.unwrap().unwrap();
             assert_eq!((ir.channels, ir.seconds), (kept, 4096. / 48000.));
-            assert!(ir.peaks[128 * 256 / 4096] >= 0.5);
+            assert!(ir.peaks[128 * 320 / 4096] >= 0.5);
             render(song.document())
         };
         let pcm = check(&song);

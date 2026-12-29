@@ -17,6 +17,7 @@ use eframe::egui::{
 };
 use ndms_effects::ChamberIrPreview;
 use ndms_session::{PreparedSampleTarget, Stamp};
+use std::sync::{Arc, OnceLock};
 
 const IR: usize = 6;
 const START: usize = 7;
@@ -149,7 +150,7 @@ fn frequency_grid(ui: &Ui, rect: Rect) {
     }
 }
 
-const BINS: usize = 256;
+const BINS: usize = ChamberIrPreview::COLUMNS;
 #[derive(Clone)]
 struct ObservedIr {
     stamp: Stamp,
@@ -160,13 +161,16 @@ struct ObservedIr {
     shaped: Option<[f32; BINS]>,
 }
 
+fn last_observed(ui: &Ui) -> Option<ObservedIr> {
+    ui.data(|data| data.get_temp(ui.id().with("observed-ir")))
+}
+
 fn observed_ir(ui: &Ui, panel: &Panel<'_>) -> Option<ObservedIr> {
     let observer = panel.observer?;
     let seconds = scope(panel, 9).filter(|seconds| *seconds > 0.0)?;
     let kernel_seconds = scope(panel, 12).unwrap_or_default();
     let generation = scope(panel, 21);
-    let key = ui.id().with("observed-ir");
-    if let Some(saved) = ui.data(|data| data.get_temp::<ObservedIr>(key))
+    if let Some(saved) = last_observed(ui)
         && saved.generation == generation
         && (saved.stamp, saved.seconds, saved.kernel_seconds)
             == (panel.stamp, seconds, kernel_seconds)
@@ -194,8 +198,75 @@ fn observed_ir(ui: &Ui, panel: &Panel<'_>) -> Option<ObservedIr> {
         source,
         shaped,
     };
-    ui.data_mut(|data| data.insert_temp(key, observed.clone()));
+    ui.data_mut(|data| data.insert_temp(ui.id().with("observed-ir"), observed.clone()));
     Some(observed)
+}
+
+/// The IR of a device that no running graph observes: bypassed, or waiting for its next graph.
+#[derive(Clone, PartialEq)]
+enum IrSource {
+    Factory(usize),
+    Saved(String),
+}
+
+type PreparedIr = Arc<OnceLock<Option<ChamberIrPreview>>>;
+
+fn prepared_ir(ui: &Ui, panel: &Panel<'_>, ir: usize) -> Option<PreparedIr> {
+    let source = if ir < USER {
+        IrSource::Factory(ir)
+    } else {
+        IrSource::Saved(panel.card.value["state"].as_str()?.to_owned())
+    };
+    let key = ui.id().with("prepared-ir");
+    if let Some((_, read)) = ui
+        .data(|data| data.get_temp::<(IrSource, PreparedIr)>(key))
+        .filter(|(prepared, _)| *prepared == source)
+    {
+        return Some(read);
+    }
+    let read = PreparedIr::default();
+    ui.data_mut(|data| data.insert_temp(key, (source.clone(), Arc::clone(&read))));
+    let ctx = ui.ctx().clone();
+    let doc = panel.session.document().clone();
+    let ready = Arc::clone(&read);
+    let started = std::thread::Builder::new()
+        .name("ndms-chamber-ir".into())
+        .spawn(move || {
+            let _ = ready.set(match source {
+                IrSource::Factory(index) => ChamberIrPreview::from_builtin(index),
+                IrSource::Saved(reference) => saved_ir(&doc, &reference),
+            });
+            ctx.request_repaint();
+        });
+    if started.is_err() {
+        let _ = read.set(None);
+    }
+    Some(read)
+}
+
+fn saved_ir(doc: &ndms_project::ProjectDocument, reference: &str) -> Option<ChamberIrPreview> {
+    if !reference.replace('\\', "/").starts_with("plugin-states/") {
+        return None;
+    }
+    let file;
+    let bytes = if let Some(bytes) = doc.staged_plugin_bytes(reference) {
+        bytes
+    } else {
+        use std::io::Read;
+        let limit = ndms_project::MAX_STATE_BYTES as u64;
+        let mut bytes = Vec::new();
+        std::fs::File::open(doc.resolve_bundle_file(reference).ok()?)
+            .ok()?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        file = bytes;
+        &file
+    };
+    ChamberIrPreview::from_state(bytes).ok().flatten()
 }
 
 fn peak(wave: &[f32; BINS], x: f64) -> f32 {
@@ -343,8 +414,19 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
     let reverse = panel.value(REVERSE) >= 0.5;
     let size = exp(panel.value(SIZE), 0.5, 2.0);
     let max_seconds = [3.0, 6.0, 10.0][choice(panel.value(42), 2)];
-    let observed = observed_ir(ui, panel).or_else(|| {
-        let ir = stored?;
+    let live = observed_ir(ui, panel);
+    let prepared = if live.is_none() && stored.is_none() {
+        prepared_ir(ui, panel, ir)
+    } else {
+        None
+    };
+    let reading = prepared.as_ref().is_some_and(|read| read.get().is_none());
+    let stored = stored.or_else(|| prepared.as_ref()?.get()?.as_ref());
+    let observed = live.or_else(|| {
+        let Some(ir) = stored else {
+            // Keep the last waveform on screen until the new source is decoded.
+            return reading.then(|| last_observed(ui)).flatten();
+        };
         Some(ObservedIr {
             stamp: panel.stamp,
             generation: None,
@@ -411,7 +493,11 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "IR waveform unavailable",
+            if reading {
+                "Reading IR…"
+            } else {
+                "IR waveform unavailable"
+            },
             FontId::proportional(11.0),
             MUTED,
         );
