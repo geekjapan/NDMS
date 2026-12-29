@@ -643,7 +643,15 @@ impl Approvals {
             && grant.review.target == review.target
             && grant.review.generation == review.generation
             && grant.review.master_chain == review.master_chain
-            && grant.review.identity == review.identity)
+            && grant.review.identity == review.identity
+            // A grant retains its verified PCM if a file disappears, but cannot
+            // supply a newly restored slot until we verify and load that WAV.
+            && !grant
+                .review
+                .missing_samples
+                .iter()
+                .zip(review.missing_samples)
+                .any(|(&was_missing, missing)| was_missing && !missing))
             .then_some(&grant.telemetry)
     }
 
