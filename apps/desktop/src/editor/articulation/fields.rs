@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Draft, articulation_label, enabled, import, number, short_name, swatch, timing};
 use crate::song::array;
-use crate::theme::{AMBER, CONTROL, DANGER, INK, WELL};
+use crate::theme::role;
 
 pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
     text(ui, &mut draft.map["name"], "Map name");
@@ -199,7 +199,7 @@ fn next_id(map: &Value) -> Option<u16> {
 
 fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: Option<f64>) {
     if !entry.is_object() {
-        ui.colored_label(DANGER, "Invalid articulation");
+        ui.colored_label(role("Warning"), "Invalid articulation");
         return;
     }
     text(ui, &mut entry["name"], "Articulation name");
@@ -280,7 +280,8 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
             "Effective note offset · track MIDI offset {extra:+.1} ms"
         ));
     }
-    edit_actions(ui, &mut entry["actions"]);
+    let colour = swatch(entry);
+    edit_actions(ui, &mut entry["actions"], colour);
 }
 
 fn text(ui: &mut Ui, field: &mut Value, label: &str) {
@@ -335,7 +336,7 @@ fn order_controls(ui: &mut Ui, item: &str, index: usize, len: usize) -> Option<u
     }
 }
 
-fn edit_actions(ui: &mut Ui, field: &mut Value) {
+fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
     ui.label("MIDI actions");
     let len = array(field).len();
     if ui
@@ -360,7 +361,8 @@ fn edit_actions(ui: &mut Ui, field: &mut Value) {
     let count = actions.len();
     for (index, action) in actions.iter_mut().enumerate() {
         if !action.is_object() {
-            ui.colored_label(DANGER, "Invalid MIDI action");
+            // ArticulationMapManager.cs:786,817
+            ui.colored_label(role("Warning"), "Invalid MIDI action");
             continue;
         }
         ui.push_id(index, |ui| {
@@ -445,7 +447,7 @@ fn edit_actions(ui: &mut Ui, field: &mut Value) {
         }
     }
     if let Some((pitch, velocity)) = keyboard {
-        keyboard_preview(ui, pitch, velocity);
+        keyboard_preview(ui, pitch, velocity, colour);
     }
 }
 
@@ -478,7 +480,8 @@ fn midi_data(ui: &mut Ui, field: &mut Value, label: &str, pitch: bool) -> bool {
     response.has_focus() || response.hovered() || response.dragged()
 }
 
-fn keyboard_preview(ui: &mut Ui, pitch: u8, velocity: u8) {
+// ArticulationEditorLayout.cs:266-290
+fn keyboard_preview(ui: &mut Ui, pitch: u8, velocity: u8, colour: egui::Color32) {
     let pitch = pitch.min(127);
     ui.label(format!(
         "Keyswitch {} · velocity {velocity}",
@@ -488,6 +491,11 @@ fn keyboard_preview(ui: &mut Ui, pitch: u8, velocity: u8) {
     let mut white = 0.0;
     let octave = pitch / 12 * 12;
     let mut black_keys = Vec::new();
+    let natural = if ui.visuals().dark_mode {
+        role("TextSecondary")
+    } else {
+        role("MiniKeyWhite")
+    };
     for offset in 0..12 {
         let note = octave + offset;
         if super::super::black_key(note) {
@@ -501,11 +509,11 @@ fn keyboard_preview(ui: &mut Ui, pitch: u8, velocity: u8) {
                 key,
                 1.0,
                 if note == pitch {
-                    AMBER
+                    colour
                 } else if note <= 127 {
-                    INK
+                    natural
                 } else {
-                    CONTROL
+                    role("SurfaceRaised")
                 },
             );
             white += 1.0;
@@ -513,7 +521,14 @@ fn keyboard_preview(ui: &mut Ui, pitch: u8, velocity: u8) {
     }
     for (x, note) in black_keys {
         let key = Rect::from_min_size(pos2(rect.left() + x * 18., rect.top()), vec2(10.0, 21.0));
-        ui.painter()
-            .rect_filled(key, 1.0, if note == pitch { AMBER } else { WELL });
+        ui.painter().rect_filled(
+            key,
+            1.0,
+            if note == pitch {
+                colour
+            } else {
+                role("MiniKeyBlack")
+            },
+        );
     }
 }

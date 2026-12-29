@@ -20,7 +20,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
 
 use crate::song::array;
-use crate::theme::{DANGER, track_color};
+use crate::theme::{role, track_color};
 use crate::{Action, Desktop};
 
 const STORAGE_KEY: &str = "articulation_library";
@@ -163,7 +163,7 @@ impl Panel {
                 }
             }
             if let Some(error) = &self.error {
-                ui.colored_label(DANGER, error);
+                ui.colored_label(role("Danger"), error);
             }
         });
         if ui.is_enabled()
@@ -249,7 +249,7 @@ impl Panel {
             ui.separator();
         }
         if let Some(error) = &self.error {
-            ui.colored_label(DANGER, error);
+            ui.colored_label(role("Danger"), error);
         }
         let Some(draft) = &mut self.draft else { return };
         let offset = track_offset(session, track, &draft.key);
@@ -260,17 +260,21 @@ impl Panel {
             .show(ui, |ui| fields::show(ui, draft, offset));
         let error = validate_map(&draft.map).err();
         if let Some(error) = &error {
-            ui.colored_label(DANGER, error.to_string());
+            // ArticulationMapManager.cs:786
+            ui.colored_label(role("Warning"), error.to_string());
         }
         let fresh = draft.stamp == stamp;
         let divergent = use_tracks(session, &draft.key)
             .any(|(_, row)| draft.baseline.as_ref() != row.get("articulationMap"));
         if divergent {
-            ui.colored_label(DANGER, "Tracks hold different copies of this map.");
+            ui.colored_label(role("Warning"), "Tracks hold different copies of this map.");
             ui.label("Assign matching copies before saving to all tracks.");
         }
         if !fresh {
-            ui.colored_label(DANGER, "The project changed. Reload the map before saving.");
+            ui.colored_label(
+                role("Warning"),
+                "The project changed. Reload the map before saving.",
+            );
         }
         let dirty = draft.baseline.as_ref() != Some(&draft.map);
         let id = map_id(&draft.map).unwrap_or_default();
@@ -450,7 +454,11 @@ impl Panel {
                     }
                 });
             if !live {
-                ui.colored_label(DANGER, "The project changed. Import the file again.");
+                // ArticulationImportPreview.cs:47
+                ui.colored_label(
+                    role("Danger"),
+                    "The project changed. Import the file again.",
+                );
             }
             ui.horizontal(|ui| {
                 let label = if pending.track.is_some() {
