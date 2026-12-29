@@ -467,8 +467,8 @@ static TOOLS: &[Tool] = &[
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
     tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?" = 20),
-    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe a project audio clip up to 30 seconds into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?" = "harmony"),
-    tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip up to 30 seconds into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
+    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe the first 30 million source frames of a project audio clip into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?" = "harmony"),
+    tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip from 0.1 seconds to 10 minutes into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
     tool!(
         "list_ai_models",
         ["ai"],
