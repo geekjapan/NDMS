@@ -172,6 +172,15 @@ pub(crate) fn channel_areas(
     rows.into_iter().flatten()
 }
 
+/// The line above the right channel.
+pub(crate) fn channel_divider(painter: &Painter, area: Rect, channels: Channels, ink: Color32) {
+    if channels == Channels::Right {
+        let y = area.top() - CHANNEL_GAP * 0.5;
+        let ink = ink.gamma_multiply(56.0 / 255.0);
+        painter.hline(area.x_range(), y, Stroke::new(1.0, ink));
+    }
+}
+
 pub(crate) fn waveform_with_envelope(
     painter: &Painter,
     area: Rect,
@@ -196,11 +205,7 @@ pub(crate) fn waveform_with_envelope(
         }
     }
     for (area, channels) in rows {
-        if channels == Channels::Right {
-            let y = area.top() - CHANNEL_GAP * 0.5;
-            let ink = ink.gamma_multiply(56.0 / 255.0);
-            painter.hline(area.x_range(), y, Stroke::new(1.0, ink));
-        }
+        channel_divider(painter, area, channels, ink);
         channel_waveform(
             painter,
             area,

@@ -31,6 +31,10 @@ fn lane(frame: &FullOutput, name: &str) -> Rect {
     bounds(control(frame, &format!("{name} arrangement lane")).1)
 }
 
+fn rect_of(frame: &FullOutput, name: &str) -> Rect {
+    bounds(control(frame, name).1)
+}
+
 /// The painted peaks between two beats of a lane, from top to bottom.
 /// Each is the drawing's own rectangle with its reach above and below the middle.
 fn traces(frame: &FullOutput, lane: Rect, [from, to]: [f32; 2]) -> Vec<(Rect, [f32; 2])> {
@@ -235,4 +239,87 @@ fn a_recorded_session_pass_uses_the_pitch_scale_of_its_own_slot() {
     for (span, expected) in [([1., 2.], low), ([3., 4.], high), ([5., 6.], low)] {
         assert_eq!(notes(&frame, row, span), [expected], "{span:?}");
     }
+}
+
+#[test]
+fn a_running_audio_take_covers_the_clip_below_and_splits_its_channels() {
+    use crate::record::live_audio::tests::{Feed, linear};
+    let mut ui = open(json!([
+        {"type":0,"name":"Voice","audioClips":[
+            {"sample":"old.wav","startBeat":0,"lengthFrames":96_000}
+        ]},
+        {"type":0,"name":"Mono"}
+    ]));
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 80.);
+    let (state, mut feed) = Feed::start(&ws.session, linear(24_000), &[2, 1]);
+    // From beat 1 to 2.5 on the stereo track and to 2 on the mono one.
+    feed.push((&state, &ws.session), 0, 24_000, ([0.75, -0.25], 36_000));
+    feed.push((&state, &ws.session), 1, 24_000, ([0.5, 0.9], 24_000));
+    ui.app.recording = state;
+    ui.frame(vec![]);
+    let frame = ui.frame(vec![]);
+    let record = |alpha| crate::theme::color(crate::theme::DANGER).gamma_multiply_u8(alpha);
+    let take = |row: Rect| {
+        let shapes = frame.shapes.iter().map(|shape| &shape.shape);
+        let found: Vec<_> = shapes
+            .filter_map(|shape| match shape {
+                Shape::Rect(shape) if row.contains_rect(shape.rect) => Some(shape),
+                _ => None,
+            })
+            .collect();
+        let place = found.iter().position(|shape| shape.fill == record(0x33));
+        let place = place.expect("the red box of the take");
+        // The lane's own colour hides what the take replaces.
+        let mask = found[place - 1];
+        assert_eq!(mask.fill, crate::theme::color(crate::theme::CANVAS));
+        assert_eq!(mask.rect, found[place].rect.expand2(vec2(0., 1.)));
+        assert_eq!(found[place].stroke, Stroke::new(1.5, record(0xc0)));
+        found[place].rect
+    };
+    let voice = lane(&frame, "Voice");
+    let shown = take(voice);
+    let beat = |row: Rect, beat: f32| row.left() + beat * BEAT;
+    assert_eq!(
+        shown.y_range(),
+        egui::Rangef::new(voice.top() + 2., voice.bottom() - 2.)
+    );
+    assert!((shown.left() - beat(voice, 1.)).abs() < 0.01);
+    assert!((shown.right() - beat(voice, 2.5)).abs() < 0.01);
+    // StereoWaveforms.cs 151-168: left above right, with a gap of 2 px.
+    let waves = traces(&frame, voice, [1., 2.5]);
+    let [(left, loud), (right, soft)] = waves.as_slice() else {
+        panic!("{waves:?}");
+    };
+    assert_eq!(right.top() - left.bottom(), 2.);
+    let amp = left.height() / 2. - 1.;
+    assert!((loud[0] - 0.75 * amp).abs() < 0.01, "{loud:?} of {amp}");
+    assert!((soft[0] + 0.25 * amp).abs() < 0.01, "{soft:?} of {amp}");
+
+    let mono = lane(&frame, "Mono");
+    assert!((take(mono).right() - beat(mono, 2.)).abs() < 0.01);
+    let waves = traces(&frame, mono, [1., 2.]);
+    let [(area, level)] = waves.as_slice() else {
+        panic!("{waves:?}");
+    };
+    assert!((level[0] - 0.5 * (area.height() / 2. - 1.)).abs() < 0.01);
+    let labels = |row: Rect| {
+        let texts = frame.shapes.iter().filter(|shape| match &shape.shape {
+            Shape::Text(text) => text.galley.text() == "REC" && row.contains(text.pos),
+            _ => false,
+        });
+        texts.count()
+    };
+    assert_eq!([labels(voice), labels(mono)], [1, 1]);
+
+    // The lane of an automated track keeps showing what is being recorded.
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    ui.frame(vec![]);
+    let frame = ui.frame(vec![]);
+    let voice = rect_of(&frame, "Voice automation · Volume");
+    let boxes = frame.shapes.iter().filter(|shape| {
+        matches!(&shape.shape, Shape::Rect(shape)
+            if shape.fill == record(0x33) && voice.y_range().contains(shape.rect.center().y))
+    });
+    assert_eq!(boxes.count(), 1);
 }

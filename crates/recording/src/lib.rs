@@ -9,6 +9,7 @@ mod preview;
 mod project;
 mod spool;
 mod stream;
+mod wave;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
@@ -21,6 +22,7 @@ pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, 
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{MidiReplay, SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
 pub use spool::{AudioTake, Recording, Take, recover};
+pub use wave::WaveChannel;
 
 use std::path::PathBuf;
 

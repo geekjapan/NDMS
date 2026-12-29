@@ -5,6 +5,7 @@ pub(crate) mod automation_loop;
 mod capture;
 mod history;
 pub(crate) mod input_setup;
+pub(crate) mod live_audio;
 pub(crate) mod live_midi;
 mod mcp;
 mod monitor;

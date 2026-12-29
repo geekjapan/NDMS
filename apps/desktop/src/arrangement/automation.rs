@@ -339,6 +339,7 @@ impl Arrangement {
         rect: Rect,
         scale: Scale<'_>,
         canonical: Scale<'_>,
+        take: Option<&crate::record::live_audio::AudioTake>,
         output: &mut ArrangementInput,
     ) {
         let painter = ui.painter().with_clip_rect(rect);
@@ -367,6 +368,9 @@ impl Arrangement {
                     themed(MUTED),
                 );
             }
+        }
+        if let Some(take) = take {
+            audio_take::paint(&painter, rect, canonical, &song.tempo, take);
         }
         let grid = self.edit_grid(song);
         self.lanes.show(

@@ -809,6 +809,7 @@ pub(super) mod tests {
                         beat: takes.first().map_or(0.0, |take| take.now),
                         playing: false,
                         recording: takes,
+                        audio_recording: &[],
                         session_recording: &[],
                         pending_audio_track: None,
                     },

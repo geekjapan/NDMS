@@ -9,7 +9,7 @@ use crate::song::Waveform;
 use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, ClipWarp};
 
 /// The channels of a stereo clip are stacked from this content height, a row of 80 px.
-const MIN_SPLIT_HEIGHT: f32 = 56.0;
+pub(super) const MIN_SPLIT_HEIGHT: f32 = 56.0;
 
 pub(super) struct AudioWaveform<'a> {
     pub(super) id: ClipId,

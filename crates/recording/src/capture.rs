@@ -602,7 +602,7 @@ pub fn open_rolling(
     )
 }
 
-/// Open an Arrangement take with a MIDI preview for each recorded track.
+/// Open an Arrangement take with a preview for each recorded MIDI and audio track.
 /// A rolling take resolves its placement before the writer admits input.
 pub fn open_arrangement_with_midi_previews(
     recovery_parent: &Path,
@@ -621,6 +621,10 @@ pub fn open_arrangement_with_midi_previews(
             }
         })
         .collect::<Vec<_>>();
+    previews.extend(
+        (config.audio.iter())
+            .map(|route| TakePreview::wave(route.track, config.begin(), route.channels)),
+    );
     previews.sort_unstable_by_key(TakePreview::track);
     open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
 }
@@ -722,7 +726,8 @@ fn open_with_span(
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
-    let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
+    let summary = previews.iter().any(TakePreview::is_summary);
+    let refresh_preview = Duration::from_millis(if summary { 250 } else { 16 });
     let writer_preview = preview_state.clone();
     let (flush_requests, requests) = mpsc::channel::<mpsc::Sender<()>>();
     let worker = thread::Builder::new()

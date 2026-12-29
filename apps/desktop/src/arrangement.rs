@@ -30,6 +30,7 @@ use crate::workspace_ui::dock::TrackHeadersSide;
 use serde_json::Value;
 
 pub(crate) mod add_track;
+mod audio_take;
 mod audio_waveform;
 use audio_waveform::AudioWaveform;
 mod automation;
@@ -83,6 +84,7 @@ pub(crate) struct ArrangementTransport<'a> {
     pub(crate) beat: f64,
     pub(crate) playing: bool,
     pub(crate) recording: &'a [MidiTake],
+    pub(crate) audio_recording: &'a [crate::record::live_audio::AudioTake],
     pub(crate) session_recording: &'a [crate::record::SessionClipPreview],
     pub(crate) pending_audio_track: Option<ArrangementAudioImports<'a>>,
 }
@@ -93,6 +95,7 @@ impl From<(f64, bool)> for ArrangementTransport<'_> {
             beat,
             playing,
             recording: &[],
+            audio_recording: &[],
             session_recording: &[],
             pending_audio_track: None,
         }
@@ -1172,6 +1175,7 @@ impl Arrangement {
             beat: position,
             playing,
             recording,
+            audio_recording,
             session_recording,
             pending_audio_track,
         } = transport.into();
@@ -1640,6 +1644,7 @@ impl Arrangement {
                             Color32::from_white_alpha(3),
                         );
                     }
+                    let audio_take = audio_recording.iter().find(|take| take.track == track.id);
                     if self.automation.shows(self.automation_mode, Some(track.id)) {
                         self.show_automation_track(
                             ui,
@@ -1649,6 +1654,7 @@ impl Arrangement {
                             lane,
                             scale,
                             canonical_scale,
+                            audio_take,
                             &mut result,
                         );
                         continue;
@@ -1817,6 +1823,9 @@ impl Arrangement {
                                 |pitch| pitches.place(area, pitch),
                             );
                         }
+                    }
+                    if let Some(take) = audio_take {
+                        audio_take::paint(&painter, lane, canonical_scale, &song.tempo, take);
                     }
                     if let Some(pending) =
                         placeholder.as_ref().filter(|p| p.track == Some(track.id))

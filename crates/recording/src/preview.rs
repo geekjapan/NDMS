@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_midi::MidiEventKind;
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use crate::spool::{AudioFrame, Event};
+use crate::wave::{Wave, WaveChannel};
 
 const PEAKS: usize = 48;
 const NOTES: usize = 128;
@@ -53,6 +54,10 @@ enum Content {
         stride: u64,
         stereo: bool,
     },
+    Wave {
+        wave: Wave,
+        stereo: bool,
+    },
     Midi(Vec<PreviewNote>),
 }
 
@@ -84,12 +89,54 @@ impl TakePreview {
         }
     }
 
+    /// An Arrangement take with the shape of each channel.
+    pub(crate) fn wave(track: usize, start: u64, channels: u16) -> Self {
+        Self {
+            content: Content::Wave {
+                wave: Wave::default(),
+                stereo: channels == 2,
+            },
+            ..Self::new(track, start, None)
+        }
+    }
+
     pub fn track(&self) -> usize {
         self.track
     }
 
-    pub(crate) fn is_audio(&self) -> bool {
+    pub fn is_audio(&self) -> bool {
+        matches!(self.content, Content::Audio { .. } | Content::Wave { .. })
+    }
+
+    /// A coarse shape that a remote controller shows for a Session slot.
+    pub(crate) fn is_summary(&self) -> bool {
         matches!(self.content, Content::Audio { .. })
+    }
+
+    /// The capture frame after the last accepted sample of an Arrangement audio take.
+    pub fn wave_end(&self) -> Option<u64> {
+        (matches!(self.content, Content::Wave { .. }) && self.end > self.start).then_some(self.end)
+    }
+
+    pub fn is_stereo(&self) -> bool {
+        match self.content {
+            Content::Audio { stereo, .. } | Content::Wave { stereo, .. } => stereo,
+            Content::Midi(_) => false,
+        }
+    }
+
+    /// The lowest and the highest sample of an Arrangement audio take between two capture
+    /// frames of one loop pass, or nothing where the pass has no sample.
+    pub fn levels(
+        &self,
+        channel: WaveChannel,
+        frames: Range<u64>,
+        pass: Range<u64>,
+    ) -> Option<[f32; 2]> {
+        match &self.content {
+            Content::Wave { wave, .. } => wave.levels(channel, frames, pass),
+            Content::Audio { .. } | Content::Midi(_) => None,
+        }
     }
 
     pub fn peaks(&self) -> &[f32] {
@@ -102,11 +149,19 @@ impl TakePreview {
     pub fn notes(&self) -> &[PreviewNote] {
         match &self.content {
             Content::Midi(notes) => notes,
-            Content::Audio { .. } => &[],
+            Content::Audio { .. } | Content::Wave { .. } => &[],
         }
     }
 
     pub(crate) fn audio(&mut self, packet: &AudioFrame) -> bool {
+        if let Content::Wave { wave, stereo } = &mut self.content {
+            if packet.frame < self.start {
+                return false;
+            }
+            wave.push(packet.frame, packet.samples, *stereo);
+            self.end = packet.frame.saturating_add(1);
+            return true;
+        }
         let Content::Audio {
             peaks,
             stride,
