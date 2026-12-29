@@ -2533,7 +2533,7 @@ impl Desktop {
                             if ui.available_width() >= 72. {
                                 ui.label(
                                     digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0)
-                                        .color(MUTED),
+                                        .color(role("TextMuted")),
                                 );
                             }
                         },
@@ -2900,7 +2900,7 @@ impl Desktop {
                                     ui.label(
                                         RichText::new(path.to_string_lossy())
                                             .size(11.0)
-                                            .color(MUTED),
+                                            .color(role("TextMuted")),
                                     );
                                     if ui.add(quiet_button(tr("Version history…"))).clicked() {
                                         actions.push(Action::History);
@@ -3094,7 +3094,7 @@ impl Desktop {
                                 "Choose a Nota project bundle to view its arrangement and mix.",
                             ))
                             .size(16.0)
-                            .color(MUTED),
+                            .color(role("TextMuted")),
                         );
                         ui.add_space(24.0);
                         ui.horizontal(|ui| {
@@ -3119,6 +3119,7 @@ impl Desktop {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
+                            ui.visuals_mut().hyperlink_color = role("TextSecondary");
                             let docs = ui.link(tr("Documentation"));
                             if project_focus(ui, docs).clicked() {
                                 documentation::Page::FirstTrack.open(ctx);
@@ -3137,7 +3138,7 @@ impl Desktop {
                     ui.painter().vline(
                         right.left() - 19.0,
                         right.y_range(),
-                        Stroke::new(1.0, LINE),
+                        Stroke::new(1.0, role("Rule")),
                     );
                     let list = ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
                         ui.label(strong(tr("Recent projects"), 19.0));
@@ -3266,7 +3267,7 @@ impl Desktop {
                 ui.painter().vline(
                     left,
                     response.rect.shrink(6.0).y_range(),
-                    Stroke::new(2.0, AMBER),
+                    Stroke::new(2.0, role("Accent")),
                 );
             }
             response.widget_info(|| {
@@ -3765,7 +3766,7 @@ impl Desktop {
                 let result = egui::Modal::new("export-failed".into()).show(ctx, |ui| {
                     ui.set_width(415.0);
                     ui.label(strong(tr("Could not export audio"), 21.0));
-                    ui.colored_label(DANGER, &error);
+                    ui.colored_label(role("Danger"), &error);
                     ui.horizontal(|ui| {
                         if ui.add(quiet_button(tr("Close"))).clicked() {
                             Some(false)
@@ -3958,10 +3959,10 @@ impl Desktop {
                         ui.label(
                             RichText::new(path.to_string_lossy())
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(role("TextMuted")),
                         );
                     }
-                    ui.label(digits(&offer.saved_at, 10.0).color(MUTED));
+                    ui.label(digits(&offer.saved_at, 10.0).color(role("TextMuted")));
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
                         if ui.add(quiet_button(tr("Later"))).clicked() {
@@ -4243,7 +4244,7 @@ fn inspect_selection(
         match &clip.content {
             ClipContent::Audio { reference, .. } => {
                 ui.label(secondary(tr("Audio source")));
-                ui.label(RichText::new(reference).size(11.0).color(MUTED));
+                ui.label(RichText::new(reference).size(11.0).color(role("TextMuted")));
                 if let Some(waveform) = workspace.assets.waveforms.get(reference) {
                     match waveform {
                         Ok(waveform) => property(
@@ -4252,7 +4253,7 @@ fn inspect_selection(
                             &format!("{} Hz", waveform.sample_rate),
                         ),
                         Err(error) => {
-                            ui.label(RichText::new(error).color(DANGER));
+                            ui.label(RichText::new(error).color(role("Danger")));
                         }
                     }
                 }
@@ -4289,7 +4290,7 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
             ui.label(secondary(tr("Approved Audio Unit processing is active.")));
         }
         Some(Err(error)) => {
-            ui.label(strong(tr("Playback unavailable"), 15.0).color(WARNING));
+            ui.label(strong(tr("Playback unavailable"), 15.0).color(role("Warning")));
             ui.label(secondary(error));
             ui.separator();
         }
@@ -4305,12 +4306,12 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
         ui.label(
             RichText::new(language.text(warning))
                 .size(12.0)
-                .color(WARNING),
+                .color(role("Warning")),
         );
     }
     for (reference, error) in &workspace.assets.waveforms {
         if let Err(error) = error {
-            ui.label(strong(reference, 12.0).color(DANGER));
+            ui.label(strong(reference, 12.0).color(role("Danger")));
             ui.label(secondary(error));
         }
     }
@@ -4453,10 +4454,11 @@ const PROJECT_FOCUS: &str = "project-file-control-focus";
 pub(super) fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response {
     if response.enabled() && response.has_focus() {
         ui.data_mut(|data| data.insert_temp(egui::Id::new(PROJECT_FOCUS), response.id));
+        // NotaTheme.axaml:1205.
         ui.painter().rect_stroke(
             response.rect.expand(2.0),
             ui.style().interact(&response).corner_radius,
-            Stroke::new(2.0, INK),
+            Stroke::new(2.0, role("Accent")),
             egui::StrokeKind::Outside,
         );
     }
@@ -4576,7 +4578,7 @@ impl crate::McpSettings {
             ui.ctx().copy_text(format!("{config:#}"));
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).color(DANGER));
+            ui.label(RichText::new(error).color(role("Danger")));
         }
     }
 }
@@ -4589,8 +4591,8 @@ fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(role_color("SurfaceAbyss", WELL))
-        .stroke(Stroke::new(1.0, role_color("BorderDefault", LINE)))
+        .fill(role("SurfaceAbyss"))
+        .stroke(Stroke::new(1.0, role("BorderDefault")))
         .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {

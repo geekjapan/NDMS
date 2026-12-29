@@ -9,7 +9,7 @@ use ndms_export::{ExportFormat, ExportOptions, StemDestination, StemRouting};
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::settings::Translation;
-use crate::theme::{DANGER, primary_button, quiet_button, secondary, strong, text_edit};
+use crate::theme::{primary_button, quiet_button, role, secondary, strong, text_edit};
 use crate::{ExportDraft, Workspace, files};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -325,7 +325,7 @@ impl ExportForm {
             } else {
                 tr("End must be after start.")
             };
-            ui.label(RichText::new(error).color(DANGER));
+            ui.label(RichText::new(error).color(role("Danger")));
             None
         };
         let create_folder = draft.mode == files::ExportMode::Stems
