@@ -27,20 +27,30 @@ const MOTION: &[&str] = &[
     "Level",
     "Pan",
 ];
-const MACRO_TARGETS: &[&str] = &[
-    "Pitch",
-    "Warp",
-    "Osc 2 pitch",
-    "Osc 2 level",
-    "Position",
-    "Sub level",
-    "Cutoff",
-    "Resonance",
-    "Unison",
-    "Level",
-    "Drive",
-    "Pan",
+const MACRO_TARGETS: [(&str, &str); 12] = [
+    ("Pitch", "pitch"),
+    ("Warp", "shape"),
+    ("Osc 2 pitch", "interval"),
+    ("Osc 2 level", "layer"),
+    ("Position", "shimmer"),
+    ("Sub level", "weight"),
+    ("Cutoff", "air"),
+    ("Resonance", "edge"),
+    ("Unison", "width"),
+    ("Level", "swell"),
+    ("Drive", "grit"),
+    ("Pan", "place"),
 ];
+
+fn cycle(response: &egui::Response, current: usize, count: usize) -> usize {
+    if response.clicked() {
+        (current + 1) % count
+    } else if response.secondary_clicked() {
+        (current + count - 1) % count
+    } else {
+        current
+    }
+}
 
 fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     // Nested labelled controls need their own line in the narrow dock.
@@ -289,19 +299,70 @@ pub(super) fn global(ui: &mut Ui, show_macros: bool, controls: &mut Controls<'_>
         .show(ui, |ui| {
             let page_id = ui.id().with("macro-page");
             let mut page = ui.data(|data| data.get_temp::<usize>(page_id).unwrap_or_default());
-            row(ui, |ui| {
-                for (index, label) in ["1–3", "4–6", "7–8"].into_iter().enumerate() {
+            let active: [bool; 8] =
+                std::array::from_fn(|m| (controls.value(&format!("mac{m}amt")) - 0.5).abs() > 0.01);
+            let pages = ["1–3", "4–6", "7–8"];
+            let used =
+                |range: std::ops::Range<usize>| active[range].iter().filter(|&&on| on).count();
+            ui.horizontal_wrapped(|ui| {
+                for (index, label) in pages.into_iter().enumerate() {
                     ui.selectable_value(&mut page, index, label);
                 }
+                ui.label(theme::secondary(format!("{}/8 in use", used(0..8))));
             });
-            ui.data_mut(|data| data.insert_temp(page_id, page));
-            for index in page * 3..((page + 1) * 3).min(8) {
+            let macros = |page: usize| page * 3..((page + 1) * 3).min(8);
+            for index in macros(page) {
                 let prefix = format!("mac{index}");
+                let dest = format!("{prefix}dest");
+                let limit = (MACRO_TARGETS.len() - 1) as f64;
+                let current = (controls.value(&dest) * limit).round_ties_even() as usize;
+                let (target, word) = MACRO_TARGETS[current];
+                let mut label = format!("Macro {}", index + 1);
+                let mut text = format!("→ {target}");
+                if active[index] {
+                    label.push_str(&format!(" · {word}"));
+                } else {
+                    text.push_str(" · off");
+                }
                 row(ui, |ui| {
-                    controls.number(ui, &format!("{prefix}val"), &format!("Macro {}", index + 1));
-                    controls.choice(ui, &format!("{prefix}dest"), "Target", MACRO_TARGETS);
+                    controls.number(ui, &format!("{prefix}val"), &label);
+                    ui.horizontal_wrapped(|ui| {
+                        let button = ui
+                            .button(text)
+                            .on_hover_text("Click for next target, right-click for previous");
+                        let mut next = cycle(&button, current, MACRO_TARGETS.len());
+                        let menu = ui.menu_button("Target", |ui| {
+                            for (i, (name, _)) in MACRO_TARGETS.iter().enumerate() {
+                                if ui.selectable_value(&mut next, i, *name).clicked() {
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(param) = controls.parameter(&dest) {
+                            super::super::parameters::instrument_control(
+                                ui,
+                                &menu.response,
+                                controls.card,
+                                controls.chain,
+                                param.index,
+                            );
+                        }
+                        if next != current {
+                            controls.set(&dest, next as f64 / limit);
+                        }
+                    });
                     controls.scaled(ui, &format!("{prefix}amt"), "Amount", -100.0, 100.0, "%");
                 });
             }
+            let next = (page + 1) % pages.len();
+            let usage = match used(macros(next)) {
+                0 => "free".to_owned(),
+                n => format!("{n} in use"),
+            };
+            let pager = ui
+                .button(format!("M{} · {usage}", pages[next]))
+                .on_hover_text("Click for next page, right-click for previous");
+            page = cycle(&pager, page, pages.len());
+            ui.data_mut(|data| data.insert_temp(page_id, page));
         });
 }
