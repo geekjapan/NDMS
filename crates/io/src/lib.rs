@@ -630,6 +630,16 @@ impl Output {
         self.monitor.set(monitor)
     }
 
+    /// Replace the entire set of authorized inputs on one callback boundary.
+    pub fn set_monitors(&mut self, monitors: Vec<OutputMonitor>) -> Result<(), IoError> {
+        if self.stream.is_none() {
+            return Err(IoError::AudioDeviceUnavailable(
+                self.config.device_id.clone(),
+            ));
+        }
+        self.monitor.replace(monitors)
+    }
+
     /// Mix owner-approved stereo frames through this already-open output, starting at frame zero.
     pub fn play_sample_preview(&mut self, samples: audition::Frames, sample_rate: u32) -> bool {
         !self.status().needs_reconnect
@@ -970,25 +980,29 @@ fn render_output<T: Copy>(
         || monitor.mix.is_some()
         || stereo.is_some()
     {
-        let (mut track_input, mut main_input) = match monitor.active.as_mut() {
-            Some(active) if active.track.is_some() => (Some(active), None),
-            active => (None, active),
+        let (tracks, mut main_input) = match monitor.active.as_mut() {
+            Some(group) => (group.tracks.as_mut_slice(), group.main.as_mut()),
+            None => (&mut [][..], None),
         };
-        let target = track_input
-            .as_ref()
-            .and_then(|active| active.track.map(|route| (active.generation, route)));
-        let mut used = false;
-        let mut read = |frames: &mut [[f32; 2]]| {
-            used = track_input
-                .as_mut()
-                .is_some_and(|active| active.sink.mix_live(active.generation, frames, active.gain));
-            used
+        let mut live = false;
+        for track in &mut *tracks {
+            track.index = track
+                .input
+                .track
+                .and_then(|route| callback.monitor_track(track.input.generation, route));
+            live |= track.index.is_some();
+            track.used = false;
+        }
+        tracks.sort_unstable_by_key(|track| track.index);
+        let mut read = |index, _, frames: &mut [[f32; 2]]| {
+            let Ok(slot) = tracks.binary_search_by_key(&Some(index), |track| track.index) else {
+                return false;
+            };
+            let track = &mut tracks[slot];
+            let input = &mut track.input;
+            track.used = input.sink.mix_live(input.generation, frames, input.gain);
+            track.used
         };
-        let track_monitor = target.map(|(generation, route)| ndms_realtime::DeviceTrackMonitor {
-            generation,
-            route,
-            read: &mut read,
-        });
         let mut mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
             if let Some(active) = main_input.as_mut() {
                 active.sink.mix(active.generation, frames, active.gain);
@@ -1003,9 +1017,11 @@ fn render_output<T: Copy>(
                 stereo.observe(frames, config.sample_rate);
             }
         };
-        callback.render(convert, Some(&mut mix_main), track_monitor);
-        if !used && let Some(active) = track_input {
-            active.sink.discard();
+        callback.render_with_sources(convert, Some(&mut mix_main), live.then_some(&mut read));
+        for track in tracks {
+            if !track.used {
+                track.input.sink.discard();
+            }
         }
     } else {
         callback.render(convert, None, None);

@@ -11,15 +11,26 @@ pub struct OutputMonitor {
     pub sink: MonitorOutput,
 }
 
+pub(crate) struct Monitors {
+    pub(crate) main: Option<OutputMonitor>,
+    pub(crate) tracks: Vec<Track>,
+}
+
+pub(crate) struct Track {
+    pub(crate) input: OutputMonitor,
+    pub(crate) index: Option<usize>,
+    pub(crate) used: bool,
+}
+
 pub(crate) struct MonitorControl {
-    pending: Producer<Option<OutputMonitor>>,
-    retired: Consumer<OutputMonitor>,
+    pending: Producer<Option<Monitors>>,
+    retired: Consumer<Monitors>,
 }
 
 pub(crate) struct MonitorEndpoint {
-    pending: Consumer<Option<OutputMonitor>>,
-    retired: Producer<OutputMonitor>,
-    pub(crate) active: Option<OutputMonitor>,
+    pending: Consumer<Option<Monitors>>,
+    retired: Producer<Monitors>,
+    pub(crate) active: Option<Monitors>,
     pub(crate) audition: crate::audition::Mix,
     pub(crate) mix: Option<crate::OutputMix>,
     pub(crate) stereo: Option<ndms_engine::StereoMaster>,
@@ -50,13 +61,32 @@ pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEnd
 
 impl MonitorControl {
     pub(crate) fn set(&mut self, monitor: Option<OutputMonitor>) -> Result<(), IoError> {
+        self.replace(monitor.into_iter().collect())
+    }
+
+    pub(crate) fn replace(&mut self, monitors: Vec<OutputMonitor>) -> Result<(), IoError> {
         while self.retired.pop().is_ok() {}
-        if monitor
-            .as_ref()
-            .is_some_and(|monitor| !(0.0..=1.0).contains(&monitor.gain))
-        {
+        if monitors.iter().any(|m| !(0.0..=1.0).contains(&m.gain)) {
             return Err(IoError::InvalidMonitorGain);
         }
+        let mut group = Monitors {
+            main: None,
+            tracks: Vec::with_capacity(monitors.len()),
+        };
+        for input in monitors {
+            if input.track.is_none() {
+                if group.main.replace(input).is_some() {
+                    return Err(IoError::InvalidInputRoutes);
+                }
+            } else {
+                group.tracks.push(Track {
+                    input,
+                    index: None,
+                    used: false,
+                });
+            }
+        }
+        let monitor = (group.main.is_some() || !group.tracks.is_empty()).then_some(group);
         self.pending.push(monitor).map_err(|_| IoError::MonitorBusy)
     }
 }
@@ -105,7 +135,7 @@ pub(crate) fn shared_clock_selftest() -> bool {
         return false;
     }
     device.refresh();
-    let Some(monitor) = &mut device.active else {
+    let Some(monitor) = device.active.as_mut().and_then(|group| group.main.as_mut()) else {
         return false;
     };
     let mut first = [[0.0; 2]; FIRST];

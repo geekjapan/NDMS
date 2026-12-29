@@ -56,11 +56,42 @@ pub struct DeviceCallback<'a, T> {
 }
 
 impl<T: Copy> DeviceCallback<'_, T> {
+    /// Resolve the authorized route against the graph pinned for this callback.
+    pub fn monitor_track(&self, generation: u64, route: HardwareMonitorRoute) -> Option<usize> {
+        let graph = self.endpoint.active.as_ref()?;
+        if !self.valid || generation != graph.stamp.generation {
+            return None;
+        }
+        graph.renderer.hardware_monitor_track(route)
+    }
+
     pub fn render(
+        self,
+        convert: impl FnMut(f32) -> T,
+        monitor: Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        let mut input = track_monitor.and_then(|monitor| {
+            Some((
+                self.monitor_track(monitor.generation, monitor.route)?,
+                monitor.read,
+            ))
+        });
+        let active = input.is_some();
+        let mut source = |track, _, frames: &mut [[f32; 2]]| {
+            input
+                .as_mut()
+                .is_some_and(|(index, read)| *index == track && read(frames))
+        };
+        self.render_with_sources(convert, monitor, active.then_some(&mut source));
+    }
+
+    /// Render the tracks resolved by monitor_track before applying the device mix.
+    pub fn render_with_sources(
         self,
         mut convert: impl FnMut(f32) -> T,
         monitor: Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<DeviceTrackMonitor<'_>>,
+        track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         if !self.valid {
             self.output.fill(convert(0.0));
@@ -2112,7 +2143,7 @@ impl AudioEndpoint {
         routes: Option<[usize; 4]>,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
-        mut track_monitor: Option<DeviceTrackMonitor<'_>>,
+        mut track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let callback_frames = output.len().checked_div(channels).unwrap_or(0);
         let hybrid_began = self.begin_hybrid_callback(callback_frames);
@@ -2146,7 +2177,7 @@ impl AudioEndpoint {
                     routes.map(|_| &mut cue[..frames.len()]),
                     &mut peak,
                     &mut monitor,
-                    track_monitor.as_mut(),
+                    track_monitor.as_deref_mut(),
                 );
                 if self.faulted {
                     output.fill(silence);
@@ -2632,25 +2663,11 @@ impl AudioEndpoint {
         mut cue: Option<&mut [[f32; 2]]>,
         peak: &mut [f32; 2],
         monitor: &mut Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<&mut DeviceTrackMonitor<'_>>,
+        mut source: Option<&mut MonitorSource<'_>>,
     ) {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
-        let mut track_monitor = track_monitor
-            .filter(|monitor| monitor.generation == stamp.generation)
-            .and_then(|monitor| {
-                let track = graph.renderer.hardware_monitor_track(monitor.route)?;
-                Some((track, &mut *monitor.read))
-            });
-        let has_track_monitor = track_monitor.is_some();
-        let mut source = |track, _, frames: &mut [[f32; 2]]| {
-            let Some((_, read)) = track_monitor.as_mut().filter(|(index, _)| *index == track)
-            else {
-                return false;
-            };
-            read(frames)
-        };
-        let mut source: Option<&mut MonitorSource<'_>> = has_track_monitor.then_some(&mut source);
+        let has_track_monitor = source.is_some();
         let prefix_len = self.count_in.prefix_len(frames.len());
         if !frames.is_empty()
             && self.count_in.is_active()

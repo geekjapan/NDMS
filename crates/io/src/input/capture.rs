@@ -90,7 +90,7 @@ pub(super) struct Capture {
     device_start: Option<i64>,
     output_clock: Option<(super::RecordingClock, u32)>,
     routes: Vec<InputRoute>,
-    monitor: Option<InputMonitor>,
+    monitors: Vec<super::monitor::Feed>,
     blocks: Option<BlockProducer>,
     writer: Option<super::InputWriter>,
 }
@@ -120,7 +120,7 @@ impl Capture {
             device_start: None,
             output_clock: None,
             routes,
-            monitor,
+            monitors: monitor.into_iter().map(Into::into).collect(),
             blocks: None,
             writer: None,
         })
@@ -144,8 +144,20 @@ impl Capture {
         }
     }
 
+    pub(super) fn with_monitors(
+        channels: u16,
+        generation: u64,
+        monitors: Vec<super::monitor::Feed>,
+    ) -> Self {
+        Self {
+            generation,
+            monitors,
+            ..Self::empty(channels)
+        }
+    }
+
     pub(super) fn monitor_only(&self) -> bool {
-        self.monitor.is_some() && self.routes.is_empty()
+        !self.monitors.is_empty() && self.routes.is_empty()
     }
 
     fn empty(channels: u16) -> Self {
@@ -157,7 +169,7 @@ impl Capture {
             device_start: None,
             output_clock: None,
             routes: Vec::new(),
-            monitor: None,
+            monitors: Vec::new(),
             blocks: None,
             writer: None,
         }
@@ -346,18 +358,12 @@ impl Capture {
     }
 
     fn publish_monitor<T: Copy>(&mut self, data: &[T], convert: impl Fn(T) -> f32) {
-        if let Some(monitor) = &mut self.monitor {
-            let channels = self.channels;
-            let mut stereo = [[0.0; 2]; 128];
-            for data in data.chunks(channels * stereo.len()) {
-                let count = data.len() / channels;
-                for (dst, src) in stereo.iter_mut().zip(data.chunks_exact(channels)) {
-                    *dst = monitor.channels.frame(src, &convert);
-                }
-                let accepted = monitor.sink.push(self.generation, &stereo[..count]);
+        for monitor in &mut self.monitors {
+            let dropped = monitor.publish(self.generation, self.channels, data, &convert);
+            if dropped != 0 {
                 self.state
                     .monitor_dropped_frames
-                    .fetch_add((count - accepted) as u64, Relaxed);
+                    .fetch_add(dropped, Relaxed);
             }
         }
     }
