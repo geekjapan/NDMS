@@ -149,3 +149,30 @@ fn relearning_replaces_only_duplicate_rows_for_that_target_and_undo_restores_the
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().midi_map_rows(), original);
 }
+
+#[test]
+fn relearning_onto_an_occupied_source_preserves_its_first_feedback_target() {
+    let mut song = project();
+    let id = song.track_id(0).unwrap();
+    let gain = SongMidiTarget::Mixer(ControllerTarget::Gain(id));
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(id));
+    song.apply_manual(song.stamp(), &[mapping(gain, 17), mapping(pan, 17)])
+        .unwrap();
+    let order = |p: &ProjectSession| p.song_midi_mappings().map(|m| m.target).collect::<Vec<_>>();
+    assert_eq!(order(&song), [gain, pan]);
+    let mut range = mapping(gain, 17);
+    if let Command::SetSongMidiMapping {
+        mapping: Some(binding),
+        ..
+    } = &mut range
+    {
+        binding.min = 0.4;
+    }
+    song.apply_manual(song.stamp(), &[range]).unwrap();
+    assert_eq!(order(&song), [gain, pan]);
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(order(&song), [pan]);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(order(&song), [gain, pan]);
+}
