@@ -674,6 +674,8 @@ impl Language {
             "Smaller" => "小",
             "Larger" => "大",
             "Largest" => "最大",
+            "Outputs" => "出力",
+            "Main, Cue and test tone" => "メイン、キューとテスト音",
             "Audio engine" => "オーディオエンジン",
             "Shortcuts" => "ショートカット",
             "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
@@ -1293,7 +1295,9 @@ impl Language {
             }
             "Project version history" => "プロジェクトの版履歴",
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
-            "Audio playback from disk or memory" => "ディスクまたはメモリからのオーディオ再生",
+            "Output format, CPU check and audio playback" => {
+                "出力形式、CPU チェックとオーディオ再生"
+            }
             "Choose and name recording inputs" => "録音入力の選択と名前の設定",
             "MIDI input ports and per-note expression" => "MIDI 入力ポートとノートごとの表現",
             "Play notes or drive mapped controls" => "ノートの演奏や割り当てた操作",
@@ -2032,6 +2036,8 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionPage {
+    Audio,
+    Outputs,
     Inputs,
     Gamepads,
     Remote,
@@ -2049,7 +2055,6 @@ enum Page {
     Library,
     Updates,
     Shortcuts,
-    AudioEngine,
     Midi,
     Plugins,
     Connection(ConnectionPage),
@@ -2059,7 +2064,8 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
     (
         "Devices",
         &[
-            Page::AudioEngine,
+            Page::Connection(ConnectionPage::Audio),
+            Page::Connection(ConnectionPage::Outputs),
             Page::Connection(ConnectionPage::Inputs),
             Page::Midi,
             Page::Connection(ConnectionPage::Gamepads),
@@ -2103,7 +2109,14 @@ impl Page {
             Self::Library => ("Library", "Project version history", '☰'),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
-            Self::AudioEngine => ("Audio engine", "Audio playback from disk or memory", '♪'),
+            Self::Connection(ConnectionPage::Outputs) => {
+                ("Outputs", "Main, Cue and test tone", '♪')
+            }
+            Self::Connection(ConnectionPage::Audio) => (
+                "Audio engine",
+                "Output format, CPU check and audio playback",
+                '♪',
+            ),
             Self::Connection(ConnectionPage::Inputs) => {
                 ("Inputs", "Choose and name recording inputs", '◎')
             }
@@ -2164,11 +2177,12 @@ impl Page {
                 settings_switch(ui, &mut draft.gamepad_enabled, tr("Enable gamepad input"));
                 connection_panel(page, ui, draft);
             }
-            Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Layout => draft.dock_placement.show(ui, &translation),
             Page::Language => unreachable!("Language uses the translation library"),
             Page::Updates => unreachable!("Updates use the release checker"),
-            Page::AudioEngine => {
+            Page::Connection(page @ ConnectionPage::Audio) => {
+                connection_panel(page, ui, draft);
+                ui.separator();
                 ui.add_enabled(
                     can_change_storage,
                     egui::Checkbox::new(
@@ -2211,6 +2225,7 @@ impl Page {
                 );
                 ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
             }
+            Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Editing => {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr("Session grid"));
@@ -2757,7 +2772,7 @@ impl Settings {
     }
 
     pub(crate) fn open_audio(&mut self) {
-        self.open_page(Page::AudioEngine);
+        self.open_page(Page::Connection(ConnectionPage::Audio));
     }
 
     pub(crate) fn open_plugins(&mut self) {
@@ -3313,6 +3328,7 @@ mod tests {
             [
                 "Devices",
                 "Audio engine",
+                "Outputs",
                 "Inputs",
                 "MIDI",
                 "Gamepads",
@@ -3380,7 +3396,11 @@ mod tests {
             .0;
 
         let mut update = frame(&mut settings, None);
-        for _ in 0..16 {
+        let pages = SETTINGS_NAVIGATION
+            .iter()
+            .map(|(_, group)| group.len())
+            .sum::<usize>();
+        for _ in 0..=pages {
             if update.focus == shortcut {
                 break;
             }
@@ -3543,7 +3563,7 @@ mod tests {
         theme::install_offscreen(&ctx, false);
         let mut settings = Settings::default();
         settings.current.language = Language::Japanese;
-        settings.page = Page::AudioEngine;
+        settings.page = Page::Connection(ConnectionPage::Audio);
         settings.open();
         let frame = |settings: &mut Settings, stopped, events| {
             ctx.run(

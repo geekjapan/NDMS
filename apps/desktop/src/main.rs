@@ -4221,7 +4221,10 @@ impl Desktop {
                         &workspace.song.tempo,
                         frames,
                     ) {
-                        Ok(()) => self.notice = None,
+                        Ok(()) => {
+                            self.devices.sync_buffer(&self.playback);
+                            self.notice = None;
+                        }
                         Err(error) => self.error("Could not change the audio buffer", error),
                     }
                 }
@@ -4249,7 +4252,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::ConnectAsio(selection) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();
@@ -4257,6 +4260,7 @@ impl Desktop {
                         .playback
                         .connect_asio(ctx, &workspace.session, selection);
                     self.recording.sync_asio_input(self.playback.asio_input());
+                    self.devices.sync_asio_rate(&self.playback);
                     match result {
                         Ok(()) => self.notice = None,
                         Err(error) => self.error("Could not connect audio output", error),
@@ -4265,7 +4269,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::AsioControlPanel => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before opening the ASIO control panel.");
                 } else if let Err(error) = self.playback.open_asio_panel() {
                     self.error("Could not open the ASIO control panel", error);
@@ -4293,7 +4297,7 @@ impl Desktop {
                 }
             }
             Action::Connect(route) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();

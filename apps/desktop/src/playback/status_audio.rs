@@ -163,7 +163,7 @@ fn buffer_owner(_output: &Output) -> BufferOwner {
     }
 }
 
-fn buffer_label(language: Language, rate: Option<u32>, frames: Option<u32>) -> String {
+pub(super) fn buffer_label(language: Language, rate: Option<u32>, frames: Option<u32>) -> String {
     let Some(frames) = frames else {
         return language.text("Device default").into();
     };
