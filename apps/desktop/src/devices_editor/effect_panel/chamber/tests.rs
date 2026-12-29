@@ -29,6 +29,57 @@ fn wave_marks(output: &FullOutput, graph: Rect) -> usize {
 }
 
 #[test]
+fn chamber_live_reverse_repaints_equal_duration_ir_without_another_edit() {
+    let ctx = test_context();
+    let mut song = session(20);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: IR,
+            value: 1.0,
+        }],
+    )
+    .unwrap();
+    let mut pcm = [[0.0; 2]; 9600];
+    pcm[1200..2100].fill([0.25; 2]);
+    let state = encode_chamber_ir("Pulse", &pcm, 48_000, 1).unwrap();
+    let row = &song.document().manifest()["tracks"][0]["devices"][0];
+    let mut effect = Effect::prepare_with_state(row, Some(&state), 48_000, 64).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let plot_side = || {
+        let frame = frame_with_request(&ctx, &song, vec![], 330.0, Some((48_000.0, &observer))).0;
+        let mut rect = plot(&frame);
+        rect.set_right(rect.center().x);
+        wave_marks(&frame, rect)
+    };
+    assert!(plot_side() > 10);
+    effect.set_parameter(REVERSE as u32, 1.0);
+    for _ in 0..1000 {
+        effect.process(
+            &mut [[0.0; 2]; 64],
+            ndms_effects::ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: false,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        if !effect.needs_stopped_idle_render() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!effect.needs_stopped_idle_render());
+    assert_eq!(plot_side(), 0);
+}
+
+#[test]
 fn chamber_ir_uses_observed_kernel_and_commits_trim_as_one_undo() {
     let ctx = test_context();
     let mut song = session(20);
