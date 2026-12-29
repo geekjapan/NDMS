@@ -47,6 +47,13 @@ ARTIFACT_CONTENT_CHECKS = {
     "linux": "SquashFS extraction with executable and payload SHA-256 verification",
 }
 STAGE_NAMES = {"macos": "NDMS.app", "windows": "NDMS", "linux": "NDMS.AppDir"}
+FORMATS = {"macos": ("dmg", ".dmg"), "windows": ("setup", "-Setup.exe"),
+           "linux": ("appimage", ".AppImage")}
+
+
+def artifact_name(target, version):
+    kind, _ = TARGETS[target]
+    return f"NDMS-{version}-{target}{FORMATS[kind][1]}"
 
 
 def layout(stage, kind):
@@ -418,7 +425,6 @@ def container(triple, stage, artifact, runtime, document):
 def assemble(args):
     kind, _ = TARGETS[args.target]
     stage_name = STAGE_NAMES[kind]
-    extension = {"macos": ".dmg", "windows": "-Setup.exe", "linux": ".AppImage"}[kind]
     output = args.output.resolve()
     output.mkdir()
     try:
@@ -434,7 +440,7 @@ def assemble(args):
                 document = stage_package(args.target, args.binaries.resolve(), stage)
             artifact = None
             if args.operation == "build":
-                artifact = work / f"NDMS-{document['version']}-{args.target}{extension}"
+                artifact = work / artifact_name(args.target, document["version"])
                 receipt = container(args.target, stage, artifact, args.appimage_runtime, document)
                 verify_package(args.target, stage)
             stage.rename(output / stage.name)

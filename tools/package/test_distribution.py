@@ -147,12 +147,13 @@ class DistributionTest(unittest.TestCase):
         override.start()
         self.addCleanup(override.stop)
 
-    def check(self, digest=None, *, tag=None):
+    def check(self, digest=None, *, tag=None, all_targets=False):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", [
             "check_distribution.py", self.target, str(self.stage),
             digest or sha256(self.manifest), str(self.repo),
             *(("--check-local", tag) if tag is not None else ()),
+            *(("--all-targets",) if all_targets else ()),
         ]), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = main()
         return code, stdout.getvalue(), stderr.getvalue()
@@ -221,6 +222,31 @@ class DistributionTest(unittest.TestCase):
         issues = json.loads(stdout)["local_check"]["issues"]
         self.assertIn("docs/release-notes/1.2.3.ja.md", issues)
         self.assertIn("update_api", issues)
+
+    def test_cross_target_summary_uses_locked_sources_without_the_cache(self):
+        self.prepare_local_release()
+        self.build_source_stage()
+        with patch.dict(os.environ, {"CARGO_HOME": str(self.root / "unavailable-cache")}):
+            code, stdout, stderr = self.check(tag="v1.2.3", all_targets=True)
+        self.assertEqual(code, 0, stderr)
+        targets = json.loads(stdout)["source_targets"]
+        self.assertEqual(set(targets), set(TARGETS))
+        for value in targets.values():
+            self.assertEqual(value["cargo_dependencies"], 2)
+            self.assertEqual(value["cargo_notices_missing"], [])
+        self.assertEqual(targets["x86_64-pc-windows-msvc"]["artifact"],
+                         "NDMS-1.2.3-x86_64-pc-windows-msvc-Setup.exe")
+        self.assertEqual(targets["aarch64-apple-darwin"]["artifact"], "NDMS-1.2.3-aarch64-apple-darwin.dmg")
+        self.assertEqual(targets[self.target]["artifact"], "NDMS-1.2.3-x86_64-unknown-linux-gnu.AppImage")
+
+    def test_cross_target_reports_uncovered_notice(self):
+        self.build_source_stage()
+        code, stdout, stderr = self.check(tag="v1.2.3", all_targets=True)
+        self.assertEqual(code, 1, stderr)
+        report = json.loads(stdout)
+        self.assertIn("source_targets", report["local_check"]["issues"])
+        self.assertEqual(report["source_targets"]["aarch64-pc-windows-msvc"]["cargo_notices_missing"],
+                         ["missing 1.0.0"])
 
     def test_uncatalogued_skill_cannot_disappear_from_the_check(self):
         self.write("crates/mcp/resources/skills/plugin/new.md", b"Not listed in the desktop catalog.")

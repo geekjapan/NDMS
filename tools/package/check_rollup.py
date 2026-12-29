@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 
 from inventory import release_version, sha256
 from package import (
-    ARTIFACT_CONTENT_CHECKS, MANIFEST, ROOT, TARGETS, appimage_architecture, file_names, layout,
+    ARTIFACT_CONTENT_CHECKS, FORMATS, MANIFEST, ROOT, TARGETS, appimage_architecture, artifact_name, file_names, layout,
     verify_appimage_runtime,
 )
 from update import digest_key, ordinary
@@ -27,8 +27,6 @@ FEATURE_SOURCE = "https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d9
 # The sorted IDs cover the pinned source lines, including non-bullet entries.
 FEATURE_IDS_SHA256 = "e1d6b5ce51c096682393b6da863429f5c3aa2d8191de26761b99deb7eb78a326"
 
-FORMATS = {"macos": ("dmg", ".dmg"), "windows": ("setup", "-Setup.exe"),
-           "linux": ("appimage", ".AppImage")}
 COMMON = (
     "clean_install", "launch", "open_legacy_project", "physical_playback", "record_midi", "record_audio",
     "edit_undo", "save_as", "restart", "reopen", "export_wav", "legacy_restore", "no_legacy_runtime",
@@ -175,7 +173,7 @@ def local_file(root, name, digest):
 
 def artifact_evidence(path, report, target, version):
     kind, arch = TARGETS[target]
-    name = f"NDMS-{version}-{target}{FORMATS[kind][1]}"
+    name = artifact_name(target, version)
     if report["artifact"] != name or report["contents_check"] != ARTIFACT_CONTENT_CHECKS[kind]:
         raise ValueError("artifact name or container inspection differs")
     result = {"digest": digest_key(report["sha256"]), "file": str(path.parent / name),
