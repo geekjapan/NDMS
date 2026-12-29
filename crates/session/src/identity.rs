@@ -106,8 +106,8 @@ impl Identities {
         self.2.iter().position(|id| *id == device)
     }
 
-    pub(crate) fn append_master_audio_device(&mut self) {
-        self.2.push(DeviceId::new());
+    pub(crate) fn master_audio_devices_mut(&mut self) -> &mut Vec<DeviceId> {
+        &mut self.2
     }
 
     pub fn device_position(&self, id: DeviceId) -> Option<DevicePosition> {
