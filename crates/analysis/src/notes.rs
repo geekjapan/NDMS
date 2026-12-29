@@ -2,6 +2,9 @@
 // Adapted from Nota AudioPitch and MainWindow.Convert at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod harmony;
+
+pub use harmony::detect_harmony;
 use ndms_media::Audio;
 
 use crate::{AnalysisError, Job, Note, Stage, dsp, zeros};

@@ -20,7 +20,7 @@ pub mod text;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use assets::{AssetStatus, Model, Pin, RuntimePin, availability, runtime_pin};
-pub use notes::detect_melody;
+pub use notes::{detect_harmony, detect_melody};
 #[cfg(feature = "onnx")]
 pub use onnx::{OnnxRuntime, OnnxSession};
 pub use onsets::detect_onsets;
