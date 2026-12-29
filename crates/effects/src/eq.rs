@@ -83,7 +83,7 @@ pub(crate) fn prepare(
         _ => Phase::Zero,
     };
     let dsp_rate = phase.rate(rate);
-    let mut eq = Eq {
+    Ok(Box::new(Eq {
         params,
         rate,
         phase,
@@ -101,9 +101,7 @@ pub(crate) fn prepare(
         dc: [0.0; 2],
         quiet_frames: 0,
         meter: None,
-    };
-    eq.update();
-    Ok(Box::new(eq))
+    }))
 }
 
 fn clamp_parameter(index: usize, value: f32) -> f32 {
@@ -737,10 +735,6 @@ impl Processor for Eq {
             // nonfinite inputs on the scalar path so delay state stays bit exact.
             && frames.as_flattened().iter().all(|v| v.to_bits() == 0 || (!silent && v.is_normal()))
         {
-            if active {
-                self.control_remaining =
-                    (usize::from(self.control_remaining) + 16 - frames.len() % 16) as u8 % 16;
-            }
             if let Some(meter) = &mut self.meter {
                 meter.begin();
                 let mut peak = 0.0;
@@ -760,6 +754,12 @@ impl Processor for Eq {
             };
             return;
         }
+        // Nota's settled stereo path leaves the control interval where the last glide ended.
+        let settled = matches!(self.phase, Phase::Zero)
+            && self.bands.iter().zip(&self.target).all(|(state, band)| {
+                !band.enabled
+                    || (band.route == Route::Stereo && state.controls == Some(band.controls))
+            });
         let mut peak = 0.0_f32;
         let mut input_peak = 0.0_f32;
         if let Some(meter) = &mut self.meter {
@@ -768,13 +768,16 @@ impl Processor for Eq {
         for (index, frame) in frames.iter_mut().enumerate() {
             let input = *frame;
             let mut filter = |frame: Frame| {
-                if self.control_remaining == 0 {
-                    for (state, &band) in self.bands.iter_mut().zip(&self.target) {
-                        state.glide(band, self.band_ratio, rate, self.params[ADAPTIVE_Q] >= 0.5);
+                if !settled {
+                    if self.control_remaining == 0 {
+                        let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
+                        for (state, &band) in self.bands.iter_mut().zip(&self.target) {
+                            state.glide(band, self.band_ratio, rate, adaptive);
+                        }
+                        self.control_remaining = 16;
                     }
-                    self.control_remaining = 16;
+                    self.control_remaining -= 1;
                 }
-                self.control_remaining -= 1;
                 let mut frame = frame.map(f64::from);
                 for (state, band) in self.bands.iter_mut().zip(&self.target) {
                     if band.enabled {

@@ -353,6 +353,8 @@ pub(super) struct DynamicEq {
     natural: Natural,
     natural_on: bool,
     dirty: bool,
+    /// Band controls glide only after the first processed block.
+    primed: bool,
     control: usize,
     quiet: usize,
     meter: Option<Meter>,
@@ -382,6 +384,7 @@ impl DynamicEq {
             natural: Natural::default(),
             natural_on: false,
             dirty: false,
+            primed: false,
             control: 0,
             quiet: 0,
             meter: None,
@@ -605,10 +608,14 @@ impl Processor for DynamicEq {
             let dsp_rate = self.dsp_rate();
             for (index, band) in self.bands.iter_mut().enumerate() {
                 let config = BandConfig::read(&self.params, index, self.rate, solo);
+                if !self.primed {
+                    band.glide = config.target;
+                }
                 band.configure(config, self.rate, dsp_rate, phase_changed);
             }
             self.dirty = false;
         }
+        self.primed = true;
         self.solo_key = self.solo_key.filter(|_| solo.is_some());
         if let Some(index) = solo {
             self.rebuild_solo(index);
@@ -754,6 +761,7 @@ impl Processor for DynamicEq {
         self.solo_key = None;
         self.delay.reset();
         self.dirty = false;
+        self.primed = false;
         self.control = 0;
         self.quiet = 0;
         let latency = self.latency_frames();

@@ -431,6 +431,51 @@ fn zero_eq_blocks_keep_meter_time_and_resume_through_band_and_gain_changes() {
 }
 
 #[test]
+fn eq_automation_starts_at_its_first_value_and_glides_from_the_edit() {
+    let noise = |frames| -> Vec<Frame> {
+        (0..frames)
+            .map(|i| {
+                [
+                    (i * 17 % 113) as f32 / 256.0 - 0.2,
+                    (i * 13 % 97) as f32 / 256.0 - 0.2,
+                ]
+            })
+            .collect()
+    };
+    let play = |eq: &mut Effect, frames| {
+        let mut pcm = noise(frames);
+        process(eq, &mut pcm, frames, 48_000, 120.0);
+        pcm
+    };
+    // Band 3 gain of EQ-8 and Dynamic EQ-8.
+    const GAIN: usize = 13;
+    for kind in [0, 13] {
+        let mut automated = Effect::prepare(&config(kind, &[]), 48_000, 512).unwrap();
+        let mut authored = Effect::prepare(&config(kind, &[(GAIN, -12.0)]), 48_000, 512).unwrap();
+        for _ in 0..2 {
+            automated.set_parameter(GAIN as u32, -12.0);
+            assert_eq!(
+                play(&mut automated, 512),
+                play(&mut authored, 512),
+                "{kind}"
+            );
+            automated.set_parameter(GAIN as u32, 6.0);
+            automated.reset();
+            authored.reset();
+        }
+    }
+
+    // A settled EQ-8 does not run its 16-frame control interval.
+    let after = |frames| {
+        let mut eq = Effect::prepare(&config(0, &[]), 48_000, 743).unwrap();
+        play(&mut eq, frames);
+        eq.set_parameter(GAIN as u32, 12.0);
+        play(&mut eq, 512)
+    };
+    assert_eq!(after(743), after(736));
+}
+
+#[test]
 fn legacy_eq3_and_panner_resume_after_silence() {
     let old = config(
         16,
