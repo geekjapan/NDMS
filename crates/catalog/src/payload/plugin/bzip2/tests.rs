@@ -18,10 +18,10 @@ fn words() -> Vec<u8> {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
         let word = seed >> 16;
         out.extend(format!("w{}", word % 97).bytes());
-        if word % 5 == 0 {
+        if word.is_multiple_of(5) {
             out.extend(std::iter::repeat_n(b'-', (word % 23) as usize));
         }
-        out.push(if word % 7 == 0 { b'\n' } else { b' ' });
+        out.push(if word.is_multiple_of(7) { b'\n' } else { b' ' });
     }
     out.truncate(150_000);
     out
