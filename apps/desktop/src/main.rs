@@ -817,6 +817,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         self.browser.configure(state_root.clone());
+        self.browser.open_first_tab();
         self.recent = prepared.recent;
         if let Some(project) = prepared.project {
             self.finish_open_project(project, ctx);

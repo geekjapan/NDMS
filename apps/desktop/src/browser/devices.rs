@@ -891,7 +891,7 @@ impl State {
             ));
         } else if target.master_selected && stage == DeviceKind::Audio && !target.blocked {
             ui.label(theme::secondary(
-                tr.text("Activate a built-in effect to add it to Master."),
+                tr.text("Activate an effect to add it to Master."),
             ));
         } else if stage != DeviceKind::Instrument || target.blocked {
             if let Err(reason) = destination {

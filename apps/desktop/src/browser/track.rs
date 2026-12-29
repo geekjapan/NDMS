@@ -90,6 +90,9 @@ impl State {
             self.name = None;
             if target.master_selected {
                 ui.label(track_name(&manifest["master"], tr.text("Master")));
+                ui.label(theme::secondary(tr.text(
+                    "Every track ends up here. Its devices are in the Devices panel.",
+                )));
             } else {
                 ui.label(theme::secondary(tr.text("Select a track to inspect it.")));
             }

@@ -1342,6 +1342,36 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
     assert!(text_position(&frame, "EQ").is_some());
 }
 
+/// `BrowserView.cs` 382 at ea4778c2.
+#[test]
+fn f1734_a_new_window_opens_the_browser_on_instruments() {
+    let app = crate::Desktop::initialize(&context(), vec![], None, None, Default::default());
+    assert!(app.browser.tab == Tab::Instruments);
+}
+
+/// `TrackInspectorView.cs` 171-176 at ea4778c2.
+#[test]
+fn f1741_the_inspector_says_what_the_master_is() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Audio"}],"master":{"name":"Mix"}}),
+        Tab::TrackInspector,
+    );
+    let generation = session(&app).stamp().generation;
+    app.dispatch(Action::SelectMixerMaster(generation), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let note = "Every track ends up here. Its devices are in the Devices panel.";
+    assert!(text_position(&frame, "Mix").is_some());
+    assert!(text_position(&frame, note).is_some());
+
+    // The Effects tab offers plug-ins for Master too (F1814).
+    app.browser.select_tab(Tab::AudioEffects);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let hint = "Activate an effect to add it to Master.";
+    assert!(text_position(&frame, hint).is_some());
+}
+
 #[test]
 fn f0463_arp_header_transfer_preserves_steps_and_detaches_only_the_old_local_target() {
     use egui::Modifiers;

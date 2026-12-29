@@ -866,6 +866,7 @@ impl Filter {
 
     fn caption(self, tr: &Translation) -> String {
         match (self.min > 0., self.max > 0.) {
+            (true, true) if (self.min - self.max).abs() < 0.05 => bpm(self.min).to_string(),
             (true, true) => format!("{}–{}", bpm(self.min), bpm(self.max)),
             (true, false) => format!("≥ {}", bpm(self.min)),
             (false, true) => format!("≤ {}", bpm(self.max)),
@@ -890,6 +891,26 @@ mod tests {
     use ndms_media::Audio;
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
+
+    /// `SampleFilter.cs` 34-44 at ea4778c2.
+    #[test]
+    fn f1791_equal_tempo_bounds_read_as_one_value() {
+        let tr = Translation::default();
+        let caption = |min, max| {
+            let filter = Filter {
+                min,
+                max,
+                ..Default::default()
+            };
+            filter.caption(&tr)
+        };
+        assert_eq!(caption(120., 120.), "120");
+        assert_eq!(caption(127.96, 128.), "128");
+        assert_eq!(caption(120., 128.), "120–128");
+        assert_eq!(caption(120., 0.), "≥ 120");
+        assert_eq!(caption(0., 90.), "≤ 90");
+        assert_eq!(caption(0., 0.), "BPM");
+    }
 
     pub(super) fn write(path: &Path, samples: usize, phase: f32) {
         Audio {

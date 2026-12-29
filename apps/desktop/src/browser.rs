@@ -468,6 +468,11 @@ impl BrowserState {
         }
     }
 
+    /// A new window opens on Instruments (BrowserView.cs 382).
+    pub(crate) fn open_first_tab(&mut self) {
+        self.select_tab(Tab::Instruments);
+    }
+
     pub(crate) fn configure(&mut self, state_root: Option<PathBuf>) {
         if let Err(error) = self.saved_devices.configure(state_root.as_deref()) {
             self.notice = Some(Err(error));

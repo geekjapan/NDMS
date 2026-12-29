@@ -126,9 +126,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Activate an effect to add it on a new audio track." => {
             "エフェクトを選ぶと新しいオーディオトラックに追加します。"
         }
-        "Activate a built-in effect to add it to Master." => {
-            "内蔵エフェクトを選ぶとマスターに追加します。"
-        }
+        "Activate an effect to add it to Master." => "エフェクトを選ぶとマスターに追加します。",
         "Activate an instrument to add it on a new track." => {
             "楽器を選ぶと新しいトラックに追加します。"
         }
@@ -448,6 +446,9 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Gray" => "灰",
         "Enter a tag name." => "タグの名前を入力してください。",
         "A tag with that name already exists." => "同じ名前のタグがあります。",
+        "Every track ends up here. Its devices are in the Devices panel." => {
+            "すべてのトラックがここに集まります。デバイスは「デバイス」パネルにあります。"
+        }
         "Select a track to inspect it." => "トラックを選択すると内容を表示します。",
         "Audio track" => "オーディオトラック",
         "Instrument track" => "楽器トラック",
