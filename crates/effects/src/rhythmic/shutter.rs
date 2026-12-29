@@ -444,6 +444,10 @@ impl Processor for Shutter {
         }
     }
 
+    fn disconnect_midi_key(&mut self) {
+        self.midi_trigger = false;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;

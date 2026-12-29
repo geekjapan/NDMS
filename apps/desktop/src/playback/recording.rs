@@ -922,6 +922,7 @@ mod tests {
                 active: Some(0),
                 pending: None,
                 position_millibeats: None,
+                current: true,
             },
         );
         assert!(p.queue_recording_boundary(&session, plan, false).unwrap());

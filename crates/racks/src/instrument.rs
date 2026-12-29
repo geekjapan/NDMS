@@ -395,17 +395,15 @@ impl InstrumentRack {
         }
     }
 
-    /// Move the native voice state when the original instrument becomes the first rack chain.
-    pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
-        let Some(Source::Instrument(next)) = self
-            .branches
-            .first_mut()
-            .and_then(|branch| branch.source.as_mut())
-        else {
-            return false;
-        };
-        std::mem::swap(next, previous);
-        true
+    /// The built-in instrument of the single chain that grouping makes.
+    pub fn grouped_instrument_mut(&mut self) -> Option<&mut Instrument> {
+        match self.branches.as_mut_slice() {
+            [branch] => match branch.source.as_mut()? {
+                Source::Instrument(instrument) => Some(instrument),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// A new rack must admit releases for notes that entered its chain before grouping.
@@ -460,13 +458,14 @@ impl InstrumentRack {
         })
     }
 
-    pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
-        if let Some(AudioChild::Effect(next)) = self
-            .branches
-            .first_mut()
-            .and_then(|branch| branch.effects.get_mut(slot))
-        {
-            crate::continue_builtin_effect(next, previous);
+    /// A built-in effect of the single chain that grouping makes.
+    pub fn grouped_effect_mut(&mut self, slot: usize) -> Option<&mut ndms_effects::Effect> {
+        let [branch] = self.branches.as_mut_slice() else {
+            return None;
+        };
+        match branch.effects.get_mut(slot)? {
+            AudioChild::Effect(effect) => Some(effect),
+            _ => None,
         }
     }
 

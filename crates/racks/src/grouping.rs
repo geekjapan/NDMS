@@ -248,6 +248,21 @@ fn child(
     })
 }
 
+/// Whether a rack chain holds exactly these top-level devices, as `group` would store them.
+/// A plug-in gets a new worker in its new place, so it never matches.
+pub fn same_devices<'a>(
+    document: &ProjectDocument,
+    rows: impl ExactSizeIterator<Item = &'a Value>,
+    family: Family,
+    children: &[Child],
+) -> bool {
+    rows.len() == children.len()
+        && rows.zip(children).all(|(row, held)| {
+            held.plugin_id.is_empty()
+                && child(document, row, family, None).is_ok_and(|child| child.same_device(held))
+        })
+}
+
 fn sampler(
     document: &ProjectDocument,
     row: &Value,

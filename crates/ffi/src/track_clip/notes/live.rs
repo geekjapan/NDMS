@@ -205,11 +205,21 @@ fn linked_live_edits_save_and_undo_as_one_gesture_without_interrupting_the_chord
         );
     }
 
+    let before = render(engine, 1);
     assert_eq!(
         unsafe { nota_clip_set_notes_live(engine, track, clip, ptr::null(), 0) },
         NotaResult::Ok
     );
-    assert!(peak(&render(engine, 1)) < 1e-6);
+    // The deleted chord ends with its own release, like any note-off
+    // (Nota ea4778c2 core/EngineLifecycle.cpp 325-435).
+    let held = peak(&before);
+    let release: Vec<_> = (0..200).map(|_| peak(&render(engine, 1))).collect();
+    assert!(
+        release[0] <= held && release[0] > 1e-3,
+        "{} {held}",
+        release[0]
+    );
+    assert!(release[199] < 1e-6, "{}", release[199]);
     nota_engine_destroy(engine);
 }
 

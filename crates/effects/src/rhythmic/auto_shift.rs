@@ -930,6 +930,10 @@ impl Processor for AutoShift {
         }
     }
 
+    fn disconnect_midi_key(&mut self) {
+        self.detector.tuning = Tuning::default();
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if self.params[9] >= 0.5
             && let Some(scale) = self.scale

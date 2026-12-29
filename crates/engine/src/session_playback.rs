@@ -48,7 +48,6 @@ impl<F: FnMut(SessionTransition)> SessionObserver for F {
 
 #[derive(Clone, Copy)]
 enum ReplacementVoices {
-    Leave,
     Chase,
     HostedAttach { playing: bool },
 }
@@ -504,24 +503,20 @@ impl Renderer {
         self.tempo.frame_to_beat(self.position, self.sample_rate)
     }
 
+    /// Keep the tails and the live input of an unchanged layout when the timeline moves under it.
+    pub fn continue_audio_from(&mut self, previous: &mut Self) {
+        if self.sample_rate == previous.sample_rate && self.position == previous.position {
+            self.continue_insert_audio(previous);
+            self.continue_live_preview(previous);
+        }
+    }
+
     /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
-    pub fn continue_gate_audio(&mut self, previous: &mut Self) {
+    fn continue_gate_audio(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate && self.position == previous.position {
             self.mixer.continue_from(&mut previous.mixer, Some, Some);
             self.continue_insert_audio(previous);
         }
-    }
-
-    /// Keep MIDI processors and routed ownership after rebinding a Session. Track order,
-    /// instruments and MIDI routing must match. A routing edit also keeps native voices.
-    pub fn continue_session_wires(&mut self, previous: &mut Self, keep_native_voices: bool) {
-        if self.sample_rate != previous.sample_rate
-            || self.position != previous.position
-            || self.tracks.len() != previous.tracks.len()
-        {
-            return;
-        }
-        self.continue_session_wires_at_beat(previous, keep_native_voices, ReplacementVoices::Leave);
     }
 
     fn continue_session_wires_at_beat(
@@ -583,7 +578,7 @@ impl Renderer {
             if hosted_attach && (continued_voice || joins_from_loading || replaces_custom) {
                 next.chain.continue_hosted_attachment(&mut old.chain);
                 std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
-            } else if native_chain && (continued_voice || !chase_replacement_voices) {
+            } else if native_chain && continued_voice {
                 next.chain.continue_midi_routing_from(&mut old.chain);
             }
             if continued_voice || joins_from_loading || replaces_custom {
@@ -693,94 +688,6 @@ impl Renderer {
         (runtime, pending)
     }
 
-    /// Rebind an External MIDI cable edit on the same track layout and sample clock.
-    pub fn continue_external_routes_from(&mut self, previous: &mut Self) -> bool {
-        use crate::rack::TrackInstrument;
-
-        if self.sample_rate != previous.sample_rate
-            || self.tracks.len() != previous.tracks.len()
-            || self.tracks.iter().chain(&previous.tracks).any(|track| {
-                matches!(track, TrackSource::Instrument(source)
-                if !source.chain.is_native()
-                    || !match &source.instrument {
-                        TrackInstrument::Leaf(leaf) => leaf.can_continue_midi_routing(),
-                        TrackInstrument::ExternalMidi(_) => true,
-                        _ => false,
-                    })
-            })
-        {
-            return false;
-        }
-        let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        if !next_midi.continue_external_routes(old_midi, &previous.tracks) {
-            return false;
-        }
-        self.position = previous.position;
-        self.loop_armed = previous.loop_armed;
-        self.loop_fade.continue_from(&previous.loop_fade);
-        self.arrangement_running = previous.arrangement_running;
-        std::mem::swap(&mut self.metronome, &mut previous.metronome);
-        self.continue_live_preview(previous);
-        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
-            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) {
-                next.chain.continue_midi_routing_from(&mut old.chain);
-                if let (TrackInstrument::Leaf(next), TrackInstrument::Leaf(old)) =
-                    (&mut next.instrument, &mut old.instrument)
-                {
-                    next.continue_midi_routing_from(old);
-                }
-                std::mem::swap(&mut next.wire, &mut old.wire);
-                if let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) {
-                    if matches!(next.instrument, TrackInstrument::ExternalMidi(_))
-                        && let Some(wire) = &mut next.wire
-                    {
-                        next_midi.stage_local_expression(old_midi, track, wire);
-                    }
-                    next_midi
-                        .live
-                        .continue_observation_from(&mut old_midi.live, (track, track));
-                }
-            }
-        }
-        true
-    }
-
-    /// A routing edit leaves the schedule intact. Arrangement playback from zero uses
-    /// indexed events, so there is no Session player to rebind or chase in that case.
-    pub fn continue_routing_from(&mut self, previous: &mut Self) -> bool {
-        use crate::rack::TrackInstrument;
-
-        if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
-            return false;
-        }
-        let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        if old.uses_player() {
-            if !self.continue_session_from(previous) {
-                return false;
-            }
-        } else {
-            // An indexed schedule has no note chase. Non-transferable voices need a seek.
-            if self.tracks.iter().chain(&previous.tracks).any(|track| {
-                matches!(track,TrackSource::Instrument(source)
-                if !source.chain.is_native() || match &source.instrument {
-                    TrackInstrument::Leaf(leaf) => !leaf.can_continue_midi_routing(),
-                    TrackInstrument::ExternalMidi(_) => false,
-                    instrument => !instrument.is_native(),
-                })
-            }) {
-                return false;
-            }
-            midi.continue_unchanged_schedule(old);
-            self.continue_playhead_from(previous);
-        }
-        self.continue_live_preview(previous);
-        true
-    }
-
     /// Keep Session sources and Strata playback while the Arrangement adopts a new tempo map.
     pub fn continue_strata_tempo_from(
         &mut self,
@@ -812,85 +719,12 @@ impl Renderer {
         }
     }
 
-    /// Continue launches, slot phases and the scene clock on a graph whose tracks were added,
-    /// deleted or moved, or whose slots were edited. The tempo and scene rows must be the same.
-    /// Call it after `seek_for_graph_install`.
-    ///
-    /// Notes that changed are released and started again. The caller moves the other voices, or
-    /// calls `chase_session_notes` for a track whose voices stay behind.
-    pub fn continue_session_tracks_from(
-        &mut self,
-        previous: &mut Self,
-        tracks: &crate::TrackMap,
-    ) -> bool {
-        if self.sample_rate != previous.sample_rate {
-            return false;
-        }
-        let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        if !midi.continue_session_tracks(old, tracks, Some) {
-            return false;
-        }
-        self.set_sample_phase(previous.tempo.sample_phase());
-        self.continue_playhead_from(previous);
-        true
-    }
-
-    /// Start the sounding notes of a track again on this graph's instrument.
-    pub fn chase_session_notes(&mut self, track: usize) {
-        if let Some(midi) = &mut self.midi {
-            midi.player.chase_track(track);
-        }
-    }
-
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
-        self.continue_session_rows(previous, None)
-    }
-
-    pub fn continue_session_rows(&mut self, previous: &mut Self, inserted: Option<usize>) -> bool {
-        self.rebind_session(previous, inserted, None)
-    }
-
-    /// Keep the running Session when an existing Session slot's length is the only edit.
-    pub fn continue_resized_session_slot(
-        &mut self,
-        previous: &mut Self,
-        slot: (usize, usize),
-    ) -> bool {
-        if let Some(tracks) = &self.session_audio
-            && tracks.get(slot.0).is_some_and(|slots| {
-                slots
-                    .binary_search_by_key(&slot.1, |clip| clip.scene)
-                    .is_ok()
-            })
-            && (self.sample_rate != previous.sample_rate
-                || tracks.iter().enumerate().any(|(track, slots)| {
-                    previous.active_slot(track).is_some_and(|scene| {
-                        slots
-                            .binary_search_by_key(&scene, |clip| clip.scene)
-                            .ok()
-                            .is_some_and(|index| slots[index].clip.has_disk_pages())
-                    })
-                }))
-        {
-            // A new streaming graph primes clip heads, not the active Session phase.
-            return false;
-        }
-        self.rebind_session(previous, None, Some(slot))
-    }
-
-    fn rebind_session(
-        &mut self,
-        previous: &mut Self,
-        inserted: Option<usize>,
-        resized_slot: Option<(usize, usize)>,
-    ) -> bool {
         let (Some(midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
             return false;
         };
-        if !midi.rebind_session(old_midi, inserted, resized_slot) {
+        if !midi.continue_session_from(old_midi) {
             return false;
         }
         self.continue_playhead_from(previous);

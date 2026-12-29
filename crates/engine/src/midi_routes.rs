@@ -4,7 +4,7 @@
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 
-use crate::{LiveMidiEvent, RenderError, TrackSource};
+use crate::{LiveMidiEvent, RenderError, TrackSource, rack::TrackInstrument};
 
 use super::{MAX_MIDI_SOURCES, allocated, push_bounded};
 
@@ -93,153 +93,88 @@ impl MidiRoutes {
         self.own[track].is_some()
     }
 
-    pub(super) fn continue_notes_from(&mut self, previous: &mut Self, track: usize) {
-        if self.inputs[track] != previous.inputs[track] {
-            return;
-        }
-        let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track]) else {
-            return;
-        };
-        next.take(old);
+    pub(super) fn owns_notes(&self, track: usize) -> bool {
+        self.notes[track].is_some()
     }
 
-    /// Move the owners of a track's notes when its sources stayed connected in the same order.
-    /// The pair names the track here and in the previous graph.
-    pub(super) fn continue_moved_notes(
-        &mut self,
-        previous: &mut Self,
+    /// Carry the notes over when every source stays connected in the same order.
+    pub(super) fn continue_notes_from(&mut self, previous: &mut Self, track: usize) {
+        if self.inputs[track] == previous.inputs[track]
+            && let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track])
+        {
+            next.adopt(old);
+        }
+    }
+
+    /// Carry the notes of a receiver over a change of its cables, as Nota reconciles a track's
+    /// note books with its sources (render/RenderMidiAndSynth.cpp 1035-1056 and 1085-1121): a
+    /// source that is gone lifts its own notes, and a new one sends what it already holds.
+    /// The pair names the receiver here and in the previous graph.
+    pub(super) fn reconcile(
+        mut next: Option<&mut Self>,
+        previous: Option<&mut Self>,
+        tracks: &mut [TrackSource],
         (track, from): (usize, usize),
         after: impl Fn(usize) -> Option<usize>,
-    ) {
-        let (inputs, old_inputs) = (&self.inputs[track], &previous.inputs[from]);
-        if inputs.len() != old_inputs.len()
-            || (inputs.iter())
-                .zip(old_inputs)
-                .any(|(&next, &old)| after(old) != Some(next))
-        {
-            return;
-        }
-        let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[from]) else {
-            return;
-        };
-        next.take(old);
-        // Every source is connected, or is the receiver itself, so each has a next index.
-        let moved = |source: &mut usize| *source = after(*source).unwrap_or(track);
-        for note in &mut next.held {
-            moved(&mut note.source);
-        }
-        for event in &mut next.opening {
-            moved(&mut event.track);
-        }
-        for (source, _) in &mut next.pedals {
-            moved(source);
-        }
-        for source in next.published.iter_mut().flatten().flatten() {
-            moved(source);
-        }
-    }
-
-    pub(super) fn continue_external_routes(
-        &mut self,
-        previous: Option<&Self>,
-        tracks: &[TrackSource],
     ) -> bool {
-        for (receiver, inputs) in self.inputs.iter().enumerate() {
-            let Some(owners) = &mut self.notes[receiver] else {
-                continue;
-            };
-            let old_inputs = previous
-                .as_ref()
-                .map_or(&[][..], |old| &old.inputs[receiver]);
-            // The destination already owns its local presses before a new cable is heard.
-            let seeded = std::iter::once(&receiver)
-                .chain(inputs.iter().filter(|&&source| source != receiver))
-                .filter(|source| !old_inputs.contains(source))
-                .filter_map(|&source| match &tracks[source] {
-                    TrackSource::Instrument(track) => track.wire.as_ref(),
-                    _ => None,
-                });
-            for wire in seeded {
-                if !wire.chase(&mut owners.opening) {
-                    return false;
-                }
-            }
-            if let Some(old) = previous
-                .as_ref()
-                .and_then(|old| old.notes[receiver].as_ref())
-            {
-                owners.next = old.next;
-                for &event in old
-                    .opening
-                    .iter()
-                    .filter(|event| inputs.contains(&event.track))
-                {
-                    if !push_bounded(&mut owners.opening, event) {
-                        return false;
-                    }
-                }
-                owners.disconnected_pitches = old.disconnected_pitches;
-                owners.disconnected_dimensions = old.disconnected_dimensions;
-                let mut newest = [None; 128];
-                for &note in &old.held {
-                    let retained = inputs.contains(&note.source);
-                    if note.held {
-                        newest[usize::from(note.pitch)] = Some(retained);
-                    }
-                    if retained && !push_bounded(&mut owners.held, note) {
-                        return false;
-                    }
-                }
-                for (pitch, retained) in newest.into_iter().enumerate() {
-                    let dimensions =
-                        old.published_dimensions(pitch as u8, |source| !inputs.contains(&source));
-                    if retained == Some(false) || dimensions != 0 {
-                        owners.disconnected_pitches |= 1_u128 << pitch;
-                        owners.disconnected_dimensions[pitch] |= dimensions;
-                    }
-                    owners.published[pitch] = old.published[pitch]
-                        .map(|source| source.filter(|source| inputs.contains(source)));
-                }
-                owners.pedals.extend(
-                    old.pedals
-                        .iter()
-                        .filter(|(source, _)| inputs.contains(source))
-                        .copied(),
-                );
-            }
-            if owners.held.len()
-                + owners
-                    .opening
-                    .iter()
-                    .filter(|event| matches!(event.kind, MidiEventKind::NoteOn { .. }))
-                    .count()
-                > owners.held.capacity()
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(super) fn restore_local_expression(&self, track: usize, wire: &mut SourceWire) {
-        let Some(owners) = &self.notes[track] else {
-            return;
+        let Some(TrackSource::Instrument(receiver)) = tracks.get_mut(track) else {
+            return true;
         };
-        for pitch in 0..128 {
-            let Some(current) = owners.current(pitch) else {
-                continue;
-            };
-            let current = owners.held[current];
-            let dimensions = owners.published_dimensions(pitch, |source| source != track);
-            if (current.source != track || dimensions != 0)
-                && let Some(own) = owners
-                    .held
-                    .iter()
-                    .rfind(|note| note.source == track && note.pitch == pitch && note.held)
-            {
-                own.emit_expression(0, (dimensions, 0), &mut wire.local_restores);
+        let external = matches!(receiver.instrument, TrackInstrument::ExternalMidi(_));
+        let wire_note_releases = receiver.instrument.output_manages_note_releases();
+        // Lent out for the duration of the call, so that nothing here allocates.
+        let mut restores = std::mem::take(&mut receiver.wire.restores);
+        let inputs = (next.as_deref_mut())
+            .map(|routes| std::mem::take(&mut routes.inputs[track]))
+            .unwrap_or_default();
+        let wire = |source: usize| match &tracks[source] {
+            TrackSource::Instrument(track) => Some(&track.wire),
+            _ => None,
+        };
+        // A track without cables plays its own notes by the same IDs.
+        let stays = |source: usize| {
+            after(source).filter(|&source| {
+                (source == track || inputs.contains(&source))
+                    && wire(source).is_some_and(|wire| wire.continued)
+            })
+        };
+        let mut old_inputs = &[][..];
+        let mut old_owners = None;
+        if let Some(previous) = previous {
+            old_inputs = &previous.inputs[from];
+            old_owners = previous.notes[from].as_mut();
+        }
+        let mut complete = true;
+        if let Some(old) = &mut old_owners {
+            old.wire_note_releases = wire_note_releases;
+            if external {
+                restores.clear();
+                if inputs.is_empty() {
+                    old.restore_local_expression(from, &mut restores);
+                }
+            }
+            complete &= old.cut(external, (track, from), &stays, &mut restores);
+        }
+        if let Some(owners) = (next.as_deref_mut()).and_then(|next| next.notes[track].as_mut()) {
+            if let Some(old) = old_owners {
+                owners.adopt(old);
+            }
+            // The destination already owns its local presses before a new cable is heard.
+            let others = inputs.iter().copied().filter(|&source| source != track);
+            for source in std::iter::once(track).chain(others) {
+                let known = old_inputs.iter().any(|&old| stays(old) == Some(source));
+                if !known && let Some(wire) = wire(source) {
+                    complete &= wire.chase(&mut owners.opening);
+                }
             }
         }
+        if let Some(next) = next {
+            next.inputs[track] = inputs;
+        }
+        if let TrackSource::Instrument(receiver) = &mut tracks[track] {
+            receiver.wire.restores = restores;
+        }
+        complete
     }
 
     pub(super) fn reset(&mut self, preserve_live: bool) {
@@ -281,6 +216,7 @@ impl MidiRoutes {
         let owners = self.notes[track].as_mut()?;
         owners.external = external;
         owners.wire_note_releases = wire_note_releases;
+        owners.receiver = track;
         let mut opening = std::mem::take(&mut owners.opening);
         let mut valid = true;
         let mut emitted_dimensions = [0_u8; 128];
@@ -375,6 +311,8 @@ fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
 }
 
 const LIVE_NOTE_ID: u64 = 1 << 63;
+/// Keeps the numbers of routed notes apart from those of the receiver's own notes.
+const ROUTED_NOTE_ID: u64 = 1 << 62;
 
 const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
     ExpressionDimension::Pitch,
@@ -382,28 +320,40 @@ const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
     ExpressionDimension::Timbre,
 ];
 
+/// What a track sends at the moment, for a cable that is connected while it plays.
 pub(crate) struct SourceWire {
     notes: Vec<(MidiEvent, [Option<f32>; 3])>,
     controls: Vec<MidiEvent>,
-    pub(super) local_restores: Vec<MidiEvent>,
+    /// Events for the track's own instrument that the last edit of its cables calls for.
+    pub(super) restores: Vec<MidiEvent>,
     overflowed: bool,
+    /// The last graph change kept the MIDI effects, so the notes sent before it go on.
+    pub(crate) continued: bool,
 }
 
 impl SourceWire {
-    pub(crate) fn new(external_receiver: bool) -> Result<Self, RenderError> {
+    pub(crate) fn new() -> Result<Self, RenderError> {
         Ok(Self {
             notes: allocated(ndms_midi_effects::MAX_BLOCK_NOTES)?,
             controls: allocated(130)?,
-            local_restores: allocated(if external_receiver { 3 * 128 } else { 0 })?,
+            restores: allocated(3 * 128)?,
             overflowed: false,
+            continued: false,
         })
     }
 
     pub(super) fn clear(&mut self) {
         self.notes.clear();
         self.controls.clear();
-        self.local_restores.clear();
+        self.restores.clear();
         self.overflowed = false;
+    }
+
+    /// The controllers and notes that were on at the last graph change.
+    pub(crate) fn held(&self) -> impl Iterator<Item = MidiEvent> + '_ {
+        let notes = self.notes.iter().map(|&(event, _)| event);
+        let known = self.continued && !self.overflowed;
+        (self.controls.iter().copied().chain(notes)).filter(move |_| known)
     }
 
     /// The track has another index in this graph.
@@ -411,7 +361,7 @@ impl SourceWire {
         for (event, _) in &mut self.notes {
             event.track = track;
         }
-        for event in self.controls.iter_mut().chain(&mut self.local_restores) {
+        for event in self.controls.iter_mut().chain(&mut self.restores) {
             event.track = track;
         }
     }
@@ -472,7 +422,11 @@ impl SourceWire {
                         self.overflowed |= !push_bounded(&mut self.controls, event);
                     }
                 }
-                MidiEventKind::AllNotesOff => self.clear(),
+                MidiEventKind::AllNotesOff => {
+                    self.notes.clear();
+                    self.controls.clear();
+                    self.overflowed = false;
+                }
                 _ => {}
             }
         }
@@ -569,6 +523,8 @@ struct NoteOwners {
     next: u64,
     external: bool,
     wire_note_releases: bool,
+    /// The track that hears the notes. Its own keep their IDs, with or without cables.
+    receiver: usize,
 }
 
 impl NoteOwners {
@@ -583,17 +539,134 @@ impl NoteOwners {
             next: 1,
             external: false,
             wire_note_releases: false,
+            receiver: usize::MAX,
         })
     }
 
-    fn take(&mut self, old: &mut Self) {
-        // Retain the larger allocation, even when the prepared wire has grown.
-        if self.held.capacity() > old.held.capacity() {
-            self.held.clear();
-            self.held.append(&mut old.held);
-            std::mem::swap(&mut self.held, &mut old.held);
+    /// Take over the state of `old`, in the buffers that this graph prepared.
+    fn adopt(&mut self, old: &mut Self) {
+        fn keep<T: Copy>(next: &mut Vec<T>, old: &mut Vec<T>) {
+            if next.capacity() < old.len() {
+                std::mem::swap(next, old);
+            } else {
+                next.clear();
+                next.extend_from_slice(old);
+            }
         }
-        std::mem::swap(self, old);
+        keep(&mut self.held, &mut old.held);
+        keep(&mut self.opening, &mut old.opening);
+        keep(&mut self.pedals, &mut old.pedals);
+        self.disconnected_pitches = old.disconnected_pitches;
+        self.disconnected_dimensions = old.disconnected_dimensions;
+        self.published = old.published;
+        self.next = old.next;
+    }
+
+    /// Name the sources by their next index, and lift the notes and pedals of those that are
+    /// gone. An external output releases the notes of a cut cable itself.
+    fn cut(
+        &mut self,
+        external: bool,
+        (track, from): (usize, usize),
+        stays: &impl Fn(usize) -> Option<usize>,
+        output: &mut Vec<MidiEvent>,
+    ) -> bool {
+        let gone = |source: usize| stays(source).is_none();
+        let mut complete = true;
+        self.opening.retain(|event| !gone(event.track));
+        if external {
+            let mut newest = [None; 128];
+            for note in self.held.iter().filter(|note| note.held) {
+                newest[usize::from(note.pitch)] = Some(gone(note.source));
+            }
+            for (pitch, newest) in newest.into_iter().enumerate() {
+                let dimensions = self.published_dimensions(pitch as u8, gone);
+                if newest == Some(true) || dimensions != 0 {
+                    self.disconnected_pitches |= 1_u128 << pitch;
+                    self.disconnected_dimensions[pitch] |= dimensions;
+                }
+            }
+            self.held
+                .retain(|note| note.source == from || !gone(note.source));
+        }
+        while let Some(note) = (self.held.iter()).find(|note| note.held && gone(note.source)) {
+            let event = MidiEvent {
+                frame_offset: 0,
+                track: note.source,
+                role: note.role,
+                channel: note.channel,
+                kind: MidiEventKind::NoteOff {
+                    note_id: note.raw_id,
+                    pitch: note.pitch,
+                    velocity: 0,
+                },
+            };
+            complete &= self.apply(event.track, event, None, output);
+        }
+        for controller in [64, 66, 67] {
+            let down = |pedals: &[(usize, u8)]| pedals.iter().any(|&(_, held)| held == controller);
+            let before = down(&self.pedals);
+            (self.pedals).retain(|&(source, held)| held != controller || !gone(source));
+            if !external && before && !down(&self.pedals) {
+                complete &= push_bounded(
+                    output,
+                    MidiEvent {
+                        frame_offset: 0,
+                        track,
+                        role: 0,
+                        channel: 0,
+                        kind: MidiEventKind::ControlChange {
+                            controller,
+                            value: 0,
+                        },
+                    },
+                );
+            }
+        }
+        if !external {
+            for pitch in 0..128 {
+                let dimensions = self.published_dimensions(pitch, gone);
+                if dimensions != 0
+                    && let Some(current) = self.current(pitch)
+                {
+                    complete &= self.emit_expression(current, 0, (dimensions, 0), output);
+                }
+            }
+        }
+        // What is left of a source that is gone belongs to the receiver until its pitch ends.
+        let moved = |source: &mut usize| *source = stays(*source).unwrap_or(track);
+        for note in &mut self.held {
+            moved(&mut note.source);
+        }
+        for event in &mut self.opening {
+            moved(&mut event.track);
+        }
+        for (source, _) in &mut self.pedals {
+            moved(source);
+        }
+        for owner in self.published.iter_mut().flatten() {
+            *owner = owner.and_then(stays);
+        }
+        complete
+    }
+
+    /// The expression that the receiver's own notes get back without their cables.
+    fn restore_local_expression(&self, track: usize, output: &mut Vec<MidiEvent>) {
+        for pitch in 0..128 {
+            let Some(current) = self.current(pitch) else {
+                continue;
+            };
+            let current = self.held[current];
+            let dimensions = self.published_dimensions(pitch, |source| source != track);
+            if (current.source != track || dimensions != 0)
+                && let Some(own) = self
+                    .held
+                    .iter()
+                    .rfind(|note| note.source == track && note.pitch == pitch && note.held)
+            {
+                own.emit_expression(0, (dimensions, 0), output);
+            }
+        }
     }
 
     fn apply(
@@ -623,13 +696,15 @@ impl NoteOwners {
             } => {
                 // A routed clip note already has a project-wide ID. The receiving
                 // instrument resolves its bend range and controller through that ID.
-                let voice_id =
-                    if self.external || timeline.and_then(|t| t.bend_route(note_id)).is_some() {
-                        note_id
-                    } else {
-                        self.next | (note_id & LIVE_NOTE_ID)
-                    };
-                self.next = (self.next + 1) & (LIVE_NOTE_ID - 1);
+                let voice_id = if self.external
+                    || source == self.receiver
+                    || timeline.and_then(|t| t.bend_route(note_id)).is_some()
+                {
+                    note_id
+                } else {
+                    self.next | ROUTED_NOTE_ID | (note_id & LIVE_NOTE_ID)
+                };
+                self.next = (self.next + 1) & (ROUTED_NOTE_ID - 1);
                 let note = RoutedNote {
                     source,
                     raw_id: note_id,
@@ -958,6 +1033,8 @@ mod tests {
 
     #[test]
     fn only_the_current_source_expresses_a_shared_pitch() {
+        const ROUTED_1: u64 = ROUTED_NOTE_ID | 1;
+        const ROUTED_2: u64 = ROUTED_NOTE_ID | 2;
         let mut owners = NoteOwners::new(8, 2).unwrap();
         let mut out = Vec::with_capacity(8);
         let on = MidiEventKind::NoteOn {
@@ -993,7 +1070,7 @@ mod tests {
         assert!(matches!(
             push(1, bend(7.0)),
             Some(MidiEventKind::Expression {
-                note_id: 2,
+                note_id: ROUTED_2,
                 value: 7.0,
                 ..
             })
@@ -1008,7 +1085,7 @@ mod tests {
                 }
             ),
             Some(MidiEventKind::Expression {
-                note_id: 1,
+                note_id: ROUTED_1,
                 value: -7.0,
                 ..
             })

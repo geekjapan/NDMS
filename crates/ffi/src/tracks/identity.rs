@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+use ndms_engine::{GraphSource, StripIds};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackKind, RackState};
 use serde_json::Value;
@@ -78,6 +79,35 @@ impl RoutingIdentities {
                 .map(|(id, row)| (id, track(document, row, self.0.get(&id))))
                 .collect(),
         )
+    }
+
+    /// The project of a graph with these identities. A missing device has the ID 0.
+    pub(crate) fn graph_source(&self, document: ProjectDocument, ids: &[i32]) -> GraphSource {
+        let slots = |devices: &[Option<Device>]| -> Vec<u64> {
+            (devices.iter())
+                .map(|device| device.as_ref().map_or(0, |device| device.id))
+                .collect()
+        };
+        let strip = |id: &i32| {
+            let Some(track) = self.0.get(id) else {
+                return StripIds::default();
+            };
+            StripIds {
+                id: track.id,
+                // No device has the ID of a track.
+                instrument: track
+                    .instrument
+                    .as_ref()
+                    .map_or(track.id, |device| device.id),
+                midi: slots(&track.midi),
+                effects: slots(&track.audio),
+            }
+        };
+        GraphSource {
+            document,
+            tracks: ids.iter().map(strip).collect(),
+            master: strip(&MASTER_TRACK_ID).effects,
+        }
     }
 
     pub(crate) fn rack_plugin_instruments<'a>(

@@ -47,40 +47,16 @@ fn group(
             plan.midi.first..plan.midi.end(),
         )
     };
-    let node = match owner {
-        LinkOwner::Track(index) => ndms_engine::NodeId::Track(index),
-        LinkOwner::Master => ndms_engine::NodeId::Master,
-    };
-    let id = ndms_engine::EffectId {
-        node,
-        slot: (plan.family == Family::Effect).then_some(plan.effects.first),
-    };
-    let continuation = match plan.family {
-        Family::Instrument => ndms_engine::InsertContinuation::GroupInstrument {
-            effects: plan.effects.count,
-            midi_first: plan.midi.first,
-            midi_count: plan.midi.count,
-        },
-        Family::Midi => ndms_engine::InsertContinuation::GroupMidi {
-            first: plan.midi.first,
-            count: plan.midi.count,
-        },
-        Family::Effect => ndms_engine::InsertContinuation::GroupAudio {
-            count: plan.effects.count,
-        },
-    };
     engine
-        .edit_retaining_insert(id, continuation, |engine| {
-            engine.edit_document_with_routing(
-                |document| {
-                    let mut manifest = document.manifest().clone();
-                    let document = grouping::group(document, &mut manifest, owner, plan)
-                        .map_err(|_| INVALID)?;
-                    Ok((document.with_manifest(manifest).map_err(|_| INVALID)?, host))
-                },
-                adjust,
-            )
-        })
+        .edit_document_with_routing(
+            |document| {
+                let mut manifest = document.manifest().clone();
+                let document =
+                    grouping::group(document, &mut manifest, owner, plan).map_err(|_| INVALID)?;
+                Ok((document.with_manifest(manifest).map_err(|_| INVALID)?, host))
+            },
+            adjust,
+        )
         .unwrap_or(-5)
 }
 

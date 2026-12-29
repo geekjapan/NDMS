@@ -86,6 +86,16 @@ impl LiveMidiEvent {
         self
     }
 
+    /// Address the event to the track's index in a later graph.
+    pub fn on_track(mut self, track: usize) -> Self {
+        self.event.track = track;
+        self
+    }
+
+    pub fn track(self) -> usize {
+        self.event.track
+    }
+
     pub fn is_key_release(self) -> bool {
         matches!(
             self.event.kind,
@@ -517,18 +527,6 @@ impl LiveMidi {
         next.held_count.store(held_count, Relaxed);
         next.active_voices
             .store(old.active_voices.load(Relaxed), Relaxed);
-    }
-
-    pub(crate) fn discard_track_presses(&mut self, track: usize) {
-        self.replayed_notes
-            .retain(|queued| queued.event.track != track);
-        self.pending.retain(|queued| {
-            queued.event.track != track
-                || !matches!(
-                    queued.event.kind,
-                    MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0
-                )
-        });
     }
 
     pub(crate) fn finish_block(&mut self, frames: usize) {

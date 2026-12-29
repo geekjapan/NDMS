@@ -210,7 +210,7 @@ fn set_frozen(engine: &mut Engine, track: i32, frozen: Option<Frozen>) {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     engine.hosted.invalidate();
-    engine.invalidate_renderer();
+    engine.replace_renderer(false);
 }
 
 fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) -> Option<i64> {

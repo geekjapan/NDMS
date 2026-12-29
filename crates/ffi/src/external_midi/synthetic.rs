@@ -835,14 +835,9 @@ mod tests {
 
         set_inputs(&inputs[1..]);
         engine.render();
-        if mpe {
-            assert_eq!(
-                wires(engine.read()),
-                [[0xa0, 60, 0], [0xa0, 62, 0], [0x80, 62, 0]]
-            );
-        } else {
-            assert_eq!(wires(engine.read()), [[0x80, 62, 0]]);
-        }
+        // Only the key that no listed input holds ends, and nothing else is sent
+        // (Nota ea4778c2 render/RenderMidiAndSynth.cpp 346-366).
+        assert_eq!(wires(engine.read()), [[0x80, 62, 0]]);
 
         inject(a, [0x83, 60, 0]);
         inject(b, [0x85, 60, 0]);

@@ -456,6 +456,7 @@ fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation()
     playing.process(&mut out);
     for (index, value) in [(0, 0.55), (19, 0.), (19, 0.8)] {
         let before = RoutingEdit::before(&session);
+        let old = session.document().clone();
         session
             .apply_manual(
                 session.stamp(),
@@ -468,8 +469,8 @@ fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation()
             .unwrap();
         assert!(before.instrument_controls(&session));
         let mut next = Renderer::prepare(session.document(), 48_000).unwrap();
-        assert!(next.continue_routing_from(&mut playing));
-        next.continue_session_wires(&mut playing, true);
+        let map = ndms_engine::GraphMap::in_place(&old, session.document());
+        assert!(next.continue_from(&mut playing, &map));
         next.process(&mut out);
         assert_eq!(out.iter().flatten().any(|s| s.abs() > 0.001), value != 0.);
         playing = next;

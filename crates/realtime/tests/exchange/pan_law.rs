@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{FIRST, RATE, memory_operations, revision, silent};
+use super::{FIRST, RATE, memory_operations, publish_version, revision, silent};
 use ndms_engine::Renderer;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_realtime::{AudioEndpoint, GraphStamp, connect};
@@ -100,9 +100,7 @@ fn live_pan_law_follows_track_return_group_and_master_timing() {
         process(&mut endpoint, &mut lead);
         check(strip, &lead[144..], |_| balance);
 
-        control
-            .publish_routing_edit(revision(1), prepare(&changed))
-            .unwrap();
+        publish_version(&mut control, revision(1), &document, &changed);
         let mut pcm = [[0.0; 2]; 512];
         process(&mut endpoint, &mut pcm[..FIRST_CALLBACK]);
         process(&mut endpoint, &mut pcm[FIRST_CALLBACK..]);
@@ -118,9 +116,7 @@ fn live_pan_law_follows_track_return_group_and_master_timing() {
         check(strip, &offline.frames[144..], |_| stereo);
 
         if strip == "master" {
-            control
-                .publish_routing_edit(revision(2), prepare(&document))
-                .unwrap();
+            publish_version(&mut control, revision(2), &changed, &document);
             control.seek(1000);
             process(&mut endpoint, &mut pcm);
             assert_eq!(control.snapshot().position, 1512);
@@ -149,26 +145,20 @@ fn live_pan_law_keeps_its_position_through_reroute_and_reversal() {
 
     let mut pcm = [[0.0; 2]; 512];
     let gain = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
-    control
-        .publish_routing_edit(revision(1), prepare(&stereo))
-        .unwrap();
+    publish_version(&mut control, revision(1), &balance, &stereo);
     process(&mut endpoint, &mut pcm[..120]);
     check("first return", &pcm[..120], |i| {
         [gain * i as f32 / TRACK_RAMP as f32, 0.0]
     });
 
-    control
-        .publish_routing_edit(revision(2), prepare(&rerouted))
-        .unwrap();
+    publish_version(&mut control, revision(2), &stereo, &rerouted);
     process(&mut endpoint, &mut pcm[..120]);
     check("second return", &pcm[..120], |i| {
         [0.5 * gain * (120 + i) as f32 / TRACK_RAMP as f32, 0.0]
     });
 
     let reversed = law(&rerouted, "balance");
-    control
-        .publish_routing_edit(revision(3), prepare(&reversed))
-        .unwrap();
+    publish_version(&mut control, revision(3), &rerouted, &reversed);
     process(&mut endpoint, &mut pcm);
     check("reverse", &pcm, |i| {
         [
@@ -185,9 +175,7 @@ fn live_pan_law_keeps_its_position_through_reroute_and_reversal() {
         generation: 2,
         revision: 0,
     };
-    control
-        .publish_routing_edit(next, prepare(&rerouted))
-        .unwrap();
+    publish_version(&mut control, next, &reversed, &rerouted);
     control.play();
     process(&mut endpoint, &mut pcm);
     assert_eq!(control.snapshot().stamp, next);

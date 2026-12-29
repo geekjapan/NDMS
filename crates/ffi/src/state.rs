@@ -13,8 +13,8 @@ use std::{
 };
 
 use ndms_engine::{
-    EffectId, InstrumentParameterEdit, ModulatorObservers, NodeId, PanLaw, Renderer, ScopeObserver,
-    ScopeSample, StreamingPolicy, ValueObserver,
+    GraphSource, ModulatorObservers, NodeId, PanLaw, Renderer, ScopeObserver, ScopeSample,
+    StreamingPolicy, ValueObserver,
 };
 use ndms_instruments::{MosaicSourceKey, MosaicZoneAsset};
 use ndms_media::{Audio, DiskAudio};
@@ -229,20 +229,15 @@ pub(crate) struct Snapshot {
     freeze_timings: FreezeTimings,
 }
 
+/// The renderer that the next one takes over from.
 enum RendererHandoff {
-    Session(Renderer),
-    ExternalRoutes(Renderer),
-    SceneInserted(Renderer, usize),
+    Edit {
+        renderer: Renderer,
+        source: Box<GraphSource>,
+        /// Tails and live input also outlive a tempo that automation writes.
+        writes_tempo: bool,
+    },
     SampleRate(Renderer),
-    Sound(Renderer, SoundEdit),
-}
-
-#[derive(Clone, Copy)]
-enum SoundEdit {
-    Clips,
-    MidiNotes,
-    Instrument(usize),
-    InstrumentParameter(InstrumentParameterEdit),
 }
 
 enum PendingEdit<'a> {
@@ -250,7 +245,6 @@ enum PendingEdit<'a> {
     SoftwareTempoWrite,
     FrozenTiming(FreezeTimings),
     Sample(&'a SampleAsset),
-    InstrumentParameter(InstrumentParameterEdit),
 }
 
 #[cfg(any(
@@ -289,12 +283,13 @@ pub(crate) struct Engine {
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
     renderer: Option<Renderer>,
+    /// The project that `renderer` plays.
+    renderer_source: Option<Box<GraphSource>>,
     imported_graph: Option<(u64, Box<Renderer>)>,
     continued_scope_history: Option<(u64, Vec<ModulatorObservers>)>,
-    gate_renderer: Option<RendererHandoff>,
+    handoff: Option<RendererHandoff>,
     simulated_hybrid_revision: Option<u64>,
     simulated_device: bool,
-    insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
     rate: f64,
     position: ClockPosition,
     stop_anchor: ClockPosition,
@@ -362,10 +357,10 @@ impl Engine {
             renderer: None,
             imported_graph: None,
             continued_scope_history: None,
-            gate_renderer: None,
+            renderer_source: None,
+            handoff: None,
             simulated_hybrid_revision: None,
             simulated_device: false,
-            insert_continuation: None,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
             stop_anchor: ClockPosition::default(),
@@ -546,7 +541,7 @@ impl Engine {
             || self.playing
             || self.recording.active()
             || self.recording.monitor.enabled()
-            || self.gate_renderer.is_some()
+            || self.handoff.is_some()
             || !empty(&manifest["master"]["devices"])
             || self
                 .document
@@ -1311,9 +1306,7 @@ impl Engine {
         keep_sound: bool,
         keep_sample: bool,
     ) -> Result<(), NotaResult> {
-        if keep_sound && self.gate_renderer.is_some() {
-            self.ensure_renderer()?;
-        }
+        self.settle_sample_rate()?;
         let document = self.playback_document()?;
         let tempo_change = self.playback_tempo_change(&document)?;
         let overrides = self.streaming_overrides(&document, None)?;
@@ -1329,7 +1322,7 @@ impl Engine {
             if tempo_change.is_some() {
                 GraphClock::Beat
             } else {
-                GraphClock::Frame
+                GraphClock::Edit
             },
         )?;
         let tempo_change = tempo_change.map(|(map, position)| {
@@ -1340,15 +1333,7 @@ impl Engine {
             }
         });
         self.apply_playback_tempo(tempo_change);
-        let previous = if keep_sound {
-            self.renderer.take()
-        } else {
-            None
-        };
-        self.invalidate_renderer();
-        if let Some(previous) = previous {
-            self.gate_renderer = Some(RendererHandoff::Sound(previous, SoundEdit::Clips));
-        }
+        self.replace_renderer(keep_sound);
         self.meters.clear();
         Ok(())
     }
@@ -1507,22 +1492,6 @@ impl Engine {
             None,
         )?;
         Ok(result)
-    }
-
-    pub(crate) fn edit_instrument_parameter(
-        &mut self,
-        document: ProjectDocument,
-        edit: InstrumentParameterEdit,
-    ) -> Result<(), NotaResult> {
-        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
-        self.commit_document_layout(
-            document,
-            &ids,
-            Arc::clone(&self.cv_identities),
-            Arc::clone(&self.routing_identities),
-            Arc::clone(&self.rack_grains),
-            Some(PendingEdit::InstrumentParameter(edit)),
-        )
     }
 
     pub(crate) fn edit_instrument_replacement(
@@ -1835,57 +1804,29 @@ impl Engine {
         Ok((result, ids))
     }
 
-    pub(crate) fn invalidate_renderer(&mut self) {
-        self.renderer = None;
+    /// Prepare a new renderer before the next block. It takes over from this one.
+    pub(crate) fn replace_renderer(&mut self, written_tempo: bool) {
         self.imported_graph = None;
         self.continued_scope_history = None;
-        self.gate_renderer = None;
-        self.insert_continuation = None;
+        let source = self.renderer_source.take();
+        if let (Some(renderer), Some(source)) = (self.renderer.take(), source) {
+            self.handoff = Some(RendererHandoff::Edit {
+                renderer,
+                source,
+                writes_tempo: written_tempo,
+            });
+        } else if let Some(RendererHandoff::Edit { writes_tempo, .. }) = &mut self.handoff {
+            // Nothing was rendered since the last edit, so its renderer still holds the sound.
+            *writes_tempo &= written_tempo;
+        }
     }
 
-    pub(crate) fn edit_inserting_scene<T>(
-        &mut self,
-        at: usize,
-        edit: impl FnOnce(&mut Self) -> Result<T, NotaResult>,
-    ) -> Result<T, NotaResult> {
-        if self.gate_renderer.is_some() {
+    /// Slots and launches move to a new sample rate only within the same project.
+    fn settle_sample_rate(&mut self) -> Result<(), NotaResult> {
+        if matches!(self.handoff, Some(RendererHandoff::SampleRate(_))) {
             self.ensure_renderer()?;
         }
-        let previous = self.renderer.take();
-        let result = edit(self);
-        if let Some(previous) = previous {
-            if result.is_ok() {
-                self.gate_renderer = Some(RendererHandoff::SceneInserted(previous, at));
-            } else {
-                self.renderer = Some(previous);
-            }
-        }
-        result
-    }
-
-    pub(crate) fn edit_retaining_insert<T>(
-        &mut self,
-        id: EffectId,
-        continuation: ndms_engine::InsertContinuation,
-        edit: impl FnOnce(&mut Self) -> Result<T, NotaResult>,
-    ) -> Result<T, NotaResult> {
-        if self.runtime.has_output() {
-            return edit(self);
-        }
-        if self.insert_continuation.is_some() {
-            let _ = self.ensure_renderer();
-        }
-        let Some(previous) = self.renderer.take() else {
-            return edit(self);
-        };
-        let revision = self.revision;
-        let result = edit(self);
-        if result.is_err() || revision == self.revision {
-            self.renderer = Some(previous);
-        } else {
-            self.insert_continuation = Some((previous, id, continuation));
-        }
-        result
+        Ok(())
     }
 
     pub(crate) fn checkpoint_recording_commit(
@@ -2461,20 +2402,7 @@ impl Engine {
         pending: Option<PendingEdit<'_>>,
     ) -> Result<(), NotaResult> {
         let committing_software_tempo = matches!(pending, Some(PendingEdit::SoftwareTempoWrite));
-        // A staged tempo change may already carry the sound state needed by this commit.
-        let reuse_sound_handoff = committing_software_tempo
-            && matches!(
-                &self.gate_renderer,
-                Some(RendererHandoff::Sound(_, SoundEdit::Clips))
-            );
-        if !reuse_sound_handoff
-            && matches!(
-                &self.gate_renderer,
-                Some(RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_))
-            )
-        {
-            self.ensure_renderer()?;
-        }
+        self.settle_sample_rate()?;
         let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
         let old = self.document.manifest();
         let new = document.manifest();
@@ -2491,45 +2419,12 @@ impl Engine {
             .iter()
             .copied()
             .eq(self.tracks.iter().map(|track| track.id));
-        let same_instruments = same_tracks
-            && ids.iter().all(|&track| {
-                self.routing_identities.query(track, -1, -1, 0, -1)
-                    == routing.query(track, -1, -1, 0, -1)
-            });
         let preserve_scope_history =
             same_tracks && matches!(pending, Some(PendingEdit::ModulatorAdded));
-        let (sound_edit, pending_sample) = match pending {
-            Some(PendingEdit::InstrumentParameter(edit)) => {
-                let track = ids[edit.track];
-                let identity = self.routing_identities.query(track, -1, -1, 0, -1);
-                let continued = same_tracks
-                    && identity.is_some()
-                    && identity == routing.query(track, -1, -1, 0, -1);
-                (
-                    continued.then_some(SoundEdit::InstrumentParameter(edit)),
-                    None,
-                )
-            }
-            Some(PendingEdit::Sample(sample)) => (
-                same_tracks.then(|| sound_edit(old, new)).flatten(),
-                Some(sample),
-            ),
-            Some(PendingEdit::SoftwareTempoWrite) => (Some(SoundEdit::Clips), None),
-            None if same_instruments
-                && !self.recording.applying_midi_preview
-                && ndms_engine::MidiPreview::only_notes_changed(&self.document, &document) =>
-            {
-                (Some(SoundEdit::MidiNotes), None)
-            }
-            Some(PendingEdit::ModulatorAdded | PendingEdit::FrozenTiming(_)) | None => (
-                same_instruments.then(|| sound_edit(old, new)).flatten(),
-                None,
-            ),
+        let pending_sample = match pending {
+            Some(PendingEdit::Sample(sample)) => Some(sample),
+            _ => None,
         };
-        let external_routes = same_instruments
-            && self.playing
-            && !self.recording.monitor.enabled()
-            && only_external_midi_sources_changed(old, new);
         let route_replays = if self.playing && same_tracks {
             old["tracks"]
                 .as_array()
@@ -2549,12 +2444,6 @@ impl Engine {
         } else {
             BTreeSet::new()
         };
-        let session_gates = same_instruments
-            && only_session_compatible_track_fields_changed(
-                old,
-                new,
-                self.recording.applying_midi_preview,
-            );
         let sections_changed = old["sections"] != new["sections"];
         let meter_changed = old["transport"]["meterMarkers"] != new["transport"]["meterMarkers"]
             || old["transport"]["timeSigNumerator"] != new["transport"]["timeSigNumerator"]
@@ -2614,6 +2503,7 @@ impl Engine {
                 overrides: &overrides,
                 warp_build: &self.warp_build,
                 track_ids: ids,
+                routing: &routing,
                 custom: &self.custom.programs,
                 freeze: &self.freeze,
                 #[cfg(any(
@@ -2622,7 +2512,6 @@ impl Engine {
                 ))]
                 hosted: Some(crate::runtime::HostedSources {
                     runtime: &mut self.hosted,
-                    routing: &routing,
                     incompatible,
                 }),
             },
@@ -2631,21 +2520,8 @@ impl Engine {
                 GraphClock::ModulatorAdded
             } else if tempo_change.is_some() && !keep_sample_time {
                 GraphClock::Beat
-            } else if let Some(edit) = sound_edit {
-                match edit {
-                    SoundEdit::Clips => GraphClock::Sound(None),
-                    SoundEdit::MidiNotes => GraphClock::MidiNotes,
-                    SoundEdit::Instrument(track) => GraphClock::Sound(Some(track)),
-                    SoundEdit::InstrumentParameter(edit) => GraphClock::InstrumentParameter(edit),
-                }
-            } else if external_routes {
-                GraphClock::ExternalRoutes
-            } else if session_gates {
-                GraphClock::SessionGates
-            } else if same_instruments && only_audio_routing_fields_changed(old, new) {
-                GraphClock::Routing
             } else {
-                GraphClock::Frame
+                GraphClock::Edit
             },
         ) {
             if let Some(timing) = prior_timing {
@@ -2704,21 +2580,7 @@ impl Engine {
                 self.live_midi.mark_route_replay(track, identity);
             }
         }
-        if let Some(sound_edit) = sound_edit {
-            if let Some(renderer) = self.renderer.take() {
-                self.gate_renderer = Some(RendererHandoff::Sound(renderer, sound_edit));
-            }
-        } else if external_routes {
-            if let Some(renderer) = self.renderer.take() {
-                self.gate_renderer = Some(RendererHandoff::ExternalRoutes(renderer));
-            }
-        } else if session_gates {
-            if let Some(renderer) = self.renderer.take() {
-                self.gate_renderer = Some(RendererHandoff::Session(renderer));
-            }
-        } else {
-            self.invalidate_renderer();
-        }
+        self.replace_renderer(committing_software_tempo);
         self.continued_scope_history = scopes
             .filter(|scopes| !scopes.is_empty())
             .map(|scopes| (revision, scopes));
@@ -2756,18 +2618,16 @@ impl Engine {
         self.runtime.set_playing(playing, stop_beat);
         self.playing = playing;
         if !playing {
-            self.gate_renderer = None;
-            self.insert_continuation = None;
+            self.handoff = None;
         }
     }
 
-    fn has_pending_sound_edit(&self) -> bool {
-        self.insert_continuation.is_some()
-            || matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)))
+    fn has_pending_edit(&self) -> bool {
+        matches!(&self.handoff, Some(RendererHandoff::Edit { .. }))
     }
 
     pub(crate) fn stop_transport(&mut self) {
-        if self.has_pending_sound_edit() {
+        if self.has_pending_edit() {
             let _ = self.ensure_renderer();
         }
         self.set_playing_at(false, Some(self.transport_anchor()));
@@ -2994,8 +2854,7 @@ impl Engine {
             renderer.seek_with_phase(position.frame(), position.phase(), self.playing);
         }
         self.position = position;
-        self.gate_renderer = None;
-        self.insert_continuation = None;
+        self.handoff = None;
         self.transport_runtime.discontinuity();
     }
 
@@ -3053,9 +2912,13 @@ impl Engine {
                 self.position = ClockPosition::at_beat(&self.tempo, self.transport_anchor(), rate)?;
                 self.stop_anchor = self.position;
             }
+            if self.has_pending_edit() {
+                self.ensure_renderer()?;
+            }
             self.rate = rate;
             if let Some(renderer) = self.renderer.take() {
-                self.gate_renderer = Some(RendererHandoff::SampleRate(renderer));
+                self.renderer_source = None;
+                self.handoff = Some(RendererHandoff::SampleRate(renderer));
             }
             self.transport_runtime.discontinuity();
         }
@@ -3168,68 +3031,18 @@ impl Engine {
                 self.tracks.iter().map(|track| track.id),
             );
             renderer.seek_with_phase(self.frame(), self.position.phase(), false);
-            renderer.capture_offline_midi_boundaries();
             let mut retained_tracks = Vec::new();
             if !self.runtime.has_output() {
                 renderer
                     .reserve_routed_capture(65_536)
                     .map_err(|_| NotaResult::Unknown)?;
             }
-            if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)))
-                && let Some(RendererHandoff::Sound(mut previous, edit)) = self.gate_renderer.take()
-            {
-                match edit {
-                    SoundEdit::Clips => renderer.continue_sound_from(&mut previous, None, |_| {}),
-                    SoundEdit::MidiNotes => {
-                        renderer
-                            .observe_instruments()
-                            .map_err(|_| NotaResult::Unknown)?;
-                        if renderer.continue_midi_notes_from(&mut previous) {
-                            retained_tracks.extend(0..self.tracks.len());
-                        }
-                    }
-                    SoundEdit::Instrument(track) => {
-                        renderer
-                            .observe_instruments()
-                            .map_err(|_| NotaResult::Unknown)?;
-                        renderer.continue_sound_from(&mut previous, Some(track), |track| {
-                            retained_tracks.push(track)
-                        });
-                    }
-                    SoundEdit::InstrumentParameter(edit) => {
-                        renderer
-                            .observe_instruments()
-                            .map_err(|_| NotaResult::Unknown)?;
-                        if renderer.continue_instrument_parameter_from(&mut previous, edit) {
-                            retained_tracks.push(edit.track);
-                        }
-                    }
-                }
-            }
-            if let Some((mut previous, id, change)) = self.insert_continuation.take() {
-                retained_tracks.extend(renderer.continue_insert_from(&mut previous, id, change));
-            }
-            if let Some(RendererHandoff::Session(previous)) = &mut self.gate_renderer {
-                renderer.continue_gate_audio(previous);
-            }
             renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?;
-            if matches!(
-                &self.gate_renderer,
-                Some(RendererHandoff::ExternalRoutes(_))
-            ) && let Some(RendererHandoff::ExternalRoutes(mut previous)) =
-                self.gate_renderer.take()
-            {
-                let frame = renderer.position();
-                if previous.position() == frame
-                    && renderer.continue_external_routes_from(&mut previous)
-                {
-                    retained_tracks.extend(0..self.tracks.len());
-                } else {
-                    renderer.seek_with_phase(frame, self.position.phase(), false);
-                }
-            }
+            let source = self
+                .routing_identities
+                .graph_source(document.clone(), &self.ordered_track_ids());
             renderer.enable_midi_effect_observation();
             crate::track_instrument::twin::replay_motion_arms(self, &renderer);
             renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
@@ -3237,23 +3050,37 @@ impl Engine {
                 .observe_stereo(None)
                 .map_err(|_| NotaResult::Unknown)?;
             renderer.observe_routing_activity(self.routing_activity_plan());
-            if let Some(handoff) = self.gate_renderer.take() {
-                let (mut previous, inserted) = match handoff {
-                    RendererHandoff::Session(previous) => (previous, None),
-                    RendererHandoff::SceneInserted(previous, at) => (previous, Some(at)),
-                    RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_) => {
-                        unreachable!("state transferred before observation")
+            // An external instrument continues only on the same route.
+            let synthetic = (!self.runtime.has_output()).then(|| {
+                self.runtime.external_midi.synthetic.prepare(
+                    document.manifest(),
+                    self.tracks.iter().map(|track| track.id),
+                    &mut renderer,
+                )
+            });
+            match self.handoff.take() {
+                Some(RendererHandoff::Edit {
+                    renderer: mut previous,
+                    source: old,
+                    writes_tempo,
+                }) if previous.position() == renderer.position() => {
+                    let retained = |track| retained_tracks.push(track);
+                    if !renderer.continue_from_with(&mut previous, &source.after(&old), retained) {
+                        renderer.seek_with_phase(self.frame(), self.position.phase(), false);
+                        if writes_tempo
+                            && (&old.tracks, &old.master) == (&source.tracks, &source.master)
+                        {
+                            renderer.continue_audio_from(&mut previous);
+                        }
                     }
-                    RendererHandoff::SampleRate(mut previous) => {
-                        renderer
-                            .inherit_pending_live_midi(&mut previous)
-                            .map_err(|_| NotaResult::InvalidArg)?;
-                        (previous, None)
-                    }
-                };
-                if previous.position() == self.frame() || previous.sample_rate() != self.rate {
-                    renderer.continue_session_rows(&mut previous, inserted);
                 }
+                Some(RendererHandoff::SampleRate(mut previous)) => {
+                    renderer
+                        .inherit_pending_live_midi(&mut previous)
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                    renderer.continue_session_from(&mut previous);
+                }
+                _ => {}
             }
             if self.playing && self.live_midi.has_active_notes() {
                 for source in renderer.midi_key_sources() {
@@ -3264,13 +3091,6 @@ impl Engine {
                     }
                 }
             }
-            let synthetic = (!self.runtime.has_output()).then(|| {
-                self.runtime.external_midi.synthetic.prepare(
-                    document.manifest(),
-                    self.tracks.iter().map(|track| track.id),
-                    &mut renderer,
-                )
-            });
             self.live_midi
                 .restore_pedals(self, &mut renderer, &retained_tracks);
             self.live_midi
@@ -3290,6 +3110,7 @@ impl Engine {
                 self.runtime.external_midi.synthetic.commit(synthetic);
             }
             self.renderer = Some(renderer);
+            self.renderer_source = Some(Box::new(source));
         }
         Ok(())
     }
@@ -3304,13 +3125,9 @@ impl Engine {
     }
 
     pub(crate) fn cached_session_renderer(&self) -> Option<&Renderer> {
-        self.renderer.as_ref().or(match &self.gate_renderer {
+        self.renderer.as_ref().or(match &self.handoff {
             Some(
-                RendererHandoff::Session(renderer)
-                | RendererHandoff::ExternalRoutes(renderer)
-                | RendererHandoff::SampleRate(renderer)
-                | RendererHandoff::SceneInserted(renderer, _)
-                | RendererHandoff::Sound(renderer, _),
+                RendererHandoff::Edit { renderer, .. } | RendererHandoff::SampleRate(renderer),
             ) => Some(renderer),
             None => None,
         })
@@ -3529,7 +3346,7 @@ impl Engine {
 
     pub(crate) fn finish_deferred_rewind(&mut self) -> Result<(), NotaResult> {
         if self.rewind_at_render {
-            if self.has_pending_sound_edit() {
+            if self.has_pending_edit() {
                 self.ensure_renderer()?;
             }
             self.position = self.stop_anchor;
@@ -3537,8 +3354,7 @@ impl Engine {
             if let Some(renderer) = &mut self.renderer {
                 renderer.stop_with_phase(self.position.frame(), self.position.phase(), |_| {});
             }
-            self.gate_renderer = None;
-            self.insert_continuation = None;
+            self.handoff = None;
             self.transport_runtime.discontinuity();
             self.rewind_at_render = false;
         }
@@ -3561,7 +3377,7 @@ impl Engine {
             crate::live_midi::flush_disarms(self)?;
         }
         if !out.is_empty()
-            && matches!(&self.gate_renderer, Some(RendererHandoff::SampleRate(previous)) if previous.has_pending_live_midi())
+            && matches!(&self.handoff, Some(RendererHandoff::SampleRate(previous)) if previous.has_pending_live_midi())
         {
             self.ensure_renderer()?;
         }
@@ -3626,7 +3442,7 @@ impl Engine {
         if !out.is_empty() {
             self.meters.clear();
         }
-        let handoff = self.has_pending_sound_edit();
+        let handoff = self.has_pending_edit();
         if handoff || (!out.is_empty() && self.renderer.is_none()) {
             let manifest = self.document.manifest();
             let has_points = |row: &Value| row.as_array().is_some_and(|points| !points.is_empty());
@@ -3847,164 +3663,9 @@ impl Engine {
     }
 }
 
-fn equal_except(left: &Value, right: &Value, excluded: &[&str]) -> bool {
-    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-        return false;
-    };
-    left.iter()
-        .filter(|(key, _)| !excluded.contains(&key.as_str()))
-        .eq(right
-            .iter()
-            .filter(|(key, _)| !excluded.contains(&key.as_str())))
-}
-
-fn only_external_midi_sources_changed(before: &Value, after: &Value) -> bool {
-    if before == after || !equal_except(before, after, &["tracks"]) {
-        return false;
-    }
-    let (Some(before), Some(after)) = (before["tracks"].as_array(), after["tracks"].as_array())
-    else {
-        return false;
-    };
-    before.len() == after.len()
-        && before.iter().zip(after).all(|(old, new)| {
-            old == new
-                || old["instrument"]["kind"] == 19
-                    && equal_except(old, new, &["midiFrom", "midiFromTracks"])
-        })
-}
-
-fn only_audio_routing_fields_changed(before: &Value, after: &Value) -> bool {
-    if before == after || !equal_except(before, after, &["tracks"]) {
-        return false;
-    }
-    let (Some(before), Some(after)) = (before["tracks"].as_array(), after["tracks"].as_array())
-    else {
-        return false;
-    };
-    before.len() == after.len()
-        && before.iter().zip(after).all(|(old, new)| {
-            equal_except(old, new, &["mainOutput", "groupId", "sends", "sendPre"])
-        })
-}
-
-fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
-    if !equal_except(before, after, &["tracks"]) {
-        return None;
-    }
-    let before = before["tracks"].as_array()?;
-    let after = after["tracks"].as_array()?;
-    let mut edit = None;
-    for (track, (left, right)) in before.iter().zip(after).enumerate() {
-        if left == right {
-            continue;
-        }
-        if !equal_except(left, right, &["audioClips", "instrument"]) {
-            return None;
-        }
-        let (left, right) = (&left["instrument"], &right["instrument"]);
-        if left != right {
-            if matches!(edit, Some(SoundEdit::Instrument(_)))
-                || !(equal_except(left, right, &["bypassed"])
-                    || left["kind"] == 12 && equal_except(left, right, &["voiceSamples"])
-                    || left["kind"] == 1 && equal_except(left, right, &["state"]))
-            {
-                return None;
-            }
-            edit = Some(SoundEdit::Instrument(track));
-        } else if edit.is_none() {
-            edit = Some(SoundEdit::Clips);
-        }
-    }
-    edit
-}
-
-fn only_session_compatible_track_fields_changed(
-    before: &Value,
-    after: &Value,
-    midi_preview: bool,
-) -> bool {
-    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
-        return false;
-    };
-    if !before
-        .iter()
-        .filter(|(key, _)| *key != "tracks" && *key != "session")
-        .eq(after
-            .iter()
-            .filter(|(key, _)| *key != "tracks" && *key != "session"))
-    {
-        return false;
-    }
-    let session_field = |key: &str| !matches!(key, "launchQuant" | "follow");
-    let before_session = before.get("session").and_then(Value::as_object);
-    let after_session = after.get("session").and_then(Value::as_object);
-    if !before_session
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| session_field(key))
-        .eq(after_session
-            .into_iter()
-            .flatten()
-            .filter(|(key, _)| session_field(key)))
-    {
-        return false;
-    }
-    let (Some(before), Some(after)) = (
-        before.get("tracks").and_then(Value::as_array),
-        after.get("tracks").and_then(Value::as_array),
-    ) else {
-        return false;
-    };
-    before.len() == after.len()
-        && before.iter().zip(after).all(|(left, right)| {
-            let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-                return false;
-            };
-            let retained = |key: &str| match key {
-                "midiClips" => !midi_preview,
-                "mute"
-                | "solo"
-                | "muteBeforeSolo"
-                | "armed"
-                | "midiInputs"
-                | "midiInputUid"
-                | "midiInputChannel"
-                | "midiInputAllChannels"
-                | "articulationMap"
-                | "abiArticulationMapJson"
-                | "sessionSlots"
-                | "sessionTakeLengths"
-                | "sessionLandingRules"
-                | "sessionNoStop" => false,
-                _ => true,
-            };
-            left.iter()
-                .filter(|(key, _)| retained(key))
-                .eq(right.iter().filter(|(key, _)| retained(key)))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn audio_route_publication_requires_unchanged_midi_and_transport() {
-        let before = json!({
-            "transport": {"bpm":120},
-            "tracks": [{"mainOutput":-1,"midiFromTracks":[1]}, {"type":1}]
-        });
-        let mut after = before.clone();
-        after["tracks"][0]["mainOutput"] = json!(1);
-        assert!(only_audio_routing_fields_changed(&before, &after));
-
-        after["tracks"][0]["midiFromTracks"] = json!([]);
-        assert!(!only_audio_routing_fields_changed(&before, &after));
-        after["tracks"][0]["midiFromTracks"] = json!([1]);
-        after["transport"]["bpm"] = json!(90);
-        assert!(!only_audio_routing_fields_changed(&before, &after));
-    }
 
     #[test]
     fn imported_audio_respects_rate_seek_aliases_and_edits_before_first_render() {
@@ -4044,7 +3705,7 @@ mod tests {
         for rate in [48_000., 44_100.] {
             let (engine, _) = started(rate);
             let (mut slow, _) = started(rate);
-            slow.invalidate_renderer();
+            slow.replace_renderer(false);
             let pcm = play(engine);
             assert_eq!(pcm, play(slow));
             assert!(pcm.iter().any(|f| f[0] > 0.1 && f[1] < -0.05));

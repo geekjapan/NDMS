@@ -988,6 +988,8 @@ struct SlotState {
     position_millibeats: Option<u64>,
     active: Option<usize>,
     pending: Option<usize>,
+    /// The playing graph reported it. The state from before an edit may be out of date.
+    current: bool,
 }
 
 impl HostedPlan {
@@ -3095,6 +3097,7 @@ impl Playback {
                     SlotState {
                         active: slot_after(session, map, track, slot.active),
                         pending: slot_after(session, map, track, slot.pending),
+                        current: false,
                         ..*slot
                     },
                 ))
@@ -3329,7 +3332,7 @@ impl Playback {
                             .publish_listener_preview(
                                 target,
                                 renderer,
-                                change == GraphChange::Tempo,
+                                map.filter(|_| change != GraphChange::Tempo),
                             )
                             .map(|()| None)
                     } else if let Some(request) = hosted_attach {
@@ -3650,7 +3653,13 @@ impl Playback {
             self.external_midi.playing(true);
             self.playing = true;
         }
-        request_slot_state(output.control(), session, snapshot, &mut self.slot_cursor);
+        request_slot_state(
+            output.control(),
+            session,
+            snapshot,
+            &self.slots,
+            &mut self.slot_cursor,
+        );
         let Snapshot {
             playing,
             position,
@@ -4546,7 +4555,7 @@ fn prepare_graph_document(
     std::thread::Builder::new()
         .name("ndms-prepare-graph".into())
         .spawn(move || {
-            let document = &prepared_source.document;
+            let document = prepared_source.document();
             let stream = plan.plan.streams_wav();
             let lookahead = (!stream).then(|| plan.plan.lookahead.clone()).flatten();
             let limit = plan.plan.render_workers;
@@ -4704,6 +4713,7 @@ fn poll_studio(
                         active,
                         pending,
                         position_millibeats,
+                        current: true,
                     },
                 );
             }
@@ -4712,6 +4722,7 @@ fn poll_studio(
                     active: None,
                     pending: None,
                     position_millibeats: None,
+                    current: true,
                 });
                 slot.pending = Some(scene);
             }
@@ -4833,6 +4844,7 @@ fn request_slot_state(
     control: &mut ndms_realtime::Control,
     session: &ProjectSession,
     snapshot: Snapshot,
+    slots: &BTreeMap<usize, SlotState>,
     cursor: &mut usize,
 ) {
     let expected = stamp(session);
@@ -4842,6 +4854,9 @@ fn request_slot_state(
     let tracks = array(&session.document().manifest()["tracks"]);
     if tracks.is_empty() {
         return;
+    }
+    for (&track, _) in slots.iter().filter(|(_, slot)| !slot.current) {
+        let _ = control.read_slot(expected, track);
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();

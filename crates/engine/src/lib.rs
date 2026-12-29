@@ -6,7 +6,6 @@ pub mod custom;
 mod effect_observation;
 mod effects;
 pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
-pub use effects::InsertContinuation;
 mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
 pub use ndms_effects::DeviceAction;
@@ -68,7 +67,7 @@ pub use routing_activity::{
 };
 mod continuity;
 mod session_playback;
-pub use continuity::{GraphIdentity, GraphMap, StripIds};
+pub use continuity::{GraphIdentity, GraphMap, GraphSource, StripIds};
 mod track_map;
 pub use track_map::TrackMap;
 mod stereo_measure;
@@ -249,14 +248,6 @@ pub struct RhythmObserver {
     pub voice: usize,
     pub slot: usize,
     pub observer: ndms_effects::EffectObserver,
-}
-
-/// An in-place control change to a leaf in a sample-aligned graph.
-#[derive(Clone, Copy)]
-pub struct InstrumentParameterEdit {
-    pub track: usize,
-    pub index: usize,
-    pub value: f32,
 }
 
 /// Connects one authorized hardware channel pick to a stable track in a live graph.
@@ -1916,278 +1907,6 @@ impl Renderer {
         self.effects.continue_unchanged(&mut previous.effects);
     }
 
-    /// Transfer audio state across a clip edit or a change to the instrument switch.
-    /// Call only when the track layout and insert settings are unchanged.
-    pub fn continue_sound_from(
-        &mut self,
-        previous: &mut Self,
-        bypassed_track: Option<usize>,
-        mut retained: impl FnMut(usize),
-    ) {
-        if self.sample_rate != previous.sample_rate || self.position != previous.position {
-            return;
-        }
-        self.continue_insert_audio(previous);
-        self.continue_live_preview(previous);
-        if let Some(track) = bypassed_track
-            && let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
-                (self.tracks.get_mut(track), previous.tracks.get_mut(track))
-        {
-            let changed = next.bypassed != old.bypassed;
-            let mut continued_sampler = false;
-            if !next.bypassed
-                && !old.bypassed
-                && let (
-                    crate::rack::TrackInstrument::Leaf(next),
-                    crate::rack::TrackInstrument::Leaf(old),
-                ) = (&mut next.instrument, &mut old.instrument)
-            {
-                next.continue_rhythm_from(old);
-                continued_sampler = next.continue_sampler_from(old);
-            } else if next.bypassed && !old.bypassed {
-                next.fade_from(old);
-                self.bypass_fade_pending = true;
-            }
-            if !changed && !continued_sampler {
-                return;
-            }
-            if changed
-                && !next.bypassed
-                && let Some(midi) = &mut self.midi
-            {
-                midi.live.discard_track_presses(track);
-            }
-            // The switch is downstream of the MIDI effects and sends. A receiver's voice
-            // and its routed note owner have to move together to accept the later release.
-            if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
-                midi.continue_unchanged_schedule(old);
-            }
-            for (index, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate()
-            {
-                if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
-                    && next.chain.is_native()
-                    && old.chain.is_native()
-                {
-                    next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                    if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
-                        || (index == track && continued_sampler)
-                    {
-                        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
-                            midi.continue_track_notes(old, index);
-                        }
-                        retained(index);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Continue an instrument across a parameter-only edit of the same track and device.
-    pub fn continue_instrument_parameter_from(
-        &mut self,
-        previous: &mut Self,
-        edit: InstrumentParameterEdit,
-    ) -> bool {
-        use crate::rack::TrackInstrument;
-
-        if self.sample_rate != previous.sample_rate || self.position != previous.position {
-            return false;
-        }
-        let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) = (
-            self.tracks.get_mut(edit.track),
-            previous.tracks.get_mut(edit.track),
-        ) else {
-            return false;
-        };
-        let (TrackInstrument::Leaf(next_leaf), TrackInstrument::Leaf(old_leaf)) =
-            (&mut next.instrument, &mut old.instrument)
-        else {
-            return false;
-        };
-        if !next_leaf.continue_parameter_from(old_leaf, edit.index, edit.value) {
-            return false;
-        }
-        next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-        self.continue_insert_audio(previous);
-        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
-            midi.continue_parameter_edit(old, edit.track);
-        }
-        self.arrangement_running = previous.arrangement_running;
-        self.loop_armed = previous.loop_armed;
-        self.loop_fade.continue_from(&previous.loop_fade);
-        std::mem::swap(&mut self.metronome, &mut previous.metronome);
-        self.continue_live_preview(previous);
-        true
-    }
-
-    /// Continue native processors through a sample-aligned offline graph edit.
-    /// Returns tracks whose instrument state already contains their held notes.
-    pub fn continue_insert_from(
-        &mut self,
-        previous: &mut Self,
-        id: EffectId,
-        change: InsertContinuation,
-    ) -> Vec<usize> {
-        if self.sample_rate != previous.sample_rate || self.position != previous.position {
-            return Vec::new();
-        }
-        let parameter_edit = if let InsertContinuation::Parameter { index, value } = change {
-            if !self
-                .effects
-                .continue_parameter(&mut previous.effects, id, index, value)
-            {
-                return Vec::new();
-            }
-            true
-        } else {
-            false
-        };
-        let native = |source: &TrackSource| match source {
-            TrackSource::Instrument(source) => {
-                source.instrument.is_native() && source.chain.is_native()
-            }
-            _ => true,
-        };
-        if !parameter_edit
-            && (!self.tracks.iter().all(native) || !previous.tracks.iter().all(native))
-        {
-            return Vec::new();
-        }
-
-        if let InsertContinuation::GroupAudio { count } = change {
-            self.effects
-                .continue_strip(&mut previous.effects, id, count, 1, |_, _| {});
-        }
-        let (edited, mut retained) = if parameter_edit {
-            (None, Vec::new())
-        } else {
-            let edited = match id.node {
-                NodeId::Track(track) => Some(track),
-                NodeId::Master => None,
-            };
-            let retained: Vec<_> = self
-                .continue_grouped_track(previous, id, change)
-                .into_iter()
-                .collect();
-            if retained.is_empty() && !matches!(change, InsertContinuation::GroupAudio { .. }) {
-                return retained;
-            }
-            self.effects
-                .continue_other_strips(&mut previous.effects, id.node);
-            (edited, retained)
-        };
-
-        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
-            if Some(track) != edited
-                && let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
-                && next.chain.is_native()
-                && old.chain.is_native()
-                && next.instrument.continue_unchanged(&mut old.instrument)
-            {
-                next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                retained.push(track);
-            }
-        }
-        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
-            midi.continue_unchanged_schedule(old);
-        }
-        self.arrangement_running = previous.arrangement_running;
-        self.loop_armed = previous.loop_armed;
-        self.loop_fade.continue_from(&previous.loop_fade);
-        std::mem::swap(&mut self.metronome, &mut previous.metronome);
-        if parameter_edit || previous.has_live_preview() {
-            self.continue_live_preview(previous);
-        }
-        retained
-    }
-
-    fn continue_grouped_track(
-        &mut self,
-        previous: &mut Self,
-        id: EffectId,
-        change: InsertContinuation,
-    ) -> Option<usize> {
-        use crate::rack::TrackInstrument;
-        let NodeId::Track(track) = id.node else {
-            return None;
-        };
-        let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
-            (self.tracks.get_mut(track), previous.tracks.get_mut(track))
-        else {
-            return None;
-        };
-        if let InsertContinuation::GroupMidi { first, count } = change {
-            if !next.chain.seed_grouped_midi_rack(&old.chain, first, count) {
-                return None;
-            }
-            next.chain
-                .continue_grouped(&mut old.chain, first, count, 1, None);
-        } else if !matches!(change, InsertContinuation::GroupInstrument { .. }) {
-            next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-        }
-        let mut unaffected_inserts = true;
-        let retained = match change {
-            InsertContinuation::GroupInstrument {
-                effects,
-                midi_first,
-                midi_count,
-            } => {
-                unaffected_inserts = false;
-                let old_chain = &mut old.chain;
-                match (&mut next.instrument, &mut old.instrument) {
-                    (TrackInstrument::Rack(rack, _), TrackInstrument::Leaf(old)) => {
-                        if midi_count != 0 {
-                            let (chain, boundary) = old_chain.leaf_at(midi_first)?;
-                            rack.seed_grouped_midi_pitches(chain.held_pitch_mask_at(boundary)?);
-                        }
-                        self.effects.continue_strip(
-                            &mut previous.effects,
-                            id,
-                            effects,
-                            0,
-                            |slot, old| {
-                                rack.continue_grouped_effect(slot, old);
-                            },
-                        );
-                        next.chain.continue_grouped(
-                            old_chain,
-                            midi_first,
-                            midi_count,
-                            0,
-                            rack.grouped_midi_chain_mut(),
-                        );
-                        rack.continue_grouped_instrument(old)
-                    }
-                    _ => false,
-                }
-            }
-            InsertContinuation::AppendInstrumentChain { outer } => {
-                match (
-                    next.instrument.rack_mut(None),
-                    old.instrument.rack_mut(None),
-                ) {
-                    (Some(next), Some(old)) => next.continue_appended_chain(old, outer),
-                    _ => false,
-                }
-            }
-            _ => next.instrument.continue_unchanged(&mut old.instrument),
-        };
-        if unaffected_inserts && !matches!(change, InsertContinuation::GroupAudio { .. }) {
-            self.effects
-                .continue_strip(&mut previous.effects, id, 0, 0, |_, _| {});
-        }
-        retained.then_some(track)
-    }
-
-    /// Enable control-side snapshots needed to move held MIDI devices into a new rack.
-    pub fn capture_offline_midi_boundaries(&mut self) {
-        for source in &mut self.tracks {
-            if let TrackSource::Instrument(source) = source {
-                source.chain.capture_held_boundaries();
-            }
-        }
-    }
-
     pub fn duration_frames(&self) -> u64 {
         self.duration
     }
@@ -2270,10 +1989,12 @@ impl Renderer {
     }
 
     /// Request the candidate's pages at the live playhead without performing disk I/O.
-    pub fn hosted_attach_stream_pages_ready(
+    /// `map` names the tracks and scenes that an edit moved.
+    pub fn stream_pages_ready(
         &self,
         previous: &Self,
         frames: usize,
+        map: Option<&GraphMap>,
     ) -> Result<bool, RenderError> {
         let Some(streams) = &self.streams else {
             return Ok(true);
@@ -2321,7 +2042,12 @@ impl Renderer {
             && old.uses_player()
         {
             ready &= self.session_stream_pages_ready(frames, |track| {
-                old.player.active_audio_slot_frame(&old.timeline, track)
+                let from = map.map_or(Some(track), |map| map.tracks().previous(track))?;
+                let (scene, frame) = old.player.active_audio_slot_frame(&old.timeline, from)?;
+                Some((
+                    map.map_or(Some(scene), |map| map.scene_after(scene))?,
+                    frame,
+                ))
             });
         }
         Ok(ready)

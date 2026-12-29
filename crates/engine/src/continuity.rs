@@ -10,7 +10,11 @@
 use ndms_effects::EffectEdit;
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
-use ndms_racks::{RackKind, RackMap, RackSite, match_rows};
+use ndms_racks::{
+    RackKind, RackMap, RackSite,
+    grouping::{Family, same_devices},
+    match_rows,
+};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -33,6 +37,29 @@ pub struct GraphIdentity<'a> {
     pub master: &'a [u64],
 }
 
+/// The project that a graph was prepared from, kept for the map to the next graph.
+#[derive(Clone, Debug)]
+pub struct GraphSource {
+    pub document: ProjectDocument,
+    pub tracks: Vec<StripIds>,
+    pub master: Vec<u64>,
+}
+
+impl GraphSource {
+    pub fn identity(&self) -> GraphIdentity<'_> {
+        GraphIdentity {
+            document: &self.document,
+            tracks: &self.tracks,
+            master: &self.master,
+        }
+    }
+
+    /// Where the state of the previous graph goes.
+    pub fn after(&self, previous: &Self) -> GraphMap {
+        GraphMap::new(previous.identity(), self.identity())
+    }
+}
+
 /// Where the state of a graph goes in the graph that replaces it. Build it on the control thread.
 #[derive(Clone, Debug)]
 pub struct GraphMap {
@@ -41,6 +68,7 @@ pub struct GraphMap {
     midi: Box<[Option<MidiLink>]>,
     // One list per track, then Master.
     effects: Box<[Box<[Option<InsertLink>]>]>,
+    regrouped: Box<[Regroup]>,
     /// The new row of each Session scene.
     scenes: Box<[Option<usize>]>,
     /// The schedules of two tempo maps do not line up at a frame.
@@ -64,12 +92,41 @@ pub(crate) enum InstrumentEdit {
     Rack(RackMap),
     /// The bypass switch fades the voices out over one block.
     Faded,
+    /// The instrument and the first effects went into the chain of a new rack.
+    Grouped {
+        effects: usize,
+    },
+    /// They came out of it.
+    Ungrouped {
+        effects: usize,
+    },
+}
+
+/// Inserts that went into the single chain of a new rack at `slot`, or came out of it
+/// (devices/EngineRackGrouping.cpp 360-440).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Regroup {
+    pub(crate) old: NodeId,
+    pub(crate) next: NodeId,
+    pub(crate) slot: usize,
+    pub(crate) count: usize,
+    pub(crate) grouped: bool,
+}
+
+/// The same for MIDI effects, with a MIDI rack or the instrument rack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MidiRegroup {
+    pub(crate) first: usize,
+    pub(crate) count: usize,
+    pub(crate) grouped: bool,
+    pub(crate) with_instrument: bool,
 }
 
 /// The MIDI effects of a track that keep their notes, with the changed Custom controls.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MidiLink {
     pub(crate) controls: Box<[(usize, u32, f32)]>,
+    pub(crate) regroup: Option<MidiRegroup>,
 }
 
 /// The previous place of an insert.
@@ -117,6 +174,39 @@ fn devices<'a>(strip: &'a Value, key: &str) -> &'a [Value] {
 }
 
 impl GraphMap {
+    /// The map between two versions of a project whose tracks and devices keep their places.
+    pub fn in_place(previous: &ProjectDocument, next: &ProjectDocument) -> Self {
+        let strip = |id: usize, row: &Value| {
+            let slots = |key| (0..devices(row, key).len() as u64).collect();
+            StripIds {
+                id: id as u64,
+                instrument: id as u64,
+                midi: slots("midiEffects"),
+                effects: slots("devices"),
+            }
+        };
+        let strips = |document: &ProjectDocument| -> Vec<StripIds> {
+            (devices(document.manifest(), "tracks").iter().enumerate())
+                .map(|(track, row)| strip(track, row))
+                .collect()
+        };
+        let master = |document: &ProjectDocument| strip(0, &document.manifest()["master"]).effects;
+        let (old, new) = (strips(previous), strips(next));
+        let (old_master, new_master) = (master(previous), master(next));
+        Self::new(
+            GraphIdentity {
+                document: previous,
+                tracks: &old,
+                master: &old_master,
+            },
+            GraphIdentity {
+                document: next,
+                tracks: &new,
+                master: &new_master,
+            },
+        )
+    }
+
     pub fn new(previous: GraphIdentity<'_>, next: GraphIdentity<'_>) -> Self {
         let ids = |graph: GraphIdentity<'_>| -> Vec<u64> {
             graph.tracks.iter().map(|strip| strip.id).collect()
@@ -133,20 +223,56 @@ impl GraphMap {
                 .or_else(|| {
                     (previous.tracks.iter()).position(|old| old.instrument == strip.instrument)
                 });
-            instruments.push(from.map_or(
-                InstrumentLink {
-                    track: 0,
-                    edit: InstrumentEdit::Fresh,
-                },
-                |from| InstrumentLink {
+            let same_track = tracks
+                .previous(track)
+                .map(|from| (from, Row::new(previous, from)));
+            let regroup = (same_track.filter(|_| from.is_none())).and_then(|(from, old)| {
+                let ids = &previous.tracks[from];
+                if let Some((effects, count)) = grouped_with_instrument(old, site) {
+                    Some((InstrumentEdit::Grouped { effects }, count, ids, strip))
+                } else {
+                    let (effects, count) = grouped_with_instrument(site, old)?;
+                    Some((InstrumentEdit::Ungrouped { effects }, count, strip, ids))
+                }
+            });
+            let chain = same_track.and_then(|(from, old)| {
+                if let Some((edit, count, flat, racked)) = &regroup
+                    && *count != 0
+                {
+                    let first = flat.midi.len() - count;
+                    let regroup = MidiRegroup {
+                        first,
+                        count: *count,
+                        grouped: matches!(edit, InstrumentEdit::Grouped { .. }),
+                        with_instrument: true,
+                    };
+                    return (flat.midi[..first] == racked.midi).then(|| MidiLink {
+                        regroup: Some(regroup),
+                        ..Default::default()
+                    });
+                }
+                let ids = &previous.tracks[from].midi;
+                if *ids == strip.midi {
+                    midi_link(old, site)
+                } else {
+                    regrouped_midi((old, ids), (site, &strip.midi))
+                }
+            });
+            midi.push(chain);
+            instruments.push(match (from, regroup) {
+                (Some(from), _) => InstrumentLink {
                     track: from,
                     edit: instrument_edit(Row::new(previous, from), site),
                 },
-            ));
-            midi.push(tracks.previous(track).and_then(|from| {
-                (previous.tracks[from].midi == strip.midi)
-                    .then(|| midi_link(Row::new(previous, from), site))?
-            }));
+                (None, Some((edit, ..))) => InstrumentLink {
+                    track: same_track.map_or(0, |(from, _)| from),
+                    edit,
+                },
+                (None, None) => InstrumentLink {
+                    track: 0,
+                    edit: InstrumentEdit::Fresh,
+                },
+            });
         }
 
         let strips = |graph: GraphIdentity<'_>| -> Vec<(Vec<u64>, Value)> {
@@ -163,7 +289,28 @@ impl GraphMap {
                 .collect()
         };
         let old = strips(previous);
-        let effects = (strips(next).iter())
+        let new = strips(next);
+        let mut regrouped = Vec::new();
+        for (strip, after) in new.iter().enumerate() {
+            let (from, old_node, node) = if strip == next.tracks.len() {
+                (previous.tracks.len(), NodeId::Master, NodeId::Master)
+            } else if let Some(from) = tracks.previous(strip) {
+                (from, NodeId::Track(from), NodeId::Track(strip))
+            } else {
+                continue;
+            };
+            let (before, after) = ((previous.document, &old[from]), (next.document, after));
+            for (flat, racked, grouped) in [(before, after, true), (after, before, false)] {
+                regrouped.extend(grouped_inserts(flat, racked).map(|(slot, count)| Regroup {
+                    old: old_node,
+                    next: node,
+                    slot,
+                    count,
+                    grouped,
+                }));
+            }
+        }
+        let effects = (new.iter())
             .map(|(ids, rows)| {
                 ids.iter()
                     .enumerate()
@@ -190,6 +337,7 @@ impl GraphMap {
             instruments: instruments.into(),
             midi: midi.into(),
             effects,
+            regrouped: regrouped.into(),
             scenes: scene_rows(previous, next, &tracks),
             same_tempo: same_tempo(previous.document, next.document),
             tracks,
@@ -215,6 +363,11 @@ impl GraphMap {
             NodeId::Track(track) => track,
             NodeId::Master => self.strips() - 1,
         }
+    }
+
+    /// Inserts that changed places with a rack.
+    pub(crate) fn regrouped(&self) -> &[Regroup] {
+        &self.regrouped
     }
 
     pub(crate) fn node_before(&self, node: NodeId) -> Option<NodeId> {
@@ -391,9 +544,107 @@ impl<'a> Row<'a> {
     }
 }
 
+/// The devices that the single chain of the instrument rack in `racked` holds, if they are
+/// those around the instrument of `flat`. Returns the number of effects and MIDI effects.
+fn grouped_with_instrument(flat: Row<'_>, racked: Row<'_>) -> Option<(usize, usize)> {
+    let (instrument, rack) = (&flat.track["instrument"], &racked.track["instrument"]);
+    // A rack or an External MIDI instrument is no leaf.
+    if rack["kind"] != 3 || matches!(instrument["kind"].as_i64()?, i64::MIN..=-1 | 3 | 4 | 19) {
+        return None;
+    }
+    let state = racked.rack(rack, RackKind::Instrument)?.state;
+    let [chain] = &state.chains[..] else {
+        return None;
+    };
+    let (effects, midi) = (chain.effects.len(), chain.midi.len());
+    let audio = devices(flat.track, "devices").get(..effects)?;
+    let list = devices(flat.track, "midiEffects");
+    let run = list.get(list.len().checked_sub(midi)?..)?;
+    let same = |rows: &[Value], family, children| {
+        same_devices(flat.document, rows.iter(), family, children)
+    };
+    (same_devices(
+        flat.document,
+        std::iter::once(instrument),
+        Family::Instrument,
+        std::slice::from_ref(&chain.instrument),
+    ) && same(audio, Family::Effect, &chain.effects)
+        && same(run, Family::Midi, &chain.midi)
+        && run.iter().all(|row| row["kind"] != 7))
+    .then_some((effects, midi))
+}
+
+/// One strip: its document, the IDs and the rows of its inserts.
+type Inserts<'a> = (&'a ProjectDocument, &'a (Vec<u64>, Value));
+
+/// The racks in `racked` that hold a run of inserts of `flat`, with the length of the run.
+fn grouped_inserts<'a>(
+    (flat_document, (flat_ids, flat)): Inserts<'a>,
+    (document, (ids, rows)): Inserts<'a>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    ids.iter().enumerate().filter_map(move |(slot, id)| {
+        if rows[slot]["builtinKind"] != 5 || flat_ids.contains(id) {
+            return None;
+        }
+        let rack = load_rack(document, &rows[slot], RackKind::Audio, "edited rack").ok()?;
+        let [chain] = &rack.chains[..] else {
+            return None;
+        };
+        let run = slot..slot + chain.effects.len();
+        let moved = flat_ids.get(run.clone())?;
+        (!moved.is_empty()
+            && !moved.iter().any(|id| ids.contains(id))
+            && same_devices(
+                flat_document,
+                flat.as_array()?.get(run)?.iter(),
+                Family::Effect,
+                &chain.effects,
+            ))
+        .then_some((slot, chain.effects.len()))
+    })
+}
+
+/// The run of MIDI effects that one new MIDI rack took in, or that came out of it.
+fn regrouped_midi(old: (Row<'_>, &[u64]), next: (Row<'_>, &[u64])) -> Option<MidiLink> {
+    let find = |(flat, flat_ids): (Row<'_>, &[u64]), (racked, ids): (Row<'_>, &[u64])| {
+        let (slot, _) = (ids.iter().enumerate()).find(|(_, id)| !flat_ids.contains(id))?;
+        let row = &devices(racked.track, "midiEffects")[slot];
+        if row["kind"] != 6 {
+            return None;
+        }
+        let state = racked.rack(row, RackKind::Midi)?.state;
+        let [chain] = &state.chains[..] else {
+            return None;
+        };
+        let end = slot + chain.midi.len();
+        let run = devices(flat.track, "midiEffects").get(slot..end)?;
+        (slot != end
+            && flat_ids[..slot] == ids[..slot]
+            && flat_ids[end..] == ids[slot + 1..]
+            && run.iter().all(|row| row["kind"] != 7)
+            && same_devices(flat.document, run.iter(), Family::Midi, &chain.midi))
+        .then_some((slot, end - slot))
+    };
+    let (grouped, (first, count)) = match find(old, next) {
+        Some(run) => (true, run),
+        None => (false, find(next, old)?),
+    };
+    Some(MidiLink {
+        regroup: Some(MidiRegroup {
+            first,
+            count,
+            grouped,
+            with_instrument: false,
+        }),
+        ..Default::default()
+    })
+}
+
 fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
     let (before, after) = (&old.track["instrument"], &next.track["instrument"]);
-    if old.track["type"] != next.track["type"] || before["kind"] != after["kind"] {
+    // The first edit can write out the kind of the default synth.
+    let kind = |instrument: &Value| instrument["kind"].as_i64().unwrap_or(0);
+    if old.track["type"] != next.track["type"] || kind(before) != kind(after) {
         return InstrumentEdit::Fresh;
     }
     match (bypassed(before), bypassed(after)) {
@@ -405,7 +656,7 @@ fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
         (false, true) => return InstrumentEdit::Fresh,
         _ => {}
     }
-    let kind = after["kind"].as_i64().unwrap_or(0);
+    let kind = kind(after);
     let rack = match kind {
         3 => Some(RackKind::Instrument),
         4 => Some(RackKind::Drum),
@@ -434,7 +685,9 @@ fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
             InstrumentEdit::Fresh
         };
     }
-    let compatible = same_except(before, after, &["state", "params"])
+    // The controls of a Sampler or Grain are also part of its sampler.
+    let compatible = same_except(before, after, &["state", "params", "kind", "sampler"])
+        && same_except(&before["sampler"], &after["sampler"], &["params"])
         && ndms_instruments::compatible_control_edit(
             kind as i32,
             (old.document, before),
@@ -474,6 +727,7 @@ fn midi_link(old: Row<'_>, next: Row<'_>) -> Option<MidiLink> {
     }
     Some(MidiLink {
         controls: controls.into(),
+        regroup: None,
     })
 }
 
@@ -543,6 +797,16 @@ impl Renderer {
     /// Returns false without changing either graph when nothing can continue. The caller then
     /// seeks this graph to the playhead.
     pub fn continue_from(&mut self, previous: &mut Self, map: &GraphMap) -> bool {
+        self.continue_from_with(previous, map, |_| {})
+    }
+
+    /// Also report the tracks whose instrument still holds the notes that are played live.
+    pub fn continue_from_with(
+        &mut self,
+        previous: &mut Self,
+        map: &GraphMap,
+        retained: impl FnMut(usize),
+    ) -> bool {
         if self.sample_rate != previous.sample_rate
             || !map.same_tempo
             || map.tracks.next_len() != self.tracks.len()
@@ -588,11 +852,17 @@ impl Renderer {
                 }
             });
         }
-        self.continue_tracks_from(previous, map, frame);
+        self.continue_tracks_from(previous, map, frame, retained);
         true
     }
 
-    fn continue_tracks_from(&mut self, previous: &mut Self, map: &GraphMap, frame: u64) {
+    fn continue_tracks_from(
+        &mut self,
+        previous: &mut Self,
+        map: &GraphMap,
+        frame: u64,
+        mut retained: impl FnMut(usize),
+    ) {
         for track in 0..self.tracks.len() {
             let TrackSource::Instrument(next) = &mut self.tracks[track] else {
                 continue;
@@ -609,10 +879,19 @@ impl Renderer {
                     kept = next
                         .instrument
                         .continue_from(&mut old.instrument, &link.edit);
+                    (self.effects).regroup_with_instrument(
+                        (track, &mut next.instrument),
+                        (&mut previous.effects, link.track, &mut old.instrument),
+                        &link.edit,
+                    );
                 }
             }
             let chain = map.midi_link(track);
-            if kept && (moved || chain.is_none()) {
+            next.wire.continued = false;
+            // The notes that come over cables do not pass the track's own effects.
+            let cabled = !moved
+                && (previous.midi.as_ref()).is_some_and(|midi| midi.owns_routed_notes(link.track));
+            if kept && (moved || chain.is_none() && !cabled) {
                 // Nota sends no release here. A note held through a new Arpeggiator would sound
                 // until the transport stops. Release it, and hold it again.
                 next.release_voices((track, self.sample_rate), frame);
@@ -626,11 +905,16 @@ impl Renderer {
             if let Some(chain) = chain
                 && let TrackSource::Instrument(old) = &mut previous.tracks[from]
             {
-                next.chain.continue_from(&mut old.chain, chain);
-                std::mem::swap(&mut next.wire, &mut old.wire);
-                if let Some(wire) = &mut next.wire {
-                    wire.move_to(track);
+                if let Some(regroup) = chain.regroup {
+                    if !next.continue_regrouped_midi(old, regroup) {
+                        next.release_voices((track, self.sample_rate), frame);
+                    }
+                } else {
+                    next.chain.continue_from(&mut old.chain, chain);
                 }
+                std::mem::swap(&mut next.wire, &mut old.wire);
+                next.wire.move_to(track);
+                next.wire.continued = true;
                 std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
             }
             if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
@@ -639,11 +923,19 @@ impl Renderer {
                 }
                 midi.restate_controllers(old, (track, from), kept && !moved, frame);
                 let kept = kept && !moved && chain.is_some();
-                midi.continue_notes(old, (track, from), kept, map);
+                midi.continue_notes(old, (track, from), kept);
+                if kept {
+                    retained(track);
+                }
             }
         }
         if let Some(midi) = &mut self.midi {
             midi.player.finish_controllers();
+            if let Some(old) = &mut previous.midi {
+                let rate = self.sample_rate;
+                midi.continue_cables(old, &mut self.tracks, &map.tracks, rate, frame);
+            }
         }
+        self.effects.midi_keys.join_held(&self.tracks);
     }
 }

@@ -392,7 +392,8 @@ pub struct MidiChain {
     tempo: TempoMap,
     sample_rate: f64,
     overflowed: bool,
-    held: Option<Vec<HeldAtBoundary>>,
+    /// The notes that cross each processor boundary, for grouping the processors into a rack.
+    held: Vec<HeldAtBoundary>,
 }
 
 impl MidiChain {
@@ -443,6 +444,7 @@ impl MidiChain {
             MAX_BLOCK_NOTES
         };
         Ok(Self {
+            held: (0..=devices.len()).map(|_| HeldAtBoundary::new()).collect(),
             devices,
             a: Vec::with_capacity(capacity),
             b: Vec::with_capacity(capacity),
@@ -451,7 +453,6 @@ impl MidiChain {
             tempo: tempo.clone(),
             sample_rate,
             overflowed: false,
-            held: None,
         })
     }
 
@@ -531,24 +532,13 @@ impl MidiChain {
         Some(tail)
     }
 
-    /// Capture note ownership across each processor boundary for offline graph edits.
-    pub fn capture_held_boundaries(&mut self) {
-        if self.held.is_none() {
-            self.held = Some(
-                (0..=self.devices.len())
-                    .map(|_| HeldAtBoundary::new())
-                    .collect(),
-            );
-        }
-    }
-
     /// Notes crossing a boundary, when the destination can represent them by pitch.
     pub fn held_by_pitch_at(&self, boundary: usize) -> Option<[Option<MidiEvent>; 128]> {
-        self.held.as_ref()?.get(boundary)?.single_notes_by_pitch()
+        self.held.get(boundary)?.single_notes_by_pitch()
     }
 
     pub fn held_pitch_mask_at(&self, boundary: usize) -> Option<u128> {
-        let held = self.held.as_ref()?.get(boundary)?;
+        let held = self.held.get(boundary)?;
         if held.overflow {
             return None;
         }
@@ -596,16 +586,15 @@ impl MidiChain {
             next.restart_pending |= observer.take_restart();
         }
         next.publish();
-        if let (Some(next), Some(old)) = (&mut self.held, &previous.held) {
-            // Adjacent moves may share an input/output boundary. Copy within fixed capacity.
-            for (target, source) in [(slot + 1, old_slot + 1), (0, old_slot)]
-                .into_iter()
-                .take(if slot == 0 { 2 } else { 1 })
-            {
-                next[target].notes.clear();
-                next[target].notes.extend_from_slice(&old[source].notes);
-                next[target].overflow = old[source].overflow;
-            }
+        // Adjacent moves may share an input/output boundary. Copy within fixed capacity.
+        for (target, source) in [(slot + 1, old_slot + 1), (0, old_slot)]
+            .into_iter()
+            .take(if slot == 0 { 2 } else { 1 })
+        {
+            let (next, old) = (&mut self.held[target], &previous.held[source]);
+            next.notes.clear();
+            next.notes.extend_from_slice(&old.notes);
+            next.overflow = old.overflow;
         }
     }
 
@@ -715,11 +704,9 @@ impl MidiChain {
     }
 
     pub fn reset(&mut self) {
-        if let Some(held) = &mut self.held {
-            for boundary in held {
-                boundary.notes.clear();
-                boundary.overflow = false;
-            }
+        for boundary in &mut self.held {
+            boundary.notes.clear();
+            boundary.overflow = false;
         }
         for device in &mut self.devices {
             device.effect.reset();
@@ -901,9 +888,7 @@ impl MidiChain {
         let notes = input
             .clone()
             .filter_map(|e| Note::input(e, note_duration, origin, is_replay(e)));
-        if let Some(held) = &mut self.held {
-            held[0].update(notes.clone());
-        }
+        self.held[0].update(notes.clone());
         let (first, rest) = self.devices.split_first_mut().unwrap();
         self.a.clear();
         first.process(
@@ -915,9 +900,7 @@ impl MidiChain {
                 overflowed: &mut self.overflowed,
             },
         );
-        if let Some(held) = &mut self.held {
-            held[1].update(self.a.iter().copied());
-        }
+        self.held[1].update(self.a.iter().copied());
         if !self.a.is_empty() {
             pulse(0);
         }
@@ -932,9 +915,7 @@ impl MidiChain {
                     overflowed: &mut self.overflowed,
                 },
             );
-            if let Some(held) = &mut self.held {
-                held[index + 2].update(self.b.iter().copied());
-            }
+            self.held[index + 2].update(self.b.iter().copied());
             if !self.b.is_empty() {
                 pulse(index + 1);
             }

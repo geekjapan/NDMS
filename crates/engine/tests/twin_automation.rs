@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use ndms_engine::Renderer;
+use ndms_engine::{GraphMap, Renderer};
 use ndms_instruments::twin_authoring::twin_parameter_index;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -223,11 +223,11 @@ fn graph_replacement_preserves_a_held_twin_voice_and_rejects_pattern_edits() {
     );
     let mut old = Renderer::prepare(&initial, RATE).unwrap();
     let mut next = Renderer::prepare(&changed, RATE).unwrap();
+    let map = GraphMap::in_place(&initial, &changed);
     let mut pcm = vec![[0.; 2]; 8192];
     HEAP_OPS.set(Some(0));
     old.process(&mut pcm[..2048]);
-    assert!(next.continue_routing_from(&mut old));
-    next.continue_session_wires(&mut old, true);
+    assert!(next.continue_from(&mut old, &map));
     next.process(&mut pcm[2048..]);
     assert_eq!(HEAP_OPS.replace(None), Some(0));
     assert!(pcm[2048..3000].iter().flatten().any(|x| x.abs() > 0.01));
@@ -340,16 +340,19 @@ fn a_graph_edit_does_not_release_the_mode_already_selected_by_a_lane() {
     .unwrap();
     for id in ["mode", "lo.voicemode"] {
         let lane = step_lane(id, 0.5, 0.5);
-        let mut old = Renderer::prepare(&fixture(STATE, json!([lane])), RATE).unwrap();
-        let mut next = Renderer::prepare(&fixture(&state, json!([lane])), RATE).unwrap();
+        let (before, after) = (
+            fixture(STATE, json!([lane])),
+            fixture(&state, json!([lane])),
+        );
+        let mut old = Renderer::prepare(&before, RATE).unwrap();
+        let mut next = Renderer::prepare(&after, RATE).unwrap();
         let expected = render(
             &fixture(STATE, json!([lane, step_lane("lo.a.o1wave", 0.5, 0.125)])),
             128,
         );
         let mut pcm = vec![[0.; 2]; 8192];
         old.process(&mut pcm[..2048]);
-        assert!(next.continue_routing_from(&mut old));
-        next.continue_session_wires(&mut old, true);
+        assert!(next.continue_from(&mut old, &GraphMap::in_place(&before, &after)));
         next.process(&mut pcm[2048..]);
         assert_samples(&pcm, &expected);
     }

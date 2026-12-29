@@ -234,13 +234,14 @@ impl AudioRack {
     }
 
     /// Replace a freshly prepared built-in child with the matching live processor.
-    pub fn continue_effect(&mut self, chain: usize, slot: usize, previous: &mut Effect) {
-        if let Some(AudioChild::Effect(current)) = self
-            .chains
-            .get_mut(chain)
-            .and_then(|chain| chain.devices.get_mut(slot))
-        {
-            continue_builtin_effect(current, previous);
+    /// A built-in device of the single chain that grouping makes.
+    pub fn grouped_effect_mut(&mut self, slot: usize) -> Option<&mut Effect> {
+        let [chain] = self.chains.as_mut_slice() else {
+            return None;
+        };
+        match chain.devices.get_mut(slot)? {
+            AudioChild::Effect(effect) => Some(effect),
+            _ => None,
         }
     }
 
@@ -498,6 +499,19 @@ impl AudioRack {
             .and_then(|chain| chain.devices.get_mut(slot))
         {
             device.set_midi_key(key);
+        }
+    }
+
+    /// Let go of the keys that `keyed` does not name by chain and slot.
+    pub fn disconnect_midi_keys(&mut self, keyed: impl Fn(usize, usize) -> bool) {
+        for (index, chain) in self.chains.iter_mut().enumerate() {
+            for (slot, device) in chain.devices.iter_mut().enumerate() {
+                if let AudioChild::Effect(device) = device
+                    && !keyed(index, slot)
+                {
+                    device.disconnect_midi_key();
+                }
+            }
         }
     }
 

@@ -142,7 +142,7 @@ impl Playback {
         };
         let mut active_slots = Vec::new();
         if let Some(snapshot) = snapshot.filter(|s| s.playing) {
-            if !snapshot.session_available {
+            if !snapshot.session_available || self.slots.values().any(|slot| !slot.current) {
                 return None;
             }
             active_slots = slot_views(session, &self.slots)?;
