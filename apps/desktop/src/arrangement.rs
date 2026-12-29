@@ -1494,7 +1494,7 @@ impl Arrangement {
         {
             drag.sample_only = true;
         }
-        ui.painter().rect_filled(body, 0.0, themed(CANVAS));
+        ui.painter().rect_filled(body, 0.0, role("BgApp")); // ArrangementView.cs:3633
         let (body_header, body_canvas) = columns.split(body);
         let stripes = ui.painter().with_clip_rect(body_canvas).add(Shape::Noop);
         let mut striped = Vec::new();
@@ -2064,11 +2064,11 @@ impl Arrangement {
                     )
                     .intersect(previous);
                     if hidden.is_positive() {
-                        painter.rect_filled(hidden, 0.0, themed(CANVAS).linear_multiply(0.75));
+                        painter.rect_filled(hidden, 0.0, role("BgApp").linear_multiply(0.75));
                     }
                 }
                 if area.is_positive() {
-                    painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
+                    painter.rect_filled(area, 0.0, mix(role("BgApp"), border, 0.22));
                     audio.paint(
                         &painter,
                         area,
@@ -2307,7 +2307,7 @@ impl Arrangement {
         let per_beat = f64::from(rect.width()) / length;
         let x_at = |beat: f64| rect.left() + (beat * per_beat) as f32;
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 3.0, themed(CANVAS));
+        painter.rect_filled(rect, 3.0, themed(WELL)); // ArrangementView.Overview.cs:288
         let row_height = rect.height() / song.tracks.len().max(5) as f32;
         for (index, track) in song.tracks.iter().enumerate() {
             let y = rect.top() + index as f32 * row_height;
@@ -2319,7 +2319,8 @@ impl Arrangement {
                         pos2(x_at(clip.end).max(left + 1.0), y + row_height.max(1.0)),
                     ),
                     0.0,
-                    track_color(track.color).gamma_multiply(0.58),
+                    // ArrangementView.Overview.cs:142
+                    track_color(track.color).gamma_multiply(if clip.active { 0.6 } else { 0.22 }),
                 );
             }
         }
@@ -3677,7 +3678,7 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let canvas = themed(CANVAS);
+        let canvas = role("BgApp");
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
             tone = mix(tone, canvas, 0.55);
@@ -3690,13 +3691,18 @@ impl Arrangement {
         } else if partner {
             themed(SOLO)
         } else {
-            tone.gamma_multiply(0.68)
+            tone.gamma_multiply(0.50) // ArrangementView.cs:3799
         };
         let solid = solid_clips();
         let (body, title_fill, detail) = if solid {
-            // ArrangementView.cs:3807-3812
+            // ArrangementView.cs:3807-3812, ArrangementView.LaneControl.cs:2263
             let shade = role("ShadeDown");
-            (tone, mix(tone, shade, 0.30), mix(tone, shade, 0.58))
+            let band = if selected {
+                role("Accent")
+            } else {
+                mix(tone, shade, 0.30)
+            };
+            (tone, band, mix(tone, shade, 0.58))
         } else {
             (
                 mix(
@@ -3705,7 +3711,7 @@ impl Arrangement {
                     if response.is_some_and(egui::Response::hovered) {
                         0.30
                     } else {
-                        0.18
+                        0.20 // ArrangementView.cs:3799
                     },
                 ),
                 tone,
@@ -4128,7 +4134,7 @@ fn paint_session_recording(
     let paint_piece = |start, end| {
         let rect = clip_rect(scale.x(start), scale.x(end), lane.top(), lane.height());
         let painter = painter.with_clip_rect(rect.intersect(lane));
-        painter.rect_filled(rect, 2.0, mix(themed(CANVAS), ink, 0.65));
+        painter.rect_filled(rect, 2.0, mix(role("BgApp"), ink, 0.65));
         painter.text(
             rect.left_top() + vec2(4.0, 2.0),
             Align2::LEFT_TOP,
@@ -4710,21 +4716,24 @@ impl<'a> Scale<'a> {
 
 struct Grid<'a>(GridLines, &'a MeterMap);
 
+// ArrangementView.cs:3642-3643
+fn phrase_ink() -> Color32 {
+    mix(role("GridBar"), role("TextTertiary"), 0.35)
+}
+
 impl Grid<'_> {
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
+        // ArrangementView.Controls.cs:201-224
+        let (tick, phrase) = (role("GridBar"), phrase_ink());
         for beat in &self.0.subdivisions {
             painter.vline(
                 scale.x(*beat),
                 egui::Rangef::new(rect.bottom() - 5.0, rect.bottom()),
-                Stroke::new(1.0, themed(LINE)),
+                Stroke::new(1.0, tick),
             );
         }
         for beat in &self.0.phrases {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(2.0, themed(SUBTLE)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, phrase));
         }
         let mut last_label = f32::NEG_INFINITY;
         for (bar, beat) in &self.0.bars {
@@ -4732,7 +4741,7 @@ impl Grid<'_> {
             painter.vline(
                 x,
                 egui::Rangef::new(rect.bottom() - 11.0, rect.bottom()),
-                Stroke::new(1.0, themed(SUBTLE)),
+                Stroke::new(1.0, tick),
             );
             if x > last_label + 29.0 && x >= rect.left() {
                 painter.text(
@@ -4740,7 +4749,7 @@ impl Grid<'_> {
                     Align2::LEFT_CENTER,
                     bar.to_string(),
                     numeric(11.0),
-                    themed(MUTED),
+                    role("TextSecondary"),
                 );
                 last_label = x;
             }
@@ -4774,12 +4783,9 @@ impl Grid<'_> {
         for beat in &self.0.accents {
             painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, bar_ink));
         }
+        let phrase = phrase_ink();
         for beat in &self.0.phrases {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(2.0, themed(SUBTLE)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, phrase));
         }
     }
 }
@@ -5510,10 +5516,12 @@ mod tests {
                 scale,
             );
         });
+        // ArrangementView.cs:3642-3643
+        let ink = mix(role("GridBar"), role("TextTertiary"), 0.35);
         for yrange in [[0.0, 20.0], [20.0, 100.0]] {
             assert!(output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, Shape::LineSegment { points, stroke }
-                    if *stroke == Stroke::new(2.0, SUBTLE)
+                    if *stroke == Stroke::new(2.0, ink)
                     && *points == [pos2(126.0, yrange[0]), pos2(126.0, yrange[1])])
             }));
         }
