@@ -222,6 +222,21 @@ impl Settings {
     }
 }
 
+pub(super) fn preview_grid(
+    ui: &Ui,
+    sample: &Sample,
+    program: &SamplerProgram,
+    bounds: Bounds,
+) -> Option<SamplerProgram> {
+    let mut settings = ui.data(|data| data.get_temp::<Settings>(ui.id().with("slice-tools")))?;
+    if !matches!(settings.method, Method::Regions | Method::Beats) {
+        return None;
+    }
+    let mut preview = program.clone();
+    settings.generate(&mut preview, sample, bounds);
+    Some(preview)
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     stamp: Stamp,

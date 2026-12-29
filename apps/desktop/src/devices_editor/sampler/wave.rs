@@ -477,7 +477,15 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     let hover = response
         .hover_pos()
         .filter(|&pos| !over_bar && !over_reset(pos));
-    let hot_cut = hover.and_then(|pos| closest_cut(pos.x));
+    let preview = wave
+        .slices
+        .filter(|_| display.0[..2] != wave.bounds.0[..2])
+        .and_then(|program| super::slicing::preview_grid(ui, wave.sample, program, display));
+    let slices = preview.as_ref().or(wave.slices);
+    let cuts = slices.map_or(&[][..], |program| program.cuts());
+    let hot_cut = hover
+        .filter(|_| preview.is_none())
+        .and_then(|pos| closest_cut(pos.x));
     for (index, cut) in cuts.iter().enumerate() {
         if cut.unsigned_abs() <= display.0[0] as u64 || cut.unsigned_abs() >= display.0[1] as u64 {
             continue;
@@ -506,7 +514,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             color,
         );
     }
-    if let Some(program) = wave.slices {
+    if let Some(program) = slices {
         let mut info = None;
         let mut count = 0;
         let mut last = 0;
