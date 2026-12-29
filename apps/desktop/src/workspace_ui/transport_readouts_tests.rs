@@ -528,8 +528,11 @@ fn f1022_transport_record_writes_pointer_and_controller_automation_without_a_tak
     use egui::accesskit::Toggled;
     use ndms_session::Command;
 
+    // Record arms an audio or instrument row (TransportViewModel.cs 217-223), a return never.
     let doc = ProjectDocument::new()
-        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0}]}))
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":2,"returnIndex":0,"volume":1.0}]
+        }))
         .unwrap();
     let mut ui = Harness::new(doc);
     let before = ui.session().document().manifest().clone();
@@ -606,8 +609,11 @@ fn f1022_transport_record_off_keeps_playback_and_explicit_automation_armed() {
 
 fn transport_pass_across_edit(tempo_conflict: bool) -> (Harness, Pos2, serde_json::Value) {
     use ndms_session::Command;
+    // Record arms an audio or instrument row (TransportViewModel.cs 217-223), a return never.
     let doc = ProjectDocument::new()
-        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0}]}))
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":2,"returnIndex":0,"volume":1.0}]
+        }))
         .unwrap();
     let mut ui = Harness::new(doc);
     let initial = ui.frame(vec![]);

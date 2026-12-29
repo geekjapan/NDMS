@@ -568,6 +568,8 @@ impl RecordingState {
 enum RecordTarget {
     Current,
     Arm(TrackId),
+    /// An audio track to arm although no input device is selected.
+    ArmWithoutInput(TrackId),
     Automation,
 }
 
@@ -589,16 +591,18 @@ impl RecordingState {
         else {
             return RecordTarget::Automation;
         };
+        let Some(track) = session.track_id(index) else {
+            return RecordTarget::Automation;
+        };
         let row = &tracks[index];
         if row["type"] != 1
             && self.settings.audio_device.is_none()
             && (row["recordInput"].is_null() || row["recordInput"] == 0)
         {
-            return RecordTarget::Automation;
+            RecordTarget::ArmWithoutInput(track)
+        } else {
+            RecordTarget::Arm(track)
         }
-        session
-            .track_id(index)
-            .map_or(RecordTarget::Automation, RecordTarget::Arm)
     }
 }
 
@@ -614,9 +618,13 @@ impl Desktop {
                     self.finish_transport_automation(ctx);
                     return;
                 }
-                if !self.recording.busy()
-                    && matches!(self.record_target(), RecordTarget::Automation)
-                {
+                let target = (!self.recording.busy()).then(|| self.record_target());
+                if let Some(RecordTarget::ArmWithoutInput(track)) = target {
+                    self.arm_without_input(track, ctx);
+                }
+                // Record writes automation even when no take can start
+                // (EngineRecordingMidi.cpp 403-407).
+                if let Some(RecordTarget::Automation | RecordTarget::ArmWithoutInput(_)) = target {
                     self.tempo_recording.transport_armed = true;
                     ctx.request_repaint();
                     return;
@@ -744,6 +752,23 @@ impl Desktop {
             return RecordTarget::Current;
         }
         self.recording.arrangement_target(workspace)
+    }
+
+    /// Nota arms the row, tries again and says why the take cannot start
+    /// (TransportViewModel.cs 217-235).
+    fn arm_without_input(&mut self, track: TrackId, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let session = &mut workspace.session;
+        let edit = Command::SetArmed { track, value: true };
+        match session.apply(session.stamp(), &[edit]) {
+            Ok(_) => self.revision_changed(ctx),
+            Err(error) => return self.error("Could not arm the track", error),
+        }
+        if let Err(reason) = self.recording.settings.input_device() {
+            self.status(reason);
+        }
     }
 
     fn start_from_transport(&mut self, ctx: &Context) -> Result<(), String> {

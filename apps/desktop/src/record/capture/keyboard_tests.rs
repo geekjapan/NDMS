@@ -254,6 +254,37 @@ fn f0120_record_targets_the_selection_or_last_recordable_row_without_follow_sele
     }
 }
 
+/// Record arms the selected or last row, tries again and says why it cannot start
+/// (TransportViewModel.cs 217-235). It writes automation all the same
+/// (EngineRecordingMidi.cpp 403-407).
+#[test]
+fn f0120_record_without_an_audio_input_arms_the_row_and_says_why() {
+    for (selected, expected) in [(Some(0), 0), (None, 1)] {
+        let (ctx, mut app, _root) = fixture(json!([{"type":0},{"type":0}]));
+        let ws = app.workspace.as_mut().unwrap();
+        ws.arrangement.selection = None;
+        if let Some(index) = selected {
+            ws.arrangement.select(ws.session.track_id(index).unwrap());
+        }
+        app.recording.settings.audio_device = None;
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(!app.recording.busy());
+        let tracks = &app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"];
+        for index in 0..2 {
+            assert_eq!(tracks[index]["armed"] == true, index == expected);
+        }
+        let notice = app.notice.as_ref().unwrap();
+        assert_eq!(notice.message, "Select an audio input device.");
+        assert!(app.tempo_recording.transport_armed);
+    }
+}
+
 #[test]
 fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_launches() {
     for launches in [false, true] {
