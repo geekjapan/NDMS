@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Catalog format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::{MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
+use super::{ENGLISH, MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -33,13 +36,58 @@ struct Offer {
     size: u64,
     #[serde(flatten)]
     source: RepositoryVersion,
+    #[serde(skip)]
+    coverage: Option<u8>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
     format_version: u32,
+    #[serde(default)]
+    references: serde_json::Value,
     languages: Vec<serde_json::Value>,
+}
+
+static KEY_SET: LazyLock<String> = LazyLock::new(|| {
+    let mut lines = ENGLISH
+        .iter()
+        .map(|reference| {
+            let kind = if reference.counted { "plural" } else { "text" };
+            let indices = (0..=9)
+                .filter(|i| reference.indices & (1 << i) != 0)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}\t{kind}\t{indices}", reference.key)
+        })
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    ndms_catalog::sha256(lines.join("\n").as_bytes())[..16].to_owned()
+});
+
+fn coverage_keys(references: &serde_json::Value) -> Vec<&str> {
+    const NOTA_VERSION: &[u32] = &[0, 64, 1];
+    let mut versions = references
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(version, hash)| {
+            let core = version.split(['-', '+']).next()?;
+            let parts = core
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let hash = hash.as_str()?;
+            ((2..=4).contains(&parts.len()) && parts.as_slice() <= NOTA_VERSION && !hash.is_empty())
+                .then_some((parts, hash))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    std::iter::once(KEY_SET.as_str())
+        .chain(versions.into_iter().map(|(_, hash)| hash))
+        .collect()
 }
 
 fn lower_hex(text: &str) -> bool {
@@ -48,6 +96,14 @@ fn lower_hex(text: &str) -> bool {
 }
 
 impl Offer {
+    fn title(&self) -> String {
+        let name = format!("{} ({})", self.name, self.code);
+        match self.coverage {
+            Some(coverage) => format!("{name} · {coverage}%"),
+            None => name,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.code.len() <= 12
             && !matches!(self.code.as_str(), "en" | "ja")
@@ -103,11 +159,22 @@ fn parse_index(data: &[u8]) -> Result<Vec<Offer>, &'static str> {
         return Err("This translation catalog format is unsupported.");
     }
 
+    let keys = coverage_keys(&index.references);
     let mut offers = BTreeMap::new();
     for value in index.languages {
-        let Ok(offer) = serde_json::from_value::<Offer>(value) else {
+        let coverage = value.get("coverage").and_then(|coverage| {
+            keys.iter().find_map(|&key| {
+                coverage
+                    .get(key)?
+                    .as_u64()
+                    .filter(|&c| c <= 100)
+                    .map(|c| c as u8)
+            })
+        });
+        let Ok(mut offer) = serde_json::from_value::<Offer>(value) else {
             continue;
         };
+        offer.coverage = coverage;
         if offer.valid() && offers.insert(offer.code.clone(), offer).is_some() {
             return Err(INVALID_INDEX);
         }
@@ -197,6 +264,43 @@ pub(in crate::settings) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn installed_title(&self, pack: &Pack) -> String {
+        let data = &pack.0;
+        let name = format!("{} ({})", data.name, data.code);
+        let published = data.repository.as_ref().and_then(|source| {
+            self.offers
+                .as_ref()?
+                .iter()
+                .find(|offer| offer.code == data.code && offer.source.sha256 == source.sha256)?
+                .coverage
+        });
+        match published {
+            Some(percent) => format!("{name} · {percent}%"),
+            None => format!("{name} · {}% NDMS", pack.coverage()),
+        }
+    }
+
+    pub(super) fn picker(&mut self, ui: &mut egui::Ui, packs: &Packs, translation: &Translation) {
+        let Some(offers) = &self.offers else { return };
+        for offer in offers
+            .iter()
+            .filter(|o| matches!(o.action(packs), Action::Install))
+        {
+            let title = format!("{} · {}", offer.title(), translation.text("Install"));
+            if ui
+                .add_enabled(
+                    self.active.is_none(),
+                    egui::Button::selectable(false, title),
+                )
+                .clicked()
+            {
+                ui.close();
+                self.request(ui.ctx(), Request::Download(offer.clone()));
+                break;
+            }
+        }
+    }
+
     pub(in crate::settings) fn discard(&mut self) {
         self.error = None;
         if let Some(active) = &mut self.active {
@@ -319,7 +423,7 @@ impl Catalog {
         for offer in offers {
             ui.horizontal_wrapped(|ui| {
                 let title = format!("{} ({})", offer.name, offer.code);
-                ui.label(&title);
+                ui.label(offer.title());
                 let action = offer.action(packs);
                 let control = match action {
                     Action::Install => tr("Install"),

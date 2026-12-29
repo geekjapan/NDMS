@@ -447,3 +447,94 @@ fn f2138_public_translations_load_and_round_trip() {
         println!("verified {code}: {} labels", restored.0.labels.len());
     }
 }
+
+#[test]
+fn f2138_picker_compares_published_and_installed_coverage_and_selects_an_offer() {
+    let (ctx, mut settings) = new_settings();
+    let version = Arc::new(AtomicUsize::new(1));
+    let release = Arc::clone(&version);
+    settings.translation_catalog.test_fetch = Some(Arc::new(move |path, _| {
+        let v = release.load(Ordering::Relaxed);
+        let body = FRENCH.replace("Fichier", &format!("Fichier {v}"));
+        if path != INDEX {
+            return Ok(body.into_bytes());
+        }
+        let mut french = entry(v as u32, body.as_bytes());
+        french["coverage"] = json!({"old": 35, "stable": 86 + v, "later": 100, "next": 99});
+        let mut german = french.clone();
+        german["code"] = json!("de");
+        german["name"] = json!("Deutsch");
+        german["coverage"] = json!({"old": 30, "stable": 101, "later": 95});
+        let mut unknown = french.clone();
+        unknown["code"] = json!("es");
+        unknown["name"] = json!("Español");
+        unknown["coverage"] = json!({"next": 90, "later": 95});
+        Ok(serde_json::to_vec(&json!({
+            "formatVersion": 1,
+            "references": {"develop":"next", "0.65.0":"later", "0.64.1-rc1":"stable", "0.9.0":"old"},
+            "languages": [french, german, unknown]
+        })).unwrap())
+    }));
+    let view = frame(&ctx, &mut settings, vec![]);
+    click(&ctx, &mut settings, "Show available languages", &view);
+    let view = settle(&ctx, &mut settings);
+    for label in ["Français (fr) · 87%", "Deutsch (de) · 30%", "Español (es)"] {
+        assert!(find(label, &view).is_some(), "{label}");
+    }
+    click(&ctx, &mut settings, "English", &view);
+    let view = frame(&ctx, &mut settings, vec![]);
+    click(&ctx, &mut settings, "Français (fr) · 87% · Install", &view);
+    let view = settle(&ctx, &mut settings);
+    assert!(find("Francais (fr) · 87%", &view).is_some());
+    assert_eq!(settings.preview().translation().text("File"), "Fichier 1");
+    version.store(2, Ordering::Relaxed);
+    click(&ctx, &mut settings, "Refresh languages", &view);
+    let view = settle(&ctx, &mut settings);
+    assert!(find("Francais (fr) · 0% NDMS", &view).is_some());
+    assert!(find("Français (fr) · 88%", &view).is_some());
+    click(
+        &ctx,
+        &mut settings,
+        "Update translation · Français (fr)",
+        &view,
+    );
+    let view = settle(&ctx, &mut settings);
+    assert!(find("Francais (fr) · 88%", &view).is_some());
+    click(&ctx, &mut settings, "Apply", &view);
+    assert_eq!(settings.current.translation().text("File"), "Fichier 2");
+}
+
+#[test]
+fn f2138_catalog_prefers_the_running_key_set_and_skips_unusable_percentages() {
+    let mut french = entry(1, FRENCH.as_bytes());
+    let mut data: Value = serde_json::from_slice(&index(vec![])).unwrap();
+    data["references"] =
+        json!({"0.64.1": "stable", "0.64.1.1":"future", "0.64.0":"older", "develop":"dev"});
+    let parse = |coverage: Value| {
+        let mut index = data.clone();
+        let mut lang = french.clone();
+        lang["coverage"] = coverage;
+        index["languages"] = json!([lang]);
+        parse_index(&serde_json::to_vec(&index).unwrap())
+            .unwrap()
+            .remove(0)
+            .coverage
+    };
+    assert_eq!(parse(json!({(KEY_SET.as_str()):0,"stable":97})), Some(0));
+    assert_eq!(
+        parse(json!({"stable":100,"older":47,"future":1})),
+        Some(100)
+    );
+    assert_eq!(parse(json!({"stable":-1,"older":47})), Some(47));
+    assert_eq!(
+        parse(json!({"stable":50.2,"older":"70","dev":14,"future":99})),
+        None
+    );
+    assert_eq!(parse(Value::Null), None);
+    french["coverage"] = json!({});
+    assert!(
+        parse_index(&index(vec![french])).unwrap()[0]
+            .coverage
+            .is_none()
+    );
+}

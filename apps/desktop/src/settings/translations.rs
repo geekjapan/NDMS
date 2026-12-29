@@ -302,7 +302,7 @@ impl Packs {
         let label = ui.label(tr("Language"));
         let current = self.translation(*builtin);
         let selected = match &current.pack {
-            Some(pack) => format!("{} ({})", pack.0.name, pack.0.code),
+            Some(pack) => catalog.installed_title(pack),
             None => match current.builtin {
                 Language::English => "English".to_owned(),
                 Language::Japanese => "日本語".to_owned(),
@@ -331,7 +331,7 @@ impl Packs {
                         }
                     }
                     for (code, pack) in &self.installed {
-                        let title = format!("{} ({code})", pack.0.name);
+                        let title = catalog.installed_title(pack);
                         if ui
                             .selectable_label(self.selected.as_ref() == Some(code), title)
                             .clicked()
@@ -340,6 +340,7 @@ impl Packs {
                             *error = None;
                         }
                     }
+                    catalog.picker(ui, self, translation);
                 })
                 .response
                 .labelled_by(label.id)

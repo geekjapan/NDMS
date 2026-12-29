@@ -206,6 +206,11 @@ preferences.language.is_not_installed	{0} · Language not installed. Using Engli
 preferences.language.loaded_file	{0} · {1} translated · {2} unused
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
+preferences.language.download	Install
+preferences.language.show_available_languages	Show available languages
+preferences.language.update	Update translation
+preferences.language.local_file	Local translation file
+preferences.language.load_a_language_file	Load translation file
 preferences.language.restart	Apply and restart
 preferences.language_subtitle	The language of menus and panels
 preferences.layout	Layout
