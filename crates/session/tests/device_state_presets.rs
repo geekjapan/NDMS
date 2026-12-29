@@ -484,10 +484,19 @@ fn custom_presets_restore_values_scripts_and_samples_without_approving_them() {
             .for_each(|wav| wav.truncate(20));
         let mut unscripted = captured.clone();
         unscripted.scripts.clear();
+        // Nota places a device without its script, and it waits (PresetService.cs:917-938).
         let stamp = fresh.stamp();
-        assert!(fresh.apply(stamp, &[apply(target, &unscripted)]).is_err());
-        assert_eq!(fresh.stamp(), stamp);
-        fresh.apply(stamp, &[apply(target, &damaged)]).unwrap();
+        fresh.apply(stamp, &[apply(target, &unscripted)]).unwrap();
+        assert!(fresh.document().manifest()["scripting"]["devices"].is_null());
+        let track = fresh.track_id(usize::from(kind == DeviceKind::Instrument));
+        assert_eq!(
+            CustomPreset::capture(&fresh, track.unwrap(), kind, 0).unwrap(),
+            unscripted
+        );
+        fresh.undo(fresh.stamp()).unwrap();
+        fresh
+            .apply(fresh.stamp(), &[apply(target, &damaged)])
+            .unwrap();
         let track = fresh
             .track_id(usize::from(kind == DeviceKind::Instrument))
             .unwrap();

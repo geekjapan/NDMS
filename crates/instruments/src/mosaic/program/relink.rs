@@ -137,14 +137,7 @@ impl MosaicLayout {
             .to_str()
             .filter(|name| external_path(name))
             .ok_or(InstrumentError::Invalid("Mosaic SoundFont path"))?;
-        let mut escaped = String::new();
-        for ch in path.chars() {
-            if ch <= ' ' || matches!(ch, '%' | '=') {
-                write!(escaped, "%{:02X}", ch as u8).unwrap();
-            } else {
-                escaped.push(ch);
-            }
-        }
+        let escaped = mosaic_escape_field(path);
         let mut output = String::with_capacity(current.len());
         let mut files = source.files.iter();
         for line in current.lines() {

@@ -58,7 +58,12 @@ fn is_mosaic(track: &Value) -> bool {
         && instrument["pluginId"].as_str().is_none_or(str::is_empty)
 }
 
-fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), SessionError> {
+/// A `partial` program may name samples outside the bundle and may have no zones.
+fn validate_install(
+    program: &str,
+    samples: &[PreparedAudio],
+    partial: bool,
+) -> Result<(), SessionError> {
     const INVALID: SessionError =
         SessionError::InvalidEdit("Mosaic requires prepared bundle samples and at least one zone");
     if program.len() > MAX_PROGRAM_BYTES || samples.len() > MAX_PROGRAM_FILES {
@@ -74,9 +79,15 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
         match fields.next() {
             Some("mosaic") if !version && fields.next() == Some("1") => version = true,
             Some("file") => {
-                let index = fields
-                    .next()
-                    .and_then(|value| value.strip_prefix(MOSAIC_SAMPLE_PREFIX))
+                let reference = fields.next().ok_or(INVALID)?;
+                if partial
+                    && !reference.starts_with(MOSAIC_SAMPLE_PREFIX)
+                    && !fields.any(|field| field.starts_with("copy="))
+                {
+                    continue;
+                }
+                let index = reference
+                    .strip_prefix(MOSAIC_SAMPLE_PREFIX)
                     .and_then(|index| index.parse::<usize>().ok())
                     .and_then(|index| seen.get_mut(index))
                     .ok_or(INVALID)?;
@@ -89,7 +100,8 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
             _ => (),
         }
     }
-    if !version || zones == 0 || seen.is_empty() || seen.into_iter().any(|used| !used) {
+    let empty = zones == 0 || seen.is_empty();
+    if !version || (empty && !partial) || seen.into_iter().any(|used| !used) {
         return Err(INVALID);
     }
     let frames = samples.iter().fold(0usize, |total, asset| {
@@ -295,7 +307,7 @@ impl PreparedMosaicProgram {
         samples: Vec<PreparedAudio>,
         parameter_overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
-        validate_install(program, &samples)?;
+        validate_install(program, &samples, false)?;
         let mut affected = None;
         let mut preview = self.snapshot.build_preview(
             self.expected,

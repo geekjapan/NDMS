@@ -22,26 +22,240 @@ use crate::{
 use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
 
 use super::PresetTarget;
-use super::mosaic::{embed_sample, remap_program};
+use super::mosaic::{Samples, is_complete, renumber};
 
 mod custom;
 mod grain;
 pub use grain::RackGrainSample;
 
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("expected a built-in rack");
-const EXTERNAL_MOSAIC: SessionError =
-    SessionError::InvalidEdit("rack preset needs Mosaic samples imported into the project");
-const LIMIT: SessionError = SessionError::InvalidEdit("rack preset exceeds its size limit");
+const NOT_BUNDLED: &str = "rack preset needs Mosaic samples imported into the project";
+const EXTERNAL_MOSAIC: SessionError = SessionError::InvalidEdit(NOT_BUNDLED);
+const TOO_LARGE: &str = "rack preset exceeds its size limit";
+const LIMIT: SessionError = SessionError::InvalidEdit(TOO_LARGE);
 const NONPORTABLE: SessionError = SessionError::InvalidEdit("rack contains unsupported devices");
 const PROTECTED: SessionError = SessionError::InvalidEdit("rack contains hosted or Custom devices");
 
+/// A preset that holds macro values and no rack contents starts with this tag.
+const MACROS: &[u8; 8] = b"NDMSMACR";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RackPreset {
+    /// The native rack state, or `RackPreset::macros` values for a file without one.
     pub state: Vec<u8>,
     pub samples: Vec<Vec<u8>>,
     pub grain_samples: Vec<RackGrainSample>,
+    /// The scripts of Custom devices by fingerprint. An empty source is a script that the
+    /// preset file did not have. Its device stays off.
     pub custom_sources: BTreeMap<String, String>,
     pub bypassed: bool,
+}
+
+/// A checked preset, ready to place.
+struct Contents<'a> {
+    state: RackState,
+    remaining: usize,
+    grains: BTreeMap<usize, Vec<&'a RackGrainSample>>,
+}
+
+impl RackPreset {
+    /// A preset file without rack contents (PresetService.cs:397-420, 480-489 and 940-945).
+    /// It fills no chains: a new rack is empty, and a rack in place keeps its chains.
+    /// A macro without a value stays where it is.
+    pub fn macros(values: [Option<f32>; 8]) -> Self {
+        let mut state = MACROS.to_vec();
+        for value in values {
+            state.extend(value.unwrap_or(f32::NAN).clamp(0., 1.).to_le_bytes());
+        }
+        Self {
+            state,
+            samples: Vec::new(),
+            grain_samples: Vec::new(),
+            custom_sources: BTreeMap::new(),
+            bypassed: false,
+        }
+    }
+
+    /// The macro values of a preset without rack contents.
+    pub fn macro_values(&self) -> Option<[Option<f32>; 8]> {
+        let bytes = self.state.strip_prefix(MACROS)?;
+        let (values, rest) = bytes.as_chunks::<4>();
+        if values.len() != 8 || !rest.is_empty() {
+            return None;
+        }
+        let values = std::array::from_fn(|index| {
+            let value = f32::from_le_bytes(values[index]);
+            (!value.is_nan()).then_some(value)
+        });
+        let valid = |value: &f32| (0.0..=1.0).contains(value);
+        values.iter().flatten().all(valid).then_some(values)
+    }
+
+    /// Read the rack of a preset file. `mosaic` points each program at the samples that the
+    /// caller embeds. The caller adds these samples, and those of the Grain chains.
+    pub fn from_state(
+        kind: DeviceKind,
+        builtin: i32,
+        state: &[u8],
+        scripts: &BTreeMap<String, String>,
+        mosaic: &mut impl FnMut(&str) -> Result<String, SessionError>,
+    ) -> Result<Self, SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        let mut state = RackState::decode(rack_kind, state)?;
+        let mut custom_sources = BTreeMap::new();
+        make_portable(&mut state, &mut |saved| {
+            let digest = custom::fingerprint(saved);
+            let source = scripts
+                .get(&digest)
+                .filter(|source| custom::validate(&digest, source).is_ok());
+            custom_sources.insert(digest, source.cloned().unwrap_or_default());
+            Ok(())
+        })?;
+        visit_mosaic(&mut state, mosaic)?;
+        Ok(Self {
+            state: state.encode()?,
+            samples: Vec::new(),
+            grain_samples: Vec::new(),
+            custom_sources,
+            bypassed: false,
+        })
+    }
+
+    /// Point the Mosaic programs at other references. Preset files name samples by path.
+    pub fn state_with_mosaic(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+        mosaic: &mut impl FnMut(&str) -> Result<String, SessionError>,
+    ) -> Result<Vec<u8>, SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        let mut state = RackState::decode(rack_kind, &self.state)?;
+        visit_mosaic(&mut state, mosaic)?;
+        Ok(state.encode()?)
+    }
+
+    /// The names and values of the eight macros, as Nota's preset files list them.
+    pub fn named_macros(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+    ) -> Result<BTreeMap<String, f32>, SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        let state = match self.macro_values() {
+            Some(values) => {
+                let state = RackState::empty(rack_kind);
+                return Ok(values
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, value)| Some((macro_name(&state, index), value?)))
+                    .collect());
+            }
+            None => RackState::decode(rack_kind, &self.state)?,
+        };
+        Ok(state
+            .macro_values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| (macro_name(&state, index), value))
+            .collect())
+    }
+
+    /// Read macro values by the names that a new rack of this kind has. The other macros return
+    /// to zero, except in a MIDI rack preset without any names (PresetService.cs:348-361).
+    pub fn from_macros(
+        kind: DeviceKind,
+        builtin: i32,
+        named: &BTreeMap<String, f32>,
+    ) -> Result<Self, SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        let state = RackState::empty(rack_kind);
+        let keep = rack_kind == RackKind::Midi && named.is_empty();
+        Ok(Self::macros(std::array::from_fn(|index| {
+            let value = named.get(&macro_name(&state, index));
+            (!keep).then(|| value.copied().unwrap_or_default())
+        })))
+    }
+
+    /// A Grain chain of this rack can take the sample.
+    pub fn accepts_grain(&self, kind: DeviceKind, builtin: i32, sample: &RackGrainSample) -> bool {
+        let state = rack_kind(kind, builtin)
+            .and_then(|(rack_kind, _)| RackState::decode(rack_kind, &self.state).ok());
+        state.is_some_and(|state| sample.fits(&state))
+    }
+
+    /// Check the whole preset without placing it.
+    pub fn check(&self, kind: DeviceKind, builtin: i32) -> Result<(), SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        if self.macro_values().is_some() {
+            return Ok(());
+        }
+        self.contents(rack_kind, false).map(|_| ())
+    }
+
+    /// Every script and every Mosaic sample is in the preset.
+    pub fn is_complete(&self, kind: DeviceKind, builtin: i32) -> bool {
+        let mut complete = self
+            .custom_sources
+            .values()
+            .all(|source| !source.is_empty());
+        let read = self.state_with_mosaic(kind, builtin, &mut |program| {
+            complete &= is_complete(program);
+            Ok(program.to_owned())
+        });
+        read.is_ok() && complete
+    }
+
+    fn contents(&self, kind: RackKind, reviewed: bool) -> Result<Contents<'_>, SessionError> {
+        let mut remaining = MAX_STATE_BYTES.checked_sub(self.state.len()).ok_or(LIMIT)?;
+        let mut state = RackState::decode(kind, &self.state)?;
+        if reviewed {
+            validate_known_leaves(&state)?;
+        }
+        let mut used_sources = BTreeSet::new();
+        make_portable(&mut state, &mut |saved| {
+            let digest = custom::fingerprint(saved);
+            if used_sources.insert(digest.clone()) {
+                let source = self.custom_sources.get(&digest).ok_or(custom::MISSING)?;
+                remaining = remaining
+                    .checked_sub(digest.len() + source.len())
+                    .ok_or(LIMIT)?;
+                if !source.is_empty() {
+                    custom::validate(&digest, source)?;
+                }
+            }
+            Ok(())
+        })?;
+        if used_sources.len() != self.custom_sources.len() {
+            return Err(custom::UNREFERENCED);
+        }
+
+        // The saved slot namespace is independent of both projects' sample paths.
+        let mut used = vec![false; self.samples.len()];
+        visit_mosaic(&mut state, &mut |program| {
+            renumber(program, &mut |index| {
+                *used.get_mut(index).ok_or(EXTERNAL_MOSAIC)? = true;
+                Ok(index)
+            })
+        })?;
+        let grains = grain::index(&state, &self.grain_samples, &mut used)?;
+        if !used.into_iter().all(|used| used) {
+            return Err(EXTERNAL_MOSAIC);
+        }
+        Ok(Contents {
+            state,
+            remaining,
+            grains,
+        })
+    }
+}
+
+/// RackCore.h:392-407 and MidiRack.cpp:42.
+fn macro_name(state: &RackState, index: usize) -> String {
+    match state.kind {
+        RackKind::Instrument | RackKind::Drum => format!("macro{}", index + 1),
+        RackKind::Midi if !state.macro_names[index].is_empty() => state.macro_names[index].clone(),
+        RackKind::Audio | RackKind::Midi => format!("Macro {}", index + 1),
+    }
 }
 
 fn rack_kind(kind: DeviceKind, builtin: i32) -> Option<(RackKind, &'static str)> {
@@ -88,29 +302,18 @@ pub fn capture_rack(
     })?;
     check_grain_sources(&state, document, track, None)?;
 
-    let mut samples = Vec::new();
-    let mut embed = |reference: &str| -> Result<usize, SessionError> {
-        samples.push(embed_sample(document, reference, &mut remaining, LIMIT)?);
-        Ok(samples.len() - 1)
-    };
-    let mut slots = BTreeMap::new();
-    visit_mosaic(&mut state, &mut |slot| {
-        if let Some(&index) = slots.get(&slot) {
-            return Ok(index);
-        }
-        let reference = node["mosaicSamples"][slot]["sample"]
-            .as_str()
-            .ok_or(EXTERNAL_MOSAIC)?;
-        let index = embed(reference)?;
-        slots.insert(slot, index);
-        Ok(index)
+    let mut samples = Samples::new(document, remaining, NOT_BUNDLED, TOO_LARGE);
+    visit_mosaic(&mut state, &mut |program| {
+        samples.program(program, &node["mosaicSamples"])
     })?;
-    let grain_samples = grain::capture(&state, &node["rackGrainSamples"], embed)?;
+    let grain_samples = grain::capture(&state, &node["rackGrainSamples"], |reference| {
+        samples.embed(reference)
+    })?;
     let state = state.encode()?;
-    remaining.checked_sub(state.len()).ok_or(LIMIT)?;
+    samples.remaining.checked_sub(state.len()).ok_or(LIMIT)?;
     Ok(RackPreset {
         state,
-        samples,
+        samples: samples.files,
         grain_samples,
         custom_sources,
         bypassed: node["bypassed"].as_bool().unwrap_or(false),
@@ -197,12 +400,14 @@ fn apply_preset(
                 }
                 Ok(0)
             };
-            visit_mosaic(&mut portable, &mut |slot| {
-                let reference = node["mosaicSamples"][slot]["sample"]
-                    .as_str()
-                    .ok_or(EXTERNAL_MOSAIC)?;
-                check_sample(reference)?;
-                Ok(slot)
+            visit_mosaic(&mut portable, &mut |program| {
+                renumber(program, &mut |slot| {
+                    let reference = node["mosaicSamples"][slot]["sample"]
+                        .as_str()
+                        .ok_or(EXTERNAL_MOSAIC)?;
+                    check_sample(reference)?;
+                    Ok(slot)
+                })
             })?;
             grain::capture(&portable, &node["rackGrainSamples"], check_sample)?;
             // The same plug-in in the same slot, even with identical saved bytes,
@@ -218,40 +423,15 @@ fn apply_preset(
             )
         }
     };
-    let mut remaining = MAX_STATE_BYTES
-        .checked_sub(preset.state.len())
-        .ok_or(LIMIT)?;
-    let mut state = RackState::decode(rack_kind, &preset.state)?;
+    if let Some(values) = preset.macro_values() {
+        return apply_macros(edit, target, kind, builtin, label, values);
+    }
     let reviewed = reviewed_before.is_some();
-    if reviewed {
-        validate_known_leaves(&state)?;
-    }
-    let mut used_sources = BTreeSet::new();
-    make_portable(&mut state, &mut |saved| {
-        let digest = custom::fingerprint(saved);
-        if used_sources.insert(digest.clone()) {
-            let source = preset.custom_sources.get(&digest).ok_or(custom::MISSING)?;
-            remaining = remaining
-                .checked_sub(digest.len() + source.len())
-                .ok_or(LIMIT)?;
-            custom::validate(&digest, source)?;
-        }
-        Ok(())
-    })?;
-    if used_sources.len() != preset.custom_sources.len() {
-        return Err(custom::UNREFERENCED);
-    }
-
-    // The saved slot namespace is independent of both projects' sample paths.
-    let mut used = vec![false; preset.samples.len()];
-    visit_mosaic(&mut state, &mut |index| {
-        *used.get_mut(index).ok_or(EXTERNAL_MOSAIC)? = true;
-        Ok(index)
-    })?;
-    let grain_slots = grain::index(&state, &preset.grain_samples, &mut used)?;
-    if !used.into_iter().all(|used| used) {
-        return Err(EXTERNAL_MOSAIC);
-    }
+    let Contents {
+        state,
+        mut remaining,
+        grains: grain_slots,
+    } = preset.contents(rack_kind, reviewed)?;
     let mut samples = Vec::with_capacity(preset.samples.len());
     let mut grains = Vec::with_capacity(preset.grain_samples.len());
     for (index, wav) in preset.samples.iter().enumerate() {
@@ -353,7 +533,9 @@ fn apply_preset(
     };
     let position = DevicePosition { track, kind, index };
     for (digest, source) in &preset.custom_sources {
-        custom::stage(edit, digest, source)?;
+        if !source.is_empty() {
+            custom::stage(edit, digest, source)?;
+        }
     }
     if let Placement::Reviewed(rack) = placement {
         rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
@@ -373,6 +555,61 @@ fn apply_preset(
         row.remove("mosaicSamples");
     } else {
         row.insert("mosaicSamples".into(), Value::Array(samples));
+    }
+    Ok(())
+}
+
+fn apply_macros(
+    edit: &mut Candidate<'_>,
+    target: PresetTarget,
+    kind: DeviceKind,
+    builtin: i32,
+    label: &str,
+    values: [Option<f32>; 8],
+) -> Result<(), SessionError> {
+    let position = match target {
+        PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
+            edit.create_track(TrackKind::Instrument, label)?;
+            let track = edit.ids.0.len() - 1;
+            device::insert(edit, track, kind, builtin, 0)?;
+            DevicePosition {
+                track,
+                kind,
+                index: 0,
+            }
+        }
+        PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
+            let track = edit.track_index(track)?;
+            let index = edit.ids.0[track].devices(kind).len();
+            device::insert(edit, track, kind, builtin, index)?;
+            DevicePosition { track, kind, index }
+        }
+        PresetTarget::InPlace { track, index } => {
+            let track = edit.track_index(track)?;
+            let position = DevicePosition { track, kind, index };
+            if index >= edit.ids.0[track].devices(kind).len()
+                || device::code(device::get(edit, position), kind).ok() != Some(builtin)
+            {
+                return Err(UNSUPPORTED);
+            }
+            // Nota changes nothing in an instrument rack here (PresetService.cs:842-852).
+            if kind == DeviceKind::Instrument {
+                return Ok(());
+            }
+            position
+        }
+        _ => return Err(UNSUPPORTED),
+    };
+    let mut state = rack_edit::read_at(&edit.document, device::get(edit, position), position)?;
+    let mut changed = false;
+    for (index, value) in values.into_iter().enumerate() {
+        if let Some(value) = value {
+            changed |= state.apply_macro_with_changes(index, value)?;
+        }
+    }
+    if changed {
+        let rack = edit.ids.0[position.track].devices(kind)[position.index];
+        rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
     }
     Ok(())
 }
@@ -568,21 +805,22 @@ fn check_grain_sources(
     Ok(())
 }
 
+/// Rewrite the program of every Mosaic, including the pads of a nested Drum Rack.
 fn visit_mosaic(
     rack: &mut RackState,
-    slot: &mut impl FnMut(usize) -> Result<usize, SessionError>,
+    rewrite: &mut impl FnMut(&str) -> Result<String, SessionError>,
 ) -> Result<(), SessionError> {
     for chain in &mut rack.chains {
         let child = &mut chain.instrument;
         if let Payload::Rack(nested) = &mut child.payload {
-            visit_mosaic(nested, slot)?;
+            visit_mosaic(nested, rewrite)?;
         } else if child.kind == 17 {
             let bytes = child.payload.bytes().ok_or(EXTERNAL_MOSAIC)?;
             let program = mosaic_program_text(Some(bytes))?;
             if program.is_empty() {
                 continue;
             }
-            let rewritten = remap_program(program, EXTERNAL_MOSAIC, slot)?;
+            let rewritten = rewrite(program)?;
             if rewritten != program {
                 child.payload = Payload::Bytes(with_mosaic_program(Some(bytes), &rewritten)?);
             }

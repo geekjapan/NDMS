@@ -472,10 +472,54 @@ impl PresetTables {
         Ok(Self(bytes.into()))
     }
 
+    /// Build the tables of both oscillators. Each entry also says whether the table plays.
+    pub fn from_tables(
+        tables: [Option<(ImportedTable, bool)>; 2],
+    ) -> Result<Self, InstrumentError> {
+        let slots = tables.each_ref().map(|entry| {
+            entry
+                .as_ref()
+                .map_or_else(StoredSlot::default, |(table, active)| StoredSlot {
+                    active: *active,
+                    missing: "",
+                    table: Some(table.stored()),
+                })
+        });
+        Self::from_bytes(encode(&[], slots, false))
+    }
+
+    /// The table of each oscillator, with whether it plays. Preset files list them separately.
+    pub fn tables(&self) -> [Option<PresetTable>; 2] {
+        let Ok((_, slots)) = decode_state(&self.0) else {
+            return [None, None];
+        };
+        slots.map(|slot| {
+            slot.table.map(|table| PresetTable {
+                name: table.name.to_owned(),
+                origin: table.origin,
+                active: slot.active,
+                bytes: table.bytes.to_vec(),
+            })
+        })
+    }
+
     /// The portable table trailer has no references to source files.
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
+}
+
+/// One oscillator's table: little-endian f32 samples, `FRAME_BYTES` for each frame.
+pub struct PresetTable {
+    pub name: String,
+    pub origin: u8,
+    pub active: bool,
+    pub bytes: Vec<u8>,
+}
+
+impl PresetTable {
+    pub const FRAME_BYTES: usize = SIZE * 4;
+    pub const MAX_FRAMES: usize = MAX_FRAMES;
 }
 
 pub fn capture_tables(

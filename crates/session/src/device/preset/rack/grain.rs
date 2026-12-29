@@ -25,6 +25,11 @@ pub struct RackGrainSample {
 }
 
 impl RackGrainSample {
+    /// The address is a Grain chain of this rack.
+    pub(super) fn fits(&self, rack: &RackState) -> bool {
+        self.validate(rack, &mut BTreeSet::new()).is_ok()
+    }
+
     fn validate(
         &self,
         rack: &RackState,

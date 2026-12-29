@@ -75,7 +75,7 @@ impl PreparedMosaicPresetProgram {
         overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
         if let Some(program) = program {
-            validate_install(program, &samples)?;
+            validate_install(program, &samples, false)?;
         } else if !samples.is_empty() {
             return Err(SessionError::InvalidEdit("Unexpected Mosaic samples"));
         }
@@ -150,7 +150,7 @@ impl PreparedFactoryMosaicPreset {
                 }
                 samples.push(PreparedAudio::stage(Arc::new(sample.render()), 2)?);
             }
-            validate_install(&factory.text, &samples)?;
+            validate_install(&factory.text, &samples, false)?;
             program = Some(factory.text);
         }
         Ok(Self {
@@ -166,13 +166,28 @@ impl PreparedFactoryMosaicPreset {
         samples: Vec<PreparedAudio>,
         overrides: Vec<(&'static str, f32)>,
     ) -> Result<Self, SessionError> {
-        validate_install(&program, &samples)?;
+        validate_install(&program, &samples, false)?;
         ndms_instruments::mosaic_program_summary(&program)?;
         program_state(None, "", &overrides)?;
         Ok(Self {
             program: PreparedProgram::Preset(Some(program)),
             samples: samples.into(),
             overrides,
+        })
+    }
+
+    /// Prepare the program of a user's preset. It may name samples that were not found, as in
+    /// PresetService.cs:721-730. Those zones stay silent, and the card lists the missing samples.
+    pub(crate) fn from_user_preset(
+        program: String,
+        samples: Vec<PreparedAudio>,
+    ) -> Result<Self, SessionError> {
+        validate_install(&program, &samples, true)?;
+        ndms_instruments::mosaic_program_summary(&program)?;
+        Ok(Self {
+            program: PreparedProgram::Preset(Some(program)),
+            samples: samples.into(),
+            overrides: Vec::new(),
         })
     }
 
@@ -441,9 +456,16 @@ fn shift_slots(program: &str, offset: usize) -> Result<String, SessionError> {
         if fields.next() == Some("file") {
             let slot = fields
                 .next()
-                .and_then(|value| value.strip_prefix(MOSAIC_SAMPLE_PREFIX))
-                .and_then(|value| value.parse::<usize>().ok())
+                .map(|value| value.strip_prefix(MOSAIC_SAMPLE_PREFIX))
                 .ok_or(SessionError::InvalidEdit("Invalid Mosaic sample slot"))?;
+            // A preset keeps the reference of a sample that was not found.
+            let Some(slot) = slot else {
+                writeln!(adjusted, "{line}").unwrap();
+                continue;
+            };
+            let slot: usize = slot
+                .parse()
+                .map_err(|_| SessionError::InvalidEdit("Invalid Mosaic sample slot"))?;
             writeln!(adjusted, "file {MOSAIC_SAMPLE_PREFIX}{}", offset + slot).unwrap();
         } else {
             writeln!(adjusted, "{line}").unwrap();

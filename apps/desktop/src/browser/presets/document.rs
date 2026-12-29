@@ -233,6 +233,7 @@ impl Document {
             state,
             scripts,
             samples,
+            controls: BTreeMap::new(),
         };
         custom.check(kind).map_err(|error| error.to_string())?;
         Ok(custom)

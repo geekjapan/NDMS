@@ -121,6 +121,36 @@ impl SamplerPreset {
         })
     }
 
+    /// Read the state of a preset file over the file's named controls. The state wins, as in
+    /// SamplerPresetSource.cs:36-53.
+    pub fn read(
+        named: &PresetPatch,
+        state: &[u8],
+        source: Option<SamplerSource>,
+    ) -> Result<Self, SessionError> {
+        let defaults = ndms_instruments::sampler_parameter_values(&Value::Null)?;
+        if (named.kind, named.builtin_kind) != (DeviceKind::Instrument, 1)
+            || named.values.len() != defaults.len()
+        {
+            return Err(INVALID);
+        }
+        let values: Vec<_> = named
+            .values
+            .iter()
+            .zip(defaults)
+            .map(|(value, default)| value.unwrap_or(default))
+            .collect();
+        let preset = Self {
+            state: ndms_instruments::sampler_preset_state(&values, state)?.into(),
+            source,
+        };
+        preset.patch().ok_or(INVALID)?;
+        if let Some(source) = &preset.source {
+            source.decode()?;
+        }
+        Ok(preset)
+    }
+
     pub fn patch(&self) -> Option<PresetPatch> {
         if self.state.len() > MAX_SAMPLER_STATE_BYTES {
             return None;

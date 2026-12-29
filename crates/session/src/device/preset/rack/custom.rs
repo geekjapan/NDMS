@@ -23,8 +23,12 @@ pub(super) fn make_dormant(
     if !child.plugin_id.is_empty() || bytes.len() > STATE_LIMIT {
         return Err(UNSUPPORTED);
     }
+    child.preview.clear();
+    child.bypassed = true;
+    let bytes = child.payload.bytes().ok_or(UNSUPPORTED)?;
+    // A device that never had a script has no state either.
     if bytes.is_empty() {
-        return Err(MISSING);
+        return Ok(());
     }
     let saved = SavedState::from_bytes(bytes)?;
     if saved.sample_fingerprints().is_some() {
@@ -32,10 +36,7 @@ pub(super) fn make_dormant(
             "rack preset cannot include Custom Audio Effect sample dependencies",
         ));
     }
-    visit(&saved)?;
-    child.preview.clear();
-    child.bypassed = true;
-    Ok(())
+    visit(&saved)
 }
 
 pub(super) fn fingerprint(state: &SavedState) -> String {
@@ -63,11 +64,13 @@ pub(super) fn validate(digest: &str, source: &str) -> Result<(), SessionError> {
     Err(UNSUPPORTED)
 }
 
+/// The source of a device's script. It is empty for a device that waits for its script.
 pub(super) fn capture(document: &ProjectDocument, digest: &str) -> Result<String, SessionError> {
-    let rows = document.manifest()["scripting"]["devices"]
-        .as_array()
-        .ok_or(MISSING)?;
-    let index = unique_row(rows, "fingerprint", digest)?.ok_or(MISSING)?;
+    let rows = document.manifest()["scripting"]["devices"].as_array();
+    let rows = rows.map_or(&[][..], Vec::as_slice);
+    let Some(index) = unique_row(rows, "fingerprint", digest)? else {
+        return Ok(String::new());
+    };
     let reference = format!("custom/{digest}.js");
     if rows[index]["file"].as_str() != Some(reference.as_str()) {
         return Err(UNSUPPORTED);
