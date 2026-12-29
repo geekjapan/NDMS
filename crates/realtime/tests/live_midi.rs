@@ -597,3 +597,129 @@ fn consecutive_presses_retrigger_once_per_block_before_the_release() {
     }
     assert_eq!(control.pressed_pitches(stamp, 0), 0);
 }
+
+#[test]
+fn one_release_ends_a_retriggered_voice_at_the_source_and_receiver() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":0},"volume":0.0},
+                {"type":1,"instrument":{"kind":0},"midiFromTracks":[0]}
+            ]
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let (mut control, mut audio) = connect(renderer, stamp);
+    let keys = [0.4, 0.9, 0.0].map(|velocity| {
+        event(MidiEventKind::NoteOn {
+            note_id: u64::MAX,
+            pitch: 60,
+            velocity,
+        })
+    });
+    control.enqueue_live_midi(stamp, &keys).unwrap();
+    let mut frames = [[0.0; 2]; 256];
+    for block in 0..128 {
+        check_callback(|| audio.process(&mut frames));
+        for track in [0, 1] {
+            let held = if block < 2 { 1 << 60 } else { 0 };
+            assert_eq!(
+                readback.sounding_notes(track),
+                Some([held, 0]),
+                "track {track} block {block}"
+            );
+        }
+        if block < 2 {
+            assert!(frames.iter().flatten().any(|s| s.abs() > 1e-3));
+        }
+    }
+    assert!(frames.iter().flatten().all(|s| s.abs() < 1e-6));
+}
+
+#[test]
+fn a_full_queue_of_short_chords_survives_note_previews_commits_and_stop() {
+    use ndms_engine::MidiPreview;
+    let make = |pitch| {
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[
+                    {"pitch":pitch,"start":2.0,"length":0.25}
+                ]}]}]
+            }))
+            .unwrap()
+    };
+    let mut stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let base = make(70);
+    let edited = make(71);
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, 48_000).unwrap(), stamp);
+    let (mut reference, mut plain) = connect(Renderer::prepare(&base, 48_000).unwrap(), stamp);
+    let first = stamp;
+    let mut events = Vec::new();
+    for pass in 0..32 {
+        for down in [true, false] {
+            for channel in 0..16 {
+                events.push(LiveMidiEvent::new(ndms_engine::MidiWireEvent {
+                    track: 0,
+                    channel,
+                    role: 0,
+                    frame_offset: 0,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: u64::MAX - u64::from(channel),
+                        pitch: 48 + channel,
+                        velocity: if down {
+                            (64 + pass) as f32 / 127.0
+                        } else {
+                            0.0
+                        },
+                    },
+                }));
+            }
+        }
+    }
+    assert_eq!(events.len(), LIVE_MIDI_CAPACITY);
+    control.play();
+    reference.play();
+    control.enqueue_live_midi(stamp, &events).unwrap();
+    for (block, chord) in events.chunks_exact(16).enumerate() {
+        reference.enqueue_live_midi(first, chord).unwrap();
+        match block % 8 {
+            0 | 5 => control
+                .preview_midi(stamp, MidiPreview::prepare(&edited, 48_000.0).unwrap())
+                .unwrap(),
+            1 | 6 => control.cancel_midi_preview(),
+            3 => {
+                stamp.revision += 1;
+                control
+                    .publish_midi_notes(stamp, Renderer::prepare(&edited, 48_000).unwrap())
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut expected = [[0.0; 2]; 128];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        check_callback(|| audio.process(&mut actual));
+        assert!(!control.midi_preview_rejected(), "preview at block {block}");
+        assert!(!control.snapshot().render_faulted);
+        assert!(actual == expected, "lost chord in block {block}");
+        assert_eq!(
+            control.pressed_pitches(stamp, 0),
+            if block % 2 == 0 { 0xffff << 48 } else { 0 }
+        );
+        control.reclaim();
+    }
+    assert_eq!(control.live_midi_stats(), Default::default());
+    control.stop();
+    let mut output = [[0.0; 2]; 128];
+    check_callback(|| audio.process(&mut output));
+    assert_eq!(output, [[0.0; 2]; 128]);
+}
