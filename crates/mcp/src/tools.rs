@@ -483,8 +483,8 @@ static TOOLS: &[Tool] = &[
         ProjectHistory,
         "List the owner's published project history and current version."
     ),
-    tool!("save_version", ["project"], HostChange, "Ask the owner to pick a fresh copy and save a version of the open project.", "note":"string?"),
-    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle.", "note":"string?"),
+    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to switch a working copy or open a version in a fresh bundle. Undo starts fresh. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
     tool!(
@@ -717,7 +717,7 @@ static TOOLS: &[Tool] = &[
         HostChange,
         "Request owner approval to end a temporary desktop theme preview."
     ),
-    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?" = false),
+    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save a new theme. With overwrite, request confirmation to replace the same ID in the last approved file or the shared Themes folder. Does not apply it.", "theme":"string","overwrite":"boolean?" = false),
     tool!("validate_theme", ["settings"], Reference, "Validate inline theme JSON syntax, formatting, font declarations, radii, contrast and colour distance.", "theme":"string"),
     tool!(
         "get_theme_catalogue",
