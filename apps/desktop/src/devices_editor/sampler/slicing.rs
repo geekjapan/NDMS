@@ -2,12 +2,51 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // SamplerSlicePanel.cs and SamplerSliceGrid.cs at ea4778c2.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
-use ndms_session::Stamp;
+use ndms_project::ProjectDocument;
+use ndms_session::{ProjectSession, Stamp};
 
 use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cuts, source};
+
+#[derive(Default)]
+pub(super) struct Window {
+    previous: Option<(egui::Id, Stamp, Bounds, SamplerProgram)>,
+    documents: Vec<Weak<ProjectDocument>>,
+}
+
+impl Window {
+    fn range_edited(
+        &mut self,
+        owner: egui::Id,
+        session: &ProjectSession,
+        bounds: Bounds,
+        program: &SamplerProgram,
+    ) -> bool {
+        let stamp = session.stamp();
+        if let Some((id, at, ..)) = &self.previous
+            && *id == owner
+            && *at == stamp
+        {
+            return false;
+        }
+        let previous = self
+            .previous
+            .replace((owner, stamp, bounds, program.clone()));
+        // Undo and Redo both advance the revision. A restored document already owns its cuts.
+        let current = session.document_identity();
+        self.documents.retain(|doc| doc.strong_count() > 0);
+        if self.documents.iter().any(|doc| doc.ptr_eq(&current)) {
+            return false;
+        }
+        self.documents.push(current);
+        !session.can_redo()
+            && previous.is_some_and(|(id, _, old, saved)| {
+                id == owner && old.0[..2] != bounds.0[..2] && saved == *program
+            })
+    }
+}
 
 enum Request {
     Cuts(u8),
@@ -94,6 +133,23 @@ fn committed(response: &egui::Response) -> bool {
 }
 
 impl Settings {
+    fn start(
+        &mut self,
+        ui: &Ui,
+        stamp: Stamp,
+        sample: &mut Sample,
+        bounds: Bounds,
+        request: Request,
+    ) {
+        match Pending::start(ui, stamp, sample, bounds, request) {
+            Ok(job) => {
+                sample.pending = Some(job);
+                self.message = "";
+            }
+            Err(_) => self.message = "Could not start analysis",
+        }
+    }
+
     fn load(ui: &Ui, program: &SamplerProgram) -> Self {
         ui.data(|data| data.get_temp(ui.id().with("slice-tools")))
             .unwrap_or_else(|| Self::new(program))
@@ -244,11 +300,27 @@ pub(super) fn preview_grid(
 
 pub(super) fn update(
     ui: &mut Ui,
-    stamp: Stamp,
+    session: &ProjectSession,
     sample: &mut Sample,
     program: &mut SamplerProgram,
     mut bounds: Bounds,
 ) -> Bounds {
+    let stamp = session.stamp();
+    if sample
+        .window
+        .range_edited(ui.id(), session, bounds, program)
+    {
+        sample.pending = None;
+        let mut settings = Settings::load(ui, program);
+        if !program.sliced {
+            settings.reslice_on_enable = true;
+        } else if let Some(request) = settings.generate(program, sample, bounds) {
+            settings.start(ui, stamp, sample, bounds, request);
+            ui.disable();
+        }
+        settings.store(ui);
+        return bounds;
+    }
     let Some(job) = sample
         .pending
         .take()
@@ -372,15 +444,11 @@ pub(super) fn show(
         settings.reslice_on_enable = true;
     }
     if let Some(request) = request {
-        match Pending::start(ui, stamp, sample, bounds, request) {
-            Ok(job) => {
-                // Publish trim, Slice enable and generated cuts in one undo step.
-                program.sliced = was_sliced;
-                bounds = original;
-                sample.pending = Some(job);
-                settings.message = "";
-            }
-            Err(_) => settings.message = "Could not start analysis",
+        settings.start(ui, stamp, sample, bounds, request);
+        if sample.pending.is_some() {
+            // Publish trim, Slice enable and generated cuts in one undo step.
+            program.sliced = was_sliced;
+            bounds = original;
         }
     }
     if sample.pending.is_some() {

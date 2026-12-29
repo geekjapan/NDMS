@@ -193,7 +193,8 @@ impl Editor {
                             let frames = sample.frames();
                             let bounds =
                                 Bounds::new(MARKERS.map(|(_, i)| controls.value(i)), frames);
-                            let next = slicing::update(ui, stamp, sample, &mut program, bounds);
+                            let next =
+                                slicing::update(ui, chain.session, sample, &mut program, bounds);
                             controls.set_bounds(commands, bounds, next, frames);
                             if tab == Tab::Sample {
                                 sample_page(
