@@ -301,7 +301,7 @@ fn only_the_direct_instrument_can_claim_a_named_parameter() {
 }
 
 #[test]
-fn protected_or_ambiguous_named_curves_are_not_replaced() {
+fn dense_named_curves_are_editable_but_protected_or_ambiguous_ones_are_not() {
     let dense: Vec<_> = (0..257)
         .map(|beat| json!({"beat":beat,"value":0.1}))
         .collect();
@@ -317,17 +317,26 @@ fn protected_or_ambiguous_named_curves_are_not_replaced() {
     let stamp = session.stamp();
     let before = session.document().manifest().clone();
     owner(&mut server, &mut session, |client| {
-        for index in 0..5 {
-            let edit = client.tool(
-                "set_automation_points",
-                json!({
-                    "trackId":track,"laneIndex":index,"points":[{"beat":0,"value":0.4,"curve":0}]
-                }),
-                None,
-            );
+        let write = |index| {
+            client.tool(
+            "set_automation_points",
+            json!({"trackId":track,"laneIndex":index,"points":[{"beat":0,"value":0.4,"curve":0}]}),
+            None,
+        )
+        };
+        for index in 1..5 {
+            let edit = write(index);
             assert_eq!(edit["result"]["isError"], true, "lane {index}");
             assert_eq!(recent(&edit), &json!(stamp));
         }
+        result(&write(0));
+        let read = client.tool(
+            "get_automation_points",
+            json!({"trackId":track,"laneIndex":0}),
+            None,
+        );
+        assert_eq!(result(&read), json!([{"beat":0,"value":0.4,"curve":0.0}]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
     });
     assert_eq!(session.document().manifest(), &before);
 }

@@ -387,7 +387,7 @@ pub(crate) fn apply(
                 ));
             }
             let points = key.sorted_points(points, range)?;
-            super::mapping::edit_lane(&mut edit.manifest, key.0 == 6, |manifest| {
+            super::mapping::edit_lane(edit, key.0 == 6, |manifest| {
                 let owner = automation_owner_mut(manifest, track_index)?;
                 list(owner, "automation")?[*index]["points"] = json!(points);
                 Ok(())

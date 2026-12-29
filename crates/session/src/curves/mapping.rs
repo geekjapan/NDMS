@@ -269,15 +269,25 @@ fn keeps_time(clip: &Value) -> bool {
 }
 
 pub(super) fn edit_lane(
-    manifest: &mut Value,
+    candidate: &mut Candidate<'_>,
     tempo: bool,
     edit: impl FnOnce(&mut Value) -> Result<(), SessionError>,
 ) -> Result<(), SessionError> {
+    let manifest = &mut candidate.manifest;
     if !tempo {
         return edit(manifest);
     }
     let from = TempoMap::from_manifest(manifest)?;
     edit(manifest)?;
+    let target = super::overrides::ManualTarget::Tempo;
+    if candidate
+        .automation_overrides
+        .is_some_and(|held| held.contains(&target))
+        && !candidate.automation_resumes.contains(&target)
+    {
+        TempoMap::from_manifest(manifest)?;
+        return Ok(());
+    }
     place_starts(manifest, Some(from))
 }
 
@@ -292,10 +302,14 @@ pub(super) fn place_starts(
     let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    if !tracks.iter().any(|t| {
-        t["audioClips"]
+    if !tracks.iter().any(|track| {
+        track["audioClips"]
             .as_array()
-            .is_some_and(|clips| !clips.is_empty())
+            .is_some_and(|rows| !rows.is_empty())
+            || from.is_some()
+                && track["takes"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
     }) {
         return Ok(());
     }
@@ -305,12 +319,16 @@ pub(super) fn place_starts(
     }
     to.prepare_playback();
     for track in tracks {
-        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for clip in clips {
-            let seconds = if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
-                time
+        for clip in track
+            .get_mut("audioClips")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let seconds = if !clip["retainedTiming"].is_null() {
+                clip["retainedTiming"]["startSeconds"]
+                    .as_f64()
+                    .ok_or(SessionError::MalformedField("startSeconds"))?
             } else if let Some(from) = &from
                 && keeps_time(clip)
                 && let Some(beat) = clip["startBeat"].as_f64()
@@ -322,6 +340,21 @@ pub(super) fn place_starts(
             let beat = to.playback_beat_at_sample(seconds, 1.);
             validate_position(beat)?;
             set_number(clip, "startBeat", beat, 0.)?;
+        }
+        if let Some(from) = &from {
+            for take in track
+                .get_mut("takes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let Some(beat) = take["originBeat"].as_f64() else {
+                    continue;
+                };
+                let updated = to.playback_beat_at_sample(from.playback_sample_at(beat, 1.), 1.);
+                validate_number(updated, -1e8, 1e8, "invalid take position after tempo edit")?;
+                set_number(take, "originBeat", updated, 0.)?;
+            }
         }
     }
     Ok(())

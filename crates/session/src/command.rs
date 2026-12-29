@@ -1327,6 +1327,13 @@ pub enum Command {
         sample: String,
         start_beat: f64,
     },
+    /// Replace one existing lane after matching its position and resolved target.
+    #[serde(skip)]
+    ReplaceAutomationPoints {
+        target: AutomationTarget,
+        index: usize,
+        points: Vec<crate::AutomationBreakpoint>,
+    },
     SetAutomationPoint {
         target: AutomationTarget,
         beat: f64,

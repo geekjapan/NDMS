@@ -17,6 +17,8 @@ mod skills;
 
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;
+#[path = "loopback/bulk_edits.rs"]
+mod bulk_edits;
 
 #[path = "loopback/instrument_automation.rs"]
 mod instrument_automation;

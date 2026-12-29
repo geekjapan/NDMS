@@ -14,7 +14,8 @@ use crate::edit::{Candidate, list, object, set_number, validate_number, validate
 use crate::identity::items;
 use crate::program_authoring::{CustomControls, custom_kind};
 use crate::{
-    AutomationPoint, AutomationTarget, ClipId, ClipKind, DeviceKind, SessionError, TrackId, device,
+    AutomationBreakpoint, AutomationPoint, AutomationTarget, ClipEnvelopePoint, ClipId, ClipKind,
+    DeviceKind, SessionError, TrackId, device,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -498,19 +499,15 @@ pub(crate) fn automation(
     if matches!(target, AutomationTarget::Send { .. }) {
         edit.validate_audio_routes = true;
     }
-    mapping::edit_lane(
-        &mut edit.manifest,
-        target == AutomationTarget::Tempo,
-        |manifest| {
-            let owner = automation_owner_mut(manifest, address.track)?;
-            let lane = if let Some(index) = index {
-                &mut list(owner, "automation")?[index]
-            } else {
-                insert_lane(owner, address.new_row())?
-            };
-            update_points(lane, "points", beat, occurrence, point)
-        },
-    )
+    mapping::edit_lane(edit, target == AutomationTarget::Tempo, |manifest| {
+        let owner = automation_owner_mut(manifest, address.track)?;
+        let lane = if let Some(index) = index {
+            &mut list(owner, "automation")?[index]
+        } else {
+            insert_lane(owner, address.new_row())?
+        };
+        update_points(lane, "points", beat, occurrence, point)
+    })
 }
 
 pub(crate) fn replace_instrument_automation_span(
@@ -621,7 +618,7 @@ pub(crate) fn remove_automation(
         ));
     }
     let tempo = track.is_none() && owner["automation"][index]["target"] == 6;
-    mapping::edit_lane(&mut edit.manifest, tempo, |manifest| {
+    mapping::edit_lane(edit, tempo, |manifest| {
         let owner = automation_owner_mut(manifest, track)?;
         list(owner, "automation")?.remove(index);
         Ok(())
@@ -646,18 +643,8 @@ fn validate_point(point: Option<AutomationPoint>, min: f64, max: f64) -> Result<
     Ok(())
 }
 
-fn update_points(
-    lane: &mut Value,
-    key: &'static str,
-    beat: f64,
-    occurrence: Option<usize>,
-    point: Option<(f64, AutomationPoint)>,
-) -> Result<(), SessionError> {
-    if occurrence.is_none() && point.is_none() && lane[key].is_null() {
-        return Ok(());
-    }
-    let points = list(lane, key)?;
-    for point in points.iter() {
+fn validate_saved_points(points: &[Value]) -> Result<(), SessionError> {
+    for point in points {
         if !point["value"]
             .as_f64()
             .is_some_and(|n| (n as f32).is_finite())
@@ -670,6 +657,83 @@ fn update_points(
             return Err(SessionError::MalformedField("automation point curve"));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn replace_automation(
+    edit: &mut Candidate<'_>,
+    target: AutomationTarget,
+    index: usize,
+    points: &[AutomationBreakpoint],
+) -> Result<(), SessionError> {
+    let address = LaneAddress::read(edit, target)?;
+    let owner = automation_owner(&edit.manifest, address.track);
+    if address.matching(owner)? != Some(index) {
+        return Err(SessionError::InvalidEdit(
+            "automation lane identity changed",
+        ));
+    }
+    let lane = &owner["automation"][index];
+    if lane["suppressRead"] == true
+        || (address.kind == 2
+            && address.device == -1
+            && address.child.is_none()
+            && !points.is_empty())
+    {
+        return Err(SessionError::InvalidEdit("automation lane is unavailable"));
+    }
+    let previous = &lane["points"];
+    if !previous.is_null() && !previous.is_array() {
+        return Err(SessionError::MalformedField("automation points"));
+    }
+    validate_saved_points(items(previous))?;
+    locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
+    // The track mixer can interpolate from a point before beat zero. Other
+    // targets (including instrument parameters) require nonnegative beats.
+    let first_beat = match target {
+        AutomationTarget::Volume { .. } | AutomationTarget::Pan { .. } => -1e8,
+        _ => 0.,
+    };
+    let mut sorted = Vec::with_capacity(points.len());
+    for &AutomationBreakpoint { beat, value, curve } in points {
+        validate_number(
+            beat,
+            first_beat,
+            1e8,
+            "automation beat is outside the timeline",
+        )?;
+        validate_point(
+            Some(AutomationPoint { value, curve }),
+            address.range.0,
+            address.range.1,
+        )?;
+        sorted.push(ClipEnvelopePoint { beat, value, curve });
+    }
+    // Equal beats retain the incoming and outgoing sides in caller order.
+    sorted.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+    let rows = crate::clip_edit::saved_envelope(Some(previous), &sorted)?;
+    if matches!(target, AutomationTarget::Send { .. }) {
+        edit.validate_audio_routes = true;
+    }
+    mapping::edit_lane(edit, target == AutomationTarget::Tempo, |manifest| {
+        let owner = automation_owner_mut(manifest, address.track)?;
+        owner["automation"][index]["points"] = Value::Array(rows);
+        Ok(())
+    })
+}
+
+fn update_points(
+    lane: &mut Value,
+    key: &'static str,
+    beat: f64,
+    occurrence: Option<usize>,
+    point: Option<(f64, AutomationPoint)>,
+) -> Result<(), SessionError> {
+    if occurrence.is_none() && point.is_none() && lane[key].is_null() {
+        return Ok(());
+    }
+    let points = list(lane, key)?;
+    validate_saved_points(points)?;
     let (first, count) = locate(points.iter().map(|point| &point["beat"]), beat, true)?;
     if count > 1 && occurrence.is_none() {
         return Err(SessionError::InvalidEdit(
@@ -784,8 +848,16 @@ pub(crate) fn replace_controller(
         return Ok(());
     }
     let index = index.unwrap_or_else(|| {
-        curves.push(json!({"ctl": number}));
-        curves.len() - 1
+        let at = curves
+            .iter()
+            .position(|row| {
+                row["ctl"]
+                    .as_u64()
+                    .is_some_and(|ctl| ctl > u64::from(number))
+            })
+            .unwrap_or(curves.len());
+        curves.insert(at, json!({"ctl": number}));
+        at
     });
     let curve = &mut curves[index];
     curve["beats"] = json!(points.iter().map(|(beat, _)| beat).collect::<Vec<_>>());

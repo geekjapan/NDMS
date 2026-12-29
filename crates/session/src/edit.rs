@@ -718,7 +718,7 @@ impl<'a> Candidate<'a> {
                         .iter()
                         .map(|note| {
                             let mut value =
-                                authored_note(note.pitch, note.start, note.length, note.velocity)?;
+                                source_note(note.pitch, note.start, note.length, note.velocity)?;
                             if note.articulation != 0 {
                                 value["articulation"] = json!(note.articulation);
                             }
@@ -955,6 +955,11 @@ impl<'a> Candidate<'a> {
             | SetCustomDeviceSample { .. }
             | PutScript { .. }
             | RemoveScript { .. } => crate::program_authoring::apply(self, command)?,
+            ReplaceAutomationPoints {
+                target,
+                index,
+                points,
+            } => crate::curves::replace_automation(self, *target, *index, points)?,
             SetAutomationPoint {
                 target,
                 beat,
@@ -1935,7 +1940,16 @@ pub(crate) fn validate_span(start: f64, length: f64) -> Result<(), SessionError>
 }
 
 fn authored_note(pitch: u8, start: f64, length: f64, velocity: f64) -> Result<Value, SessionError> {
-    validate_span(start, length)?;
+    validate_position(start)?;
+    source_note(pitch, start, length, velocity)
+}
+
+// Trimming a clip can leave a note onset before its visible start.
+fn source_note(pitch: u8, start: f64, length: f64, velocity: f64) -> Result<Value, SessionError> {
+    validate_number(start, -1e8, 1e8, "note start outside the MIDI range")?;
+    if !(length > 0. && length <= 1e8) {
+        return Err(SessionError::InvalidEdit("invalid MIDI note length"));
+    }
     validate_number(velocity, 0., 1., "note velocity must be between 0 and 1")?;
     if pitch > 127 {
         return Err(SessionError::InvalidEdit(
@@ -2130,6 +2144,54 @@ enum NoteEdit<'a> {
     },
 }
 
+// A bulk note has no ID or expression fields. Match by onset and pitch in
+// source order so inserting a note cannot shift another note's hidden data.
+fn replace_note_rows(notes: &mut Vec<Value>, replacement: &[Value]) -> Result<(), SessionError> {
+    if replacement.is_empty() {
+        notes.clear();
+        return Ok(());
+    }
+    let key = |row: &Value| {
+        let start = row["start"].as_f64().unwrap_or(0.);
+        (
+            row["pitch"].as_u64().unwrap_or(0),
+            if start == 0. { 0 } else { start.to_bits() },
+        )
+    };
+    let mut destinations = HashMap::<_, Vec<usize>>::new();
+    for (index, row) in replacement.iter().enumerate().rev() {
+        destinations.entry(key(row)).or_default().push(index);
+    }
+    let mut output = replacement.to_vec();
+    for mut row in notes.drain(..) {
+        let Some(index) = destinations.get_mut(&key(&row)).and_then(Vec::pop) else {
+            continue;
+        };
+        let next = &replacement[index];
+        let length = note_length(next)?;
+        if row["length"].as_f64().is_some_and(|old| length < old) {
+            validate_note_expression_length(&row, length)?;
+        }
+        set_number(&mut row, "length", length, 0.)?;
+        set_number(
+            &mut row,
+            "velocity",
+            next["velocity"].as_f64().expect("validated velocity"),
+            1.,
+        )?;
+        if row["articulation"].as_u64().unwrap_or(0) != next["articulation"].as_u64().unwrap_or(0) {
+            if next["articulation"].is_null() {
+                object(&mut row, "note")?.remove("articulation");
+            } else {
+                row["articulation"] = next["articulation"].clone();
+            }
+        }
+        output[index] = row;
+    }
+    *notes = output;
+    Ok(())
+}
+
 enum NoteIdentityChange {
     Keep,
     Append(usize),
@@ -2197,8 +2259,7 @@ impl NoteEdit<'_> {
                 Ok(NoteIdentityChange::Append(added.len()))
             }
             Self::Replace(replacement) => {
-                notes.clear();
-                notes.extend_from_slice(replacement);
+                replace_note_rows(notes, replacement)?;
                 Ok(NoteIdentityChange::Replace(replacement.len()))
             }
             Self::Move { index, start } => {

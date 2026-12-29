@@ -51,6 +51,8 @@ const GROUPS: &[&str] = &[
     "scripting",
 ];
 const MAX_EDITS: usize = 256;
+const MAX_NOTES: usize = 4096;
+const MAX_CURVE_POINTS: usize = 2 * ndms_transport::TempoMap::MAX_POINTS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toolsets(u16);
@@ -215,7 +217,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
             }
             schema
         }
-        "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
+        "notes" => json!({"type": "array", "maxItems": MAX_NOTES, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
                 "articulation": {"type": "integer", "minimum": 0,"default":0}},
@@ -248,12 +250,12 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["startBeat","lengthBeats","name"],"additionalProperties":false}})
         }
         "controller_points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"}
         },"required":["beat","value"],"additionalProperties":false}})
         }
         "points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"},"curve":{"type":"number"}
         },"required":["beat","value","curve"],"additionalProperties":false}})
         }
@@ -329,8 +331,14 @@ impl Tool {
                 "rhythm_steps" | "midi_inputs" => {
                     value.as_array().is_some_and(|steps| steps.len() <= 16)
                 }
-                "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
-                | "edits" | "track_ids" | "group_track_ids" | "download_ids" => value
+                "notes" => value
+                    .as_array()
+                    .is_some_and(|notes| notes.len() <= MAX_NOTES),
+                "points" | "controller_points" => value
+                    .as_array()
+                    .is_some_and(|points| points.len() <= MAX_CURVE_POINTS),
+                "array" | "raw" | "sections" | "edits" | "track_ids" | "group_track_ids"
+                | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
@@ -629,7 +637,7 @@ static TOOLS: &[Tool] = &[
     tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
     tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
-    tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
+    tool!("set_clip_controller", ["arrangement"], Change, "Replace one channel-one MIDI clip curve. Points are clip-relative. At equal beats the last value wins. An empty list removes the curve.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
     tool!(
         "list_sections",
         ["project"],
@@ -867,7 +875,7 @@ static TOOLS: &[Tool] = &[
     tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
-    tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
+    tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
     tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
@@ -1112,10 +1120,7 @@ pub(crate) fn query(
             if kind != ClipKind::Midi {
                 return Err("Clip does not contain MIDI notes".into());
             }
-            Ok(json!(items(&clip["notes"]).iter().map(|note| json!({
-                "pitch": note["pitch"], "start": note["start"], "length": note["length"],
-                "velocity": note["velocity"], "articulation": note["articulation"].as_u64().unwrap_or(0)
-            })).collect::<Vec<_>>()))
+            Ok(note_rows(items(&clip["notes"])))
         }
         "list_automation" | "get_automation_points" => automation::query(name, args, session),
         "get_clip_controllers" | "get_session_notes" | "list_sections" | "get_piano_fold" | "get_group_link" |
@@ -1565,6 +1570,23 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     }
 }
 
+fn note_rows(notes: &[Value]) -> Value {
+    Value::Array(
+        notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "pitch":note["pitch"].as_u64().unwrap_or(0),
+                    "start":number(&note["start"],0.),
+                    "length":note["length"],
+                    "velocity":number(&note["velocity"],1.),
+                    "articulation":note["articulation"].as_u64().unwrap_or(0)
+                })
+            })
+            .collect(),
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoteInput {
@@ -1577,7 +1599,7 @@ struct NoteInput {
 }
 
 fn parse_notes(value: &Value) -> serde_json::Result<Vec<SessionNote>> {
-    let notes: Vec<NoteInput> = serde_json::from_value(value.clone())?;
+    let notes = Vec::<NoteInput>::deserialize(value)?;
     Ok(notes
         .into_iter()
         .map(|note| SessionNote {

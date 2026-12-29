@@ -569,5 +569,99 @@ fn control_drag_resumes_the_held_tempo_lane_even_when_cancelled() {
     }
 }
 
+#[test]
+fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
+    use ndms_midi::{MidiEventKind, MidiTimeline};
+
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":6},
+        "midiClips":[{"startBeat":0,"lengthBeats":320,"notes":[]}]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.app.mcp.port = 0;
+    ui.app.mcp.toolsets = "arrangement".into();
+    ui.app.dispatch(Action::StartMcp, &ui.ctx);
+    let track = ui.session().track_id(0).unwrap();
+    let mut call = |name, args| {
+        let reply = crate::mcp_host::test_call(&mut ui.app, &ui.ctx, name, args, |_| {});
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    };
+    let notes = (4..304)
+        .map(|beat| json!({"pitch":60,"start":beat,"length":0.125,"velocity":0.5}))
+        .collect::<Vec<_>>();
+    call(
+        "set_clip_notes",
+        json!({"trackId":track,"clipIndex":0,"notes":notes}),
+    );
+    let mut cc = (4..304)
+        .map(|beat| json!({"beat":beat,"value":0}))
+        .collect::<Vec<_>>();
+    cc.push(json!({"beat":4,"value":1}));
+    call(
+        "set_clip_controller",
+        json!({"trackId":track,"clipIndex":0,"ctl":"mod","points":cc}),
+    );
+    let mut points = (3..303)
+        .map(|beat| json!({"beat":beat,"value":150,"curve":0}))
+        .collect::<Vec<_>>();
+    points.extend([
+        json!({"beat":2,"value":120,"curve":0}),
+        json!({"beat":0,"value":120,"curve":0}),
+        json!({"beat":2,"value":150,"curve":0}),
+    ]);
+    call(
+        "set_automation_points",
+        json!({"trackId":0,"laneIndex":0,"points":points}),
+    );
+    ui.app.stop_mcp();
+    assert_eq!(ui.tempo_points().len(), 303);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let incoming = position(&ui, canvas, 2., 120.);
+    let outgoing = position(&ui, canvas, 2., 150.);
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    assert!(frame.shapes.iter().any(|s| matches!(
+        &s.shape,
+        Shape::LineSegment { points, .. }
+            if points[0].distance(incoming) < 1. && points[1].distance(outgoing) < 1.
+    )));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(ui.tempo_points().is_empty());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("MCP.nota");
+    ndms_storage::save_as(ui.session().document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    for doc in [ui.session().document(), &reopened] {
+        let tempo = TempoMap::from_manifest(doc.manifest()).unwrap();
+        assert_eq!(tempo.bpm_before(2.), 120.);
+        assert_eq!(tempo.bpm_at(2.), 150.);
+        assert_eq!(
+            doc.manifest()["master"]["automation"][0]["points"]
+                .as_array()
+                .unwrap()
+                .len(),
+            303
+        );
+        let timeline = MidiTimeline::prepare(doc, &tempo, 48000).unwrap();
+        let mut starts = vec![];
+        let mut wheel = vec![];
+        timeline.arrangement_events(0, 48000 * 130, |event| match event.kind {
+            MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
+            _ => {}
+        });
+        // Two beats at 120 BPM, then two at 150 BPM, put beat four at 1.8 s.
+        assert_eq!(starts.len(), 300);
+        assert_eq!(starts[0], 86400);
+        assert_eq!(wheel, [(86400, 127)]);
+    }
+}
+
 mod automation;
 mod hosted;
