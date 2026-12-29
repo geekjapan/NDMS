@@ -162,6 +162,27 @@ pub struct ClipEnvelopePoint {
     pub curve: f64,
 }
 
+impl ClipEnvelopePoint {
+    /// Match each occurrence at most once, in source order. The same rule keeps
+    /// selections and saved row extensions attached when equal points coincide.
+    pub fn match_occurrences<T>(
+        points: &[Self],
+        previous: impl IntoIterator<Item = (Self, T)>,
+    ) -> impl Iterator<Item = Option<T>> {
+        use std::collections::{HashMap, VecDeque};
+        // Preserve numeric equality for signed zero. Envelope values are finite.
+        let key =
+            |p: Self| [p.beat, p.value, p.curve].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        let mut available = HashMap::<_, VecDeque<T>>::new();
+        for (point, item) in previous {
+            available.entry(key(point)).or_default().push_back(item);
+        }
+        points
+            .iter()
+            .map(move |&p| available.get_mut(&key(p))?.pop_front())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipWarp {

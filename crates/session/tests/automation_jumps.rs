@@ -76,3 +76,71 @@ fn unordered_or_malformed_points_prevent_edits() {
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn identical_envelope_rows_keep_their_own_extensions_once_through_save_and_history() {
+    use ndms_session::{ClipEnvelopeLane, ClipEnvelopePoint, ClipKind};
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("envelope.wav");
+    ndms_media::Audio {
+        sample_rate: 8000,
+        frames: vec![[0.; 2]; 8000],
+    }
+    .write_wav_with_channels(&sample, 1)
+    .unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(dir.path(), &sample)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    let rows = json!([
+        {"beat":0, "value":0.25, "tag":"first"},
+        {"beat":0, "value":0.25, "curve":0.5, "tag":"bend"},
+        {"beat":0, "value":0.25, "curve":0, "tag":"second"}
+    ]);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "startBeat":0, "lengthFrames":8000, "sample":sample, "volumeEnvelope":rows
+    }]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    let point = ClipEnvelopePoint {
+        beat: -0.,
+        value: 0.25,
+        curve: 0.,
+    };
+    let updated = session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipEnvelope {
+                clip,
+                lane: ClipEnvelopeLane::Volume,
+                points: vec![
+                    point,
+                    ClipEnvelopePoint {
+                        curve: 0.5,
+                        ..point
+                    },
+                    point,
+                    point,
+                ],
+            }],
+        )
+        .unwrap();
+    let after = session.document().manifest().clone();
+    let result = &after["tracks"][0]["audioClips"][0]["volumeEnvelope"];
+    assert_eq!(&result.as_array().unwrap()[..3], rows.as_array().unwrap());
+    assert!(result[3].get("tag").is_none());
+    let undone = session.undo(updated).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let path = dir.path().join("envelope.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(
+        &reopened.manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        result
+    );
+}
