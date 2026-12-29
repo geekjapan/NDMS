@@ -434,9 +434,11 @@ impl Call {
                         } else {
                             self.run.offer.undo.commit(session, commit)
                         };
-                        result
-                            .map(|out| Some(out.result))
-                            .map_err(public_script_error)
+                        let out = result.map_err(public_script_error)?;
+                        Ok(Some(match out.result {
+                            Value::Null => json!("ok"),
+                            value => value,
+                        }))
                     }
                     Err(mpsc::TryRecvError::Empty) => Ok(None),
                     Err(mpsc::TryRecvError::Disconnected) => Err("The tool worker stopped.".into()),

@@ -278,3 +278,65 @@ fn saving_before_approval_keeps_the_saved_revision_reachable() {
     f.session.redo(f.session.stamp()).unwrap();
     assert_eq!(f.tempo(), 146.);
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and native sandbox"]
+fn approved_user_tool_joins_the_request_and_reports_an_empty_success_as_ok() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("Tools.nota");
+    std::fs::create_dir_all(dir.join("scripting")).unwrap();
+    let id = "00000000-0000-4000-8000-000000000025";
+    let file = format!("scripting/{id}.js");
+    std::fs::write(
+        dir.join(&file),
+        r#"tool({
+        name: "Raise tempo", description: "One BPM.", can: "change",
+        run(){nota.set_tempo({bpm:nota.get_transport().bpm + 1});}
+    });"#,
+    )
+    .unwrap();
+    let mut manifest = song().session.document().manifest().clone();
+    manifest["scripting"] =
+        json!({"items":[{"id":id, "file":file, "kind":"tool", "name":"Raise tempo"}]});
+    std::fs::write(dir.join("project.json"), manifest.to_string()).unwrap();
+    let mut f = Fixture::new(ProjectDocument::open(&dir).unwrap());
+    publish(&mut f.scripts, &mut f.session, 0, false);
+    f.scripts_visible = true;
+    f.click("Target device");
+    f.click("Audio 1 · Utility");
+    let listener = f.prepare_connection("Set tempo, then raise it again");
+    f.click("Offer user_raise_tempo");
+    f.click("Send to local model");
+    let (stream, first) = read_model_request(&listener);
+    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    let address = json!({"track":f.session.track_id(0),"chain":"audio","index":0});
+    assert!(prompt.contains(id) && prompt.contains(&address.to_string()));
+    assert!(!first.to_string().contains("nota.set_tempo"));
+    assert!(first["tools"].as_array().unwrap().iter().any(|t| {
+        t["function"]["name"] == "user_raise_tempo"
+            && t["function"]["description"] == "One BPM. (User tool)"
+    }));
+    f.preview_tempo(stream, 138);
+    f.approve();
+    f.click("Continue with result");
+    let (stream, next) = read_model_request(&listener);
+    assert_eq!(next["messages"][0], first["messages"][0]);
+    suggest(stream, "raise", "user_raise_tempo", json!({}));
+    f.wait_for("Run and apply approved tool");
+    assert_eq!(f.tempo(), 138.);
+    f.click("Run and apply approved tool");
+    f.settle();
+    assert_eq!(f.tempo(), 139.);
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, last) = read_model_request(&listener);
+    assert_eq!(last["messages"][4]["tool_call_id"], "raise");
+    assert_eq!(last["messages"][4]["content"], r#""ok""#);
+    reply(stream, json!({"content":"Approved both changes"}));
+    f.wait_for("Approved both changes");
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.tempo(), 120.);
+    assert!(!f.session.can_undo());
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.tempo(), 139.);
+}

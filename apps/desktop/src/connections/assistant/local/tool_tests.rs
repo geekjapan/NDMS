@@ -382,7 +382,7 @@ fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
 }
 
 impl Fixture {
-    fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
+    fn prepare_connection(&mut self, question: &str) -> TcpListener {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         self.panel.local.address = listener.local_addr().unwrap().to_string();
@@ -391,6 +391,11 @@ impl Fixture {
         self.panel.local.question = question.into();
         self.click("Local model");
         self.click("Offer tools");
+        listener
+    }
+
+    fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
+        let listener = self.prepare_connection(question);
         self.click("Send to local model");
         let (stream, request) = read_model_request(&listener);
         (listener, stream, request)
