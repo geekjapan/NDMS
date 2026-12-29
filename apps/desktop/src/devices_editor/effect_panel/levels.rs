@@ -14,7 +14,7 @@ use super::{
 };
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
 use crate::mixer::parse_parameter_quantity;
-use crate::theme::role;
+use crate::theme::{mix, role};
 
 const HEIGHT: f32 = 132.0;
 const CEILING_HEADER: usize = 40;
@@ -627,7 +627,15 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         } else {
             "Quiet"
         };
-        ui.label(format!("{verdict} · {difference:+.1} LU from target"));
+        // CeilingDeviceBody.cs:470
+        ui.colored_label(
+            role(if difference.abs() <= 1.0 {
+                "Success"
+            } else {
+                "Warning"
+            }),
+            format!("{verdict} · {difference:+.1} LU from target"),
+        );
     } else {
         ui.weak("Measuring");
     }
@@ -841,7 +849,13 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
                 _ => "Auto · fast",
             }
         };
-        ui.weak(reason);
+        // AutoGainDeviceBody.cs:400
+        let limited = (panel.value(7) >= 0.5 && scope[20] > 0.3)
+            || (panel.value(2) >= 0.5 && scope[14].round() > 0.0);
+        ui.colored_label(
+            role(if limited { "Warning" } else { "TextTertiary" }),
+            reason,
+        );
     }
     correction(ui, panel, scope, bypassed);
 }
@@ -891,9 +905,11 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
         let bar = plot.rect.shrink(3.0);
         let zero = bar.center().y;
         let y = zero - (db / max.max(0.01)).clamp(-1.0, 1.0) as f32 * bar.height() / 2.0;
-        // DeviceFaders.cs:43-48
+        // DeviceFaders.cs:23,43-48
         let ink = if bypassed {
             role("Well")
+        } else if manual && plot.gesture.is_some() {
+            mix(role("AccentSoft"), role("Accent"), 0.45)
         } else if manual {
             role("AccentSoft")
         } else {
@@ -915,15 +931,16 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
         ui.vertical(|ui| {
             gain_mode(ui, panel, level);
             if bypassed {
-                ui.weak("Correction off");
+                // AutoGainDeviceBody.cs:253-255,395
+                ui.colored_label(role("TextDisabled"), "Correction off");
             } else if manual {
                 ui.label(format!("Gain {db:+.1} dB"));
             } else if level.is_some() {
-                ui.weak(format!("Applied {db:+.1} dB"));
+                ui.label(format!("Applied {db:+.1} dB"));
             } else {
                 ui.weak("Applied —");
             }
-            ui.weak(format!("Max ±{max:.1} dB"));
+            ui.colored_label(role("TextDisabled"), format!("Max ±{max:.1} dB"));
         });
         if editable {
             let stamp = panel.stamp;
