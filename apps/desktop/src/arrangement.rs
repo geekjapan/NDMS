@@ -32,6 +32,8 @@ mod audio_waveform;
 use audio_waveform::AudioWaveform;
 mod automation;
 pub(crate) use automation::automation_notice;
+mod clip_edits;
+pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
 mod copy_drag;
 mod move_drag;
@@ -137,6 +139,8 @@ pub struct Arrangement {
     selected_clip: Option<ClipId>,
     clip_press: Option<ClipPress>,
     pending_copy: Option<PendingCopy>,
+    pending_split: Option<Stamp>,
+    clip_focus: Option<egui::Id>,
     reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
@@ -195,6 +199,8 @@ impl Default for Arrangement {
             selected_clip: None,
             clip_press: None,
             pending_copy: None,
+            pending_split: None,
+            clip_focus: None,
             reveal_moved_clip: None,
             drag: None,
             sample_hover: None,
@@ -587,48 +593,6 @@ impl Arrangement {
             .collect())
     }
 
-    fn duplicate_range(
-        &mut self,
-        session: &ProjectSession,
-        song: &Song,
-        mut range: TimeRange,
-        commands: &mut Vec<Command>,
-    ) {
-        let edits = self.range_tracks(session, song, &range).and_then(|tracks| {
-            session
-                .duplicate_arrangement_range(&clip_tracks(&tracks), range.beats)
-                .map_err(|_| "The selected range could not be duplicated without losing clip data.")
-        });
-        match edits {
-            Ok(edits) if !edits.is_empty() => {
-                commands.extend(edits);
-                let [from, to] = range.beats;
-                range.beats = [to, to + (to - from)];
-                self.pending_range_copy = Some(range);
-                self.clipboard_error = None;
-            }
-            Ok(_) => self.clipboard_error = Some("The selection contains no clips."),
-            Err(error) => self.clipboard_error = Some(error),
-        }
-    }
-
-    fn range_keys(
-        &mut self,
-        ui: &Ui,
-        session: &ProjectSession,
-        song: &Song,
-        range: TimeRange,
-        commands: &mut Vec<Command>,
-    ) {
-        if delete_pressed(ui) {
-            self.delete_range(session, song, range, commands);
-        } else if ui.input_mut(|i| {
-            !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)
-        }) {
-            self.duplicate_range(session, song, range, commands);
-        }
-    }
-
     fn clip_menu_edits(
         &mut self,
         ui: &mut Ui,
@@ -673,28 +637,16 @@ impl Arrangement {
             return;
         }
         let Some(choice) = choice else { return };
-        let action =
-            match choice {
-                menu::Clipboard::Copy => ClipClipboardAction::Copy,
-                menu::Clipboard::Cut => ClipClipboardAction::Cut,
-                menu::Clipboard::Paste => ClipClipboardAction::Paste,
-                menu::Clipboard::PasteLinked => ClipClipboardAction::PasteLinked,
-                menu::Clipboard::Duplicate => {
-                    if let Some(range) = range {
-                        self.duplicate_range(session, song, range, commands);
-                    } else {
-                        commands.extend(self.selected_scope(session, song).into_iter().map(
-                            |target| Command::DuplicateClip {
-                                clip: target.id,
-                                track: target.track.id,
-                                start_beat: target.clip.end,
-                                linked: false,
-                            },
-                        ));
-                    }
-                    return;
-                }
-            };
+        let action = match choice {
+            menu::Clipboard::Copy => ClipClipboardAction::Copy,
+            menu::Clipboard::Cut => ClipClipboardAction::Cut,
+            menu::Clipboard::Paste => ClipClipboardAction::Paste,
+            menu::Clipboard::PasteLinked => ClipClipboardAction::PasteLinked,
+            menu::Clipboard::Duplicate => {
+                self.apply_clip_edit(session, song, ClipEdit::Duplicate, commands);
+                return;
+            }
+        };
         if !whole_clip
             && matches!(
                 action,
@@ -962,6 +914,13 @@ impl Arrangement {
             self.range_drag = None;
         }
 
+        if let Some(previous) = self.pending_split.take()
+            && previous.generation == session.stamp().generation
+            && previous.revision + 1 == session.stamp().revision
+            && let Some(selection) = self.selection
+        {
+            self.select(selection.track);
+        }
         if let Some(previous) = self.sections.pending.take()
             && previous.generation == session.stamp().generation
             && previous.revision + 1 == session.stamp().revision
@@ -1640,19 +1599,7 @@ impl Arrangement {
                             }
                         }
                     }
-                    let focused = self.selection_focus(&empty, session, song, &outline);
-                    if focused && let Some(range) = self.time_range.clone() {
-                        self.range_keys(ui, session, song, range, &mut result.commands);
-                    }
-                    if focused && let Some(action) = ui.input_mut(clipboard_shortcut) {
-                        self.apply_clipboard(
-                            session,
-                            song,
-                            self.playhead,
-                            action,
-                            &mut result.commands,
-                        );
-                    }
+                    self.clip_keys(ui, &empty, session, song, &mut result.commands);
                     empty.context_menu(|ui| {
                         self.consolidation_menu(ui, &mut result.consolidate);
                         self.clip_menu_edits(
@@ -1969,7 +1916,7 @@ impl Arrangement {
             {
                 self.begin_selection(&empty, session.stamp(), ui.input(|i| i.modifiers));
             }
-            self.selection_focus(&empty, session, song, &outline);
+            self.clip_keys(ui, &empty, session, song, &mut result.commands);
             empty.context_menu(|ui| track_menu.items(ui, None, &mut result.add_track));
         }
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
@@ -3008,43 +2955,7 @@ impl Arrangement {
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text_at_pointer(&clip.title)
         };
-        if self.selection_focus(&response, session, song, outline) {
-            if let Some(action) = ui.input_mut(clipboard_shortcut) {
-                self.apply_clipboard(session, song, self.playhead, action, commands);
-                if action == ClipClipboardAction::Cut && self.clipboard_error.is_none() {
-                    ui.memory_mut(|memory| memory.request_focus(ui.id().with(("lane", track.id))));
-                }
-            }
-            for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    let start_beat = if self.grid_settings.snap {
-                        self.edit_grid(song).nudge(clip.start, direction)
-                    } else {
-                        (clip.start + direction * 0.125).max(0.0)
-                    };
-                    let scope = self.selected_scope(session, song);
-                    commands.extend(move_targets(
-                        song,
-                        outline,
-                        &scope,
-                        start_beat - clip.start,
-                        0,
-                        session,
-                        |_, _, _| {},
-                    ));
-                }
-            }
-            if let Some(range) = self.time_range.clone() {
-                self.range_keys(ui, session, song, range, commands);
-            } else if delete_pressed(ui) {
-                commands.extend(
-                    self.selected_scope(session, song)
-                        .into_iter()
-                        .map(|target| Command::DeleteClip { clip: target.id }),
-                );
-                self.select(track.id);
-            }
-        }
+        self.clip_keys(ui, &response, session, song, commands);
         response.context_menu(|ui| {
             menu::header(ui, &clip.title, track.kind);
             if let ClipContent::Audio { reverse, .. } = clip.content {

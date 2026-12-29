@@ -170,32 +170,4 @@ impl Arrangement {
             Some(target.id),
         );
     }
-
-    pub(super) fn selection_focus(
-        &mut self,
-        response: &egui::Response,
-        session: &ProjectSession,
-        song: &Song,
-        outline: &Outline,
-    ) -> bool {
-        if response.clicked() {
-            response.request_focus();
-        }
-        if !response.has_focus() || !response.enabled() || egui::Popup::is_any_open(&response.ctx) {
-            return false;
-        }
-        if response
-            .ctx
-            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
-        {
-            self.select_intersecting(
-                session,
-                song,
-                &outline.rows,
-                [f64::NEG_INFINITY, f64::INFINITY],
-                None,
-            );
-        }
-        true
-    }
 }
