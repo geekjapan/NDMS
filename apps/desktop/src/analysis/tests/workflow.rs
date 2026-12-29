@@ -118,6 +118,79 @@ fn paints(frame: &egui::FullOutput, expected: &str) -> bool {
 }
 
 #[test]
+fn selected_samples_need_no_reference_or_comparison_and_reject_partial_batches() {
+    use ndms_mcp::{McpServer, Toolsets};
+    let scratch = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..33)
+        .map(|index| {
+            let path = scratch.path().join(format!("private-{index}_F#3.wav"));
+            tone(&path, 440., 0.25);
+            path
+        })
+        .collect();
+    let mut owner = Panel::new();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,devices,settings").unwrap())
+            .unwrap();
+    owner.select(Selection::McpSamples(paths.clone()));
+    owner.wait();
+    assert!(!has_tool(&server, "search_samples"));
+    assert!(owner.panel.mcp_audition_references().is_empty());
+    owner.panel.share_samples(&mut server).unwrap();
+    let refs = owner.panel.mcp_audition_references();
+    assert_eq!(refs.len(), 33);
+    assert!(refs.iter().all(|reference| {
+        owner
+            .panel
+            .mcp_audition_candidate(reference)
+            .unwrap()
+            .detected_root
+            == Some(54)
+    }));
+    let stamp = ndms_session::Stamp {
+        generation: 1,
+        revision: 0,
+    };
+    server
+        .set_sample_load_publication(stamp, false, &refs)
+        .unwrap();
+    server.set_file_preview_assets(stamp, &refs).unwrap();
+    let samples = mcp_tool_value(&server, "search_samples", serde_json::json!({}));
+    assert!(!samples.to_string().contains("private-"));
+
+    let broken = scratch.path().join("broken.wav");
+    fs::write(&broken, b"RIFF").unwrap();
+    let large = scratch.path().join("large.wav");
+    let mut file = fs::File::create(&large).unwrap();
+    let frames = ndms_project::PreparedAudio::MAX_VERIFIED_FRAMES;
+    Audio::write_wav_header(&mut file, 48_000, frames, 2).unwrap();
+    file.set_len(44 + frames as u64 * 8).unwrap();
+    drop(file);
+    for invalid in [broken, large, paths[0].clone(), scratch.path().to_owned()] {
+        owner.select(Selection::McpSamples(vec![paths[0].clone(), invalid]));
+        owner.wait();
+        owner.panel.sync_mcp(&mut server).unwrap();
+        assert!(owner.panel.latest_samples.is_none());
+        assert!(owner.panel.sharing.error.is_some());
+        assert!(owner.panel.mcp_audition_references().is_empty());
+        assert!(!has_tool(&server, "search_samples"));
+    }
+    let cancel = Cancellation::default();
+    let result = jobs::selected_samples(
+        &paths,
+        &mut Job {
+            cancellation: &cancel,
+            progress: &mut |p| {
+                if p.stage == Stage::Similarity && p.completed == p.total {
+                    cancel.cancel()
+                }
+            },
+        },
+    );
+    assert!(matches!(result, Err(AnalysisError::Cancelled)));
+}
+
+#[test]
 fn device_only_sample_loading_needs_a_separate_owner_grant() {
     use ndms_mcp::{McpServer, Toolsets};
     let scratch = tempfile::tempdir().unwrap();

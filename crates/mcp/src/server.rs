@@ -107,6 +107,9 @@ struct HttpState {
 }
 
 impl McpServer {
+    /// Maximum number of owner-selected audio snapshots available for loading or preview.
+    pub const MAX_SAMPLE_REFERENCES: usize = 128;
+
     /// Starts an IPv4 loopback-only listener. Port zero requests an ephemeral port.
     pub fn start(port: u16) -> io::Result<Self> {
         Self::start_with_toolsets(port, Toolsets::default())
@@ -332,7 +335,7 @@ impl McpServer {
                 "The required devices, instruments or Session toolset is disabled",
             ));
         }
-        if references.len() > 32 {
+        if references.len() > Self::MAX_SAMPLE_REFERENCES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Too many sample load references",
@@ -422,7 +425,7 @@ impl McpServer {
                 "Settings and library toolsets are required",
             ));
         }
-        if references.len() > 32 {
+        if references.len() > Self::MAX_SAMPLE_REFERENCES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Too many audition references",
