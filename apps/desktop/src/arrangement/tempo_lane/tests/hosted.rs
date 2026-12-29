@@ -2,7 +2,7 @@
 
 use super::*;
 use ndms_mcp::ApprovedHostedAutomation;
-use ndms_session::{HostedEffect, PluginId};
+use ndms_session::{AutomationPoint, AutomationTarget, HostedEffect, PluginId};
 
 const PLUGIN: PluginId = PluginId::Vst2(0x4e444d53);
 
@@ -346,19 +346,47 @@ fn losing_a_grant_during_drag_and_removing_a_selected_effect_cannot_write_volume
 }
 
 #[test]
-fn invalid_same_beat_effect_points_preserve_the_last_playable_curve() {
+fn two_effect_points_on_one_beat_make_a_step() {
     let mut panel = Panel::new();
     panel.filter("Channel", "Gain");
     panel.select("Gain · 11");
     let at = panel.find("Channel automation · Gain");
     panel.double_click(at);
-    let edited = panel.ui.session().document().manifest().clone();
-    assert_eq!(
-        edited["tracks"][0]["automation"][0]["points"][0]["value"],
-        0.5
-    );
     panel.double_click(at + vec2(0., 15.));
-    assert_eq!(panel.ui.session().document().manifest(), &edited);
+    let points = &panel.ui.session().document().manifest()["tracks"][0]["automation"][0]["points"];
+    assert_eq!(points.as_array().unwrap().len(), 2);
+    assert_eq!(points[0]["beat"], points[1]["beat"]);
+    assert_eq!(points[0]["value"], 0.5);
+    assert!(points[1]["value"].as_f64().unwrap() < 0.5);
+}
+
+#[test]
+fn a_point_beyond_the_event_budget_preserves_the_last_playable_curve() {
+    let mut panel = Panel::new();
+    panel.filter("Channel", "Gain");
+    panel.select("Gain · 11");
+    let at = panel.find("Channel automation · Gain");
+    let target = AutomationTarget::HostedEffect {
+        effect: HostedEffect::Track(panel.device()),
+        plugin: PLUGIN,
+        parameter: 11,
+    };
+    // One lane needs two events per block, so 62 breakpoints fill the 64 events beside beat 8.5.
+    let points: Vec<_> = (1..=62)
+        .map(|frame| Command::SetAutomationPoint {
+            target,
+            beat: 8.5 + f64::from(frame) / 24_000.0,
+            point: Some(AutomationPoint {
+                value: 0.0,
+                curve: 0.0,
+            }),
+        })
+        .collect();
+    let session = &mut panel.ui.app.workspace.as_mut().unwrap().session;
+    session.apply(session.stamp(), &points).unwrap();
+    let full = session.document().manifest().clone();
+    panel.double_click(at);
+    assert_eq!(panel.ui.session().document().manifest(), &full);
 }
 
 impl Panel {
