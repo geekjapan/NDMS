@@ -28,6 +28,8 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: &PARAMETERS,
 };
 
+const MATRIX: std::ops::Range<usize> = 64..106;
+const MACROS: std::ops::Range<usize> = 106..130;
 type Values = [f32; PARAMETERS.len()];
 
 const STACK: usize = 7;
@@ -393,8 +395,7 @@ pub(crate) struct Volt {
     to_filter_two: f64,
     lfos: [Lfo; 2],
     lfo_states: [Phase; 2],
-    locked_lfo: [bool; 2],
-    matrix_lfo: bool,
+    routing_dirty: bool,
     amp_pan: [[f32; 2]; 2],
     amp_level: [f32; 2],
     out_pan: [f32; 2],
@@ -476,55 +477,14 @@ impl Volt {
         }
         let get = |param: P| params[param as usize];
         let bipolar = |p| f64::from(get(p) - 0.5) * 2.0;
-        let mut macro_destinations = [0.0; 6];
-        let mut macro_patch = [0.0; 6];
-        for row in params[106..130].chunks_exact(3) {
-            let amount = f64::from(row[0]) * (f64::from(row[2]) - 0.5) * 2.0;
-            if amount.abs() <= 1e-4 {
-                continue;
-            }
-            let index = steps(row[1], 11.0);
-            match index {
-                0 => macro_destinations[0] += amount,
-                1 => macro_patch[0] += amount,
-                2 => macro_destinations[1] += amount,
-                3 => macro_patch[1] += amount,
-                4 => macro_destinations[2] += amount,
-                5 => macro_patch[2] += amount,
-                6 => macro_patch[3] += amount,
-                7 => macro_destinations[3] += amount,
-                8 => macro_patch[4] += amount,
-                9 => macro_destinations[4] += amount,
-                10 => macro_patch[5] += amount,
-                _ => macro_destinations[5] += amount,
-            }
-        }
-        let filter = |[mode, slope, freq, reso, env, lfo, key]: [P; 7], cut: f64| Filter {
+        let filter = |[mode, slope, freq, reso, env, lfo, key]: [P; 7]| Filter {
             mode: steps(get(mode), 3.0) + 1,
             slope24: get(slope) > 0.5,
-            cutoff: 20.0 * 900.0_f64.powf((f64::from(get(freq)) + cut).clamp(0.0, 1.0)),
+            cutoff: exp_map(get(freq), 20.0, 18_000.0),
             resonance: f64::from(get(reso)),
             env: bipolar(env),
             lfo: bipolar(lfo),
             key: f64::from(get(key)),
-        };
-        let modulation = params[64..106]
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                let amount = (f64::from(*value) - 0.5) * 2.0;
-                (amount.abs() > 1e-4).then_some(Modulation {
-                    source: index / 6,
-                    destination: index % 6,
-                    amount,
-                })
-            })
-            .collect::<Vec<_>>();
-        let is_active = |dest| {
-            macro_destinations[dest] != 0.0
-                || modulation
-                    .iter()
-                    .any(|modulator| modulator.destination == dest)
         };
         let bend_range = (1.0 + f64::from(get(BendRange)) * 11.0).round() as f32;
         Ok(Self {
@@ -532,31 +492,24 @@ impl Volt {
             params,
             amp: Self::amp_envelope(&params, sample_rate),
             filter_envelope: Self::filter_envelope(&params, sample_rate),
-            oscillators: std::array::from_fn(|i| Oscillator::new(&params, i, macro_patch[i])),
+            oscillators: std::array::from_fn(|i| Oscillator::new(&params, i, 0.0)),
             filters: [
-                filter(
-                    [
-                        Fil1Type, Fil1Slope, Fil1Freq, Fil1Reso, Fil1EnvAmt, Fil1LfoAmt, Fil1KeyAmt,
-                    ],
-                    0.0,
-                ),
-                filter(
-                    [
-                        Fil2Type, Fil2Slope, Fil2Freq, Fil2Reso, Fil2EnvAmt, Fil2LfoAmt, Fil2KeyAmt,
-                    ],
-                    macro_patch[3],
-                ),
+                filter([
+                    Fil1Type, Fil1Slope, Fil1Freq, Fil1Reso, Fil1EnvAmt, Fil1LfoAmt, Fil1KeyAmt,
+                ]),
+                filter([
+                    Fil2Type, Fil2Slope, Fil2Freq, Fil2Reso, Fil2EnvAmt, Fil2LfoAmt, Fil2KeyAmt,
+                ]),
             ],
             to_filter_two: get(Fil1ToF2).into(),
-            lfos: std::array::from_fn(|i| Lfo::new(&params, i, sample_rate, macro_patch[4 + i])),
+            lfos: std::array::from_fn(|i| Lfo::new(&params, i, sample_rate, 0.0)),
             lfo_states: [Phase::default(); 2],
-            locked_lfo: [macro_patch[4] == 0.0, macro_patch[5] == 0.0],
-            matrix_lfo: modulation.iter().any(|entry| matches!(entry.source, 2 | 3)),
+            routing_dirty: true,
             amp_pan: [pan(get(Amp1Pan)), pan(get(Amp2Pan))],
             amp_level: [get(Amp1Level), get(Amp2Level)],
             out_pan: pan(get(OutPan)),
             volume: get(Volume),
-            noise_level: (f64::from(get(NoiseLevel)) + macro_patch[2]).clamp(0.0, 2.0) as f32,
+            noise_level: get(NoiseLevel),
             noise_color: get(NoiseColor).into(),
             noise_route: get(NoiseRoute).into(),
             noise_state: 0.0,
@@ -582,12 +535,12 @@ impl Volt {
             velocity_filter: get(VelFilter),
             unison: UnisonStack::new(&params),
             last_pitch: 0.0,
-            macro_patch,
-            macro_destinations,
-            pitch_mod: is_active(0) || is_active(1),
-            level_mod: is_active(4),
-            pan_mod: is_active(5),
-            modulation,
+            macro_patch: [0.0; 6],
+            macro_destinations: [0.0; 6],
+            pitch_mod: false,
+            level_mod: false,
+            pan_mod: false,
+            modulation: Vec::with_capacity(MATRIX.len()),
             voices: [Voice::default(); VOICES],
             last_voice: None,
             envelope_trace: IDLE_ENVELOPE_PAIR,
@@ -598,6 +551,78 @@ impl Volt {
             playing: false,
             restart: false,
         })
+    }
+
+    // A slice may change several routes. Compact them once in source order,
+    // reusing the space reserved for all 42 cells at preparation.
+    fn refresh_routing(&mut self) {
+        let mut macro_destinations = [0.0; 6];
+        let mut macro_patch = [0.0; 6];
+        for row in self.params[MACROS].chunks_exact(3) {
+            let amount = f64::from(row[0]) * (f64::from(row[2]) - 0.5) * 2.0;
+            if amount.abs() <= 1e-4 {
+                continue;
+            }
+            let index = steps(row[1], 11.0);
+            match index {
+                0 => macro_destinations[0] += amount,
+                1 => macro_patch[0] += amount,
+                2 => macro_destinations[1] += amount,
+                3 => macro_patch[1] += amount,
+                4 => macro_destinations[2] += amount,
+                5 => macro_patch[2] += amount,
+                6 => macro_patch[3] += amount,
+                7 => macro_destinations[3] += amount,
+                8 => macro_patch[4] += amount,
+                9 => macro_destinations[4] += amount,
+                10 => macro_patch[5] += amount,
+                _ => macro_destinations[5] += amount,
+            }
+        }
+
+        let mut active = macro_destinations.map(|amount| amount != 0.0);
+        self.modulation.clear();
+        for (index, &value) in self.params[MATRIX].iter().enumerate() {
+            let amount = (f64::from(value) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                let destination = index % 6;
+                active[destination] = true;
+                self.modulation.push(Modulation {
+                    source: index / 6,
+                    destination,
+                    amount,
+                });
+            }
+        }
+        self.macro_destinations = macro_destinations;
+        self.pitch_mod = active[0] || active[1];
+        self.level_mod = active[4];
+        self.pan_mod = active[5];
+
+        // Reapply offsets to the unmodulated patch so that moving or
+        // clearing a macro restores its previous destination.
+        for (slot, amount) in macro_patch.into_iter().enumerate() {
+            if self.macro_patch[slot] != amount {
+                self.macro_patch[slot] = amount;
+                self.apply_macro(slot);
+            }
+        }
+        self.routing_dirty = false;
+    }
+
+    fn apply_macro(&mut self, slot: usize) {
+        use P::*;
+        let offset = self.macro_patch[slot];
+        let adjusted = |p: P| f64::from(self.params[p as usize]) + offset;
+        match slot {
+            0 | 1 => {
+                let level = adjusted([Osc1Level, Osc2Level][slot]);
+                self.oscillators[slot].level = level.clamp(0.0, 2.0) as f32;
+            }
+            2 => self.noise_level = adjusted(NoiseLevel).clamp(0.0, 2.0) as f32,
+            3 => self.filters[1].cutoff = 20.0 * 900.0_f64.powf(adjusted(Fil2Freq).clamp(0.0, 1.0)),
+            _ => self.lfos[slot - 4].scaling = exp2_fast((offset * 2.0) as f32).into(),
+        }
     }
 
     fn note_on(&mut self, key: Key, vel: f32) {
@@ -701,7 +726,7 @@ impl Volt {
 }
 
 pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0..=63 | 130..=142 | 144..=149)
+    index < PARAMETERS.len() && index != P::View as usize
 }
 
 impl VoiceEngine for Volt {
@@ -729,20 +754,15 @@ impl VoiceEngine for Volt {
                 let osc = index / 6;
                 self.oscillators[osc] = Oscillator::new(&self.params, osc, self.macro_patch[osc]);
             }
-            4 | 10 => {
-                let osc = index / 6;
-                self.oscillators[osc].level = (v + self.macro_patch[osc]).clamp(0.0, 2.0) as f32;
-            }
+            4 => self.apply_macro(0),
+            10 => self.apply_macro(1),
             5 | 11 => self.oscillators[index / 6].route = v,
-            12 => self.noise_level = (v + self.macro_patch[2]).clamp(0.0, 2.0) as f32,
+            12 => self.apply_macro(2),
             13 => self.noise_color = v,
             14 => self.noise_route = v,
             15 | 22 => self.filters[usize::from(index == 22)].mode = steps(value, 3.0) + 1,
             16 => self.filters[0].cutoff = exp_map(value, 20.0, 18_000.0),
-            23 => {
-                self.filters[1].cutoff =
-                    20.0 * 900.0_f64.powf((v + self.macro_patch[3]).clamp(0.0, 1.0))
-            }
+            23 => self.apply_macro(3),
             17 | 24 => self.filters[usize::from(index == 24)].resonance = v,
             18 | 25 => self.filters[usize::from(index == 25)].env = bipolar,
             19 | 26 => {
@@ -774,6 +794,7 @@ impl VoiceEngine for Volt {
             61 => self.mod_wheel = value,
             62 => self.mono = value > 0.5,
             63 => self.out_pan = pan(value),
+            64..=129 => self.routing_dirty = true,
             130 => self.bend_ratio = pitch_ratio(bipolar * f64::from(self.bend_range)),
             131 => {
                 self.bend_range = (1.0 + v * 11.0).round() as f32;
@@ -925,6 +946,9 @@ impl VoiceEngine for Volt {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if self.routing_dirty {
+            self.refresh_routing();
+        }
         let bend_ratio = self.pitch_preview.map_or(self.bend_ratio, |value| {
             pitch_ratio((f64::from(value) * 2.0 - 1.0) * f64::from(self.bend_range))
         });
@@ -937,7 +961,7 @@ impl VoiceEngine for Volt {
             let locked = self.playing
                 && self.samples_per_beat > 0.0
                 && lfo.sync_beats > 0.0
-                && self.locked_lfo[index];
+                && self.macro_patch[index + 4] == 0.0;
             if locked {
                 state.set(self.beat / lfo.sync_beats);
             } else if self.restart {
@@ -959,22 +983,12 @@ impl VoiceEngine for Volt {
             .rposition(|voice| voice.amp.stage != Stage::Off);
         let Some(last_active) = last_active else {
             self.envelope_trace = IDLE_ENVELOPE_PAIR;
-            if self.matrix_lfo || self.wheel_lfo != 0.0 || self.filters.iter().any(|f| f.lfo != 0.0)
-            {
-                for _ in 0..output.len() {
-                    self.lfo_states[0].advance(lfo_steps[0]);
-                    self.lfo_states[1].advance(lfo_steps[1]);
-                }
-            }
-            if self.vibrato_depth > 0.0 {
-                for _ in 0..output.len() {
-                    self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
-                }
-            }
-            if self.noise_level > 0.0 {
-                for _ in 0..output.len() {
-                    self.advance_noise(color_coefficient);
-                }
+            // A later automation point can make any of these sources audible.
+            for _ in 0..output.len() {
+                self.lfo_states[0].advance(lfo_steps[0]);
+                self.lfo_states[1].advance(lfo_steps[1]);
+                self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
+                self.advance_noise(color_coefficient);
             }
             return;
         };
