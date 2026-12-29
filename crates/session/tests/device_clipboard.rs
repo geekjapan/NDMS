@@ -585,3 +585,109 @@ fn desktop_group_rejects_unrepresentable_or_unreadable_devices_atomically() {
         assert_eq!(session.document().manifest(), &before);
     }
 }
+
+#[test]
+fn undoing_custom_authoring_after_copy_does_not_orphan_the_pasted_source_or_sample() {
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":20}},{"type":1,"instrument":{"kind":-2}}]
+    })).unwrap());
+    let source = session.track_id(0).unwrap();
+    let dest = session.track_id(1).unwrap();
+    let device = session
+        .device_id(source, DeviceKind::Instrument, 0)
+        .unwrap();
+    let mut wav = Vec::from(*b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x01\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x20\x00data\x04\x00\x00\x00");
+    wav.extend_from_slice(&0.125f32.to_le_bytes());
+    session.apply(session.stamp(), &[
+        Command::SetCustomDeviceSource {device, source:"const sampleA=sample(); export default device({kind:'instrument',voice:{process(){return [0,0];}}});".into()},
+        Command::SetCustomDeviceSample {device,slot:1,wav:Some(wav.clone())}
+    ]).unwrap();
+    let scripting = session.document().manifest()["scripting"].clone();
+    let clip = session.snapshot_device(Source::Track(device)).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().manifest()["scripting"].is_null());
+    session
+        .apply(session.stamp(), &[paste(dest, 0, clip)])
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let restored = reopen(&session, temp.path());
+    let doc = restored.document();
+    assert_eq!(doc.manifest()["scripting"], scripting);
+    let sample = scripting["samples"][0]["file"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(doc.resolve_bundle_file(sample).unwrap()).unwrap(),
+        wav
+    );
+    let digest = scripting["devices"][0]["fingerprint"].as_str().unwrap();
+    assert!(doc.read_custom_source(digest).unwrap().is_some());
+}
+
+#[test]
+fn custom_audio_pastes_into_rack_dormant_and_copies_back_with_the_same_program() {
+    use ndms_racks::{Chain, RackKind, RackState};
+    let mut root = RackState::empty(RackKind::Audio);
+    root.chains.push(Chain::default());
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,
+            "tracks":[{"type":0,"devices":[{"builtinKind":28},{"builtinKind":5,"state":reference}]}]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device,
+                source: "export default device({process(l,r){return [l,r];}});".into(),
+            }],
+        )
+        .unwrap();
+    let original = session.document().manifest()["tracks"][0]["devices"][0]["state"].clone();
+    let snapshot = session.snapshot_device(Source::Track(device)).unwrap();
+    assert!(snapshot.can_paste_in_rack());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::PasteDeviceClipboard {
+                snapshot,
+                destination: Destination::Rack {
+                    rack,
+                    outer_chain: None,
+                    chain: 0,
+                    index: 0,
+                },
+            }],
+        )
+        .unwrap();
+    let state = session.rack_state(rack).unwrap();
+    assert!(state.chains[0].effects[0].bypassed);
+    let clip = session
+        .snapshot_device(Source::Rack {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+        })
+        .unwrap();
+    session
+        .apply(session.stamp(), &[paste(track, 2, clip)])
+        .unwrap();
+    let row = &session.document().manifest()["tracks"][0]["devices"][2];
+    assert_eq!(row["state"], original);
+    assert_eq!(row["builtinKind"], 28);
+    assert!(row["ndmsCustomInstance"].is_null());
+    assert_eq!(
+        session.document().manifest()["scripting"]["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

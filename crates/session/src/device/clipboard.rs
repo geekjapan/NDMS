@@ -2,6 +2,8 @@
 // Device clipboard semantics follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+mod assets;
+
 use std::{collections::BTreeSet, io, sync::Arc};
 
 use ndms_racks::{
@@ -63,6 +65,7 @@ struct Snapshot {
     key: Option<Sidechain>,
     rack_keys: Vec<RackSidechain>,
     internal_cc: Vec<Value>,
+    assets: assets::CustomAssets,
     cc: bool,
 }
 
@@ -162,8 +165,8 @@ impl DeviceSnapshot {
             DeviceKind::Audio => {
                 child.is_hosted_effect()
                     || (child.plugin_id.is_empty()
-                        && !matches!(child.kind, 5 | 28)
-                        && kind.supports_builtin_effect(child.kind))
+                        && child.kind != 5
+                        && (child.kind == 28 || kind.supports_builtin_effect(child.kind)))
             }
             DeviceKind::Midi => (0..=5).contains(&child.kind) && child.plugin_id.is_empty(),
             DeviceKind::Instrument => false,
@@ -175,6 +178,7 @@ impl DeviceSnapshot {
         Self::supports_rack_child(self.0.kind, child)
             && (self.0.kind != DeviceKind::Audio
                 || child.is_hosted_effect()
+                || child.kind == 28
                 || child.payload.bytes() == Some(&[]))
     }
 
@@ -233,6 +237,7 @@ impl ProjectSession {
         let ids = &self.current.ids;
         let mut rack_keys = Vec::new();
         let mut internal_cc = Vec::new();
+        let mut assets = assets::CustomAssets::default();
         let (kind, child, track_row, key, cc) = match source {
             DeviceClipboardSource::Track(id) => {
                 let pos = ids
@@ -289,6 +294,7 @@ impl ProjectSession {
                     let host = rack_edit::host(pos)?;
                     let bus = &manifest["tracks"][pos.track];
                     if kind != RackKind::Midi {
+                        assets.capture_rack(self.document(), &root, budget)?;
                         rack_keys = capture_rack_sidechains(self, bus, host, root, budget)?;
                     }
                     if matches!(kind, RackKind::Instrument | RackKind::Midi) {
@@ -419,6 +425,9 @@ impl ProjectSession {
                 (kind, child, None, key, cc)
             }
         };
+        if custom(kind, child.kind) {
+            assets.capture(self.document(), &child, budget)?;
+        }
         Ok(DeviceSnapshot(Arc::new(Snapshot {
             generation: self.stamp().generation,
             kind,
@@ -427,6 +436,7 @@ impl ProjectSession {
             key,
             rack_keys,
             internal_cc,
+            assets,
             cc,
         })))
     }
@@ -543,6 +553,7 @@ pub(super) fn paste(
             "device clipboard belongs to another project",
         ));
     }
+    clip.assets.stage(edit)?;
     match destination {
         DeviceClipboardDestination::Track { track, index } => paste_track(edit, track, index, clip),
         DeviceClipboardDestination::Rack {
@@ -563,7 +574,11 @@ pub(super) fn paste(
                 None => (&mut root, rack_edit::host(pos)?),
             };
             let midi = clip.kind == DeviceKind::Midi;
-            let count = state.insert_child(chain, midi, index, clip.child.clone())?;
+            let mut child = clip.child.clone();
+            if custom(clip.kind, child.kind) {
+                child.bypassed = true;
+            }
+            let count = state.insert_child(chain, midi, index, child)?;
             let map: Vec<_> = (0..count)
                 .map(|old| Some(old + usize::from(old >= index)))
                 .collect();

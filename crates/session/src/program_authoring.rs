@@ -388,7 +388,7 @@ fn state(document: &ProjectDocument, row: &Value) -> Result<Option<SavedState>, 
     )?)?))
 }
 
-fn source_file(
+pub(crate) fn source_file(
     document: &ProjectDocument,
     manifest: &Value,
     state: &SavedState,
@@ -410,7 +410,11 @@ fn source_file(
         .map_err(|_| SessionError::InvalidEdit("custom source is not UTF-8"))
 }
 
-fn read(document: &ProjectDocument, path: &str, maximum: usize) -> Result<Vec<u8>, SessionError> {
+pub(crate) fn read(
+    document: &ProjectDocument,
+    path: &str,
+    maximum: usize,
+) -> Result<Vec<u8>, SessionError> {
     let file = File::open(document.resolve_bundle_file(path)?)?;
     let mut bytes = Vec::new();
     file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;

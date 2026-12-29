@@ -167,6 +167,12 @@ impl ProjectDocument {
         self.stage_script_sidecar(&reference, source.as_bytes(), true)
     }
 
+    /// Attaches a copied Custom sample only if its name is unused or the bytes match.
+    pub fn with_custom_sample(&self, fingerprint: &str, wav: &[u8]) -> Result<Self, ProjectError> {
+        let reference = format!("custom/samples/{fingerprint}.wav");
+        self.stage_script_sidecar(&reference, wav, true)
+    }
+
     fn stage_script_sidecar(
         &self,
         reference: &str,
