@@ -70,10 +70,33 @@ impl Default for View {
 }
 
 impl View {
-    fn zoom(&mut self, factor: f64, pivot: f64, frames: usize) {
-        let span = (self.span * factor).clamp(1.0 / frames as f64, 1.0);
+    fn zoom(&mut self, factor: f64, pivot: f64) {
+        let span = (self.span * factor).clamp(1.0 / 128.0, 1.0);
         self.start = (self.start + (self.span - span) * pivot).clamp(0.0, 1.0 - span);
         self.span = span;
+    }
+
+    fn thumb(self, track: Rect) -> Rect {
+        let width = (track.width() * self.span as f32).max(20.);
+        let fraction = if self.span < 1. {
+            self.start / (1. - self.span)
+        } else {
+            0.
+        };
+        let x = track.left() + fraction as f32 * (track.width() - width);
+        Rect::from_min_size(
+            egui::pos2(x, track.top()),
+            egui::vec2(width, track.height()),
+        )
+    }
+
+    fn jump(&mut self, track: Rect, x: f32) {
+        let thumb = self.thumb(track);
+        if x < thumb.left() - 3. || x > thumb.right() + 3. {
+            let travel = (track.width() - thumb.width()).max(1.);
+            let fraction = (x - track.left() - thumb.width() * 0.5) / travel;
+            self.start = f64::from(fraction.clamp(0., 1.)) * (1. - self.span);
+        }
     }
 }
 
@@ -120,11 +143,60 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         egui::vec2(ui.available_width().max(1.0), 116.0),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_text(
-        "Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.",
-    );
     let mut view = ui.data(|data| data.get_temp::<View>(id).unwrap_or_default());
-    if response.dragged_by(PointerButton::Middle) {
+    let track = Rect::from_x_y_ranges(
+        rect.left() + 6.0..=rect.right() - 6.0,
+        rect.bottom() - 7.0..=rect.bottom() - 2.0,
+    );
+    let in_bar =
+        |pos: egui::Pos2| view.span < 0.999 && rect.width() > 40. && pos.y >= rect.bottom() - 10.;
+    let over_bar = response.hover_pos().is_some_and(in_bar);
+    let response = if over_bar {
+        response
+            .on_hover_cursor(egui::CursorIcon::Grab)
+            .on_hover_text("Drag sideways to pan or vertically to zoom. Double-click to fit.")
+    } else {
+        response.on_hover_text(
+            "Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.",
+        )
+    };
+    let bar_key = id.with("scrollbar");
+    let mut bar_drag = ui
+        .data(|data| data.get_temp::<(Stamp, View, egui::Pos2)>(bar_key))
+        .filter(|(at, ..)| *at == stamp && response.dragged_by(PointerButton::Primary));
+    if response.drag_started_by(PointerButton::Primary)
+        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        && in_bar(origin)
+    {
+        view.jump(track, origin.x);
+        bar_drag = Some((stamp, view, origin));
+    }
+    ui.data_mut(|data| {
+        if let Some(drag) = bar_drag {
+            data.insert_temp(bar_key, drag);
+        } else {
+            data.remove::<(Stamp, View, egui::Pos2)>(bar_key);
+        }
+    });
+    if let Some((_, initial, origin)) = bar_drag
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        view.span =
+            (initial.span * (f64::from(pos.y - origin.y) * 0.012).exp()).clamp(1. / 128., 1.);
+        let travel = (track.width() - view.thumb(track).width()).max(1.);
+        let pan = f64::from((pos.x - origin.x) / travel) * (1. - view.span);
+        view.start =
+            (initial.start + (initial.span - view.span) * 0.5 + pan).clamp(0., 1. - view.span);
+    } else if over_bar
+        && response.clicked_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        if waveform_double_click(ui, bar_key, stamp, pos) {
+            view = View::default();
+        } else {
+            view.jump(track, pos.x);
+        }
+    } else if response.dragged_by(PointerButton::Middle) {
         let key = id.with("pan");
         if response.drag_started_by(PointerButton::Middle)
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
@@ -157,7 +229,6 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         view.zoom(
             (-f64::from(vertical) * 0.009).exp() / f64::from(zoom),
             pivot,
-            n,
         );
         let pan = scroll.x + if shift { scroll.y } else { 0.0 };
         view.start =
@@ -227,6 +298,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         .data(|data| data.get_temp::<Drag>(drag_id))
         .filter(|drag| drag.stamp == stamp);
     if response.drag_started_by(PointerButton::Primary)
+        && bar_drag.is_none()
         && let Some(origin) = ui.input(|input| input.pointer.press_origin())
         && let Some(marker) = marker_at(origin)
     {
@@ -274,7 +346,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         drag = None;
     }
     let mut reset_view = false;
-    if let Some(pos) = response.interact_pointer_pos() {
+    if !over_bar && let Some(pos) = response.interact_pointer_pos() {
         if response.secondary_clicked() {
             edit = closest_cut(pos.x)
                 .map(|index| Change::Cut { index, frame: None })
@@ -372,7 +444,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             )
         } else {
             (
-                rect.bottom() - 3.0,
+                rect.bottom() - if view.span < 0.999 { 11.0 } else { 3.0 },
                 if i == 2 {
                     Align2::LEFT_BOTTOM
                 } else {
@@ -422,12 +494,21 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         );
     }
 
+    if view.span < 0.999 && rect.width() > 40. {
+        let ink = if over_bar || bar_drag.is_some() {
+            AMBER
+        } else {
+            MUTED
+        };
+        painter.rect_filled(track, 2., WELL);
+        painter.rect_filled(view.thumb(track), 2., ink);
+    }
     ui.horizontal_wrapped(|ui| {
         if ui.button("Zoom in").clicked() {
-            view.zoom(0.5, 0.5, n);
+            view.zoom(0.5, 0.5);
         }
         if ui.button("Zoom out").clicked() {
-            view.zoom(2.0, 0.5, n);
+            view.zoom(2.0, 0.5);
         }
         if ui.button("Fit").clicked() || reset_view {
             view = View::default();
