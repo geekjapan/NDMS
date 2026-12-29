@@ -123,8 +123,7 @@ impl Desktop {
             return;
         }
         let mut state = MenuKey::load(ctx);
-        let shortcut =
-            ctx.input_mut(|input| self.settings.current.consume(input, Shortcut::OpenMenu));
+        let shortcut = self.settings.current.consume_menu_key(ctx);
         if (shortcut || matches!(state.alt, AltTap::Released)) && !Popup::is_any_open(ctx) {
             state.previous_focus = ctx.memory(|memory| memory.focused());
             state.keyboard = true;

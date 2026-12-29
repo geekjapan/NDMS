@@ -5705,7 +5705,12 @@ impl Desktop {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn command_shortcuts(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        cancel: &mut Option<bool>,
+    ) {
         if self.bounce_key_down {
             ctx.input_mut(|input| {
                 self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
@@ -5832,7 +5837,7 @@ impl Desktop {
                 && (detail_focus || self.arrangement_visible() || self.view == View::Session)
             {
                 self.retain_clip_focus_on_escape(ctx);
-                shortcuts.route_cancel(ctx);
+                *cancel = shortcuts.take_cancel(ctx);
             }
             if self.view == View::Session
                 && !self.clip_maximized
@@ -5897,7 +5902,7 @@ impl Desktop {
             && text_active.is_none()
             && !self.studio.editing_selection()
             && !ctx.input(|i| i.pointer.any_down())
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && cancel.unwrap_or_else(|| ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             && let Some(ws) = &mut self.workspace
             && let Some(track) = ws.selected_track()
         {
@@ -6519,6 +6524,7 @@ impl eframe::App for Desktop {
         }
         self.observe_app_menu_input(_ctx, input);
         // egui handles focus keys before drawing widgets, so filter before that pass.
+        settings::keys::name_shifted_keys(&mut input.events);
         self.ime_input = filter_ime_events(&mut input.events, input.focused, &mut self.ime_active);
     }
 

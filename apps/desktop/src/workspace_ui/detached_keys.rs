@@ -3,7 +3,7 @@
 use eframe::egui::{self, Context, Event, Id};
 
 use crate::record::RecordingAction;
-use crate::settings::{Preferences, Shortcut};
+use crate::settings::{Preferences, Shortcut, keys};
 use crate::{Action, WINDOW_SHORTCUTS, arrangement, focused_text, playback::TypingInput};
 
 pub(super) fn transport(
@@ -15,9 +15,13 @@ pub(super) fn transport(
     let Some(prefs) = prefs.filter(|_| accepts_shortcuts(ctx)) else {
         return;
     };
-    if piano_roll {
-        prefs.route_cancel(ctx);
-    }
+    prefs.restore_rebound_clipboard_keys(ctx);
+    let cancel = piano_roll.then(|| prefs.take_cancel(ctx)).flatten();
+    keys::without_moving_focus(ctx, || main_window(ctx, prefs, piano_roll, actions));
+    Preferences::finish_cancel(ctx, cancel);
+}
+
+fn main_window(ctx: &Context, prefs: &Preferences, piano_roll: bool, actions: &mut Vec<Action>) {
     ctx.input_mut(|input| {
         if prefs.consume(input, Shortcut::Play) {
             actions.push(Action::PlayStop);
@@ -132,6 +136,7 @@ pub(super) fn ime_for_frame(ctx: &Context) -> bool {
     // Immediate viewport inputs bypass eframe's root raw-input hook.
     let blocked = ctx.input_mut(|input| {
         let focused = input.focused && !input.events.contains(&Event::WindowFocused(false));
+        keys::name_shifted_keys(&mut input.events);
         crate::filter_ime_events(&mut input.events, focused, &mut composing)
     });
     ctx.data_mut(|data| data.insert_temp(id, (composing, blocked)));

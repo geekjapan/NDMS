@@ -26,6 +26,7 @@ pub(super) mod app_menu;
 mod automation_override_tests;
 #[cfg(test)]
 mod clip_maximized_tests;
+mod command_keys;
 pub(crate) mod detached_keys;
 mod detail;
 pub(crate) mod dock;

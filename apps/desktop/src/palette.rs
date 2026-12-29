@@ -14,6 +14,7 @@ use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
+use crate::settings::keys::{is_chord, is_pressed, take_presses};
 use crate::{Action, Desktop, View, Workspace, theme};
 
 pub(crate) mod commands;
@@ -499,27 +500,20 @@ fn input_focused(input: &egui::InputState) -> bool {
 type PaletteKeys = [Option<egui::KeyboardShortcut>; 2];
 
 pub(crate) fn shortcut(ctx: &Context, keys: PaletteKeys) -> bool {
+    // A key that types something stays with a text field.
+    let typing = crate::focused_text(ctx).is_some();
     ctx.input_mut(|input| {
         if !input_focused(input) {
             return false;
         }
         let mut pressed = false;
-        input.events.retain(|event| {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && keys.iter().flatten().any(|binding| {
-                    *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
-                })
-            {
-                pressed |= !repeat;
-                return false;
-            }
-            true
+        take_presses(input, |key, modifiers, repeat| {
+            let ours = keys
+                .iter()
+                .flatten()
+                .any(|&key_| (!typing || is_chord(key_)) && is_pressed(key_, key, modifiers));
+            pressed |= ours && !repeat;
+            ours
         });
         pressed
     })
