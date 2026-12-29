@@ -1261,6 +1261,12 @@ impl Capture {
         )
     }
 
+    /// Block until the journal holds what has been captured. A stepped clock can outrun it.
+    #[cfg(test)]
+    pub(super) fn wait_for_journal(&self) {
+        assert!(self.rolling_waiting() || self.recorder.flush());
+    }
+
     /// Block until the writer has placed a rolling take that the callback has started.
     #[cfg(test)]
     pub(super) fn wait_for_placement(&self) {
@@ -1681,7 +1687,6 @@ impl Capture {
                 }
             }
             SessionEventKind::Tempo(tempo) => {
-                self.tempo.scene = true;
                 let frame = tempo.frame.wrapping_add(offset);
                 if (!exclusive || frame >= self.span.start)
                     && self.stop.is_none_or(|(stop, _)| frame < stop)

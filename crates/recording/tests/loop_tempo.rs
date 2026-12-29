@@ -12,8 +12,8 @@ mod journal;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_recording::{
-    AudioRoute, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo, Recorder, Recording,
-    RecordingConfig, Source, open_with_manual_tempo,
+    AudioRoute, LoopClock, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo, Recorder,
+    Recording, RecordingConfig, RecordingSpan, Source, open_with_manual_tempo,
 };
 use ndms_session::{Command, ProjectSession};
 use ndms_transport::TempoMap;
@@ -467,5 +467,217 @@ fn a_controller_writes_each_lap_up_to_its_moved_end() {
         assert!((at(6.4) - value(32)).abs() < 1e-6, "{run}");
         assert!((at(6.5) - value(96)).abs() < 1e-6, "{run}");
         assert!((at(7.8) - value(64)).abs() < 1e-6, "{run}");
+    }
+}
+
+/// Two clocks for the same laps: `LoopClock`, and a playhead that moves one frame at a time.
+#[test]
+fn the_laps_match_a_playhead_that_steps_every_frame() {
+    // Every tempo puts whole frames in a beat.
+    const TEMPOS: [f64; 6] = [60., 75., 100., 150., 240., 300.];
+    let (rate, beats, begin) = (1_000, [2., 4.], 1_200);
+    let opening = TempoMap::constant(120.).unwrap();
+    let frame_of = |beat: f64, bpm: f64| beat * 60. * f64::from(rate) / bpm;
+    let beat_of = |sample: f64, bpm: f64| sample * bpm / 60. / f64::from(rate);
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = |sides: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % sides
+    };
+    let (mut on_a_wrap, mut twice, mut forced, mut back) = (0, 0, 0, 0);
+    for _ in 0..40 {
+        let span = RecordingSpan {
+            start: begin,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: Some(1_000),
+            project_loop: Some(ProjectLoop {
+                start_frame: 1_000,
+                audio_first_frame: begin,
+            }),
+        };
+        let mut clock = LoopClock::over_project_loop(span, rate).unwrap();
+        let (mut sample, mut bpm, mut lap) = (begin as f64, 120., 0);
+        // The beat, tempo and lap of every frame, and each place where the playhead went back.
+        let (mut played, mut jumps) = (Vec::new(), Vec::new());
+        for frame in begin..begin + 12_000 {
+            let reached = beat_of(sample, bpm);
+            let mut opened = None;
+            if sample > frame_of(beats[1], bpm) - 0.5 {
+                (sample, lap, opened) = (frame_of(beats[0], bpm), lap + 1, Some(reached));
+            }
+            let wrapped = opened.is_some();
+            let edits = if random(700) == 0 || (wrapped && random(3) == 0) {
+                1 + random(2)
+            } else {
+                0
+            };
+            on_a_wrap += u64::from(wrapped && edits > 0);
+            twice += u64::from(edits > 1);
+            for _ in 0..edits {
+                let next = TEMPOS[random(6) as usize];
+                let map = TempoMap::constant(next).unwrap();
+                let held = random(4) == 0;
+                let (beat, region) = if held {
+                    let beat = beat_of(sample.round(), bpm);
+                    sample = frame_of(beat, next);
+                    (beat, LoopRegion::at_beat(&map, beats, rate, beat, beat))
+                } else {
+                    sample = sample.round();
+                    if !wrapped {
+                        opened = opened.map(|left: f64| left * next / bpm);
+                    }
+                    let kept = beat_of(sample, next);
+                    if sample >= frame_of(beats[1], next) {
+                        sample = frame_of(beats[0], next);
+                        if opened.is_none() {
+                            (lap, opened, forced) = (lap + 1, Some(kept), forced + 1);
+                        }
+                    }
+                    LoopRegion::keep_time(&map, beats, rate, clock.position(frame))
+                };
+                bpm = next;
+                let change = ProjectTempo {
+                    frame,
+                    beat,
+                    bpm,
+                    previous: None,
+                    held,
+                    region: Some(region),
+                };
+                clock.edit(&change).unwrap();
+            }
+            let landed = beat_of(sample.round(), bpm);
+            if let Some(left) = opened {
+                jumps.push((frame, left, landed));
+            } else if edits > 0 && landed < reached - 0.0025 - 1e-9 {
+                back += 1;
+                jumps.push((frame, reached, landed));
+            }
+            played.push((frame, sample.round() as u64, landed, bpm, lap, opened));
+            sample += 1.;
+        }
+        // A kept beat can fall between two frames, which are longest at the fastest tempo.
+        let slack = 0.5 * beat_of(1., 300.) + 1e-9;
+        for (frame, position, beat, bpm, lap, opened) in played {
+            assert_eq!(clock.position(frame), position, "frame {frame}");
+            assert_eq!(clock.lap_at(frame), lap, "frame {frame}");
+            assert_eq!(clock.bpm(&opening, frame), bpm, "frame {frame}");
+            assert!((clock.beat(&opening, frame) - beat).abs() < 1e-9);
+            let reached = clock.reached(&opening, frame);
+            assert!((reached - opened.unwrap_or(beat)).abs() <= slack, "{frame}");
+            let part = clock.unrolled(frame).unwrap();
+            assert_eq!((part.index as u64, part.frame), (lap, frame + lap));
+            assert!((clock.unrolled_beat(&opening, part.frame) - beat).abs() < 1e-9);
+        }
+        for frames in [begin + 1..begin + 12_000, begin + 3_000..begin + 7_500] {
+            let expected = jumps.iter().filter(|jump| frames.contains(&jump.0));
+            // Rounding a kept beat to its frame is no return.
+            let mut actual = clock.jumps(&opening, frames.clone());
+            actual.retain(|jump| jump.1 - jump.2 > slack);
+            assert_eq!(
+                actual.iter().map(|jump| jump.0).collect::<Vec<_>>(),
+                expected.clone().map(|jump| jump.0).collect::<Vec<_>>()
+            );
+            for (a, b) in actual.iter().zip(expected) {
+                assert!(
+                    (a.1 - b.1).abs() <= slack && (a.2 - b.2).abs() < 1e-9,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+    assert!(on_a_wrap > 20 && twice > 20 && forced > 20 && back > 20);
+}
+
+#[test]
+fn a_lap_that_an_edit_cuts_ends_where_it_was_heard() {
+    // The playhead has played up to beat 6 when 300 BPM takes it from beat 15 to beat 4.
+    let change = edit(EDIT, EDIT, 300., 120.);
+    for recording in take(
+        config(START, false, MidiMode::Overdub),
+        &[change],
+        &notes(&[(60, 120_000, 130_000)]),
+        EDIT + 4_800,
+        |_| {},
+    ) {
+        let document = place(&recording, 300.);
+        let clip = &document.manifest()["tracks"][1]["midiClips"][0];
+        let end = number(&clip["startBeat"]) + number(&clip["lengthBeats"]);
+        assert!((end - 6.).abs() < 1e-9, "{clip}");
+    }
+}
+
+#[test]
+fn an_earlier_take_lands_at_the_tempo_of_a_later_edit() {
+    let change = edit(START + LAP + 24_000, START + 24_000, 150., 120.);
+    for mut recording in take(
+        config(START, true, MidiMode::Overdub),
+        &[change],
+        &[],
+        START + 2 * LAP,
+        |_| {},
+    ) {
+        recording.select_take(0).unwrap();
+        let document = place(&recording, 150.);
+        let track = &document.manifest()["tracks"][0];
+        for take in track["takes"].as_array().unwrap() {
+            assert_eq!(number(&take["originBeat"]), 4.);
+        }
+        let clips = track["audioClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(number(&clips[0]["startBeat"]), 4.);
+        assert_eq!(clips[0]["lengthFrames"], LAP);
+    }
+}
+
+#[test]
+fn a_controller_lane_takes_each_lap_up_to_its_moved_end() {
+    let wheel = |frame, value| {
+        let kind = MidiEventKind::ControlChange {
+            controller: 1,
+            value,
+        };
+        (frame, kind)
+    };
+    // Beats 5 and 7.75 of lap 0, then beat 6.5 of lap 1, which the take ends half a beat later.
+    let events = [wheel(120_000, 32), wheel(148_800, 64), wheel(201_600, 96)];
+    let change = edit(EDIT, EDIT, 150., 120.);
+    let document = project(json!([]), fixed()).document().clone();
+    let mut manifest = document.manifest().clone();
+    manifest["transport"]["bpm"] = json!(150);
+    manifest["tracks"][1]["automation"] = json!([{"target": 7, "paramIndex": 1, "points": [
+        {"beat": 0, "value": 0.1}, {"beat": 9, "value": 0.1}, {"beat": 9, "value": 0.2}
+    ]}]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    for recording in take(
+        config(START, false, MidiMode::Overdub),
+        &[change],
+        &events,
+        211_200,
+        |_| {},
+    ) {
+        let placed = recording.prepare_for_adoption(&session, session.stamp());
+        let document = placed.unwrap().0;
+        let lane = &document.manifest()["tracks"][1]["automation"][0];
+        let points = lane["points"].as_array().unwrap();
+        let value = |step: u8| f64::from(step) / 127.;
+        // Lap 1 goes on from the last value of lap 0, and leaves what it did not reach.
+        for (beat, expected) in [
+            (3.9, 0.1),
+            (4.1, value(64)),
+            (6.4, value(64)),
+            (6.6, value(96)),
+            (6.9, value(96)),
+            (7.76, value(64)),
+            (7.9, value(64)),
+            (9.5, 0.2),
+        ] {
+            let next = points.partition_point(|point| number(&point["beat"]) <= beat);
+            let actual = number(&points[next - 1]["value"]);
+            assert!((actual - expected).abs() < 1e-6, "beat {beat}: {lane}");
+        }
     }
 }

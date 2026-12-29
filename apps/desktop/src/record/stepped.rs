@@ -44,7 +44,13 @@ impl SteppedClock {
     pub(crate) fn step(&mut self, app: &mut Desktop) {
         self.output.step();
         let position = app.playback.test_clock_position();
-        self.input += position.checked_sub(self.position).unwrap_or(BLOCK);
+        let moved = position.checked_sub(self.position).unwrap_or(BLOCK);
+        // A tempo held over the lane moves the playhead of a take, and no input with it.
+        self.input += if app.recording.capturing() {
+            moved.min(BLOCK)
+        } else {
+            moved
+        };
         self.position = position;
         capture::set_input_frame(Some(self.input));
     }
