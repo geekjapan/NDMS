@@ -447,7 +447,12 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
         control.play();
         let mut output = vec![[-1.0; 2]; quantum as usize * 4];
         for block in output.chunks_mut(quantum as usize) {
-            endpoint.process(block);
+            if quantum == 129 {
+                // The device conversion path splits 129 frames into 128 and 1.
+                endpoint.process_interleaved(block.as_flattened_mut(), 2);
+            } else {
+                endpoint.process(block);
+            }
             std::thread::sleep(Duration::from_millis(24));
         }
         let start = 64 * 2 + 13;
