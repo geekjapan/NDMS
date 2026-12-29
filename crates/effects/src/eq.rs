@@ -46,7 +46,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    validate_annotations(state)?;
     if spec.sample_rate < 100.0 {
         return Err(EffectError::Invalid(
             "EQ sample rate must be at least 100 Hz".into(),
@@ -144,10 +143,6 @@ fn supports_parameter(index: usize, linear: bool) -> bool {
     } else {
         index < PARAMS && index != PHASE && index != QUALITY
     }
-}
-
-pub(crate) fn validate_annotations(state: &DeviceState<'_>) -> Result<(), EffectError> {
-    EqAnnotations::parse(state.bytes).map(|_| ())
 }
 
 enum Phase {
@@ -541,7 +536,7 @@ impl Processor for Eq {
             " | output {:+.1} dB{auto_gain} | analyzer {analyzer}",
             p[OUTPUT]
         );
-        let annotations = EqAnnotations::parse(self.annotations.as_deref()).ok()?;
+        let annotations = EqAnnotations::readable(self.annotations.as_deref());
         for (band, (label, note)) in annotations.iter().enumerate() {
             if !label.is_empty() || !note.is_empty() {
                 let _ = write!(text, " | B{}", band + 1);

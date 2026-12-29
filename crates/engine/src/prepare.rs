@@ -764,7 +764,12 @@ fn legacy_print_timing(track: &Value, sample_rate: f64) -> SourceTiming {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|device| device["state"].is_null())
+        .filter(|device| {
+            device["state"].is_null()
+                || device["builtinKind"].as_u64().is_some_and(|kind| {
+                    u32::try_from(kind).is_ok_and(|kind| !ndms_effects::builtin_reads_state(kind))
+                })
+        })
         .filter_map(|device| ndms_effects::Effect::prepare(device, sample_rate, MIX_FRAMES).ok())
         .map(|effect| effect.latency_frames())
         .fold(0, usize::saturating_add);

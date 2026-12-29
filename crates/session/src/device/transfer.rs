@@ -678,7 +678,6 @@ fn arp_cc_transfer_slot(track: &Value, slot: usize) -> Option<usize> {
 fn arp_cc_transfer_address(track: &Value, slot: usize) -> Option<(usize, usize)> {
     let arp = &track["midiEffects"][slot];
     if code(arp, DeviceKind::Midi).ok()? != MidiEffectKind::Arpeggiator as i32
-        || !arp["state"].is_null()
         || !arp["ccDestChain"].is_null()
         || !arp["ccDestSlot"].is_null()
     {
@@ -688,7 +687,7 @@ fn arp_cc_transfer_address(track: &Value, slot: usize) -> Option<(usize, usize)>
     let parameter = usize::try_from(arp["ccDestParam"].as_u64()?).ok()?;
     let target = &track["devices"][target_slot];
     let kind = u32::try_from(code(target, DeviceKind::Audio).ok()?).ok()?;
-    (target["state"].is_null()
+    ((target["state"].is_null() || !ndms_effects::builtin_reads_state(kind))
         && ndms_effects::builtin_is_supported(kind)
         && ndms_effects::builtin_parameters(kind).is_some_and(|params| parameter < params.len()))
     .then_some((target_slot, parameter))

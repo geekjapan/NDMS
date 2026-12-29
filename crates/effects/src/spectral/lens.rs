@@ -110,7 +110,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let mut lens = Lens {
         params: DEFAULTS,
         rate: spec.sample_rate,

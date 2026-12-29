@@ -108,7 +108,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     if spec.sample_rate > 384_000.0 {
         return Err(EffectError::Unsupported(
             "Fusion sample rate above 384 kHz".into(),

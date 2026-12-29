@@ -48,10 +48,9 @@ pub(crate) fn prepare_chain(
             .ok()
             .and_then(|kind| MidiEffectKind::ALL.get(kind).copied())
             .ok_or(RackError::Unsupported("MIDI rack leaf device kind"))?;
-        if !child.plugin_id.is_empty()
-            || child.payload.bytes().is_none_or(|bytes| !bytes.is_empty())
-        {
-            return Err(RackError::Unsupported("MIDI rack leaf binary state"));
+        // Bytes here are left alone. No MIDI effect in a rack reads any (MidiDevice.h:72-73).
+        if !child.plugin_id.is_empty() || child.payload.rack().is_some() {
+            return Err(RackError::Unsupported("MIDI rack leaf plug-in or rack"));
         }
         if child.params.len() > kind.param_count()
             || child.params.iter().any(|value| !value.is_finite())

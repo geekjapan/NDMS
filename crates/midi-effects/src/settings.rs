@@ -306,9 +306,6 @@ impl Settings {
         {
             return Err(MidiEffectError::Field("category/kind/slug"));
         }
-        if value.get("state").is_some_and(|v| !v.is_null()) {
-            return Err(MidiEffectError::Unsupported("MIDI effect state blob"));
-        }
         integer(value, "ccDestDevice", -2)?;
         integer(value, "ccDestParam", -1)?;
         let mut settings = Self::new(kind, value.clone());

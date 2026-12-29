@@ -34,7 +34,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let mut params = state.parameters(DEFAULTS)?;
     for (index, value) in params.iter_mut().enumerate() {
         *value = clamp_param(index, *value);

@@ -462,8 +462,7 @@ fn read_node(
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
     if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=18))
-        || (kind == DeviceKind::Audio
-            && (builtin == 15 || !device["state"].is_null() && !effect::has_state(kind, builtin)))
+        || (kind == DeviceKind::Audio && builtin == 15)
     {
         return Err(UNSUPPORTED);
     }
@@ -636,9 +635,8 @@ pub(super) fn apply_master(
         }
     }
     row["params"] = json!(values);
-    let state = effect::stored(builtin, &patch.effect_state);
-    if !state.is_empty() {
-        row["state"] = json!(edit.stage_tracked_state(state)?);
+    if effect::is_kept(patch.kind, builtin) && !patch.effect_state.is_empty() {
+        row["state"] = json!(edit.stage_tracked_state(&patch.effect_state)?);
     }
     row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
     Ok(())
@@ -774,7 +772,8 @@ pub(super) fn apply(
                 set_parameter(edit, pos, index, f64::from(*value))?;
             }
         }
-        if effect::has_state(kind, builtin) {
+        // A preset without band text clears it.
+        if effect::is_kept(kind, builtin) {
             effect::apply(edit, pos, &patch.effect_state)?;
         }
     }

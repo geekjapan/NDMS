@@ -1641,6 +1641,8 @@ fn prepare_insert(
         ));
     }
     let bytes = match device.get("state") {
+        // Not opened at all, so a missing file does not matter either.
+        _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
         Some(_) => {
