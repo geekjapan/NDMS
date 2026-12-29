@@ -139,3 +139,64 @@ fn pre_cancelled_plans_stop_before_resolving_sources() {
         assert!(matches!(plan.render(&cancelled), Err(error) if error == "Audition cancelled."));
     }
 }
+
+#[test]
+fn effects_switch_between_a_kit_pad_and_an_approved_file_with_the_same_name() {
+    use super::super::{BrowserState, kit_samples::Sound};
+    use std::path::Path;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let key = Path::new("Nota Kits/Volta/Kick.wav");
+    let file = root.join(key);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    Audio {
+        sample_rate: SAMPLE_RATE,
+        frames: vec![[0.1; 2]; 4_800],
+    }
+    .write_wav(&file)
+    .unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let ctx = Context::default();
+    let mut browser = BrowserState::default();
+    browser.preferences.roots.push(root);
+    browser.preferences.preset_preview.demo = Demo::Sample;
+    let play = |browser: &mut BrowserState, path: &Path| {
+        browser.select_sample(Some(path.to_owned()));
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut rows = rows::Rows::new(None);
+                let id = ui.id();
+                rows.selection = Some(id);
+                rows.items.push((
+                    id,
+                    rows::Item::Builtin("Utility".into(), DeviceKind::Audio, 4),
+                ));
+                browser.select_preview_row(ui, rows, 1, false);
+            });
+        });
+        browser.preset_preview.current.clone().unwrap().unwrap()
+    };
+    let render = |plan: Plan| plan.render(&AtomicBool::new(false)).unwrap().frames;
+    let external = play(&mut browser, &file);
+    assert_eq!(external.sample.as_ref().unwrap().name(), "Kick.wav");
+    let expected = render(external);
+    let pad = play(&mut browser, key);
+    assert_eq!(pad.sample.as_ref().unwrap().name(), "Volta · Kick.wav");
+    let audio = Sound::find(key).unwrap().render().0;
+    let patch = DeviceKind::Audio.builtin_parameter_defaults(4).unwrap();
+    let utility = PresetPatch::from_values(DeviceKind::Audio, 4, &patch).unwrap();
+    let actual = render(pad);
+    assert!(actual != expected);
+    assert!(
+        actual
+            == render_audio_effect(utility, audio, &AtomicBool::new(false))
+                .unwrap()
+                .frames
+    );
+    assert!(render(play(&mut browser, &file)) == expected);
+    browser.preferences.roots.clear();
+    let revoked = play(&mut browser, &file);
+    assert_eq!(revoked.demo, Demo::Pop);
+    assert!(revoked.sample.is_none());
+    assert_eq!(std::fs::read(file).unwrap(), original);
+}
