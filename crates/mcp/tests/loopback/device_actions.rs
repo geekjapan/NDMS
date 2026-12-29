@@ -11,9 +11,9 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
         .with_manifest(json!({
             "formatVersion":39,
             "tracks":[{"type":1,"instrument":{"kind":0},
-                "devices":[{"builtinKind":3},{"builtinKind":3,"bypassed":true},{"builtinKind":5}],
+                "devices":[{"builtinKind":3},{"builtinKind":3,"bypassed":true},{"builtinKind":5},{"builtinKind":4}],
                 "midiEffects":[{"kind":0},{"kind":1}]}],
-            "master":{"devices":[{"builtinKind":2}]}
+            "master":{"devices":[{"builtinKind":2},{"builtinKind":4}]}
         }))
         .unwrap();
     let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
@@ -73,6 +73,11 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
             let current = recent(&overview);
             let numbered = result(&client.tool("describe_device", json!({"device":audio}), None));
             assert_eq!(numbered["numberedActions"][0]["id"], 0);
+            let utility = result(&client.tool("describe_device", json!({"device":{
+                "track": track, "chain":"audio", "index":3
+            }}), None));
+            assert_eq!(utility["numberedActions"][0]["id"], 0);
+            assert_eq!(utility["numberedActions"][1]["id"], 1);
             let named = result(&client.tool("describe_device", json!({"device":midi}), None));
             assert_eq!(named["profile"]["actions"][0]["name"], "restart");
             for invalid in [
@@ -83,6 +88,7 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                 json!({"device":audio,"id":0,"intArg":2147483648_i64}),
                 json!({"device":audio,"id":1024}),
                 json!({"device":audio,"action":"restart"}),
+                json!({"device":{"track":0,"chain":"audio","index":1},"id":0}),
                 json!({"device":midi,"id":0}),
                 json!({"device":{"track":track,"chain":"midi","index":1},"action":"restart"}),
                 json!({"device":{"track":track,"chain":"audio","index":1},"id":0}),
@@ -164,6 +170,147 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
     assert_eq!(session.stamp(), stamp);
     server.set_device_actions_generation(None);
     assert!(find().is_none());
+}
+
+#[test]
+fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
+    let audio = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 96_000],
+        }),
+        2,
+    )
+    .unwrap();
+    let sample = audio.path().to_str().unwrap().to_owned();
+    let document = ProjectDocument::new()
+        .with_prepared_audio_asset(audio)
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":0, "audioClips":[{"sample":sample,"startBeat":0,"lengthFrames":96_000}],
+        "devices":[{"builtinKind":4,"params":[3,0,100,0,120,0,0,0,0,0,0,0,1,-6.0206,1,0,-1,0]}]
+    }]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let original = session.document().manifest().clone();
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let before = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    server.set_device_actions_generation(Some(before.generation));
+    let client = Client(server.local_addr());
+    let mut requests = 0;
+    thread::scope(|scope| {
+        let runner = scope.spawn(move || {
+            let overview = client.tool("get_overview", json!({}), None);
+            let current = recent(&overview);
+            let device = json!({"track":track,"chain":"audio"});
+            let run = |id, stamp| {
+                client.tool(
+                    "run_device_action",
+                    json!({"device":device, "id":id}),
+                    Some(stamp),
+                )
+            };
+            let denied = run(0, current);
+            assert_eq!(denied["result"]["isError"], true);
+            assert_eq!(recent(&denied), current);
+            let matched = run(0, current);
+            let state = result(&matched);
+            assert_eq!(state["identity"]["kind"], 4);
+            assert!(
+                state["summary"].as_str().unwrap().contains("gain +6.0 dB"),
+                "{state}"
+            );
+            assert_eq!(recent(&matched)["revision"], before.revision + 1);
+            let stale = run(0, current);
+            assert_eq!(stale["result"]["isError"], true);
+            let reset = run(1, recent(&matched));
+            result(&reset);
+            assert_eq!(recent(&reset), recent(&matched));
+            let raw = result(&client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            ));
+            assert!((raw["parameters"][0]["value"].as_f64().unwrap() - 6.0206).abs() < 0.001);
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !runner.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::DeviceAction(action) = request.action() else {
+                        unreachable!()
+                    };
+                    let DeviceActionTarget::Audio {
+                        track: Some(0),
+                        slot: 0,
+                        kind: 4,
+                        action,
+                    } = action.target(session).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let command = BuiltinDeviceAction::Audio {
+                        effect: EffectId {
+                            node: NodeId::Track(0),
+                            slot: Some(0),
+                        },
+                        kind: 4,
+                        action,
+                    };
+                    let receipt = match renderer.run_builtin_device_action(command) {
+                        BuiltinDeviceOutcome::UtilityGain(gain) => {
+                            assert_eq!(gain.is_some(), requests == 1);
+                            DeviceActionReadback::UtilityGain { live: true, gain }
+                        }
+                        BuiltinDeviceOutcome::Applied if action.id == 1 => {
+                            DeviceActionReadback::State { live: true }
+                        }
+                        result => panic!("Unexpected receipt {result:?}"),
+                    };
+                    request.finish_device_action(session, Ok(receipt));
+                    requests += 1;
+                    if requests == 1 {
+                        renderer.process(&mut vec![[0.0; 2]; 48_000]);
+                    } else if requests == 2 {
+                        renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+                        let mut output = vec![[0.0; 2]; 48_000];
+                        let mut tap = vec![[0.0; 2]; output.len()];
+                        renderer
+                            .process_track_tap(&mut output, 0, &mut tap)
+                            .unwrap();
+                        assert!((tap[24_000][0] - 0.5).abs() < 0.001);
+                        assert!(
+                            (output[24_000][0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs()
+                                < 0.001,
+                            "{:?}",
+                            output[24_000]
+                        );
+                    }
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        runner.join().unwrap();
+    });
+    assert_eq!(requests, 3);
+    let changed = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &changed);
+    assert!(!ndms_session::DeviceKind::accepts_processor_command(
+        4, 0, 0, 0.0
+    ));
+    assert!(ndms_session::DeviceKind::accepts_processor_command(
+        4, 1, 0, 0.0
+    ));
 }
 
 #[test]
