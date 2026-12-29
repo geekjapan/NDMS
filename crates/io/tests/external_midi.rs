@@ -228,3 +228,34 @@ fn external_midi_full_mpe_zone_shares_the_oldest_member_without_resetting_it() {
         assert_eq!(words[5 + 16 + i], 0x2080_0000 | data);
     }
 }
+
+#[test]
+fn every_track_reaches_a_shared_external_port() {
+    // As in Nota, a port takes every External MIDI track (EngineRouting.cpp:910-919).
+    let tracks: Vec<_> = (0..40)
+        .map(|index| {
+            json!({"type":1,"instrument":{"kind":19},"midiClips":[{"startBeat":0,"lengthBeats":4,
+                "notes":[{"pitch":40 + index,"start":0,"length":2,"velocity":1.0}]}]})
+        })
+        .collect();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
+        .unwrap();
+    let cable = Arc::new(Cable::default());
+    let device = cable.clone();
+    let mut sink = ExternalMidiSink::with_port(move || Some(Virtual(device.clone()))).unwrap();
+    let mut graph = Renderer::prepare(&doc, 48_000).unwrap();
+    sink.attach(&mut graph, Arc::default(), (0..40).map(|track| (track, 1)));
+    assert!(sink.attached(39));
+    sink.set_playing(true);
+    graph.process(&mut [[0.; 2]; 128]);
+    let pressed = || {
+        let words = cable.words.lock().unwrap();
+        let on = words.iter().filter(|&&word| (word >> 20) & 15 == 9);
+        let mut pitches: Vec<_> = on.map(|&word| (word >> 8) & 127).collect();
+        pitches.sort_unstable();
+        pitches
+    };
+    until(|| pressed().len() >= 40);
+    assert_eq!(pressed(), (40..80).collect::<Vec<_>>());
+}
