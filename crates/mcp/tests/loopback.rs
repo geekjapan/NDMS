@@ -1174,7 +1174,7 @@ fn rack_address_changes_only_the_selected_child_and_undoes() {
 }
 
 #[test]
-fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
+fn clip_trim_is_one_revision_and_out_of_range_numbers_are_clamped() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     session
         .apply(
@@ -1200,16 +1200,33 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
             ]}),
             None,
         ));
-        let trim = |length| json!({"trackId":track,"clipIndex":0,"newStartBeat":3,"newLengthBeats":length});
+        let trim = |length: Value| json!({"trackId":track,"clipIndex":0,"newStartBeat":3,"newLengthBeats":length});
         let read = || {
             result(&client.tool("get_overview", json!({}), None))["tracks"][0]["clips"][0].clone()
         };
+        // Math.Max(0, start) and Math.Max(0.25, length), MidiTools.cs:63.
+        result(&client.tool(
+            "add_midi_clip",
+            json!({"trackId":track,"startBeat":10,"lengthBeats":4}),
+            None,
+        ));
+        result(&client.tool(
+            "trim_clip",
+            json!({"trackId":track,"clipIndex":1,"newStartBeat":-2,"newLengthBeats":-1}),
+            None,
+        ));
+        let clamped =
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["clips"][1].clone();
+        assert_eq!(clamped["startBeat"].as_f64(), Some(0.));
+        assert_eq!(clamped["lengthBeats"].as_f64(), Some(0.25));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
-            client.tool("trim_clip", trim(-1), None)["result"]["isError"],
+            client.tool("trim_clip", trim(json!("long")), None)["result"]["isError"],
             true
         );
         assert_eq!(read()["startBeat"], 1.0);
-        result(&client.tool("trim_clip", trim(2), None));
+        result(&client.tool("trim_clip", trim(json!(2)), None));
         assert_eq!(read()["startBeat"], 3.0);
         assert_eq!(read()["lengthBeats"], 2.0);
         let notes = result(&client.tool(
@@ -1236,6 +1253,45 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(read()["startBeat"], 1.0);
         assert_eq!(read()["lengthBeats"], 4.0);
+    });
+}
+
+#[test]
+fn f2213_new_clips_and_slot_copies_start_at_beat_zero_or_later() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[{
+                "type":1,"instrument":{"kind":6},"sessionSlots":[
+                    {"scene":0,"name":"Slot","lengthBeats":2,"notes":[
+                        {"pitch":60,"start":0,"length":1,"velocity":0.5}
+                    ]}
+                ]
+            }]}))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        // MidiTools.cs:35 and SessionTools.cs:370.
+        let index = client.tool(
+            "add_midi_clip",
+            json!({"trackId":track,"startBeat":-3,"lengthBeats":0}),
+            None,
+        );
+        assert_eq!(result(&index), 0);
+        let index = client.tool(
+            "session_slot_to_arrangement",
+            json!({"trackId":track,"scene":0,"startBeat":-1}),
+            None,
+        );
+        assert_eq!(result(&index), 1);
+        let clips = result(&client.tool("get_overview", json!({}), None))["tracks"][0]["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|clip| (clip["startBeat"].as_f64(), clip["lengthBeats"].as_f64()))
+            .collect::<Vec<_>>();
+        assert_eq!(clips, [(Some(0.), Some(0.25)), (Some(0.), Some(2.))]);
     });
 }
 
@@ -3564,6 +3620,12 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
         );
         assert_eq!(result(&empty), json!([]));
         assert_eq!(recent(&empty), &stamp);
+        // An empty or reversed range has no content either (EngineRangeOps consolidateRange).
+        for (start, end) in [(7., 2.), (4., 4.), (-3., 0.)] {
+            let none = client.tool("consolidate_clips", args(start, end), Some(&stamp));
+            assert_eq!(result(&none), json!([]));
+            assert_eq!(recent(&none), &stamp);
+        }
         let missed = client.tool("consolidate_clips", args(12., 13.), Some(&stamp));
         assert_eq!(result(&missed), json!([]));
         assert_eq!(recent(&missed), &stamp);

@@ -215,3 +215,65 @@ fn f2213_a_move_the_snapshot_cannot_follow_still_applies_and_asks_for_a_new_run(
     assert_eq!(clips.as_array().unwrap().len(), 4);
     assert_eq!(clips[3]["name"], "A");
 }
+
+#[test]
+fn f2213_a_script_trims_audio_and_places_audio_slots_like_the_owner() {
+    let curve = json!([{"target":6,"points":[{"beat":0,"value":120},{"beat":8,"value":60}]}]);
+    for tempo in [json!([]), curve] {
+        let mut session = audio_song(tempo, true);
+        let before = session.document().manifest().clone();
+        let seen = run(
+            &mut session,
+            &format!(
+                "tool({{can: 'change', run() {{
+                    {READ}
+                    const trackId = nota.get_overview().tracks[0].id;
+                    nota.trim_clip({{trackId, clipIndex: 1, newStartBeat: 4.5, newLengthBeats: 1}});
+                    if (!nota.arrangement_clip_to_session({{trackId, clipIndex: 2, scene: 2}})) throw Error('slot');
+                    const placed = nota.session_slot_to_arrangement({{trackId, scene: 2, startBeat: -1}});
+                    nota.move_clip({{trackId, clipIndex: 0, newStartBeat: 30}});
+                    return [placed, read(trackId)];
+                }}}})"
+            ),
+        )
+        .unwrap()
+        .result;
+        assert_eq!(seen[0], 3);
+        let read = run(
+            &mut session,
+            &format!("tool({{run() {{ {READ} return read(nota.get_overview().tracks[0].id); }}}})"),
+        )
+        .unwrap()
+        .result;
+        assert_eq!(seen[1], read);
+        let clips = session.document().manifest()["tracks"][0]["audioClips"]
+            .as_array()
+            .unwrap();
+        let rows = clips
+            .iter()
+            .map(|clip| {
+                (
+                    clip["name"].as_str().unwrap(),
+                    clip["startBeat"].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [("B", 4.5), ("C", 20.), ("C", 0.), ("A", 30.)]);
+        assert_eq!(clips[1]["lengthFrames"], clips[2]["lengthFrames"]);
+        assert_ne!(clips[0]["sourceOffsetFrames"], json!(0));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn f2213_an_audio_trim_past_the_recording_leaves_the_project_untouched() {
+    let mut session = audio_song(json!([]), true);
+    let before = session.document().manifest().clone();
+    let source = "tool({can: 'change', run() {
+        const trackId = nota.get_overview().tracks[0].id;
+        nota.trim_clip({trackId, clipIndex: 0, newStartBeat: 0, newLengthBeats: 100});
+    }})";
+    assert!(run(&mut session, source).is_err());
+    assert_eq!(session.document().manifest(), &before);
+}

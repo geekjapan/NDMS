@@ -9,7 +9,7 @@ use ndms_session::{
 };
 use serde_json::{Value, json};
 
-use super::{clip_at, index, items, number, parse_notes, session_error, track_at};
+use super::{at_least, clip_at, index, items, number, parse_notes, session_error, track_at};
 
 const MAX_SCENES: usize = 4096;
 const MAX_SLOT_ROWS: usize = 16384;
@@ -581,7 +581,7 @@ pub(super) fn edit(
                         Command::SessionSlotToArrangement {
                             track,
                             scene,
-                            start_beat: number(&args["startBeat"], f64::NAN),
+                            start_beat: at_least(&args["startBeat"], 0.),
                         },
                         json!(clip_index),
                     )

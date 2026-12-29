@@ -522,20 +522,18 @@ fn same_beat_points_are_resolved_before_sampling_and_the_merge_stays_editable() 
 }
 
 #[test]
-fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
-    let muted = json!({"startBeat":3,"lengthBeats":1,"active":false,
+fn an_inactive_overlap_stays_silent_and_is_merged_away() {
+    let muted = json!({"name":"Muted","startBeat":3,"lengthBeats":1,"active":false,
         "notes":[{"pitch":60,"start":0.25,"length":0.25}],
         "controllers":[{"ctl":2,"beats":[0],"values":[1]}]
     });
     let mut session = fixture(json!([muted, performance()]));
-    let track = session.track_id(0).unwrap();
-    let id = session.clip_id(track, ClipKind::Midi, 0);
+    let before = session.document().manifest().clone();
     consolidate(&mut session, 2., 6.);
-    let [preserved, merged] = clips(&session) else {
-        panic!()
-    };
-    assert_eq!(*preserved, muted);
-    assert_eq!(session.clip_id(track, ClipKind::Midi, 0), id);
+    // Nota collects deactivated clips too, so the range holds one clip afterwards
+    // (ClipRangeOps.cpp:517-541 and 686-697).
+    let [merged] = clips(&session) else { panic!() };
+    assert_eq!(merged["active"], true);
     assert_eq!(merged["notes"].as_array().unwrap().len(), 1);
     assert!(
         merged["controllers"]
@@ -544,6 +542,23 @@ fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
             .iter()
             .all(|lane| lane["ctl"] != 2)
     );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    // Outside the range the deactivated clip keeps its own part and state.
+    let mut early = muted.clone();
+    early["startBeat"] = json!(1);
+    early["lengthBeats"] = json!(2);
+    let mut session = fixture(json!([early]));
+    consolidate(&mut session, 2., 6.);
+    let [left, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_eq!(left["startBeat"].as_f64(), Some(1.));
+    assert_eq!(left["lengthBeats"].as_f64(), Some(1.));
+    assert_eq!(left["active"], false);
+    assert_eq!(merged["name"], "Muted");
+    assert_eq!(merged["notes"], json!([]));
 }
 
 #[test]

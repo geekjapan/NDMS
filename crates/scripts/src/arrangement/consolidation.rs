@@ -97,7 +97,7 @@ impl Clip {
             .map(|beat| json!({"beat":beat}))
             .collect::<Vec<_>>();
         Ok(json!({
-            "active":true,"startBeat":self.start_beat,"lengthBeats":self.length_beats,
+            "active":self.active,"startBeat":self.start_beat,"lengthBeats":self.length_beats,
             "loop":self.loop_region,"name":self.name,"notes":notes,
             "controllers":controllers,"velocityEnvelope":velocity,"events":events
         }))
@@ -114,7 +114,7 @@ pub(super) fn plan(clips: &[Clip], start: f64, end: f64) -> Result<Option<Plan>,
         if clip.start_beat < 0. || length <= 0. || !clip_end.is_finite() {
             return Err("MIDI consolidation requires finite positive clip spans");
         }
-        if !clip.active || clip_end <= start + 1e-6 || clip.start_beat >= end - 1e-6 {
+        if clip_end <= start + 1e-6 || clip.start_beat >= end - 1e-6 {
             continue;
         }
         let pieces = usize::from(clip.start_beat < start) + usize::from(clip_end > end);

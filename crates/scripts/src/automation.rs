@@ -519,7 +519,7 @@ impl AutomationView {
             }
             points.retain(|point| !within(point.beat, to));
             for point in &mut lifted {
-                point.beat = (to[0] + (point.beat - from[0])).clamp(to[0], to[1]);
+                point.beat = to[0] + (point.beat - from[0]).max(0.);
             }
             points.append(&mut lifted);
             points.sort_by(|a, b| a.beat.total_cmp(&b.beat));

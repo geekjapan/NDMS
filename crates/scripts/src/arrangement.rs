@@ -96,6 +96,9 @@ struct Clip {
     source: Option<u64>,
     notes: Option<Vec<SessionNote>>,
     controllers: Option<Controllers>,
+    /// The audio of a Session slot, as it reads once it is on the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot_audio: Option<Box<Clip>>,
 }
 
 #[cfg(feature = "worker")]
@@ -184,6 +187,7 @@ impl Arrangement {
                     .collect();
                 clip_budget -= clips.len();
                 let slots = capture_slots(
+                    document,
                     &track["sessionSlots"],
                     instrument,
                     &mut slot_budget,
@@ -545,7 +549,17 @@ impl Arrangement {
                     return Ok(missing);
                 };
                 if !track.instrument {
-                    return Err("script slot copies require a MIDI clip");
+                    let mut clip = slot.slot_audio.as_deref().cloned().ok_or(
+                        "the Session audio needs a new script run before it can be copied",
+                    )?;
+                    if !slot.name.is_empty() {
+                        clip.name.clone_from(&slot.name);
+                    }
+                    clip.start_beat = start_beat.max(0.);
+                    track.require_all_clips()?;
+                    track.clips.push(clip);
+                    track.clip_count += 1;
+                    return Ok(EditResult::Value(json!(track.clip_count - 1)));
                 }
                 let mut clip = slot.clone();
                 clip.start_beat = start_beat.max(0.);
@@ -664,10 +678,12 @@ impl Arrangement {
                 new_length_beats,
             } => {
                 let clip = self.clip_mut(*track_id, *clip_index)?;
-                if !clip.is_midi {
-                    return Err("trimming by beat requires a MIDI clip");
-                }
                 let start = new_start_beat.max(0.);
+                if !clip.is_midi {
+                    let length = new_length_beats.max(0.25);
+                    self.trim_audio(*track_id, *clip_index, start, length)?;
+                    return Ok(EditResult::Void);
+                }
                 let offset = start - clip.start_beat;
                 // Session trim detaches unlooped source data; looped clips shift the loop offset.
                 if let Some(region) = &mut clip.loop_region {
@@ -759,6 +775,15 @@ impl Arrangement {
         if track.slots()?.contains_key(&scene) {
             return Err("destination session slot is occupied");
         }
+        let slot_audio = (!clip.is_midi).then(|| {
+            Box::new(Clip {
+                loop_region: None,
+                source: None,
+                keeps_timing: false,
+                active: true,
+                ..clip.clone()
+            })
+        });
         let length = if clip.is_midi {
             clip.length_beats.ok_or("missing MIDI clip length")?
         } else {
@@ -788,6 +813,7 @@ impl Arrangement {
         clip.active = true;
         clip.loop_region = None;
         clip.source = None;
+        clip.slot_audio = slot_audio;
         track.insert_launcher_slot(scene, metadata)?;
         track.slots_mut()?.insert(scene, clip);
         Ok(EditResult::ArrangementClipCopy(length))
@@ -1014,6 +1040,13 @@ pub(crate) enum EditResult {
     Void,
     Value(Value),
     Unchanged(Value),
+    #[cfg_attr(
+        not(feature = "worker"),
+        expect(
+            dead_code,
+            reason = "only the worker stages the automation that follows"
+        )
+    )]
     ClipMoved(ClipMove),
     ArrangementClipCopy(f64),
     CaptureScene {
@@ -1091,6 +1124,7 @@ impl Clip {
             source: None,
             notes: Some(Vec::new()),
             controllers: Some(BTreeMap::new()),
+            slot_audio: None,
         }
     }
 
@@ -1142,6 +1176,7 @@ impl Clip {
             controllers: is_midi
                 .then(|| capture_controllers(&clip["controllers"], controller_budget))
                 .flatten(),
+            slot_audio: None,
         }
     }
 }
@@ -1154,6 +1189,7 @@ fn slot_length(length: f64) -> Result<f64, &'static str> {
 }
 
 fn capture_slots(
+    document: &ProjectDocument,
     value: &Value,
     instrument: bool,
     slot_budget: &mut usize,
@@ -1185,6 +1221,20 @@ fn capture_slots(
         );
         if (instrument && !slot["audio"].is_null()) || (!instrument && !slot["audio"].is_object()) {
             return None;
+        }
+        if !instrument {
+            let mut audio = Clip::capture(&slot["audio"], false, &mut 0, &mut 0, &mut 0);
+            // The copy drops these, and the slot's own name wins.
+            audio.loop_region = None;
+            audio.keeps_timing = false;
+            audio.source = None;
+            audio.active = true;
+            audio.audio_duration = SessionAudioDuration::capture(document, &slot["audio"]);
+            audio.slot_fields = launcher::capture_arrangement_slot(slot, false);
+            if !slot["name"].is_null() {
+                audio.name.clone_from(&clip.name);
+            }
+            clip.slot_audio = Some(Box::new(audio));
         }
         clip.length_beats = slot["lengthBeats"].as_f64();
         clip.loop_region = None;

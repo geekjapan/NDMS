@@ -40,22 +40,54 @@ fn projection(fields: Value) -> Option<ProjectSession> {
 }
 
 impl Arrangement {
+    fn clock(&self) -> Option<ProjectSession> {
+        let lanes = self.tempo_lanes.as_ref()?;
+        projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))
+    }
+
+    /// The owner computes the source region. The snapshot keeps the span for later moves.
+    pub(super) fn trim_audio(
+        &mut self,
+        track_id: u32,
+        index: usize,
+        start: f64,
+        length: f64,
+    ) -> Result<(), &'static str> {
+        let tempo = self.clock().and_then(|clock| clock.playback_tempo().ok());
+        let clip = self.clip_mut(track_id, index)?;
+        let delta = start - clip.start_beat;
+        if let Some(region) = &mut clip.loop_region {
+            region.offset += delta;
+            region.duration = Some(length);
+        } else {
+            clip.slot_fields = None;
+            clip.audio_duration = match clip.audio_duration {
+                Some(SessionAudioDuration::Beats(_)) => Some(SessionAudioDuration::Beats(length)),
+                Some(SessionAudioDuration::Seconds(_)) => tempo.map(|tempo| {
+                    SessionAudioDuration::Seconds(
+                        tempo.seconds_at(start + length) - tempo.seconds_at(start),
+                    )
+                }),
+                None => None,
+            };
+        }
+        clip.keeps_timing &= delta.abs() < 1e-9;
+        clip.start_beat = start;
+        Ok(())
+    }
+
     pub(super) fn move_clip(
         &mut self,
         track_id: u32,
         index: usize,
         start: f64,
     ) -> Result<ClipMove, &'static str> {
-        let tempo = self.tempo_lanes.as_ref().and_then(|lanes| {
-            projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))?
-                .playback_tempo()
-                .ok()
-        });
+        let tempo = self.clock().and_then(|clock| clock.playback_tempo().ok());
         let ends = |clip: &Clip, start: f64| {
-            let length = if let Some(region) = clip.loop_region {
-                region.duration.or(clip.length_beats)?
-            } else if clip.is_midi {
+            let length = if clip.is_midi {
                 clip.length_beats?
+            } else if let Some(region) = clip.loop_region {
+                region.duration.or(clip.length_beats)?
             } else if clip.keeps_timing {
                 return None;
             } else {

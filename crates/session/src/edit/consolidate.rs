@@ -21,6 +21,7 @@ const MAX_EVENTS: usize = 1_048_576;
 struct Source<'a> {
     index: usize,
     clip: &'a Value,
+    active: bool,
     start: f64,
     end: f64,
     loop_timing: Option<LoopTiming>,
@@ -63,15 +64,12 @@ pub(super) fn apply(
             validate_span(clip_start, length)?;
             let clip_end = clip_start + length;
             if clip_end > start + EDGE && clip_start < end - EDGE {
-                if !clip["active"]
-                    .as_bool()
-                    .ok_or(SessionError::MalformedField("clip.active"))?
-                {
-                    continue;
-                }
                 sources.push(Source {
                     index,
                     clip,
+                    active: clip["active"]
+                        .as_bool()
+                        .ok_or(SessionError::MalformedField("clip.active"))?,
                     start: clip_start,
                     end: clip_end,
                     loop_timing: loop_timing(clip)?,
@@ -119,24 +117,19 @@ fn merge(
     start: f64,
     end: f64,
 ) -> Result<Value, SessionError> {
-    let extra = extensions(sources[0].clip)?;
+    // A deactivated clip is cut and can give its name, but it adds no sound (ClipRangeOps.cpp:517-541).
+    let audible = || sources.iter().filter(|source| source.active);
+    let extra = extensions(audible().next().unwrap_or(&sources[0]).clip)?;
     let mut name = None;
     let mut notes = Vec::new();
     let mut events = Vec::new();
     let mut controllers = ControllerMerge::default();
     let mut volume = Vec::new();
     let mut cursor = start;
-    let has_volume = sources
-        .iter()
-        .any(|source| !items(&source.clip["volumeEnvelope"]).is_empty());
+    let has_volume = audible().any(|source| !items(&source.clip["volumeEnvelope"]).is_empty());
     let unity = |at: f64| json!({"beat":at-start,"value":1.});
     for source in sources {
         let clip = source.clip;
-        if extensions(clip)? != extra {
-            return Err(SessionError::InvalidEdit(
-                "MIDI consolidation would lose differing clip metadata",
-            ));
-        }
         if let Some(value) = clip.get("name").filter(|value| !value.is_null()) {
             let value = value
                 .as_str()
@@ -144,6 +137,14 @@ fn merge(
             if name.is_none() && !value.is_empty() {
                 name = Some(value);
             }
+        }
+        if !source.active {
+            continue;
+        }
+        if extensions(clip)? != extra {
+            return Err(SessionError::InvalidEdit(
+                "MIDI consolidation would lose differing clip metadata",
+            ));
         }
         if let Some(group) = source_id(clip)?
             && edit

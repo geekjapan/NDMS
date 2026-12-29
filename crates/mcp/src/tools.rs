@@ -986,6 +986,15 @@ fn number(value: &Value, default: f64) -> f64 {
     value.as_f64().unwrap_or(default)
 }
 
+/// The shortest clip that Nota's MIDI tools make (MidiTools.cs:33-63).
+const MIN_CLIP_BEATS: f64 = 0.25;
+
+/// Nota's `Math.Max(floor, value)`. A missing value stays invalid.
+fn at_least(value: &Value, floor: f64) -> f64 {
+    let value = number(value, f64::NAN);
+    if value < floor { floor } else { value }
+}
+
 pub(crate) fn track_id(args: &Value) -> Result<TrackId, String> {
     serde_json::from_value(args["trackId"].clone())
         .map_err(|_| "trackId must be a positive track id".into())
@@ -1303,8 +1312,8 @@ pub(crate) fn edit(
                 &[Command::SetArrangementClipPlacement {
                     track: track_id(args)?,
                     index: index(args, "clipIndex")?,
-                    start_beat: number(&args["newStartBeat"], f64::NAN),
-                    length_beats: number(&args["newLengthBeats"], f64::NAN),
+                    start_beat: at_least(&args["newStartBeat"], 0.),
+                    length_beats: at_least(&args["newLengthBeats"], MIN_CLIP_BEATS),
                 }],
             )?;
             Ok(Value::Null)

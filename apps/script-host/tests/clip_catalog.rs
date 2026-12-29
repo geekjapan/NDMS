@@ -393,7 +393,8 @@ fn script_consolidation_reads_loop_notes_and_curved_controls_before_commit() {
     assert_eq!(session.document().manifest(), &before);
     let output = host.commit(&mut session, staged, &cancel).unwrap();
     let result = output.result;
-    assert_eq!(result["index"], 3);
+    // The deactivated clip is merged away with the rest (ClipRangeOps.cpp:517-541).
+    assert_eq!(result["index"], 2);
     assert_eq!(result["left"], result["right"]);
     assert_eq!(result["right"][0]["points"][1]["beat"], 4);
     let lanes = &result["merged"];
@@ -410,9 +411,10 @@ fn script_consolidation_reads_loop_notes_and_curved_controls_before_commit() {
     }
     let after = session.document().manifest().clone();
     let clips = &after["tracks"][0]["midiClips"];
-    assert_eq!(clips[2], before["tracks"][0]["midiClips"][1]);
+    assert_eq!(clips.as_array().unwrap().len(), 3);
     assert_eq!(clips[1]["loop"]["offset"], 2.75);
-    let merged = &clips[3];
+    let merged = &clips[2];
+    assert_eq!(merged["name"], "Loop");
     assert_eq!(merged["controllers"][0]["curves"][0], 0.40625);
     assert_eq!(merged["controllers"][2]["channel"], 4);
     assert_eq!(merged["volumeEnvelope"][0]["curve"], 0.40625);

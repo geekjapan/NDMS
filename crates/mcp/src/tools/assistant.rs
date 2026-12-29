@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, ProjectSession, Toolsets,
-    TrackId, TrackKind, TransportView, Value, catalog, clip_at, device, json, number, parse_notes,
-    project_command, query, track_at,
+    Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, MIN_CLIP_BEATS, ProjectSession,
+    Toolsets, TrackId, TrackKind, TransportView, Value, at_least, catalog, clip_at, device, json,
+    parse_notes, project_command, query, track_at,
 };
 use ndms_assistant::ToolDescriptor;
 use ndms_session::DeviceId;
@@ -71,8 +71,8 @@ pub(super) fn creation(
             let (track, _) = track_at(session, args)?;
             Ok(Command::CreateMidiClip {
                 track,
-                start_beat: number(&args["startBeat"], f64::NAN),
-                length_beats: number(&args["lengthBeats"], f64::NAN),
+                start_beat: at_least(&args["startBeat"], 0.),
+                length_beats: at_least(&args["lengthBeats"], MIN_CLIP_BEATS),
             })
         }
         "add_notes" => {

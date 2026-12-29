@@ -21,7 +21,6 @@ const EDGE: f64 = 1e-6;
 pub(super) struct AutomationSlice {
     lanes: Vec<Value>,
     bindings: Option<AutomationBindings>,
-    rounding_seconds: f64,
 }
 
 impl AutomationSlice {
@@ -29,38 +28,6 @@ impl AutomationSlice {
         self.lanes
             .iter()
             .filter(move |lane| same_track || mixer_lane(lane))
-    }
-
-    fn validate_landing(
-        &self,
-        bounds: [f64; 2],
-        same_track: bool,
-        clock: &TempoMap,
-    ) -> Result<(), SessionError> {
-        let rounded_end = clock
-            .beat_at_seconds(clock.seconds_at(bounds[1]) + self.rounding_seconds)
-            .max(bounds[1]);
-        for lane in self.lanes_for(same_track) {
-            let mut previous = None;
-            for point in rows(&lane["points"], "automation points")? {
-                let source = point_beat(point)?;
-                let beat = bounds[0] + source;
-                if !in_range(beat, [bounds[0], rounded_end]) {
-                    return Err(SessionError::InvalidEdit(
-                        "clipboard automation extends beyond the tempo-mapped landing",
-                    ));
-                }
-                let beat = beat.clamp(bounds[0], bounds[1]);
-                // Two points on one beat are a step and stay one.
-                if previous.is_some_and(|(from, landed)| landed >= beat && from != source) {
-                    return Err(SessionError::InvalidEdit(
-                        "clipboard automation points collide at the landing",
-                    ));
-                }
-                previous = Some((source, beat));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -130,14 +97,12 @@ impl ProjectSession {
                 ensure_unfrozen(row)?;
                 let (piece, _) = media.arrangement_slice(clip, &span, from, to, false)?;
                 let automation = if with_automation {
-                    let rounding = media.arrangement_rounding_seconds(&piece, &span, from, to);
                     Some(capture_automation(
                         manifest,
                         &self.current.ids.0,
                         track,
                         from,
                         to,
-                        rounding,
                     )?)
                 } else {
                     None
@@ -410,14 +375,7 @@ fn place_clips(
             if locked || (pos.track == destination && (start - span.start).abs() <= 1e-9) {
                 AutomationSlice::default()
             } else {
-                capture_automation(
-                    &edit.manifest,
-                    &edit.ids.0,
-                    pos.track,
-                    span.start,
-                    span.end,
-                    0.,
-                )?
+                capture_automation(&edit.manifest, &edit.ids.0, pos.track, span.start, span.end)?
             };
         let layout_matches = pos.track == destination
             || src["instrument"]["kind"] == dst["instrument"]["kind"]
@@ -506,7 +464,6 @@ fn land_clips(
                 "copy would replace a source clip",
             ));
         }
-        automation.validate_landing(bounds, layout_matches, &clock)?;
         carve_track(
             row,
             kind,
@@ -689,7 +646,6 @@ fn capture_automation(
     track: usize,
     from: f64,
     to: f64,
-    rounding_seconds: f64,
 ) -> Result<AutomationSlice, SessionError> {
     let track_row = &manifest["tracks"][track];
     let mut lanes = Vec::new();
@@ -713,11 +669,7 @@ fn capture_automation(
         let sends = lanes.iter().any(|lane| lane["target"].as_i64() == Some(5));
         AutomationBindings::capture(manifest, ids, track, sends)
     });
-    Ok(AutomationSlice {
-        lanes,
-        bindings,
-        rounding_seconds,
-    })
+    Ok(AutomationSlice { lanes, bindings })
 }
 
 fn lane_matches(left: &Value, right: &Value) -> bool {
@@ -786,17 +738,18 @@ fn land_automation(
         let points = list(lane, "points")?;
         let landed = points.len();
         for point in rows(&source["points"], "automation points")? {
-            let beat = bounds[0] + point_beat(point)?;
-            let beat = beat.clamp(bounds[0], bounds[1]);
+            // Points keep their distance even where a new tempo ends the clip before them.
+            let beat = bounds[0] + point_beat(point)?.max(0.);
             let mut point = point.clone();
             set_number(&mut point, "beat", beat, 0.)?;
             // Abutting clips both bring the points between them.
             if points[..landed].contains(&point) {
                 continue;
             }
-            if points[..landed]
-                .iter()
-                .any(|point| point["beat"].as_f64() == Some(beat))
+            if beat <= bounds[1]
+                && points[..landed]
+                    .iter()
+                    .any(|point| point["beat"].as_f64() == Some(beat))
             {
                 return Err(SessionError::InvalidEdit(
                     "clipboard automation points collide at the landing",
