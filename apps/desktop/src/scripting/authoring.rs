@@ -134,6 +134,14 @@ impl Draft {
         self.patch_graph.tools_changed();
     }
 
+    pub(super) fn name(&self) -> &str {
+        &self.asset.name
+    }
+
+    pub(super) fn reviews_proposal(&self) -> bool {
+        self.mcp_review.is_some()
+    }
+
     fn new() -> Self {
         let asset = ScriptAsset {
             id: new_script_id(),
@@ -738,7 +746,7 @@ impl ScriptPanel {
         {
             draft
                 .patch_graph
-                .history_shortcuts(ctx, &mut draft.asset.source);
+                .history_shortcuts(ctx, &mut draft.asset.source, &draft.asset.name);
         }
     }
 
@@ -1010,7 +1018,7 @@ impl ScriptPanel {
     }
 
     /// Closing a review decides its proposal. Holding it is a separate choice.
-    fn close_editor(&mut self) {
+    pub(super) fn close_editor(&mut self) {
         if let Some(review) = self.draft.take().and_then(|draft| draft.mcp_review) {
             self.mcp_drafts.decide(review.draft);
         }

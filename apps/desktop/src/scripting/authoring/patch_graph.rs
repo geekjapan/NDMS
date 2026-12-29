@@ -20,7 +20,8 @@ mod board;
 mod input;
 use input::Input;
 
-const HISTORY_LIMIT: usize = 32;
+/// Nota keeps every edit. This bounds the memory of a long session with a large patch.
+const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut kinds: Vec<_> = tool_patch_block_kinds().collect();
@@ -399,7 +400,45 @@ impl Editor {
         }
     }
 
-    pub(super) fn history_shortcuts(&mut self, ctx: &egui::Context, source: &mut String) {
+    fn keep(&mut self, source: &mut String, next: String) {
+        self.undo.push_back(Snapshot {
+            source: mem::replace(source, next),
+            edited: mem::replace(&mut self.edited, true),
+        });
+        let mut bytes: usize = self.undo.iter().map(|edit| edit.source.len()).sum();
+        while bytes > HISTORY_BYTES
+            && self.undo.len() > 1
+            && let Some(oldest) = self.undo.pop_front()
+        {
+            bytes -= oldest.source.len();
+        }
+        self.redo.clear();
+    }
+
+    /// Delete removes the picked box with its wires (Nota.App/Scripting/PatchBoard.cs 409).
+    fn remove_selected(&mut self, source: &mut String, name: &str) -> bool {
+        let Some(id) = self.selected.clone() else {
+            return false;
+        };
+        let Ok(mut graph) = Graph::parse(source, name) else {
+            return false;
+        };
+        if graph.block(&id).is_none() {
+            return false;
+        }
+        graph.remove(&id);
+        let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
+        self.keep(source, next);
+        self.reset_transient();
+        true
+    }
+
+    pub(super) fn history_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        source: &mut String,
+        name: &str,
+    ) {
         let Some(area) = self.focus_area.and_then(|id| ctx.read_response(id)) else {
             return;
         };
@@ -415,9 +454,15 @@ impl Editor {
         {
             return;
         }
+        // In a text field, Delete edits the text.
+        let typing = egui::text_edit::TextEditState::load(ctx, focused.id).is_some();
         let handled = ctx.input_mut(|input| {
             if !input.focused {
                 return false;
+            }
+            if !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+                self.remove_selected(source, name);
+                return true;
             }
             let before = input.events.len();
             input.events.retain(|event| match event {
@@ -627,14 +672,7 @@ impl Editor {
             if next == *source {
                 self.error = None;
             } else if Fingerprint::of(&next).is_ok() {
-                if self.undo.len() == HISTORY_LIMIT {
-                    self.undo.pop_front();
-                }
-                self.undo.push_back(Snapshot {
-                    source: mem::replace(source, next),
-                    edited: mem::replace(&mut self.edited, true),
-                });
-                self.redo.clear();
+                self.keep(source, next);
                 self.error = None;
                 self.failed = None;
                 self.preview = None;

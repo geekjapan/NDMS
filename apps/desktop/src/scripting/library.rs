@@ -43,6 +43,27 @@ pub(super) struct Entry {
     legacy_has_split: bool,
 }
 
+impl Entry {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn state(&self) -> &'static str {
+        match (self.enabled, self.format) {
+            (false, _) => "Disabled",
+            (true, Format::Legacy) => "Legacy file",
+            (true, Format::Split) => "",
+        }
+    }
+
+    pub(super) fn open(self) -> Intent {
+        match self.format {
+            Format::Split => Intent::ReviewLibrary(self),
+            Format::Legacy => Intent::OpenLibrary(self),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Split,
@@ -93,6 +114,19 @@ impl Library {
     }
 
     pub(super) fn refresh(&mut self) -> Result<(), String> {
+        self.listing = Some(self.read()?);
+        Ok(())
+    }
+
+    /// What the library holds now, without opening its list in the panel.
+    pub(super) fn names(&self) -> Result<Vec<Entry>, String> {
+        if !self.available() {
+            return Ok(Vec::new());
+        }
+        self.read().map(|listing| listing.entries)
+    }
+
+    fn read(&self) -> Result<Listing, String> {
         let mut listing = Listing {
             entries: Vec::new(),
             export: None,
@@ -144,8 +178,7 @@ impl Library {
         listing
             .entries
             .sort_by_cached_key(|entry| entry.name.to_lowercase());
-        self.listing = Some(listing);
-        Ok(())
+        Ok(listing)
     }
 
     pub(super) fn show(

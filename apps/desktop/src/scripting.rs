@@ -26,6 +26,7 @@ mod console;
 mod event_watch;
 pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
+mod item_menu;
 mod library;
 mod midi_runs;
 mod project_trust;
@@ -68,6 +69,7 @@ pub(crate) struct ScriptPanel {
     source_editor: Option<egui::Id>,
     library: library::Library,
     search: String,
+    item_menu: item_menu::ItemMenu,
     mcp_drafts: authoring::Pending,
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
@@ -186,6 +188,7 @@ enum Intent {
     ContinueDraft,
     SaveAndRemember(Box<ndms_session::ScriptAsset>),
     RemoveDraft,
+    Open(item_menu::Item),
     Review(usize),
     ReviewLibrary(library::Entry),
     ReviewProject,
@@ -363,6 +366,7 @@ struct Pending {
     multisample: Option<samples::MultisampleReview>,
     mosaic_label: Option<String>,
     sample: Option<samples::Selection>,
+    started: std::time::Instant,
     stamp: Stamp,
     cancel: Cancellation,
     purpose: Purpose,
@@ -529,6 +533,7 @@ impl Pending {
             mosaic_label: None,
             multisample: None,
             sample: None,
+            started: std::time::Instant::now(),
             stamp: session.stamp(),
             cancel,
             purpose,
@@ -1978,6 +1983,7 @@ impl ScriptPanel {
         self.show_mcp_draft(ui, session, &mut intent);
         let busy = self.busy();
         let scripts = entries(session.document());
+        intent = self.show_item_menu(ui, session, busy).or(intent);
         if let Some(draft) = &mut self.draft {
             intent = ui
                 .add_enabled_ui(!busy, |ui| {
@@ -2626,7 +2632,7 @@ impl ScriptPanel {
                     samples::show_multisample_proposal(ui, result);
                     if !self.console.displayed {
                         self.console
-                            .record(&completion.outcome.log, &result.to_string(), false);
+                            .record_run(&completion.outcome.log, &result.to_string());
                     }
                 }
             }
@@ -2800,6 +2806,19 @@ impl ScriptPanel {
             | Intent::ContinueDraft
             | Intent::RemoveDraft => {
                 self.author(intent, session)?;
+            }
+            Intent::Open(item) => {
+                if self.busy() {
+                    return Err("Stop the current run before opening another script.".into());
+                }
+                let editing = self.draft.is_some();
+                self.leave_editor(session)?;
+                let next = match item {
+                    item_menu::Item::Project(index) if editing => Intent::Edit(index),
+                    item_menu::Item::Project(index) => Intent::Review(index),
+                    item_menu::Item::Library(entry) => entry.open(),
+                };
+                return self.handle_with_capture(next, session, ctx, transport, capture);
             }
             Intent::ReviewProject => self.review_project(session)?,
             Intent::ApproveProject => {
@@ -3658,6 +3677,7 @@ impl ScriptPanel {
         }
         let midi = pending.midi().cloned();
         self.console.displayed = false;
+        self.console.took = Some(pending.started.elapsed());
         let outcome = result
             .map_err(|error| {
                 let ScriptError::Source(diagnostic) = error else {

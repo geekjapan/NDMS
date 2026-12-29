@@ -360,7 +360,7 @@ impl ScriptPanel {
     }
 
     /// Put the proposal under review back in the list with the owner's edits.
-    pub(super) fn hold_review(&mut self) -> Result<(), String> {
+    pub(in crate::scripting) fn hold_review(&mut self) -> Result<(), String> {
         let draft = self
             .draft
             .take_if(|draft| {

@@ -817,6 +817,7 @@ impl Desktop {
         app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
+        app.scripts_visible = preferences.dock_sizes.scripts_shown;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
         app.settings.load_language_index(storage);
@@ -6588,6 +6589,7 @@ impl eframe::App for Desktop {
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
+        self.settings.current.dock_sizes.scripts_shown = self.scripts_visible;
         eframe::set_value(storage, "preferences", &self.settings.current);
         self.settings.save_language_index(storage);
         eframe::set_value(

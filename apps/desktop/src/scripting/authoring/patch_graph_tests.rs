@@ -542,7 +542,7 @@ fn graph_history_restores_wires_and_blocks_without_saving_or_crossing_drafts() {
 }
 
 #[test]
-fn graph_history_keeps_only_the_latest_32_edits_and_discards_redo_on_a_new_edit() {
+fn graph_history_keeps_every_edit_and_discards_redo_on_a_new_edit() {
     let mut app = Headless::new();
     let patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"History"},"blocks":[{"id":"start","type":"event.transportStart"}],"wires":[]}"#;
     app.panel
@@ -558,7 +558,8 @@ fn graph_history_keeps_only_the_latest_32_edits_and_discards_redo_on_a_new_edit(
         app.click("Undo patch edit");
     }
     app.control("block1\nevent.run");
-    assert!(app.control("Undo patch edit").1.is_disabled());
+    // Nota.App/Scripting/PatchEditor.cs 196-205 keeps every edit.
+    assert!(!app.control("Undo patch edit").1.is_disabled());
     assert!(!app.control("Redo patch edit").1.is_disabled());
 
     app.click("Add block");
@@ -588,7 +589,7 @@ fn desktop_routes_patch_shortcuts_by_focus() {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 1100.0),
+                    egui::vec2(1440.0, 1200.0),
                 )),
                 events,
                 ..Default::default()
@@ -675,10 +676,17 @@ fn desktop_routes_patch_shortcuts_by_focus() {
         )
         .unwrap();
     let before = session.stamp();
+    let card = "tempo\nop.set_tempo";
+    let has_card = |desktop: &mut Desktop| {
+        let frame = frame(&ctx, desktop, None).platform_output.accesskit_update;
+        let nodes = frame.unwrap().nodes;
+        nodes.iter().any(|(_, node)| node.label() == Some(card))
+    };
 
     press(&ctx, &mut desktop, "Edit", Action::Click);
     press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
     mouse_click(&ctx, &mut desktop, "Remove block");
+    assert!(!has_card(&mut desktop));
     shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
     assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
     press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
@@ -703,6 +711,20 @@ fn desktop_routes_patch_shortcuts_by_focus() {
     shortcut(&ctx, &mut desktop, Key::Z, Modifiers::CTRL);
     press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
     shortcut(&ctx, &mut desktop, Key::Y, Modifiers::CTRL);
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
+
+    // Delete removes the picked box (Nota.App/Scripting/PatchBoard.cs 407-412), but edits a field.
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::CTRL);
+    mouse_click(&ctx, &mut desktop, card);
+    shortcut(&ctx, &mut desktop, Key::Delete, Modifiers::NONE);
+    assert!(!has_card(&mut desktop));
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
+    assert!(has_card(&mut desktop));
+    mouse_click(&ctx, &mut desktop, card);
+    press(&ctx, &mut desktop, "Set bpm", Action::Click);
+    press(&ctx, &mut desktop, "Number", Action::Focus);
+    shortcut(&ctx, &mut desktop, Key::Delete, Modifiers::NONE);
+    assert!(has_card(&mut desktop));
     assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
 
     let (name_id, name_node) = control(&ctx, &mut desktop, "Original");
@@ -1126,6 +1148,59 @@ fn f2310_picker_filters_library_and_project_names_without_changing_edit_targets(
     assert_eq!(app.session.stamp(), before);
 }
 
+#[test]
+fn f2310_one_menu_opens_project_and_library_scripts_and_saves_the_text_it_leaves() {
+    let mut app = Headless::new();
+    let root = tempfile::tempdir().unwrap();
+    app.panel = ScriptPanel::with_state_root(Some(root.path()));
+    for name in ["First", "Second", "Shared"] {
+        app.click("New script or tool");
+        let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+        asset.name = name.into();
+        asset.source = format!("// {name}");
+        if name == "Shared" {
+            app.click("Save to library");
+            app.click("Cancel");
+        } else {
+            app.click("Save to project");
+        }
+    }
+    let source = |app: &Headless, index| {
+        let bundle = review_session_script(&app.session, index).unwrap();
+        bundle.source().to_owned()
+    };
+    app.click("Open a script");
+    // The library is listed without opening it first.
+    assert!(app.sees("In this project") && app.sees("Script library") && app.sees("Shared"));
+    app.click("First · Not approved");
+    let review = app.panel.review.as_ref().unwrap();
+    assert_eq!(review.bundle.project_index(), Some(0));
+
+    app.panel.author(Intent::Edit(0), &mut app.session).unwrap();
+    app.panel.draft.as_mut().unwrap().asset.source = "// typed".into();
+    app.click("Script: First");
+    app.click("Second · Not approved");
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.name, "Second");
+    assert_eq!(source(&app, 0), "// typed");
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(source(&app, 0), "// First");
+
+    app.click("Script: Second");
+    app.click("Shared");
+    assert!(app.panel.draft.is_none());
+    let review = app.panel.review.as_ref().unwrap();
+    assert_eq!(review.bundle.source(), "// Shared");
+    assert!(review.bundle.project_index().is_none() && review.approval.is_none());
+
+    // Text that the project cannot take stays in its editor.
+    app.click("New tool patch");
+    app.panel.draft.as_mut().unwrap().asset.source = "{".into();
+    app.click("Script: Untitled patch");
+    app.click("Second · Not approved");
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, "{");
+    assert!(matches!(app.panel.feedback, Some(Err(_))));
+}
+
 impl Headless {
     fn wait_for(&mut self, text: &str) {
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -1264,7 +1339,7 @@ fn f2310_editor_shortcuts_keep_failed_run_logs_and_clear_console() {
                 .filter(|(_, node)| node.role() == egui::accesskit::Role::Label
                     && node
                         .value()
-                        .is_some_and(|value| value.contains("UTC  stage 11")))
+                        .is_some_and(|value| value.contains("  stage 11")))
                 .count(),
             count
         );
