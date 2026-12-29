@@ -143,6 +143,30 @@ fn cv_family(row: &Value) -> Option<Family> {
     })
 }
 
+/// The devices at the two ends of a CV link that `owner` stores: its source, then its target.
+pub fn cv_ends(row: &Value, owner: LinkOwner) -> [Option<(LinkOwner, Address)>; 2] {
+    let source = (read_i32(row, "sourceKind", 0) == 1)
+        .then(|| {
+            Address::read(
+                row,
+                ["sourceDevice", "sourceChain", "sourceSlot"],
+                Family::Effect,
+            )
+        })
+        .flatten()
+        .map(|address| (owner, address));
+    let target = bus_target(row, owner)
+        .zip(cv_family(row).and_then(|family| {
+            Address::read(row, ["device", "targetChain", "targetSlot"], family)
+        }));
+    [source, target]
+}
+
+/// The rack that holds the Arp of a nested CC route.
+pub fn cc_route_host(row: &Value) -> Option<Address> {
+    flat_host(row)
+}
+
 fn flat_host(row: &Value) -> Option<Address> {
     let host = read_i32(row, "host", 0);
     if host <= DRUM_BASE {

@@ -1598,9 +1598,14 @@ pub(crate) fn transfer_device(
             },
         )
         .map_err(session_error)?;
+    // As in Nota, sourceTrackRemoved stands for every link that went with the track.
+    let links_dropped = [result.device, result.replaced]
+        .iter()
+        .any(|cut| cut.cv + cut.cc > 0);
     Ok(
-        json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
-        "linksDropped":result.links_dropped,"sourceTrackRemoved":result.source_track_removed}),
+        json!({"index":insert,"sidechainCleared":result.device.sidechains > 0,
+        "linksDropped":links_dropped,
+        "sourceTrackRemoved":result.source_track_removed}),
     )
 }
 
@@ -1920,7 +1925,9 @@ fn arp_transfer_reports_only_actual_cc_detachments() {
             None,
         )
     };
-    assert!(call(&mut session, 1, true).is_err());
+    // EngineDeviceTransfer.cpp 181 to 191 looks only at the target device, not at the parameter.
+    assert_eq!(call(&mut session, 1, true).unwrap()["linksDropped"], true);
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
     for copy in [true, false] {
         assert_eq!(

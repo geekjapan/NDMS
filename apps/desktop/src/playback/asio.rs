@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+#[cfg(all(windows, target_pointer_width = "64"))]
 use crate::Action;
-use ndms_io::{IoError, OutputProblem, OutputStatus, asio::DriverInfo};
+use ndms_io::{AsioDriver, IoError, OutputProblem, OutputStatus};
+
+mod saved;
+pub(super) use device_settings::Driver;
+pub(super) use saved::{Resets, StartGuard};
+
+#[cfg(test)]
+pub(super) mod startup_tests;
+
+const RECONNECT: &str = "Connect the ASIO driver again in Audio and MIDI devices.";
+const STOPPED: &str = "ASIO output stopped. Press Play to continue, or connect another output in Audio and MIDI devices.";
 
 #[derive(Clone)]
 pub(crate) struct Selection {
-    driver: DriverInfo,
+    driver: AsioDriver,
     sample_rate: Option<u32>,
     input_pair: u16,
     output_pair: u16,
 }
 
-impl Selection {
-    fn settings(&self) -> OutputSettings {
-        OutputSettings {
-            device_id: Some(format!("asio:{}", self.driver.id)),
-            pair: ChannelPair {
-                left: self.output_pair,
-                right: self.output_pair + 1,
-            },
-            ..Default::default()
+impl From<&Selection> for Driver {
+    fn from(selection: &Selection) -> Self {
+        Self {
+            id: selection.driver.id.clone(),
+            name: selection.driver.key.clone(),
+            input_pair: selection.input_pair,
+            output_pair: selection.output_pair,
         }
     }
 }
@@ -28,8 +37,10 @@ impl Selection {
 pub(super) struct Fallback {
     pub(super) reason: String,
     pub(super) silent: bool,
+    reported: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Failure {
     problem: Option<OutputProblem>,
     rate_changed: bool,
@@ -41,8 +52,7 @@ impl Failure {
         status: OutputStatus,
         snapshot: Snapshot,
     ) -> Option<Self> {
-        output.asio()?;
-        let rate_changed = output.driver_sample_rate_changed();
+        let (status, rate_changed) = host::driver_state(output, status)?;
         (status.needs_reconnect
             || snapshot.faulted
             || snapshot.closed
@@ -63,26 +73,81 @@ impl Playback {
         selection: Selection,
     ) -> Result<(), String> {
         let resume = self.playing.then_some(self.beat);
+        let saved = Driver::from(&selection);
+        let pairs = self.output_pairs.entry(saved.device_id()).or_default();
+        // The field names a stereo pair. A mono output saved on the same channel stays mono.
+        if pairs.main != ChannelPair::mono(saved.output_pair) {
+            pairs.main = saved.main();
+        }
+        self.preferred.asio = Some(saved.clone());
+        self.preferred.sample_rate = selection.sample_rate;
+        // The user chose this driver, so an unwritable record does not refuse it.
+        let _ = self.asio_start.begin(&saved.id);
+        self.start_asio(ctx, session, &saved, selection, resume)
+    }
+
+    /// Open the saved driver for a new launch, a new project or Play. A driver that cannot
+    /// start leaves the default output in use until the next launch or connection.
+    pub(super) fn resume_asio(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        let saved = self.preferred.asio.clone().ok_or(RECONNECT)?;
+        if let Some((selection, failure)) = self.take_stopped_asio() {
+            return self.recover_asio(ctx, session, selection, failure, start_at);
+        }
+        let driver = host::drivers().and_then(|installed| {
+            let driver = AsioDriver::find(&installed, &saved.id, "")
+                .ok_or_else(|| start_error("The driver is not installed"))?;
+            self.asio_start.resume(&driver.id)?;
+            Ok(driver.clone())
+        });
+        match driver {
+            Ok(driver) => {
+                let selection = Selection {
+                    driver,
+                    sample_rate: self.preferred.sample_rate,
+                    input_pair: saved.input_pair,
+                    output_pair: saved.output_pair,
+                };
+                self.start_asio(ctx, session, &saved, selection, start_at)
+            }
+            Err(error) => {
+                self.release_output_to_reopen();
+                self.fallback_from_asio(ctx, session, saved.label(), &error, start_at)
+                    .inspect_err(|_| self.retire_unconnected_loads())
+            }
+        }
+    }
+
+    fn start_asio(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        saved: &Driver,
+        selection: Selection,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
         self.asio_fallback = None;
         self.asio_recovery = None;
+        self.asio_stopped = None;
+        self.asio_was_reset = false;
+        self.asio_resets = Resets::default();
         self.release_output_to_reopen();
-        self.preferred.asio = Some(device_settings::Driver {
-            id: selection.driver.id.clone(),
-            input_pair: selection.input_pair,
-            output_pair: selection.output_pair,
-        });
-        self.preferred.sample_rate = selection.sample_rate;
-        let mut settings = selection.settings();
-        settings.sample_rate = self.preferred.sample_rate;
-        let id = settings.device_id.as_ref().unwrap().clone();
-        let saved = self.output_pairs.entry(id).or_default();
-        if saved.main.left == settings.pair.left && saved.main.left == saved.main.right {
-            settings.pair = saved.main;
+        let id = saved.device_id();
+        let mut settings = OutputSettings {
+            sample_rate: selection.sample_rate,
+            pair: saved.main(),
+            ..Default::default()
+        };
+        if let Some(pairs) = self.output_pairs.get(&id) {
+            pairs.available(u16::MAX).write(&mut settings);
         }
-        saved.main = settings.pair;
-        settings.cue_pair = saved.available(u16::MAX).cue;
+        settings.device_id = Some(id);
         self.route = settings.clone().into();
-        self.open_asio(ctx, session, &selection, settings, resume)
+        self.open_asio(ctx, session, &selection, settings, start_at)
             .inspect_err(|_| self.retire_unconnected_loads())?;
         if self.asio_fallback.is_none() {
             self.asio_recovery = Some(selection);
@@ -105,26 +170,20 @@ impl Playback {
         {
             pairs.write(&mut settings);
         }
-        let cue = settings.cue_pair.take();
-        let mut negotiation =
-            match Output::negotiate_asio(&selection.driver.id, selection.input_pair, &settings) {
+        let negotiation =
+            match host::open(&selection.driver.id, selection.input_pair, &mut settings) {
                 Ok(negotiation) => negotiation,
                 Err(error) if can_fallback(&error) => {
                     return self.fallback_from_asio(
                         ctx,
                         session,
                         &selection.driver.name,
-                        error,
+                        &error,
                         start_at,
                     );
                 }
                 Err(error) => return Err(error.to_string()),
             };
-        if let Some(cue) = cue
-            && negotiation.restore_asio_cue(cue)
-        {
-            settings.cue_pair = negotiation.config().cue_pair;
-        }
         if settings
             .sample_rate
             .is_some_and(|rate| rate != negotiation.config().sample_rate)
@@ -132,7 +191,6 @@ impl Playback {
             self.preferred.sample_rate = None;
             settings.sample_rate = None;
         }
-        settings.pair = negotiation.config().pair;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
     }
@@ -165,13 +223,6 @@ impl Playback {
         } else {
             None
         };
-        // A driver may reset again after its panel reopens the buffers.
-        let selection = if recording {
-            self.asio_recovery = None;
-            None
-        } else {
-            self.asio_recovery.clone()
-        };
         let pending_open = if self.connecting_output() {
             self.pending.take()
         } else {
@@ -188,36 +239,66 @@ impl Playback {
             self.preparing = true;
             return;
         }
-
-        let result = match (selection, failure.problem) {
-            (Some(selection), Some(OutputProblem::DeviceUnavailable)) if !recording => self
-                .fallback_from_asio(
-                    ctx,
-                    session,
-                    &selection.driver.name,
-                    IoError::AudioDeviceUnavailable(selection.driver.id),
-                    start_at,
-                ),
-            (Some(selection), problem)
-                if !recording
-                    && (failure.rate_changed
-                        || matches!(problem, Some(OutputProblem::DeviceChanged))) =>
-            {
-                self.open_asio(
-                    ctx,
-                    session,
-                    &selection,
-                    self.route.settings.clone(),
-                    start_at,
-                )
-            }
-            _ => Err(
-                "ASIO output stopped. Reconnect the ASIO driver in Audio and MIDI devices.".into(),
-            ),
+        if recording {
+            // The take may still read inputs from this driver, so finish it first.
+            self.asio_stopped = Some(failure);
+            self.setup_failed(STOPPED.into());
+            return;
+        }
+        let result = match self.asio_recovery.clone() {
+            Some(selection) => self.recover_asio(ctx, session, selection, failure, start_at),
+            None => Err(STOPPED.into()),
         };
         if let Err(error) = result {
             self.setup_failed(error);
         }
+    }
+
+    fn take_stopped_asio(&mut self) -> Option<(Selection, Failure)> {
+        let failure = self.asio_stopped.take()?;
+        Some((self.asio_recovery.clone()?, failure))
+    }
+
+    /// Reopen a driver that asked for a reset. Leave one that stopped sending audio, because
+    /// it could start and stop forever. Only a new launch or connection tries it again.
+    fn recover_asio(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        selection: Selection,
+        failure: Failure,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        let name = &selection.driver.name;
+        match failure.problem {
+            Some(OutputProblem::DeviceUnavailable) => {
+                let reason = &"The driver stopped sending audio";
+                self.fallback_from_asio(ctx, session, name, reason, start_at)
+            }
+            Some(OutputProblem::DeviceChanged) => {
+                self.reset_asio(ctx, session, &selection, start_at)
+            }
+            _ if failure.rate_changed => self.reset_asio(ctx, session, &selection, start_at),
+            _ => Err(STOPPED.into()),
+        }
+    }
+
+    fn reset_asio(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        selection: &Selection,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        if !self.asio_resets.allow(Instant::now()) {
+            let name = &selection.driver.name;
+            let reason = &"The driver keeps asking for a reset";
+            return self.fallback_from_asio(ctx, session, name, reason, start_at);
+        }
+        let _ = self.asio_start.begin(&selection.driver.id);
+        let settings = self.route.settings.clone();
+        self.asio_was_reset = true;
+        self.open_asio(ctx, session, selection, settings, start_at)
     }
 
     pub(super) fn fallback_from_asio(
@@ -225,17 +306,21 @@ impl Playback {
         ctx: &Context,
         session: &ProjectSession,
         driver: &str,
-        error: IoError,
+        reason: &dyn std::fmt::Display,
         start_at: Option<f64>,
     ) -> Result<(), String> {
+        self.asio_start.finish();
         self.asio_recovery = None;
         self.asio_fallback = Some(Fallback {
-            reason: format!("Selected ASIO driver {driver} failed. {error}"),
+            reason: format!("Selected ASIO driver {driver} failed. {reason}"),
             silent: false,
+            reported: false,
         });
+        // Only a new launch or connection tries the driver again.
+        self.route = OutputRoute::default();
         let mut route = OutputRoute::default();
-        let pairs_device = self.restore_output_pairs(&mut route);
-        let negotiation = match Output::negotiate(&route.settings) {
+        let (pairs_device, negotiation) = host::default_output(self, &mut route);
+        let negotiation = match negotiation {
             Ok(negotiation) => negotiation,
             Err(error) => return self.fallback_to_silent(ctx, session, error, start_at),
         };
@@ -257,7 +342,7 @@ impl Playback {
             .expect("ASIO fallback requested");
         fallback
             .reason
-            .push_str(&format!(" WASAPI default output failed. {error}"));
+            .push_str(&format!(". WASAPI default output failed. {error}"));
         fallback.silent = true;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(
@@ -270,6 +355,125 @@ impl Playback {
         )
     }
 
+    /// Reopen a saved driver or exclusive device for the project that replaced the last one.
+    pub(crate) fn schedule_output_resume(&mut self, ctx: &Context) {
+        self.output_resume = asio_id(&self.route.settings).is_some()
+            || self.route.mode.is_exclusive() && self.preferred.exclusive;
+        if self.output_resume {
+            ctx.request_repaint();
+        }
+    }
+
+    fn resume_saved_output(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+    ) -> Result<(), String> {
+        if self.route.mode.is_exclusive() {
+            self.resume_wasapi_exclusive(ctx, session, None)
+        } else {
+            self.resume_asio(ctx, session, None)
+        }
+    }
+
+    pub(super) fn poll_output_start(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        recording: bool,
+    ) {
+        if !recording
+            && let Some((selection, failure)) = self.take_stopped_asio()
+            && let Err(error) = self.recover_asio(ctx, session, selection, failure, None)
+        {
+            self.setup_failed(error);
+        }
+        if std::mem::take(&mut self.output_resume)
+            && self.output.is_none()
+            && !self.connecting_output()
+            && let Err(error) = self.resume_saved_output(ctx, session)
+        {
+            self.setup_failed(error);
+        }
+        if !self.asio_start.starting() {
+            return;
+        }
+        if !self.connecting_output() && self.output.as_ref().is_none_or(host::has_run) {
+            self.asio_start.finish();
+        } else {
+            // An idle window draws no frames, and the record must not outlive a good start.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    /// Record driver starts in the profile, and follow a saved driver that an update registered
+    /// under a new class ID. Returns the old and new device IDs so other settings can move too.
+    pub(crate) fn restore_asio(
+        &mut self,
+        state_root: &std::path::Path,
+        _devices: &mut super::Devices,
+    ) -> Option<[String; 2]> {
+        self.asio_start = StartGuard::new(state_root);
+        let saved = self.preferred.asio.as_mut()?;
+        let installed = host::drivers().ok()?;
+        let driver = AsioDriver::find(&installed, &saved.id, &saved.name)?;
+        if driver.id == saved.id {
+            return None;
+        }
+        let old = saved.device_id();
+        saved.id.clone_from(&driver.id);
+        let new = saved.device_id();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        _devices.asio.restore(saved, self.route.settings.pair.left);
+        if let Some(pairs) = self.output_pairs.remove(&old) {
+            self.output_pairs.entry(new.clone()).or_insert(pairs);
+        }
+        if let Some(click) = self.output_click.remove(&old) {
+            self.output_click.entry(new.clone()).or_insert(click);
+        }
+        self.route.settings.device_id = Some(new.clone());
+        Some([old, new])
+    }
+
+    fn fallback_status(&self) -> Option<&'static str> {
+        let fallback = self.asio_fallback.as_ref()?;
+        let connected = self
+            .output
+            .as_ref()
+            .is_some_and(|output| !output.status().needs_reconnect);
+        Some(match (fallback.silent, self.preparing, connected) {
+            (false, true, _) => "Connecting the WASAPI default output.",
+            (true, true, _) => "Starting the silent playback clock.",
+            (false, false, true) => "Using the WASAPI default output.",
+            (true, false, true) => "Playback is silent. Connect an audio output to hear it.",
+            (_, false, false) => "The fallback output is disconnected.",
+        })
+    }
+
+    /// Tell the main window once why the chosen driver or exclusive device is not in use, or
+    /// that the driver changed its settings. True marks a problem.
+    pub(crate) fn take_output_notice(&mut self) -> Option<(String, bool)> {
+        if self.preparing {
+            return None;
+        }
+        if let Some(notice) = self.exclusive_notice.take() {
+            return self.output.is_some().then_some((notice, true));
+        }
+        if std::mem::take(&mut self.asio_was_reset) && self.asio_fallback.is_none() {
+            let frames = self.output.as_ref()?.config().buffer_frames?;
+            let notice =
+                format!("The ASIO driver settings changed. The buffer is {frames} frames.");
+            return Some((notice, false));
+        }
+        let status = self.fallback_status()?;
+        let fallback = self.asio_fallback.as_mut()?;
+        (!std::mem::replace(&mut fallback.reported, true))
+            .then(|| (format!("{}. {status}", fallback.reason), true))
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+impl Playback {
     pub(super) fn active_asio(&self) -> Option<&ndms_io::asio::Active> {
         self.output
             .as_ref()
@@ -283,6 +487,13 @@ impl Playback {
     }
 }
 
+fn start_error(detail: impl Into<String>) -> IoError {
+    IoError::AudioBackend {
+        operation: "start ASIO",
+        detail: detail.into(),
+    }
+}
+
 pub(super) fn can_fallback(error: &IoError) -> bool {
     matches!(
         error,
@@ -293,14 +504,16 @@ pub(super) fn can_fallback(error: &IoError) -> bool {
     )
 }
 
+#[cfg(all(windows, target_pointer_width = "64"))]
 #[derive(Default)]
 pub(super) struct Devices {
-    inventory: Option<Result<Vec<DriverInfo>, String>>,
+    inventory: Option<Result<Vec<AsioDriver>, String>>,
     driver_id: Option<String>,
     input_pair: u16,
     output_pair: u16,
 }
 
+#[cfg(all(windows, target_pointer_width = "64"))]
 impl Devices {
     pub(super) fn restore(&mut self, driver: &device_settings::Driver, first: u16) {
         self.driver_id = Some(driver.id.clone());
@@ -309,7 +522,7 @@ impl Devices {
     }
 
     pub(super) fn refresh(&mut self) {
-        self.inventory = Some(ndms_io::asio::drivers().map_err(|error| error.to_string()));
+        self.inventory = Some(host::drivers().map_err(|error| error.to_string()));
     }
 
     pub(super) fn show(
@@ -428,9 +641,10 @@ impl Devices {
             .filter(|d| !d.id.is_empty() && self.driver_id.as_ref() == Some(&d.id));
         let retry = saved.is_some() && (playback.asio_fallback.is_some() || driver.is_none());
         let selected = driver.cloned().or_else(|| {
-            saved.map(|d| DriverInfo {
+            saved.map(|d| AsioDriver {
                 id: d.id.clone(),
-                name: "saved driver".into(),
+                key: d.name.clone(),
+                name: d.label().into(),
             })
         });
         if ui
@@ -486,18 +700,9 @@ impl Devices {
         }
         if let Some(fallback) = &playback.asio_fallback {
             ui.label(RichText::new(&fallback.reason).color(WARNING));
-            let connected = playback
-                .output
-                .as_ref()
-                .is_some_and(|output| !output.status().needs_reconnect);
-            let status = match (fallback.silent, playback.preparing, connected) {
-                (false, true, _) => "Connecting the WASAPI default output.",
-                (true, true, _) => "Starting the silent playback clock.",
-                (false, false, true) => "Using the WASAPI default output.",
-                (true, false, true) => "Playback is silent. Connect an audio output to hear it.",
-                (_, false, false) => "The fallback output is disconnected.",
-            };
-            ui.label(secondary(status));
+            if let Some(status) = playback.fallback_status() {
+                ui.label(secondary(status));
+            }
         }
         action
     }
@@ -582,8 +787,9 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
         route: settings.into(),
         asio_recovery: Some(Selection {
             sample_rate: Some(48_000),
-            driver: DriverInfo {
+            driver: AsioDriver {
                 id: "synthetic".into(),
+                key: "Synthetic".into(),
                 name: "Synthetic ASIO".into(),
             },
             input_pair: 0,
@@ -618,6 +824,7 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
     );
 }
 
+#[cfg(all(windows, target_pointer_width = "64"))]
 impl super::Devices {
     pub(crate) fn driver_inputs(
         &mut self,

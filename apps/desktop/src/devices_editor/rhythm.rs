@@ -517,10 +517,10 @@ fn voice_sample<'a>(
     card: Card<'a>,
     voice: u8,
 ) -> Option<VoiceSample<'a>> {
-    super::array(&card.value["voiceSamples"])
-        .iter()
-        .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
-        .find_map(|row| {
+    let rows = super::array(&card.value["voiceSamples"]);
+    ndms_instruments::rhythm_voice_row(rows, voice.into())
+        .map(|row| &rows[row])
+        .and_then(|row| {
             let path = row["sample"].as_str().filter(|path| !path.is_empty())?;
             let name = row["name"]
                 .as_str()

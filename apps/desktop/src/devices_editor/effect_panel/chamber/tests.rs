@@ -6,7 +6,7 @@ use crate::devices_editor::{
         Request,
         tests::{button, drag, frame, frame_with_request, plot, session},
     },
-    tests::{test_context, text_position},
+    tests::{find_text_position, test_context, text_position},
 };
 use eframe::egui::{Event, FullOutput};
 use ndms_effects::{Effect, encode_chamber_ir};
@@ -430,4 +430,97 @@ fn chamber_steps_through_factory_irs_without_selecting_an_empty_user_slot() {
     song.apply(song.stamp(), &edits).unwrap();
     song.undo(song.stamp()).unwrap();
     assert!(step(&song, "›").is_empty());
+}
+
+fn until_waveform(ctx: &egui::Context, song: &ProjectSession) -> FullOutput {
+    // The decoder runs beside the UI. Frames continue while it works.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let output = frame(ctx, song, vec![]).0;
+        let source = output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(clipped.shape, Shape::LineSegment { stroke, .. }
+                    if stroke.color == SOLO.gamma_multiply(0.35))
+            })
+            .count();
+        if source > 10 {
+            return output;
+        }
+        assert!(std::time::Instant::now() < deadline, "no IR waveform");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn chamber_ir_keeps_its_waveform_without_a_running_graph() {
+    // ChamberIrView draws the prepared source whenever one exists, bypassed or not.
+    let mut song = session(20);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let bypass = Command::SetDeviceBypass {
+        device,
+        bypassed: true,
+    };
+    song.apply(song.stamp(), &[bypass]).unwrap();
+    let ctx = test_context();
+    let factory = until_waveform(&ctx, &song);
+    text_position(&factory.shapes, "IR 2.600 s");
+    text_position(&factory.shapes, "48 kHz · 4-ch");
+    assert!(find_text_position(&factory.shapes, "IR waveform unavailable").is_none());
+
+    let mut pcm = [[0.0; 2]; 3200];
+    pcm[..800].fill([0.5; 2]);
+    let state = encode_chamber_ir("Synthetic", &pcm, 16_000, 2).unwrap();
+    let (doc, reference) = song.document().with_plugin_state(&state).unwrap();
+    let mut manifest = doc.manifest().clone();
+    let row = &mut manifest["tracks"][0]["devices"][0];
+    row["state"] = serde_json::json!(reference);
+    let mut user = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let device = user
+        .device_id(user.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let select = Command::SetDeviceParameter {
+        device,
+        index: IR,
+        value: 1.0,
+    };
+    user.apply(user.stamp(), &[select]).unwrap();
+    let output = until_waveform(&ctx, &user);
+    text_position(&output.shapes, "IR 0.200 s");
+    text_position(&output.shapes, "16 kHz · stereo");
+}
+
+#[test]
+fn chamber_ir_draws_the_320_columns_of_the_reference_view() {
+    let ctx = test_context();
+    let mut song = session(20);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let user = Command::SetDeviceParameter {
+        device,
+        index: IR,
+        value: 1.0,
+    };
+    song.apply(song.stamp(), &[user]).unwrap();
+    let state = encode_chamber_ir("Synthetic", &[[0.25; 2]; 3200], 16_000, 1).unwrap();
+    let row = &song.document().manifest()["tracks"][0]["devices"][0];
+    let observer = Effect::prepare_with_state(row, Some(&state), 48_000, 64)
+        .unwrap()
+        .enable_observation()
+        .unwrap();
+    let live = Some((48_000.0, &observer));
+    let output = frame_with_request(&ctx, &song, vec![], 330.0, live).0;
+    let columns = output
+        .shapes
+        .iter()
+        .filter(|clipped| {
+            matches!(clipped.shape, Shape::LineSegment { stroke, .. }
+                if stroke.color == SOLO.gamma_multiply(0.35))
+        })
+        .count();
+    assert_eq!(columns, 320);
 }
