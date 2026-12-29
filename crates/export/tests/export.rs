@@ -1725,6 +1725,28 @@ fn ordinary_sends_reach_the_return_after_the_direct_pulse_unless_main_aligns_the
 }
 
 #[test]
+fn a_legacy_print_uses_its_retained_insert_latency_without_processing_the_print() {
+    let root = TempDir::new().unwrap();
+    let doc = ordinary_sends_project(root.path(), 257);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = manifest["tracks"][1]["devices"].take();
+    manifest["tracks"][1]["devices"] = json!([]);
+    for explicit in [false, true] {
+        if explicit {
+            manifest["tracks"][1]["mainOutput"] = json!(-2);
+        }
+        let doc = doc.with_manifest(manifest.clone()).unwrap();
+        for (footer, latency) in [(None, 16), (Some(0), 0), (Some(16), 16)] {
+            let print = with_print(&doc, 0, 257, footer);
+            let mut expected = [[0.0; 2]; 512];
+            expected[257] = [0.125, 0.0];
+            expected[257 + if explicit { 0 } else { latency }][0] += 0.0625;
+            assert_print_output(&print, RATE, latency, &expected);
+        }
+    }
+}
+
+#[test]
 fn unsaved_freeze_uses_the_same_routing_delay_as_its_saved_print_at_a_new_rate() {
     let root = TempDir::new().unwrap();
     let doc = ordinary_sends_project(root.path(), 257);
