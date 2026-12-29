@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use ndms_project::ProjectDocument;
 use rustix::fs::{RenameFlags, renameat_with};
+use rustix::io::Errno;
 
 use crate::recovery::{FileStamp, stamp_directory};
 use crate::versions::{self, checkout_version_pinned};
@@ -370,7 +371,7 @@ impl WorkingCopy {
             previous::BUNDLE,
             RenameFlags::EXCHANGE,
         )
-        .map_err(|e| io::io_at(root, e.into()))?;
+        .map_err(|error| exchange_error(root, error))?;
         // After the exchange the staging directory owns the user's old data.
         let retained = stage.keep();
         #[cfg(test)]
@@ -399,6 +400,15 @@ impl WorkingCopy {
                 previous,
                 source: Box::new(source),
             })
+    }
+}
+
+/// Linux answers EINVAL and macOS ENOTSUP on a disk that cannot swap two folders.
+fn exchange_error(root: &Path, error: Errno) -> HistoryError {
+    if [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&error) {
+        HistoryError::NoExchange(root.to_owned())
+    } else {
+        io::io_at(root, error.into())
     }
 }
 

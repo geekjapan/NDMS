@@ -53,6 +53,10 @@ pub enum HistoryError {
     #[error("project changed on disk. Save to a new destination to keep both copies: {0}")]
     ChangedProject(PathBuf),
     #[error(
+        "this disk cannot replace a project in one step. Nothing changed. Save to a new destination: {0}"
+    )]
+    NoExchange(PathBuf),
+    #[error(
         "project was exchanged but could not be verified. Check {path} and the retained copy at {previous}: {source}"
     )]
     SaveUnverified {
