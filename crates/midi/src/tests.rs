@@ -109,11 +109,11 @@ fn loop_with_controllers(count: usize, carry: bool) -> MidiTimeline {
     prepare_fixture(json!([{"type":1,"midiClips":clips}]), Value::Null, 48_000)
 }
 
-fn control_value(event: MidiEventKind) -> Option<(u8, u16)> {
-    match event {
-        MidiEventKind::ControlChange { controller, value } => Some((controller, value.into())),
-        MidiEventKind::PitchBend { value } => Some((128, value)),
-        MidiEventKind::ChannelPressure { value } => Some((129, value.into())),
+fn control_value(event: MidiEventKind) -> Option<(u8, f32)> {
+    match event.with_normalized_controller() {
+        MidiEventKind::Controller {
+            controller, value, ..
+        } => Some((controller, value)),
         _ => None,
     }
 }
@@ -132,7 +132,7 @@ fn arrangement_loop_repeats_notes_without_replaying_controller_lanes() {
             .iter()
             .filter_map(|(frame, event)| Some((*frame, control_value(event.kind)?)))
             .collect();
-        let resets = [(108000, (64, 0)), (108000, (128, 8192))];
+        let resets = [(108000, (64, 0.0)), (108000, (128, 0.0))];
         assert_eq!(controls, if count == 17 { &resets[..] } else { &[] });
     }
 }
@@ -164,12 +164,20 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
                     (0, MidiEventKind::NoteOn { pitch: 60, .. }),
                     (
                         0,
-                        MidiEventKind::ControlChange {
+                        MidiEventKind::Controller {
                             controller: 64,
-                            value: 127
+                            value: 1.0,
+                            ..
                         }
                     ),
-                    (0, MidiEventKind::PitchBend { value: 12288 }),
+                    (
+                        0,
+                        MidiEventKind::Controller {
+                            controller: 128,
+                            value: 0.5,
+                            ..
+                        }
+                    ),
                     ..
                 ]
             ),
@@ -179,7 +187,7 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
             .iter()
             .filter_map(|(frame, kind)| Some((*frame, control_value(*kind)?)))
             .collect();
-        assert_eq!(controls, [(0, (64, 0)), (0, (64, 127)), (0, (128, 12288))]);
+        assert_eq!(controls, [(0, (64, 0.0)), (0, (64, 1.0)), (0, (128, 0.5))]);
     }
 }
 
@@ -197,9 +205,9 @@ fn starting_exactly_on_a_control_point_dispatches_both_chase_and_recorded_values
                 }
             })
             .unwrap();
-        let pedal = (64, 127);
-        let wheel = (128, 12288);
-        let mut expected = vec![(0, (64, 0))];
+        let pedal = (64, 1.0);
+        let wheel = (128, 0.5);
+        let mut expected = vec![(0, (64, 0.0))];
         if frame == 21000 {
             expected.extend([(0, pedal), (0, pedal), (0, wheel), (0, wheel)]);
         } else {
@@ -234,7 +242,11 @@ fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
                     value: 19
                 },
                 MidiEventKind::NoteOn { pitch: 60, .. },
-                MidiEventKind::PitchBend { value: 12288 }
+                MidiEventKind::Controller {
+                    controller: 128,
+                    value: 0.5,
+                    ..
+                }
             ]
         ),
         "{kinds:?}"
@@ -258,7 +270,7 @@ fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
             .iter()
             .filter_map(|e| control_value(e.kind))
             .collect();
-        assert_eq!(controls, [(64, 0)]);
+        assert_eq!(controls, [(64, 0.0)]);
     }
 }
 
@@ -282,22 +294,23 @@ fn consolidated_controls_use_the_endpoint_value_for_release() {
         .into_iter()
         .filter_map(|(frame, event)| Some((frame, control_value(event.kind)?)))
         .collect();
+    // The consolidated wheel falls from 0.5 at 57000 to 0 at 108000.
     assert_eq!(
         &controls[..3],
         &[
-            (57000, (64, 127)),
-            (57000, (128, 12288)),
-            (57024, (128, 12286))
+            (57000, (64, 1.0)),
+            (57000, (128, 0.5)),
+            (57024, (128, 0.5 * (108000.0 - 57024.0) / 51000.0))
         ]
     );
     assert_eq!(
         &controls[controls.len() - 5..],
         &[
-            (107968, (128, 8195)),
-            (132000, (64, 127)),
-            (132000, (128, 4096)),
-            (144000, (64, 0)),
-            (144000, (128, 8192)),
+            (107968, (128, 0.5 * (108000.0 - 107968.0) / 51000.0)),
+            (132000, (64, 1.0)),
+            (132000, (128, -0.5)),
+            (144000, (64, 0.0)),
+            (144000, (128, 0.0)),
         ]
     );
 }
@@ -400,9 +413,10 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
     assert_ne!(onsets[0].0, onsets[1].0);
     assert!(matches!(
         events.iter().find(|event| event.0 == 500).unwrap().1.kind,
-        MidiEventKind::ControlChange {
+        MidiEventKind::Controller {
             controller: 64,
-            value: 127
+            value: 1.0,
+            ..
         }
     ));
     assert!(events.iter().any(|(frame, event)| *frame == 500 && matches!(event.kind,
@@ -420,13 +434,21 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
     assert!(events.iter().any(|(frame, event)| *frame == 1500
         && matches!(
             event.kind,
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
-                value: 0
+                value: 0.0,
+                ..
             }
         )));
     assert!(events.iter().any(|(frame, event)| *frame == 1500
-        && matches!(event.kind, MidiEventKind::PitchBend { value: 8192 })));
+        && matches!(
+            event.kind,
+            MidiEventKind::Controller {
+                controller: 128,
+                value: 0.0,
+                ..
+            }
+        )));
 }
 
 fn scene_fixture() -> MidiTimeline {
@@ -631,14 +653,15 @@ fn tempo_map_and_track_automation_share_the_same_clock() {
     let sustain: Vec<_> = events
         .iter()
         .filter_map(|(frame, event)| match event.kind {
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => Some((*frame, value)),
             _ => None,
         })
         .collect();
-    assert_eq!(sustain, [(0, 127), (500, 0)]);
+    assert_eq!(sustain, [(0, 1.0), (500, 0.0)]);
     let n = notes(&events);
     assert_eq!((n[0].0, n[1].0), (1000, 1500));
     let mut track = Vec::new();
