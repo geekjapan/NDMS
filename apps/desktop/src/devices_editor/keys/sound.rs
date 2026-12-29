@@ -78,13 +78,7 @@ impl Panel<'_> {
             ("age", "Age", PERCENT),
             ("stretch", "Stretch", PERCENT),
         ] {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(50., 18.),
-                    egui::Label::new(RichText::new(label).small()),
-                );
-                self.number(ui, id, label, scale);
-            });
+            self.slider(ui, id, label, scale);
         }
         let count = |i: usize| scope.get(i).copied().unwrap_or_default().round() as usize;
         let (active, held, sustained) = (count(0), count(2), count(3));

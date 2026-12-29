@@ -201,6 +201,40 @@ fn f1264_sound_fields_accept_musical_units_and_change_one_value_per_undo() {
 }
 
 #[test]
+fn f1264_play_sliders_preview_then_commit_one_edit_each() {
+    let mut ui = Harness::new("keys/Mk I Stage");
+    ui.height = 940.;
+    for (label, id, expected) in [
+        ("Tune", "tune", "50 ct"),
+        ("Age", "age", "100%"),
+        ("Stretch", "stretch", "100%"),
+    ] {
+        let before = values(&ui.session);
+        let anchor = editor::text_position(&ui.frame(vec![]).0, label);
+        let start = anchor + egui::vec2(44., 0.);
+        let end = start + egui::vec2(40., 0.);
+        assert!(
+            ui.frame(vec![Event::PointerMoved(start), button(start, true)])
+                .1
+                .is_empty()
+        );
+        let (preview, edits) = ui.frame(vec![Event::PointerMoved(end)]);
+        assert!(edits.is_empty());
+        editor::text_position(&preview, expected);
+        let edits = ui.frame(vec![button(end, false)]).1;
+        assert_eq!(edits.len(), 1, "{label}");
+        ui.apply(&edits);
+        let mut after = before.clone();
+        after[index(id)] = 1.;
+        assert_eq!(values(&ui.session), after);
+        ui.session.undo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), before);
+        ui.session.redo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), after);
+    }
+}
+
+#[test]
 fn f1264_fx_switches_and_fields_preserve_the_rest_of_the_chain() {
     let mut ui = Harness::new("keys/Mk I Stage");
     ui.height = 940.;
@@ -292,6 +326,11 @@ fn f1264_small_controls_share_the_large_sound_and_fx_settings() {
         expected[index(id)] = value;
         assert_eq!(values(&ui.session), expected);
     }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("small.nota");
+    ndms_storage::save_as(ui.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), expected);
     ui.pick("L");
     editor::text_position(&ui.frame(vec![]).0, "43%");
     ui.pick("FX");

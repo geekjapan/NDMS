@@ -85,6 +85,93 @@ impl Panel<'_> {
         on
     }
 
+    pub(super) fn slider(&mut self, ui: &mut Ui, id: &str, label: &str, scale: Quantity) {
+        let Some((index, original)) = self.parameter(id) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            let title = ui.add_sized(
+                vec2(40., 18.),
+                egui::Label::new(RichText::new(label).small()),
+            );
+            let (rect, slider) = ui.allocate_exact_size(vec2(40., 18.), Sense::click_and_drag());
+            let slider = slider
+                .labelled_by(title.id)
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            let track = rect.shrink(3.);
+            let raw = self.adjust(ui, &slider, index, original, |_, pos| {
+                f64::from((pos.x - track.left()) / track.width())
+            });
+            let p = ui.painter();
+            let y = track.center().y;
+            let from = if id == "tune" {
+                track.center().x
+            } else {
+                track.left()
+            };
+            let x = track.left() + track.width() * raw as f32;
+            p.hline(track.x_range(), y, Stroke::new(2., theme::GRID));
+            p.hline(from.min(x)..=from.max(x), y, Stroke::new(2., theme::AMBER));
+            p.circle_filled(egui::pos2(x, y), 3., theme::INK);
+            let field = self.field(ui, index, raw, label, scale);
+            if graph_entry::option_clicked(ui, &slider) {
+                field.request_focus();
+            }
+        });
+    }
+
+    fn adjust(
+        &mut self,
+        ui: &Ui,
+        control: &egui::Response,
+        index: usize,
+        original: f64,
+        position: impl FnOnce(f32, egui::Pos2) -> f64,
+    ) -> f64 {
+        instrument_control(ui, control, self.card, self.chain, index);
+        let key = control.id.with("drag");
+        let start = ui.data_mut(|d| d.remove_temp::<Option<(Stamp, f32)>>(key).flatten());
+        let primary = PointerButton::Primary;
+        let parameter = &self.definitions[index];
+        if graph_entry::option_clicked(ui, control)
+            || ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
+        {
+            return original;
+        }
+        if control.double_clicked_by(primary) {
+            self.set(parameter.id, f64::from(parameter.default));
+            return original;
+        }
+        let Some(pos) = control.interact_pointer_pos() else {
+            return original;
+        };
+        let stamp = self.chain.session.stamp();
+        let click = control.clicked_by(primary);
+        let down = control.is_pointer_button_down_on();
+        let y = if (down || click) && ui.input(|i| i.pointer.primary_pressed()) {
+            pos.y
+        } else if let Some((owner, y)) = start
+            && owner == stamp
+        {
+            y
+        } else {
+            return original;
+        };
+        if down {
+            ui.data_mut(|d| d.insert_temp(key, Some((stamp, y))));
+        }
+        if !click && !control.dragged_by(primary) && !control.drag_stopped_by(primary) {
+            return original;
+        }
+        let raw = position(y, pos).clamp(0., 1.);
+        let touch = mixer::pointer_touch(ui, control, raw, original);
+        record_touch(ui, self.card, self.chain, index, touch);
+        if click || touch.is_some_and(|(_, released)| released) {
+            self.set(parameter.id, raw);
+        }
+        raw
+    }
+
     pub(super) fn number(&mut self, ui: &mut Ui, id: &str, label: &str, scale: Quantity) {
         let Some((index, raw)) = self.parameter(id) else {
             return;
@@ -116,7 +203,6 @@ impl Panel<'_> {
         let Some((index, original)) = self.parameter(id) else {
             return;
         };
-        let stamp = self.chain.session.stamp();
         ui.push_id(id, |ui| {
             let title = ui.small(label);
             cv_control(ui, &title, index);
@@ -130,44 +216,18 @@ impl Panel<'_> {
                 .on_hover_text(format!(
                     "{label} · Drag vertically · Alt-click to type · Double-click to reset"
                 ));
-            instrument_control(ui, &knob, self.card, self.chain, index);
-            let key = knob.id.with("drag");
-            let start = ui.data_mut(|d| d.remove_temp::<Option<(Stamp, f32)>>(key).flatten());
-            let mut raw = original;
-            let primary = PointerButton::Primary;
-            let typing = graph_entry::option_clicked(ui, &knob);
-            if knob.double_clicked_by(primary) && !typing {
-                self.set(id, f64::from(self.definitions[index].default));
-            } else if ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape))
-                && let Some(pos) = knob.interact_pointer_pos()
-            {
-                if ui.input(|i| i.pointer.primary_pressed()) && knob.is_pointer_button_down_on() {
-                    ui.data_mut(|d| d.insert_temp(key, Some((stamp, pos.y))));
-                } else if let Some((owner, y)) = start
-                    && owner == stamp
-                {
-                    if knob.is_pointer_button_down_on() {
-                        ui.data_mut(|d| d.insert_temp(key, Some((owner, y))));
-                    }
-                    if knob.dragged_by(primary) || knob.drag_stopped_by(primary) {
-                        let pixels = if ui.input(|i| i.modifiers.shift) {
-                            1400.
-                        } else {
-                            140.
-                        };
-                        raw = (original + f64::from(y - pos.y) / pixels).clamp(0., 1.);
-                        let touch = mixer::pointer_touch(ui, &knob, raw, original);
-                        record_touch(ui, self.card, self.chain, index, touch);
-                        if touch.is_some_and(|(_, released)| released) {
-                            self.set(id, raw);
-                        }
-                    }
-                }
-            }
+            let pixels = if ui.input(|i| i.modifiers.shift) {
+                1400.
+            } else {
+                140.
+            };
+            let raw = self.adjust(ui, &knob, index, original, |y, pos| {
+                original + f64::from(y - pos.y) / pixels
+            });
             let accent = matches!(id, "velhard" | "keybright" | "tremdepth");
             draw_knob(ui, rect, raw as f32, accent);
             let field = self.field(ui, index, raw, label, scale);
-            if typing {
+            if graph_entry::option_clicked(ui, &knob) {
                 field.request_focus();
             }
         });
