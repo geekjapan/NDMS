@@ -370,7 +370,7 @@ impl BrowserState {
                         let label = if restorable {
                             "Restore to original location"
                         } else {
-                            "Move to Trash…"
+                            "Move to Project Trash…"
                         };
                         if ui
                             .add_enabled(

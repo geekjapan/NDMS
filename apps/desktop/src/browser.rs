@@ -2853,14 +2853,17 @@ impl BrowserState {
             .filter(|_| self.mcp_preset_store_available())
             .ok_or("Saved preset storage is unavailable.")?;
         if let Some((path, folder)) = action.reveal_target(&self.preferences, &path)? {
-            return if folder {
-                crate::file_reveal::reveal_folder(&path)
+            if folder {
+                crate::file_reveal::reveal_folder(&path)?;
             } else {
-                crate::file_reveal::reveal(&path)
-            };
+                crate::file_reveal::reveal(&path)?;
+            }
+            // Some file managers can only open the containing directory.
+            self.notice = Some(Ok(path.display().to_string()));
+            return Ok(());
         }
-        let system_copy = matches!(action, presets::StorageAction::TrashWithSystemCopy(_));
-        if system_copy && self.system_trash.busy() {
+        let system = matches!(action, presets::StorageAction::SystemTrash(_));
+        if self.system_trash.busy() {
             return Err("A System Trash operation is still in progress.".into());
         }
         let notice = action.move_preset(&mut self.preferences, &path)?;
@@ -2868,9 +2871,8 @@ impl BrowserState {
         self.presets.clear_storage_selection();
         self.preset_preview.reset_selection();
         self.dismiss_device_audition();
-        if system_copy {
-            // A preset is one entry in shared settings. Only send a standalone copy,
-            // after committing the local move so OS failure cannot lose the preset.
+        if system {
+            // The recovery entry must be durable before handing off the actual file.
             let moved = self
                 .preferences
                 .preset_trash
@@ -2878,9 +2880,9 @@ impl BrowserState {
                 .expect("preset just moved");
             self.preferences
                 .revealable_path(&path)
-                .and_then(|settings| self.system_trash.send_preset_copy(&settings, moved))
+                .and_then(|settings| self.system_trash.start_preset(&settings, moved))
                 .map_err(|error| {
-                    format!("Preset saved in Preset Trash. Could not send the copy: {error}")
+                    format!("Preset saved in Preset Trash. System Trash unavailable. {error}")
                 })?;
         }
         self.notice = Some(Ok(notice));

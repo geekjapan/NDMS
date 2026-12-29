@@ -921,6 +921,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
 
         let forged = Preset {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name: "Untrusted fixture".into(),
             family: if kind == RackKind::Audio {
@@ -1240,6 +1241,7 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     incoming.chains[0].effects[2].bypassed = false;
     let reviewed = Preset {
         identity: Arc::new(()),
+        file_id: Default::default(),
         trash_position: None,
         name: "Reviewed rack".into(),
         family: Family::Audio,

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(super) mod files;
+
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
@@ -57,6 +59,8 @@ impl Family {
 pub(super) struct Preset {
     #[serde(skip)]
     identity: Arc<()>,
+    #[serde(default, skip_serializing_if = "unnumbered")]
+    file_id: std::cell::Cell<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trash_position: Option<usize>,
     name: String,
@@ -287,6 +291,10 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
     }
 }
 
+fn unnumbered(id: &std::cell::Cell<u64>) -> bool {
+    id.get() == 0
+}
+
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.rack.is_some()
@@ -317,6 +325,7 @@ impl Preset {
         };
         let preset = Self {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name: save.display_name.clone(),
             family,
@@ -454,6 +463,7 @@ impl Device<'_> {
                 .map_err(|error| format!("Could not save rack preset: {error}"))?;
             return Ok(Preset {
                 identity: Arc::new(()),
+                file_id: Default::default(),
                 trash_position: None,
                 name,
                 family: self.family,
@@ -501,6 +511,7 @@ impl Device<'_> {
         };
         Ok(Preset {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name,
             family: self.family,
@@ -556,7 +567,7 @@ pub(super) enum StorageAction {
     RevealPreset(Arc<()>),
     RevealFolder,
     Trash(Arc<()>),
-    TrashWithSystemCopy(Arc<()>),
+    SystemTrash(Arc<()>),
     Restore(Arc<()>),
 }
 
@@ -786,10 +797,7 @@ impl PresetState {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(
-                            storage_available,
-                            egui::Button::new("Move to Preset Trash…"),
-                        )
+                        .add_enabled(storage_available, egui::Button::new("Delete preset…"))
                         .clicked()
                     {
                         self.confirm_trash(preset);
@@ -980,14 +988,12 @@ impl PresetState {
             Some(PresetDialog::ConfirmTrash { identity, name }) => {
                 let modal = egui::Modal::new("confirm-saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Move saved preset to Preset Trash?");
+                    ui.heading("Where should this preset go?");
                     ui.label(name);
                     ui.label("You can restore this preset from Preset Trash.");
-                    let copy = super::system_trash::SUPPORTED && {
-                        ui.label(
-                            "You can also send a JSON copy of just this preset to System Trash.",
-                        );
-                        let button = ui.button("Move to Preset Trash and send a copy");
+                    let system = super::system_trash::SUPPORTED && {
+                        ui.label("System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash.");
+                        let button = ui.button("Move to System Trash");
                         project_focus(ui, button).clicked()
                     };
                     let buttons = ui
@@ -1000,16 +1006,15 @@ impl PresetState {
                             )
                         })
                         .inner;
-                    (buttons, copy)
+                    (buttons, system)
                 });
-                let ((cancel, confirm), copy) = modal.inner;
-                if copy {
-                    self.storage_action =
-                        Some(StorageAction::TrashWithSystemCopy(identity.clone()));
+                let ((cancel, confirm), system) = modal.inner;
+                if system {
+                    self.storage_action = Some(StorageAction::SystemTrash(identity.clone()));
                 } else if confirm {
                     self.storage_action = Some(StorageAction::Trash(identity.clone()));
                 }
-                if copy || confirm || cancel || modal.should_close() {
+                if system || confirm || cancel || modal.should_close() {
                     self.dialog = None;
                 }
             }
@@ -1117,23 +1122,24 @@ impl StorageAction {
         preferences: &Preferences,
         path: &Path,
     ) -> Result<Option<(std::path::PathBuf, bool)>, String> {
-        let folder = match self {
-            Self::RevealPreset(identity) => {
-                find_preset(&preferences.presets, identity)?;
-                false
-            }
-            Self::RevealFolder => true,
+        let selected = match self {
+            Self::RevealPreset(identity) => Some(find_preset(&preferences.presets, identity)?),
+            Self::RevealFolder => None,
             _ => return Ok(None),
         };
-        let path = preferences.revealable_path(path)?;
-        Ok(Some((
-            if folder {
-                path.parent().expect("settings directory").to_owned()
-            } else {
-                path
-            },
-            folder,
-        )))
+        let settings = preferences.revealable_path(path)?;
+        let root = settings.parent().expect("settings directory");
+        let store = ndms_scripts::LibraryDirectory::open(root, false).map_err(|e| e.to_string())?;
+        let _lock = store.update_lock().map_err(|e| e.to_string())?;
+        preferences.revealable_path(path)?;
+        if let Some(index) = selected {
+            let (dir, name, _) = preferences.presets[index]
+                .checked_preset_file(&settings, false)
+                .map_err(|e| e.to_string())?;
+            return Ok(Some((dir.path().join(name), false)));
+        }
+        let folder = files::active_folder(root, &preferences.presets).map_err(|e| e.to_string())?;
+        Ok(Some((folder, true)))
     }
 
     pub(super) fn move_preset(
@@ -1142,17 +1148,26 @@ impl StorageAction {
         path: &Path,
     ) -> Result<String, String> {
         let (restore, identity) = match self {
-            Self::Trash(identity) | Self::TrashWithSystemCopy(identity) => (false, identity),
+            Self::Trash(identity) | Self::SystemTrash(identity) => (false, identity),
             Self::Restore(identity) => (true, identity),
             _ => unreachable!("reveal action cannot move a preset"),
         };
+        let source = if restore {
+            &preferences.preset_trash
+        } else {
+            &preferences.presets
+        };
+        let index = find_preset(source, &identity)?;
+        if unnumbered(&source[index].file_id) {
+            preferences.save(path)?;
+        }
         let (source, destination) = if restore {
             (&mut preferences.preset_trash, &mut preferences.presets)
         } else {
             (&mut preferences.presets, &mut preferences.preset_trash)
         };
-        let index = find_preset(source, &identity)?;
         let mut moved = source.remove(index);
+        let original = moved.clone();
         let old_position = moved.trash_position;
         let (insertion, new_name) = if restore {
             let insertion = old_position.map_or(destination.len(), |position| {
@@ -1181,20 +1196,23 @@ impl StorageAction {
             moved.trash_position = Some(position);
             (destination.len(), None)
         };
-        let old_name = new_name.map(|name| std::mem::replace(&mut moved.name, name));
+        if let Some(name) = new_name {
+            moved.name = name;
+        }
         destination.insert(insertion, moved);
-        if let Err(error) = preferences.save(path) {
+        let after = if restore {
+            &preferences.presets[insertion]
+        } else {
+            &preferences.preset_trash[insertion]
+        };
+        if let Err(error) = preferences.save_with_move(path, Some((&original, after, restore))) {
             let (source, destination) = if restore {
                 (&mut preferences.preset_trash, &mut preferences.presets)
             } else {
                 (&mut preferences.presets, &mut preferences.preset_trash)
             };
-            let mut moved = destination.remove(insertion);
-            moved.trash_position = old_position;
-            if let Some(old_name) = old_name {
-                moved.name = old_name;
-            }
-            source.insert(index, moved);
+            destination.remove(insertion);
+            source.insert(index, original);
             return Err(error);
         }
         let destination = if restore {
@@ -1204,7 +1222,7 @@ impl StorageAction {
         };
         let moved = &mut destination[insertion];
         moved.identity = Arc::new(());
-        Ok(if old_name.is_some() {
+        Ok(if moved.name != original.name {
             format!("Saved preset restored as “{}”.", moved.name)
         } else if restore {
             "Saved preset restored.".into()
@@ -1262,9 +1280,9 @@ fn reveal_label(folder: bool) -> String {
         "Show"
     };
     let target = if folder {
-        "preset storage folder"
+        "presets folder"
     } else {
-        "preset storage"
+        "preset file"
     };
     format!("{verb} {target} in {manager}")
 }

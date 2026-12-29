@@ -182,11 +182,20 @@ impl Preferences {
             Self::default()
         };
         location.check(&SettingsLocation::resolve(path)?)?;
+        super::presets::files::number_presets(&settings, None).map_err(settings_access)?;
         settings.location.replace(Some(location));
         Ok(settings)
     }
 
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_with_move(path, None)
+    }
+
+    pub(super) fn save_with_move(
+        &self,
+        path: &Path,
+        movement: Option<(&Preset, &Preset, bool)>,
+    ) -> Result<(), String> {
         let location = self.resolve_location(path)?;
         let expected = self.revision.get();
         let directory = LibraryDirectory::open(location.folder(), expected.is_none())
@@ -195,6 +204,9 @@ impl Preferences {
         let location = location.pin_folder(&directory);
         let name = location.name();
         let _lock = directory.update_lock().map_err(settings_access)?;
+        self.check_revision(&directory, name)?;
+        super::presets::files::number_presets(self, Some(directory.path()))
+            .map_err(settings_access)?;
 
         let mut contents = None;
         let stage = directory
@@ -210,12 +222,22 @@ impl Preferences {
         let file = stage.file_identity().map_err(settings_access)?;
         self.check_revision(&directory, name)?;
         location.check(&self.resolve_location(path)?)?;
-        if let Some(expected) = expected {
+        if let Some((before, after, restore)) = movement {
+            super::presets::files::transfer(directory.path(), before, after, restore)
+                .map_err(settings_access)?;
+        }
+        let published = if let Some(expected) = expected {
             stage.replace_checked(name, expected.file)
         } else {
             stage.publish_new(name)
+        };
+        if let Err(error) = published {
+            if let Some((before, after, restore)) = movement {
+                super::presets::files::transfer(directory.path(), after, before, !restore)
+                    .map_err(settings_access)?;
+            }
+            return Err(settings_access(error));
         }
-        .map_err(settings_access)?;
 
         self.revision.set(Some(SettingsRevision {
             directory: directory.identity(),
