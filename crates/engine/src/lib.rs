@@ -1115,6 +1115,11 @@ impl Renderer {
                 session_audio,
                 silent_monitor_inputs,
                 routing_activity,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
+                hosted_clock,
                 ..
             } = self;
             let activity = routing_activity.as_ref().map(|activity| activity.block());
@@ -1150,6 +1155,13 @@ impl Renderer {
             };
             let session_meter = midi.as_ref().and_then(|midi| midi.player.scene_meter());
             effects.set_session_meter(start, session_meter, clocks);
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            if let Some(clock) = hosted_clock {
+                clock.set_scene_meter(session_meter);
+            }
             let click = (!preview)
                 .then_some(metronome.as_mut())
                 .flatten()
@@ -2651,6 +2663,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub rack_replays: &'a [LiveMidiEvent],
     pub external_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
+    /// The signature of the applied scene, which leads the base signature.
+    pub scene_meter: Option<SessionMeter>,
     rack: ndms_mixer::RackKeyBlock<'a>,
     target: usize,
     before: &'a [TrackSource],
@@ -2757,6 +2771,7 @@ fn keyed_source<'a>(
             rack_replays: &[],
             external_replays: &[],
             direct,
+            scene_meter: None,
             rack,
             target,
             before,

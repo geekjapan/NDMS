@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 use ndms_effects::DeviceAction;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
-use ndms_transport::MeterMap;
+use ndms_transport::{MeterMap, MeterMarker};
 use serde_json::Value;
 
 use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
@@ -224,6 +224,7 @@ struct Controls {
 pub(crate) struct Pendulum {
     rate: f64,
     meter: MeterMap,
+    scene_meter: Option<MeterMarker>,
     clock: Clock,
     /// The clock of the last block that was not asleep.
     shown: Clock,
@@ -258,6 +259,7 @@ impl Pendulum {
             rate: sample_rate,
             // The meter only labels the readout. The transport reports a broken one.
             meter: MeterMap::from_manifest(doc.manifest()).unwrap_or_default(),
+            scene_meter: None,
             clock: Clock::default(),
             shown: Clock::default(),
             steps: BarSteps::default(),
@@ -668,8 +670,10 @@ impl VoiceEngine for Pendulum {
         self.set_samples_per_beat(samples_per_beat);
         self.clock.playing = playing;
         if beat.is_finite() {
-            self.clock
-                .set_meter(self.meter.at_beat(beat + 1e-10).marker);
+            // A scene sets the base signature and markers lead it (Transport.cpp:73-83).
+            let scene = self.scene_meter.filter(|_| !self.meter.has_markers());
+            let song = || self.meter.at_beat(beat + 1e-10).marker;
+            self.clock.set_meter(scene.unwrap_or_else(song));
         }
         if playing && beat.is_finite() {
             if beat < self.clock.beat - 2.0 / self.clock.spb {
@@ -678,6 +682,10 @@ impl VoiceEngine for Pendulum {
             }
             self.clock.beat = beat;
         }
+    }
+
+    fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        self.scene_meter = meter;
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {

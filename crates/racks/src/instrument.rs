@@ -8,7 +8,7 @@ use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMarker, TempoMap};
 use rayon_core::ThreadPool;
 use serde_json::json;
 
@@ -1077,6 +1077,17 @@ impl InstrumentRack {
 
     /// Set where Nota would end the rack call that starts with the next `process`.
     /// See [`ndms_effects::Processor::set_ramp_frames`].
+    /// Hand the signature a launched scene set to every instrument in the rack.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        for branch in &mut self.branches {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.set_scene_meter(meter),
+                Some(Source::Drum(nested)) => nested.set_scene_meter(meter),
+                _ => {}
+            }
+        }
+    }
+
     pub fn set_ramp_frames(&mut self, frames: usize) {
         self.ramp_frames = frames;
     }

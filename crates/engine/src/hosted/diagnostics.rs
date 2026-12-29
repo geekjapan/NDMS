@@ -48,6 +48,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
             budget: super::budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
+            scene_meter: 0.into(),
         }),
         automation::AutomationLanes::empty(rate),
     )?;

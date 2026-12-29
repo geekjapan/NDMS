@@ -64,6 +64,7 @@ use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
+use ndms_transport::MeterMarker;
 use rayon_core::ThreadPool;
 use serde_json::Value;
 use thiserror::Error;
@@ -326,6 +327,7 @@ pub(crate) trait VoiceEngine: Send {
     fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
         self.set_samples_per_beat(samples_per_beat);
     }
+    fn set_scene_meter(&mut self, _: Option<MeterMarker>) {}
 }
 
 pub const SAMPLE_PLAYHEADS: usize = 8;
@@ -823,6 +825,14 @@ impl Instrument {
     pub fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
         if let Some(device) = &mut self.device {
             device.set_transport(beat, samples_per_beat, playing);
+        }
+    }
+
+    /// The signature a launched scene set. It replaces the song's own until the song has
+    /// signature markers, and holds from the next `set_transport` on.
+    pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
+        if let Some(device) = &mut self.device {
+            device.set_scene_meter(meter);
         }
     }
 
