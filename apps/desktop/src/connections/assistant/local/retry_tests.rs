@@ -710,7 +710,7 @@ fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
                         assert!(matches!(action, AssistantAction::PollTool));
                         assert!(!panel.poll_tool(
                             &mut session,
-                            &scripts,
+                            (&scripts, false),
                             false,
                             Default::default()
                         ));

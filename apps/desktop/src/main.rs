@@ -2947,7 +2947,7 @@ impl Desktop {
                 if let Some(workspace) = &mut self.workspace
                     && self.assistant.poll_tool(
                         &mut workspace.session,
-                        &self.scripts,
+                        (&self.scripts, self.scripts_visible),
                         recording,
                         ScriptTransport {
                             playing: self.playback.playing,

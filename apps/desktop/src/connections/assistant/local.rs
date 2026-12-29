@@ -171,15 +171,13 @@ impl LocalPanel {
             .as_ref()
             .and_then(|p| p.run.as_ref())
             .or(self.continuation.as_ref());
-        if active.is_some_and(|run| run.offer.script_context.as_deref() != access.script_context) {
-            self.cancel();
-            self.status = Some("The focused script changed. Send a fresh request.");
-        } else if let Some(run) = active
+        if let Some(run) = active
             && let Err(reason) = run.offer.current(
                 access.session,
                 target.map(|t| t.track),
                 access.device,
                 access.scripts,
+                access.script_context,
             )
         {
             self.cancel();

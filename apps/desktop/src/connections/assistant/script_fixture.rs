@@ -40,3 +40,23 @@ pub(crate) fn publish(
         }
     }
 }
+
+pub(crate) fn open_patch(
+    panel: &mut ScriptPanel,
+    session: &mut ProjectSession,
+    patch: &str,
+) -> String {
+    let id = panel.stage_mcp_patch(session, None, patch, "").unwrap();
+    panel.author(Intent::ReviewMcpDraft, session).unwrap();
+    panel.author(Intent::SaveDraft, session).unwrap();
+    panel.dispatch(
+        ScriptAction {
+            stamp: session.stamp(),
+            intent: Intent::Review(0),
+        },
+        session,
+        &Context::default(),
+        ScriptTransport::default(),
+    );
+    id
+}

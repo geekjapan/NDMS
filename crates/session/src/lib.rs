@@ -283,11 +283,51 @@ pub struct ProjectSession {
     saved_identity: Option<(u64, Arc<Identities>)>,
     undo: VecDeque<History>,
     redo: Vec<History>,
+    preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     velocity_wheel: Option<(Stamp, Stamp)>,
+}
+
+/// Owned by one request, including while it waits for approval between edits.
+#[derive(Debug, Default)]
+pub struct UndoGroup {
+    last: Option<Stamp>,
+}
+
+impl UndoGroup {
+    /// Whether another preview would extend the last undo step.
+    pub fn can_continue(&self, session: &ProjectSession) -> bool {
+        self.last == Some(session.stamp)
+            && session
+                .saved_identity
+                .as_ref()
+                .is_none_or(|(revision, _)| *revision != session.stamp.revision)
+            && matches!(session.undo.back(), Some(History::Snapshot(_)))
+            && session.redo.is_empty()
+    }
+
+    /// Scope the group to a synchronous preview commit. Other edits and saves break the chain.
+    pub fn commit<T, E>(
+        &mut self,
+        session: &mut ProjectSession,
+        commit: impl FnOnce(&mut ProjectSession) -> Result<T, E>,
+    ) -> Result<T, E> {
+        struct Scope<'a>(&'a mut ProjectSession);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                self.0.preview_group = None;
+            }
+        }
+
+        session.preview_group = Some(Self { last: self.last });
+        let scope = Scope(session);
+        let result = commit(scope.0)?;
+        *self = scope.0.preview_group.take().unwrap_or_default();
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -501,6 +541,7 @@ impl ProjectSession {
             },
             undo: VecDeque::new(),
             redo: Vec::new(),
+            preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
             last_controller_edit: None,
@@ -1132,7 +1173,17 @@ impl ProjectSession {
     }
 
     pub fn commit_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
-        self.commit_preview_with_history(preview, false)
+        let Some(group) = &self.preview_group else {
+            return self.commit_preview_with_history(preview, false);
+        };
+        let continuing = group.can_continue(self);
+        let records = preview.record_history
+            && !Arc::ptr_eq(&preview.snapshot.document, &self.current.document);
+        let stamp = self.commit_preview_with_history(preview, continuing)?;
+        if records {
+            self.preview_group = Some(UndoGroup { last: Some(stamp) });
+        }
+        Ok(stamp)
     }
 
     fn commit_preview_with_history(
