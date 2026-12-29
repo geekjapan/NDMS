@@ -2,10 +2,7 @@
 // Partition layout adapted from Nota's ChamberKernel at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-mod fft;
-
-use crate::Frame;
-use fft::RealFft;
+use crate::{Frame, spectral::fft::RealFft};
 use num_complex::Complex32 as Bin;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -251,13 +248,22 @@ impl Spectrum {
         for path in paths {
             if slot.active[path.input] {
                 self.active[path.output] = true;
-                fft::accumulate(
+                accumulate(
                     &mut self.channels[path.output],
                     &slot.channels[path.input],
                     &kernel[path.impulse][part * bins..(part + 1) * bins],
                 );
             }
         }
+    }
+}
+
+fn accumulate(sum: &mut [Bin], input: &[Bin], kernel: &[Bin]) {
+    // Packed real spectra store independent DC and Nyquist values in bin zero.
+    sum[0].re += input[0].re * kernel[0].re;
+    sum[0].im += input[0].im * kernel[0].im;
+    for ((acc, x), h) in sum[1..].iter_mut().zip(&input[1..]).zip(&kernel[1..]) {
+        *acc += x * h;
     }
 }
 

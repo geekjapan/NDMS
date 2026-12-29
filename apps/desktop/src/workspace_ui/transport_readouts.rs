@@ -18,6 +18,7 @@ pub(super) struct Clock {
     pub meter_locked: bool,
     pub(super) scene_meter: Option<MeterMarker>,
     seconds: f64,
+    count_in: Option<String>,
 }
 
 impl Clock {
@@ -51,6 +52,7 @@ impl Clock {
             meter_locked,
             scene_meter,
             seconds,
+            count_in: playback.count_in_readout(),
         }
     }
 }
@@ -62,7 +64,9 @@ pub(super) fn position(
     show_time: &mut bool,
     language: Language,
 ) {
-    let (text, unit) = if *show_time {
+    let (text, unit) = if let Some(count_in) = &clock.count_in {
+        (count_in.clone(), "count-in")
+    } else if *show_time {
         (super::time_ruler::time_text(clock.seconds, 3), "time")
     } else {
         let (bar, bar_start, denominator) = if let Some(meter) = clock.scene_meter {
@@ -279,6 +283,7 @@ mod tests {
                 meter_locked: false,
                 scene_meter: Some(meter),
                 seconds: 0.0,
+                count_in: None,
             };
             let output = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

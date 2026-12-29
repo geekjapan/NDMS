@@ -48,7 +48,7 @@ enum Column {
 
 impl Desktop {
     pub(crate) fn move_session_selection(&mut self, step: SessionStep, ctx: &Context) {
-        if self.view != View::Session || self.recording.busy() || self.after_export.is_some() {
+        if self.view != View::Session || self.after_export.is_some() {
             return;
         }
         let Some(workspace) = &self.workspace else {
