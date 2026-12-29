@@ -130,10 +130,13 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
         .unwrap()
         .remove(0);
     let plugin = descriptor.id;
+    let name = descriptor.name.clone();
     let ctx = Context::default();
     ctx.enable_accesskit();
     let mut app = Desktop::empty(None, Vec::new());
     app.replace(crate::project_template::new(), &ctx);
+    let library = tempfile::tempdir().unwrap();
+    app.browser.configure(Some(library.path().into()));
     let session = &mut app.workspace.as_mut().unwrap().session;
     let track = session.track_id(1).unwrap();
     session
@@ -174,6 +177,47 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
         screen.app.workspace.as_ref().unwrap().session.stamp(),
         before
     );
+    screen.input("Save preset", None);
+    screen.input("Save to Presets", None);
+    screen.wait("Preset saved.");
+    assert_eq!(
+        screen.app.workspace.as_ref().unwrap().session.stamp(),
+        before
+    );
+    screen.input("Close without saving", None);
+    screen.wait("Open editor");
+    screen.app.browser.configure(Some(library.path().into()));
+    screen.input("Load preset", None);
+    screen.input(&format!("Load {name}"), None);
+    screen.wait("Preset loaded.");
+    assert_eq!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .stamp()
+            .revision,
+        before.revision + 1
+    );
+    screen.app.dispatch(Action::Undo, &screen.ctx);
+    assert!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][1]["devices"][0]["state"]
+            .is_null()
+    );
+    screen.app.dispatch(Action::Redo, &screen.ctx);
+    screen.input("Open editor", None);
+    screen.wait("25 %");
+    screen.input(parameter, Some(0.5));
+    screen.wait("50 %");
     screen.input("Save plug-in settings", None);
     screen.wait("Open editor");
     let state = |screen: &Screen| {
@@ -189,18 +233,18 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     };
     let saved = state(&screen).unwrap();
     screen.app.dispatch(Action::Undo, &screen.ctx);
-    assert_eq!(state(&screen), None);
+    assert_ne!(state(&screen).unwrap(), saved);
     screen.app.dispatch(Action::Redo, &screen.ctx);
     assert_eq!(state(&screen).as_ref(), Some(&saved));
     screen.input("Open editor", None);
-    screen.wait("25 %");
+    screen.wait("50 %");
     screen.input(parameter, Some(0.75));
     screen.wait("75 %");
     screen.input("Close without saving", None);
     screen.wait("Open editor");
     assert_eq!(state(&screen).as_ref(), Some(&saved));
     screen.input("Open editor", None);
-    screen.wait("25 %");
+    screen.wait("50 %");
     screen.input(parameter, Some(0.75));
     screen.wait("75 %");
     let dir = tempfile::tempdir().unwrap();
