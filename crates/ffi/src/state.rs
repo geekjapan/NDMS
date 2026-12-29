@@ -2934,6 +2934,11 @@ impl Engine {
         self.position.beat(&self.tempo, self.rate)
     }
 
+    /// The part of a frame that the playhead is past its whole frame.
+    pub(crate) fn frame_fraction(&self) -> f64 {
+        self.position.phase()
+    }
+
     /// The tempo that plays now, including a hand-held one.
     pub(crate) fn tempo(&self) -> &TempoMap {
         &self.tempo

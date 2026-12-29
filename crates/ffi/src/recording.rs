@@ -1365,12 +1365,13 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
             .map(|clock| clock.beat)
             .or_else(|| (event.frame == renderer.position()).then(|| renderer.session_beat()))
     });
+    let fraction = engine.frame_fraction();
     let Some(take) = &engine.recording.take else {
         return;
     };
     let beat = take.session_clock.transition_beat(
         take.tempo
-            .beat_at_sample(event.frame as f64, f64::from(take.rate)),
+            .beat_at_sample(event.frame as f64 + fraction, f64::from(take.rate)),
         session_beat,
     );
     let beat = launch_beat(engine, event.track, beat);

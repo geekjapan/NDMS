@@ -135,36 +135,46 @@ fn the_length_of_a_kept_clip_is_the_audio_that_it_plays() {
 }
 
 /// EngineSessionPass.cpp:61 writes a launch on its grid beat. Its frame is only the nearest one,
-/// so here the frame reads as beat 1.999 989 837.
+/// so here the frame reads as beat 1.999 989 837. Without a quantum a launch is written where the
+/// playhead was, which the seek to beat 1.3 leaves between two frames.
 #[test]
-fn a_quantized_launch_is_written_on_its_grid_beat() {
-    let rig = Rig::with_clip(RISING);
-    let (engine, wav) = (rig.engine, rig.wav());
-    let keys = nota_engine_add_instrument_track(engine);
-    assert_eq!(
-        unsafe { nota_session_add_audio_file(engine, rig.track, 0, wav.as_ptr()) },
-        1
-    );
-    for done in [
-        nota_session_set_launch_quant(engine, 1.0),
-        nota_transport_seek(engine, 1.3),
-        nota_track_set_armed(engine, keys, 1),
-        nota_engine_set_recording(engine, 1),
-        nota_transport_play(engine),
-        nota_session_launch_slot(engine, rig.track, 0),
-    ] {
-        assert_eq!(done, NotaResult::Ok);
+fn a_launch_is_written_on_the_beat_where_it_started() {
+    for (quantum, start) in [(1.0, 2.0), (0.0, 1.380_863_712_42)] {
+        let rig = Rig::with_clip(RISING);
+        let (engine, wav) = (rig.engine, rig.wav());
+        let keys = nota_engine_add_instrument_track(engine);
+        assert_eq!(
+            unsafe { nota_session_add_audio_file(engine, rig.track, 0, wav.as_ptr()) },
+            1
+        );
+        for done in [
+            nota_session_set_launch_quant(engine, quantum),
+            nota_transport_seek(engine, 1.3),
+            nota_track_set_armed(engine, keys, 1),
+            nota_engine_set_recording(engine, 1),
+            nota_transport_play(engine),
+        ] {
+            assert_eq!(done, NotaResult::Ok);
+        }
+        (0..40).for_each(|_| rig.spin());
+        assert_eq!(
+            nota_session_launch_slot(engine, rig.track, 0),
+            NotaResult::Ok
+        );
+        (0..700).for_each(|_| rig.spin());
+        assert_eq!(nota_session_stop_slot(engine, rig.track), NotaResult::Ok);
+        (0..700).for_each(|_| rig.spin());
+        assert_eq!(nota_engine_set_recording(engine, 0), NotaResult::Ok);
+        let track = rig.track();
+        let starts: Vec<_> = track["audioClips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|clip| clip["startBeat"].as_f64().unwrap())
+            .collect();
+        assert!(
+            starts.iter().any(|at| (at - start).abs() < 1e-10),
+            "{starts:?}"
+        );
     }
-    (0..700).for_each(|_| rig.spin());
-    assert_eq!(nota_session_stop_slot(engine, rig.track), NotaResult::Ok);
-    (0..700).for_each(|_| rig.spin());
-    assert_eq!(nota_engine_set_recording(engine, 0), NotaResult::Ok);
-    let track = rig.track();
-    let starts: Vec<_> = track["audioClips"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|clip| clip["startBeat"].as_f64().unwrap())
-        .collect();
-    assert!(starts.contains(&2.0), "{starts:?}");
 }
