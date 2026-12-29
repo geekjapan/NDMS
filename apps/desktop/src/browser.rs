@@ -2005,9 +2005,7 @@ impl BrowserState {
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
-                        } else if row.file.is_some() {
-                            Sense::click_and_drag() - Sense::focusable_noninteractive()
-                        } else if self.maps_folder(row.path) {
+                        } else if row.file.is_some() || self.maps_folder(row.path) {
                             Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
                             Sense::click() - Sense::focusable_noninteractive()

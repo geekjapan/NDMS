@@ -70,7 +70,7 @@ impl Document {
         mosaic.then_some(document)
     }
 
-    fn from_sfz(&self) -> bool {
+    fn is_sfz(&self) -> bool {
         let mut lines = self.mosaic_program.lines().map(str::split_ascii_whitespace);
         lines.any(|mut fields| fields.next() == Some("source") && fields.next() == Some("sfz"))
     }
@@ -114,7 +114,7 @@ pub(crate) fn list(sources: &Sources, cancelled: &dyn Fn() -> bool) -> Vec<Saved
         })
         .filter_map(|(path, _)| {
             let document = Document::read(&path)?;
-            let sfz = document.from_sfz();
+            let sfz = document.is_sfz();
             let named = &document.named_params;
             let patch = PresetPatch::factory(DeviceKind::Instrument, MOSAIC, named, true)?;
             let text = |part: Option<&std::ffi::OsStr>| Some(part?.to_string_lossy().into_owned());
