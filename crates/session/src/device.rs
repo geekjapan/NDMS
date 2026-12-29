@@ -285,23 +285,29 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             tap_pre,
             gain_db,
         } => {
-            let track = edit.track_index(*track)?;
-            let (kind, index) = device_index.map_or((DeviceKind::Instrument, 0), |index| {
-                (DeviceKind::Audio, index)
-            });
-            if edit.ids.0[track].devices(kind).get(index).is_none() {
-                return Err(SessionError::InvalidEdit("unknown sidechain device"));
-            }
-            let position = DevicePosition { track, index, kind };
             let source = source.map(|id| edit.track_index(id)).transpose()?;
-            if kind == DeviceKind::Audio {
-                set_device_sidechain(edit, position, source, *part, *tap_pre, *gain_db)?;
+            if let Some(index) = *device_index {
+                let location = if *track == TrackId::MASTER {
+                    Location::Master(index)
+                } else {
+                    Location::Track(DevicePosition {
+                        track: edit.track_index(*track)?,
+                        index,
+                        kind: DeviceKind::Audio,
+                    })
+                };
+                set_device_sidechain(edit, location, source, *part, *tap_pre, *gain_db)?;
             } else {
                 if tap_pre.is_some() || gain_db.is_some() {
                     return Err(SessionError::InvalidEdit(
                         "instrument sidechain does not support tap or gain edits",
                     ));
                 }
+                let position = DevicePosition {
+                    track: edit.track_index(*track)?,
+                    index: 0,
+                    kind: DeviceKind::Instrument,
+                };
                 set_instrument_sidechain(edit, position, source, *part)?;
             }
         }
@@ -315,7 +321,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             set_instrument_sidechain(edit, position, source, *part)?;
         }
         SetDeviceSidechain { device, source } => {
-            let position = position(edit, *device)?;
+            let position = Location::resolve(&edit.ids, *device)?;
             let source = source.map(|id| edit.track_index(id)).transpose()?;
             set_device_sidechain(edit, position, source, None, None, None)?;
         }
@@ -1253,18 +1259,23 @@ fn remap_bus(
 
 fn set_device_sidechain(
     edit: &mut Candidate<'_>,
-    position: DevicePosition,
+    location: Location,
     source: Option<usize>,
     part: Option<u8>,
     tap_pre: Option<bool>,
     gain_db: Option<f64>,
 ) -> Result<(), SessionError> {
-    if source == Some(position.track) || position.kind != DeviceKind::Audio {
+    if source.map(LinkOwner::Track) == Some(location.owner())
+        || location.kind() != DeviceKind::Audio
+    {
         return Err(SessionError::InvalidEdit(
             "sidechain needs a different track and an audio effect",
         ));
     }
-    let effect = get(edit, position);
+    let effect = location.node(&edit.manifest);
+    if !effect.is_object() {
+        return Err(SessionError::InvalidEdit("unknown sidechain device"));
+    }
     let kind = code(effect, DeviceKind::Audio).ok();
     if !effect["pluginId"].is_null()
         || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
@@ -1294,7 +1305,7 @@ fn set_device_sidechain(
     let next_part = part.map_or(-1, i64::from);
     let route_changed = effect["sidechainSource"].as_i64().unwrap_or(-1) != next_source
         || effect["sidechainPart"].as_i64().unwrap_or(-1) != next_part;
-    let effect = get_mut(edit, position)?;
+    let effect = location.get_mut(edit)?;
     if route_changed {
         let effect = object(effect, "device")?;
         effect.insert("sidechainSource".into(), json!(next_source));

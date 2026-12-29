@@ -128,3 +128,68 @@ fn f2211_master_parameters_read_the_staged_values_and_preserve_eq_text_atomicall
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &manifest);
 }
+
+#[test]
+fn f2249_master_sidechain_keys_share_routes_and_leave_invalid_requests_untouched() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Kit","instrument":{"kind":12}}]);
+    manifest["master"] = json!({"devices":[{"builtinKind":1,"sidechainMix":0.5},{"builtinKind":10},
+        {"builtinKind":-1,"pluginId":"unapproved","bypassed":true}]});
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let source = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = || {
+            result(&client.tool(
+                "get_device_sidechain",
+                json!({"trackId":0,"deviceIndex":0}),
+                None,
+            ))
+        };
+        let sources = || result(&client.tool("list_sidechain_sources", json!({}), None));
+        let set = |args| client.tool("set_device_sidechain", args, None);
+        assert_eq!(read()["sourceTrackId"], -1);
+        assert_eq!(sources()["routesFree"], 16);
+        let selected = set(
+            json!({"trackId":0,"deviceIndex":0,"sourceTrackId":source,"sourcePart":1,"tapPre":true,"gainDb":30}),
+        );
+        assert!(result(&selected).is_null());
+        let keyed = read();
+        assert_eq!(
+            keyed,
+            json!({"accepts":true,"sourceTrackId":source,"sourcePart":1,"sourceName":"Kit · 2 Snare","tapPre":true,"gainDb":24.0,"mix":0.5})
+        );
+        assert_eq!(sources()["routesFree"], 15);
+        assert_eq!(sources()["sources"][0]["parts"][1]["routeInUse"], true);
+        for args in [
+            json!({"trackId":0,"deviceIndex":0,"sourceTrackId":0}),
+            json!({"trackId":0,"deviceIndex":1,"sourceTrackId":source,"sourcePart":1}),
+            json!({"trackId":0,"deviceIndex":0,"sourceTrackId":source,"sourcePart":8,"tapPre":false,"gainDb":0}),
+            json!({"trackId":0,"deviceIndex":2,"sourceTrackId":source}),
+            json!({"trackId":0,"deviceIndex":3,"sourceTrackId":source}),
+        ] {
+            let rejected = set(args);
+            assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+            assert_eq!(recent(&rejected), recent(&selected));
+        }
+        assert_eq!(read(), keyed);
+        result(&set(
+            json!({"trackId":0,"deviceIndex":0,"sourceTrackId":source}),
+        ));
+        assert_eq!(read()["sourcePart"], -1);
+        assert_eq!(read()["tapPre"], true);
+        assert_eq!(read()["gainDb"], 24.);
+        assert_eq!(sources()["sources"][0]["routeInUse"], true);
+        result(&set(
+            json!({"trackId":0,"deviceIndex":0,"sourceTrackId":-1,"gainDb":-40}),
+        ));
+        assert_eq!(read()["gainDb"], -24.);
+        assert_eq!(sources()["routesFree"], 16);
+        result(&client.tool("undo", json!({}), None));
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(read(), keyed);
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(read()["sourceName"], "Kit");
+    });
+}

@@ -1186,24 +1186,29 @@ pub(super) fn edit(
     Ok(result)
 }
 
-fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let track = if args["trackId"].as_u64() == Some(0) {
-        &session.document().manifest()["master"]
-    } else {
-        track_at(session, args)?.1
-    };
-    let device = items(&track["devices"])
-        .get(index(args, "deviceIndex")?)
+fn sidechain_device<'a>(
+    session: &'a ProjectSession,
+    track: TrackId,
+    index: usize,
+) -> Result<&'a Value, String> {
+    let owner = device_owner(session, session.document(), track)?;
+    let device = items(&owner["devices"])
+        .get(index)
         .ok_or("Unknown audio effect")?;
+    if !device["pluginId"].is_null() {
+        return Err("Hosted plug-in sidechain capabilities require the host".into());
+    }
+    Ok(device)
+}
+
+fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let device = sidechain_device(session, super::track_id(args)?, index(args, "deviceIndex")?)?;
     let kind = device["builtinKind"]
         .as_u64()
         .and_then(|kind| u32::try_from(kind).ok());
     let accepts = kind
         .and_then(ndms_effects::builtin_accepts_sidechain)
         .unwrap_or(false);
-    if !device["pluginId"].is_null() {
-        return Err("Hosted plug-in sidechain capabilities require the host".into());
-    }
     let (source, part, source_name) = sidechain_source(device, session);
     Ok(json!({"accepts":accepts,"sourceTrackId":source,
         "sourcePart":part,"sourceName":source_name,"tapPre":device["sidechainTapPre"] == true,
@@ -1447,8 +1452,9 @@ fn sidechain_edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let (track, _) = track_at(session, args)?;
+    let track = super::track_id(args)?;
     let index = index(args, "deviceIndex")?;
+    sidechain_device(session, track, index)?;
     let source = if args["sourceTrackId"] == -1 {
         None
     } else {
