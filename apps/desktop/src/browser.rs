@@ -848,7 +848,7 @@ impl BrowserState {
         self.pending.is_some()
     }
 
-    pub(crate) fn cancel_audio_import(&mut self) {
+    pub(crate) fn cancel_audio_import(&mut self, ctx: &Context) {
         // Dropping the only UI handle also interrupts the decoder at its next block.
         if let Some(pending) = self.pending.take() {
             let name = pending
@@ -856,7 +856,9 @@ impl BrowserState {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            self.notice = Some(Ok(format!("Cancelled import of {name}.")));
+            self.notice = Some(Ok(
+                Translation::shared(ctx).format("Cancelled import of {0}.", &[&name])
+            ));
         }
     }
 
@@ -1195,6 +1197,7 @@ impl BrowserState {
     ) -> Vec<Command> {
         let session = target.session;
         self.sync_preset_preview_generation(session.stamp().generation);
+        self.confirm_removal(ui.ctx());
         self.devices.drop_empty_category(&target);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
@@ -1600,7 +1603,7 @@ impl BrowserState {
                     && ui.small_button(tr.text("Add this folder")).clicked()
                 {
                     self.requests
-                        .push(Request::Folder(folders::Action::Add(vec![folder.clone()])));
+                        .push(Request::Folder(folders::Action::AddShown(folder.clone())));
                 }
                 if !session.document().warnings().is_empty()
                     && ui
@@ -1691,7 +1694,17 @@ impl BrowserState {
         } else {
             files
         };
-        results::status(ui, samples, ("{0} samples", "{0} sample"), scanning);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                results::status(ui, samples, ("{0} samples", "{0} sample"), scanning);
+                let progress = self.index.progress(&Translation::shared(ui.ctx()));
+                if let Some(progress) = progress.filter(|_| mode == Mode::Tree) {
+                    ui.label(theme::secondary(progress));
+                }
+            });
+        });
         if mode == Mode::Tree
             && files == 0
             && !entries.is_empty()
@@ -1849,6 +1862,7 @@ impl BrowserState {
         }
         let mut folder_action = None;
         let mut reveal_file = None;
+        let mut copied = false;
         let mut dragging_kit = false;
         let mut clear_selection = false;
         let type_tags = self.preferences.devices.type_tags;
@@ -1895,7 +1909,7 @@ impl BrowserState {
                         }
                         response.context_menu(|ui| {
                             results::menu_header(ui, &title, "File");
-                            file_location_menu(
+                            copied |= file_location_menu(
                                 ui,
                                 &folder.join(&file.name),
                                 true,
@@ -1941,7 +1955,14 @@ impl BrowserState {
                             navigation::file_icon(ui, Some(row.path));
                         }
                         let title = row.file.map_or_else(
-                            || folders::label(&self.preferences, row.path),
+                            || {
+                                let name = folders::label(&self.preferences, row.path);
+                                if row.path == Path::new(kit_samples::ROOT) {
+                                    tr.text(name)
+                                } else {
+                                    name
+                                }
+                            },
                             |entry| {
                                 kit_sound
                                     .and_then(kit_samples::Sound::file_name)
@@ -2100,7 +2121,7 @@ impl BrowserState {
                                 && ui.button(tr.text("Add to sample folders")).clicked()
                             {
                                 folder_action =
-                                    Some(folders::Action::Add(vec![row.path.to_owned()]));
+                                    Some(folders::Action::AddShown(row.path.to_owned()));
                                 ui.close();
                             }
                             if self.preferences.roots.iter().any(|root| root == row.path)
@@ -2127,7 +2148,7 @@ impl BrowserState {
                                 similar = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            file_location_menu(
+                            copied |= file_location_menu(
                                 ui,
                                 row.path,
                                 kit_folder
@@ -2220,6 +2241,9 @@ impl BrowserState {
         }
         if let Some(action) = folder_action {
             self.requests.push(Request::Folder(action));
+        }
+        if copied {
+            self.notice = Some(Ok(tr.text("Path copied").into()));
         }
         if let Some(path) = reveal_file {
             self.requests.push(Request::RevealFile(path));
@@ -2394,6 +2418,7 @@ impl BrowserState {
                     default.is_some() && self.files.location != default,
                     egui::Button::new(tr.text("Home")).small(),
                 )
+                .on_hover_text(tr.text("Go to the default sample folder"))
                 .clicked()
             {
                 jump = Some(default);
@@ -2458,6 +2483,7 @@ impl BrowserState {
                     .clicked()
             {
                 ui.ctx().copy_text(path.to_owned());
+                self.notice = Some(Ok(tr.text("Path copied").into()));
                 self.files.focus_list = true;
             }
         });
@@ -2519,9 +2545,10 @@ impl BrowserState {
                         }
                         self.files.focus_list = true;
                     } else {
-                        self.notice = Some(Err(
-                            "Choose an existing local folder or a supported file.".into(),
-                        ));
+                        self.notice = Some(Err(tr.format(
+                            "Cannot open {0}. Choose an existing local folder or a supported file.",
+                            &[edited.trim()],
+                        )));
                         response.request_focus();
                     }
                 } else {
@@ -3073,21 +3100,21 @@ impl BrowserState {
         Ok(changed)
     }
 
-    fn import_preset(&mut self, file: &Path) -> Result<(), String> {
+    /// Returns the name of the new preset.
+    fn import_preset(&mut self, file: &Path) -> Result<String, String> {
         let settings = self
             .settings_path()
             .filter(|_| self.mcp_preset_store_available())
             .ok_or("Saved preset storage is unavailable.")?;
         let preset = presets::Preset::import(file)?;
-        let notice = format!("Imported preset “{}”.", preset.name());
+        let name = preset.name().to_owned();
         self.preferences.presets.push(preset);
         if let Err(error) = self.preferences.save(&settings) {
             self.preferences.presets.pop();
             return Err(error);
         }
         self.dirty = false;
-        self.notice = Some(Ok(notice));
-        Ok(())
+        Ok(name)
     }
 
     fn pump_preset_storage(&mut self, action: presets::StorageAction) -> Result<(), String> {
@@ -3264,7 +3291,11 @@ impl BrowserState {
                     .set_title(tr.text("Import preset"))
                     .add_filter(tr.text("Preset"), &["notapreset"])
                     .pick_file()
-                    .map_or(Ok(()), |file| self.import_preset(&file)),
+                    .map_or(Ok(()), |file| {
+                        let name = self.import_preset(&file)?;
+                        self.notice = Some(Ok(tr.format("Imported preset “{0}”.", &[&name])));
+                        Ok(())
+                    }),
                 Request::SavedDevice(action) => {
                     let message = match action {
                         devices::SavedAction::Import => crate::chooser::FileDialog::new()
@@ -3403,9 +3434,9 @@ impl BrowserState {
                     self.library.sort_by(|a, b| a.path.cmp(&b.path));
                     self.library.dedup_by(|a, b| a.path == b.path);
                     if unreadable > 0 {
-                        self.notice = Some(Err(format!(
-                            "Could not read {unreadable} entries in {}",
-                            root.display()
+                        self.notice = Some(Err(Translation::shared(ctx).format(
+                            "Could not read {0} entries in {1}",
+                            &[&unreadable.to_string(), &root.display().to_string()],
                         )));
                     }
                 }
@@ -3517,7 +3548,7 @@ impl BrowserState {
                             return Ok(());
                         }
                     }
-                    self.notice = Some(Ok(format!("Added {name}")));
+                    self.notice = Some(Ok(Translation::shared(ctx).format("Added {0}", &[&name])));
                     Ok(())
                 });
             let next = if pending.remaining.len() > 0
@@ -3922,10 +3953,16 @@ fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Pa
     }
 }
 
-fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Option<PathBuf>) {
+/// Tells whether the path was copied.
+fn file_location_menu(
+    ui: &mut Ui,
+    path: &Path,
+    reveal: bool,
+    requested: &mut Option<PathBuf>,
+) -> bool {
     let tr = &Translation::shared(ui.ctx());
     let Some(display_path) = browser_file_path(path, kit_samples::Sound::find(path)) else {
-        return;
+        return false;
     };
     if reveal && ui.button(results::show_in(tr)).clicked() {
         *requested = Some(path.to_owned());
@@ -3936,7 +3973,9 @@ fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Op
     {
         ui.ctx().copy_text(path.to_owned());
         ui.close();
+        return true;
     }
+    false
 }
 
 /// FileSize in BrowserView.cs:981-989.

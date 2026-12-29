@@ -18,6 +18,8 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Folders {
     rename: Option<Rename>,
+    /// The default folder, while the user is asked whether to remove it.
+    removing: Option<PathBuf>,
     legacy_overlap: bool,
     pub(super) unavailable: BTreeSet<PathBuf>,
 }
@@ -30,19 +32,24 @@ struct Rename {
 
 pub(super) enum Action {
     Add(Vec<PathBuf>),
+    /// Adds a folder of the browse view and says so.
+    AddShown(PathBuf),
     Rename(PathBuf),
     SetDefault(PathBuf),
     Reveal(PathBuf),
     Remove(PathBuf),
+    /// Removes the default folder after the user agreed.
+    RemoveDefault(PathBuf),
 }
 
+/// The refusals of Nota's SampleFolderUi.cs:18-31. {0} is the name of the registered folder.
 fn conflict(path: &Path, registered: &Path) -> Option<&'static str> {
     if path == registered {
-        Some("This sample folder is already registered")
+        Some("This sample folder is already registered.")
     } else if path.starts_with(registered) {
-        Some("This folder is inside a registered sample folder")
+        Some("This folder is inside the sample folder {0}.")
     } else if registered.starts_with(path) {
-        Some("This folder contains a registered sample folder")
+        Some("This folder contains the sample folder {0}.")
     } else {
         None
     }
@@ -70,8 +77,9 @@ pub(super) fn matches(preferences: &Preferences, path: &Path, query: &str) -> bo
 
 impl BrowserState {
     pub(super) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
-        let root =
-            fs::canonicalize(root).map_err(|error| format!("Could not open folder: {error}"))?;
+        let tr = &Translation::shared(ctx);
+        let root = fs::canonicalize(root)
+            .map_err(|error| tr.format("Could not open folder: {0}", &[&error.to_string()]))?;
         if !root.is_dir() || root.to_str().is_none() {
             return Err("Choose an audio directory with a Unicode path.".into());
         }
@@ -80,7 +88,7 @@ impl BrowserState {
                 let canonical = registered.canonicalize().ok()?;
                 conflict(&root, &canonical)
             }) {
-                return Err(format!("{reason} ({}).", registered.display()));
+                return Err(tr.format(reason, &[label(&self.preferences, registered)]));
             }
         }
         if self.preferences.roots.is_empty() {
@@ -101,9 +109,9 @@ impl BrowserState {
         if self.tab != Tab::Files || self.files.mode != navigation::Mode::Browse {
             return self.approve_folder(ctx, folder);
         }
-        let location = folder
-            .canonicalize()
-            .map_err(|e| format!("Could not open folder: {e}"))?;
+        let location = folder.canonicalize().map_err(|error| {
+            Translation::shared(ctx).format("Could not open folder: {0}", &[&error.to_string()])
+        })?;
         if !self.in_approved_folder(&location) {
             self.approve_folder(ctx, &location)?;
         } else if !self.files.indexed_folder(&location) {
@@ -220,6 +228,12 @@ impl BrowserState {
                     self.notice = Some(Err(errors.join("\n")));
                 }
             }
+            Action::AddShown(path) => {
+                self.approve_folder(ctx, &path)?;
+                self.notice = Some(Ok(
+                    Translation::shared(ctx).format("Added {0}", &[navigation::name(&path)])
+                ));
+            }
             Action::Rename(root) if self.preferences.roots.contains(&root) => {
                 let draft = label(&self.preferences, &root).to_owned();
                 self.folders.rename = Some(Rename {
@@ -247,9 +261,17 @@ impl BrowserState {
                 std::thread::spawn(move || child.wait());
             }
             // Like Nota, the browser keeps at least one sample folder.
-            Action::Remove(root) if self.preferences.roots.len() > 1 => {
+            Action::Remove(root)
+                if self.preferences.roots.len() > 1 && self.sample_pack_folder() == Some(&root) =>
+            {
+                self.folders.removing = Some(root);
+            }
+            Action::Remove(root) | Action::RemoveDefault(root)
+                if self.preferences.roots.len() > 1 =>
+            {
                 if let Some(index) = self.preferences.roots.iter().position(|path| path == &root) {
                     let was_default = self.sample_pack_folder() == Some(&root);
+                    let next_default = self.next_default(index).cloned();
                     self.preferences.roots.remove(index);
                     if !self.preferences.roots.contains(&root) {
                         self.preferences.folder_labels.remove(&root);
@@ -262,9 +284,7 @@ impl BrowserState {
                             self.preferences.browse_folder = None;
                         }
                         if was_default {
-                            let remaining = &self.preferences.roots;
-                            self.preferences.default_folder =
-                                remaining.get(index).or_else(|| remaining.last()).cloned();
+                            self.preferences.default_folder = next_default;
                         }
                         self.folders.unavailable.remove(&root);
                         self.prune_folders();
@@ -276,6 +296,50 @@ impl BrowserState {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The default folder once the folder at `index` is gone.
+    fn next_default(&self, index: usize) -> Option<&PathBuf> {
+        let roots = &self.preferences.roots;
+        roots
+            .get(index + 1)
+            .or_else(|| roots.get(index.checked_sub(1)?))
+    }
+
+    /// Asks before the default folder is removed, as Nota's SampleFolderUi.cs:50-66 does.
+    pub(super) fn confirm_removal(&mut self, ctx: &Context) {
+        let Some(root) = &self.folders.removing else {
+            return;
+        };
+        let index = self.preferences.roots.iter().position(|path| path == root);
+        let Some(next) = index.and_then(|index| self.next_default(index)) else {
+            self.folders.removing = None;
+            return;
+        };
+        let tr = &Translation::shared(ctx);
+        let modal = egui::Modal::new("remove-default-sample-folder".into()).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading(tr.text("Remove the default sample folder?"));
+            ui.label(tr.format(
+                "{0} becomes the default sample folder. Files stay on disk.",
+                &[label(&self.preferences, next)],
+            ));
+            ui.horizontal(|ui| {
+                (
+                    ui.button(tr.text("Cancel")).clicked(),
+                    ui.button(tr.text("Remove from browser")).clicked(),
+                )
+            })
+            .inner
+        });
+        let (cancel, remove) = modal.inner;
+        if cancel || remove || modal.should_close() {
+            let root = self.folders.removing.take();
+            self.requests.extend(
+                root.filter(|_| remove)
+                    .map(|root| Request::Folder(Action::RemoveDefault(root))),
+            );
+        }
     }
 
     pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {

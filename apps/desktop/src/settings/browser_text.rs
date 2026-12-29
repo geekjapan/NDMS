@@ -234,6 +234,25 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Forward" => "進む",
         "Up" => "上へ",
         "Home" => "ホーム",
+        "BPM" => "テンポ",
+        "Nota Kits" => "Nota キット",
+        "Go to the default sample folder" => "既定のサンプルフォルダーへ移動",
+        "Path copied" => "パスをコピーしました",
+        "This sample folder is already registered." => "このサンプルフォルダーは登録済みです。",
+        "This folder is inside the sample folder {0}." => {
+            "このフォルダーはサンプルフォルダー {0} の中にあります。"
+        }
+        "This folder contains the sample folder {0}." => {
+            "このフォルダーはサンプルフォルダー {0} を含んでいます。"
+        }
+        "Could not open folder: {0}" => "フォルダーを開けませんでした: {0}",
+        "Could not read {0} entries in {1}" => "{1} の {0} 件を読めませんでした",
+        "Cancelled import of {0}." => "{0} の読み込みを取り消しました。",
+        "Imported preset “{0}”." => "プリセット「{0}」を読み込みました。",
+        "Remove the default sample folder?" => "既定のサンプルフォルダーを外しますか？",
+        "{0} becomes the default sample folder. Files stay on disk." => {
+            "{0} が既定のサンプルフォルダーになります。ファイルはディスクに残ります。"
+        }
         "Volumes" => "ボリューム",
         "Approved folders" => "承認済みのフォルダー",
         "Browse without indexing" => "解析せずに参照",
@@ -273,7 +292,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Similar to {0}" => "{0} に似た音",
         "Finding sounds similar to {0}…" => "{0} に似た音を検索中…",
         "No similar sounds found." => "似た音は見つかりませんでした。",
-        "Analysing samples… {0}/{1}" => "サンプルを解析中… {0}/{1}",
+        " · analysing {0} %" => " · 解析中 {0} %",
         "Similar sound search stopped." => "似た音の検索が止まりました。",
         "Could not start sample analysis." => "サンプルの解析を始められませんでした。",
         "Sample index could not be saved." => "サンプルの索引を保存できませんでした。",
@@ -504,7 +523,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
             "オーディオトラックと正しい位置を選択してください。"
         }
         "An audio file is already being prepared." => "別のオーディオファイルを準備中です。",
-        "Choose an existing local folder or a supported file." => {
+        "Cannot open {0}. Choose an existing local folder or a supported file." => {
             "存在するフォルダーか、対応するファイルを指定してください。"
         }
         "This folder is not indexed yet. Refresh and try again." => {

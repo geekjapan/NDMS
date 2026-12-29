@@ -94,6 +94,29 @@ impl Browser {
         })
     }
 
+    /// Presses the button of the question that opened after `before` was drawn.
+    fn confirm_removal(&mut self, before: &FullOutput) {
+        let buttons = |frame: &FullOutput| {
+            let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("Remove from browser"))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+        let frame = self.frame(Vec::new());
+        assert!(has_label(&frame, "Remove the default sample folder?"));
+        let old = buttons(before);
+        let target = buttons(&frame).into_iter().find(|id| !old.contains(id));
+        self.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: target.expect("the button of the question"),
+                data: None,
+            },
+        )]);
+    }
+
     fn wait_for_scans(&mut self) {
         self.frame(Vec::new());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -402,6 +425,7 @@ fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
     reopened.click(&frame, "Settings", 0);
     let frame = reopened.frame(Vec::new());
     reopened.click(&frame, "Remove from browser", 1);
+    reopened.confirm_removal(&frame);
     let reread = Browser::open(&state, Tab::Settings);
     assert_eq!(reread.state.preferences.roots, [a]);
     assert!(!reread.state.in_approved_folder(&sample));
@@ -445,11 +469,92 @@ fn f1775_legacy_home_is_the_pack_destination_even_when_temporarily_unavailable()
     );
     let frame = reopened.frame(vec![]);
     reopened.click(&frame, "Remove from browser", 1);
+    reopened.confirm_removal(&frame);
     assert_eq!(
         Preferences::load(&settings).unwrap().default_folder,
         Some(first)
     );
     assert!(!reopened.session.can_undo());
+}
+
+#[test]
+fn f1775_the_default_folder_is_removed_only_after_a_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [first, second, third] = ["First", "Second", "Third"].map(|name| folder(&root, name));
+    let mut browser = Browser::open(&root.join("state"), Tab::Settings);
+    browser.drop_folders(&[&first, &second, &third]);
+    browser.wait_for_scans();
+    let all = [first.clone(), second.clone(), third.clone()];
+
+    for cancel in ["Cancel", "Escape"] {
+        let frame = browser.frame(Vec::new());
+        browser.click(&frame, "Remove from browser", 0);
+        // A window is measured in its first frame.
+        browser.frame(Vec::new());
+        let frame = browser.frame(Vec::new());
+        assert!(has_label(&frame, "Remove the default sample folder?"));
+        assert!(has_label(
+            &frame,
+            "Second becomes the default sample folder. Files stay on disk."
+        ));
+        if cancel == "Cancel" {
+            browser.click(&frame, cancel, 0);
+        } else {
+            browser.frame(vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+        }
+        let frame = browser.frame(Vec::new());
+        assert!(!has_label(&frame, "Remove the default sample folder?"));
+        assert_eq!(browser.state.preferences.roots, all, "{cancel}");
+    }
+
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Remove from browser", 0);
+    browser.confirm_removal(&frame);
+    assert_eq!(browser.state.preferences.roots, all[1..]);
+    assert_eq!(browser.state.sample_pack_folder(), Some(&second));
+
+    // Another folder goes at once, as in Nota.
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Remove from browser", 1);
+    let frame = browser.frame(Vec::new());
+    assert!(!has_label(&frame, "Remove the default sample folder?"));
+    assert_eq!(browser.state.preferences.roots, all[1..2]);
+    assert!(all.iter().all(|path| path.is_dir()));
+    assert!(!browser.session.can_undo());
+}
+
+#[test]
+fn f1775_a_refusal_names_the_registered_folder_and_a_new_folder_is_confirmed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let drums = folder(&root, "Drums");
+    let live = folder(&drums, "Live");
+    let mut browser = Browser::open(&root.join("state"), Tab::Settings);
+    let act = |browser: &mut Browser, action| {
+        browser.state.requests.push(Request::Folder(action));
+        browser.frame(Vec::new());
+        browser.state.notice.clone().unwrap()
+    };
+    let added = act(&mut browser, Action::AddShown(drums.clone()));
+    assert_eq!(added, Ok("Added Drums".into()));
+    let labels = &mut browser.state.preferences.folder_labels;
+    labels.insert(drums.clone(), "My kits".into());
+    for (path, expected) in [
+        (&drums, "This sample folder is already registered."),
+        (&live, "This folder is inside the sample folder My kits."),
+        (&root, "This folder contains the sample folder My kits."),
+    ] {
+        let refused = act(&mut browser, Action::Add(vec![path.clone()]));
+        assert_eq!(refused, Err(expected.into()));
+    }
+    assert_eq!(browser.state.preferences.roots, [drums]);
 }
 
 #[test]
@@ -523,6 +628,7 @@ fn f1775_legacy_roots_are_kept_and_overlap_and_unavailability_are_visible() {
     );
 
     browser.click(&frame, "Remove from browser", 0);
+    browser.confirm_removal(&frame);
     let frame = browser.frame(Vec::new());
     browser.click(&frame, "Remove from browser", 1);
     let frame = browser.frame(Vec::new());
@@ -721,6 +827,7 @@ fn f2085_chosen_folders_replace_the_defaults_and_one_sample_folder_always_stays(
     let frame = browser.frame(Vec::new());
     assert_eq!(remove(&frame), [false, false]);
     browser.click(&frame, "Remove from browser", 0);
+    browser.confirm_removal(&frame);
     assert_eq!(remove(&browser.frame(Vec::new())), [true]);
     let reopened = library.open(Tab::Settings);
     assert_eq!(reopened.state.sample_pack_folder(), Some(&second));
@@ -871,6 +978,7 @@ fn f1775_normal_add_sets_pack_home_and_removing_the_default_promotes_its_neighbo
     assert_eq!(reopened.state.sample_pack_folder(), Some(&middle));
     let frame = reopened.frame(vec![]);
     reopened.click(&frame, "Remove from browser", 1);
+    reopened.confirm_removal(&frame);
     let restored = Browser::open(&state, Tab::Files);
     assert_eq!(restored.state.sample_pack_folder(), Some(&last));
     assert_eq!(restored.state.default_folder(), Some(&last));

@@ -429,19 +429,40 @@ impl Index {
                 ui.label(theme::secondary(tr.text("No similar sounds found.")));
             }
         }
-        if self.worker.is_some() {
-            let done = self.entries.len() + self.skipped.len();
-            ui.label(theme::secondary(tr.format(
-                "Analysing samples… {0}/{1}",
-                &[&done.to_string(), &self.total.to_string()],
-            )));
-        } else if !self.skipped.is_empty() {
+        if self.worker.is_none() && !self.skipped.is_empty() {
             ui.label(theme::secondary(tr.count(
                 "{0} samples could not be analysed",
                 "{0} sample could not be analysed",
                 self.skipped.len(),
             )));
         }
+    }
+
+    /// What follows the count while the library is read: AnalysingSuffix in BrowserView.cs:690-695.
+    pub(super) fn progress(&self, tr: &Translation) -> Option<String> {
+        self.worker.as_ref()?;
+        let done = self.entries.len() + self.skipped.len();
+        let percent = (done * 100).checked_div(self.total)?.min(100);
+        Some(tr.format(" · analysing {0} %", &[&percent.to_string()]))
+    }
+
+    /// An index that looked at `skipped` out of `total` files. It works on while the second
+    /// value lives.
+    #[cfg(test)]
+    pub(super) fn stalled(skipped: Vec<PathBuf>, total: usize) -> (Self, Box<dyn std::any::Any>) {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (prioritize, _) = mpsc::sync_channel(1);
+        let index = Self {
+            worker: Some(Worker {
+                cancel: Default::default(),
+                receive,
+                prioritize,
+            }),
+            skipped: skipped.into_iter().collect(),
+            total,
+            ..Default::default()
+        };
+        (index, Box::new(send))
     }
 
     pub(super) fn facts(&self, path: &Path) -> Option<SampleFacts> {
@@ -600,7 +621,7 @@ impl Index {
                     filter.kind = (!on).then_some(kind);
                 }
             }
-            ui.menu_button(filter.caption(), |ui| {
+            ui.menu_button(filter.caption(tr), |ui| {
                 for (label, bound) in [("Min BPM", &mut filter.min), ("Max BPM", &mut filter.max)] {
                     ui.horizontal(|ui| {
                         ui.label(tr.text(label));
@@ -723,12 +744,12 @@ impl Filter {
         })
     }
 
-    fn caption(self) -> String {
+    fn caption(self, tr: &Translation) -> String {
         match (self.min > 0., self.max > 0.) {
             (true, true) => format!("{}–{}", bpm(self.min), bpm(self.max)),
             (true, false) => format!("≥ {}", bpm(self.min)),
             (false, true) => format!("≤ {}", bpm(self.max)),
-            _ => "BPM".into(),
+            _ => tr.text("BPM").into(),
         }
     }
 }

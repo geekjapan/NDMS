@@ -19,6 +19,18 @@ const FRENCH: &str = r#"{
         "browser.plug_ins": {"one": "{0} greffon", "other": "{0} greffons"},
         "browser.samples": {"one": "{0} son", "other": "{0} sons"},
         "browser.no_matches": "Rien ici",
+        "browser.built_in_caps": "FOURNIS",
+        "browser.plug_ins_caps": "GREFFONS",
+        "browser.bpm_caps": "PPM",
+        "browser.nota_kits": "Batteries de Nota",
+        "browser.home_tip": "Dossier de départ",
+        "browser.cant_open": "Impossible d'ouvrir {0}",
+        "browser.analysing": " (analyse à {0} %)",
+        "browser.path_copied": "Chemin copié",
+        "browser.folder_added": "{0} ajouté",
+        "browser.folder_inside": "Déjà dans {0}",
+        "browser.remove_default_title": "Retirer le dossier par défaut ?",
+        "browser.remove_default_confirm": "{0} le remplace",
         "browser.warp_loops_to_project_tempo": "Caler les boucles"
     }
 }"#;
@@ -116,7 +128,7 @@ const NAMES: [&str; 19] = [
     "Mystery Box",
     "Tone Box",
     "Old Box",
-    "Nota Kits",
+    "Nota",
     "Take.wav",
     "Line.mid",
     "Finder",
@@ -258,4 +270,77 @@ fn a_listed_file_and_its_menu_speak_japanese() {
             .any(|part| text.ends_with(part.to_str().unwrap()))
     });
     assert_eq!(left, Vec::<String>::new());
+}
+
+#[test]
+fn a_language_file_reaches_the_folder_notes_and_section_titles() {
+    let mystery = plugin(PluginId::Vst3([1; 16]), "Mystery Box", false, Some("Fx"));
+    let mut rail = Rail::new(vec![mystery]);
+    french().share(&rail.context);
+    rail.frame(Vec::new());
+    let all = texts(&rail.frame(Vec::new()));
+    for section in ["FOURNIS (", "GREFFONS ("] {
+        assert!(all.iter().any(|text| text.starts_with(section)), "{all:?}");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [first, second] = ["Premier", "Second"].map(|name| root.join(name));
+    let inside = first.join("Dedans");
+    for path in [&inside, &second] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let ctx = rail.context.clone();
+    let act = |rail: &mut Rail, action| {
+        let done = rail.browser.folder_action(&ctx, action);
+        done.map(|()| rail.browser.notice.clone())
+    };
+    let shown = |path: &std::path::Path| folders::Action::AddShown(path.to_owned());
+    assert_eq!(
+        act(&mut rail, shown(&first)),
+        Ok(Some(Ok("Premier ajouté".into())))
+    );
+    assert_eq!(
+        act(&mut rail, shown(&inside)),
+        Err("Déjà dans Premier".into())
+    );
+    act(&mut rail, shown(&second)).unwrap();
+    act(&mut rail, folders::Action::Remove(first)).unwrap();
+    let sample = Entry::new(second.join("Take.wav"), String::new());
+    rail.browser.library.push(sample);
+    rail.browser.tab = Tab::Files;
+    rail.frame(Vec::new());
+    let all = texts(&rail.frame(Vec::new()));
+    for text in [
+        "Retirer le dossier par défaut ?",
+        "Second le remplace",
+        "Batteries de Nota",
+        "PPM",
+    ] {
+        assert!(
+            all.iter()
+                .any(|shown| shown.trim_start_matches("▸ ") == text),
+            "{text}: {all:?}"
+        );
+    }
+}
+
+/// StatusFor and AnalysingSuffix, BrowserView.cs:660-695.
+#[test]
+fn f1767_the_count_is_followed_by_the_progress_of_the_analysis() {
+    let mut rail = Rail::new(Vec::new());
+    rail.browser.tab = Tab::Files;
+    let (index, working) = sample_index::Index::stalled(vec!["One.wav".into()], 3);
+    rail.browser.index = index;
+    rail.frame(Vec::new());
+    let output = rail.frame(Vec::new());
+    let count = text_position(&output, "1 sample").unwrap();
+    let progress = text_position(&output, " · analysing 33 %").unwrap();
+    assert!((count.y - progress.y).abs() < 0.5 && progress.x > count.x);
+    french().share(&rail.context);
+    assert!(texts(&rail.frame(Vec::new())).contains(" (analyse à 33 %)"));
+    rail.browser.files.mode = Mode::Browse;
+    let all = texts(&rail.frame(Vec::new()));
+    assert!(!all.iter().any(|text| text.contains("analyse")), "{all:?}");
+    drop(working);
 }

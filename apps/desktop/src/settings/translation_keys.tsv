@@ -65,12 +65,16 @@ browser.project	Project
 browser.add_folder	Add folder…
 browser.add_this_folder	Add this folder
 browser.add_to_favorites	Add to Favorites
+browser.analysing	 · analysing {0} %
 browser.any_key	Any key
 browser.any_tempo	Any tempo
 browser.audio_effect	Audio effect
 browser.audio_effects	Audio Effects
+browser.bpm_caps	BPM
 browser.browse	Browse
 browser.built_in	{0} built-in · {1}
+browser.built_in_caps	Built-in
+browser.cant_open	Cannot open {0}. Choose an existing local folder or a supported file.
 browser.category_chips	Show categories
 browser.collapse	Collapse folder
 browser.computer	Computer
@@ -83,11 +87,16 @@ browser.favorites_first	Favorites first
 browser.files	Files
 browser.finding_sounds_like	Finding sounds similar to {0}…
 browser.folder	Folder
+browser.folder_added	Added {0}
+browser.folder_already_added	This sample folder is already registered.
+browser.folder_contains	This folder contains the sample folder {0}.
 browser.folder_empty	No audio or MIDI files here
+browser.folder_inside	This folder is inside the sample folder {0}.
 browser.folder_label	Folder display name
 browser.folder_unreadable	Cannot read this folder
 browser.group_by_source	Group by source
 browser.history	History
+browser.home_tip	Go to the default sample folder
 browser.import_device	Import device…
 browser.key	Key
 browser.like	Similar to {0}
@@ -106,10 +115,13 @@ browser.no_presets_yet	No presets yet
 browser.no_projects_yet	No projects yet
 browser.no_samples_yet	No samples yet
 browser.nodes_n	{0} nodes	plural
+browser.nota_kits	Nota Kits
 browser.one_shots	One-shots
 browser.packs	Packs
 browser.patch_caps	Patch
+browser.path_copied	Path copied
 browser.plug_ins	{0} plug-ins	plural
+browser.plug_ins_caps	Plug-ins
 browser.preset	Preset
 browser.presets	Presets
 browser.presets_n	{0} presets	plural
@@ -119,6 +131,8 @@ browser.project_tempo_5	Project tempo ±5%
 browser.project_tracks	{0} tracks	plural
 browser.projects	Projects
 browser.projects_n	{0} projects	plural
+browser.remove_default_confirm	{0} becomes the default sample folder. Files stay on disk.
+browser.remove_default_title	Remove the default sample folder?
 browser.remove_from_browser	Remove from browser
 browser.remove_from_favorites	Remove from Favorites
 browser.size_b	{0} B
