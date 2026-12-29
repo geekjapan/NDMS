@@ -241,6 +241,51 @@ fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments(
 }
 
 #[test]
+fn tag_strip_fits_exactly_one_measured_row_before_collapsing_the_suffix() {
+    let context = Context::default();
+    theme::install_offscreen(&context, false);
+    context.enable_accesskit();
+    let library =
+        serde_json::from_value(json!({"tags":{"device":["Alpha", "Bravo", "Charlie"]}})).unwrap();
+    let draw = |width| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 100.0))),
+            ..Default::default()
+        };
+        context.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    super::Filter::default().show(ui, &library);
+                });
+        })
+    };
+    let wide = draw(600.0);
+    let bounds = |frame: &egui::FullOutput, label: &str| {
+        nodes(frame)
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("Missing {label}"))
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let first = bounds(&wide, "Favorites");
+    let last = bounds(&wide, "Charlie");
+    assert_eq!(first.height(), 20.0);
+    assert_eq!(bounds(&wide, "Alpha").x0 - first.x1, 5.0);
+    let width = (last.x1 - first.x0) as f32;
+    let exact = draw(width);
+    assert!(text_position(&exact, "Charlie").is_some());
+    let narrow = draw(width - 1.0);
+    assert!(text_position(&narrow, "Charlie").is_none());
+    let more = bounds(&narrow, "+1");
+    assert_eq!(more.y0, first.y0);
+    assert!(more.x1 < last.x1);
+    assert!(text_position(&draw(48.0), "+4").is_some());
+}
+
+#[test]
 fn tag_overflow_keeps_one_header_row_and_filters_from_the_popup() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = BrowserTest::new(temp.path(), 270.0);

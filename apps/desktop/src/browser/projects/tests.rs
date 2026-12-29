@@ -417,6 +417,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
 
     let rows = wait(&mut app, &ctx, "Open fixture");
     let menu = right_click(&mut app, &ctx, row_rect(&rows, "Active").center());
+    assert!(node(&menu, "Active · Project").is_some());
     assert!(node(&menu, "Open").unwrap().1.is_disabled());
     assert!(node(&menu, "Move to Trash…").unwrap().1.is_disabled());
     let reveal = format!("Show in {}", crate::file_reveal::manager_name());

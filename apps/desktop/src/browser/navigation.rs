@@ -33,6 +33,7 @@ pub(super) enum KeyAction {
 #[derive(Default)]
 pub(super) struct Files {
     pub(super) mode: Mode,
+    pub(super) volumes: Option<Vec<PathBuf>>,
     pub(super) cursor: Option<PathBuf>,
     pub(super) edit_path: Option<String>,
     pub(super) focus_path: bool,
@@ -49,6 +50,8 @@ pub(super) struct Files {
     pub(super) roots: Vec<PathBuf>,
     pub(super) project_source: Option<Entry>,
     directories: BTreeMap<PathBuf, Vec<PathBuf>>,
+    // Display parents for packs stored outside the user's sample folders.
+    pack_parents: BTreeMap<PathBuf, PathBuf>,
     files: BTreeMap<PathBuf, Vec<usize>>,
     other_files: BTreeMap<PathBuf, Vec<OtherFile>>,
 }
@@ -106,6 +109,7 @@ impl Files {
         mut roots: Vec<PathBuf>,
         scanned: impl Iterator<Item = &'a PathBuf>,
         library: &[Entry],
+        downloads: Option<(&Path, &[PathBuf])>,
     ) {
         let mut seen = BTreeSet::new();
         roots.retain(|root| seen.insert(root.clone()));
@@ -117,6 +121,28 @@ impl Files {
         for path in paths {
             if let Some(children) = path.parent().and_then(|p| directories.get_mut(p)) {
                 children.push(path);
+            }
+        }
+        self.pack_parents.clear();
+        if let Some((home, packs)) = downloads
+            && home.is_absolute()
+            && !packs.is_empty()
+            && let Some(children) = directories.get_mut(home)
+        {
+            let group = children
+                .iter()
+                .position(|p| name(p).eq_ignore_ascii_case("Downloaded"))
+                .map(|i| children.remove(i))
+                .unwrap_or_else(|| {
+                    let group = PathBuf::from("Downloaded");
+                    self.pack_parents.insert(group.clone(), home.to_owned());
+                    group
+                });
+            children.insert(0, group.clone());
+            let entries = directories.entry(group.clone()).or_default();
+            for pack in packs {
+                self.pack_parents.insert(pack.clone(), group.clone());
+                entries.push(pack.clone());
             }
         }
         self.roots = roots;
@@ -151,6 +177,16 @@ impl Files {
         self.other_files.append(&mut files);
     }
 
+    pub(super) fn indexed_other_file(&self, path: &Path) -> bool {
+        path.parent()
+            .and_then(|folder| self.other_files.get(folder))
+            .is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| Some(file.name.as_os_str()) == path.file_name())
+            })
+    }
+
     pub(super) fn has_children(&self, path: &Path) -> bool {
         kit_samples::is_folder(path)
             || self
@@ -178,12 +214,26 @@ impl Files {
         }
     }
 
+    fn display_parent<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        if let Some(parent) = self.pack_parents.get(path) {
+            return Some(parent);
+        }
+        if self.roots.iter().any(|root| root == path) {
+            return None;
+        }
+        path.parent().filter(|parent| self.can_browse(parent))
+    }
+
     pub(super) fn parent(&self, folder: &Path) -> Location {
-        (!self.roots.iter().any(|root| root == folder))
-            .then(|| folder.parent())
-            .flatten()
-            .filter(|p| self.can_browse(p))
-            .map(Path::to_owned)
+        self.display_parent(folder).map(Path::to_owned)
+    }
+
+    pub(super) fn expand_parents(&mut self, path: &Path) {
+        let mut folder = self.parent(path);
+        while let Some(current) = folder {
+            folder = self.parent(&current);
+            self.expanded.insert(current);
+        }
     }
 
     pub(super) fn breadcrumbs(&self) -> Vec<&Path> {
@@ -191,15 +241,14 @@ impl Files {
         let mut current = self.location.as_deref();
         while let Some(folder) = current {
             segments.push(folder);
-            if self.roots.iter().any(|root| root == folder)
-                || kit_samples::is_folder(folder) && folder.parent() == Some(Path::new(""))
-            {
-                break;
-            }
-            current = folder.parent().filter(|parent| self.can_browse(parent));
+            current = self.display_parent(folder);
         }
         segments.reverse();
         segments
+    }
+
+    pub(super) fn indexed_folder(&self, path: &Path) -> bool {
+        self.directories.contains_key(path)
     }
 
     fn can_browse(&self, path: &Path) -> bool {
@@ -356,14 +405,20 @@ impl Files {
                     .filter(|folder| folder_matches(folder))
                     .map(PathBuf::as_path),
             ) {
-                for ancestor in path.ancestors() {
+                for ancestor in std::iter::successors(Some(path), |p| self.display_parent(p)) {
                     if !visible.insert(ancestor) {
                         break;
                     }
                 }
             }
         }
-        let mut stack: Vec<_> = self.roots.iter().rev().map(|p| Row::folder(p, 0)).collect();
+        let mut stack: Vec<_> = self
+            .roots
+            .iter()
+            .rev()
+            .filter(|p| !self.pack_parents.contains_key(*p))
+            .map(|p| Row::folder(p, 0))
+            .collect();
         while let Some(row) = stack.pop() {
             if searching && !visible.contains(row.path) {
                 continue;
@@ -384,7 +439,7 @@ impl Files {
                         children
                             .iter()
                             .rev()
-                            .filter(|p| !self.roots.contains(p))
+                            .filter(|p| self.display_parent(p) == Some(row.path))
                             .map(|p| Row::folder(p, row.depth + 1)),
                     );
                 }
@@ -407,6 +462,7 @@ impl Files {
         };
         let mut rows: Vec<_> = directories
             .iter()
+            .filter(|path| self.location.is_some() || !self.pack_parents.contains_key(*path))
             .filter(|path| folder_matches(path))
             .map(|path| Row::folder(path, 0))
             .collect();
@@ -516,6 +572,7 @@ mod tests {
             vec![root.clone()],
             [&folder, &outside].into_iter(),
             &library,
+            None,
         );
         files.go(Some(folder.clone()));
         let expected = Some((Some(folder.clone()), Some(target.clone())));
@@ -577,7 +634,7 @@ mod tests {
         let target = root.join("素材 Beat.wav");
         let library = [Entry::new(target.clone(), String::new())];
         let mut files = Files::default();
-        files.rebuild(vec![root.clone()], std::iter::empty(), &library);
+        files.rebuild(vec![root.clone()], std::iter::empty(), &library, None);
         for input in [
             "~/Samples/素材 Beat.wav",
             "'~/Samples/素材 Beat.wav'",
@@ -601,7 +658,7 @@ mod tests {
             );
         }
         assert_eq!(files.edit_target(&library, "~/Samples", || None), None);
-        files.rebuild(vec![home.clone()], [&root].into_iter(), &library);
+        files.rebuild(vec![home.clone()], [&root].into_iter(), &library, None);
         assert_eq!(
             files.edit_target(&library, "~", || Some(home.clone())),
             Some((Some(home), None))
@@ -617,7 +674,7 @@ mod tests {
             .each_ref()
             .map(|path| Entry::new(path.to_owned(), String::new()));
         let mut files = Files::default();
-        files.rebuild(vec![root.clone()], std::iter::empty(), &library);
+        files.rebuild(vec![root.clone()], std::iter::empty(), &library, None);
         files.go(Some(root.clone()));
         for path in paths {
             assert_eq!(

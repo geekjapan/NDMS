@@ -22,7 +22,7 @@ use crate::{playback::Playback, theme};
 
 const MAX_PREVIEW_FRAMES: usize = 16 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub(super) auto: bool,
@@ -48,6 +48,53 @@ impl Preferences {
     fn gain(&self) -> f32 {
         self.volume().powi(2)
     }
+
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut Ui,
+        voice: Option<&SamplePreview>,
+        spectrum: Option<&mut bool>,
+    ) -> bool {
+        use crate::workspace_ui::project_focus;
+        let mut changed = false;
+        let repeat = ui
+            .selectable_label(self.repeat, "Loop")
+            .on_hover_text("Repeat preview");
+        if project_focus(ui, repeat).clicked() {
+            self.repeat = !self.repeat;
+            if let Some(voice) = voice {
+                voice.set_repeat(self.repeat);
+            }
+            changed = true;
+        }
+        if let Some(spectrum) = spectrum {
+            let view = ui
+                .add(theme::quiet_button(if *spectrum { "SPEC" } else { "WAVE" }))
+                .on_hover_text("Switch preview waveform and spectrum");
+            if project_focus(ui, view).clicked() {
+                *spectrum = !*spectrum;
+                changed = true;
+            }
+        }
+        let mut volume = self.volume();
+        ui.spacing_mut().slider_width = 64.0;
+        let slider = ui.add(
+            egui::Slider::new(&mut volume, 0.0..=1.0)
+                .text("Volume")
+                .show_value(false),
+        );
+        if slider
+            .on_hover_text(format!("Preview volume · {:.1} dB", 40.0 * volume.log10()))
+            .changed()
+        {
+            self.volume = volume;
+            if let Some(voice) = voice {
+                voice.set_gain(self.gain());
+            }
+            changed = true;
+        }
+        changed
+    }
 }
 
 #[derive(Default)]
@@ -71,10 +118,10 @@ impl Drop for Load {
     }
 }
 
-struct Sample {
+pub(super) struct Sample {
     signature: Option<Signature>,
-    samples: Arc<Vec<[f32; 2]>>,
-    rate: u32,
+    pub(super) samples: Arc<Vec<[f32; 2]>>,
+    pub(super) rate: u32,
     channels: u16,
     waveform: Waveform,
     metadata: String,
@@ -110,7 +157,7 @@ impl Sample {
         Ok(sample)
     }
 
-    fn from_audio(
+    pub(super) fn from_audio(
         audio: ndms_media::Audio,
         channels: u16,
         encoding: Option<WavEncoding>,
@@ -141,6 +188,21 @@ impl Sample {
             channels,
             waveform,
         })
+    }
+
+    pub(super) fn start(
+        &self,
+        playback: &mut Playback,
+        fraction: f64,
+        preferences: &Preferences,
+    ) -> Result<SamplePreview, String> {
+        playback.start_sample_preview(
+            self.samples.clone(),
+            self.rate,
+            (self.waveform.frame_count as f64 * fraction) as u64,
+            preferences.repeat,
+            preferences.gain(),
+        )
     }
 
     fn duration(&self) -> f64 {
@@ -260,13 +322,7 @@ impl Player {
         if let Some(sample) = &self.sample
             && let Some(fraction) = self.play_from.take()
         {
-            self.voice = Some(playback.start_sample_preview(
-                sample.samples.clone(),
-                sample.rate,
-                (sample.waveform.frame_count as f64 * fraction) as u64,
-                preferences.repeat,
-                preferences.gain(),
-            )?);
+            self.voice = Some(sample.start(playback, fraction, preferences)?);
         }
         if self.position().is_some() {
             if !playback.browser_preview_output_available() {
@@ -283,13 +339,13 @@ impl Player {
         &mut self,
         ui: &mut Ui,
         preferences: &mut Preferences,
-        show_waveform: bool,
+        spectrum: Option<&mut bool>,
     ) -> bool {
-        if show_waveform && let Some(sample) = &self.sample {
-            let position = self.position().unwrap_or(0.0);
-            if let Some(fraction) = waveform(ui, sample, position) {
-                self.play_at(fraction);
-            }
+        if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
+            && let Some(fraction) =
+                waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
+        {
+            self.play_at(fraction);
         }
         let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
@@ -307,17 +363,6 @@ impl Player {
                 None => "—".into(),
             }));
             if ui
-                .selectable_label(preferences.repeat, "Loop")
-                .on_hover_text("Repeat the selected sample")
-                .clicked()
-            {
-                preferences.repeat = !preferences.repeat;
-                if let Some(voice) = &self.voice {
-                    voice.set_repeat(preferences.repeat);
-                }
-                dirty = true;
-            }
-            if ui
                 .selectable_label(preferences.auto, "Auto")
                 .on_hover_text("Play when selecting a sample")
                 .clicked()
@@ -325,23 +370,7 @@ impl Player {
                 preferences.auto = !preferences.auto;
                 dirty = true;
             }
-            let mut volume = preferences.volume();
-            ui.spacing_mut().slider_width = 64.0;
-            if ui
-                .add(
-                    egui::Slider::new(&mut volume, 0.0..=1.0)
-                        .text("Volume")
-                        .show_value(false),
-                )
-                .on_hover_text("Preview volume")
-                .changed()
-            {
-                preferences.volume = volume;
-                if let Some(voice) = &self.voice {
-                    voice.set_gain(preferences.gain());
-                }
-                dirty = true;
-            }
+            dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum);
         });
         if let Some(sample) = &self.sample {
             ui.label(theme::secondary(&sample.metadata));
@@ -369,67 +398,109 @@ fn format_clock(centiseconds: u64) -> String {
     )
 }
 
-fn waveform(ui: &mut Ui, sample: &Sample, position: f64) -> Option<f64> {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+pub(super) fn waveform(
+    ui: &mut Ui,
+    sample: &Sample,
+    position: Option<f64>,
+    spectrum: bool,
+    voice: Option<&SamplePreview>,
+) -> Option<f64> {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, theme::WELL);
     let plot = rect.shrink2(vec2(4.0, 3.0));
     if !plot.is_positive() {
         return None;
     }
-    let solid = theme::waveform_style() == theme::WaveformStyle::Solid;
-    let pitch = if solid { 1.0 } else { 3.0 };
-    let limit = (plot.width() / pitch).max(1.0) as usize;
-    let level = sample
-        .waveform
-        .levels
-        .iter()
-        .find(|level| level.peaks.len() <= limit)?;
-    let channel_height = plot.height() / f32::from(sample.channels);
-    for channel in 0..usize::from(sample.channels) {
-        let middle = plot.top() + channel_height * (channel as f32 + 0.5);
-        let ink = if channel == 0 {
-            theme::AMBER
-        } else {
-            theme::SOLO
-        };
-        painter.hline(plot.x_range(), middle, Stroke::new(0.5, theme::LINE));
-        for (index, peak) in level.peaks.iter().enumerate() {
-            let start = level.frames_per_peak * index as u64;
-            let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
-            let x = |frame| {
-                plot.left() + plot.width() * frame as f32 / sample.waveform.frame_count as f32
-            };
-            let top = middle - peak.max[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
-            let bottom = middle - peak.min[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
-            if solid {
-                painter.rect_filled(
-                    Rect::from_min_max(pos2(x(start), top), pos2(x(end), bottom.max(top + 0.5))),
-                    0.0,
-                    ink,
-                );
-            } else {
+    let progress = (position.unwrap_or_default() / sample.duration()).clamp(0.0, 1.0) as f32;
+    let cursor = plot.left() + plot.width() * progress;
+    let fraction = |x: f32| f64::from(((x - plot.left()) / plot.width()).clamp(0.0, 1.0));
+    let hover = response
+        .hover_pos()
+        .map(|point| point.x.clamp(plot.left(), plot.right()));
+    if spectrum {
+        super::spectrum::draw(ui, plot, voice);
+        if position.is_some() {
+            painter.hline(
+                plot.left()..=cursor,
+                plot.bottom(),
+                Stroke::new(1.5, theme::AMBER),
+            );
+        }
+    } else {
+        let solid = theme::waveform_style() == theme::WaveformStyle::Solid;
+        let pitch = if solid { 1.0 } else { 3.0 };
+        let limit = (plot.width() / pitch).max(1.0) as usize;
+        let level = sample
+            .waveform
+            .levels
+            .iter()
+            .find(|level| level.peaks.len() <= limit)?;
+        let channel_height = plot.height() / f32::from(sample.channels);
+        for channel in 0..usize::from(sample.channels) {
+            let middle = plot.top() + channel_height * (channel as f32 + 0.5);
+            painter.hline(plot.x_range(), middle, Stroke::new(0.5, theme::LINE));
+            for (index, peak) in level.peaks.iter().enumerate() {
+                let start = level.frames_per_peak * index as u64;
+                let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
+                let x = |frame| {
+                    plot.left() + plot.width() * frame as f32 / sample.waveform.frame_count as f32
+                };
                 let center = (x(start) + x(end)) * 0.5;
-                painter.line_segment(
-                    [pos2(center, top), pos2(center, bottom.max(top + 0.5))],
-                    Stroke::new(1.0, ink),
-                );
+                let ink = if position.is_some() && center <= cursor {
+                    if channel == 0 {
+                        theme::AMBER
+                    } else {
+                        theme::SOLO
+                    }
+                } else if hover.is_some_and(|x| center <= x) {
+                    theme::INK
+                } else {
+                    theme::SUBTLE
+                };
+                let top = middle - peak.max[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
+                let bottom = middle - peak.min[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
+                if solid {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(x(start), top),
+                            pos2(x(end), bottom.max(top + 0.5)),
+                        ),
+                        0.0,
+                        ink,
+                    );
+                } else {
+                    painter.line_segment(
+                        [pos2(center, top), pos2(center, bottom.max(top + 0.5))],
+                        Stroke::new(1.0, ink),
+                    );
+                }
             }
         }
+        if position.is_some() {
+            painter.vline(
+                cursor,
+                plot.y_range(),
+                Stroke::new(1.0, ui.visuals().strong_text_color()),
+            );
+        }
     }
-    painter.vline(
-        plot.left() + plot.width() * (position / sample.duration()).clamp(0.0, 1.0) as f32,
-        plot.y_range(),
-        Stroke::new(1.0, ui.visuals().strong_text_color()),
-    );
-    let fraction = |x: f32| f64::from(((x - plot.left()) / plot.width()).clamp(0.0, 1.0));
-    if let Some(point) = response.hover_pos() {
+    if let Some(x) = hover {
+        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::MUTED));
         response
             .clone()
-            .on_hover_text(clock(sample.duration() * fraction(point.x)));
+            .on_hover_text(clock(sample.duration() * fraction(x)));
     }
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sample waveform")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            if spectrum {
+                "Preview spectrum"
+            } else {
+                "Sample waveform"
+            },
+        )
     });
     response
         .clicked()
@@ -545,7 +616,7 @@ mod tests {
             };
             let output = ctx.run(RawInput::default(), |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    player.show(ui, &mut Preferences::default(), false);
+                    player.show(ui, &mut Preferences::default(), None);
                 });
             });
             let labels = output
@@ -636,7 +707,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        if let Some(fraction) = waveform(ui, &sample, 0.5) {
+                        if let Some(fraction) = waveform(ui, &sample, Some(0.5), false, None) {
                             hit = Some(fraction);
                         }
                     });
@@ -762,6 +833,140 @@ mod tests {
         assert!(player.playing());
         player.stop();
         assert!(player.play_from.is_none());
+    }
+
+    #[test]
+    fn preview_controls_share_loop_volume_and_view_but_keep_auto_separate() {
+        use super::super::BrowserState;
+        use egui::accesskit::{Action, ActionRequest};
+        let (scratch, path) = write_sample(8_000, 1);
+        let mut browser = BrowserState::default();
+        browser.configure(Some(scratch.path().into()));
+        let mut session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        let stamp = session.stamp();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut draw = |files: bool, events| {
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        if files {
+                            browser.show_sample_details(ui, &session, None, 0., path.clone());
+                        } else {
+                            browser.show_preset_preview(ui, stamp.generation, false);
+                        }
+                    });
+                },
+            );
+            browser.pump(&ctx, &mut session, None, 0.).unwrap();
+            output.platform_output.accesskit_update.unwrap().nodes
+        };
+        let mut preset = draw(false, vec![]);
+        for label in ["Loop", "WAVE"] {
+            let target = preset
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.supports_action(Action::Click))
+                .unwrap_or_else(|| panic!("Missing {label}"))
+                .0;
+            preset = draw(
+                false,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    target,
+                    action: Action::Click,
+                    data: None,
+                })],
+            );
+        }
+        let volume = preset
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Slider)
+            .expect("preview volume")
+            .0;
+        draw(
+            false,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                target: volume,
+                action: Action::SetValue,
+                data: Some(egui::accesskit::ActionData::NumericValue(0.25)),
+            })],
+        );
+        let files = draw(true, vec![]);
+        assert!(files.iter().any(|(_, n)| n.label() == Some("SPEC")));
+        assert!(
+            files
+                .iter()
+                .any(|(_, n)| n.role() == egui::accesskit::Role::Slider
+                    && n.numeric_value() == Some(0.25))
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo() && !session.can_redo());
+        let mut reopened = BrowserState::default();
+        reopened.configure(Some(scratch.path().into()));
+        let prefs = reopened.preferences;
+        assert!(prefs.sample_player.repeat && prefs.preset_preview.spectrum);
+        assert!(prefs.sample_player.auto && !prefs.preset_preview.auto);
+        assert_eq!(prefs.sample_player.gain(), 0.0625);
+    }
+
+    #[test]
+    fn spectrum_shows_decade_labels_and_clicks_seek_at_the_displayed_time() {
+        let ctx = Context::default();
+        let sample = Sample::from_audio(
+            Audio {
+                sample_rate: 8_000,
+                frames: vec![[0.0; 2]; 8_000],
+            },
+            2,
+            None,
+            None,
+        )
+        .unwrap();
+        let draw = |position, events| {
+            let mut seek = None;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(280., 100.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        seek = waveform(ui, &sample, position, true, None);
+                    });
+                },
+            );
+            (output, seek)
+        };
+        let (idle, _) = draw(None, vec![]);
+        assert!(idle.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Play to see the spectrum")
+        ));
+        for label in ["100", "1k", "10k"] {
+            assert!(
+                idle.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)),
+                "missing spectrum axis {label}"
+            );
+        }
+        let progress = draw(Some(0.5), vec![]).0;
+        assert!(progress.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment{ points,stroke } if stroke.color == theme::AMBER && (points[1].x - 140.).abs()<0.1)));
+        let click = |pressed| Event::PointerButton {
+            pos: pos2(140., 25.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(
+            None,
+            vec![Event::PointerMoved(pos2(140., 25.)), click(true)],
+        );
+        assert_eq!(draw(None, vec![click(false)]).1, Some(0.5));
     }
 
     #[test]

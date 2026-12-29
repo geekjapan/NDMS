@@ -19,6 +19,7 @@ use ndms_session::{
 };
 use serde_json::json;
 
+use super::sample_player::{self, Sample};
 use crate::{playback::Playback, theme, workspace_ui::project_focus};
 
 mod demo;
@@ -159,6 +160,7 @@ pub(super) struct Audition {
     pub(super) generation: u64,
     pub(super) plan: Plan,
     state: State,
+    pub(super) start_fraction: f64,
 }
 
 enum State {
@@ -167,32 +169,7 @@ enum State {
     Playing(Pcm, SamplePreview),
 }
 
-#[derive(Clone)]
-pub(super) struct Pcm {
-    frames: Arc<Vec<[f32; 2]>>,
-    rate: u32,
-    peaks: [f32; 80],
-}
-
-impl Pcm {
-    fn new(audio: Audio) -> Self {
-        let mut peaks = [0.0; 80];
-        let block = audio.frames.len().div_ceil(peaks.len()).max(1);
-        for (peak, frames) in peaks.iter_mut().zip(audio.frames.chunks(block)) {
-            *peak = frames
-                .iter()
-                .flatten()
-                .map(|sample| sample.abs())
-                .fold(0.0, f32::max)
-                .min(1.0);
-        }
-        Self {
-            frames: Arc::new(audio.frames),
-            rate: audio.sample_rate,
-            peaks,
-        }
-    }
-}
+type Pcm = Arc<Sample>;
 
 struct Preparation {
     receiver: Receiver<Result<Pcm, String>>,
@@ -254,7 +231,11 @@ impl Worker {
                             Pending::Idle => unreachable!(),
                         }
                     };
-                    let result = work.plan.render(&work.cancelled).map(Pcm::new);
+                    let result = work
+                        .plan
+                        .render(&work.cancelled)
+                        .and_then(|audio| Sample::from_audio(audio, 2, None, None))
+                        .map(Arc::new);
                     if !work.cancelled.load(Relaxed) && work.sender.send(result).is_ok() {
                         work.ctx.request_repaint();
                     }
@@ -295,6 +276,7 @@ impl Audition {
         Self {
             generation,
             state: State::Preparing(worker.start(ctx, plan.clone())),
+            start_fraction: 0.0,
             plan,
         }
     }
@@ -318,10 +300,16 @@ impl Audition {
             generation: self.generation,
             plan: self.plan.clone(),
             state: State::Ready(pcm),
+            start_fraction: 0.0,
         })
     }
 
-    pub(super) fn pump(&mut self, ctx: &Context, playback: &mut Playback) -> Result<bool, String> {
+    pub(super) fn pump(
+        &mut self,
+        ctx: &Context,
+        playback: &mut Playback,
+        preferences: &sample_player::Preferences,
+    ) -> Result<bool, String> {
         if !self.ready()? {
             return Ok(true);
         }
@@ -334,7 +322,7 @@ impl Audition {
                 }
                 self.state = State::Playing(
                     pcm.clone(),
-                    playback.start_sample_preview(pcm.frames.clone(), pcm.rate, 0, false, 1.0)?,
+                    pcm.start(playback, self.start_fraction, preferences)?,
                 );
             }
             State::Playing(_, voice) => {
@@ -351,46 +339,26 @@ impl Audition {
         Ok(true)
     }
 
-    pub(super) fn graph(&self, ui: &mut Ui, spectrum: bool) {
+    pub(super) fn voice(&self) -> Option<&SamplePreview> {
+        match &self.state {
+            State::Playing(_, voice) => Some(voice),
+            _ => None,
+        }
+    }
+
+    pub(super) fn graph(&self, ui: &mut Ui, spectrum: bool) -> Option<f64> {
         let (pcm, position) = match &self.state {
-            State::Preparing(_) => return,
+            State::Preparing(_) => return None,
             State::Ready(pcm) => (pcm, None),
             State::Playing(pcm, voice) => (pcm, voice.position_seconds()),
         };
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().max(1.0), 28.0),
-            egui::Sense::hover(),
-        );
-        let color = theme::color(theme::AMBER);
-        let painter = ui.painter_at(rect);
-        if spectrum {
-            if let Some(position) = position {
-                let band_power = spectrum_bands(pcm, position);
-                for (index, value) in band_power.iter().enumerate() {
-                    let x =
-                        rect.left() + rect.width() * (index as f32 + 0.5) / band_power.len() as f32;
-                    painter.line_segment(
-                        [
-                            egui::pos2(x, rect.bottom()),
-                            egui::pos2(x, rect.bottom() - rect.height() * value),
-                        ],
-                        egui::Stroke::new(2.0, color),
-                    );
-                }
-            }
-        } else {
-            for (index, peak) in pcm.peaks.iter().enumerate() {
-                let x = rect.left() + rect.width() * (index as f32 + 0.5) / pcm.peaks.len() as f32;
-                let height = rect.height() * peak * 0.5;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, rect.center().y - height),
-                        egui::pos2(x, rect.center().y + height),
-                    ],
-                    egui::Stroke::new(1.0, color),
-                );
-            }
+        let fraction = sample_player::waveform(ui, pcm, position, spectrum, self.voice())?;
+        if let Some(voice) = self.voice()
+            && voice.seek((pcm.samples.len() as f64 * fraction) as u64)
+        {
+            return None;
         }
+        Some(fraction)
     }
 
     #[cfg(test)]
@@ -402,43 +370,10 @@ impl Audition {
             panic!("expected prepared PCM");
         };
         Ok(Some(Audio {
-            frames: pcm.frames.as_ref().clone(),
+            frames: pcm.samples.as_ref().clone(),
             sample_rate: pcm.rate,
         }))
     }
-}
-
-fn spectrum_bands(pcm: &Pcm, position: f64) -> [f32; 24] {
-    const WINDOW: usize = 1024;
-    let end = (position * f64::from(pcm.rate)) as usize;
-    let begin = end.saturating_sub(WINDOW);
-    let frames = &pcm.frames[begin.min(pcm.frames.len())..end.min(pcm.frames.len())];
-    let mut window = [[0.0; 2]; WINDOW];
-    for (index, (sample, weighted)) in frames.iter().zip(&mut window).enumerate() {
-        let weight = 0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / WINDOW as f32).cos();
-        *weighted = [sample[0] * weight, sample[1] * weight];
-    }
-    std::array::from_fn(|index| {
-        let hz = 55.0 * 2.0_f32.powf(index as f32 * 0.35);
-        if hz >= pcm.rate as f32 * 0.5 {
-            return 0.0;
-        }
-        let omega = std::f32::consts::TAU * hz / pcm.rate as f32;
-        let coefficient = 2.0 * omega.cos();
-        let [mut last, mut before] = [[0.0; 2]; 2];
-        for sample in window {
-            let next = std::array::from_fn(|ch| sample[ch] + coefficient * last[ch] - before[ch]);
-            before = last;
-            last = next;
-        }
-        let energy: f32 = last
-            .into_iter()
-            .zip(before)
-            .map(|(last, before)| last * last + before * before - coefficient * last * before)
-            .sum();
-        let magnitude = energy.max(0.0).sqrt() * 4.0 / WINDOW as f32;
-        ((20.0 * magnitude.max(1.0e-6).log10() + 65.0) / 65.0).clamp(0.0, 1.0)
-    })
 }
 
 fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Result<Audio, String> {
@@ -1000,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_demo_changes_the_input_and_rejects_a_stale_sample() {
+    fn effect_demo_changes_the_input() {
         let ctx = AtomicBool::new(false);
         let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
         let automatic = Plan::new(preview.clone(), Demo::Auto, None)
@@ -1022,7 +957,12 @@ mod tests {
                 .zip(bass.frames)
                 .any(|(keys, bass)| (keys[0] - bass[0]).abs() > 0.05)
         );
+    }
 
+    #[test]
+    fn effect_preview_uses_the_selected_signal_and_rejects_a_stale_sample() {
+        let ctx = AtomicBool::new(false);
+        let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("tone.wav");
         let frames = (0..48_000)
@@ -1040,18 +980,111 @@ mod tests {
         let selected = SampleInput::new(path.clone());
         let plan = Plan::new(preview.clone(), Demo::Sample, Some(selected));
         let audio = plan.clone().render(&ctx).unwrap();
-        let pcm = Pcm::new(audio);
-        let spectrum = spectrum_bands(&pcm, 0.5);
-        let (peak, value) = spectrum
+        let pcm = Sample::from_audio(audio, 2, None, None).unwrap();
+        // The test channels have opposite polarity, so check one channel
+        // before the preview scope sums them to mono.
+        use super::super::spectrum;
+        let channel = std::array::from_fn(|i| pcm.samples[pcm.samples.len() / 2 + i][0]);
+        let plot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 72.));
+        let peak = spectrum::curve(&channel, pcm.rate, plot)
             .into_iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .min_by(|a, b| a.y.total_cmp(&b.y))
             .unwrap();
-        assert!((8..=9).contains(&peak) && value > 0.6, "{peak} = {value}");
+        let hz = 30. * (20_000.0f32 / 30.).powf(peak.x / plot.width());
+        assert!(
+            (410.0..=465.0).contains(&hz) && peak.y < 28.,
+            "{hz} Hz, {} dB",
+            -peak.y
+        );
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(plan.render(&ctx), Err(message) if message.contains("changed")));
         let missing = Plan::new(preview, Demo::Sample, Some(SampleInput::new(path)));
         assert!(matches!(missing.render(&ctx), Err(message) if message.contains("unavailable")));
+    }
+
+    #[test]
+    fn cached_preview_click_restarts_the_same_signal_at_the_chosen_fraction() {
+        use super::super::BrowserState;
+        use egui::{CentralPanel, Event, RawInput};
+
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut browser = BrowserState::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        for bpm in [109., 139.] {
+            session
+                .apply(session.stamp(), &[Command::SetTempo { bpm }])
+                .unwrap();
+        }
+        let after = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let generation = stamp.generation;
+        browser.sync_preset_preview_generation(generation);
+        let plan = Plan::new(
+            DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap(),
+            Demo::Auto,
+            None,
+        );
+        let audio = Audio {
+            sample_rate: 8192,
+            frames: vec![[0.125; 2]; 8192],
+        };
+        let pcm = Arc::new(Sample::from_audio(audio, 2, None, None).unwrap());
+        browser.preset_preview.current = Some(Ok(plan.clone()));
+        browser.preset_preview.remember(Audition {
+            state: State::Ready(pcm.clone()),
+            generation,
+            plan,
+            start_fraction: 0.,
+        });
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        browser.show_preset_preview(ui, generation, false);
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(well)
+                    if well.fill == theme::WELL && well.rect.height() == 46. =>
+                {
+                    Some(well.rect)
+                }
+                _ => None,
+            })
+            .expect("cached waveform");
+        let pos = rect.center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        frame(vec![click(false)]);
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        let playing = browser.audition.unwrap();
+        assert_eq!(playing.start_fraction, 0.5);
+        assert!(matches!(playing.state, State::Ready(ref ready) if Arc::ptr_eq(&pcm, ready)));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_undo() && session.can_redo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
     }
 
     #[test]

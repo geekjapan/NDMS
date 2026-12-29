@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -22,8 +22,12 @@ struct PlayerState {
     seek: AtomicU64,
     repeat: AtomicBool,
     gain: AtomicU32,
+    scope_rate: AtomicU32,
+    scope_end: AtomicUsize,
+    scope: [AtomicU32; SCOPE_FRAMES],
 }
 
+const SCOPE_FRAMES: usize = 4096;
 const NO_SEEK: u64 = u64::MAX;
 const FINISHED: u64 = u64::MAX - 1;
 
@@ -37,6 +41,28 @@ pub struct SamplePreview {
 }
 
 impl SamplePreview {
+    /// Read up to 2048 recent mono frames of this preview after resampling and
+    /// gain, before mixing with the project. Returns the output sample rate.
+    pub fn read_scope(&self, output: &mut [f32]) -> Option<u32> {
+        let state = &self.state;
+        if output.is_empty() || output.len() > SCOPE_FRAMES / 2 {
+            return None;
+        }
+        let end = state.scope_end.load(Ordering::Acquire);
+        let rate = state.scope_rate.load(Ordering::Relaxed);
+        if rate == 0 || self.active.load(Ordering::Acquire) != self.id {
+            return None;
+        }
+        // The first window may include the zeroes preceding the voice.
+        let start = end.wrapping_sub(output.len());
+        for (i, value) in output.iter_mut().enumerate() {
+            let slot = &state.scope[start.wrapping_add(i) % SCOPE_FRAMES];
+            *value = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        let advanced = state.scope_end.load(Ordering::Acquire).wrapping_sub(end);
+        (advanced <= SCOPE_FRAMES - output.len()).then_some(rate)
+    }
+
     /// The source position in seconds, including a seek waiting for the callback.
     pub fn position_seconds(&self) -> Option<f64> {
         if self.active.load(Ordering::Acquire) != self.id {
@@ -147,6 +173,9 @@ impl Control {
             seek: AtomicU64::new(start),
             repeat: AtomicBool::new(repeat),
             gain: AtomicU32::new(gain.to_bits()),
+            scope_rate: AtomicU32::new(0),
+            scope_end: AtomicUsize::new(0),
+            scope: [const { AtomicU32::new(0) }; SCOPE_FRAMES],
         });
         let id = self.enqueue(samples, sample_rate, Some(state.clone()))?;
         Some(SamplePreview {
@@ -245,7 +274,9 @@ impl Mix {
         let step = f64::from(voice.sample_rate) / f64::from(rate);
         let mut repeat = false;
         let mut gain = 1.0;
+        let mut scope_end = 0;
         if let Some(player) = &voice.player {
+            scope_end = player.scope_end.load(Ordering::Relaxed);
             let seek = player.seek.swap(NO_SEEK, Ordering::AcqRel);
             if seek != NO_SEEK {
                 self.position = seek as f64;
@@ -268,9 +299,16 @@ impl Mix {
                 .copied()
                 .unwrap_or_else(|| if repeat { source[0] } else { [0.0; 2] });
             let mix = (self.position - index as f64) as f32;
+            let mut mono = 0.0;
             for channel in 0..2 {
-                frame[channel] +=
-                    (sample[channel] + (next[channel] - sample[channel]) * mix) * gain;
+                let value = (sample[channel] + (next[channel] - sample[channel]) * mix) * gain;
+                frame[channel] += value;
+                mono += value;
+            }
+            if let Some(player) = &voice.player {
+                player.scope[scope_end % SCOPE_FRAMES]
+                    .store((0.5 * mono).to_bits(), Ordering::Relaxed);
+                scope_end = scope_end.wrapping_add(1);
             }
             self.position += step;
         }
@@ -278,6 +316,8 @@ impl Mix {
             self.position %= end;
         }
         if let Some(player) = &voice.player {
+            player.scope_rate.store(rate, Ordering::Relaxed);
+            player.scope_end.store(scope_end, Ordering::Release);
             player
                 .position
                 .store(self.position.min(end).to_bits(), Ordering::Release);
@@ -392,6 +432,34 @@ fn approved_sample_preview_mixes_on_current_pair_while_transport_is_stopped() {
         |sample| sample,
     );
     assert_eq!(first, [0.0; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn sample_preview_scope_follows_output_clock_gain_and_loop_without_the_mix() {
+    let (mut control, mut mix) = connect();
+    let source = Arc::new(vec![[0.5, -0.5], [0.75, 0.25]]);
+    let player = control
+        .start_player(source.clone(), 24_000, 0, true, 0.5)
+        .unwrap();
+    let mut scope = [1.0; 4];
+    assert_eq!(player.read_scope(&mut scope), None);
+    assert!(mix.refresh());
+    let mut frames = vec![[0.125; 2]; 8196];
+    mix.render(&mut frames, 48_000);
+    assert_eq!(player.read_scope(&mut scope), Some(48_000));
+    assert_eq!(scope, [0., 0.125, 0.25, 0.125]);
+    assert_eq!(frames[2], [0.5, 0.25]);
+
+    player.set_gain(0.);
+    mix.render(&mut frames[..2], 48_000);
+    assert_eq!(player.read_scope(&mut scope), Some(48_000));
+    assert_eq!(scope, [0.25, 0.125, 0., 0.]);
+    let next = control.start_player(source, 24_000, 1, false, 1.).unwrap();
+    assert_eq!(player.read_scope(&mut scope), None);
+    assert!(mix.refresh());
+    mix.render(&mut frames[..1], 24_000);
+    assert_eq!(next.read_scope(&mut scope), None);
 }
 
 #[cfg(test)]

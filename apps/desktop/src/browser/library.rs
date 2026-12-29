@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -343,7 +343,7 @@ pub(super) fn supported(path: &Path) -> bool {
 }
 
 pub(super) struct OtherFile {
-    pub(super) name: String,
+    pub(super) name: OsString,
     pub(super) bytes: u64,
     search_name: String,
 }
@@ -394,8 +394,8 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 unreadable += 1;
                 continue;
             };
-            let name = item.file_name();
-            let name = name.to_string_lossy();
+            let filename = item.file_name();
+            let name = filename.to_string_lossy();
             if name.starts_with('.') {
                 continue;
             }
@@ -447,7 +447,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             } else if let Some(bytes) = bytes {
                 others.push(OtherFile {
                     search_name: normalize(&name),
-                    name: name.into_owned(),
+                    name: filename,
                     bytes,
                 });
             }

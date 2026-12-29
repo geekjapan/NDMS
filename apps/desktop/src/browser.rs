@@ -25,6 +25,7 @@ mod result_tests;
 mod results;
 mod sample_index;
 mod sample_player;
+mod spectrum;
 mod tags;
 mod track;
 mod user_dirs;
@@ -191,13 +192,13 @@ enum Request {
         new_track: bool,
     },
     Relink,
-    ChooseFolder,
+    ChooseFolder(Option<PathBuf>),
     ChooseProjectsFolder,
     UseDefaultSamplesFolder,
     UseDefaultProjectsFolder,
     Refresh,
     StopAudition,
-    DeviceAudition(u64, audition::Plan),
+    DeviceAudition(u64, audition::Plan, f64),
     SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
@@ -591,14 +592,7 @@ impl BrowserState {
         self.files.clear_project_source();
         if in_tree {
             self.files.change_mode(Mode::Tree, None);
-            self.files.expanded.extend(
-                path.ancestors()
-                    .skip(1)
-                    .take_while(|folder| {
-                        self.files.roots.iter().any(|root| folder.starts_with(root))
-                    })
-                    .map(Path::to_owned),
-            );
+            self.files.expand_parents(&path);
         } else {
             // Locate can show this project-granted file without exposing its neighbors.
             self.files.project_source = Some(Entry::new(path.clone(), String::new()));
@@ -642,10 +636,37 @@ impl BrowserState {
 
     fn rebuild_files(&mut self) {
         self.index.reset();
+        self.rebuild_navigation();
+    }
+
+    fn rebuild_navigation(&mut self) {
+        let mut roots = self.preferences.roots.clone();
+        let mut packs = Vec::new();
+        for pack in &self.pack_roots {
+            if self
+                .preferences
+                .roots
+                .iter()
+                .any(|root| pack.starts_with(root))
+            {
+                continue;
+            }
+            roots.push(pack.clone());
+            if !self
+                .preferences
+                .roots
+                .iter()
+                .any(|root| root.starts_with(pack))
+            {
+                packs.push(pack.clone());
+            }
+        }
+        let default = self.configured_samples_folder().cloned();
         self.files.rebuild(
-            self.roots().cloned().collect(),
+            roots,
             self.scanned_directories.values().flatten(),
             &self.library,
+            default.as_deref().map(|home| (home, packs.as_slice())),
         );
     }
 
@@ -1343,7 +1364,7 @@ impl BrowserState {
                     self.requests.push(Request::ChooseFile { new_track: false });
                 }
                 if ui.small_button("Add folder…").clicked() {
-                    self.requests.push(Request::ChooseFolder);
+                    self.requests.push(Request::ChooseFolder(None));
                 }
                 if !session.document().warnings().is_empty()
                     && ui
@@ -1559,40 +1580,61 @@ impl BrowserState {
         let mut folder_action = None;
         let mut reveal_file = None;
         let mut dragging_kit = false;
+        let mut clear_selection = false;
         let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
                 if let Some(file) = row.other {
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width();
-                        let metadata = width >= 170.0;
-                        let name_width = if metadata {
-                            width - metadata_width
-                        } else {
-                            width
-                        };
-                        ui.add_sized(
-                            [name_width.max(1.0), row_height],
-                            egui::Label::new(theme::secondary(file.name.as_str()))
-                                .selectable(false)
-                                .truncate(),
-                        );
-                        if metadata {
-                            for (text, width) in file_metadata(row.path, file.bytes) {
-                                ui.add_sized(
-                                    [width, row_height],
-                                    egui::Label::new(text).selectable(false).truncate(),
-                                );
+                    let title = file.name.to_string_lossy();
+                    let response = ui
+                        .horizontal(|ui| {
+                            let width = ui.available_width();
+                            let metadata = width >= 170.0;
+                            let name_width = if metadata {
+                                width - metadata_width
+                            } else {
+                                width
+                            };
+                            ui.add_sized(
+                                [name_width.max(1.0), row_height],
+                                egui::Label::new(theme::secondary(title.as_ref()))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                            if metadata {
+                                for (text, width) in file_metadata(row.path, file.bytes) {
+                                    ui.add_sized(
+                                        [width, row_height],
+                                        egui::Label::new(text).selectable(false).truncate(),
+                                    );
+                                }
                             }
+                        })
+                        .response;
+                    if let Some(folder) = self.files.location.as_ref() {
+                        let response = ui.interact(
+                            response.rect,
+                            ui.id().with((folder, &file.name)),
+                            Sense::click() - Sense::focusable_noninteractive(),
+                        );
+                        if response.clicked() {
+                            focus_list = true;
+                            clear_selection = true;
                         }
-                    });
+                        response.context_menu(|ui| {
+                            results::menu_header(ui, &title, "File");
+                            file_location_menu(
+                                ui,
+                                &folder.join(&file.name),
+                                true,
+                                &mut reveal_file,
+                            );
+                        });
+                    }
                     continue;
                 }
                 let kit_sound = kit_samples::Sound::find(row.path);
-                let file_path = match kit_sound {
-                    Some(sound) => sound.path(),
-                    None => Some(row.path),
-                };
+                let file_path = browser_file_path(row.path, kit_sound);
                 ui.push_id(row.path, |ui| {
                     ui.horizontal(|ui| {
                         let tree =
@@ -1623,14 +1665,14 @@ impl BrowserState {
                                 }
                             }
                         }
-                        let name = row.file.map_or_else(
+                        let title = row.file.map_or_else(
                             || folders::label(&self.preferences, row.path),
                             |entry| entry.name.as_str(),
                         );
                         let mut name = if row.file.is_none() && !tree {
-                            egui::RichText::new(format!("▸ {name}"))
+                            egui::RichText::new(format!("▸ {title}"))
                         } else {
-                            egui::RichText::new(name)
+                            egui::RichText::new(title)
                         };
                         if !row.selectable() || self.folders.unavailable.contains(row.path) {
                             name = name.color(theme::MUTED);
@@ -1717,6 +1759,25 @@ impl BrowserState {
                             }
                         }
                         response.context_menu(|ui| {
+                            if !file_path.is_some_and(Path::is_absolute) {
+                                return;
+                            }
+                            let kind = if row.file.is_none() {
+                                "Folder"
+                            } else if is_midi(row.path) {
+                                "MIDI file"
+                            } else {
+                                "Sample"
+                            };
+                            results::menu_header(ui, title, kind);
+                            if row.file.is_none()
+                                && self.files.mode == Mode::Browse
+                                && ui.button("Open").clicked()
+                            {
+                                open = Some(row.path.to_owned());
+                                focus_list = true;
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = folders::folder_buttons(
                                     ui,
@@ -1728,6 +1789,13 @@ impl BrowserState {
                                 folder_action = Some(action);
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && !self.preferences.roots.iter().any(|root| root == row.path)
+                                && ui.button("Show in file manager").clicked()
+                            {
+                                folder_action = Some(folders::Action::Reveal(row.path.to_owned()));
+                                ui.close();
+                            }
                             if facts.is_some()
                                 && row.path.to_str().is_some()
                                 && ui.button("Show similar sounds").clicked()
@@ -1735,26 +1803,12 @@ impl BrowserState {
                                 similar = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            if row.file.is_some()
-                                && file_path.is_some()
-                                && Some(row.path) != project_file
-                                && ui
-                                    .button(format!(
-                                        "Show in {}",
-                                        crate::file_reveal::manager_name()
-                                    ))
-                                    .clicked()
-                            {
-                                reveal_file = Some(row.path.to_owned());
-                                ui.close();
-                            }
-                            if !kit_samples::is_folder(row.path)
-                                && let Some(path) = file_path.and_then(Path::to_str)
-                                && ui.button("Copy path").clicked()
-                            {
-                                ui.ctx().copy_text(path.to_owned());
-                                ui.close();
-                            }
+                            file_location_menu(
+                                ui,
+                                row.path,
+                                row.file.is_some() && Some(row.path) != project_file,
+                                &mut reveal_file,
+                            );
                         });
                         if let Some(entry) = row.file {
                             if row.selectable() && Some(row.path) != project_file {
@@ -1843,7 +1897,10 @@ impl BrowserState {
             self.files.scroll_to_top = true;
             self.query.clear();
         }
-        if let Some((path, file)) = selection {
+        if clear_selection {
+            self.files.cursor = None;
+            self.select_sample(None);
+        } else if let Some((path, file)) = selection {
             self.files.cursor = Some(path.clone());
             self.select_sample(file.then_some(path));
         }
@@ -1981,6 +2038,49 @@ impl BrowserState {
             {
                 jump = Some(default);
             }
+            let menu = ui.menu_button("Volumes", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        if !self.files.roots.is_empty() {
+                            ui.label(theme::secondary("Approved folders"));
+                            for path in &self.files.roots {
+                                if ui
+                                    .button(folders::label(&self.preferences, path))
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    jump = Some(Some(path.clone()));
+                                    self.query.clear();
+                                    self.index.clear_filters();
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                        }
+                        ui.label(theme::secondary("Choose a folder to add and index"));
+                        for path in self
+                            .files
+                            .volumes
+                            .get_or_insert_with(user_dirs::volumes)
+                            .iter()
+                        {
+                            let title = path.display().to_string();
+                            if ui
+                                .add(egui::Button::new(&title).truncate())
+                                .on_hover_text(&title)
+                                .clicked()
+                            {
+                                self.requests
+                                    .push(Request::ChooseFolder(Some(path.clone())));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+            if menu.inner.is_none() {
+                self.files.volumes = None;
+            }
             if ui
                 .small_button("Path…")
                 .on_hover_text("Edit path")
@@ -1989,7 +2089,7 @@ impl BrowserState {
                 action = Some(KeyAction::EditPath);
             }
             if let Some(path) = &self.files.location
-                && !kit_samples::is_folder(path)
+                && path.is_absolute()
                 && let Some(path) = path.to_str()
                 && ui.small_button("Copy").on_hover_text("Copy path").clicked()
             {
@@ -2004,6 +2104,7 @@ impl BrowserState {
                     self.files
                         .location
                         .as_deref()
+                        .filter(|p| p.is_absolute())
                         .map_or_else(String::new, |p| p.display().to_string()),
                 );
                 self.files.focus_path = true;
@@ -2169,7 +2270,8 @@ impl BrowserState {
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
-            self.preferences.show_waveform != Some(false),
+            (self.preferences.show_waveform != Some(false))
+                .then_some(&mut self.preferences.preset_preview.spectrum),
         );
         ui.horizontal_wrapped(|ui| {
             if is_midi(&path) {
@@ -2375,10 +2477,12 @@ impl BrowserState {
                     self.requests.push(Request::StopAudition);
                 } else if let Some(plan) = current {
                     self.requests
-                        .push(Request::DeviceAudition(generation, plan.clone()));
+                        .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
                 }
             }
-            let auto = ui.checkbox(&mut preferences.auto, "Auto");
+            let auto = ui
+                .checkbox(&mut preferences.auto, "Auto")
+                .on_hover_text("Play when selecting a preset");
             auto.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::Checkbox,
@@ -2388,17 +2492,11 @@ impl BrowserState {
                 )
             });
             self.dirty |= crate::workspace_ui::project_focus(ui, auto).changed();
-            let view = ui
-                .add(theme::quiet_button(if preferences.spectrum {
-                    "SPEC"
-                } else {
-                    "WAVE"
-                }))
-                .on_hover_text("Switch preview waveform and spectrum");
-            if crate::workspace_ui::project_focus(ui, view).clicked() {
-                preferences.spectrum = !preferences.spectrum;
-                self.dirty = true;
-            }
+            self.dirty |= self.preferences.sample_player.controls(
+                ui,
+                self.audition.as_ref().and_then(Audition::voice),
+                Some(&mut preferences.spectrum),
+            );
             if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
                 let demo = preferences.demo;
                 let choices = audition::Demo::CHOICES
@@ -2442,7 +2540,12 @@ impl BrowserState {
                 .as_ref()
                 .or_else(|| self.preset_preview.cached(plan, generation))
         {
-            audition.graph(ui, preferences.spectrum);
+            ui.add_enabled_ui(!blocked, |ui| {
+                if let Some(fraction) = audition.graph(ui, preferences.spectrum) {
+                    self.requests
+                        .push(Request::DeviceAudition(generation, plan.clone(), fraction));
+                }
+            });
         }
         (source_changed, playing)
     }
@@ -2508,7 +2611,7 @@ impl BrowserState {
             && let Some(Ok(plan)) = &self.preset_preview.current
         {
             self.requests
-                .push(Request::DeviceAudition(generation, plan.clone()));
+                .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
         }
     }
 
@@ -2521,7 +2624,10 @@ impl BrowserState {
             self.sample_player
                 .pump(ctx, &self.preferences.sample_player, playback);
         }
-        let _ = self.pump_audition(ctx, |audition, ctx| audition.pump(ctx, playback));
+        let preferences = self.preferences.sample_player;
+        let _ = self.pump_audition(ctx, |audition, ctx| {
+            audition.pump(ctx, playback, &preferences)
+        });
         if let Some(generation) = self.preset_preview.generation {
             self.preset_preview
                 .warm(ctx, self.audition.as_ref(), generation);
@@ -2668,15 +2774,17 @@ impl BrowserState {
                         .pick_file();
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
-                Request::ChooseFolder => {
-                    let mut dialog =
-                        crate::chooser::FileDialog::new().set_title("Add a sample folder");
-                    if let Some(folder) = self.sample_picker_directory() {
+                Request::ChooseFolder(volume) => {
+                    let mut dialog = crate::chooser::FileDialog::new()
+                        .set_title("Choose a sample folder to add and index");
+                    if let Some(folder) =
+                        volume.as_deref().or_else(|| self.sample_picker_directory())
+                    {
                         dialog = dialog.set_directory(folder);
                     }
                     dialog
                         .pick_folder()
-                        .map_or(Ok(()), |folder| self.approve_folder(ctx, &folder))
+                        .map_or(Ok(()), |folder| self.open_picked_folder(ctx, &folder))
                 }
                 Request::ChooseProjectsFolder => {
                     let mut dialog =
@@ -2713,13 +2821,14 @@ impl BrowserState {
                     self.notice = None;
                     Ok(())
                 }
-                Request::DeviceAudition(requested, plan) if requested == generation => {
+                Request::DeviceAudition(requested, plan, fraction) if requested == generation => {
                     self.stop_sample_player();
                     self.audition = None;
                     let message = format!("Previewing {}", plan.preview.name);
                     self.preset_preview
                         .play(ctx, plan, generation)
-                        .map(|audition| {
+                        .map(|mut audition| {
+                            audition.start_fraction = fraction;
                             self.audition = Some(audition);
                             self.notice = Some(Ok(message));
                         })
@@ -2817,7 +2926,8 @@ impl BrowserState {
                     {
                         crate::file_reveal::reveal(file)
                     } else if self.in_approved_folder(&path)
-                        && self.library.iter().any(|entry| entry.path == path)
+                        && (self.library.iter().any(|entry| entry.path == path)
+                            || self.files.indexed_other_file(&path))
                     {
                         crate::file_reveal::reveal(&path)
                     } else {
@@ -3276,6 +3386,36 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
 }
 
 const FILE_METADATA_WIDTH: f32 = 98.0;
+
+fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Path> {
+    if kit_samples::is_folder(path) {
+        return None;
+    }
+    match kit {
+        Some(sound) => sound.path(),
+        None => Some(path),
+    }
+}
+
+fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Option<PathBuf>) {
+    let Some(display_path) = browser_file_path(path, kit_samples::Sound::find(path)) else {
+        return;
+    };
+    if reveal
+        && ui
+            .button(format!("Show in {}", crate::file_reveal::manager_name()))
+            .clicked()
+    {
+        *requested = Some(path.to_owned());
+        ui.close();
+    }
+    if let Some(path) = display_path.to_str()
+        && ui.button("Copy path").clicked()
+    {
+        ui.ctx().copy_text(path.to_owned());
+        ui.close();
+    }
+}
 
 fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
@@ -4095,6 +4235,7 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
+        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![
@@ -4342,8 +4483,20 @@ mod tests {
             &mut desktop,
             vec![egui::Event::PointerMoved(pos), secondary(true)],
         );
-        let output = desktop_frame(&ctx, &mut desktop, vec![secondary(false)]);
-        assert!(label_position(&output, "Copy path").is_none());
+        desktop_frame(&ctx, &mut desktop, vec![secondary(false)]);
+        let menu = desktop_frame(&ctx, &mut desktop, vec![]);
+        let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+        assert!(label_position(&menu, &reveal).is_some());
+        assert!(label_position(&menu, "Show similar sounds").is_none());
+        let copy = label_position(&menu, "Copy path").expect("listed file location");
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(copy), pointer_button(copy, true)],
+        );
+        let copied = desktop_frame(&ctx, &mut desktop, vec![pointer_button(copy, false)]);
+        assert!(copied.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == other.to_str().unwrap())));
+        desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(pos)]);
         assert!(!egui::Popup::is_any_open(&ctx));
         desktop_frame(&ctx, &mut desktop, vec![pointer_button(pos, true)]);
         let drag_pos = pos + vec2(24.0, 8.0);
@@ -4356,6 +4509,7 @@ mod tests {
         assert!(egui::DragAndDrop::payload::<BrowserMidi>(&ctx).is_none());
         desktop_frame(&ctx, &mut desktop, vec![pointer_button(drag_pos, false)]);
         click_label(&ctx, &mut desktop, "Readme.txt");
+        assert!(desktop.browser.files_have_focus(&ctx));
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Enter, plain)]);
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Space, plain)]);
         assert!(desktop.browser.midi_open.is_none());
@@ -4634,8 +4788,13 @@ mod tests {
                 .render(24_000, 257)
                 .unwrap();
             assert!(rendered.frames.iter().any(|s| s[0].abs() > 0.001), "{case}");
+            let inserted = session.document().manifest().clone();
             session.undo(session.stamp()).unwrap();
             assert!(session.document().sample_files().next().is_none());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &inserted);
+            assert_eq!(session.document().sample_files().count(), 1);
+            session.undo(session.stamp()).unwrap();
         }
     }
 

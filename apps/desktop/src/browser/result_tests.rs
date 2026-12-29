@@ -702,6 +702,47 @@ fn presets_count_and_filter_saved_rows_in_short_dock() {
 }
 
 #[test]
+fn f1788_search_known_projects_by_name_and_tempo_without_scanning_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    for (name, bpm, known) in [
+        ("Test One", 112, true),
+        ("Test Two", 124, true),
+        ("Test Three", 124, false),
+    ] {
+        let path = root.join(format!("{name}.nota"));
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("project.json"),
+            json!({"formatVersion": 39, "transport": {"bpm": bpm}}).to_string(),
+        )
+        .unwrap();
+        if known {
+            ui.app
+                .recent
+                .push(crate::workspace_ui::RecentProject::new(path));
+        }
+    }
+    ui.tab("Projects");
+    ui.wait_for("2 projects");
+    let output = ui.query("Search projects", "ＴＥＳＴ 124");
+    assert_count(
+        &output,
+        "ＴＥＳＴ 124",
+        "1",
+        "Matching projects",
+        "1 project",
+    );
+    assert!(visible_text(&output, "Test Two").is_some());
+    assert!(visible_text(&output, "Test Three").is_none());
+    ui.app.recent.clear();
+    let output = ui.frame(vec![]);
+    assert!(visible_text(&output, "Test Two").is_none());
+    assert!(ui.app.browser.preferences.projects_folder.is_none());
+}
+
+#[test]
 fn projects_count_authorized_matches_by_title_and_summary_in_short_dock() {
     let mut ui = DesktopBrowser::new(ProjectDocument::new());
     ui.tab("Projects");
