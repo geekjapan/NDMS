@@ -957,6 +957,123 @@ fn normalization_matches_nota_native_meter_through_the_last_frame() {
 }
 
 #[test]
+fn mix_and_stems_do_not_publish_into_a_project_bundle() {
+    let root = TempDir::new().unwrap();
+    let bundle = root.path().join("source.nota");
+    let samples = bundle.join("Samples");
+    fs::create_dir_all(&samples).unwrap();
+    let doc = impulses(&bundle, 1, FRAMES);
+    let saved = fs::read(bundle.join("project.json")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions::default();
+    assert!(matches!(
+        export_mix(&doc, &samples.join("new.wav"), &options, &cancel),
+        Err(ExportError::Invalid(_))
+    ));
+    assert!(matches!(
+        export_stems(&doc, &samples.join("new"), &options, &cancel),
+        Err(ExportError::Invalid(_))
+    ));
+    assert_eq!(fs::read_dir(&samples).unwrap().count(), 0);
+    assert_eq!(fs::read(bundle.join("project.json")).unwrap(), saved);
+}
+
+#[test]
+fn existing_stem_folder_retains_unrelated_files_and_rejects_late_conflicts() {
+    use ndms_export::{ExportProgress, StemDestination, export_stems_with_progress};
+
+    let source = TempDir::new().unwrap();
+    let doc = impulses(source.path(), 2, FRAMES);
+    let out = TempDir::new().unwrap();
+    let options = ExportOptions {
+        stem_destination: StemDestination::ExistingFolder,
+        format: ExportFormat::Flac24,
+        ..Default::default()
+    };
+    let first = out.path().join("01 Audio 0.flac");
+    let last = out.path().join("02 Audio 1.flac");
+    let other = out.path().join("notes.txt");
+    fs::write(&other, b"keep").unwrap();
+    let cancel = AtomicBool::new(false);
+    for conflict in [false, true] {
+        let error = export_stems_with_progress(
+            &doc,
+            out.path(),
+            &options,
+            &cancel,
+            |doc, rate| Ok(Renderer::prepare(doc, rate)?),
+            |progress| {
+                if progress == ExportProgress::Publishing {
+                    assert!(!first.exists() && !last.exists());
+                    if conflict {
+                        fs::write(&last, b"late file").unwrap();
+                    } else {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(!first.exists());
+        if conflict {
+            assert!(matches!(error, ExportError::DestinationExists(path) if path == last));
+            assert_eq!(fs::read(&last).unwrap(), b"late file");
+            fs::remove_file(&last).unwrap();
+        } else {
+            assert!(matches!(error, ExportError::Cancelled));
+            cancel.store(false, Ordering::Relaxed);
+        }
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+    }
+    let report = export_stems(&doc, out.path(), &options, &cancel).unwrap();
+    assert_eq!(report.files, [first.clone(), last.clone()]);
+    assert!(decode(&first).unwrap().0.frames[2048][0] > 0.1);
+    assert!(decode(&last).unwrap().0.frames[2051][0] > 0.1);
+    let saved = fs::read(&first).unwrap();
+    assert!(matches!(
+        export_stems(&doc, out.path(), &options, &cancel),
+        Err(ExportError::DestinationExists(path)) if path == first
+    ));
+    assert_eq!(fs::read(&first).unwrap(), saved);
+    assert_eq!(fs::read(&other).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 3);
+    assert!(matches!(
+        export_stems(&doc, source.path(), &options, &cancel),
+        Err(ExportError::Invalid(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_stem_folder_never_follows_a_destination_symlink() {
+    use std::os::unix::fs::symlink;
+    let source = TempDir::new().unwrap();
+    let doc = impulses(source.path(), 1, FRAMES);
+    let out = TempDir::new().unwrap();
+    let folder = out.path().join("stems");
+    let alias = out.path().join("alias");
+    fs::create_dir(&folder).unwrap();
+    symlink(&folder, &alias).unwrap();
+    let options = ExportOptions {
+        stem_destination: ndms_export::StemDestination::ExistingFolder,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(
+        export_stems(&doc, &alias, &options, &cancel),
+        Err(ExportError::Invalid(_))
+    ));
+    let link = folder.join("01 Audio 0.wav");
+    let victim = out.path().join("missing.wav");
+    symlink(&victim, &link).unwrap();
+    assert!(
+        matches!(export_stems(&doc, &folder, &options, &cancel), Err(ExportError::DestinationExists(path)) if path == link)
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), victim);
+    assert!(!victim.exists());
+}
+
+#[test]
 fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 1, FRAMES);

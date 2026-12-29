@@ -62,6 +62,12 @@ pub enum StemRouting {
     GroupMix,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemDestination {
+    NewFolder,
+    ExistingFolder,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub format: ExportFormat,
@@ -70,6 +76,7 @@ pub struct ExportOptions {
     pub range: Option<Range<u64>>,
     pub one_bar_tail: bool,
     pub stem_routing: StemRouting,
+    pub stem_destination: StemDestination,
     pub normalize: bool,
     pub dither: bool,
     pub mp3_bitrate_kbps: u16,
@@ -84,6 +91,7 @@ impl Default for ExportOptions {
             range: None,
             one_bar_tail: false,
             stem_routing: StemRouting::Nota,
+            stem_destination: StemDestination::NewFolder,
             normalize: false,
             dither: false,
             mp3_bitrate_kbps: 320,
@@ -213,7 +221,8 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
 }
 
 /// Render each non-return track with the selected group routing and the original returns.
-/// The complete stem set is published to a new directory in one operation.
+/// A new folder is published atomically. In a selected existing folder, each
+/// complete file is published without replacement after checking the entire set.
 pub fn export_stems(
     doc: &ProjectDocument,
     destination: &Path,
@@ -245,7 +254,14 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
     mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
-    let parent = publish::destination_parent(destination, cancel)?;
+    let parent = match options.stem_destination {
+        StemDestination::NewFolder => publish::destination_parent(destination, cancel)?,
+        StemDestination::ExistingFolder => {
+            check_cancel(cancel)?;
+            publish::existing_folder(destination)?;
+            destination
+        }
+    };
     progress(ExportProgress::Preparing);
     let mut mix = Offline::for_mix(doc, options, cancel, &mut prepare)?;
     let stem_options = ExportOptions {
@@ -289,6 +305,10 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
             track["id"].as_i64().unwrap_or(index as i64),
             options.format.extension()
         );
+        let path = destination.join(&name);
+        if options.stem_destination == StemDestination::ExistingFolder {
+            publish::require_vacant(&path)?;
+        }
         let mut file = File::create_new(stage.path().join(&name))?;
         progress(ExportProgress::Preparing);
         let mut render = Offline::for_mix(&isolated, &stem_options, cancel, &mut prepare)?;
@@ -302,13 +322,30 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
             });
         })?;
         file.sync_all()?;
-        files.push(destination.join(name));
+        files.push(path);
     }
     progress(ExportProgress::Publishing);
     check_cancel(cancel)?;
-    publish::directory(stage.path(), destination)
-        .map_err(|error| publish::destination_error(destination, error))?;
-    let _ = stage.keep();
+    match options.stem_destination {
+        StemDestination::NewFolder => {
+            publish::rename_noreplace(stage.path(), destination)
+                .map_err(|error| publish::destination_error(destination, error))?;
+            let _ = stage.keep();
+        }
+        StemDestination::ExistingFolder => {
+            publish::existing_folder(destination)?;
+            for path in &files {
+                publish::require_vacant(path)?;
+            }
+            for path in &files {
+                let staged = stage
+                    .path()
+                    .join(path.file_name().expect("generated stem name"));
+                publish::rename_noreplace(&staged, path)
+                    .map_err(|error| publish::destination_error(path, error))?;
+            }
+        }
+    }
     Ok(ExportReport {
         frames,
         gain,
