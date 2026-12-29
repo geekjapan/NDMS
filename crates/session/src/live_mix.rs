@@ -287,6 +287,24 @@ impl ProjectSession {
         self.commit_live_mix(preview, &controls)
     }
 
+    /// Keep control values that a device found by itself, such as the key that Auto Shift follows
+    /// (AutoShift.cpp:757-770). Nobody edited them, so there is no Undo step and Redo stays.
+    /// A device that refuses the edit keeps its saved values.
+    pub fn keep_found_values(
+        &mut self,
+        expected: Stamp,
+        mut commands: Vec<Command>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        commands.retain(|command| {
+            self.preview(expected, std::slice::from_ref(command))
+                .is_ok()
+        });
+        let mut preview = self.preview(expected, &commands)?;
+        preview.record_history = false;
+        self.commit_preview(preview)
+    }
+
     fn commit_live_mix(
         &mut self,
         mut preview: EditPreview,

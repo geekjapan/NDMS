@@ -11,6 +11,7 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+mod followed_key;
 #[cfg(all(windows, target_pointer_width = "64", not(test)))]
 mod host;
 #[cfg(any(

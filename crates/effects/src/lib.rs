@@ -29,7 +29,7 @@ pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
 mod song_clock;
-pub use rhythmic::AutoShiftScale;
+pub use rhythmic::{AutoShiftScale, auto_shift_followed_key};
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;

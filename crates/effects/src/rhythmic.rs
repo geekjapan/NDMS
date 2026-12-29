@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod auto_shift;
-pub use auto_shift::AutoShiftScale;
+pub use auto_shift::{AutoShiftScale, auto_shift_followed_key};
 mod beat_repeat;
 mod shutter;
 pub(crate) use shutter::PATTERN_OUT;

@@ -137,6 +137,25 @@ impl AutoShiftScale {
     }
 }
 
+/// Key and Scale as Auto holds them now, if they differ from the saved controls. Auto writes the
+/// key that it follows into both (AutoShift.cpp:757-770). None while another source leads.
+pub fn auto_shift_followed_key(
+    saved: &[f32],
+    observer: &crate::EffectObserver,
+) -> Option<[f32; 2]> {
+    let control = |index: usize| saved.get(index).copied().unwrap_or(DEFAULTS[index]);
+    if control(8) >= 0.25 || control(17) >= 0.5 {
+        return None;
+    }
+    let scope = crate::device_text::scope::<28>(Some(observer))?;
+    let key = (0..12).find(|&key| scope[27] == key as f32)?;
+    let scale = SCALE
+        .iter()
+        .position(|&mask| rotate_mask(mask, key) == scope[26] as u16)?;
+    ((key, scale) != (steps(control(0), 11), steps(control(1), 4)))
+        .then_some([key as f32 / 11.0, scale as f32 * 0.25])
+}
+
 pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,

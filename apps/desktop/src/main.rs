@@ -1530,6 +1530,24 @@ impl Desktop {
         }
     }
 
+    /// Auto Shift's Auto writes the key that it follows into its own controls, so a saved song
+    /// keeps it (AutoShift.cpp:757-770).
+    fn keep_followed_keys(&mut self, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let session = &mut workspace.session;
+        let before = session.stamp();
+        let keys = self.playback.followed_keys(session);
+        if session
+            .keep_found_values(before, keys)
+            .is_ok_and(|stamp| stamp != before)
+        {
+            // The effects that play hold these values already.
+            self.revision_changed_for_graph(ctx, GraphChange::Presentation);
+        }
+    }
+
     fn complete_project_save(
         &mut self,
         ctx: &Context,
@@ -1562,6 +1580,7 @@ impl Desktop {
                     );
                     false
                 } else {
+                    self.keep_followed_keys(ctx);
                     match save.destination {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         SaveDestination::WorkingCopy => self.write_working_copy(
