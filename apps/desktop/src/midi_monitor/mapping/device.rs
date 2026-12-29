@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIDI Learn parameter dispatch adapted from Nota DAW Team and contributors.
 
+mod rack;
+
 use ndms_plugins::PluginId;
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ pub(in crate::midi_monitor) struct Target {
     stage: DeviceKind,
     id: DeviceId,
     kind: Kind,
+    child: Option<rack::Path>,
     index: usize,
 }
 
@@ -42,6 +45,7 @@ impl Target {
             },
             id: device.id,
             kind: Kind::Hosted(device.plugin),
+            child: None,
             index: usize::try_from(address.parameter).ok()?,
         })
     }
@@ -84,8 +88,18 @@ impl Target {
             .filter(|(_, node)| kind(self.stage, node) == Some(self.kind))
     }
 
+    pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
+        Some(self.child?.command(self.id, self.index, value))
+    }
+
     pub fn parameter(self, session: &ProjectSession) -> Option<Parameter> {
         let (_, node) = self.slot(session)?;
+        if let Some(path) = self.child {
+            return path
+                .read(session, self.id)?
+                .into_iter()
+                .find(|p| p.index == self.index);
+        }
         parameters(self.id, self.stage, node).find(|p| p.index == self.index)
     }
 }
@@ -128,8 +142,7 @@ fn kind(stage: DeviceKind, node: &Value) -> Option<Kind> {
     }
     let field = match stage {
         DeviceKind::Audio => "builtinKind",
-        DeviceKind::Midi => "kind",
-        DeviceKind::Instrument => return None,
+        DeviceKind::Midi | DeviceKind::Instrument => "kind",
     };
     Some(Kind::Builtin(i32::try_from(node[field].as_i64()?).ok()?))
 }
@@ -156,23 +169,38 @@ pub(in crate::midi_monitor) fn choices(
         return Vec::new();
     };
     let mut choices = Vec::new();
-    for stage in [DeviceKind::Midi, DeviceKind::Audio] {
+    let mut budget = ndms_session::RackReadBudget::default();
+    for stage in [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio] {
         for (slot, node) in stage_values(node, stage).iter().enumerate() {
             let Some((Kind::Builtin(kind), id)) =
                 kind(stage, node).zip(session.device_id(track, stage, slot))
             else {
                 continue;
             };
+            let host = Target {
+                track,
+                stage,
+                id,
+                kind: Kind::Builtin(kind),
+                child: None,
+                index: 0,
+            };
+            if matches!(
+                (stage, kind),
+                (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4)
+            ) {
+                if let Ok(state) = session.rack_state_with_budget(id, &mut budget) {
+                    rack::choices(&state, host, slot, &mut choices);
+                }
+                continue;
+            }
             let Some(name) = name(stage, kind) else {
                 continue;
             };
             choices.extend(parameters(id, stage, node).map(|p| {
                 let target = Target {
-                    track,
-                    stage,
-                    id,
-                    kind: Kind::Builtin(kind),
                     index: p.index,
+                    ..host
                 };
                 (target, format!("{} {name} · {}", slot + 1, p.name))
             }));
@@ -188,6 +216,8 @@ pub(super) struct Location {
     stage: DeviceKind,
     kind: Kind,
     slot: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<rack::Path>,
     index: usize,
     parameter: String,
     values: Option<Snapshot>,
@@ -214,8 +244,9 @@ impl Location {
             kind: target.kind,
             slot,
             index: target.index,
+            child: target.child,
             parameter,
-            values: snapshot(target.kind, node),
+            values: snapshot(target.kind, node, target.child, session, target.id),
             plugin_name: node["pluginName"].as_str().map(str::to_owned),
         })
     }
@@ -246,13 +277,18 @@ impl Location {
         let params = self.values.as_ref()?;
         let node = tracks(session).get(session.track_index(track)?)?;
         // DeviceId is session-local. Reopen only at the verified, unambiguous snapshot.
-        let mut matches = stage_values(node, self.stage)
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                kind(self.stage, node) == Some(self.kind)
-                    && snapshot(self.kind, node).as_ref() == Some(params)
-            });
+        let mut matches =
+            stage_values(node, self.stage)
+                .iter()
+                .enumerate()
+                .filter(|(slot, node)| {
+                    kind(self.stage, node) == Some(self.kind)
+                        && session
+                            .device_id(track, self.stage, *slot)
+                            .and_then(|id| snapshot(self.kind, node, self.child, session, id))
+                            .as_ref()
+                            == Some(params)
+                });
         let (slot, _) = matches.next()?;
         if slot != self.slot || matches.next().is_some() {
             return None;
@@ -263,6 +299,7 @@ impl Location {
             stage: self.stage,
             id,
             kind: self.kind,
+            child: self.child,
             index: self.index,
         };
         if target.is_hosted() {
@@ -277,6 +314,9 @@ impl Location {
 
     pub fn label(&self) -> String {
         let device = match self.kind {
+            Kind::Builtin(_) if self.child.is_some() => {
+                format!("Rack · {}", self.child.unwrap().label())
+            }
             Kind::Builtin(kind) => name(self.stage, kind).unwrap_or_else(|| "Device".into()),
             Kind::Hosted(plugin) => self
                 .plugin_name
@@ -303,7 +343,22 @@ enum Snapshot {
     Hosted { state: Option<String> },
 }
 
-fn snapshot(kind: Kind, node: &Value) -> Option<Snapshot> {
+fn snapshot(
+    kind: Kind,
+    node: &Value,
+    child: Option<rack::Path>,
+    session: &ProjectSession,
+    id: DeviceId,
+) -> Option<Snapshot> {
+    if let Some(child) = child {
+        return Some(Snapshot::Builtin(
+            child
+                .read(session, id)?
+                .into_iter()
+                .map(|p| p.current)
+                .collect(),
+        ));
+    }
     match kind {
         Kind::Hosted(_) => {
             let state = match &node["state"] {

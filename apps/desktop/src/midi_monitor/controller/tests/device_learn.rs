@@ -273,19 +273,15 @@ fn persisted_device_learn_reopens_with_fresh_ids_and_rejects_changed_or_ambiguou
     }
 }
 
-#[test]
-fn midi_learn_picker_arms_a_builtin_effect_through_the_panel() {
+fn select_parameter(session: &ProjectSession, label: &str) -> Controller {
     use egui::accesskit::{Action, ActionRequest};
-
-    let temp = tempfile::tempdir().unwrap();
-    let mut session = project(&temp.path().join("picker.nota"), &[0.0], UID);
     let track = session.track_id(0);
     let mut controller = Controller {
         test: Some(TestPort::default()),
         ..Default::default()
     };
     controller.preferences.source = Some(source());
-    controller.sync_project(Some(&session));
+    controller.sync_project(Some(session));
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
     ctx.enable_accesskit();
@@ -301,7 +297,7 @@ fn midi_learn_picker_arms_a_builtin_effect_through_the_panel() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    controller.mapping_ui(ui, Some(&session), track);
+                    controller.mapping_ui(ui, Some(session), track);
                 });
             },
         )
@@ -326,9 +322,18 @@ fn midi_learn_picker_arms_a_builtin_effect_through_the_panel() {
 
     let output = frame(&mut controller, vec![]);
     let output = frame(&mut controller, vec![click(&output, "Gain")]);
-    let output = frame(&mut controller, vec![click(&output, "1 Scale · Transpose")]);
+    let output = frame(&mut controller, vec![click(&output, label)]);
     frame(&mut controller, vec![click(&output, "Learn")]);
 
+    controller
+}
+
+#[test]
+fn midi_learn_picker_arms_a_builtin_effect_through_the_panel() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(&temp.path().join("picker.nota"), &[0.0], UID);
+    let track = session.track_id(0);
+    let mut controller = select_parameter(&session, "1 Scale · Transpose");
     assert!(poll(&mut controller, &session, track, &[[0xB0, 32, 0]], true).is_empty());
     let commands = poll(&mut controller, &session, track, &[[0xB0, 32, 127]], true);
     assert_eq!(commands.len(), 1);
@@ -818,4 +823,159 @@ fn desktop_history_switch_cannot_rebind_to_an_older_device_with_the_same_values(
     let reopened = reopen(&path);
     loaded.sync_project(Some(&reopened));
     assert!(poll(&mut loaded, &reopened, None, &[[0xB0, 33, 127]], true).is_empty());
+}
+
+#[test]
+fn f1037_nested_pad_gain_learns_in_panel_reports_feedback_and_tracks_history() {
+    use ndms_session::{RackEdit, TrackKind};
+    let mut project = ProjectSession::new(ndms_project::ProjectDocument::new());
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Synthetic".into(),
+            }],
+        )
+        .unwrap();
+    let track = project.track_id(0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Instrument,
+                builtin_kind: 3,
+                index: 0,
+            }],
+        )
+        .unwrap();
+    let rack = project.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let drum = |edit| Command::EditNestedDrumRack {
+        rack,
+        outer_chain: 0,
+        edit,
+    };
+    let effect = RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 4,
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: None,
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainInstrument {
+                        chain: 0,
+                        instrument_kind: 4,
+                    },
+                },
+                drum(RackEdit::AddChain {
+                    instrument_kind: None,
+                }),
+                drum(RackEdit::SetChainTrigger { chain: 0, note: 36 }),
+                drum(effect),
+            ],
+        )
+        .unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("kit.nota");
+    ndms_storage::save_as(project.document(), &path).unwrap();
+    let mut project = reopen(&path);
+    let track = project.track_id(0);
+    let mut controller = select_parameter(&project, "1 Rack · Chain 1 · Pad 36 · 1 Utility · Gain");
+    assert!(poll(&mut controller, &project, track, &[[0xb1, 70, 0]], true).is_empty());
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&project));
+    let gain = |session: &ProjectSession| {
+        let id = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let state = session.rack_state(id).unwrap();
+        state.chains[0].instrument.payload.rack().unwrap().chains[0].effects[0]
+            .params
+            .first()
+            .copied()
+            .unwrap_or(0.)
+    };
+    let changes = poll(
+        &mut loaded,
+        &project,
+        track,
+        &[[0xb1, 70, 65], [0xb1, 70, 127]],
+        true,
+    );
+    assert!(
+        matches!(
+            changes.as_slice(),
+            [Command::EditNestedDrumRack {
+                outer_chain: 0,
+                edit: RackEdit::SetDeviceParameter {
+                    chain: 0,
+                    slot: 0,
+                    index: 0,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{changes:?}"
+    );
+    project.apply_manual(project.stamp(), &changes).unwrap();
+    assert_eq!(gain(&project), 24.);
+    assert!(poll(&mut loaded, &project, track, &[], true).is_empty());
+    assert!(
+        loaded
+            .test
+            .as_ref()
+            .unwrap()
+            .reply
+            .chunks_exact(3)
+            .any(|msg| msg == [0xb1, 70, 127])
+    );
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(gain(&project), 0.);
+    assert!(poll(&mut loaded, &project, track, &[], true).is_empty());
+    assert!(
+        loaded
+            .test
+            .as_ref()
+            .unwrap()
+            .reply
+            .chunks_exact(3)
+            .any(|msg| msg == [0xb1, 70, 64])
+    );
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(gain(&project), 24.);
+    let rack = project
+        .device_id(track.unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::EditNestedDrumRack {
+                rack,
+                outer_chain: 0,
+                edit: RackEdit::SetChainTrigger { chain: 0, note: 37 },
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut loaded, &project, track, &[[0xb1, 70, 0]], true).is_empty());
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(
+        poll(&mut loaded, &project, track, &[[0xb1, 70, 0]], true).len(),
+        1
+    );
 }
