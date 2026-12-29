@@ -1609,10 +1609,7 @@ fn envelope_path(output: &FullOutput) -> &[Pos2] {
         .expect("drawn audio envelope")
 }
 
-#[test]
-fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
-    let temp = tempfile::tempdir().unwrap();
-    let bundle = temp.path().join("source.nota");
+fn grid_session(bundle: &std::path::Path, warped: bool) -> ProjectSession {
     std::fs::create_dir_all(bundle.join("samples")).unwrap();
     ndms_media::Audio {
         sample_rate: 48_000,
@@ -1620,20 +1617,28 @@ fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
     }
     .write_wav(&bundle.join(SAMPLE))
     .unwrap();
+    let mut clip = json!({
+        "sample": SAMPLE, "startBeat": 4.03, "lengthFrames": 96000,
+        "reversed": true, "extra": {"keep": true}
+    });
+    if warped {
+        clip["warpEnabled"] = json!(1);
+        clip["warpBeats"] = json!(4);
+        clip["warpMarkers"] =
+            json!([{"src":0,"beat":0},{"src":24000,"beat":1},{"src":96000,"beat":4}]);
+    }
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0, "audioClips":[clip]}]);
+    std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    ProjectSession::new(ProjectDocument::open(bundle).unwrap())
+}
+
+#[test]
+fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
     for warped in [false, true] {
-        let mut clip = json!({
-            "sample": SAMPLE, "startBeat": 4.03, "lengthFrames": 96000,
-            "reversed": true, "extra": {"keep": true}
-        });
-        if warped {
-            clip["warpEnabled"] = json!(1);
-            clip["warpBeats"] = json!(4);
-            clip["warpMarkers"] = json!([{"src":0,"beat":0},{"src":96000,"beat":4}]);
-        }
-        let mut manifest = ProjectDocument::new().manifest().clone();
-        manifest["tracks"] = json!([{"type":0, "audioClips":[clip]}]);
-        std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
-        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("source.nota");
+        let mut session = grid_session(&bundle, warped);
         let before = session.document().manifest().clone();
         let mut view = EnvelopeView::new();
         view.ctx.style_mut(|style| style.animation_time = 0.);
@@ -1709,6 +1714,65 @@ fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
         );
         *sample = json!(SAMPLE);
         assert_eq!(tracks, session.document().manifest()["tracks"]);
+    }
+}
+
+#[test]
+fn f0268_warp_markers_and_brackets_snap_unless_alt_is_held_and_raw_trim_stays_free() {
+    for (warped, marker) in [(true, true), (true, false), (false, false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = grid_session(&temp.path().join("source.nota"), warped);
+        let before = session.document().manifest().clone();
+        for mods in [Modifiers::NONE, Modifiers::ALT] {
+            let mut view = EnvelopeView::new();
+            view.editor.grid_settings = GridSettings::default();
+            view.editor
+                .grid_settings
+                .apply(crate::edit_grid::GridCommand::Adaptive);
+            let (output, _) = view.draw(&session, 0, 4.03, vec![]);
+            let rect = wave_rect(&output);
+            let at = |part| rect.left_center().lerp(rect.right_center(), part);
+            // Reversed source. Move the 1-beat marker to 2.4 or the end bracket to 3.4.
+            let (from, to) = if marker {
+                (at(0.75), at(0.4))
+            } else {
+                (rect.left_center() + vec2(1., 0.), at(0.15))
+            };
+            for events in [
+                vec![Event::PointerMoved(from), button(from, true)],
+                vec![Event::PointerMoved(to)],
+            ] {
+                assert!(view.draw(&session, 0, 4.03, events).1.is_empty());
+            }
+            let (_, edits) = view.draw(&session, 0, 4.03, vec![envelope_click(to, mods, false)]);
+            assert_eq!(edits.len(), 1, "warp {warped}, marker {marker}, {mods:?}");
+            session.apply(session.stamp(), &edits).unwrap();
+            let after = session.document().manifest().clone();
+            let clip = &after["tracks"][0]["audioClips"][0];
+            if marker {
+                assert_eq!(clip["warpMarkers"][1]["src"], 24000.);
+                let beat = clip["warpMarkers"][1]["beat"].as_f64().unwrap();
+                assert!(
+                    (beat - if mods.alt { 2.4 } else { 2. }).abs() < 1e-5,
+                    "{beat}"
+                );
+            } else if warped {
+                let beat = clip["warpPlayEnd"].as_f64().unwrap();
+                assert!(
+                    (beat - if mods.alt { 3.4 } else { 3. }).abs() < 1e-5,
+                    "{beat}"
+                );
+            } else {
+                assert_eq!(clip["lengthFrames"], 81600);
+                assert!(clip["warpMarkers"].is_null());
+            }
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &after);
+            session.undo(session.stamp()).unwrap();
+        }
     }
 }
 
