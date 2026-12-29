@@ -281,3 +281,22 @@ fn nested_drum_macro_keeps_parallel_sources_and_serial_reverb() {
     assert!(expected > render(0., &[]) + 40000);
     assert_eq!(render(0., &[lane("macro1", 0.8)]), expected);
 }
+
+#[test]
+fn rack_release_replaces_the_source_once_before_parallel_chains_are_combined() {
+    let operator = chain(9, &[]);
+    let alone = prepare(&operator, false, vec![lane("drel", 0.8)], 48000).duration_frames();
+    let child = prepare(&operator, true, vec![lane("drel", 0.8)], 48000).duration_frames();
+    assert_eq!(child, alone);
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(operator);
+    rack.chains.push(chain(8, &[(9, 1.), (12, 1.)]));
+    let bytes = rack.encode().unwrap();
+    let mut release = lane("drel", 0.8);
+    release["chain"] = json!(0);
+    let other = song(3, &bytes, &[], 48000).duration_frames();
+    assert_eq!(
+        song(3, &bytes, &[release], 48000).duration_frames(),
+        other.max(alone)
+    );
+}
