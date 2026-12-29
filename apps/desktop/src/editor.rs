@@ -11,6 +11,7 @@ mod fold;
 mod lanes;
 mod pattern;
 mod pitch_expression;
+mod playhead;
 mod scale;
 mod side_panel;
 mod tools;
@@ -102,6 +103,8 @@ pub(crate) struct Editor {
     pitch_fraction: f32,
     pitch_row: Option<f32>,
     key_zoom: Option<KeyZoom>,
+    scrub: Option<(Stamp, playhead::Scrub)>,
+    seek: Option<f64>,
     velocity_wheel: Option<velocity_wheel::VelocityWheel>,
     zoom: f64,
     follow_end: f64,
@@ -318,6 +321,8 @@ impl Editor {
         self.pitch_expression.lilt.cancel();
         self.note_press = None;
         self.key_zoom = None;
+        self.scrub = None;
+        self.seek = None;
         self.velocity_wheel = None;
         self.drag = None;
         self.multi_clip.cancel_drag();
@@ -342,6 +347,8 @@ impl Editor {
     fn switch_page(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            self.scrub = None;
+            self.velocity_wheel = None;
             self.lanes.cancel_gestures();
             self.audio_tools.cancel();
             self.adsr_drag = None;
@@ -632,6 +639,7 @@ impl Editor {
         transport: &mut EditorTransport<'_>,
     ) -> (Vec<Command>, Option<TrackId>) {
         let position = transport.beat;
+        self.seek = None;
         self.grid_available = false;
         self.audio_tools.context = None;
         self.adsr_value_preview = None;
@@ -1361,6 +1369,7 @@ impl Editor {
                     && !input.pointer.button_released(egui::PointerButton::Primary)
             });
         if cancelled {
+            let had_scrub = self.scrub.take().is_some();
             let had_key_zoom = self.key_zoom.take().is_some();
             let had_tool = self.tools.cancel();
             let had_multi_drag = self.multi_clip.cancel_drag();
@@ -1368,7 +1377,8 @@ impl Editor {
                 || self.note_press.is_some()
                 || had_tool
                 || had_multi_drag
-                || had_key_zoom;
+                || had_key_zoom
+                || had_scrub;
             self.note_press = None;
             if escape {
                 if !had_gesture {
@@ -1556,6 +1566,7 @@ impl Editor {
             )
         });
         if response.hovered()
+            && self.scrub.is_none()
             && !self.tools.active()
             && !self.multi_clip.dragging()
             && let Some(pointer) = pointer.filter(|p| canvas.contains(*p) || keys.contains(*p))
@@ -1711,19 +1722,47 @@ impl Editor {
             self.grid_settings,
             self.show_time,
         );
-        let cursor = if follow || clips.multi() {
+        let arrangement_axis = follow || !clips.references.is_empty();
+        let cursor = if arrangement_axis || clips.multi() {
             position - clips.origin
         } else {
             source_cursor(target, position)
         };
-        if follow && position >= 0.0
-            || !follow && clips.multi() && (0.0..=length).contains(&cursor)
-            || !follow
-                && !clips.multi()
-                && position >= target.clip.start
-                && position <= target.clip.end
-        {
-            body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
+        let cursor = (position >= 0.0
+            && (arrangement_axis
+                || clips.multi() && (0.0..=length).contains(&cursor)
+                || !clips.multi() && (target.clip.start..=target.clip.end).contains(&position)))
+        .then_some(cursor);
+        let mut seek_response = response.clone();
+        if timeline.is_some() && strip > 0.0 {
+            let ruler = Rect::from_min_size(
+                pos2(canvas.left(), area.top()),
+                vec2(canvas.width(), TIME_HEADER),
+            );
+            seek_response |= ui.interact(ruler, grid_id.with("ruler"), Sense::CLICK | Sense::DRAG);
+        }
+        let scrubbing = timeline.is_some()
+            && can_resize
+            && !previewing
+            && response.enabled()
+            && self.scrub_playhead(
+                &seek_response,
+                clips,
+                grid,
+                cursor,
+                self.tools.current(using_secondary),
+                out,
+            );
+        if let Some(beat) = self.seek.map(|beat| beat - clips.origin).or(cursor) {
+            let x = grid.x(beat);
+            if canvas.x_range().contains(x) {
+                body.vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+                painter.vline(
+                    x,
+                    area.top()..=area.top() + TIME_HEADER,
+                    Stroke::new(1.0, AMBER),
+                );
+            }
         }
         if strip > 0.0 {
             self.clip_strip(ui, clips, grid);
@@ -1775,6 +1814,9 @@ impl Editor {
         if clips.multi() {
             let visible = clips.visible(grid);
             self.paint_multi_notes(&body, clips, grid, &visible);
+            if scrubbing {
+                return;
+            }
             if !previewing
                 && (cancelled
                     || !self.note_tools(
@@ -1884,6 +1926,9 @@ impl Editor {
         }
         if previewing {
             generate.paint_clip(&body, grid, clips, clips.active);
+            return;
+        }
+        if scrubbing {
             return;
         }
         if !map.is_null() && !self.tools.active() {
@@ -2395,6 +2440,15 @@ impl Editor {
         if !add {
             return None;
         }
+        self.note_at_grid_position(clips, grid, pointer)
+    }
+
+    fn note_at_grid_position(
+        &self,
+        clips: &ClipSet<'_>,
+        grid: RollGeometry<'_>,
+        pointer: Pos2,
+    ) -> Option<Command> {
         let beat = grid.beat(pointer.x);
         let pitch = grid.pitch(pointer.y);
         if clips.multi() {
