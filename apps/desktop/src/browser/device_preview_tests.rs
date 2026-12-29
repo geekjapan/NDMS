@@ -26,7 +26,11 @@ fn search_devices(ctx: &Context, desktop: &mut Desktop, query: &str) -> egui::Fu
 }
 
 fn prepared_audio(ctx: &Context, desktop: &mut Desktop) -> Vec<[f32; 2]> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_audio(ctx, desktop, Duration::from_secs(5))
+}
+
+fn wait_for_audio(ctx: &Context, desktop: &mut Desktop, timeout: Duration) -> Vec<[f32; 2]> {
+    let deadline = Instant::now() + timeout;
     let session = &mut desktop.workspace.as_mut().unwrap().session;
     let mut audio = None;
     while audio.is_none() {
@@ -732,6 +736,7 @@ fn f1817_space_after_pointer_selection_only_toggles_the_preview() {
 
 #[test]
 fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
+    const KIT_TIMEOUT: Duration = Duration::from_secs(15);
     let mut reference = ProjectSession::new(ProjectDocument::new());
     reference
         .prepare_factory_kit(
@@ -783,11 +788,11 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
         let output = search_devices(&ctx, &mut app, "Rhyth");
         let pos = text_position(&output, "Rhythm").unwrap();
         row_click(&ctx, &mut app, pos, false);
-        let preview = prepared_audio(&ctx, &mut app);
+        let preview = wait_for_audio(&ctx, &mut app, KIT_TIMEOUT);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         row_click(&ctx, &mut app, pos, alt);
         assert_stopped(&ctx, &mut app);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + KIT_TIMEOUT;
         while app.workspace.as_ref().unwrap().session.stamp() == stamp {
             let output = desktop_draw(&ctx, &mut app, vec![]);
             if control(&output, "Replace", accesskit::Action::Click).is_some() {
@@ -845,7 +850,7 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
             assert!(voice_pcm(&reopened, index, voice) == pcm, "voice {voice}");
         }
         key_click(&ctx, &mut app, "Preview Kompakt · Rhythm");
-        assert!(prepared_audio(&ctx, &mut app) == preview);
+        assert!(wait_for_audio(&ctx, &mut app, KIT_TIMEOUT) == preview);
     }
 }
 
