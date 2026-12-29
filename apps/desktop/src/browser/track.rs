@@ -12,6 +12,7 @@ use crate::{
     arrangement::Arrangement,
     editor::articulation,
     freeze,
+    record::input_setup::{InputLayout, SharedInput},
     settings::{Language, Translation},
     song::track_title,
     theme,
@@ -25,7 +26,7 @@ pub(crate) struct Controls<'a> {
     pub(crate) language: Language,
     pub(crate) can_edit: bool,
     pub(crate) cue_output: crate::mixer::CueOutput,
-    pub(crate) input_layout: Option<crate::record::input_setup::InputLayout<'a>>,
+    pub(crate) input_layout: Option<InputLayout<'a>>,
 }
 
 #[derive(Default)]
@@ -270,7 +271,7 @@ fn audio_input(
     target: &BrowserTarget<'_>,
     (track, index): (TrackId, usize),
     tracks: &[Value],
-    layout: Option<crate::record::input_setup::InputLayout<'_>>,
+    layout: Option<InputLayout<'_>>,
     language: Language,
     commands: &mut Vec<Command>,
 ) {
@@ -279,7 +280,7 @@ fn audio_input(
         target.session,
         (track, index),
         tracks,
-        (layout, None),
+        InputList::Inspector(layout),
         language,
         commands,
     ) {
@@ -309,7 +310,7 @@ pub(crate) fn record_input_menu(
         session,
         target,
         tracks,
-        (None, None),
+        InputList::Menu,
         language,
         commands,
     );
@@ -331,10 +332,19 @@ pub(crate) fn record_input_picker(
         session,
         target,
         tracks,
-        (None, Some(name)),
+        InputList::Header(name),
         language,
         commands,
     );
+}
+
+/// Where a track's inputs are listed.
+#[derive(Clone, Copy)]
+enum InputList<'a> {
+    Inspector(Option<InputLayout<'a>>),
+    Menu,
+    /// In a header, under this name.
+    Header(&'a str),
 }
 
 fn record_input_choices(
@@ -342,10 +352,7 @@ fn record_input_choices(
     session: &ndms_session::ProjectSession,
     (track, index): (TrackId, usize),
     tracks: &[Value],
-    (layout, header): (
-        Option<crate::record::input_setup::InputLayout<'_>>,
-        Option<&str>,
-    ),
+    list: InputList<'_>,
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {
@@ -361,10 +368,22 @@ fn record_input_choices(
         .filter(|&source| source != index)
         .filter(|&source| source < tracks.len());
     let hardware = crate::record::hardware_channels(node).ok();
+    let shared = SharedInput::of(ui.ctx());
+    let layout = match list {
+        InputList::Inspector(layout) => layout,
+        InputList::Menu | InputList::Header(_) => Some(shared.layout()),
+    };
+    let short = !matches!(list, InputList::Inspector(_));
     let caption = match source {
         Some(0) => layout
             .zip(hardware)
-            .map(|(layout, (first, width))| layout.track_caption(first, width, language))
+            .map(|(layout, (first, width))| {
+                if short {
+                    layout.short_label(first, width, tr)
+                } else {
+                    layout.track_caption(first, width, language)
+                }
+            })
             .unwrap_or_else(|| tr.text("Hardware channels").into()),
         Some(-1) => tr.text("Master output").into(),
         Some(recorded) if recorded >= 2 => source_track.map_or_else(
@@ -376,7 +395,26 @@ fn record_input_choices(
 
     let choices = |ui: &mut Ui| {
         let mut pick = None;
-        if let Some(layout) = layout {
+        if let Some(layout) = layout.filter(|_| short) {
+            // Every input alone, then the pairs (ArrangementView.cs:3038-3060, 2934-2949).
+            let own = hardware.filter(|_| source == Some(0));
+            for (first, width) in layout.choices_with(own) {
+                let label = if matches!(list, InputList::Header(_)) {
+                    layout.short_label(first, width, tr)
+                } else {
+                    layout.track_caption(first, width, language)
+                };
+                if ui
+                    .selectable_label(own == Some((first, width)), label)
+                    .clicked()
+                {
+                    pick = Some(RecordInput::Hardware {
+                        first: first + 1,
+                        width,
+                    });
+                }
+            }
+        } else if let Some(layout) = layout {
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, |ui| {
@@ -439,23 +477,13 @@ fn record_input_choices(
         }
     };
     if menu {
-        let caption = if source == Some(0) {
-            language.text("Ext")
-        } else {
-            &caption
-        };
         let heading = format!("{} · {caption}", language.text("Record input"));
         ui.menu_button(heading, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, choices);
         });
-    } else if let Some(name) = header {
-        let short = match hardware.filter(|_| source == Some(0)) {
-            Some((first, 2)) => format!("In {}/{}", first + 1, first + 2),
-            Some((first, _)) => format!("In {}", first + 1),
-            None => caption,
-        };
+    } else if let InputList::Header(name) = list {
         ui.scope(|ui| {
             let spacing = ui.spacing_mut();
             spacing.interact_size.y = 14.0;
@@ -464,7 +492,7 @@ fn record_input_choices(
             let response = ComboBox::from_id_salt("header-record-input")
                 .width(ui.available_width())
                 .truncate()
-                .selected_text(egui::RichText::new(&short).size(10.0))
+                .selected_text(egui::RichText::new(&caption).size(10.0))
                 .show_ui(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(200.0)

@@ -1097,6 +1097,10 @@ impl Desktop {
             language,
             recent: &recent,
         };
+        let input = self
+            .recording
+            .input_layout(self.playback.asio_input(), &self.settings.current);
+        crate::record::input_setup::SharedInput::share(ctx, input);
         workspace.arrangement.track_menu_shortcuts = [
             Shortcut::Rename,
             Shortcut::GroupTracks,

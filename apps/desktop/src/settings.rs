@@ -2577,6 +2577,8 @@ impl Language {
             }
             "Sends" => "センド",
             "Input" => "入力",
+            "In {0}" => "入力 {0}",
+            "In {0}/{1}" => "入力 {0}/{1}",
             "Output" => "出力",
             "Disconnected" => "未接続",
             "Mute" => "ミュート",
