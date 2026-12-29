@@ -287,3 +287,33 @@ fn f1701_new_ids_are_searchable_without_exposing_private_files_or_affecting_undo
     assert_eq!(session.document().manifest(), &after);
     assert_eq!(list(), bundled);
 }
+
+#[test]
+fn f2032_the_assistant_works_from_the_installed_skill_while_it_is_there() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = root.path().join("catalog");
+    let source = crate::downloads::skill_source(root.path());
+    let version = |request| {
+        let found = source.named_in(request);
+        found.first().map(|skill| skill.version.clone())
+    };
+    let bundled = version("Set nota-eq-8");
+    assert!(bundled.is_some());
+    assert_eq!(version("Set the updated EQ"), None);
+    let text = eq("2.0.0", 1, "Quartz body");
+    publish(
+        &catalog,
+        &[receipt(&catalog, 1, "nota-eq-8", "2.0.0", &text)],
+    );
+    assert_eq!(version("Set the updated EQ").as_deref(), Some("2.0.0"));
+    let read = ndms_mcp::Toolsets::default()
+        .assistant_reference("get_skill", json!({"id":"nota-eq-8"}), &source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read["origin"], "installed");
+    assert!(read["text"].as_str().unwrap().contains("Quartz body"));
+    // Removing it brings back the bundled one.
+    publish(&catalog, &[]);
+    assert_eq!(version("Set nota-eq-8"), bundled);
+    assert_eq!(version("Set the updated EQ"), None);
+}
