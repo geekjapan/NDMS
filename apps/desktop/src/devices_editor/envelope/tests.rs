@@ -751,9 +751,9 @@ fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
                 out
             };
             let mut initial = draw(vec![]);
-            // The Sampler card moves down when a worker hands it the waveform.
+            // A sample's waveform arrives from a worker and moves the rows below it.
             while find_text_position(&initial.shapes, "Loading waveform…").is_some() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::yield_now();
                 initial = draw(vec![]);
             }
             if matches!(kind, 1 | 5 | 6 | 7 | 9 | 14 | 15) {
