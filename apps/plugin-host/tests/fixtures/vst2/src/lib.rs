@@ -24,8 +24,6 @@ const EDITOR: bool = cfg!(all(
 ));
 const PROBE: bool = cfg!(all(feature = "editor", target_os = "macos"));
 
-#[cfg(feature = "shell")]
-mod shell;
 #[cfg(feature = "transport")]
 mod transport;
 
@@ -75,14 +73,6 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
     {
         return ptr::null_mut();
     }
-    #[cfg(feature = "shell")]
-    let id = match shell::selected(host) {
-        Some(id) if shell::opens(id) => id,
-        Some(_) => return ptr::null_mut(),
-        None => return shell::open(host),
-    };
-    #[cfg(not(feature = "shell"))]
-    let id = ID;
     let gain = Box::new(Gain {
         host,
         #[cfg(feature = "instrument")]
@@ -136,7 +126,7 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         _ioRatio: 1.0,
         object: Box::into_raw(gain).cast(),
         user: ptr::null_mut(),
-        uniqueId: id,
+        uniqueId: ID,
         version: 1,
         processReplacing: process,
         processReplacingF64: process_double,

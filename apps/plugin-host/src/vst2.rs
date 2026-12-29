@@ -29,8 +29,6 @@ mod editor;
 const MAX_INPUTS: i32 = 64;
 const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
-const MAX_SHELL_CLASSES: usize = 512;
-const SCAN_RATE: u32 = 48_000;
 const MAX_CHUNK: usize = 32 * 1024;
 const STATE_TAG: &[u8; 4] = b"NDP2";
 const NOTA_STATE_TAG: &[u8; 4] = b"NV2S";
@@ -125,22 +123,12 @@ extern "C" fn host_callback(
                 isize::from(
                     capability == c"sendVstTimeInfo"
                         || capability == c"sendVstEvents"
-                        || capability == c"sendVstMidiEvent"
-                        || capability == c"shellCategory",
+                        || capability == c"sendVstMidiEvent",
                 )
             }
             _ => 0,
         }
     })
-}
-
-/// The text up to the first zero byte.
-fn text(bytes: &[u8]) -> String {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
 }
 
 struct Effect {
@@ -223,7 +211,11 @@ impl Effect {
     fn string(&self, op: OpCode, index: i32) -> String {
         let mut bytes = [0u8; 256];
         self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
-        text(&bytes)
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
     }
 
     fn descriptor(&self) -> Result<PluginDescriptor, PluginError> {
@@ -272,38 +264,6 @@ impl Effect {
         })
     }
 
-    /// Every class of a shell that opens under its own ID (Vst2ScanBackend.cpp:357-380).
-    fn shell_classes(&self, path: &Path) -> Vec<PluginDescriptor> {
-        let mut classes: Vec<PluginDescriptor> = Vec::new();
-        for _ in 0..MAX_SHELL_CLASSES {
-            let (id, name) = self.next_shell_class();
-            if id == 0 && name.is_empty() {
-                break;
-            }
-            let known = |class: &PluginDescriptor| class.id == PluginId::Vst2(id);
-            if id == 0 || classes.iter().any(known) {
-                continue;
-            }
-            let class = Self::load(path, Some(id), SCAN_RATE).and_then(|class| class.descriptor());
-            if let Ok(mut class) = class
-                && known(&class)
-            {
-                if !name.is_empty() {
-                    class.name = name;
-                }
-                classes.push(class);
-            }
-        }
-        classes
-    }
-
-    fn next_shell_class(&self) -> (u32, String) {
-        let mut bytes = [0u8; 256];
-        let data = bytes.as_mut_ptr().cast();
-        let id = self.dispatch(OpCode::ShellGetNextPlugin, 0, 0, data, 0.0);
-        (id as u32, text(&bytes))
-    }
-
     fn category(&self) -> Option<&'static str> {
         use Category::*;
         let category =
@@ -349,13 +309,7 @@ impl Drop for Effect {
 }
 
 pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let plugin = Effect::load(path, None, SCAN_RATE)?;
-    if plugin.category() == Some("Shell") {
-        let classes = plugin.shell_classes(path);
-        if !classes.is_empty() {
-            return Ok(classes);
-        }
-    }
+    let plugin = Effect::load(path, None, 48_000)?;
     Ok(vec![plugin.descriptor()?])
 }
 

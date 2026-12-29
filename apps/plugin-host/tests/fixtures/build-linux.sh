@@ -4,10 +4,10 @@ set -eu
 
 feature=
 case ${1:-} in
-    --editor|--transport|--mode|--sidechain|--mono|--shell) feature=${1#--}; shift ;;
+    --editor|--transport|--mode|--sidechain|--mono) feature=${1#--}; shift ;;
 esac
 if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
-    echo 'usage: build-linux.sh [--editor | --transport | --mode | --sidechain | --mono | --shell] <existing empty scratch directory>' >&2
+    echo 'usage: build-linux.sh [--editor | --transport | --mode | --sidechain | --mono] <existing empty scratch directory>' >&2
     exit 2
 fi
 
@@ -32,10 +32,6 @@ for kind in vst2 vst3; do
 done
 if [ "$feature" != mode ]; then
     build "$output_dir/vst2/Cargo.toml" "$output_dir/target" --features "$feature"
-fi
-if [ "$feature" = shell ]; then
-    printf '%s\n' "$output_dir/target/release/libndms_fixture_vst2.so"
-    exit
 fi
 vst3_feature=$feature
 if [ "$feature" = sidechain ] || [ "$feature" = mono ]; then
