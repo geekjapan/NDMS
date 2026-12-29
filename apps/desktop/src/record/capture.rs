@@ -42,11 +42,13 @@ fn capture_midi_channels(
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) use midi::host_time;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
-pub(super) use midi::{host_time, set_host_time};
+pub(super) use midi::set_host_time;
 
 use std::collections::BTreeMap;
 use std::path::Path;
