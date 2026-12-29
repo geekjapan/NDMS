@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_effects::ParameterInfo;
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -57,6 +58,15 @@ pub struct CvParameter {
     pub parameter: usize,
 }
 
+/// A CV port as the picker and the cable list show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvParameterInfo {
+    pub name: Cow<'static, str>,
+    pub minimum: f32,
+    pub maximum: f32,
+    pub default: f32,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CvDevice {
@@ -93,7 +103,11 @@ impl CvOwner {
 impl ProjectSession {
     /// Resolve a live DSP-compatible link using the current document
     /// and stable track and device identifiers.
-    pub fn cv_link(&self, owner: CvOwner, index: usize) -> Option<(CvLinkIdentity, ParameterInfo)> {
+    pub fn cv_link(
+        &self,
+        owner: CvOwner,
+        index: usize,
+    ) -> Option<(CvLinkIdentity, CvParameterInfo)> {
         self.cv_endpoints().link(owner, index)
     }
 }

@@ -2,22 +2,24 @@
 // CV overview follows Nota ModularGlobalGraph.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use ndms_session::{
     CvDevice, CvEndpoints, CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId,
 };
 use serde_json::Value;
 
+use crate::studio::cv::port;
+
 use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, racks};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::studio::routing::graph) struct CvLink {
     pub(in crate::studio::routing::graph) owner: CvOwner,
     pub(in crate::studio::routing::graph) index: usize,
     pub(in crate::studio::routing::graph) identity: CvLinkIdentity,
-    pub(in crate::studio::routing::graph) source: Option<&'static str>,
-    pub(in crate::studio::routing::graph) target: &'static str,
+    pub(in crate::studio::routing::graph) source: Option<Cow<'static, str>>,
+    pub(in crate::studio::routing::graph) target: Cow<'static, str>,
     pub(in crate::studio::routing::graph) depth: f64,
     pub(in crate::studio::routing::graph) mode: u8,
 }
@@ -47,7 +49,13 @@ impl Graph {
                     None => continue,
                 },
             };
-            if !endpoints.targets(device).is_empty() {
+            let plugin = match device {
+                CvDevice::Track { id } => self.cv_ports.get(&id),
+                CvDevice::Master { .. } | CvDevice::Rack { .. } => None,
+            };
+            if plugin.is_some_and(|ports| !ports.is_empty())
+                || !endpoints.targets(device).is_empty()
+            {
                 self.cv_devices.insert(node.id, device);
                 node.inputs.push(Jack::Cv);
                 if match device {
@@ -146,7 +154,7 @@ impl Graph {
         for (track, channel) in channel_owners {
             let owner = track.map_or(CvOwner::Master, |track| CvOwner::Track { track });
             for (index, entry) in array(&channel["cvLinks"]).iter().enumerate() {
-                if let Some((from, to, link)) =
+                if let Some((from, to, mut link)) =
                     cv_route(session, &endpoints, (track, owner), index, entry)
                     && let (Some(&from_index), Some(&to_index)) = (nodes.get(&from), nodes.get(&to))
                 {
@@ -155,6 +163,9 @@ impl Graph {
                     }
                     if !self.nodes[to_index].inputs.contains(&Jack::Cv) {
                         self.nodes[to_index].inputs.push(Jack::Cv);
+                    }
+                    if let Some(port) = port(&self.cv_ports, link.identity.target()) {
+                        link.target = Cow::Owned(port.name.clone());
                     }
                     self.wires.push(Wire {
                         from: (from, Jack::Cv),

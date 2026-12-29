@@ -413,11 +413,14 @@ impl Page {
                     }
                     None => effect_panel::View::Child(audition),
                 };
-                let utility = meters
-                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
+                // Reverb measures its tail here, and Chamber draws the IR its graph prepared.
+                let live = meters
+                    .filter(|_| {
+                        matches!(self.builtin, 2 | 4 | 20) && parent.value["bypassed"] != true
+                    })
                     .and_then(|m| {
                         let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_utility(chain.session, chain.track, rack, index, slot)
+                        m.rack_effect(chain.session, chain.track, rack, index, slot)
                     });
                 let request = effect_panel::show(
                     ui,
@@ -425,7 +428,7 @@ impl Page {
                     chain.session,
                     params,
                     &mut edits,
-                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    live.map(|(rate, observer, _)| (rate, observer)),
                     Some(view),
                 );
                 if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
@@ -440,15 +443,21 @@ impl Page {
                     });
                 }
                 if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && action.id == 1
-                    && let Some((_, _, actions)) = utility
+                    && let Some((_, _, Some(actions))) = live
+                    && (self.builtin != 4 || action.id == 1)
                 {
-                    if !actions.enqueue(1, 0, 0.0) {
+                    if !actions.enqueue(action.id as i32, action.index, action.value) {
                         ui.label(
-                            egui::RichText::new("Meter reset queue full")
-                                .color(theme::color(theme::WARNING)),
+                            egui::RichText::new(if self.builtin == 4 {
+                                "Meter reset queue full"
+                            } else {
+                                "Device action queue full"
+                            })
+                            .color(theme::color(theme::WARNING)),
                         );
-                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
+                    } else if self.builtin == 4
+                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                    {
                         edits.push(Command::SetDeviceParameter {
                             device: id,
                             index: 0,
@@ -614,7 +623,10 @@ impl Page {
                                 },
                                 params,
                                 commands,
-                                scope,
+                                mosaic::Live {
+                                    scope,
+                                    loaded: rack.and_then(|(rack, i)| rack.mosaic(i)),
+                                },
                             );
                         }
                     }

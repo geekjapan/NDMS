@@ -694,5 +694,22 @@ impl Desktop {
     }
 }
 
+/// Interleaved float32 WAV with any channel count.
+#[cfg(test)]
+pub(crate) fn float_wav(channels: u16, sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+    let size = samples.len() as u32 * 4;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((size + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x03\0");
+    wav.extend(channels.to_le_bytes());
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * u32::from(channels) * 4).to_le_bytes());
+    wav.extend((channels * 4).to_le_bytes());
+    wav.extend(b"\x20\0data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    wav
+}
+
 #[cfg(test)]
 mod tests;

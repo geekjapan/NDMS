@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use ndms_effects::{CvOutput, ParameterInfo, builtin_is_supported, builtin_parameters};
 use ndms_midi_effects::MidiEffectKind;
@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    CvDevice, CvEndpoints, CvLinkIdentity, CvOwner, CvParameter, CvSource, Port, channel,
+    CvDevice, CvEndpoints, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvSource, Port,
+    channel,
     endpoints::{Address, Macros},
     integer,
 };
@@ -50,7 +51,7 @@ impl CvInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CvEdit {
     #[serde(skip)]
@@ -62,10 +63,15 @@ pub enum CvEdit {
     Connect {
         source: CvRouteSource,
         target: CvParameter,
+        /// The normalized value of a plug-in's control, which only the running plug-in knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<f64>,
     },
     Reconnect {
         route: CvRouteRef,
         target: CvParameter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<f64>,
     },
     Remove {
         route: CvRouteRef,
@@ -118,11 +124,14 @@ impl ProjectSession {
     pub fn cv_source_parameters(
         &self,
         device: CvDevice,
-    ) -> impl Iterator<Item = (usize, ParameterInfo)> {
+    ) -> impl Iterator<Item = (usize, CvParameterInfo)> {
         self.cv_endpoints().sources(device).into_iter()
     }
 
-    pub fn cv_parameters(&self, device: CvDevice) -> impl Iterator<Item = (usize, ParameterInfo)> {
+    pub fn cv_parameters(
+        &self,
+        device: CvDevice,
+    ) -> impl Iterator<Item = (usize, CvParameterInfo)> {
         self.cv_endpoints().targets(device).into_iter()
     }
 
@@ -186,24 +195,39 @@ pub(super) struct ParameterDevice<'a> {
     pub(super) kind: DeviceKind,
     pub(super) address: Address,
     pub(super) row: Cow<'a, Value>,
-    /// Set for a rack whose macros are its ports. A macro without a value has no port.
-    pub(super) macros: Option<Macros>,
+    /// Set for a rack, whose macros are its ports.
+    pub(super) macros: Option<Rc<Macros>>,
 }
 
-const MACROS: [&str; 8] = [
-    "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Macro 5", "Macro 6", "Macro 7", "Macro 8",
-];
+const MACROS: usize = 8;
+
+fn port(info: ParameterInfo) -> CvParameterInfo {
+    CvParameterInfo {
+        name: info.name.into(),
+        minimum: info.minimum,
+        maximum: info.maximum,
+        default: info.default,
+    }
+}
 
 impl ParameterDevice<'_> {
     pub(super) fn parameter_count(&self) -> usize {
         if self.macros.is_some() {
-            return MACROS.len();
+            return MACROS;
         }
         match self.kind {
             DeviceKind::Audio => audio_parameters(&self.row).map_or(0, |(_, params)| params.len()),
             DeviceKind::Instrument => self.instrument().map_or(0, |entry| entry.parameters.len()),
             DeviceKind::Midi => self.midi().map_or(0, MidiEffectKind::param_count),
         }
+    }
+
+    /// An instrument plug-in. Its controls are known only while it is loaded.
+    fn is_hosted_instrument(&self) -> bool {
+        self.kind == DeviceKind::Instrument
+            && self.row["pluginId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
     }
 
     fn instrument(&self) -> Option<&'static ndms_instruments::Registration> {
@@ -232,7 +256,7 @@ impl ParameterDevice<'_> {
         index: usize,
         port: Port,
         authoring: bool,
-    ) -> Option<ParameterInfo> {
+    ) -> Option<CvParameterInfo> {
         if matches!(port, Port::Source) && self.kind != DeviceKind::Audio {
             return None;
         }
@@ -241,69 +265,53 @@ impl ParameterDevice<'_> {
             return None;
         }
         if let Some(macros) = &self.macros {
-            if authoring && macros.get(index)?.is_none() {
+            if authoring && macros.values.is_none() {
                 return None;
             }
-            return Some(ParameterInfo {
-                name: MACROS.get(index)?,
-                minimum: 0.0,
-                maximum: 1.0,
-                default: 0.0,
-                flags: 0,
-            });
+            return macros.info(index);
         }
         match self.kind {
             DeviceKind::Audio => {
                 let (kind, params) = audio_parameters(&self.row)?;
-                if CvOutput::from_parameter(kind, index).is_some() {
-                    return match port {
-                        Port::Source => audio_parameter(params, index),
-                        Port::Target => None,
-                    };
-                }
-                if bypassed {
+                let info = if CvOutput::from_parameter(kind, index).is_some() {
+                    matches!(port, Port::Source).then(|| audio_parameter(params, index))?
+                } else if bypassed {
                     None
                 } else if authoring {
                     authorable_parameter(kind, &self.row, params, index)
                 } else {
                     audio_parameter(params, index)
-                }
+                };
+                info.map(self::port)
+            }
+            DeviceKind::Instrument if self.is_hosted_instrument() => {
+                i32::try_from(index).ok()?;
+                Some(CvParameterInfo {
+                    name: format!("Parameter {}", index + 1).into(),
+                    minimum: 0.0,
+                    maximum: 1.0,
+                    default: 0.0,
+                })
             }
             DeviceKind::Instrument => {
                 let entry = self.instrument()?;
                 let id = ndms_instruments::cv_parameter_id(entry.kind, index)?;
-                let name =
-                    ndms_instruments::parameter_name(entry.kind, index).unwrap_or(match id {
-                        "bank" => "Bank",
-                        "bank_switch" => "Bank Switch",
-                        "volume" => "Volume",
-                        "sym" => "Pickup Symmetry",
-                        "dist" => "Pickup Distance",
-                        "tremdepth" => "Tremolo Depth",
-                        _ => id,
-                    });
-                Some(ParameterInfo {
-                    name,
+                Some(CvParameterInfo {
+                    name: ndms_instruments::control_name(entry.kind, index)
+                        .unwrap_or(id)
+                        .into(),
                     minimum: 0.0,
                     maximum: 1.0,
                     default: entry.parameters[index].default,
-                    flags: 0,
                 })
             }
             DeviceKind::Midi => {
                 let info = self.midi()?.cv_parameter(index)?;
-                let std::borrow::Cow::Borrowed(name) = info.name else {
-                    return None;
-                };
-                if authoring && name == "Learn" {
-                    return None;
-                }
-                Some(ParameterInfo {
-                    name,
+                Some(CvParameterInfo {
+                    name: info.name,
                     minimum: info.min,
                     maximum: info.max,
                     default: info.default,
-                    flags: 0,
                 })
             }
         }
@@ -312,8 +320,8 @@ impl ParameterDevice<'_> {
     /// The value a new cable adds to. `device` names this device to `endpoints`.
     fn value(&self, endpoints: &CvEndpoints<'_>, device: CvDevice, index: usize) -> Option<f64> {
         let info = self.parameter(index, Port::Target, true)?;
-        let value = match (self.macros, self.kind, device) {
-            (Some(macros), ..) => f64::from((*macros.get(index)?)?),
+        let value = match (&self.macros, self.kind, device) {
+            (Some(macros), ..) => f64::from(*macros.values?.get(index)?),
             (None, DeviceKind::Audio, _) | (None, DeviceKind::Midi, CvDevice::Rack { .. }) => self
                 .row["params"]
                 .get(index)
@@ -483,13 +491,25 @@ fn connect(
     owner: Option<usize>,
     source: CvSource,
     target: CvParameter,
+    plugin_base: Option<f64>,
     replace: Option<(usize, CvLinkIdentity)>,
 ) -> Result<(), SessionError> {
     let endpoints = endpoints(edit);
     let device = endpoints.locate(target.device).ok_or(ENDPOINT)?;
-    let initial = device
-        .value(&endpoints, target.device, target.parameter)
-        .ok_or(ENDPOINT)?;
+    let initial = if device.is_hosted_instrument() {
+        device
+            .parameter(target.parameter, Port::Target, true)
+            .ok_or(ENDPOINT)?;
+        plugin_base
+            .filter(|base| (0.0..=1.0).contains(base))
+            .ok_or(SessionError::InvalidEdit(
+                "Load the plug-in before connecting CV to it",
+            ))?
+    } else {
+        device
+            .value(&endpoints, target.device, target.parameter)
+            .ok_or(ENDPOINT)?
+    };
     let destination = device.track;
     if replace.is_some_and(|(_, link)| link.target == target) {
         return Ok(());
@@ -624,7 +644,11 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
             }
             modulators.push(json!({"id": id, "kind": kind}));
         }
-        CvEdit::Connect { source, target } => {
+        CvEdit::Connect {
+            source,
+            target,
+            base,
+        } => {
             let (owner, source) = match source {
                 CvRouteSource::Modulator { owner, id } => {
                     let track = owner.track_index(&edit.ids)?;
@@ -640,11 +664,16 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
                     (device.track, CvSource::Parameter(endpoint))
                 }
             };
-            connect(edit, owner, source, target, None)?;
+            connect(edit, owner, source, target, base, None)?;
         }
-        CvEdit::Reconnect { route, target } => {
+        CvEdit::Reconnect {
+            route,
+            target,
+            base,
+        } => {
             let (owner, link) = live_route(edit, route)?;
-            connect(edit, owner, link.source, target, Some((route.index, link)))?;
+            let replace = Some((route.index, link));
+            connect(edit, owner, link.source, target, base, replace)?;
         }
         CvEdit::Remove { route } => {
             let (owner, _) = live_route(edit, route)?;
@@ -709,6 +738,7 @@ mod tests {
                             device,
                             parameter: 5,
                         },
+                        base: None,
                     },
                 }],
             )
@@ -746,8 +776,12 @@ mod tests {
             .find(|entry| entry.kind == 6)
             .and_then(|entry| entry.parameters.iter().position(|p| p.id == "view"))
             .unwrap();
+        let length_view = (0..MidiEffectKind::NoteLength.param_count())
+            .find(|&i| MidiEffectKind::NoteLength.param(i).unwrap().name == "View")
+            .unwrap();
         let unsupported = [
-            endpoint(DeviceKind::Midi, 1, 0),
+            // EngineCvTopology.cpp:73-76 refuses only a MIDI effect's editor view.
+            endpoint(DeviceKind::Midi, 1, length_view),
             endpoint(DeviceKind::Midi, 0, 8),
             endpoint(DeviceKind::Instrument, 0, view),
         ];
@@ -755,6 +789,7 @@ mod tests {
             edit: CvEdit::Connect {
                 source: CvRouteSource::Modulator { owner, id: 1 },
                 target,
+                base: None,
             },
         };
         let before = session.stamp();
@@ -768,7 +803,8 @@ mod tests {
                     &[Command::EditCv {
                         edit: CvEdit::Connect {
                             source: CvRouteSource::Parameter { endpoint: drive },
-                            target: cutoff
+                            target: cutoff,
+                            base: None
                         }
                     }]
                 )
@@ -815,13 +851,14 @@ mod tests {
                     edit: CvEdit::Reconnect {
                         route,
                         target: cutoff,
+                        base: None,
                     },
                 }],
             )
             .unwrap();
         let (linked, info) = session.cv_link(owner, 0).unwrap();
         assert_eq!(linked.target(), cutoff);
-        // VoltSynth.cpp:172-184 names it.
+        // VoltSynth's pluginParamName, which ModularView.Picker.cs:22-26 shows.
         assert_eq!(info.name, "Filter 1 Freq");
         assert_eq!(
             session.document().manifest()["tracks"][0]["cvLinks"][0],
@@ -895,13 +932,14 @@ mod tests {
                 "kind {}",
                 registration.kind
             );
-            let Some(&(parameter, info)) = offered.last() else {
+            let Some(&(parameter, ref info)) = offered.last() else {
                 panic!("kind {} has no CV target", registration.kind);
             };
             let connect = Command::EditCv {
                 edit: CvEdit::Connect {
                     source: CvRouteSource::Modulator { owner, id: 1 },
                     target: CvParameter { device, parameter },
+                    base: None,
                 },
             };
             session.apply(session.stamp(), &[connect]).unwrap();
@@ -920,6 +958,219 @@ mod tests {
             let (link, reopened) = reloaded.cv_link(CvOwner::Track { track }, 0).unwrap();
             assert_eq!(link.target().parameter, parameter);
             assert_eq!(reopened.name, info.name);
+        }
+    }
+
+    #[test]
+    fn every_midi_effect_control_but_the_editor_view_is_a_named_target_that_undoes_and_reloads() {
+        for kind in MidiEffectKind::ALL {
+            let project = ProjectDocument::new();
+            let mut manifest = project.manifest().clone();
+            manifest["tracks"] = json!([
+                {"type":1, "instrument":{"kind":0}, "modulators":[{"id":1,"kind":0}],
+                 "midiEffects":[{"kind":kind as i32}]}
+            ]);
+            let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+            let track = session.track_id(0).unwrap();
+            let owner = CvOwner::Track { track };
+            let device = CvDevice::Track {
+                id: session.device_id(track, DeviceKind::Midi, 0).unwrap(),
+            };
+            let offered: Vec<_> = session.cv_parameters(device).collect();
+            // EngineCvTopology.cpp:73-76.
+            let expected: Vec<_> = (0..kind.param_count())
+                .map(|index| (index, kind.param(index).unwrap()))
+                .filter(|(_, info)| info.name != "View")
+                .collect();
+            assert_eq!(offered.len(), expected.len(), "{kind:?}");
+            let base = ndms_midi_effects::parameter_values(&json!({"kind":kind as i32})).unwrap();
+            for ((parameter, info), (index, source)) in offered.into_iter().zip(expected) {
+                assert_eq!((parameter, &info.name), (index, &source.name), "{kind:?}");
+                assert_eq!((info.minimum, info.maximum), (source.min, source.max));
+                let before = session.document().manifest().clone();
+                let connect = Command::EditCv {
+                    edit: CvEdit::Connect {
+                        source: CvRouteSource::Modulator { owner, id: 1 },
+                        target: CvParameter { device, parameter },
+                        base: None,
+                    },
+                };
+                session.apply(session.stamp(), &[connect]).unwrap();
+                let saved = session.document().manifest().clone();
+                assert_eq!(
+                    saved["tracks"][0]["cvLinks"][0]["base"].as_f64(),
+                    Some(f64::from(base[index])),
+                    "{kind:?} {index}"
+                );
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().canonicalize().unwrap().join("Cables.nota");
+                ndms_storage::save_as(session.document(), &path).unwrap();
+                let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+                let owner = CvOwner::Track {
+                    track: reloaded.track_id(0).unwrap(),
+                };
+                let (link, reopened) = reloaded.cv_link(owner, 0).unwrap();
+                assert_eq!(link.target().parameter, parameter);
+                assert_eq!(reopened, info);
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &before);
+                session.redo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &saved);
+                session.undo(session.stamp()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_instrument_takes_a_cable_with_the_value_the_running_plugin_reported() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        let plugin = "vst3:4e444d53544553544e4f544556335431";
+        manifest["tracks"] = json!([
+            {"type":1, "instrument":{"kind":-1,"pluginId":plugin,"name":"Synthetic"},
+             "modulators":[{"id":1,"kind":0},{"id":2,"kind":4}]}
+        ]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let owner = CvOwner::Track { track };
+        let device = CvDevice::Track {
+            id: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+        };
+        // The session cannot name the controls. The app adds them from the running plug-in.
+        assert_eq!(session.cv_parameters(device).count(), 0);
+        let connect = |id, parameter, base| Command::EditCv {
+            edit: CvEdit::Connect {
+                source: CvRouteSource::Modulator { owner, id },
+                target: CvParameter { device, parameter },
+                base,
+            },
+        };
+        let before = session.document().manifest().clone();
+        for base in [None, Some(-0.1), Some(1.1), Some(f64::NAN)] {
+            let edit = connect(1, 4, base);
+            assert!(session.apply(session.stamp(), &[edit]).is_err());
+        }
+        assert_eq!(session.document().manifest(), &before);
+        session
+            .apply(session.stamp(), &[connect(1, 4, Some(0.375))])
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{"source":1,"targetTrack":-1,"targetKind":1,"device":-1,"param":4,"base":0.375}])
+        );
+        // A second cable starts from the first one's base, as EngineModulation.cpp:251-266 does.
+        session
+            .apply(session.stamp(), &[connect(2, 4, Some(0.9))])
+            .unwrap();
+        let saved = session.document().manifest().clone();
+        assert_eq!(saved["tracks"][0]["cvLinks"][1]["base"], 0.375);
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap().join("Cables.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(
+            reloaded.document().manifest()["tracks"][0]["cvLinks"],
+            saved["tracks"][0]["cvLinks"]
+        );
+        let reopened = CvOwner::Track {
+            track: reloaded.track_id(0).unwrap(),
+        };
+        let (link, info) = reloaded.cv_link(reopened, 0).unwrap();
+        assert_eq!((link.target().parameter, &*info.name), (4, "Parameter 5"));
+
+        let (expected, _) = session.cv_link(owner, 0).unwrap();
+        let route = CvRouteRef {
+            owner,
+            index: 0,
+            expected,
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditCv {
+                    edit: CvEdit::Reconnect {
+                        route,
+                        target: CvParameter {
+                            device,
+                            parameter: 0,
+                        },
+                        base: Some(0.625),
+                    },
+                }],
+            )
+            .unwrap();
+        let moved = &session.document().manifest()["tracks"][0]["cvLinks"][0];
+        assert_eq!(
+            (&moved["param"], &moved["base"]),
+            (&json!(0), &json!(0.625))
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &saved);
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &saved);
+    }
+
+    #[test]
+    fn rack_macros_are_targets_under_the_names_nota_shows() {
+        use ndms_racks::{RackKind, RackState};
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        let mut tracks = Vec::new();
+        let mut project = project;
+        for (rack, kind) in [
+            (RackKind::Instrument, 3),
+            (RackKind::Drum, 4),
+            (RackKind::Midi, 6),
+        ] {
+            let mut state = RackState::empty(rack);
+            state.macro_values[1] = 0.625;
+            state.macro_names[1] = "Brightness and width of it".into();
+            let (next, reference) = project.with_plugin_state(&state.encode().unwrap()).unwrap();
+            project = next;
+            let device = json!({"kind":kind, "state":reference});
+            tracks.push(if rack == RackKind::Midi {
+                json!({"type":1, "instrument":{"kind":0}, "midiEffects":[device],
+                    "modulators":[{"id":1,"kind":0}]})
+            } else {
+                json!({"type":1, "instrument":device, "modulators":[{"id":1,"kind":0}]})
+            });
+        }
+        manifest["tracks"] = json!(tracks);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        for (index, kind, second) in [
+            // RackInstrument.h:107 names the parameter; MidiRack.cpp:42-48 cuts the user's name.
+            (0, DeviceKind::Instrument, "Macro 2"),
+            (1, DeviceKind::Instrument, "Macro 2"),
+            (2, DeviceKind::Midi, "Brightness and width of"),
+        ] {
+            let track = session.track_id(index).unwrap();
+            let owner = CvOwner::Track { track };
+            let device = CvDevice::Track {
+                id: session.device_id(track, kind, 0).unwrap(),
+            };
+            let offered: Vec<_> = session.cv_parameters(device).collect();
+            assert_eq!(offered.len(), 8);
+            assert_eq!(offered[0].1.name, "Macro 1");
+            assert_eq!(offered[1].1.name, second);
+            let connect = Command::EditCv {
+                edit: CvEdit::Connect {
+                    source: CvRouteSource::Modulator { owner, id: 1 },
+                    target: CvParameter {
+                        device,
+                        parameter: 1,
+                    },
+                    base: None,
+                },
+            };
+            session.apply(session.stamp(), &[connect]).unwrap();
+            let link = &session.document().manifest()["tracks"][index]["cvLinks"][0];
+            assert_eq!(link["base"], 0.625);
+            assert_eq!(session.cv_link(owner, 0).unwrap().1.name, second);
         }
     }
 
@@ -944,6 +1195,7 @@ mod tests {
                     endpoint: endpoint(source),
                 },
                 target: endpoint(target),
+                base: None,
             },
         };
         session
@@ -1014,6 +1266,7 @@ mod tests {
                     device: CvDevice::Track { id: to },
                     parameter: input,
                 },
+                base: None,
             },
         }
     }

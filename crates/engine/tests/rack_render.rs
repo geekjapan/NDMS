@@ -1033,6 +1033,12 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         for block in [37, 128] {
             assert_eq!(tap(&wet, 0, 512, block), raised);
         }
+        // RenderRoutingPlan.cpp 112-207 leaves only the cable without an end silent, so
+        // the lane underneath it plays.
+        let mut unlinked = linked.clone();
+        unlinked["tracks"][0]["cvLinks"] = json!([]);
+        let lane = tap(&doc.with_manifest(unlinked).unwrap(), 0, 512, 128);
+        assert_ne!(lane, raised);
         for (field, value) in [
             ("targetSlot", -1),
             ("targetSlot", -1002),
@@ -1041,7 +1047,7 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         ] {
             let mut invalid = linked.clone();
             invalid["tracks"][0]["cvLinks"][0][field] = json!(value);
-            assert!(Renderer::prepare(&doc.with_manifest(invalid).unwrap(), RATE).is_err());
+            assert_eq!(tap(&doc.with_manifest(invalid).unwrap(), 0, 512, 128), lane);
         }
     }
 }

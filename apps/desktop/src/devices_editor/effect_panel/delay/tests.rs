@@ -304,6 +304,179 @@ fn bypass_scrolls_the_last_echo_history_until_the_resumed_card_has_a_new_hit() {
     }
 }
 
+const TAIL: &str = "8 kHz · Your tail";
+
+fn hidden(output: &FullOutput, label: &str) -> bool {
+    find_text_position(&output.shapes, label).is_none()
+}
+
+fn fresh(song: &ProjectSession) -> (Effect, EffectObserver) {
+    let row = &song.document().manifest()["tracks"][0]["devices"][0];
+    let mut effect = Effect::prepare(row, 16_000, 128).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    (effect, observer)
+}
+
+fn process(effect: &mut Effect, frames: &mut [[f32; 2]]) {
+    effect.process(
+        frames,
+        ProcessContext {
+            start_frame: 0,
+            bpm: 240.0,
+            beat: 0.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        },
+    );
+}
+
+// Nota keeps one Reverb, and its rings, across parameter edits and bypass.
+#[test]
+fn measured_tail_survives_an_edit_while_its_graph_is_rebuilt() {
+    let ctx = test_context();
+    let mut song = session(2);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let draw = |song: &ProjectSession, live: Option<&EffectObserver>| {
+        render_graph(&ctx, song, live, None, 280.0, vec![])
+    };
+    let (effect, observer) = sounding_effect(2);
+    text_position(&draw(&song, Some(&observer)).shapes, TAIL);
+    let damp = Command::SetDeviceParameter {
+        device,
+        index: 1,
+        value: 0.75,
+    };
+    song.apply(song.stamp(), &[damp]).unwrap();
+    text_position(&draw(&song, None).shapes, TAIL);
+    drop((effect, observer));
+    let (_next, live) = fresh(&song);
+    text_position(&draw(&song, Some(&live)).shapes, TAIL);
+
+    let mut other = session(2);
+    other
+        .apply(
+            other.stamp(),
+            &[Command::SetDeviceParameter {
+                device: other
+                    .device_id(other.track_id(0).unwrap(), DeviceKind::Audio, 0)
+                    .unwrap(),
+                index: 1,
+                value: 0.75,
+            }],
+        )
+        .unwrap();
+    assert!(hidden(&draw(&other, None), TAIL), "another project");
+}
+
+#[test]
+fn an_edit_during_held_input_is_not_a_new_onset() {
+    let song = session(2);
+    let tone = |frames: usize| -> Vec<[f32; 2]> {
+        (0..frames)
+            .map(|i| [0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos(); 2])
+            .collect()
+    };
+    // The rings join on the wall clock, so repeat an attempt that the machine delayed.
+    let points = (0..100).find_map(|_| {
+        let ctx = test_context();
+        let (mut before, observer) = fresh(&song);
+        let (mut after, live) = fresh(&song);
+        let draw = |live| render_graph(&ctx, &song, Some(live), None, 280.0, vec![]);
+        let started = std::time::Instant::now();
+        for block in tone(8_000).chunks_mut(128) {
+            process(&mut before, block);
+        }
+        draw(&observer);
+        for block in tone(1_024).chunks_mut(128) {
+            process(&mut after, block);
+        }
+        let output = draw(&live);
+        let on_time = started.elapsed() < std::time::Duration::from_millis(50);
+        on_time.then(|| {
+            let wash = |shape: &Shape| match shape {
+                Shape::Mesh(mesh) => mesh.vertices.len() / 2,
+                _ => 0,
+            };
+            output.shapes.iter().map(|s| wash(&s.shape)).max().unwrap()
+        })
+    });
+    // Two 4 ms columns make one point: 0.5 s before the edit and 64 ms after it.
+    let points = points.expect("no attempt ran in time");
+    assert!((55..=80).contains(&points), "{points}");
+}
+
+#[test]
+fn measured_tail_keeps_updating_behind_the_tone_tab_and_freeze() {
+    for frozen in [false, true] {
+        let ctx = test_context();
+        let mut song = session(2);
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let (mut effect, observer) = fresh(&song);
+        let draw = |song: &ProjectSession, events| {
+            render_graph(&ctx, song, Some(&observer), None, 280.0, events)
+        };
+        let tab = |song: &ProjectSession, label: &str| {
+            let at = text_position(&draw(song, vec![]).shapes, label);
+            let click = vec![Event::PointerMoved(at), button(at, true), button(at, false)];
+            draw(song, click);
+        };
+        assert!(hidden(&draw(&song, vec![]), TAIL));
+        let freeze = |value| Command::SetDeviceParameter {
+            device,
+            index: 11,
+            value,
+        };
+        if frozen {
+            song.apply(song.stamp(), &[freeze(1.0)]).unwrap();
+        } else {
+            tab(&song, "Tone · Mod");
+        }
+        let mut pulse = vec![[0.0; 2]; 2048];
+        pulse[..64].fill([0.9; 2]);
+        for block in pulse.chunks_mut(128) {
+            process(&mut effect, block);
+        }
+        assert!(hidden(&draw(&song, vec![]), TAIL));
+        // The rings lose the onset before the graph is visible again.
+        effect.reset();
+        assert!(hidden(&draw(&song, vec![]), TAIL));
+        if frozen {
+            song.apply(song.stamp(), &[freeze(0.0)]).unwrap();
+        } else {
+            tab(&song, "Space");
+        }
+        text_position(&draw(&song, vec![]).shapes, TAIL);
+    }
+}
+
+#[test]
+fn bypassed_tail_history_outlives_a_pass_that_does_not_draw_the_card() {
+    // Every window ends its own pass, so another window can finish one between two cards.
+    let ctx = test_context();
+    let mut song = session(2);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let draw = |song: &ProjectSession, live: Option<&EffectObserver>| {
+        let output = render_graph(&ctx, song, live, None, 280.0, vec![]);
+        let _ = ctx.run(RawInput::default(), |_| {});
+        output
+    };
+    let (_effect, observer) = sounding_effect(2);
+    text_position(&draw(&song, Some(&observer)).shapes, TAIL);
+    let bypass = Command::SetDeviceBypass {
+        device,
+        bypassed: true,
+    };
+    song.apply(song.stamp(), &[bypass]).unwrap();
+    text_position(&draw(&song, None).shapes, TAIL);
+}
+
 #[test]
 fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() {
     for (kind, tab, history, spectrum) in [

@@ -4,7 +4,6 @@
 
 use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use ndms_effects::ParameterInfo;
 use ndms_project::ProjectDocument;
 use ndms_racks::{
     Child, RackKind, RackState,
@@ -13,7 +12,7 @@ use ndms_racks::{
 use serde_json::{Value, json};
 
 use super::{
-    CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvSource, Port, channel,
+    CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvSource, Port, channel,
     cv_edit::ParameterDevice, integer, number_in_range,
 };
 use crate::{
@@ -30,12 +29,48 @@ pub(super) struct Address {
     pub(super) child: Option<(usize, i32)>,
 }
 
-pub(super) type Macros = [Option<f32>; 8];
+/// What a cable sees of a rack's own controls.
+pub(super) struct Macros {
+    /// Missing for a rack whose saved state cannot be read.
+    pub(super) values: Option<[f32; 8]>,
+    names: [Option<String>; 8],
+}
+
+impl Macros {
+    /// MidiRack.cpp:42-48 shows a renamed macro in 23 bytes. An instrument rack keeps "Macro N"
+    /// (RackInstrument.h:107).
+    fn new(state: Option<&RackState>) -> Rc<Self> {
+        let renamed = state.filter(|state| state.kind == RackKind::Midi);
+        Rc::new(Self {
+            values: state.map(|state| {
+                std::array::from_fn(|index| state.macro_values.get(index).copied().unwrap_or(0.0))
+            }),
+            names: std::array::from_fn(|index| {
+                let name = renamed?.macro_names.get(index)?;
+                (!name.is_empty()).then(|| name[..name.floor_char_boundary(23)].to_owned())
+            }),
+        })
+    }
+
+    pub(super) fn info(&self, index: usize) -> Option<CvParameterInfo> {
+        // Every rack names its macros alike until the user renames one.
+        let name = match self.names.get(index)? {
+            Some(name) => Cow::Owned(name.clone()),
+            None => Cow::Borrowed(ndms_instruments::control_name(3, index)?),
+        };
+        Some(CvParameterInfo {
+            name,
+            minimum: 0.0,
+            maximum: 1.0,
+            default: 0.0,
+        })
+    }
+}
 
 /// A rack's macros and the devices in its chains, without their audio.
 struct Rack {
-    macros: Macros,
-    children: BTreeMap<Address, (Value, Option<Macros>)>,
+    macros: Rc<Macros>,
+    children: BTreeMap<Address, (Value, Option<Rc<Macros>>)>,
 }
 
 /// Resolves CV ports against one document, reading each rack at most once.
@@ -70,28 +105,28 @@ impl<'a> CvEndpoints<'a> {
         }
     }
 
-    pub fn link(&self, owner: CvOwner, index: usize) -> Option<(CvLinkIdentity, ParameterInfo)> {
+    pub fn link(&self, owner: CvOwner, index: usize) -> Option<(CvLinkIdentity, CvParameterInfo)> {
         self.read_link(owner.track_index(self.ids).ok()?, index)
     }
 
     /// The parameter at the start of a saved cable.
-    pub fn source_info(&self, link: CvLinkIdentity) -> Option<ParameterInfo> {
+    pub fn source_info(&self, link: CvLinkIdentity) -> Option<CvParameterInfo> {
         let CvParameter { device, parameter } = link.source()?;
         self.locate(device)?
             .parameter(parameter, Port::Source, false)
     }
 
     /// Parameters a new cable can drive.
-    pub fn targets(&self, device: CvDevice) -> Vec<(usize, ParameterInfo)> {
+    pub fn targets(&self, device: CvDevice) -> Vec<(usize, CvParameterInfo)> {
         self.ports(device, Port::Target)
     }
 
     /// Parameters a new cable can start from.
-    pub fn sources(&self, device: CvDevice) -> Vec<(usize, ParameterInfo)> {
+    pub fn sources(&self, device: CvDevice) -> Vec<(usize, CvParameterInfo)> {
         self.ports(device, Port::Source)
     }
 
-    fn ports(&self, device: CvDevice, port: Port) -> Vec<(usize, ParameterInfo)> {
+    fn ports(&self, device: CvDevice, port: Port) -> Vec<(usize, CvParameterInfo)> {
         self.locate(device).map_or_else(Vec::new, |device| {
             (0..device.parameter_count())
                 .filter_map(|index| Some((index, device.parameter(index, port, true)?)))
@@ -126,7 +161,7 @@ impl<'a> CvEndpoints<'a> {
                     kind: stage,
                     address,
                     row: Cow::Owned(row.clone()),
-                    macros: *macros,
+                    macros: macros.clone(),
                 });
             }
         };
@@ -142,9 +177,10 @@ impl<'a> CvEndpoints<'a> {
             return None;
         }
         let macros = match (device, crate::device::code(row, kind).ok()) {
-            (CvDevice::Track { id }, Some(code)) if has_macros(kind, code) => {
-                Some(self.rack(id).map_or([None; 8], |rack| rack.macros))
-            }
+            (CvDevice::Track { id }, Some(code)) if has_macros(kind, code) => Some(
+                self.rack(id)
+                    .map_or_else(|| Macros::new(None), |rack| rack.macros.clone()),
+            ),
             _ => None,
         };
         Some(ParameterDevice {
@@ -223,7 +259,7 @@ impl<'a> CvEndpoints<'a> {
                 let mut children = BTreeMap::new();
                 read_children(&state, host, &mut children);
                 Some(Rc::new(Rack {
-                    macros: macros(&state),
+                    macros: Macros::new(Some(&state)),
                     children,
                 }))
             })
@@ -243,7 +279,7 @@ impl<'a> CvEndpoints<'a> {
         &self,
         owner: Option<usize>,
         index: usize,
-    ) -> Option<(CvLinkIdentity, ParameterInfo)> {
+    ) -> Option<(CvLinkIdentity, CvParameterInfo)> {
         let node = channel(self.manifest, owner)?;
         let row = items(&node["cvLinks"]).get(index)?;
         if !row.is_object() || !number_in_range(row, "depth", -1.0, 1.0) {
@@ -296,7 +332,7 @@ impl<'a> CvEndpoints<'a> {
         track: Option<usize>,
         row: &Value,
         port: Port,
-    ) -> Option<(CvParameter, ParameterInfo)> {
+    ) -> Option<(CvParameter, CvParameterInfo)> {
         let (kind, keys) = match port {
             Port::Source => (
                 0,
@@ -402,17 +438,10 @@ fn has_macros(kind: DeviceKind, code: i32) -> bool {
     )
 }
 
-fn macros(state: &RackState) -> Macros {
-    std::array::from_fn(|index| match state.kind {
-        RackKind::Midi => state.midi_cv_macro(index),
-        _ => state.instrument_cv_macro(index),
-    })
-}
-
 fn read_children(
     state: &RackState,
     device: i32,
-    children: &mut BTreeMap<Address, (Value, Option<Macros>)>,
+    children: &mut BTreeMap<Address, (Value, Option<Rc<Macros>>)>,
 ) {
     for (index, chain) in state.chains.iter().enumerate() {
         let mut add = |slot: i32, child: &Child, macros| {
@@ -440,7 +469,11 @@ fn read_children(
         }
         if matches!(state.kind, RackKind::Instrument | RackKind::Drum) {
             let drum = chain.instrument.payload.rack();
-            add(-1, &chain.instrument, drum.map(macros));
+            add(
+                -1,
+                &chain.instrument,
+                drum.map(|drum| Macros::new(Some(drum))),
+            );
             if let Some(drum) = drum {
                 read_children(drum, DRUM_BASE - index as i32, children);
             }

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{
-    device_name, instrument_control_kind, learnable_effect_parameters, stage_values,
+    device_name, learnable_effect_parameters, learnable_parameters, stage_values,
 };
 use crate::midi_monitor::hosted;
 
@@ -219,32 +219,37 @@ impl Target {
         Some(target)
     }
 
-    pub fn for_midi(
+    /// A parameter picked on a MIDI effect or instrument card.
+    pub fn for_card(
         session: &ProjectSession,
         track: TrackId,
         id: DeviceId,
         index: usize,
     ) -> Option<Self> {
-        let node = &tracks(session).get(session.track_index(track)?)?["midiEffects"];
-        let (_, node) = node
-            .as_array()?
-            .iter()
-            .enumerate()
-            .find(|(slot, _)| session.device_id(track, DeviceKind::Midi, *slot) == Some(id))?;
+        let (owner, stage, code) = session.song_midi_device(id)?;
         let target = Self {
             track,
-            stage: DeviceKind::Midi,
+            stage,
             id,
-            kind: kind(DeviceKind::Midi, node)?,
+            kind: Kind::Builtin(code),
             child: None,
             index,
         };
+        if owner != track || !target.on_card() {
+            return None;
+        }
         target.parameter(session)?;
         Some(target)
     }
 
-    pub fn midi_parameter(self) -> Option<(DeviceId, usize)> {
-        (self.stage == DeviceKind::Midi && self.child.is_none()).then_some((self.id, self.index))
+    fn on_card(self) -> bool {
+        matches!(self.stage, DeviceKind::Midi | DeviceKind::Instrument)
+            && self.child.is_none()
+            && !self.is_hosted()
+    }
+
+    pub fn card_parameter(self) -> Option<(DeviceId, usize)> {
+        self.on_card().then_some((self.id, self.index))
     }
 
     pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
@@ -330,9 +335,7 @@ impl Target {
                 .into_iter()
                 .find(|p| p.index == self.index);
         }
-        own_parameters(session, self.id, self.stage, node)
-            .into_iter()
-            .find(|p| p.index == self.index)
+        track_parameters(session, self.id, self.stage, node).find(|p| p.index == self.index)
     }
 }
 
@@ -346,6 +349,17 @@ pub(in crate::midi_monitor) struct Parameter {
 }
 
 impl Parameter {
+    fn from_card(id: DeviceId) -> impl Fn((usize, String, f64, f64, f64)) -> Self {
+        move |(index, name, current, min, max)| Self {
+            id,
+            index,
+            name,
+            current,
+            min,
+            max,
+        }
+    }
+
     pub fn normalized(&self) -> f64 {
         ((self.current - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
@@ -355,54 +369,19 @@ impl Parameter {
     }
 }
 
-fn parameters(id: DeviceId, stage: DeviceKind, node: &Value) -> impl Iterator<Item = Parameter> {
-    learnable_effect_parameters(stage, node).map(move |(index, name, current, min, max)| {
-        Parameter {
-            id,
-            index,
-            name,
-            current,
-            min,
-            max,
-        }
-    })
-}
-
-fn own_parameters(
+/// The parameters of a device on a track.
+fn track_parameters(
     session: &ProjectSession,
     id: DeviceId,
     stage: DeviceKind,
     node: &Value,
-) -> Vec<Parameter> {
-    if stage != DeviceKind::Instrument {
-        return parameters(id, stage, node).collect();
-    }
-    // An instrument takes a control's 0 to 1 as it is (ControlApplier.cs:131-134).
-    let registration = instrument_control_kind(node).and_then(|kind| {
-        let mut entries = ndms_instruments::REGISTRATIONS.iter();
-        entries.find(|entry| entry.kind == kind)
-    });
-    let Some(entry) = registration else {
-        return Vec::new();
-    };
-    let values = ndms_instruments::read_parameter_values(session.document(), node);
-    entry
-        .parameters
-        .iter()
-        .zip(values.unwrap_or_default())
-        .enumerate()
-        .filter(|(_, (parameter, value))| parameter.id != "view" && (0.0..=1.0).contains(value))
-        .map(|(index, (parameter, value))| Parameter {
-            id,
-            index,
-            name: ndms_instruments::parameter_name(entry.kind, index)
-                .unwrap_or(parameter.id)
-                .to_owned(),
-            current: value.into(),
-            min: 0.0,
-            max: 1.0,
-        })
-        .collect()
+) -> impl Iterator<Item = Parameter> {
+    learnable_parameters(session.document(), stage, node).map(Parameter::from_card(id))
+}
+
+/// The parameters of an effect inside a rack or a Rhythm voice.
+fn parameters(id: DeviceId, stage: DeviceKind, node: &Value) -> impl Iterator<Item = Parameter> {
+    learnable_effect_parameters(stage, node).map(Parameter::from_card(id))
 }
 
 fn kind(stage: DeviceKind, node: &Value) -> Option<Kind> {
@@ -473,8 +452,7 @@ pub(in crate::midi_monitor) fn choices(
             let Some(name) = name(stage, kind) else {
                 continue;
             };
-            let own = own_parameters(session, id, stage, node);
-            choices.extend(own.into_iter().map(|p| {
+            choices.extend(track_parameters(session, id, stage, node).map(|p| {
                 let target = Target {
                     index: p.index,
                     ..host

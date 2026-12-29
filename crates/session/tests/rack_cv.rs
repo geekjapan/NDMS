@@ -142,6 +142,7 @@ fn connect(source: CvRouteSource, device: CvDevice, parameter: usize) -> Command
         edit: CvEdit::Connect {
             source,
             target: CvParameter { device, parameter },
+            base: None,
         },
     }
 }
@@ -326,6 +327,7 @@ fn cables_to_rack_devices_connect_edit_undo_and_reopen() {
                     device: leaf,
                     parameter: 0,
                 },
+                base: None,
             },
         };
         session.apply(session.stamp(), &[reconnect]).unwrap();
@@ -552,7 +554,8 @@ fn every_offered_port_of_every_device_plays() {
 }
 
 #[test]
-fn rack_macros_take_cables_unless_they_reach_midi_or_a_plugin() {
+fn every_rack_macro_takes_a_cable_whatever_it_reaches() {
+    // EngineCvTopology.cpp:72-86.
     let mapping = |macro_index, device, parameter| MacroMapping {
         macro_index,
         chain: 0,
@@ -585,7 +588,7 @@ fn rack_macros_take_cables_unless_they_reach_midi_or_a_plugin() {
     let offered: Vec<_> = session.cv_parameters(device).collect();
     assert_eq!(
         offered.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-        [0, 1, 2, 4, 5, 6, 7]
+        [0, 1, 2, 3, 4, 5, 6, 7]
     );
     assert_eq!(offered[2].1.name, "Macro 3");
     let source = modulator(&session, 0, 1);
@@ -593,9 +596,7 @@ fn rack_macros_take_cables_unless_they_reach_midi_or_a_plugin() {
         .iter()
         .map(|&(index, _)| connect(source, device, index))
         .collect();
-    let stamp = session.stamp();
-    assert!(session.apply(stamp, &[connect(source, device, 3)]).is_err());
-    session.apply(stamp, &commands).unwrap();
+    session.apply(session.stamp(), &commands).unwrap();
     let row = &links(&session, 0)[2];
     assert_eq!(json!([row["targetKind"], row["device"]]), json!([1, -1]));
     assert!((row["base"].as_f64().unwrap() - 0.3).abs() < 1e-6);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Surface, egui, json, project};
-use ndms_session::ProjectSession;
+use ndms_session::{DeviceKind, ProjectSession};
 
 #[test]
 fn drag_to_labelled_cv_input_reconnect_and_remove_are_undoable() {
@@ -919,7 +919,8 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
             .is_empty()
     );
     graph.frame(&session, vec![]);
-    // VoltSynth.cpp:172-184 names the parameter.
+    graph.frame(&session, vec![egui::Event::Text("filter 1 freq".into())]);
+    // VoltSynth's own name for the control (ModularView.Picker.cs:22-26).
     let add = graph.click(&session, "Filter 1 Freq");
     assert_eq!(add.commands.len(), 1);
     session.apply(session.stamp(), &add.commands).unwrap();
@@ -963,6 +964,119 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &expected);
     }
+}
+
+#[test]
+fn modular_cv_picker_offers_arpeggiator_lanes_and_rack_macros_by_name() {
+    let mut state = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);
+    state.macro_names[2] = "Spread".into();
+    let (project, reference) = project(json!([]))
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}], "instrument":{"kind":0},
+        "midiEffects":[{"kind":0}, {"kind":6,"name":"Voices","state":reference}]
+    }]);
+    let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+    let mut graph = Surface::new(&session);
+    for (row, device, name, address) in [
+        (0, "Arpeggiator", "Vel 7", (0, 19)),
+        (1, "Voices", "Spread", (1, 2)),
+    ] {
+        assert!(
+            graph
+                .patch(
+                    &session,
+                    "Macro 3 · CV out",
+                    &format!("{device} · CV parameter input")
+                )
+                .is_empty()
+        );
+        graph.frame(&session, vec![]);
+        graph.frame(&session, vec![egui::Event::Text(name.to_lowercase())]);
+        let add = graph.click(&session, name);
+        assert_eq!(add.commands.len(), 1, "{device}");
+        session.apply(session.stamp(), &add.commands).unwrap();
+        let link = &session.document().manifest()["tracks"][0]["cvLinks"][row];
+        assert_eq!(
+            (&link["device"], &link["param"]),
+            (&json!(address.0), &json!(address.1))
+        );
+        graph.frame(&session, vec![]);
+    }
+}
+
+#[test]
+fn a_running_plugin_instrument_offers_its_own_control_names_and_current_values() {
+    use crate::studio::CvPort;
+
+    let mut session = ProjectSession::new(project(json!([{
+        "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}],
+        "instrument":{"kind":-1,"pluginId":"vst3:4e444d53544553544e4f544556335431","name":"Synthetic"}
+    }])));
+    let device = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let mut graph = Surface::new(&session);
+    assert!(!graph.has("Synthetic · CV parameter input"), "not loaded");
+
+    let port = |index, name: &str, value| CvPort {
+        index,
+        name: name.into(),
+        value,
+    };
+    // Position 1 is missing because the plug-in gave no usable value for it.
+    let ports = [
+        port(0, "Level", 0.5),
+        port(2, "Tone", 0.125),
+        port(3, "Tone", 0.75),
+    ];
+    graph.devices.cv_ports.insert(device, ports.into());
+    graph.frame(&session, vec![]);
+    assert!(
+        graph
+            .patch(
+                &session,
+                "Macro 3 · CV out",
+                "Synthetic · CV parameter input"
+            )
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add = graph.click(&session, "Tone (2)");
+    assert_eq!(add.commands.len(), 1);
+    session.apply(session.stamp(), &add.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([{"source":3,"targetTrack":-1,"targetKind":1,"device":-1,"param":3,"base":0.75}])
+    );
+
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Synthetic · CV in");
+    graph.frame(&session, vec![]);
+    graph.node("CV depth · Macro 3 → Tone");
+    assert!(graph.click(&session, "Reconnect CV").commands.is_empty());
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Synthetic · CV in");
+    graph.frame(&session, vec![]);
+    let edit = graph.click(&session, "Level");
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    let link = &session.document().manifest()["tracks"][0]["cvLinks"][0];
+    assert_eq!((&link["param"], &link["base"]), (&json!(0), &json!(0.5)));
+
+    // An unloaded plug-in keeps its cable, which can still be removed.
+    graph.devices.cv_ports.clear();
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Synthetic · CV in");
+    graph.frame(&session, vec![]);
+    graph.node("CV depth · Macro 3 → Parameter 1");
+    let remove = graph.click(&session, "Remove CV");
+    session.apply(session.stamp(), &remove.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([])
+    );
 }
 
 #[test]

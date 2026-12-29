@@ -656,7 +656,7 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
             17,
             targets.iter().find(|(target, _)| {
                 target
-                    .midi_parameter()
+                    .card_parameter()
                     .is_some_and(|(id, _)| id == built_in)
             }),
         ),
@@ -700,6 +700,50 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
     assert!(
         matches!(result.as_slice(),[Command::SetDeviceParameter{device,..}] if *device==expected)
     );
+}
+
+#[test]
+fn a_built_in_instrument_control_is_saved_in_the_song_by_its_nota_id() {
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Keys","instrument":{"kind":16}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let (target, name) = device::choices(&session, track).swap_remove(1);
+    assert_eq!(name, "1 Keys · hard");
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    c.learn_target(LearnTarget::Device(target));
+    let commands = poll(&mut c, &session, &[[0xb1, 16, 1]]);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let row = session.document().midi_map_rows()[0].clone();
+    assert_eq!(row["Kind"], 1);
+    assert_eq!(row["DeviceIndex"], -1);
+    assert_eq!(row["ParamIndex"], 1);
+    assert_eq!(row["ParamId"], "hard");
+
+    // The ID wins over a stale position, and an unknown ID binds nothing.
+    for (id, expected) in [("hard", Some(1)), ("no-such-control", None)] {
+        let mut song = session.document().clone();
+        song.edit_midi_map().unwrap()[0] = json!({"Kind":1, "DeviceIndex":-1, "TrackIndex":0,
+            "ParamIndex":3, "ParamId":id, "Channel":1, "Number":16,
+            "DisplayName":"Lead", "SourceKind":0});
+        let song = ProjectSession::new(song);
+        let edits = poll(&mut controller(), &song, &[[0xb1, 16, 127]]);
+        let index = edits.first().map(|edit| match edit {
+            Command::SetDeviceParameter { index, .. } => *index,
+            _ => panic!("{edit:?}"),
+        });
+        assert_eq!(index, expected, "{id}");
+    }
 }
 
 #[test]

@@ -13,6 +13,9 @@ use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Twin, by its instrument kind.
+const TWIN: i64 = 18;
+
 mod child;
 pub use child::ChildMidiTarget;
 pub(crate) use child::{RackScope, remove_voice_effect};
@@ -82,31 +85,28 @@ fn builtin(node: &Value, kind: DeviceKind) -> Option<i64> {
     .as_i64()
 }
 
-/// The controls of a built-in instrument that a saved id can name.
-fn instrument_controls(code: i64) -> Option<&'static ndms_instruments::Registration> {
+/// The saved ID of a built-in instrument's control, as `GetPluginParameterId` in Nota DAW.
+fn instrument_parameters(code: i64) -> Option<&'static [ndms_instruments::Parameter]> {
     ndms_instruments::REGISTRATIONS
         .iter()
-        .find(|entry| i64::from(entry.kind) == code)
+        .find(|registration| i64::from(registration.kind) == code)
+        .map(|registration| registration.parameters)
 }
 
-/// An instrument's control is found by its saved id, because its number can change
-/// (MidiLearnService.cs, `PluginParamIndex`). Twin's numbers moved before ids were saved.
+/// An instrument's control is found by its saved ID, because its number can change
+/// (MidiLearnService.cs, `PluginParamIndex`). Twin's numbers moved before IDs were saved.
 fn instrument_parameter(row: &Value, code: i64) -> Option<usize> {
     let number = row_index(row, "ParamIndex")?;
-    let Some(entry) = instrument_controls(code) else {
+    if code == 20 {
         return Some(number);
-    };
-    Some(match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
-        Some(id) => entry
-            .parameters
-            .iter()
-            .position(|parameter| parameter.id == id)
-            .unwrap_or(number),
-        None if entry.slug == "twin" => {
-            ndms_instruments::twin_authoring::twin_parameter_from_v1(number)
-        }
+    }
+    let known = instrument_parameters(code)?;
+    let index = match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => known.iter().position(|parameter| parameter.id == id)?,
+        None if code == TWIN => ndms_instruments::twin_authoring::twin_parameter_from_v1(number),
         None => number,
-    })
+    };
+    (index < known.len()).then_some(index)
 }
 
 fn allowed(target: ControllerTarget) -> bool {
@@ -227,6 +227,7 @@ pub(crate) fn edit(
     if mapping.is_some_and(|m| !m.valid_control()) {
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
+    let mut parameter_id = None;
     let (kind, track, slot, param, sub, custom, builtin) = match target {
         SongMidiTarget::Mixer(t) => {
             if !allowed(t) {
@@ -248,12 +249,17 @@ pub(crate) fn edit(
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
             let (kind, slot) = device_fields(pos.kind, pos.index);
-            if parameter > i32::MAX as usize
-                || (pos.kind == DeviceKind::Instrument
-                    && code != 20
-                    && instrument_controls(code).is_none_or(|i| parameter >= i.parameters.len()))
-            {
+            if parameter > i32::MAX as usize {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
+            }
+            if pos.kind == DeviceKind::Instrument && code != 20 {
+                let known = instrument_parameters(code).and_then(|known| known.get(parameter));
+                parameter_id = Some(
+                    known
+                        .ok_or(SessionError::InvalidEdit("invalid instrument mapping"))?
+                        .id
+                        .to_owned(),
+                );
             }
             (
                 kind,
@@ -273,6 +279,9 @@ pub(crate) fn edit(
             let address = target
                 .address(crate::rack_edit::host(pos)?)
                 .ok_or(SessionError::InvalidEdit("invalid rack mapping"))?;
+            if let ChildMidiTarget::Macro { index } = target {
+                parameter_id = Some(format!("macro{}", index + 1));
+            }
             (
                 address.kind,
                 pos.track as i64,
@@ -322,23 +331,14 @@ pub(crate) fn edit(
             update["ParamId"] = json!(name);
         }
     }
-    if let SongMidiTarget::Child {
-        target: ChildMidiTarget::Macro { index },
-        ..
-    } = target
-    {
-        update["ParamId"] = json!(format!("macro{}", index + 1));
-    } else if kind == 1
-        && custom.is_none()
-        && let Some(entry) = builtin.and_then(instrument_controls)
-    {
-        update["ParamId"] = json!(entry.parameters[param as usize].id);
-    }
     if sub >= 0 {
         update["Sub"] = json!(sub);
     }
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);
+    }
+    if let Some(id) = parameter_id {
+        update["ParamId"] = json!(id);
     }
     let same_source =
         |row: &Value| read_control(row, ids).is_some_and(|m| m.source == mapping.source);

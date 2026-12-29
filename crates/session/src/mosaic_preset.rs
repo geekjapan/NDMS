@@ -71,9 +71,10 @@ impl PreparedMosaicPresetProgram {
     pub fn prepare(
         self,
         program: Option<&str>,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
         overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
+        let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
         if let Some(program) = program {
             validate_install(program, &samples)?;
         } else if !samples.is_empty() {
@@ -112,7 +113,7 @@ impl PreparedMosaicPresetProgram {
 #[derive(Clone, Debug)]
 pub struct PreparedFactoryMosaicPreset {
     program: PreparedProgram,
-    samples: Arc<Vec<PreparedAudio>>,
+    samples: Arc<Vec<MosaicSample>>,
     overrides: Vec<(&'static str, f32)>,
 }
 
@@ -148,7 +149,7 @@ impl PreparedFactoryMosaicPreset {
                 if cancelled() {
                     return Err(SessionError::InvalidEdit("Mosaic preparation cancelled"));
                 }
-                samples.push(PreparedAudio::stage(Arc::new(sample.render()), 2)?);
+                samples.push(PreparedAudio::stage(Arc::new(sample.render()), 2)?.into());
             }
             validate_install(&factory.text, &samples)?;
             program = Some(factory.text);
@@ -163,9 +164,10 @@ impl PreparedFactoryMosaicPreset {
     /// Prepare a detached import with bundled samples for a later command batch.
     pub fn from_import(
         program: String,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
         overrides: Vec<(&'static str, f32)>,
     ) -> Result<Self, SessionError> {
+        let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
         validate_install(&program, &samples)?;
         ndms_instruments::mosaic_program_summary(&program)?;
         program_state(None, "", &overrides)?;
@@ -183,7 +185,11 @@ impl PreparedFactoryMosaicPreset {
         file: std::fs::File,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, SessionError> {
-        let samples = layout.copy_soundfont_samples(path, file, cancelled)?;
+        let samples: Vec<_> = layout
+            .copy_soundfont_samples(path, file, cancelled)?
+            .into_iter()
+            .map(Into::into)
+            .collect();
         Ok(Self {
             program: PreparedProgram::Relink {
                 layout,
@@ -298,7 +304,7 @@ fn relink_state(
     old: &[u8],
     layout: &MosaicLayout,
     path: &Path,
-    samples: &[PreparedAudio],
+    samples: &[MosaicSample],
 ) -> Result<Vec<u8>, SessionError> {
     let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
     let offset = attach(instrument, candidate.document.to_mut(), samples)?;
@@ -311,7 +317,7 @@ fn install_preset(
     track: TrackId,
     chain: Option<usize>,
     program: Option<&str>,
-    samples: &[PreparedAudio],
+    samples: &[MosaicSample],
     overrides: &[(&str, f32)],
 ) -> Result<(), SessionError> {
     if let Some(chain) = chain {
@@ -346,7 +352,7 @@ fn install_chain(
     rack: &mut RackState,
     chain: usize,
     program: Option<&str>,
-    samples: &[PreparedAudio],
+    samples: &[MosaicSample],
     overrides: &[(&str, f32)],
 ) -> Result<(), SessionError> {
     // All Mosaic children, including nested pads, use the owning track's table.
@@ -372,11 +378,11 @@ fn install_chain(
         .transpose()?;
     let state = preset_state(child.payload.bytes(), shifted.as_deref(), overrides)?;
     if shifted.is_some() {
-        Instrument::prepare_with_state(
+        check_playable(
             &document,
             &json!({"kind": MOSAIC, "mosaicSamples": instrument["mosaicSamples"]}),
-            Some(&state),
-            48_000,
+            &state,
+            samples,
         )?;
     }
     child.payload = Payload::Bytes(state);
@@ -384,11 +390,11 @@ fn install_chain(
     Ok(())
 }
 
-fn register_samples(candidate: &mut Candidate<'_>, samples: &[PreparedAudio]) {
+fn register_samples(candidate: &mut Candidate<'_>, samples: &[MosaicSample]) {
     for asset in samples {
-        let path = asset.path().to_str().expect("installed sample path");
+        let path = asset.reference().expect("installed sample path");
         candidate.sample_prune_candidates.insert(path.into());
-        candidate.prepared_samples.push(asset.clone());
+        candidate.prepared_samples.extend(asset.resident().cloned());
     }
 }
 
@@ -410,7 +416,7 @@ fn rack(document: &ndms_project::ProjectDocument, instrument: &Value) -> Option<
 fn attach(
     instrument: &mut Value,
     document: &mut ndms_project::ProjectDocument,
-    samples: &[PreparedAudio],
+    samples: &[MosaicSample],
 ) -> Result<usize, SessionError> {
     let table = &mut instrument["mosaicSamples"];
     if table.is_null() {
@@ -424,13 +430,9 @@ fn attach(
         return Err(SessionError::InvalidEdit("Mosaic sample table is full"));
     }
     for asset in samples {
-        let path = asset
-            .path()
-            .to_str()
-            .ok_or(SessionError::InvalidEdit("Invalid Mosaic sample reference"))?;
-        references.push(json!({"sample": path}));
-        *document = document.with_prepared_audio_asset(asset.clone())?;
+        references.push(json!({"sample": asset.reference()?}));
     }
+    *document = grant_samples(document, samples)?;
     Ok(offset)
 }
 

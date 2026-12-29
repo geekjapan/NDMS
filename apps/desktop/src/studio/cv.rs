@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use eframe::egui::Ui;
-use ndms_effects::{ParameterInfo, builtin_id, builtin_parameters};
+use ndms_effects::{builtin_id, builtin_parameters};
 use ndms_session::{
-    Command, CvDevice, CvLinkIdentity, CvOwner, CvParameter, ProjectSession, Stamp, TrackId,
+    Command, CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, DeviceId,
+    ProjectSession, Stamp, TrackId,
 };
 use serde_json::Value;
 
@@ -16,9 +17,32 @@ use crate::theme::{self, PANEL, WARNING};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
+/// One control of a running instrument plug-in that a CV cable can drive.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CvPort {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    /// The control's value from 0 to 1, where a cable starts.
+    pub(crate) value: f64,
+}
+
+/// The project does not store a plug-in's controls, so they come from the running instance.
+pub(crate) type CvPorts = HashMap<DeviceId, Arc<[CvPort]>>;
+
+pub(super) fn port(ports: &CvPorts, target: CvParameter) -> Option<&CvPort> {
+    let CvDevice::Track { id } = target.device else {
+        return None;
+    };
+    ports
+        .get(&id)?
+        .iter()
+        .find(|port| port.index == target.parameter)
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
+    ports: &CvPorts,
     selected: Option<TrackId>,
     input: &mut StudioInput,
 ) {
@@ -31,11 +55,11 @@ pub(super) fn show(
         ui.label(theme::strong("CV sends", 13.0));
         let mut displayed = false;
         if let Some((track, node)) = selected {
-            displayed |= show_links(ui, session, CvOwner::Track { track }, node, input);
+            displayed |= show_links(ui, session, ports, CvOwner::Track { track }, node, input);
         }
         if !array(&master["cvLinks"]).is_empty() {
             ui.label(theme::secondary("Master CV sends"));
-            displayed |= show_links(ui, session, CvOwner::Master, master, input);
+            displayed |= show_links(ui, session, ports, CvOwner::Master, master, input);
         }
         if !displayed {
             ui.label(theme::secondary("No CV sends on this track."));
@@ -46,6 +70,7 @@ pub(super) fn show(
 fn show_links(
     ui: &mut Ui,
     session: &ProjectSession,
+    ports: &CvPorts,
     owner: CvOwner,
     node: &Value,
     input: &mut StudioInput,
@@ -53,17 +78,17 @@ fn show_links(
     let links = array(&node["cvLinks"]);
     let resolved = resolve(ui, session, owner, links.len());
     for (index, link) in links.iter().enumerate() {
-        let resolved = resolved.get(index).copied().flatten();
+        let resolved = resolved.get(index).and_then(Option::as_ref);
         ui.push_id((owner == CvOwner::Master, index), |ui| {
             let (target, track_name) = target_track(session, node, owner, link);
             let source = resolved
-                .and_then(|link| child_name(link.expected.source()?, link.source?.name))
+                .and_then(|link| child_name(link.expected.source()?, &link.source.as_ref()?.name))
                 .map_or_else(
                     || source_name(node, link),
                     |(device, parameter)| format!("{device} {parameter}"),
                 );
             let destination = resolved
-                .and_then(|link| child_name(link.expected.target(), link.target.name))
+                .and_then(|link| child_name(link.expected.target(), &link.target.name))
                 .unwrap_or_else(|| target_name(target, link));
             let name = format!(
                 "{source} → {track_name} / {} · {}",
@@ -78,16 +103,18 @@ fn show_links(
                     _ => "Unknown mode",
                 }));
             });
-            if let Some(Resolved {
+            if let Some(&Resolved {
                 expected,
-                target: parameter,
+                target: ref parameter,
                 ..
             }) = resolved
             {
+                let port = port(ports, expected.target());
+                let label = port.map_or(&*parameter.name, |port| &port.name);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::secondary(format!(
                         "Depth ×  ·  {} {:.2}…{:.2}",
-                        parameter.name, parameter.minimum, parameter.maximum,
+                        label, parameter.minimum, parameter.maximum,
                     )));
                     if let Some(depth) = number(
                         ui,
@@ -95,10 +122,7 @@ fn show_links(
                         -1.0..=1.0,
                         0.01,
                         2,
-                        &format!(
-                            "CV depth from {source} to {} {}",
-                            destination.0, parameter.name
-                        ),
+                        &format!("CV depth from {source} to {} {label}", destination.0),
                     ) {
                         input.commands.push(Command::SetCvDepth {
                             owner,
@@ -116,11 +140,10 @@ fn show_links(
     !links.is_empty()
 }
 
-#[derive(Clone, Copy)]
 struct Resolved {
     expected: CvLinkIdentity,
-    source: Option<ParameterInfo>,
-    target: ParameterInfo,
+    source: Option<CvParameterInfo>,
+    target: CvParameterInfo,
 }
 
 /// The channel's cables, read again only after an edit: a cable into a rack reads the rack.

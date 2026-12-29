@@ -5,7 +5,6 @@ use std::{borrow::Cow, fs::File, io::Read};
 use ndms_project::ProjectDocument;
 
 mod audio;
-mod cv;
 mod grain;
 pub mod grouping;
 mod hosted;
