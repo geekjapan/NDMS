@@ -56,6 +56,7 @@ impl ScriptControllerRun {
 #[derive(Default)]
 pub(crate) struct Grants {
     pub(super) share: bool,
+    port_names: bool,
     performance: inputs::Inputs,
     pub(super) scripts: bool,
     input: Option<ControllerInputScope>,
@@ -86,8 +87,13 @@ impl Grants {
             );
         }
         if self.share {
+            ui.checkbox(
+                &mut self.port_names,
+                "Share the names of all MIDI controller ports, including ports connected later",
+            );
             self.performance.show(ui, prefs);
         } else {
+            self.port_names = false;
             self.performance = inputs::Inputs::default();
         }
         if self.share && scripting {
@@ -267,6 +273,7 @@ impl Grants {
             .as_ref()
             .zip(input.as_ref())
             .is_some_and(|(was, now)| was.uid == now.uid && was.connection == now.connection);
+        self.port_names &= self.share;
         let approved = self.share && (!self.sharing || same_connection);
         if !self.share || (!approved && (self.input.is_some() || input.is_some())) {
             self.scripts = false;
@@ -506,6 +513,15 @@ impl Desktop {
                     grants.change,
                 )
                 .map(|mut response| {
+                    if grants.port_names {
+                        self.midi_monitor.name_ports(
+                            action,
+                            &workspace.session,
+                            grants.physical_uid(),
+                            self.settings.current.midi_devices(),
+                            &mut response,
+                        );
+                    }
                     grants
                         .performance
                         .append(action, &mut response, &self.mcp.host.midi);
