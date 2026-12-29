@@ -8,7 +8,7 @@ use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui}
 
 use super::{Panel, compact::Controls, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, color as themed};
+use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, color as themed, role};
 
 const BITS: usize = 0;
 const RATE: usize = 1;
@@ -309,9 +309,11 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     if let Some((header, bands)) = spectrum_scope(panel.scope) {
         draw_bands(&p, rect, bands, f64::from(header[20]));
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(INK, "Signal");
-            ui.label("Added").on_hover_text("Dim amber shows added content below Nyquist.");
-            ui.colored_label(AMBER, "Images")
+            // CrushViews.cs:272-273
+            ui.colored_label(role("VizInk"), "Signal");
+            ui.colored_label(role("TextTertiary").gamma_multiply_u8(0x66), "Added")
+                .on_hover_text("Dim grey shows added content below Nyquist.");
+            ui.colored_label(role("TextTertiary"), "Images")
                 .on_hover_text("Added content above the reduced Nyquist. Outlines show energy removed by the effect.");
         });
     } else {
@@ -349,6 +351,9 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 84.0).clamp(0.0, 1.0));
     let width = rect.width() / BANDS as f32;
     let (input, output) = bands.split_at(BANDS);
+    // CrushViews.cs:241-251
+    let signal = role("VizInk").gamma_multiply(0.7);
+    let images = role("TextTertiary");
     for (i, (&input, &output)) in input.iter().zip(output).enumerate() {
         let shared = y(input.min(output));
         let left = rect.left() + i as f32 * width;
@@ -356,18 +361,14 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
         let band =
             |top, bottom| Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
         if shared < rect.bottom() {
-            p.rect_filled(
-                band(shared, rect.bottom()),
-                0,
-                themed(INK).gamma_multiply(0.7),
-            );
+            p.rect_filled(band(shared, rect.bottom()), 0, signal);
         }
         if output > input + 1.0 && y(output) < shared {
             let hz = frequency((i as f64 + 0.5) / BANDS as f64);
             let color = if hz > nyquist {
-                themed(AMBER)
+                images
             } else {
-                themed(AMBER).gamma_multiply(0.46)
+                images.gamma_multiply_u8(0x66)
             };
             p.rect_filled(band(y(output), shared), 0, color);
         }
@@ -779,13 +780,12 @@ mod tests {
             editor::text_position(&observed.shapes, label);
         }
         editor::text_position(&observed.shapes, &format!("THD+N {:.1}%", scope[11] * 100.));
+        // CrushViews.cs:242
         assert!(observed.shapes.iter().any(|clipped| {
-            matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == AMBER && rect.rect.height() > 2.0)
+            matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == role("TextTertiary") && rect.rect.height() > 2.0)
         }));
-        assert!(
-            !empty.shapes.iter().any(|clipped| {
-                matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == AMBER)
-            })
-        );
+        assert!(!empty.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == role("TextTertiary"))
+        }));
     }
 }
