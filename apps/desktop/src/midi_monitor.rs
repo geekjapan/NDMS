@@ -273,7 +273,13 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn refresh_controller_profile(&mut self, inputs: &[ndms_io::MidiPortInfo]) {
+        let verified = self.controller.verified_profile_port.is_some();
         self.controller.verify_profile_port(inputs);
+        if verified && self.controller.verified_profile_port.is_none() {
+            self.controller.connection_revision += 1;
+            self.sync_script_learn(None);
+            self.revoke_remote_learn();
+        }
         self.controller.rematch_profile(&self.profiles);
     }
 

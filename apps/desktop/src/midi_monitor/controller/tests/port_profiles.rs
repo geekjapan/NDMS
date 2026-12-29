@@ -107,8 +107,14 @@ fn f2272_ambiguous_missing_or_renamed_input_is_unavailable_to_mcp_and_scripts() 
     monitor.controller.queue_timed_for_test(&session, [], true);
     monitor.refresh_controller_profile(std::slice::from_ref(&port));
     let uid = monitor.mcp_input(&session).unwrap();
+    let approved = monitor.controller_input_scope(&session).unwrap();
+    monitor
+        .mcp(&ControllerAction::ArmLearn(true), &session, Some(&uid))
+        .unwrap();
+    assert!(monitor.controller.learn_armed.is_some());
     for inventory in [vec![port.clone(), other], vec![], vec![renamed]] {
         monitor.refresh_controller_profile(&inventory);
+        assert!(monitor.controller.learn_armed.is_none());
         assert!(monitor.script_controller_snapshot(&session).is_none());
         assert_eq!(
             monitor
@@ -130,6 +136,7 @@ fn f2272_ambiguous_missing_or_renamed_input_is_unavailable_to_mcp_and_scripts() 
         );
     }
     monitor.refresh_controller_profile(&[port]);
+    assert!(monitor.controller_input_scope(&session).unwrap() != approved);
     let row = &monitor
         .mcp(&ControllerAction::Controllers, &session, Some(&uid))
         .unwrap()[0];
