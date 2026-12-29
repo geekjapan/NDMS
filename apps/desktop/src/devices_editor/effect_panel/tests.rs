@@ -105,6 +105,34 @@ pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
+pub(super) fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+        .collect()
+}
+
+pub(super) fn click(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    modifiers: egui::Modifiers,
+) -> Vec<Event> {
+    let mut events = vec![Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }));
+    events
+}
+
 pub(super) fn drag(
     ctx: &Context,
     session: &ProjectSession,

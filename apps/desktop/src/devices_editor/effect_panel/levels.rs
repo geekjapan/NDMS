@@ -8,6 +8,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, St
 use ndms_session::Stamp;
 
 use super::{Panel, tabs};
+use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
+use crate::mixer::parse_parameter_quantity;
 use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SUBTLE};
 
 const HEIGHT: f32 = 132.0;
@@ -452,6 +454,132 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
     } else {
         level_meters(ui, panel, if read { scope } else { &[] }, target);
     }
+    correction(ui, panel, if read { scope } else { &[] }, bypassed);
+}
+
+fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool) {
+    let manual = panel.value(2) < 0.5;
+    let max = panel.value(6) * 24.0;
+    let normalize = |db: f64| 0.5 + (db.clamp(-max, max) * 10.0).round_ties_even() / 480.0;
+    let level = scope.get(12).copied().map(f64::from);
+    let gain = (panel.value(9) - 0.5) * 48.0;
+    let mut db = if bypassed {
+        0.0
+    } else if manual {
+        gain.clamp(-max, max)
+    } else {
+        level.map_or(0.0, |level| level - f64::from(scope[13]))
+    };
+    let width = ui.available_width();
+    ui.horizontal_top(|ui| {
+        let fader = ui
+            .allocate_ui_with_layout(
+                egui::vec2(18.0, 88.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let hint = "Manual · Drag ↕ · Option-click to type · Double-click to reset";
+                    panel.plot(ui, 88.0, hint)
+                },
+            )
+            .inner;
+        let Some(plot) = fader else {
+            return;
+        };
+        let editable = manual && !bypassed;
+        if editable
+            && !graph_entry::option_clicked(ui, &plot.response)
+            && let Some(g) = plot.gesture
+            && (g.reset || g.at.y != g.start.y)
+        {
+            let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+            let delta = f64::from(g.start.y - g.at.y) / 140.0 * 2.0 * max;
+            db = (panel.edit(g, 9, normalize(gain + delta * if fine { 0.1 } else { 1.0 })) - 0.5)
+                * 48.0;
+        }
+        let bar = plot.rect.shrink(3.0);
+        let zero = bar.center().y;
+        let y = zero - (db / max.max(0.01)).clamp(-1.0, 1.0) as f32 * bar.height() / 2.0;
+        let ink = if bypassed {
+            GRID
+        } else if manual {
+            INK
+        } else {
+            SUBTLE
+        };
+        let painter = ui.painter_at(plot.rect);
+        painter.rect_filled(
+            Rect::from_x_y_ranges(bar.x_range(), zero.min(y)..=zero.max(y)),
+            1,
+            ink,
+        );
+        painter.hline(
+            bar.x_range(),
+            zero,
+            Stroke::new(1.0, if bypassed { SUBTLE } else { AMBER }),
+        );
+        if editable {
+            painter.hline(plot.rect.x_range(), y, Stroke::new(2.0, ink));
+            plot.response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        }
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(manual, "Manual").clicked() && !manual {
+                    if let Some(level) = level {
+                        panel.set(9, normalize(level));
+                    }
+                    panel.set(2, 0.0);
+                }
+                if ui.selectable_label(!manual, "Auto").clicked() && manual {
+                    panel.set(2, 1.0);
+                }
+            });
+            if bypassed {
+                ui.weak("Correction off");
+            } else if manual {
+                ui.label(format!("Gain {db:+.1} dB"));
+            } else if level.is_some() {
+                ui.weak(format!("Applied {db:+.1} dB"));
+            } else {
+                ui.weak("Applied —");
+            }
+            ui.weak(format!("Max ±{max:.1} dB"));
+        });
+        if editable {
+            let stamp = panel.stamp;
+            let bounds = Rect::from_min_size(plot.rect.min, egui::vec2(width, plot.rect.height()));
+            let field = Field {
+                label: "Gain",
+                center: bounds.center(),
+                initial: format!("{gain:+.1} dB"),
+            };
+            let changed = graph_entry::show(
+                ui,
+                &plot.response,
+                stamp,
+                bounds,
+                &[field],
+                Some(0),
+                |_, edit| {
+                    let value = match edit {
+                        Edit::Reset => Some(f64::from(panel.info[9].default)),
+                        Edit::Type(text) => {
+                            parse_parameter_quantity(text, "db").map(|v| 0.5 + v / 48.0)
+                        }
+                    };
+                    let before = panel.commands.len();
+                    if let Some(value) = value {
+                        panel.set(9, value);
+                    }
+                    panel.commands.len() != before
+                },
+            );
+            if let Some(owner) = changed {
+                plot.carry_new_press(ui, stamp, owner);
+            }
+        }
+    });
 }
 
 fn level_loudness(
