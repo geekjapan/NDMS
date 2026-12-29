@@ -1040,8 +1040,8 @@ impl Renderer {
             let jump = start_beat - old_beat;
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
-                    source.chain.time_jump(jump);
-                    source.instrument.midi_time_jump(jump);
+                    source.chain.time_jump(jump, start);
+                    source.instrument.time_jump(jump, start_beat);
                 }
             }
         } else {

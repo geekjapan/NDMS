@@ -326,6 +326,9 @@ pub(crate) trait VoiceEngine: Send {
     fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
         self.set_samples_per_beat(samples_per_beat);
     }
+    /// The song loops back to `beat`. An engine that does nothing here takes the next
+    /// `set_transport` as any other jump.
+    fn loop_to(&mut self, _beat: f64) {}
 }
 
 pub const SAMPLE_PLAYHEADS: usize = 8;
@@ -823,6 +826,13 @@ impl Instrument {
     pub fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
         if let Some(device) = &mut self.device {
             device.set_transport(beat, samples_per_beat, playing);
+        }
+    }
+
+    /// The song loops back to `beat`: the next transport is there, and it is not a seek.
+    pub fn loop_to(&mut self, beat: f64) {
+        if let Some(device) = &mut self.device {
+            device.loop_to(beat);
         }
     }
 

@@ -429,6 +429,69 @@ fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTe
     )
 }
 
+/// A Custom MIDI effect counts its own samples (Nota CustomMidiEffectDsp.cpp 484), so what it
+/// queued before the seam plays after it, at the distance the script asked for.
+#[test]
+fn f0142_custom_midi_keeps_its_queue_and_held_notes_across_the_loop_seam() {
+    const SEAM: usize = 48_000;
+    let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
+    let script = ndms_custom::compiler::compile(MIDI_WITH_ECHO).unwrap();
+    let render = |script: &[u8], notes: Value, block: usize| {
+        let mut programs = CustomPrograms::default();
+        grant(&mut programs, 1, &voice);
+        let (_, telemetry) = grant(&mut programs, 2, script);
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120, "loopOn": true, "loopStart": 1, "loopEnd": 2},
+                "tracks": [{
+                    "type": 1, "volume": 1, "pan": 0,
+                    "instrument": reference("kind", 20, 1, &voice),
+                    "midiEffects": [reference("kind", 7, 2, script)],
+                    "midiClips": [{"lengthBeats": 4, "notes": notes}]
+                }]
+            }))
+            .unwrap();
+        let mut graph = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+        let mut tap = vec![[0.0; 2]; SEAM + 24_000];
+        for tap in tap.chunks_mut(block) {
+            graph
+                .process_track_tap(&mut vec![[0.0; 2]; tap.len()], 0, tap)
+                .unwrap();
+        }
+        assert_eq!(telemetry.fault().0, 0);
+        tap
+    };
+
+    // The note plays 120 frames from 240 frames before the seam. Its echo is 515 frames later.
+    let short = json!([{"pitch": 60, "start": 1.99, "length": 0.005, "velocity": 1}]);
+    // Held over the seam, it ends there: the loop starts again before this note does.
+    let held = json!([{"pitch": 60, "start": 1.99, "length": 0.5, "velocity": 1}]);
+    for block in [512, 127] {
+        let tap = render(&script, short.clone(), block);
+        let at = SEAM - 240;
+        assert_eq!(tap[at - 1], [0.0; 2]);
+        assert_eq!(tap[at..at + 120], [gated_pitch(67); 120]);
+        assert_eq!(tap[at + 120..at + 515], [[0.0; 2]; 395]);
+        assert_eq!(tap[at + 515..at + 635], [gated_pitch(72); 120]);
+        assert!(
+            tap[at + 635..at + 24_000]
+                .iter()
+                .all(|&out| out == [0.0; 2])
+        );
+
+        let tap = render(&script, held.clone(), block);
+        assert_eq!(tap[at..SEAM], [gated_pitch(67); 240]);
+        assert_eq!(tap[SEAM..at + 515], [[0.0; 2]; 275]);
+        assert_eq!(tap[at + 515..at + 755], [gated_pitch(72); 240]);
+        assert!(
+            tap[at + 755..at + 24_000]
+                .iter()
+                .all(|&out| out == [0.0; 2])
+        );
+    }
+}
+
 fn live_note(graph: &mut Renderer, on: bool, id: u64, pitch: u8) {
     use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
     let kind = if on {

@@ -294,12 +294,6 @@ pub(super) fn renderer(
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
-            if loop_window.is_some() && !chain.supports_midi_loop() {
-                return Err(unsupported(
-                    "Transport",
-                    "arrangement looping with custom MIDI effects",
-                ));
-            }
             staged_midi |= chain.uses_intermediate();
             let dynamic_clock = tempo.has_tempo_lane()
                 && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());

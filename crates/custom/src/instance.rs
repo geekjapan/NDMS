@@ -966,6 +966,13 @@ impl Instance {
         result
     }
 
+    /// Keep queued and sounding notes when the song loops back to `start`.
+    pub fn continue_midi_at(&mut self, start: u64) {
+        if let Some(midi) = &mut self.midi {
+            midi.continue_at(start);
+        }
+    }
+
     pub fn stop_midi(&mut self, emit: impl FnMut(MidiEvent)) -> Result<(), Error> {
         self.midi.as_mut().ok_or(Error::WrongKind)?.release(emit);
         Ok(())

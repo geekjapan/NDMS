@@ -284,9 +284,12 @@ impl TrackInstrument {
         }
     }
 
-    pub(crate) fn midi_time_jump(&mut self, beats: f64) {
-        if let Self::Rack(rack, _) = self {
-            rack.midi_time_jump(beats);
+    /// The song loops `beats` away, to `beat`.
+    pub(crate) fn time_jump(&mut self, beats: f64, beat: f64) {
+        match self {
+            Self::Rack(rack, _) => rack.time_jump(beats, beat),
+            Self::Leaf(leaf) => leaf.loop_to(beat),
+            _ => {}
         }
     }
 
@@ -875,12 +878,6 @@ impl TrackMidi {
         self.stages.is_empty()
     }
 
-    pub(crate) fn supports_midi_loop(&self) -> bool {
-        self.stages
-            .iter()
-            .all(|stage| !matches!(stage, MidiStage::Custom(..)))
-    }
-
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         for stage in &mut self.stages {
             match stage {
@@ -891,12 +888,13 @@ impl TrackMidi {
         }
     }
 
-    pub(crate) fn time_jump(&mut self, beats: f64) {
+    /// The song looped `beats` away, to `start`, with nothing cut off.
+    pub(crate) fn time_jump(&mut self, beats: f64, start: u64) {
         for stage in &mut self.stages {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.time_jump(beats),
                 MidiStage::Rack(_, rack) => rack.time_jump(beats),
-                MidiStage::Custom(..) => {}
+                MidiStage::Custom(_, custom) => custom.continue_midi_at(start),
             }
         }
     }

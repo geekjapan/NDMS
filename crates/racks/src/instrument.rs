@@ -813,10 +813,16 @@ impl InstrumentRack {
         }
     }
 
-    pub fn midi_time_jump(&mut self, beats: f64) {
+    /// The song loops `beats` away, to `beat`.
+    pub fn time_jump(&mut self, beats: f64, beat: f64) {
         for branch in &mut self.branches {
             if let Some(midi) = &mut branch.midi {
                 midi.time_jump(beats);
+            }
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.loop_to(beat),
+                Some(Source::Drum(nested)) => nested.time_jump(beats, beat),
+                _ => {}
             }
         }
     }

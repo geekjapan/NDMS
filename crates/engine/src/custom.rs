@@ -827,6 +827,12 @@ impl CustomDevice {
         result.map_err(Into::into)
     }
 
+    pub(crate) fn continue_midi_at(&mut self, start: u64) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.continue_midi_at(start);
+        }
+    }
+
     fn render_with_fade(
         &mut self,
         frames: &mut [[f32; 2]],
