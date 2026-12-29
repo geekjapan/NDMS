@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_racks::{Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -345,9 +346,12 @@ pub(crate) fn read_fx(
     voice: u8,
 ) -> Result<Vec<RhythmFx>, SessionError> {
     check_instrument(instrument)?;
+    decode_fx(&read_bytes(document, instrument)?, voice)
+}
+
+fn decode_fx(bytes: &[u8], voice: u8) -> Result<Vec<RhythmFx>, SessionError> {
     let voice = checked(voice, VOICES)?;
-    let bytes = read_bytes(document, instrument)?;
-    let layout = Layout::parse(&bytes)?;
+    let layout = Layout::parse(bytes)?;
     Ok(Tail::read(&bytes[layout.sources + layout.source_len..])?.voice(voice))
 }
 
@@ -364,13 +368,47 @@ impl crate::ProjectSession {
             .ok_or(SessionError::UnknownTrack(track))?;
         let instrument = crate::rhythm_instrument(self.document(), index)?;
         check_instrument(instrument)?;
-        let bytes = read_bytes(self.document(), instrument)?;
-        let layout = Layout::parse(&bytes)?;
-        let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
-        Ok(RhythmMacroEditor {
-            macros: tail.macros(&params(&bytes, layout))?,
-            effects: tail.macro_effects(),
-        })
+        macro_editor(&read_bytes(self.document(), instrument)?)
+    }
+}
+
+fn macro_editor(bytes: &[u8]) -> Result<RhythmMacroEditor, SessionError> {
+    let layout = Layout::parse(bytes)?;
+    let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
+    Ok(RhythmMacroEditor {
+        macros: tail.macros(&params(bytes, layout))?,
+        effects: tail.macro_effects(),
+    })
+}
+
+/// The Rhythm of a rack chain. The rack keeps its state, and its voices have no sample files.
+pub struct RackRhythm(Vec<u8>);
+
+impl RackRhythm {
+    pub fn read(instrument: &ndms_racks::Child) -> Result<Self, SessionError> {
+        if instrument.kind != 12 || !instrument.plugin_id.is_empty() {
+            return Err(SessionError::InvalidEdit(
+                "expected a native Rhythm instrument",
+            ));
+        }
+        let state = instrument.payload.bytes().ok_or_else(invalid_state)?;
+        Ok(Self(if state.is_empty() {
+            initial_bytes()
+        } else {
+            state.to_vec()
+        }))
+    }
+
+    pub fn state(&self) -> Result<RhythmState, SessionError> {
+        decode_state(&self.0, [None; VOICES])
+    }
+
+    pub fn voice_fx(&self, voice: u8) -> Result<Vec<RhythmFx>, SessionError> {
+        decode_fx(&self.0, voice)
+    }
+
+    pub fn macro_editor(&self) -> Result<RhythmMacroEditor, SessionError> {
+        macro_editor(&self.0)
     }
 }
 
@@ -389,19 +427,27 @@ pub(crate) fn read(
     instrument: &Value,
 ) -> Result<RhythmState, SessionError> {
     check_instrument(instrument)?;
-    let bytes = read_bytes(document, instrument)?;
-    let layout = Layout::parse(&bytes)?;
-    let parameters = params(&bytes, layout);
-    let samples = voice_samples(instrument)?;
+    decode_state(
+        &read_bytes(document, instrument)?,
+        voice_samples(instrument)?,
+    )
+}
+
+fn decode_state(
+    bytes: &[u8],
+    samples: [Option<VoiceSample<'_>>; VOICES],
+) -> Result<RhythmState, SessionError> {
+    let layout = Layout::parse(bytes)?;
+    let parameters = params(bytes, layout);
     let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
     Ok(RhythmState {
         factory_kit_id: tail.kit_id().map(str::to_owned),
         current_bank: bank(parameters[BANK_PARAM]) as u8,
         selected_voice: bytes[layout.selection + 1].min(7),
         parameters,
-        banks: read_banks(&bytes, layout),
+        banks: read_banks(bytes, layout),
         sample_sources: std::array::from_fn(|voice| {
-            source_at(&bytes, layout, voice, samples[voice])
+            source_at(bytes, layout, voice, samples[voice])
         }),
     })
 }
@@ -574,12 +620,98 @@ pub(super) fn apply(
     check_instrument(instrument)?;
     let original = read_bytes(&edit.document, instrument)?;
     let mut next = original.clone();
-    let layout = Layout::parse(&next)?;
-    let values = params(&next, layout);
-    let current = bank(values[BANK_PARAM]);
     let mut source_row = None;
-    let mut ids_edit = None;
-    let mut devices = None;
+    if let RhythmEdit::SetVoiceSource { voice, sample } = request {
+        let voice = checked(*voice, VOICES)?;
+        let recorded = voice_samples(instrument)?[voice];
+        if source_at(&next, Layout::parse(&next)?, voice, recorded) == *sample {
+            return Ok(());
+        }
+        if *sample {
+            let reference = recorded
+                .ok_or(SessionError::InvalidEdit("Rhythm voice has no sample"))?
+                .reference;
+            if edit
+                .document
+                .resident_sample(std::path::Path::new(reference))
+                .is_none()
+            {
+                edit.document.resolve_sample(reference)?;
+            }
+        }
+        source_row = recorded.map(|recorded| (recorded.row, *sample));
+    }
+    let change = change_state(&mut next, request)?;
+    if let Some(change) = change.ids {
+        update_fx_ids(&mut edit.manifest, track, change)?;
+    }
+    if let Some((before, removed, after)) = change.devices
+        && let Some(rhythm) = edit.ids.0[track].instrument
+    {
+        children::follow_voices(edit, rhythm, &before, removed, &after);
+    }
+    if next != original {
+        let reference = edit.stage_tracked_state(&next)?;
+        edit.manifest["tracks"][track]["instrument"]["state"] = json!(reference);
+    }
+    if let Some((row, sample)) = source_row {
+        object(
+            &mut edit.manifest["tracks"][track]["instrument"]["voiceSamples"][row],
+            "voiceSamples",
+        )?
+        .insert("synth".into(), json!(!sample));
+    }
+    Ok(())
+}
+
+/// Edit the Rhythm of a rack chain. Returns the parameters that changed with the state.
+pub(crate) fn apply_rack(
+    rack: &mut RackState,
+    chain: usize,
+    request: &RhythmEdit,
+) -> Result<Option<Vec<(usize, f32)>>, SessionError> {
+    let child = rack
+        .chains
+        .get_mut(chain)
+        .map(|chain| &mut chain.instrument)
+        .filter(|_| matches!(rack.kind, RackKind::Instrument | RackKind::Drum))
+        .ok_or(SessionError::InvalidEdit("chain needs a native Rhythm"))?;
+    let original = RackRhythm::read(child)?.0;
+    if let RhythmEdit::SetVoiceSource { sample: true, .. } = request {
+        return Err(SessionError::InvalidEdit("Rhythm voice has no sample"));
+    }
+    let mut next = original.clone();
+    change_state(&mut next, request)?;
+    if next == original {
+        return Ok(None);
+    }
+    let before = params(&original, Layout::parse(&original)?);
+    let after = params(&next, Layout::parse(&next)?);
+    let changed = after.into_iter().enumerate();
+    let changed = changed.filter(|(index, value)| before[*index] != *value);
+    child.payload = Payload::Bytes(next);
+    Ok(Some(changed.collect()))
+}
+
+/// The effects of every voice before and after an edit, and the one that it removes.
+type VoiceDevices = (
+    Vec<children::Shape>,
+    Option<(usize, usize)>,
+    Vec<children::Shape>,
+);
+
+/// What a new state asks of the project around it.
+#[derive(Default)]
+struct Change {
+    ids: Option<FxIdentityEdit>,
+    devices: Option<VoiceDevices>,
+}
+
+fn change_state(next: &mut Vec<u8>, request: &RhythmEdit) -> Result<Change, SessionError> {
+    let layout = Layout::parse(next)?;
+    let values = params(next, layout);
+    let current = bank(values[BANK_PARAM]);
+    let mut change = Change::default();
     match request {
         RhythmEdit::SelectBank { bank } => {
             let selection = checked(*bank, BANKS)?;
@@ -589,7 +721,7 @@ pub(super) fn apply(
                 }
             } else {
                 set_params(
-                    &mut next,
+                    next,
                     layout,
                     &values,
                     &[(BANK_PARAM, f32::from(*bank) / 3.)],
@@ -634,26 +766,10 @@ pub(super) fn apply(
             }
         }
         RhythmEdit::SetParameters { values: requested } => {
-            set_params(&mut next, layout, &values, requested)?
+            set_params(next, layout, &values, requested)?
         }
         RhythmEdit::SetVoiceSource { voice, sample } => {
             let voice = checked(*voice, VOICES)?;
-            let recorded = voice_samples(instrument)?[voice];
-            if source_at(&next, layout, voice, recorded) == *sample {
-                return Ok(());
-            }
-            if *sample {
-                let reference = recorded
-                    .ok_or(SessionError::InvalidEdit("Rhythm voice has no sample"))?
-                    .reference;
-                if edit
-                    .document
-                    .resident_sample(std::path::Path::new(reference))
-                    .is_none()
-                {
-                    edit.document.resolve_sample(reference)?;
-                }
-            }
             if voice >= layout.source_len {
                 next.splice(
                     layout.sources + layout.source_len..layout.sources + layout.source_len,
@@ -661,22 +777,21 @@ pub(super) fn apply(
                 );
             }
             next[layout.sources + voice] = u8::from(*sample);
-            source_row = recorded.map(|recorded| (recorded.row, *sample));
         }
         RhythmEdit::AddVoiceFx { voice, kind } => {
             let voice = checked(*voice, VOICES)?;
-            edit_tail(&mut next, layout, |tail| {
-                ids_edit = Some(FxIdentityEdit::Append(voice, tail.slot_count(voice)));
+            edit_tail(next, layout, |tail| {
+                change.ids = Some(FxIdentityEdit::Append(voice, tail.slot_count(voice)));
                 let before = voice_shapes(tail);
                 tail.add(voice, *kind)?;
-                devices = Some((before, None, voice_shapes(tail)));
+                change.devices = Some((before, None, voice_shapes(tail)));
                 Ok(())
             })?;
         }
         RhythmEdit::RemoveVoiceFx { voice, index } => {
             let voice = checked(*voice, VOICES)?;
-            edit_tail(&mut next, layout, |tail| {
-                ids_edit = Some(FxIdentityEdit::Remove(
+            edit_tail(next, layout, |tail| {
+                change.ids = Some(FxIdentityEdit::Remove(
                     voice,
                     usize::from(*index),
                     tail.slot_count(voice),
@@ -684,7 +799,7 @@ pub(super) fn apply(
                 let before = voice_shapes(tail);
                 tail.remove(voice, usize::from(*index))?;
                 let removed = Some((voice, usize::from(*index)));
-                devices = Some((before, removed, voice_shapes(tail)));
+                change.devices = Some((before, removed, voice_shapes(tail)));
                 Ok(())
             })?;
         }
@@ -694,7 +809,7 @@ pub(super) fn apply(
             values,
             bypassed,
         } => {
-            edit_tail(&mut next, layout, |tail| {
+            edit_tail(next, layout, |tail| {
                 tail.set(
                     checked(*voice, VOICES)?,
                     usize::from(*index),
@@ -712,7 +827,7 @@ pub(super) fn apply(
                     "Rhythm macro value must be between zero and one",
                 ));
             }
-            edit_macro(&mut next, layout, &values, |tail, parameters| {
+            edit_macro(next, layout, &values, |tail, parameters| {
                 if let Some(name) = name {
                     tail.rename_macro(index, name)?;
                 }
@@ -730,7 +845,7 @@ pub(super) fn apply(
             maximum,
         } => {
             let index = checked(*index, VOICES)?;
-            edit_macro(&mut next, layout, &values, |tail, parameters| {
+            edit_macro(next, layout, &values, |tail, parameters| {
                 tail.map_macro(index, *target, *minimum, *maximum)?;
                 tail.apply_macro(index, values[MACRO_START + index], parameters)
             })?;
@@ -740,42 +855,23 @@ pub(super) fn apply(
             minimum,
             maximum,
         } => {
-            edit_macro(&mut next, layout, &values, |tail, parameters| {
+            edit_macro(next, layout, &values, |tail, parameters| {
                 let index = tail.set_macro_range(*mapping, *minimum, *maximum)?;
                 tail.apply_macro(index, values[MACRO_START + index], parameters)
             })?;
         }
         RhythmEdit::UnmapMacro { mapping } => {
-            edit_tail(&mut next, layout, |tail| tail.unmap_macro(*mapping))?;
+            edit_tail(next, layout, |tail| tail.unmap_macro(*mapping))?;
         }
         RhythmEdit::ClearMacroMappings { index } => {
             let index = checked(*index, VOICES)?;
-            edit_tail(&mut next, layout, |tail| {
+            edit_tail(next, layout, |tail| {
                 tail.clear_mappings(index);
                 Ok(())
             })?;
         }
     }
-    if let Some(change) = ids_edit {
-        update_fx_ids(&mut edit.manifest, track, change)?;
-    }
-    if let Some((before, removed, after)) = devices
-        && let Some(rhythm) = edit.ids.0[track].instrument
-    {
-        children::follow_voices(edit, rhythm, &before, removed, &after);
-    }
-    if next != original {
-        let reference = edit.stage_tracked_state(&next)?;
-        edit.manifest["tracks"][track]["instrument"]["state"] = json!(reference);
-    }
-    if let Some((row, sample)) = source_row {
-        object(
-            &mut edit.manifest["tracks"][track]["instrument"]["voiceSamples"][row],
-            "voiceSamples",
-        )?
-        .insert("synth".into(), json!(!sample));
-    }
-    Ok(())
+    Ok(change)
 }
 
 fn voice_shapes(tail: &Tail<'_>) -> Vec<children::Shape> {

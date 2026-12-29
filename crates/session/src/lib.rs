@@ -103,7 +103,7 @@ pub use command::{
 };
 pub use curves::RackCustomParameter;
 pub use device::rhythm::{
-    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
+    RackRhythm, RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
     ScriptRhythmPattern, can_audition_rhythm,
 };

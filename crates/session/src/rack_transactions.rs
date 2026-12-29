@@ -238,6 +238,12 @@ pub enum RackEdit {
         chain: usize,
         edit: crate::MosaicEdit,
     },
+    /// The pattern and the voices of a Rhythm in a chain, as its card in a track edits them.
+    #[serde(skip)]
+    EditRhythm {
+        chain: usize,
+        edit: crate::RhythmEdit,
+    },
     SetMacroCurve {
         index: usize,
         curve: RackMappingCurve,
@@ -699,6 +705,24 @@ pub(crate) fn apply(
                 reset_slots = Some(crate::mosaic_authoring::rack_reset_slots(rack, *chain)?);
             }
             crate::mosaic_authoring::apply_rack(rack, *chain, edit)?
+        }
+        RackEdit::EditRhythm { chain, edit } => {
+            let node = position.node(&batch.manifest);
+            if !node["pluginId"].is_null() && node["pluginId"] != "" {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            let changed = device::rhythm::apply_rack(rack, *chain, edit)?;
+            for &(index, value) in changed.iter().flatten() {
+                ndms_racks::links::CvTarget::Child {
+                    host,
+                    chain: *chain,
+                    slot: -1,
+                }
+                .set_base(&mut batch.manifest, owner, index, value);
+            }
+            changed.is_some()
         }
         RackEdit::SetMacroCurve { .. }
         | RackEdit::AddMapping { .. }
