@@ -70,6 +70,7 @@ enum Control {
     Physical(Quantity, f64),
     Toggle,
     Choice(&'static [&'static str]),
+    Segments(&'static [&'static str]),
 }
 
 impl Parameter {
@@ -119,7 +120,7 @@ impl Parameter {
     fn levels(&self) -> u16 {
         match self.control {
             Control::Toggle => 2,
-            Control::Choice(labels) => labels.len() as u16,
+            Control::Choice(labels) | Control::Segments(labels) => labels.len() as u16,
             Control::Number { integral: true } => (self.high - self.low + 1.) as u16,
             _ => 0,
         }
@@ -172,6 +173,22 @@ impl Parameter {
                         (
                             response.changed().then_some(f64::from(checked)),
                             response,
+                            None,
+                            None,
+                        )
+                    }
+                    Control::Segments(options) => {
+                        let current = self.value.round() as usize;
+                        let mut selected = current;
+                        let response = ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::secondary(self.name.as_ref()));
+                            for (index, option) in options.iter().enumerate() {
+                                ui.selectable_value(&mut selected, index, *option);
+                            }
+                        });
+                        (
+                            (selected != current).then_some(selected as f64),
+                            response.response,
                             None,
                             None,
                         )
@@ -409,10 +426,11 @@ pub(super) fn parameters(
             })
             .map(|(index, p)| Parameter {
                 index,
-                name: if (kind, index) == (15, 5) {
-                    "Set tempo from loop".into()
-                } else {
-                    p.name.into()
+                name: match (kind, index) {
+                    (15, 1) => "Input gain".into(),
+                    (15, 4) => "Count-in 1 bar".into(),
+                    (15, 5) => "Set tempo from loop".into(),
+                    _ => p.name.into(),
                 },
                 value: params[index].as_f64().unwrap_or_else(|| {
                     // Short pre-mode EQ Three arrays use the original Classic crossover.
@@ -425,8 +443,9 @@ pub(super) fn parameters(
                 low: f64::from(p.minimum),
                 high: f64::from(p.maximum),
                 unit: match (kind, index) {
-                    (4, 0) | (14, 0 | 1) => "dB",
-                    (4, 2) | (14, 6) => "%",
+                    (4, 0) | (14, 0 | 1) | (15, 1) => "dB",
+                    (4, 2) | (14, 6) | (15, 0) => "%",
+                    (15, 2) => "×",
                     (4, 4) | (14, 9) => "Hz",
                     (4, 16) => "dBTP",
                     (14, 2 | 5) => "ms",
@@ -439,12 +458,13 @@ pub(super) fn parameters(
                         f64::from(p.default),
                     ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
-                    (4, 5..=8 | 11 | 15) | (14, 3 | 7 | 8) | (15, 5) => Control::Toggle,
+                    (4, 5..=8 | 11 | 15) | (14, 3 | 7 | 8) | (15, 4..=6) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),
                     (4, 14) => Control::Choice(&["LUFS-S", "Peak", "RMS"]),
                     (14, 4) => Control::Choice(&["Clean", "Punch", "Glue"]),
+                    (15, 3) => Control::Segments(&["Off", "Bar", "1/4"]),
                     (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
                         Control::Toggle
                     }

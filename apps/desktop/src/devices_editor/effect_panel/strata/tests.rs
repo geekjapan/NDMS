@@ -98,7 +98,7 @@ fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
 }
 
 #[test]
-fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
+fn strata_named_loop_controls_survive_undo_redo_and_reload() {
     let ctx = test_context();
     let mut song = session(15);
     let device = song
@@ -130,16 +130,86 @@ fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
         );
         (view, commands)
     };
-    let (view, commands) = frame(&song, Vec::new());
-    assert!(commands.is_empty());
-    let switch = text_position(&view.shapes, "Set tempo from loop");
-    for expected in [1.0, 0.0] {
+    for (name, index, expected) in [
+        ("Count-in 1 bar", 4, 1.0),
+        ("Set tempo from loop", 5, 1.0),
+        ("Set tempo from loop", 5, 0.0),
+        ("Reverse", 6, 1.0),
+        ("Off", 3, 0.0),
+        ("Bar", 3, 1.0),
+        ("1/4", 3, 2.0),
+    ] {
+        let before = song.document().manifest().clone();
+        let (view, commands) = frame(&song, Vec::new());
+        assert!(commands.is_empty());
+        let switch = text_position(&view.shapes, name);
         let (_, commands) = frame(&song, click(switch, PointerButton::Primary));
+        assert_eq!(commands.len(), 1);
         song.apply(song.stamp(), &commands).unwrap();
-        assert_eq!(
-            song.document().manifest()["tracks"][0]["devices"][0]["params"][5],
-            expected
-        );
+        let after = song.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["devices"][0]["params"][index], expected);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after);
+        if index == 3 {
+            let opened = super::super::tests::reopen(&song);
+            let node = &opened.document().manifest()["tracks"][0]["devices"][0];
+            assert_eq!(node["params"], after["tracks"][0]["devices"][0]["params"]);
+            check_reverse_loop(node, [1000, 71_999, 23_999][expected as usize]);
+        }
+    }
+}
+
+fn check_reverse_loop(node: &serde_json::Value, frames: usize) {
+    let mut effect = Effect::prepare(node, 48_000, 256).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    assert!(effect.device_action(0, 0, 0.0));
+    feed(&mut effect, 72_000, |_| [0.875, -0.875]);
+    feed(&mut effect, 1000, pulse);
+    assert!(effect.device_action(2, 0, 0.0));
+    feed(&mut effect, frames - 1000, |i| pulse(i + 1000));
+    assert!(observer.strata_status().unwrap().queued);
+    let mut output = [[0.0; 2]; 6];
+    effect.process(&mut output, transport_context());
+    assert_eq!(
+        output,
+        std::array::from_fn(|i| pulse((frames - i) % frames))
+    );
+    let (_, samples) = observer.read_strata_layer(0).unwrap();
+    assert_eq!(samples.len(), frames);
+    assert!(
+        samples
+            .into_iter()
+            .enumerate()
+            .all(|(i, sample)| sample == pulse(i))
+    );
+}
+
+fn pulse(i: usize) -> [f32; 2] {
+    let sample = (1 + i % 101) as f32 / 256.0;
+    [sample, -sample]
+}
+
+fn transport_context() -> ndms_effects::ProcessContext<'static> {
+    ndms_effects::ProcessContext {
+        start_frame: 0,
+        beat: 0.0,
+        bpm: 120.0,
+        playing: true,
+        beats_per_bar: 3.0,
+        sidechain: None,
+    }
+}
+
+fn feed(effect: &mut Effect, frames: usize, signal: impl Fn(usize) -> [f32; 2]) {
+    let mut block = [[0.0; 2]; 256];
+    for start in (0..frames).step_by(block.len()) {
+        let n = (frames - start).min(block.len());
+        for (i, frame) in block[..n].iter_mut().enumerate() {
+            *frame = signal(start + i);
+        }
+        effect.process(&mut block[..n], transport_context());
     }
 }
 
