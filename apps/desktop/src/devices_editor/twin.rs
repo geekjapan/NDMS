@@ -119,7 +119,13 @@ const KIND: i32 = 18;
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
-    pub(crate) fn prepare_twin(&mut self, ctx: &egui::Context, beat: f64) {
+    pub(crate) fn prepare_twin(
+        &mut self,
+        ctx: &egui::Context,
+        beat: f64,
+        presets: impl FnOnce() -> Vec<(String, ndms_session::preset::PresetPatch)>,
+    ) {
+        parts::prepare(ctx, presets);
         ctx.data_mut(|d| d.insert_temp(Id::new(EDIT_BEAT), beat));
         motion::begin_frame(ctx);
     }

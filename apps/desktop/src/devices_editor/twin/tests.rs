@@ -951,7 +951,7 @@ fn motion_lane_four_edits_bake_at_the_current_bar_and_undo_together() {
         None
     );
     p.undo();
-    crate::devices_editor::DeviceEditor::default().prepare_twin(&p.ctx, 11.75);
+    crate::devices_editor::DeviceEditor::default().prepare_twin(&p.ctx, 11.75, Vec::new);
     p.edit("To clip");
     let node = &p.session.document().manifest()["tracks"][0];
     assert_eq!(node["midiClips"][0]["startBeat"], 8.);
@@ -1167,4 +1167,35 @@ fn split_learn_ignores_stale_key_and_stops_after_one_new_key() {
     assert_eq!(p.control("splitkey"), 60. / 127.);
     p.redo();
     assert_eq!(p.control("splitkey"), 0.);
+}
+
+#[test]
+fn upper_part_from_a_saved_sound_keeps_the_destination_pattern_and_pad() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    use ndms_session::preset::PresetPatch;
+    let mut p = Panel::new(290.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let before = p.pattern(0);
+    p.press("Voice");
+    p.press("Load Upper");
+    let source = PresetPatch::factory(
+        DeviceKind::Instrument,
+        18,
+        &[("lo.b.ldcut".into(), 0.123), ("padz".into(), 0.81)].into(),
+        true,
+    )
+    .unwrap()
+    .with_twin_patterns(TwinProgram::read(None).unwrap().preset_patterns().unwrap())
+    .unwrap();
+    parts::prepare(&p.ctx, || vec![("User test".into(), source)]);
+    p.edit("User test");
+    assert_eq!(p.control("up.b.ldcut"), 0.123);
+    assert_eq!(p.control("padz"), 0.);
+    assert_eq!(p.pattern(0), before);
+    p.undo();
+    assert_ne!(p.control("up.b.ldcut"), 0.123);
+    assert_eq!(p.pattern(0), before);
+    p.redo();
+    assert_eq!(p.control("up.b.ldcut"), 0.123);
 }

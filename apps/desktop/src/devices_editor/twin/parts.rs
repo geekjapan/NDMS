@@ -1,15 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // TwinParts.LoadIntoPart and TwinInstrumentCard at ea4778c2.
-use eframe::egui::{ComboBox, Id, Ui};
+use eframe::egui::{ComboBox, Context, Id, Ui};
 use ndms_instruments::twin_authoring::{TwinPart as Part, part_parameter_range};
 use ndms_session::{
     Command, DeviceKind,
     preset::{PresetPatch, PresetTarget, factory_catalog},
     twin::{TwinCopy, TwinEdit, TwinPart},
 };
+use std::sync::Arc;
 
 use super::{Controls, Gesture, KIND};
+
+type Sounds = Arc<Vec<(String, PresetPatch)>>;
+
+fn menu() -> Id {
+    Id::new("twin-user-sounds")
+}
+
+// Keep a snapshot only for the lifetime of the open menu. Avoid constructing
+// thousands of parameter entries on every frame of the main workspace.
+pub(super) fn prepare(ctx: &Context, presets: impl FnOnce() -> Vec<(String, PresetPatch)>) {
+    ctx.data_mut(|d| {
+        if d.remove_temp::<bool>(menu().with("open")).unwrap_or(false) {
+            if d.get_temp::<Sounds>(menu()).is_none() {
+                d.insert_temp(menu(), Arc::new(presets()));
+            }
+        } else {
+            d.remove::<Sounds>(menu());
+        }
+    });
+}
 
 fn copies(ui: &mut Ui, labels: [&str; 3], mut apply: impl FnMut(TwinCopy)) {
     use TwinCopy::*;
@@ -75,6 +96,25 @@ pub(super) fn voice(
                 .selected_text(label)
                 .width(110.)
                 .show_ui(ui, |ui| {
+                    let saved = ui.data_mut(|d| {
+                        d.insert_temp(menu().with("open"), true);
+                        d.get_temp::<Sounds>(menu())
+                    });
+                    if let Some(saved) = saved {
+                        if !saved.is_empty() {
+                            ui.weak("User presets");
+                            for (name, patch) in saved.iter() {
+                                if ui.selectable_label(false, name).clicked() {
+                                    ui.close();
+                                    return Some(patch.clone());
+                                }
+                            }
+                            ui.separator();
+                            ui.weak("Factory");
+                        }
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
                     for row in factory_catalog()
                         .iter()
                         .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == KIND)
