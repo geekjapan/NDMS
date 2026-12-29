@@ -9,7 +9,10 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Key, Stage, Sustain, exp_map, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::units::pendulum::{
+    ATTACK, DECAY, DETUNE_CENTS, FREE_SECONDS, NOTE_SECONDS, RELEASE, TONE_HZ, VOICES,
+};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 mod observation;
@@ -21,7 +24,6 @@ pub use observation::{
 
 const BALLS: usize = 6;
 const HELD: usize = 16;
-const VOICES: usize = 24;
 const IDLE_SAMPLES: usize = 16_384;
 const SUSTAIN: f64 = 0.62;
 const DIVISION: [f64; 5] = [4.0, 2.0, 1.0, 0.5, 0.25];
@@ -280,17 +282,17 @@ impl Pendulum {
             1 => controls.rate_multiplier = (normalized - 0.5) * 4.0,
             2 => controls.sync = on,
             3 => controls.sync_beats = DIVISION[steps(value, 4.0)],
-            4 => controls.free_seconds = exp_map(value, 0.1, 4.0),
+            4 => controls.free_seconds = FREE_SECONDS.display(normalized),
             5 => controls.motion = steps(value, 3.0),
             6 => controls.grid_beats = [0.0, 0.25, 0.5][steps(value, 2.0)],
             7 => controls.descending = on,
             8 => controls.spread = normalized,
             9 => controls.gate_frames = gate_frames(value, self.rate),
-            10 => controls.filter = 1.0 - (-TAU * exp_map(value, 300.0, 12000.0) / self.rate).exp(),
-            11 => controls.attack = rate(value, 0.001, 1.0, self.rate),
-            12 => controls.release = rate(value, 0.02, 3.0, self.rate),
+            10 => controls.filter = 1.0 - (-TAU * TONE_HZ.display(normalized) / self.rate).exp(),
+            11 => controls.attack = rate(value, ATTACK.0, ATTACK.1, self.rate),
+            12 => controls.release = rate(value, RELEASE.0, RELEASE.1, self.rate),
             13 => {
-                let cents = normalized * 14.0;
+                let cents = normalized * DETUNE_CENTS;
                 controls.detune = [(cents / 1200.0).exp2(), (-cents / 1200.0).exp2()];
             }
             14 => controls.volume = value * 0.22,
@@ -298,7 +300,7 @@ impl Pendulum {
             16 => controls.brightness = 0.3 + normalized,
             17 => controls.fm = normalized * 2.5,
             18 => {
-                controls.decay = ((1.0 - SUSTAIN) / (exp_map(value, 0.01, 2.0) * self.rate)) as f32
+                controls.decay = ((1.0 - SUSTAIN) / (DECAY.display(normalized) * self.rate)) as f32
             }
             19 => controls.pan = normalized,
             20 => controls.humanize = normalized,
@@ -408,7 +410,7 @@ impl Pendulum {
 }
 
 pub(super) fn gate_frames(value: f32, sample_rate: f64) -> u64 {
-    ((exp_map(value, 0.05, 1.5) * sample_rate) as u64).max(1)
+    ((NOTE_SECONDS.display(f64::from(value)) * sample_rate) as u64).max(1)
 }
 
 impl VoiceEngine for Pendulum {
@@ -647,9 +649,9 @@ impl VoiceEngine for Pendulum {
         let gate = bounds
             .get(&9)
             .map_or(self.controls.gate_frames, |v| gate_frames(v[1], self.rate));
-        let release = bounds
-            .get(&12)
-            .map_or(self.controls.release, |v| rate(v[1], 0.02, 3., self.rate));
+        let release = bounds.get(&12).map_or(self.controls.release, |v| {
+            rate(v[1], RELEASE.0, RELEASE.1, self.rate)
+        });
         gate.saturating_add(crate::dsp::release_frames(release))
     }
 

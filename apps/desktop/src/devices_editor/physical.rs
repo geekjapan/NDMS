@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, ComboBox, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use ndms_instruments::physical_partials;
+use ndms_instruments::units::physical::{BANK_TYPES, DECAY, Partials, TUNE_SEMITONES, scope_bank};
 use ndms_session::{Command, Stamp};
 
 use crate::{mixer, theme};
@@ -13,16 +14,12 @@ use super::{Card, Chain, parameters::Parameter};
 #[cfg(test)]
 mod tests;
 
-const BANK_TYPES: [&str; 6] = ["Beam", "Marimba", "String", "Membrane", "Plate", "Pipe"];
 const BANK_FIELDS: [&str; 8] = [
     "type", "decay", "material", "bright", "inharm", "ratio", "hit", "tune",
 ];
 const RATIO: usize = 5;
 const BRIGHT: usize = 3;
-const MODES: usize = 16;
 const HEIGHT: f32 = 100.0;
-
-type Partials = [[f32; 3]; MODES];
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -106,7 +103,7 @@ pub(super) fn show(
         else {
             return;
         };
-        let mut kind_index = (kind.1 as f32 * 5.0).round() as usize;
+        let mut kind_index = ndms_instruments::units::selection(kind.1 as f32, BANK_TYPES.len());
         ui.horizontal_wrapped(|ui| {
             let title = ui.label("Material type");
             if ComboBox::from_id_salt(("type", bank))
@@ -235,13 +232,20 @@ pub(super) fn show(
                 .num_columns(columns)
                 .show(ui, |ui| {
                     for (col, (name, param, min, max, unit, decimals)) in [
-                        ("Decay", decay, 0.04_f64, 18.0_f64, "s", 2),
+                        ("Decay", decay, DECAY.0, DECAY.1, "s", 2),
                         ("Material", material, 0.0, 100.0, "%", 0),
                         ("Brightness", bright, 0.0, 100.0, "%", 0),
                         ("Inharmonicity", inharm, 0.0, 100.0, "%", 0),
                         ("Ratio", ratio, 0.5, 1.5, "", 2),
                         ("Hit position", hit, 0.0, 100.0, "%", 0),
-                        ("Resonator tune", tune, -24.0, 24.0, "st", 1),
+                        (
+                            "Resonator tune",
+                            tune,
+                            -TUNE_SEMITONES,
+                            TUNE_SEMITONES,
+                            "st",
+                            1,
+                        ),
                         ("Mix 1+2", mix, 0.0, 100.0, "%", 0),
                     ]
                     .into_iter()
@@ -261,7 +265,7 @@ pub(super) fn show(
                         };
                         let range = max - min;
                         let display = if param == decay {
-                            min * (max / min).powf(normalized)
+                            DECAY.display(normalized)
                         } else {
                             min + range * normalized
                         };
@@ -278,7 +282,7 @@ pub(super) fn show(
                                     &label,
                                 ) {
                                     let value = if param == decay {
-                                        (value / min).log(max / min)
+                                        DECAY.normalize(value)
                                     } else {
                                         (value - min) / range
                                     };
@@ -297,10 +301,7 @@ pub(super) fn show(
 }
 
 fn read_partials(scope: &[f32], bank: usize) -> Option<Partials> {
-    const HEAD: usize = 4;
-    let start = HEAD + bank * 3 * MODES;
-    let rows = scope.get(start..start + 3 * MODES)?;
-    let partials = std::array::from_fn(|i| [rows[i], rows[MODES + i], rows[2 * MODES + i]]);
+    let partials = scope_bank(scope, bank)?;
     partials
         .iter()
         .all(|&[ratio, amplitude, ring]| {

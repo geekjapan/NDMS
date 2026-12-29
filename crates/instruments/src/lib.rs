@@ -26,6 +26,7 @@ mod sampler;
 mod sampler_program;
 mod synth;
 mod twin;
+pub mod units;
 pub use twin::authoring as twin_authoring;
 
 mod scope;
