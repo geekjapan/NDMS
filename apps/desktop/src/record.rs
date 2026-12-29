@@ -503,11 +503,11 @@ impl Desktop {
             action => action,
         };
         match action {
-            RecordingAction::ResumeAutomation => {
-                if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() {
-                    self.tempo_recording.resume_independent();
-                    ctx.request_repaint();
-                }
+            RecordingAction::ResumeAutomation
+                if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() =>
+            {
+                self.tempo_recording.resume_independent();
+                ctx.request_repaint();
             }
             RecordingAction::ShowSession => {
                 self.recording.reveal();
