@@ -564,9 +564,11 @@ fn a_replayed_chord_releases_old_voices_and_cancels_future_edges_in_the_same_blo
         [
             (note(0, true, 60, 100, id), false),
             (note(48, true, 64, 100, id), false),
+            // Due on the key-up's own frame, so it sounds and stops there (MidiChord.cpp:127).
+            (note(96, true, 67, 100, id), false),
             (note(96, false, 60, 0, id), false),
             (note(96, false, 64, 0, id), false),
-            (note(96, false, 67, 0, id), true),
+            (note(96, false, 67, 0, id), false),
             (note(96, false, 71, 0, id), true),
         ]
     );
