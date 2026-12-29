@@ -1065,6 +1065,15 @@ impl BrowserState {
             })
     }
 
+    fn active_query(&mut self) -> &mut String {
+        match self.tab {
+            Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => &mut self.devices.query,
+            Tab::Presets => &mut self.presets.query,
+            Tab::Projects => &mut self.projects.query,
+            _ => &mut self.query,
+        }
+    }
+
     fn select_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tool_bounds = None;
@@ -1080,7 +1089,9 @@ impl BrowserState {
             if tab == Tab::Projects {
                 self.projects.refresh();
             }
+            let query = std::mem::take(self.active_query());
             self.tab = tab;
+            *self.active_query() = query;
         }
     }
 
@@ -1243,9 +1254,17 @@ impl BrowserState {
                             self.presets.show(
                                 ui,
                                 &target,
-                                &self.preferences,
+                                (&self.preferences.presets, &self.preferences.preset_trash),
                                 storage_available,
                                 &mut preview_rows,
+                                |ui| {
+                                    self.dirty |= devices::view_menu(
+                                        ui,
+                                        &mut self.preferences.devices,
+                                        &mut self.devices.tag_editor,
+                                        |_| {},
+                                    );
+                                },
                             );
                         }
                         Tab::Projects => {
@@ -1255,7 +1274,20 @@ impl BrowserState {
                         Tab::TrackInspector => {
                             commands = self.track_inspector.show(ui, &target, controls.inspector)
                         }
-                        Tab::Modular => self.modular.show(ui, &target),
+                        Tab::Modular => self.modular.show(
+                            ui,
+                            &target,
+                            &mut self.query,
+                            self.preferences.devices.type_tags,
+                            |ui| {
+                                self.dirty |= devices::view_menu(
+                                    ui,
+                                    &mut self.preferences.devices,
+                                    &mut self.devices.tag_editor,
+                                    |_| {},
+                                );
+                            },
+                        ),
                         Tab::Map => {
                             if let Some(monitor) = controls.monitor {
                                 monitor.show_mappings(ui, session, selected_track);
@@ -1295,6 +1327,9 @@ impl BrowserState {
                     } else {
                         show_tab(ui);
                     }
+                    self.dirty |= self
+                        .devices
+                        .finish_view_menu(ui.ctx(), &mut self.preferences.devices);
                     if self.tab != Tab::TrackInspector {
                         commands.extend(self.track_inspector.finish_name(&target));
                     }
@@ -1460,7 +1495,21 @@ impl BrowserState {
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("sample-browser-query"),
             "Search files and tags",
-            0.0,
+            |ui| {
+                let warp_loops = &mut self.preferences.warp_loops;
+                let match_key = &mut self.preferences.match_key;
+                let mut drop_changed = false;
+                let view_changed = devices::view_menu(
+                    ui,
+                    &mut self.preferences.devices,
+                    &mut self.devices.tag_editor,
+                    |ui| {
+                        drop_changed = sample_drop_options(ui, warp_loops, match_key);
+                        ui.separator();
+                    },
+                );
+                self.dirty |= view_changed | drop_changed;
+            },
         );
         let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
@@ -1594,18 +1643,19 @@ impl BrowserState {
             );
         }
         results::count(ui, count_rect, entries.len(), "Matching files and folders");
-        let count = entries
-            .iter()
-            .filter(|row| row.file.is_some() || row.other.is_some())
-            .count();
+        let files = entries.iter().filter(|row| row.file.is_some()).count();
         let prefix = if self.scans.is_empty() {
             ""
         } else {
             "Scanning folders…  "
         };
-        results::status(ui, count, "file", "files", prefix);
+        if mode == Mode::Tree && !self.index.filtered() && entries.len() != files {
+            results::status(ui, entries.len(), "item", "items", prefix);
+        } else {
+            results::status(ui, files, "file", "files", prefix);
+        }
         if mode == Mode::Tree
-            && count == 0
+            && files == 0
             && !entries.is_empty()
             && self.files.roots.is_empty()
             && self.files.location.is_none()
@@ -1763,6 +1813,7 @@ impl BrowserState {
         let mut reveal_file = None;
         let mut dragging_kit = false;
         let mut clear_selection = false;
+        let type_tags = self.preferences.devices.type_tags;
         let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
@@ -1908,8 +1959,16 @@ impl BrowserState {
                             .filter(|_| self.files.mode == Mode::Browse && width >= 170.0);
                         let text_width = width - if bytes.is_some() { metadata_width } else { 0.0 };
                         let show_caption = !caption.is_empty() && text_width >= 104.0;
-                        let mut atoms =
-                            egui::Atoms::new(name.atom_grow(bytes.is_some() || show_caption));
+                        let extension = (type_tags && !show_caption && bytes.is_none())
+                            .then(|| file_type_tag(ui, row, &name, width))
+                            .flatten();
+                        let mut atoms = egui::Atoms::new(
+                            name.atom_grow(bytes.is_some() || show_caption || extension.is_some()),
+                        );
+                        let tagged = extension.is_some();
+                        if let Some(extension) = extension {
+                            atoms.push_right(theme::secondary(extension));
+                        }
                         if bytes.is_some() || show_caption {
                             let height =
                                 ui.fonts_mut(|fonts| fonts.row_height(&theme::readable(12.0)));
@@ -1943,14 +2002,14 @@ impl BrowserState {
                                 Stroke::new(2.0, theme::color(theme::AMBER)),
                             );
                         }
-                        if let Some(file) = row.file
-                            && (source || show_caption || bytes.is_some())
+                        if row.file.is_some()
+                            && (source || show_caption || bytes.is_some() || tagged)
                         {
                             ui.ctx().accesskit_node_builder(response.id, |node| {
                                 // egui joins all text atoms into the button name, including metadata.
                                 let details = node
                                     .label()
-                                    .and_then(|label| label.strip_prefix(file.name.as_str()))
+                                    .and_then(|label| label.strip_prefix(title))
                                     .unwrap_or_default()
                                     .trim();
                                 let description = match (source, details.is_empty()) {
@@ -1960,7 +2019,7 @@ impl BrowserState {
                                     (true, true) => "Source of the selected audio clip".to_owned(),
                                     (false, _) => details.to_owned(),
                                 };
-                                node.set_label(file.name.as_str());
+                                node.set_label(title);
                                 node.set_description(description);
                             });
                         }
@@ -2643,17 +2702,11 @@ impl BrowserState {
             self.preferences.show_waveform = Some(waveform);
             self.dirty = true;
         }
-        let mut warp = self.preferences.warp_loops != Some(false);
-        if ui
-            .checkbox(&mut warp, "Warp loops to project tempo")
-            .changed()
-        {
-            self.preferences.warp_loops = Some(warp);
-            self.dirty = true;
-        }
-        self.dirty |= ui
-            .checkbox(&mut self.preferences.match_key, "Transpose to project key")
-            .changed();
+        self.dirty |= sample_drop_options(
+            ui,
+            &mut self.preferences.warp_loops,
+            &mut self.preferences.match_key,
+        );
         ui.label(theme::secondary("Formats  WAV, AIFF, FLAC, MP3"));
         if !self.preferences.recent.is_empty() {
             ui.separator();
@@ -3765,6 +3818,37 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
     }
 }
 
+fn sample_drop_options(ui: &mut Ui, warp_loops: &mut Option<bool>, match_key: &mut bool) -> bool {
+    let mut warp = *warp_loops != Some(false);
+    let warp_changed = ui
+        .checkbox(&mut warp, "Warp loops to project tempo")
+        .changed();
+    if warp_changed {
+        *warp_loops = Some(warp);
+    }
+    warp_changed | ui.checkbox(match_key, "Transpose to project key").changed()
+}
+
+/// The type of a listed file. The name keeps the row, so the tag shows only beside all of it.
+fn file_type_tag(ui: &Ui, row: &Row<'_>, name: &egui::RichText, width: f32) -> Option<String> {
+    row.file?;
+    let tag = row.path.extension()?.to_str()?.to_lowercase();
+    let text_width = |text: egui::RichText| {
+        egui::WidgetText::from(text)
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x
+    };
+    let spacing = ui.spacing();
+    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_spacing;
+    (text_width(name.clone()) + text_width(theme::secondary(&tag)) + chrome <= width).then_some(tag)
+}
+
 const FILE_METADATA_WIDTH: f32 = 98.0;
 
 fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Path> {
@@ -4390,6 +4474,14 @@ mod tests {
             .as_ref()
             .unwrap()
             .nodes;
+        assert!(nodes.iter().any(|(_, node)| {
+            node.value() == Some("3") && node.description() == Some("Matching files and folders")
+        }));
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("2 files"))
+        );
         for (name, size) in [("Audio.WAV", "1.5 KiB"), ("Phrase.mid", "32 B")] {
             assert!(
                 nodes.iter().any(|(_, node)| {
