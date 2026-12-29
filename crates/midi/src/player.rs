@@ -1339,13 +1339,30 @@ impl MidiPlayer {
                 }
                 Ok(())
             };
+        // A note due on the first sample and one chased from an earlier beat
+        // both appear at offset zero. Only the latter already has a voice.
+        let identity = |timeline: &MidiTimeline, event: MidiEvent| {
+            let onset = match event.kind {
+                crate::MidiEventKind::NoteOn { note_id, .. } => timeline
+                    .arrangement_notes
+                    .get((note_id >> 32) as usize)
+                    .copied()
+                    .flatten()
+                    .map(|index| {
+                        let clip = &timeline.tracks[index.track].arrangements[index.clip];
+                        (index.clip, clip.notes[index.note].start)
+                    }),
+                _ => None,
+            };
+            (event, onset)
+        };
         chase(timeline, &mut self.scratch).is_ok()
             && chase(replacement, &mut next.scratch).is_ok()
             && self
                 .scratch
                 .iter()
-                .map(|e| e.event)
-                .eq(next.scratch.iter().map(|e| e.event))
+                .map(|e| identity(timeline, e.event))
+                .eq(next.scratch.iter().map(|e| identity(replacement, e.event)))
     }
 
     /// Align a freshly initialized player with a running indexed Arrangement.
