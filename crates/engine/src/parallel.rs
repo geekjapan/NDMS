@@ -123,6 +123,10 @@ impl ParallelOfflineRenderer {
         self.renderer.seek(frame);
     }
 
+    pub fn seek_with_phase(&mut self, frame: u64, phase: f64) {
+        self.renderer.seek_with_phase(frame, phase, false);
+    }
+
     pub fn cancellation(&self) -> ParallelCancellation {
         self.cancellation.clone()
     }

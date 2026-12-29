@@ -9,12 +9,13 @@ use ndms_midi::{
     LaneOutput, MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
     SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter,
 };
-use ndms_midi_effects::MAX_BLOCK_NOTES;
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall};
 use ndms_mixer::Automation;
 use ndms_transport::TempoMap;
 
 use crate::{
     Frame, InstrumentKeys, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError, TrackSource,
+    host_call::HostCall,
     instrument_automation::{AutomationClock, InstrumentAutomation},
     live_midi::LiveMidi,
     midi_automation::Sampling,
@@ -55,7 +56,8 @@ pub(crate) struct PlayedInstrument {
     rack_parts: Vec<RackPartTap>,
     part_frames: usize,
     /// Where Nota would end the current render segment.
-    pub(crate) segment_end: u64,
+    /// Nota's current render segment.
+    pub(crate) segment: HostCall,
     /// The first event after the prepared ones, where Nota would call a rack again.
     next_event: u64,
 }
@@ -76,8 +78,8 @@ impl ClipVolume {
     ) -> Self {
         Self {
             start_beat,
-            frames: tempo.sample_at(start_beat, rate).ceil() as u64
-                ..tempo.sample_at(start_beat + length, rate).ceil() as u64,
+            frames: tempo.playback_sample_at(start_beat, rate).ceil() as u64
+                ..tempo.playback_sample_at(start_beat + length, rate).ceil() as u64,
             curve,
         }
     }
@@ -94,7 +96,7 @@ impl ClipVolume {
             .saturating_sub(start)
             .min(output.len() as u64) as usize;
         for (offset, frame) in output[from..to].iter_mut().enumerate() {
-            let beat = tempo.frame_to_beat(start + (from + offset) as u64, rate);
+            let beat = tempo.playback_beat_at_sample((start + (from + offset) as u64) as f64, rate);
             let gain = self.curve.value_at(beat - self.start_beat).clamp(0.0, 1.0);
             frame[0] *= gain;
             frame[1] *= gain;
@@ -132,7 +134,7 @@ impl PlayedInstrument {
             clip_volume,
             rack_parts: Vec::new(),
             part_frames: 0,
-            segment_end: 0,
+            segment: HostCall::default(),
             next_event: u64::MAX,
         }
     }
@@ -253,6 +255,13 @@ impl PlayedInstrument {
         }
     }
 
+    /// Clock the MIDI effects in a rack's chains. They follow the song only while it plays.
+    fn set_midi_call(&mut self, call: MidiCall, keys: InstrumentKeys<'_>) {
+        if let TrackInstrument::Rack(rack, _) = &mut self.instrument {
+            rack.set_midi_call((!keys.stopped).then_some(call));
+        }
+    }
+
     /// End rack gain ramps with the segment, at a macro edit or before the next event.
     fn set_rack_ramp(&mut self, ramp: usize, frame: u64, events: &[MidiEvent], offset: usize) {
         if let TrackInstrument::Rack(rack, _) = &mut self.instrument {
@@ -289,15 +298,17 @@ impl PlayedInstrument {
             } else {
                 frames.len() - offset
             };
-            let host_span = clock.segment_span(self.segment_end, frame, span);
+            let call = clock.call(self.segment, frame, span);
             let ramp = self.automation.apply(
                 &mut self.instrument,
                 clock,
                 (frame, beat),
-                host_span,
+                call.left(frame),
                 &mut span,
             );
+            let (beat, bpm) = clock.at(call, frame);
             self.set_rack_ramp(ramp, frame, events, offset);
+            self.set_midi_call(clock.midi_call(call), keys);
             if keys.offline
                 && let TrackInstrument::Rack(rack, _) = &mut self.instrument
             {
@@ -317,7 +328,7 @@ impl PlayedInstrument {
                 rate,
                 frame,
                 beat,
-                clock.bpm(beat),
+                bpm,
             );
             for event in current {
                 event.frame_offset += offset as u32;
@@ -345,18 +356,43 @@ impl PlayedInstrument {
             );
             return;
         }
-        let clock = |frame| {
-            let beat = tempo.frame_to_beat(frame, rate);
-            (beat, tempo.bpm_at(beat))
-        };
         let song = AutomationClock::Song { tempo, rate };
         if !self.dynamic_clock {
-            let (beat, bpm) = clock(start);
-            let ramp = song.segment_span(self.segment_end, start, frames.len());
-            self.set_rack_ramp(ramp, start, events, 0);
-            self.process_range((frames, keys), events, rate, start, beat, bpm);
+            // A tempo change inside this span starts another call.
+            let mut offset = 0;
+            let mut events = events;
+            while offset < frames.len() {
+                let frame = start.saturating_add(offset as u64);
+                let call = song.call(self.segment, frame, 1);
+                let end = frames.len().min(offset.saturating_add(call.left(frame)));
+                let (beat, bpm) = song.at(call, frame);
+                self.set_rack_ramp(call.left(frame), frame, events, offset);
+                self.set_midi_call(song.midi_call(call), keys);
+                let count = events.partition_point(|event| (event.frame_offset as usize) < end);
+                let (current, remaining) = events.split_at_mut(count);
+                for event in current.iter_mut() {
+                    event.frame_offset -= offset as u32;
+                }
+                self.process_range(
+                    (&mut frames[offset..end], keys.span(offset, end)),
+                    current,
+                    rate,
+                    frame,
+                    beat,
+                    bpm,
+                );
+                for event in current {
+                    event.frame_offset += offset as u32;
+                }
+                events = remaining;
+                offset = end;
+            }
             return;
         }
+        let clock = |frame| {
+            let beat = tempo.playback_beat_at_sample(frame as f64, rate);
+            (beat, tempo.bpm_at(beat))
+        };
         let mut cursor = 0;
         for (offset, frame) in frames.iter_mut().enumerate() {
             let first = cursor;
@@ -366,7 +402,7 @@ impl PlayedInstrument {
             }
             let start = start.saturating_add(offset as u64);
             let (beat, bpm) = clock(start);
-            let ramp = song.segment_span(self.segment_end, start, 1);
+            let ramp = song.call(self.segment, start, 1).left(start);
             self.set_rack_ramp(ramp, start, &events[cursor..], offset);
             self.process_range(
                 (std::slice::from_mut(frame), keys.span(offset, offset + 1)),
@@ -528,8 +564,12 @@ struct Segments {
 
 impl Segments {
     fn after(&self, frame: u64, tempo: &TempoMap, rate: f64) -> u64 {
-        let span = crate::effects::segment_span(self.end, Some((tempo, rate)), frame, 1);
-        frame.saturating_add((span as u64).min(MAX_SEGMENT_FRAMES))
+        let longest = frame.saturating_add(MAX_SEGMENT_FRAMES);
+        let call = HostCall {
+            start: frame,
+            end: self.end.min(longest),
+        };
+        call.around(Some((tempo, rate)), frame, 1).end
     }
 }
 
@@ -650,7 +690,7 @@ impl MidiRender {
         let point = self.clocks().iter().rfind(|point| point.offset <= offset);
         match point.filter(|_| !tempo.has_tempo_lane()) {
             Some(point) => point.beat + (offset - point.offset) as f64 * point.bpm / (60.0 * rate),
-            None => tempo.frame_to_beat(frame, rate),
+            None => tempo.playback_beat_at_sample(frame as f64, rate),
         }
     }
 
@@ -819,7 +859,7 @@ impl MidiRender {
             .checked_sub(1)?;
         let (at, clock) = self.captured_clocks[index];
         let beat = if tempo.has_tempo_lane() {
-            tempo.frame_to_beat(frame, rate)
+            tempo.playback_beat_at_sample(frame as f64, rate)
         } else {
             clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * rate)
         };
@@ -1615,9 +1655,19 @@ impl MidiRender {
             TrackInstrument::Custom(_) => true,
             _ => false,
         };
+        // A Session scene may run at its own tempo. A Tempo lane replaces it.
+        let clocks = if !self.live.preview && self.uses_player() && !tempo.has_tempo_lane() {
+            self.clocks.as_slice()
+        } else {
+            &[]
+        };
         if !instrument.chain.process(
             &self.timeline,
-            AutomationClock::Song { tempo, rate },
+            (
+                AutomationClock::Song { tempo, rate },
+                instrument.segment,
+                clocks,
+            ),
             start,
             (frames as u32, track, activity, sampling, track_panic),
             (&mut self.input, &self.live.replayed_notes),
@@ -1808,12 +1858,12 @@ impl MidiRender {
                 }
             } else if !self.live.preview
                 && self.mode == Schedule::Session
-                && !instrument.dynamic_clock
+                && !tempo.has_tempo_lane()
             {
                 render_session(
                     instrument,
                     &self.clocks,
-                    rate,
+                    (AutomationClock::Song { tempo, rate }, rate),
                     start,
                     (frames, keys),
                     events,
@@ -1866,7 +1916,7 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, RenderError> {
 fn render_session(
     instrument: &mut PlayedInstrument,
     clocks: &[ClockPoint],
-    rate: f64,
+    (song, rate): (AutomationClock<'_>, f64),
     start: u64,
     (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
     mut events: &mut [MidiEvent],
@@ -1886,17 +1936,13 @@ fn render_session(
             ..keys.span(clock.offset, end)
         };
         let range = (&mut frames[clock.offset..end], keys);
-        let session = AutomationClock::Session {
-            start: origin,
-            beat: clock.beat,
-            bpm: clock.bpm,
-            rate,
-        };
+        let session = song.session(origin, clock);
         if instrument.needs_render_spans(keys) {
             instrument.render_automated(session, rate, origin, range, current);
         } else {
-            let ramp = session.segment_span(instrument.segment_end, origin, end - clock.offset);
-            instrument.set_rack_ramp(ramp, origin, current, 0);
+            let call = session.call(instrument.segment, origin, end - clock.offset);
+            instrument.set_rack_ramp(call.left(origin), origin, current, 0);
+            instrument.set_midi_call(session.midi_call(call), keys);
             instrument.process_range(range, current, rate, origin, clock.beat, clock.bpm);
         }
         events = remaining;

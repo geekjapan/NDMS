@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, tanh_fused};
+use super::{Biquad, Coeff, Ramp, SongClock, exp_map, match_loudness, parameter_index, random};
+use crate::fast_math::tanh;
 use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
@@ -166,18 +167,18 @@ fn curve_for(
     move |x: f32| {
         let pre = x * gain;
         let y = if even {
-            let harmonic = (tanh_fused(pre + 0.6) + tanh_fused(0.6 - pre)).fma(0.5, -0.537_049_6);
+            let harmonic = (tanh(pre + 0.6) + tanh(0.6 - pre)).fma(0.5, -0.537_049_6);
             (-harmonic).fma(even_amount, x)
         } else {
             let y = match model.shape {
-                1 => tanh_fused(pre + bias) - bias_dc,
+                1 => tanh(pre + bias) - bias_dc,
                 2 => pre / (1.0 + pre.abs()) * 1.2,
-                _ => tanh_fused(pre),
+                _ => tanh(pre),
             };
             y * makeup
         };
         match stage {
-            1 => (tanh_fused(y.fma(1.4, 0.12)) - 0.11943) * 0.75,
+            1 => (tanh(y.fma(1.4, 0.12)) - 0.11943) * 0.75,
             2 => y / (y.abs().fma(0.3, 1.0)) * 1.1,
             _ => y,
         }
@@ -555,13 +556,12 @@ impl Processor for Vintage {
             let dry = *frame;
             let level = dry[0].abs().max(dry[1].abs());
             input_peak = input_peak.max(level);
-            self.envelope = level
-                + (self.envelope - level)
-                    * if level > self.envelope {
-                        attack
-                    } else {
-                        release
-                    };
+            let glide = if level > self.envelope {
+                attack
+            } else {
+                release
+            };
+            self.envelope = (self.envelope - level).fma(glide, level);
             let follow = if follow >= 0.5 {
                 (self.envelope * 4.0).min(1.0)
             } else {
@@ -628,7 +628,7 @@ impl Processor for Vintage {
             let mut wet = self.os.run(warped, |samples| samples.map(curve));
             for (c, sample) in wet.iter_mut().enumerate() {
                 for (filter, coefficient) in self.filters[c].iter_mut().zip(coefficients) {
-                    *sample = filter.run_fused(*sample, coefficient);
+                    *sample = filter.run(*sample, coefficient);
                 }
                 if hiss_level > 0.0 {
                     let noise = random(&mut self.seeds[0]) * 2.0 - 1.0;
@@ -639,20 +639,21 @@ impl Processor for Vintage {
                 *sample += click[c];
             }
             if auto >= 0.5 {
-                for (power, [l, r]) in self.power.iter_mut().zip([dry, wet]) {
-                    *power = *power * rms + (1.0 - rms) * 0.5 * f64::from(l * l + r * r);
-                }
-                if self.power[0] > 1e-8 && self.power[1] > 1e-10 {
-                    let target = (self.power[0] / self.power[1]).sqrt().clamp(0.125, 8.0) as f32;
-                    self.compensation = target + (self.compensation - target) * comp;
-                }
+                match_loudness(
+                    &mut self.power,
+                    &mut self.compensation,
+                    [dry, wet],
+                    rms,
+                    comp,
+                );
             } else if self.compensation != 1.0 {
                 self.compensation = 1.0;
                 self.power = [0.0; 2];
             }
             let gain = self.output.next();
             for c in 0..2 {
-                frame[c] = dry[c] * (1.0 - mix) + wet[c] * self.compensation * gain * mix;
+                let wet = wet[c] * self.compensation * gain;
+                frame[c] = dry[c].fma(1.0 - mix, wet * mix);
                 peak = peak.max(frame[c].abs());
             }
         }

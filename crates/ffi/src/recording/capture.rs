@@ -681,8 +681,8 @@ mod tests {
             }
             _ => {}
         });
-        // Beat 1.00575 is a hair under frame 4023 at 8 kHz, which Nota truncates
-        // (RenderMidiAndSynth.cpp:131-151).
+        // The recorded start is 0.005749999999999922 beats after the clip. Nota plays it on
+        // sample 4022.9999999999995, truncated (RenderMidiAndSynth.cpp 126-153).
         assert_eq!(notes, [(2, 22, true, 61), (2, 141, false, 61)]);
     }
 

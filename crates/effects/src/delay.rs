@@ -8,6 +8,8 @@ mod history;
 mod reverb;
 pub use reverb::reverb_comb_wrap_selftest;
 
+use crate::fast_math::{sin_phase, tanh};
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
@@ -148,30 +150,6 @@ impl Ring {
     }
 }
 
-#[derive(Default)]
-struct Sleep {
-    quiet: u64,
-    peak: f32,
-    idle: bool,
-}
-
-impl Sleep {
-    fn observe(&mut self, silent: bool, output: f32, feed: f32, frames: usize, flight: u64) {
-        self.peak = if feed > self.peak {
-            feed
-        } else {
-            self.peak * 0.90
-        };
-        if silent && output <= 1.0e-5 && self.peak <= 1.0e-5 {
-            self.quiet = self.quiet.saturating_add(frames as u64);
-            self.idle = self.quiet > flight + 16_384;
-        } else {
-            self.quiet = 0;
-            self.idle = false;
-        }
-    }
-}
-
 use crate::quiet_audio as silent;
 
 fn index(names: &[&str], key: &str) -> Option<u32> {
@@ -206,30 +184,6 @@ fn one_pole(hz: f64, rate: f64) -> f32 {
     (1.0 - (-std::f64::consts::TAU * hz.min(rate * 0.45).max(5.0) / rate).exp()) as f32
 }
 
-fn sin_phase(phase: f32) -> f32 {
-    // Use the f32 values of the pinned FastMath polynomial coefficients.
-    let phase = phase - phase.floor() - 0.5;
-    let square = phase * phase;
-    -phase
-        * square.fma(
-            square.fma((-57.133_476_f32).fma(square, 78.333_176), -41.13684),
-            6.279744,
-        )
-}
-
-fn tanh_precise(x: f32) -> f32 {
-    if x.abs() >= 4.2 {
-        return x.signum();
-    }
-    let square = x * x;
-    let numerator = x * square.fma(square.fma(square + 378.0, 17_325.0), 135_135.0);
-    let denominator = square.fma(
-        square.fma(28.0_f32.fma(square, 3150.0), 62_370.0),
-        135_135.0,
-    );
-    numerator / denominator
-}
-
 fn loop_count(feedback: f64) -> f64 {
     if feedback == 0.0 {
         1.0
@@ -253,7 +207,9 @@ struct Delay {
     lp: Frame,
     tape: Frame,
     mono: f32,
-    sleep: Sleep,
+    gate: SleepGate,
+    /// Wow phase at the start of the current call.
+    call_phase: f64,
     empty_loop: bool,
     meter: Option<history::EchoMeter>,
 }
@@ -281,7 +237,8 @@ impl Delay {
             lp: [0.0; 2],
             tape: [0.0; 2],
             mono: 0.0,
-            sleep: Sleep::default(),
+            gate: SleepGate::default(),
+            call_phase: 0.0,
             empty_loop: true,
             meter: None,
         })
@@ -296,7 +253,7 @@ impl Delay {
         self.lp = [0.0; 2];
         self.tape = [0.0; 2];
         self.mono = 0.0;
-        self.sleep = Sleep::default();
+        self.gate.edited();
         self.empty_loop = true;
     }
 
@@ -347,7 +304,7 @@ impl Processor for Delay {
             .filter(|_| value.is_finite())
         {
             *parameter = value.clamp(0.0, 1.0);
-            self.sleep = Sleep::default();
+            self.gate.edited();
         }
     }
 
@@ -476,10 +433,11 @@ impl Processor for Delay {
         self.previous = [0.0; 2];
         self.fade_position = self.fade_frames;
         self.spb = 0.0;
+        self.gate = SleepGate::default();
     }
 
     fn is_idle(&self) -> bool {
-        self.params[11] < 0.5 && self.sleep.idle
+        self.params[11] < 0.5 && self.gate.is_asleep()
     }
 
     fn tail_frames(&self) -> u64 {
@@ -523,6 +481,14 @@ impl Processor for Delay {
         }
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
@@ -530,6 +496,66 @@ impl Processor for Delay {
         if context.bpm.is_finite() && context.bpm > 0.0 {
             self.spb = self.rate * 60.0 / context.bpm;
         }
+        let remaining = self.gate.enter(frames.len());
+        if self.gate.call.starts() {
+            self.call_phase = self.phase;
+            self.retarget();
+        }
+        let freeze = self.params[11] >= 0.5;
+        let in_silent = silent(frames);
+        if in_silent && !freeze && self.gate.sleeps() {
+            let phase_inc = exp_map(self.params[9], 0.05, 8.0) / self.rate;
+            self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
+            if let Some(meter) = &mut self.meter {
+                meter.silence(frames.len(), self.rate);
+            }
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            self.phase = self.call_phase;
+            replay(slept, remaining, context, |silence, _, _| {
+                self.run(silence);
+            });
+            self.meter = meter;
+        }
+        let (output_peak, feed_peak) = self.run(frames);
+        let flight = self.current[0].max(self.current[1]) as usize + self.diffusion_delay();
+        self.gate.observe_tail(
+            in_silent && !freeze && output_peak <= 1.0e-5,
+            feed_peak,
+            flight,
+        );
+    }
+}
+
+impl Delay {
+    /// Read the delay times. Nota reads them once for each call, so a crossfade starts with one.
+    fn retarget(&mut self) {
+        let target = self.target(self.spb);
+        if self.current[0] == 0.0 {
+            self.current = target;
+            self.previous = target;
+        }
+        if self.params[19] < 0.5 {
+            self.fade_position = self.fade_frames;
+        } else if self.fade_position == self.fade_frames
+            && self
+                .current
+                .iter()
+                .zip(target)
+                .any(|(current, target)| (target - current).abs() > 0.5)
+        {
+            self.previous = self.current;
+            self.current = target;
+            self.fade_position = 0;
+        }
+    }
+
+    /// Returns the peaks of the output and of the signal that entered the loop.
+    fn run(&mut self, frames: &mut [Frame]) -> (f32, f32) {
         let p = self.params;
         let ping = p[8] >= 0.5;
         let freeze = p[11] >= 0.5;
@@ -542,36 +568,8 @@ impl Processor for Delay {
         let output = p[13] * 2.0;
         let width = p[20] * 2.0;
         let target = self.target(self.spb);
-        if self.current[0] == 0.0 {
-            self.current = target;
-            self.previous = target;
-        }
-        if fade {
-            if self.fade_position == self.fade_frames
-                && self
-                    .current
-                    .iter()
-                    .zip(target)
-                    .any(|(current, target)| (target - current).abs() > 0.5)
-            {
-                self.previous = self.current;
-                self.current = target;
-                self.fade_position = 0;
-            }
-        } else {
-            self.fade_position = self.fade_frames;
-        }
-
         let phase_inc = exp_map(p[9], 0.05, 8.0) / self.rate;
         let wow_depth = p[10] * if tape { 12.0 } else { 6.0 } * (self.rate / 44100.0) as f32;
-        let in_silent = silent(frames);
-        if in_silent && !freeze && self.sleep.idle {
-            self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
-            if let Some(meter) = &mut self.meter {
-                meter.silence(frames.len(), self.rate);
-            }
-            return;
-        }
 
         // Before the first input (or after clearing), the rings and all filter
         // memories contain zeros. Advance the clocks without interpolating zeros.
@@ -607,10 +605,7 @@ impl Processor for Delay {
             if let Some(meter) = &mut self.meter {
                 meter.push_silence(frames.len(), self.rate);
             }
-            let flight =
-                self.current[0].max(self.current[1]).ceil() as u64 + self.diffusion_delay() as u64;
-            self.sleep.observe(true, 0.0, 0.0, frames.len(), flight);
-            return;
+            return (0.0, 0.0);
         }
         self.empty_loop = false;
 
@@ -618,7 +613,7 @@ impl Processor for Delay {
         let lp = one_pole(exp_map(p[17], 200.0, 20_000.0), self.rate);
         let tape_coefficient = one_pole(8000.0, self.rate);
         let drive = 1.0 + 2.0 * p[6];
-        let inverse_drive = tanh_precise(drive).recip();
+        let inverse_drive = tanh(drive).recip();
         let diffusion_gain = (0.62 * f64::from(p[15])) as f32;
         let mono_coefficient = one_pole(exp_map(p[21], 30.0, 500.0), self.rate);
         let mut output_peak = 0.0_f32;
@@ -676,7 +671,7 @@ impl Processor for Delay {
                     if tape {
                         self.tape[channel] =
                             tape_coefficient.fma(feed - self.tape[channel], self.tape[channel]);
-                        feed = tanh_precise(self.tape[channel] * drive) * inverse_drive;
+                        feed = tanh(self.tape[channel] * drive) * inverse_drive;
                     }
                 }
                 for diffuser in &mut self.diffusion[channel] {
@@ -708,15 +703,7 @@ impl Processor for Delay {
         if let Some(meter) = &mut self.meter {
             meter.end();
         }
-        let flight =
-            self.current[0].max(self.current[1]).ceil() as u64 + self.diffusion_delay() as u64;
-        self.sleep.observe(
-            in_silent && !freeze,
-            output_peak,
-            feed_peak,
-            frames.len(),
-            flight,
-        );
+        (output_peak, feed_peak)
     }
 }
 

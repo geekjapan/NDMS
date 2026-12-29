@@ -25,10 +25,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    Frame, ModulatorObservers, RenderError, TrackSource,
-    effects::{Effects, segment_span},
-    instrument_automation::Cable,
-    rack,
+    Frame, ModulatorObservers, RenderError, TrackSource, effects::Effects, host_call::HostCall,
+    instrument_automation::Cable, rack,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -591,12 +589,13 @@ impl Modulation {
         // Nota applies CV once per render segment, which a tempo change ends as well.
         let held = self.segment.filter(|segment| frame < segment.end);
         let segment = held.unwrap_or_else(|| {
-            let end = frame.saturating_add(left as u64);
-            let tempo_clock = rolling.then_some((tempo, rate));
-            let frames = segment_span(end, tempo_clock, frame, 1) as u64;
+            let call = HostCall {
+                start: frame,
+                end: frame.saturating_add((left as u64).min(MAX_SEGMENT_FRAMES)),
+            };
             CvSegment {
-                end: frame.saturating_add(frames.min(MAX_SEGMENT_FRAMES)),
-                beat: tempo.frame_to_beat(frame, rate),
+                end: (call.around(rolling.then_some((tempo, rate)), frame, 1)).end,
+                beat: tempo.playback_beat_at_sample(frame as f64, rate),
                 seconds: frame as f64 / rate,
             }
         });

@@ -57,6 +57,11 @@ impl TempoMap {
         }
     }
 
+    /// The song frame nearest to `beat` on the playback clock.
+    pub fn playback_frame_at(&self, beat: f64, rate: f64) -> u64 {
+        self.playback_sample_at(beat, rate).round() as u64
+    }
+
     /// Locate an automation breakpoint on the same clock as playback_beat_at_sample.
     pub fn playback_sample_at(&self, beat: f64, rate: f64) -> f64 {
         let Some(table) = &self.playback else {

@@ -132,3 +132,41 @@ fn replacing_session_drops_export_dialog_and_late_completion() {
     assert!(app.modal.is_none());
     assert_eq!(app.notice.as_ref().unwrap().message, "New project");
 }
+
+#[test]
+fn stem_progress_is_one_bar_that_never_moves_back() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut manifest = ndms_project::ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}]);
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(manifest)
+        .unwrap();
+    let job = files::ExportJob::start(
+        &Context::default(),
+        &document,
+        scratch.path().join("stems"),
+        ExportMode::Stems,
+        ExportOptions {
+            range: Some(0..200_000),
+            normalize: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = None;
+    let report = loop {
+        assert!(Instant::now() < deadline);
+        let result = job.poll();
+        let share = job.progress().1;
+        assert!(share >= last, "{share:?} after {last:?}");
+        last = share;
+        if let Some(report) = result {
+            break report.unwrap();
+        }
+        thread::yield_now();
+    };
+    assert_eq!(report.files.len(), 3);
+    assert_eq!(last, Some(1.0));
+}

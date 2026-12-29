@@ -52,6 +52,7 @@ pub(super) struct SleepGate {
     pub(super) call: DeviceCall,
     silent: bool,
     feed: f32,
+    heard: bool,
     held_feed: f32,
     quiet: usize,
     asleep: bool,
@@ -65,6 +66,7 @@ impl SleepGate {
         if self.call.starts() {
             self.silent = true;
             self.feed = 0.0;
+            self.heard = false;
             self.slept = 0;
         }
         remaining
@@ -124,9 +126,30 @@ impl SleepGate {
         self.stay_awake();
     }
 
+    /// Like [`Self::observe_tail`], for a device that measures its tail only in calls without input.
+    pub(super) fn observe_silent_tail(
+        &mut self,
+        input: bool,
+        quiet: bool,
+        feed: f32,
+        flight: usize,
+    ) {
+        self.heard |= input;
+        if self.heard {
+            self.feed = 0.0;
+        }
+        self.observe_tail(quiet, if self.heard { 0.0 } else { feed }, flight);
+    }
+
     pub(super) fn stay_awake(&mut self) {
         self.quiet = 0;
         self.asleep = false;
+    }
+
+    /// Wake the device for an edit and forget the tail that it has measured.
+    pub(super) fn edited(&mut self) {
+        self.stay_awake();
+        self.held_feed = 0.0;
     }
 }
 

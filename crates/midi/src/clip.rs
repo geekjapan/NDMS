@@ -45,11 +45,24 @@ pub(crate) struct Clock<'a> {
     sample_phase: f64,
     beat: f64,
     override_bpm: Option<f64>,
+    /// Samples in a beat of a song without a tempo lane.
+    fixed: Option<f64>,
 }
 
 impl<'a> Clock<'a> {
+    /// The clock of the song. Without a tempo lane a clip beat falls on
+    /// `clip start * spb + beat * spb`, truncated as it is (RenderMidiAndSynth.cpp 126-153).
+    /// The pinned build fuses the second product on ARM, and so does NDMS everywhere.
     pub fn new(map: &'a TempoMap, rate: f64) -> Self {
-        Self::anchored(map, rate, 0.0, 0.0, 0.0, None)
+        Self::displaced(map, rate, 0.0)
+    }
+
+    /// The song clock for a render whose frames lie `sample_phase` after whole samples.
+    pub fn displaced(map: &'a TempoMap, rate: f64, sample_phase: f64) -> Self {
+        Self {
+            fixed: (!map.has_tempo_lane()).then(|| rate * 60.0 / map.bpm_at(0.0)),
+            ..Self::anchored(map, rate, 0.0, sample_phase, 0.0, None)
+        }
     }
 
     pub fn anchored(
@@ -67,6 +80,7 @@ impl<'a> Clock<'a> {
             sample_phase,
             beat,
             override_bpm,
+            fixed: None,
         }
     }
 
@@ -87,29 +101,19 @@ impl<'a> Clock<'a> {
     }
 
     fn sample(&self, beat: f64, offset_ms: f64) -> f64 {
+        if let Some(spb) = self.fixed {
+            let sample = beat * spb + self.sample_offset(offset_ms);
+            return on_output_grid(sample, self.sample_phase, false);
+        }
         snap_sample(
             self.anchor_sample + self.time_at(beat) * self.rate + self.sample_offset(offset_ms)
                 - self.sample_phase,
         )
     }
 
-    /// Samples per beat while one tempo leads the song, as in `Transport::samplesPerBeat`.
-    fn fixed_spb(&self) -> Option<f64> {
-        (self.override_bpm.is_none() && !self.map.has_tempo_lane())
-            .then(|| self.rate * 60.0 / self.map.bpm_at(0.0))
-    }
-
-    /// The output sample of an Arrangement beat, by `EngineRuntime::renderSampleAtBeat`.
-    fn song_sample(&self, beat: f64) -> f64 {
-        match self.fixed_spb() {
-            Some(spb) => on_output_grid(beat * spb, self.sample_phase, false),
-            None => self.sample(beat, 0.0),
-        }
-    }
-
     fn time_at(&self, beat: f64) -> f64 {
         self.override_bpm.map_or_else(
-            || self.map.seconds_at(beat) - self.map.seconds_at(self.beat),
+            || self.map.playback_sample_at(beat, 1.0) - self.map.playback_sample_at(self.beat, 1.0),
             |bpm| (beat - self.beat) * (60.0 / bpm),
         )
     }
@@ -118,8 +122,8 @@ impl<'a> Clock<'a> {
         let elapsed = (frame + self.sample_phase - self.anchor_sample) / self.rate;
         self.override_bpm.map_or_else(
             || {
-                self.map
-                    .beat_at_seconds(self.map.seconds_at(self.beat) + elapsed)
+                let anchor = self.map.playback_sample_at(self.beat, 1.0);
+                self.map.playback_beat_at_sample(anchor + elapsed, 1.0)
             },
             |bpm| self.beat + elapsed * (bpm / 60.0),
         )
@@ -358,14 +362,20 @@ struct Occurrence {
 
 impl Occurrence {
     /// The output samples of a note in an Arrangement pass (RenderMidiAndSynth.cpp:125-152).
-    fn note_edges(&self, note: &Note, clock: &Clock<'_>, spb: f64, shift_ms: [f64; 2]) -> [f64; 2] {
+    /// `shift_ms` holds the delays of the track and the articulation.
+    fn note_edges(&self, note: &Note, clock: &Clock<'_>, shift_ms: [f64; 2]) -> [f64; 2] {
+        let on = note.start.max(self.begin);
+        let off = note.start + note.length;
+        let Some(spb) = clock.fixed else {
+            let shift = shift_ms[0] + shift_ms[1];
+            return [on, off.min(self.end)].map(|beat| clock.sample(self.origin + beat, shift));
+        };
         let [start, end] = self.song.map(|beat| beat * spb);
-        let at = |beat: f64| start + (beat - self.begin) * spb;
+        let at = |beat: f64| (beat - self.begin).mul_add(spb, start);
         let samples_per_ms = clock.rate / 1000.0;
-        let shift = shift_ms[0] * samples_per_ms + shift_ms[1] * samples_per_ms;
-        let on = at(note.start.max(self.begin));
-        let off = at(note.start + note.length).min(end);
-        [on, off].map(|sample| on_output_grid(sample + shift, clock.sample_phase, false))
+        let shift = shift_ms[1].mul_add(samples_per_ms, shift_ms[0] * samples_per_ms);
+        [at(on), at(off).min(end)]
+            .map(|sample| on_output_grid(sample + shift, clock.sample_phase, false))
     }
 }
 
@@ -383,9 +393,9 @@ impl crate::Track {
     ) -> Result<(), MidiError> {
         let first = self
             .loop_resets
-            .partition_point(|&(beat, _)| clock.song_sample(beat) < sink.window.start as f64);
+            .partition_point(|&(beat, _)| clock.sample(beat, 0.0) < sink.window.start as f64);
         for &(beat, event) in &self.loop_resets[first..] {
-            let sample = clock.song_sample(beat);
+            let sample = clock.sample(beat, 0.0);
             if sample >= sink.window.end as f64 {
                 break;
             }
@@ -454,6 +464,15 @@ impl Clip {
         let window = self.arrangement_occurrence(occurrence)?;
         let length = (note.start + note.length).min(window.end) - note.start.max(window.begin);
         (length > 0.0).then_some(length)
+    }
+
+    /// Onset and release on the song's sample axis.
+    pub fn note_span(&self, note: &Note, occurrence: u32, clock: &Clock<'_>) -> Option<(f64, f64)> {
+        self.note_length(note, occurrence)?;
+        let pass = self.arrangement_occurrence(occurrence)?;
+        let shift = note.articulation.as_ref().map_or(0.0, |art| art.shift);
+        let [on, off] = pass.note_edges(note, clock, [self.shift_ms, shift]);
+        Some((on, off))
     }
 
     pub fn expression_at(
@@ -576,18 +595,12 @@ impl Clip {
                 let shift = self.shift_ms + art.map_or(0.0, |entry| entry.shift);
                 let note_beat = occurrence.origin + note.start;
                 let on_beat = occurrence.origin + note.start.max(occurrence.begin);
-                let mut end = note.start + note.length;
-                if !session {
-                    end = end.min(occurrence.end);
-                }
-                let [on_sample, off_sample] = match clock.fixed_spb().filter(|_| !session) {
-                    Some(spb) => {
-                        let shift = [self.shift_ms, art.map_or(0.0, |entry| entry.shift)];
-                        occurrence.note_edges(note, clock, spb, shift)
-                    }
-                    None => {
-                        [on_beat, occurrence.origin + end].map(|beat| clock.sample(beat, shift))
-                    }
+                let [on_sample, off_sample] = if session {
+                    let end = note.start + note.length;
+                    [on_beat, occurrence.origin + end].map(|beat| clock.sample(beat, shift))
+                } else {
+                    let shift = [self.shift_ms, art.map_or(0.0, |entry| entry.shift)];
+                    occurrence.note_edges(note, clock, shift)
                 };
                 let on_sample = if session {
                     on_sample.max(clock.sample(start, 0.0))
@@ -596,6 +609,7 @@ impl Clip {
                 };
                 // Rounding can leave a sliver of a note on the edge of a loop pass. Nota sorts its
                 // release before its attack, so the note would hang.
+                let end = (note.start + note.length).min(occurrence.end);
                 let sliver = end - note.start.max(occurrence.begin) <= 1e-9;
                 if sliver && !session && off_sample.floor() <= on_sample.floor() {
                     continue;
@@ -699,7 +713,7 @@ impl Clip {
                     })?;
                 }
             }
-            let curve = ControllerClock::new(clock, &occurrence, session);
+            let curve = ControllerClock::new(clock, &occurrence);
             for controller in controllers {
                 let source = if session || controller.channel != 0 || dest.role != 0 {
                     CurveSource::OtherClip
@@ -744,26 +758,21 @@ struct ControllerClock<'a> {
 }
 
 impl<'a> ControllerClock<'a> {
-    fn new(clock: &'a Clock<'a>, pass: &Occurrence, session: bool) -> Self {
-        let sample = |beat| match session {
-            true => clock.sample(beat, 0.0),
-            false => clock.song_sample(beat),
-        };
-        let [start, end] = pass.song.map(sample);
-        let fixed = clock.fixed_spb().filter(|_| !session);
+    fn new(clock: &'a Clock<'a>, pass: &Occurrence) -> Self {
+        let [start, end] = pass.song.map(|beat| clock.sample(beat, 0.0));
         Self {
             clock,
             origin: pass.origin,
             start,
             end,
-            fixed: fixed.map(|spb| (pass.origin * spb, spb)),
+            fixed: clock.fixed.map(|spb| (pass.origin * spb, spb)),
         }
     }
 
     /// The output sample of a recorded point, with a hair of slack: it sat on a whole sample.
     fn point(&self, beat: f64) -> f64 {
         let sample = match self.fixed {
-            Some((origin, spb)) => origin + beat * spb - self.clock.sample_phase,
+            Some((origin, spb)) => beat.mul_add(spb, origin) - self.clock.sample_phase,
             None => self.clock.sample(self.origin + beat, 0.0),
         };
         sample + 1e-6

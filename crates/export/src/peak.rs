@@ -1,38 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
-
-use ndms_effects::{TruePeakCoeffs, TruePeakMeter, true_peak_coeffs};
+// Export peak measurement adapted from TruePeakScanner.cs in Nota at ea4778c2.
 
 use crate::Frame;
 
+/// The largest sample or Catmull-Rom value between two samples. The native limiter's meter
+/// reads up to 1 dB more from a short pulse, but Nota does not normalize with it.
+#[derive(Default)]
 pub(super) struct TruePeak {
-    channels: [TruePeakMeter; 2],
-    coefficients: TruePeakCoeffs,
+    last: [Frame; 3],
+    seen: usize,
     peak: f32,
-}
-
-impl Default for TruePeak {
-    fn default() -> Self {
-        Self {
-            channels: [TruePeakMeter::default(); 2],
-            coefficients: true_peak_coeffs(),
-            peak: 0.0,
-        }
-    }
 }
 
 impl TruePeak {
     pub fn feed(&mut self, frames: &[Frame]) {
         for &frame in frames {
-            for (meter, sample) in self.channels.iter_mut().zip(frame) {
-                self.peak = self.peak.max(meter.detect(sample, &self.coefficients));
+            let [first, second, third] = self.last;
+            for (channel, &sample) in frame.iter().enumerate() {
+                self.peak = self.peak.max(sample.abs());
+                if self.seen >= 3 {
+                    self.segment([first, second, third, frame].map(|frame| frame[channel]));
+                }
             }
+            self.last = [second, third, frame];
+            self.seen = (self.seen + 1).min(3);
         }
     }
 
-    pub fn gain(mut self) -> f32 {
-        // Drain the delayed FIR against silence beyond the exported range.
-        self.feed(&[[0.0; 2]; 15]);
+    fn segment(&mut self, [p0, p1, p2, p3]: [f32; 4]) {
+        let c1 = 0.5 * (p2 - p0);
+        let c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+        let c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2);
+        for t in [0.25, 0.5, 0.75] {
+            self.peak = self.peak.max((((c3 * t + c2) * t + c1) * t + p1).abs());
+        }
+    }
+
+    pub fn gain(&self) -> f32 {
         if self.peak > 1e-6 {
             0.891_250_9 / self.peak
         } else {
@@ -50,7 +55,9 @@ mod tests {
         let mut peak = TruePeak::default();
         peak.feed(&[[0.0; 2], [0.1, -0.5]]);
         peak.feed(&[[0.1, -0.5]]);
-        // Nota's pinned native TruePeakMeter measures 0.631176293 for this pair.
-        assert!((peak.gain() * 0.631_176_3 - 0.891_250_9).abs() < 1e-6);
+        // The segment needs the sample after it (TruePeakScanner.cs 41-46).
+        assert_eq!(peak.gain(), 0.891_250_9 / 0.5);
+        peak.feed(&[[0.0; 2]]);
+        assert_eq!(peak.gain(), 0.891_250_9 / 0.5625);
     }
 }

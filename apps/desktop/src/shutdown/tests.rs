@@ -228,7 +228,7 @@ fn quit_during_a_long_export_waits_for_cancellation_and_can_be_abandoned() {
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !matches!(job.progress(), ExportProgress::Rendering { completed, .. } if completed > 0)
+        while !matches!(job.progress().0, ExportProgress::Rendering { completed, .. } if completed > 0)
         {
             assert!(Instant::now() < deadline, "render did not start");
             assert!(job.poll().is_none(), "render stopped before cancellation");

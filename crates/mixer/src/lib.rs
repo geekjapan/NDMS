@@ -575,9 +575,10 @@ impl Mixer {
                 beats.fill(beat);
             } else if self.graph.automated {
                 for (offset, beat) in beats.iter_mut().enumerate() {
-                    *beat = self
-                        .tempo
-                        .frame_to_beat(start.saturating_add(offset as u64), self.sample_rate);
+                    *beat = self.tempo.playback_beat_at_sample(
+                        start.saturating_add(offset as u64) as f64,
+                        self.sample_rate,
+                    );
                 }
             }
             let silent = &self.silent[..block.len()];
@@ -784,7 +785,10 @@ impl Mixer {
     }
 
     pub fn hold_automation_at(&mut self, frame: Option<u64>) {
-        self.held_beat = frame.map(|frame| self.tempo.frame_to_beat(frame, self.sample_rate));
+        self.held_beat = frame.map(|frame| {
+            self.tempo
+                .playback_beat_at_sample(frame as f64, self.sample_rate)
+        });
         if let Some(beat) = self.held_beat {
             self.last_beat = beat;
             self.has_processed = true;

@@ -631,9 +631,9 @@ impl Lane {
         };
         let slot = id.slot.unwrap();
         let clock = &effects.clock;
-        let beat = clock.tempo.frame_to_beat(start, clock.sample_rate);
-        let context = clock.context(start, beat, (frames.len(), true), None, None);
-        let ramp = clock.host_span(effects.segment(id.node), start, frames.len());
+        let call = clock.call(effects.segment(id.node), start, frames.len());
+        let clock = clock.at(call, call.start, start, None);
+        let ramp = call.left(start);
         let latency = effects.latency(id);
         let State::Idle(mut job) =
             std::mem::replace(&mut self.states[offset], State::Pending { id, output })
@@ -653,6 +653,7 @@ impl Lane {
             *tail = Tail::Fed;
         }
         effect.set_ramp_frames(ramp);
+        effect.set_bar_numerator(clock.bar_numerator);
         job.effect = Some(effect);
         job.frames = frames.len();
         job.audio[..frames.len()].copy_from_slice(frames);
@@ -660,7 +661,7 @@ impl Lane {
         if key.connected {
             job.key[..frames.len()].copy_from_slice(key.frames);
         }
-        job.clock = context;
+        job.clock = super::device_context(&clock, start, true, None);
         self.mail.slots[offset].request.put(job);
         if offset == 0
             && let Some(worker) = self.mail.worker.get()

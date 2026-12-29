@@ -213,8 +213,10 @@ impl Arp {
             ..block
         };
         let until = block.beat_at(end);
-        // Free steps are equally spaced in seconds, sync steps in beats.
-        let free = p[1] <= 0.5;
+        let last = block.sample_at(end);
+        // Sync steps are equally spaced in beats. Free steps are spaced in seconds, which are
+        // beats at one tempo inside a host call (Arpeggiator.cpp 480-486).
+        let free = p[1] <= 0.5 && block.call.is_none();
         let time = |beat| {
             if free {
                 block.tempo.seconds_at(beat)
@@ -231,6 +233,8 @@ impl Arp {
         };
         let step = if free {
             1. / f64::from(p[2].max(0.1))
+        } else if p[1] <= 0.5 {
+            block.sample_rate / f64::from(p[2].max(0.1)) / block.spb.max(1.)
         } else {
             DIVISIONS[p[0].round().clamp(0., 7.) as usize]
         };
@@ -250,7 +254,7 @@ impl Arp {
                 }
                 let beat = song(position);
                 let at = slice.sample(beat);
-                if at < slice.sample(slice.beat) || at >= slice.sample(until) {
+                if at < slice.sample_at(0) || at >= last {
                     continue;
                 }
                 let pattern = if retrigger == 2 {
@@ -259,25 +263,24 @@ impl Arp {
                 } else {
                     k
                 };
-                self.fire_pending(slice, start, beat, true, out);
+                self.fire_pending(slice, start, at, true, out);
                 self.emit_step(p, slice, start, k, pattern, position, step, song, out);
             }
         } else if self.held.is_empty() && self.repeats.is_empty() && self.releases.is_empty() {
             self.step = -1;
         }
-        self.fire_pending(slice, start, until, false, out);
+        self.fire_pending(slice, start, last, false, out);
     }
 
     fn fire_pending(
         &mut self,
         block: Block,
         origin: u32,
-        until: f64,
+        end: i64,
         inclusive_off: bool,
         out: &mut Output<'_>,
     ) {
-        let start = block.sample(block.beat);
-        let end = block.sample(until);
+        let start = block.sample_at(0);
         loop {
             let on = self
                 .repeats
@@ -397,16 +400,14 @@ impl Arp {
             index..index + 1
         };
         let sub = step / f64::from(ratchet);
-        let start = block.sample(block.beat);
+        let start = block.sample_at(0);
         for r in 0..ratchet {
             let on = position + f64::from(r) * sub;
             let on_beat = song(on);
             let mut off_beat = song(on + len * sub * f64::from(p[3].clamp(0.0, 2.0)));
             // At ties the host delivers releases first. Keep a zero gate paired.
             if block.sample(off_beat) == block.sample(on_beat) {
-                off_beat = block
-                    .tempo
-                    .beat_at_sample(block.sample(on_beat) as f64 + 1., block.sample_rate);
+                off_beat = block.next_sample(on_beat);
             }
             for i in selected.clone() {
                 let i = sequence_index(i, range, order);

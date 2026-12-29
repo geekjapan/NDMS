@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // Adapted from RackDevice.cpp and RackCore.h at Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 
+use std::ops::Range;
+
 use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidechain};
 use serde_json::json;
 
@@ -43,10 +45,34 @@ pub struct AudioRack {
     readback: Option<RackReadback>,
 }
 
+/// The transport a device reads when its own automation splits a rack's call.
+#[derive(Clone, Copy, Debug)]
+pub struct CallClock {
+    pub beat: f64,
+    pub bpm: f64,
+    pub beats_per_bar: f64,
+    pub bar_numerator: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ChildCall {
+    start: u64,
+    end: u64,
+    clock: Option<CallClock>,
+}
+
+impl ChildCall {
+    const WHOLE: Self = Self {
+        start: 0,
+        end: u64::MAX,
+        clock: None,
+    };
+}
+
 struct PreparedChain {
     devices: Vec<AudioChild>,
     /// Shorter ramp spans set by the devices' own automation for the next call.
-    ramp_limits: Vec<usize>,
+    calls: Vec<ChildCall>,
     gain: Level,
     pan: Level,
     active: bool,
@@ -370,7 +396,7 @@ impl AudioRack {
             }
             timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
-                ramp_limits: vec![usize::MAX; devices.len()],
+                calls: vec![ChildCall::WHOLE; devices.len()],
                 devices,
                 gain: Level::new(chain.gain),
                 pan: Level::new(chain.pan),
@@ -568,15 +594,24 @@ impl AudioRack {
         }
     }
 
-    /// End a chain device's next ramp at its own automation split. Other devices keep the
-    /// span given by [`Processor::set_ramp_frames`].
-    pub fn limit_chain_ramp(&mut self, chain: usize, slot: usize, frames: usize) {
-        if let Some(limit) = self
+    /// Narrow a chain device's next call to the song frames of its own automation split.
+    /// The device then reads the clock that `clock` gives for the narrowed call. Other
+    /// devices keep the rack's clock and the span given by [`Processor::set_ramp_frames`].
+    pub fn limit_chain_call(
+        &mut self,
+        chain: usize,
+        slot: usize,
+        frames: Range<u64>,
+        clock: impl FnOnce(Range<u64>) -> Option<CallClock>,
+    ) {
+        if let Some(call) = self
             .chains
             .get_mut(chain)
-            .and_then(|chain| chain.ramp_limits.get_mut(slot))
+            .and_then(|chain| chain.calls.get_mut(slot))
         {
-            *limit = (*limit).min(frames);
+            call.start = call.start.max(frames.start);
+            call.end = call.end.min(frames.end);
+            call.clock = clock(call.start..call.end);
         }
     }
 
@@ -621,8 +656,10 @@ impl AudioRack {
         for (i, frames) in frames.chunks_mut(cap).enumerate() {
             let offset = i * cap;
             for chain in &mut self.chains {
-                for (device, limit) in chain.devices.iter_mut().zip(&chain.ramp_limits) {
-                    device.set_ramp_frames(ramp.min(*limit).saturating_sub(offset));
+                for (device, call) in chain.devices.iter_mut().zip(&chain.calls) {
+                    let limit = usize::try_from(call.end.saturating_sub(context.start_frame))
+                        .unwrap_or(usize::MAX);
+                    device.set_ramp_frames(ramp.min(limit).saturating_sub(offset));
                 }
             }
             let ctx = ProcessContext {
@@ -634,7 +671,7 @@ impl AudioRack {
             self.process_chunk(frames, ctx, offset, &mut sidechain);
         }
         for chain in &mut self.chains {
-            chain.ramp_limits.fill(usize::MAX);
+            chain.calls.fill(ChildCall::WHOLE);
         }
     }
 
@@ -666,7 +703,7 @@ impl AudioRack {
             for (index, chain) in self.chains.iter_mut().enumerate() {
                 let mut peak = 0.0_f32;
                 if chain.active {
-                    chain.render(index, sum, ctx, offset, sidechain);
+                    chain.render(index, sum, (ctx, self.sample_rate), offset, sidechain);
                     let gain = chain.gain.get();
                     for sample in sum.iter_mut().flatten() {
                         *sample *= gain;
@@ -693,7 +730,7 @@ impl AudioRack {
                     continue;
                 }
                 scratch.copy_from_slice(input);
-                chain.render(index, scratch, ctx, offset, sidechain);
+                chain.render(index, scratch, (ctx, self.sample_rate), offset, sidechain);
                 chain.delay.process(scratch);
                 let (gain, pan) = (chain.gain.get(), chain.pan.get());
                 let left = gain * (1. - pan.max(0.));
@@ -729,7 +766,7 @@ impl PreparedChain {
         &mut self,
         chain: usize,
         frames: &mut [Frame],
-        ctx: ProcessContext<'a>,
+        (ctx, rate): (ProcessContext<'a>, f64),
         offset: usize,
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
@@ -742,6 +779,18 @@ impl PreparedChain {
                     .get(offset..offset + frames.len())
                     .map(|frames| Sidechain { frames, ..key })
             });
+            let ctx = match self.calls[slot].clock {
+                Some(clock) => {
+                    device.set_bar_numerator(clock.bar_numerator);
+                    ProcessContext {
+                        beat: clock.beat + offset as f64 * clock.bpm / (rate * 60.),
+                        bpm: clock.bpm,
+                        beats_per_bar: clock.beats_per_bar,
+                        ..ctx
+                    }
+                }
+                None => ctx,
+            };
             device.process(frames, ProcessContext { sidechain, ..ctx });
         }
     }

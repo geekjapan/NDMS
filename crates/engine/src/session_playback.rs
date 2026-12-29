@@ -513,7 +513,8 @@ impl Renderer {
         {
             return midi.player.beat();
         }
-        self.tempo.frame_to_beat(self.position, self.sample_rate)
+        self.tempo
+            .playback_beat_at_sample(self.position as f64, self.sample_rate)
     }
 
     /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
@@ -889,7 +890,7 @@ impl Renderer {
 
     /// Resolve an Arrangement beat against this graph's prepared clock.
     pub fn arrangement_frame_at(&self, beat: f64) -> u64 {
-        self.tempo.beat_to_frame(beat, self.sample_rate)
+        self.tempo.playback_frame_at(beat, self.sample_rate)
     }
 
     /// The latest applied scene signature, if any. An authored meter lane leads DSP.
@@ -900,12 +901,6 @@ impl Renderer {
     /// Read the last applied scene clock change once, including automatic follows.
     pub fn take_scene_clock_change(&mut self) -> Option<SceneClockChange> {
         self.midi.as_mut()?.player.take_scene_clock_change()
-    }
-
-    pub fn has_session_clock(&self) -> bool {
-        self.midi
-            .as_ref()
-            .is_some_and(|midi| midi.uses_player() || midi.player.scene_meter().is_some())
     }
 
     /// Reserve readback for the next span on the control thread. Rendering appends

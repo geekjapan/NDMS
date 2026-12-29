@@ -17,13 +17,14 @@ use ndms_mixer::{
     EffectId, NodeId, Parameter, ParameterBlock, Sidechain as MixerSidechain, rack_path,
 };
 use ndms_project::ProjectDocument;
-use ndms_racks::{AudioRack, RackKind};
+use ndms_racks::{AudioRack, CallClock, RackKind};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
 use crate::{
     EffectTarget, Frame, HostedInserts, MIX_FRAMES, RenderError, TrackSource,
     custom::{CustomDevice, CustomPrograms},
+    host_call::HostCall,
     prepare::custom_device,
     rack,
 };
@@ -34,6 +35,8 @@ use crate::{
 use crate::{HostedTelemetry, hosted::HostedProcessor};
 
 const SAMPLE_TOLERANCE: f64 = 1e-7;
+/// Transport.cpp 81 reads the meter this far past the start of a call.
+const METER_TOLERANCE: f64 = 1e-10;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
 mod rack_touch;
@@ -208,8 +211,9 @@ pub(crate) struct Effects {
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
-    /// Where Nota would end the current render segment on the tracks and on Master.
-    segment_end: [u64; 2],
+    /// Nota's current render segment on the tracks and on Master.
+    segments: [HostCall; 2],
+    segment_frame: u64,
     master_keyed: bool,
     pub(crate) offline: bool,
     pub(crate) sleep_inhibited: Option<Arc<AtomicBool>>,
@@ -745,7 +749,8 @@ impl Effects {
             clock,
             tails,
             held_beat: None,
-            segment_end: [0; 2],
+            segments: [HostCall::default(); 2],
+            segment_frame: u64::MAX,
             master_keyed,
             offline: false,
             sleep_inhibited: None,
@@ -905,7 +910,7 @@ impl Effects {
         self.held_beat = preview_position.map(|frame| {
             self.clock
                 .tempo
-                .frame_to_beat(frame, self.clock.sample_rate)
+                .playback_beat_at_sample(frame as f64, self.clock.sample_rate)
         });
         self.offline = offline;
     }
@@ -913,17 +918,23 @@ impl Effects {
     /// Record the frames left in Nota's render segment. Tracks follow the CV control
     /// interval; Master spans the whole callback unless CV or a key feeds it.
     pub(crate) fn begin_segment(&mut self, frame: u64, frames: usize, control: usize) {
-        let end = |frames: usize| frame.saturating_add(frames as u64);
         let master = if self.master_segmented() {
             control
         } else {
             frames
         };
-        self.segment_end = [end(control), end(master)];
+        let continues = frame > self.segment_frame;
+        self.segment_frame = frame;
+        for (segment, frames) in self.segments.iter_mut().zip([control, master]) {
+            let end = frame.saturating_add(frames as u64);
+            if !(continues && frame < segment.end && segment.end == end) {
+                *segment = HostCall { start: frame, end };
+            }
+        }
     }
 
-    pub(crate) fn track_segment_end(&self) -> u64 {
-        self.segment_end[0]
+    pub(crate) fn track_segment(&self) -> HostCall {
+        self.segments[0]
     }
 
     fn master_segmented(&self) -> bool {
@@ -934,12 +945,12 @@ impl Effects {
                 .any(|write| write.effect.node == NodeId::Master)
     }
 
-    /// The segment's end on `node` and whether tempo changes divide it.
-    fn segment(&self, node: NodeId) -> (u64, bool) {
+    /// The segment on `node` and whether tempo changes divide it.
+    fn segment(&self, node: NodeId) -> (HostCall, bool) {
         let rolling = self.held_beat.is_none();
         match node {
-            NodeId::Track(_) => (self.segment_end[0], rolling),
-            NodeId::Master => (self.segment_end[1], rolling && self.master_segmented()),
+            NodeId::Track(_) => (self.segments[0], rolling),
+            NodeId::Master => (self.segments[1], rolling && self.master_segmented()),
         }
     }
 
@@ -1273,7 +1284,7 @@ impl Effects {
             while offset < frames.len() {
                 let frame = start.saturating_add(offset as u64);
                 let span = self.clock.limit_span(frame, frames.len() - offset);
-                leaf.set_ramp_frames(self.clock.host_span(segment, frame, span));
+                leaf.set_ramp_frames(self.clock.call(segment, frame, span).left(frame));
                 leaf.skip_silence(span);
                 offset += span;
             }
@@ -1322,10 +1333,11 @@ impl Effects {
             let beat = self
                 .clock
                 .tempo
-                .frame_to_beat(frame, self.clock.sample_rate);
+                .playback_beat_at_sample(frame as f64, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
-            let host_span = self.clock.host_span(segment, frame, span);
-            let mut ramp = host_span;
+            let segment = self.clock.call(segment, frame, span);
+            let host_span = segment.left(frame);
+            let mut call = segment;
             self.midi_keys.send(
                 id,
                 tracks,
@@ -1368,17 +1380,32 @@ impl Effects {
                     lane.sample_piece(
                         frame,
                         beat,
-                        |grid| self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate),
-                        |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
+                        |grid| {
+                            self.clock
+                                .tempo
+                                .playback_beat_at_sample(grid as f64, self.clock.sample_rate)
+                        },
+                        |beat| {
+                            self.clock
+                                .tempo
+                                .playback_sample_at(beat, self.clock.sample_rate)
+                        },
                         &mut piece,
                     )
                 };
                 span = span.min(piece);
+                let part = self.clock.piece(lane, segment, (frame, beat), piece);
                 if let Some(child) = child {
                     let Insert::Rack(rack) = effect else {
                         unreachable!("validated rack automation")
                     };
-                    rack.limit_chain_ramp(child.0, child.1, piece);
+                    rack.limit_chain_call(child.0, child.1, part.start..part.end, |call| {
+                        let call = HostCall {
+                            start: call.start,
+                            end: call.end,
+                        };
+                        (!preview).then(|| self.clock.at(call, call.start, frame, meter))
+                    });
                     rack.set_chain_parameter(child.0, child.1, parameter, value);
                     if let Some(entry) = self.applied_rack_parameters.iter_mut().find(|entry| {
                         entry.effect == id && entry.child == child && entry.parameter == parameter
@@ -1386,7 +1413,10 @@ impl Effects {
                         entry.value = Some(value);
                     }
                 } else {
-                    ramp = ramp.min(piece);
+                    call = HostCall {
+                        start: call.start.max(part.start),
+                        end: call.end.min(part.end),
+                    };
                     effect.set_parameter(parameter, value);
                 }
             }
@@ -1428,13 +1458,22 @@ impl Effects {
             }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
-            let marker = crate::meter_at(&self.clock.meter, beat, meter);
-            effect.set_bar_numerator(marker.numerator);
-            let context = self
-                .clock
-                .context(frame, beat, (span, !preview), meter, key);
+            // A rack hands on the tempo of a macro split, but not of the first one, and
+            // never its meter (RackDevice.cpp 153–157).
+            let (timed, metered) = match effect {
+                Insert::Rack(_) if call.start == segment.start => (segment, segment.start),
+                Insert::Rack(_) => (call, segment.start),
+                _ => (call, call.start),
+            };
+            let clock = if preview {
+                self.clock.stopped(frame, meter)
+            } else {
+                self.clock.at(timed, metered, frame, meter)
+            };
+            effect.set_bar_numerator(clock.bar_numerator);
+            let context = device_context(&clock, frame, !preview, key);
             let block = &mut frames[offset..end];
-            effect.set_ramp_frames(ramp);
+            effect.set_ramp_frames(call.left(frame));
             match effect {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
                     let &[child] = path else { return None };
@@ -1470,22 +1509,20 @@ fn effect_sidechain<'a>(
     })
 }
 
-/// Frames left in the segment ending at `end`, which Nota also divides at tempo changes.
-pub(crate) fn segment_span(
-    end: u64,
-    tempo: Option<(&TempoMap, f64)>,
-    frame: u64,
-    frames: usize,
-) -> usize {
-    let span = usize::try_from(end.saturating_sub(frame))
-        .unwrap_or(usize::MAX)
-        .max(frames);
-    let change = tempo.and_then(|(tempo, rate)| {
-        let beat = tempo.frame_to_beat(frame, rate) + 1e-8;
-        let until = tempo.sample_at(tempo.next_change_beat(beat)?, rate) - frame as f64;
-        (until > 0.5).then(|| until.ceil() as usize)
-    });
-    change.map_or(span, |until| span.min(until))
+fn device_context<'a>(
+    clock: &CallClock,
+    start_frame: u64,
+    playing: bool,
+    sidechain: Option<Sidechain<'a>>,
+) -> ProcessContext<'a> {
+    ProcessContext {
+        start_frame,
+        beat: clock.beat,
+        bpm: clock.bpm,
+        playing,
+        beats_per_bar: clock.beats_per_bar,
+        sidechain,
+    }
 }
 
 struct EffectClock {
@@ -1516,7 +1553,7 @@ impl EffectClock {
                     .change_beats()
                     .skip(1)
                     .chain(meter_beats)
-                    .map(|beat| tempo.sample_at(beat, sample_rate) - SAMPLE_TOLERANCE),
+                    .map(|beat| tempo.playback_sample_at(beat, sample_rate) - SAMPLE_TOLERANCE),
             );
             boundaries.sort_unstable_by(f64::total_cmp);
             boundaries.dedup();
@@ -1541,39 +1578,68 @@ impl EffectClock {
         })
     }
 
-    /// The span Nota would pass to a device here, before its own automation divides it.
-    fn host_span(&self, (end, tempo): (u64, bool), frame: u64, frames: usize) -> usize {
-        let tempo = tempo.then_some((&self.tempo, self.sample_rate));
-        segment_span(end, tempo, frame, frames)
+    /// The call Nota would make into a device here, before its own automation divides it.
+    fn call(&self, (segment, divided): (HostCall, bool), frame: u64, frames: usize) -> HostCall {
+        let lane = divided.then_some((&self.tempo, self.sample_rate));
+        segment.around(lane, frame, frames)
     }
 
-    fn context<'a>(
+    /// The part of `call` that Nota renders between two splits of `lane`.
+    fn piece(
         &self,
-        start_frame: u64,
-        beat: f64,
-        (span, playing): (usize, bool),
-        session_meter: Option<SessionMeter>,
-        sidechain: Option<Sidechain<'a>>,
-    ) -> ProcessContext<'a> {
-        let bpm = if self.tempo.has_tempo_lane() {
-            let end = self
-                .tempo
-                .frame_to_beat(start_frame.saturating_add(span as u64), self.sample_rate);
-            if end > beat {
-                60.0 * self.sample_rate * (end - beat) / span as f64
-            } else {
-                self.tempo.bpm_at(beat)
-            }
+        lane: &ndms_mixer::Automation,
+        call: HostCall,
+        (frame, beat): (u64, f64),
+        frames: usize,
+    ) -> HostCall {
+        let start = if self.tempo.has_tempo_lane() {
+            lane.piece_start(frame, beat, |beat| {
+                self.tempo.playback_sample_at(beat, self.sample_rate)
+            })
         } else {
-            self.tempo.bpm_at(beat)
+            call.start
         };
-        ProcessContext {
-            start_frame,
+        HostCall {
+            start: call.start.max(start),
+            end: call.end.min(frame.saturating_add(frames as u64)),
+        }
+    }
+
+    /// Beat and tempo that a device reads at `frame` of `call`, and the signature that Nota
+    /// read at `metered`.
+    fn at(
+        &self,
+        call: HostCall,
+        metered: u64,
+        frame: u64,
+        scene: Option<SessionMeter>,
+    ) -> CallClock {
+        let (beat, bpm) = call.clock(&self.tempo, self.sample_rate, frame);
+        let first = self
+            .tempo
+            .playback_beat_at_sample(metered as f64, self.sample_rate);
+        self.clock((beat, bpm), first + METER_TOLERANCE, scene)
+    }
+
+    fn stopped(&self, frame: u64, scene: Option<SessionMeter>) -> CallClock {
+        let beat = self
+            .tempo
+            .playback_beat_at_sample(frame as f64, self.sample_rate);
+        self.clock((beat, self.tempo.bpm_at(beat)), beat, scene)
+    }
+
+    fn clock(
+        &self,
+        (beat, bpm): (f64, f64),
+        metered: f64,
+        scene: Option<SessionMeter>,
+    ) -> CallClock {
+        let marker = crate::meter_at(&self.meter, metered, scene);
+        CallClock {
             beat,
             bpm,
-            playing,
-            beats_per_bar: crate::meter_at(&self.meter, beat, session_meter).beats_per_bar(),
-            sidechain,
+            beats_per_bar: marker.beats_per_bar(),
+            bar_numerator: marker.numerator,
         }
     }
 }

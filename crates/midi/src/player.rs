@@ -1827,6 +1827,13 @@ impl MidiPlayer {
                 self.anchor_beat,
                 self.scene_bpm,
             );
+            // The clips of the song keep its own clock until a scene brings another tempo.
+            let song = Clock::displaced(&self.tempo, self.sample_rate, self.sample_phase);
+            let song = if self.scene_bpm.is_none() {
+                &song
+            } else {
+                &clock
+            };
             let mut sink = Sink::new(&mut self.scratch, MAX_BLOCK_EVENTS, self.position..next);
             if let Some(seam) = self.indexed_seam.take() {
                 for release in timeline.articulation_chase.seam(seam) {
@@ -1839,7 +1846,7 @@ impl MidiPlayer {
                     Source::Silence => {}
                     Source::Arrangement => {
                         if !seam {
-                            track.schedule_loop_resets(&clock, &mut sink)?;
+                            track.schedule_loop_resets(song, &mut sink)?;
                         }
                         if chase
                             && track.arrangements.iter().any(|clip| {
@@ -1861,7 +1868,7 @@ impl MidiPlayer {
                         for clip in &track.arrangements {
                             clip.schedule(
                                 track.destination,
-                                &clock,
+                                song,
                                 Placement::Arrangement,
                                 chase,
                                 timeline.seed,

@@ -3,7 +3,7 @@
 use ndms_effects::{ProcessContext, Processor};
 use ndms_instruments::{Instrument, MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiTimeline};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall, MidiChain};
 use ndms_project::ProjectDocument;
 use ndms_racks::{InstrumentRack, MidiRack, RackKind, RackState};
 use ndms_transport::{MeterMap, TempoMap};
@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::{
     Frame, InstrumentKeys, MIX_FRAMES, RenderError,
     custom::{CustomDevice, CustomPrograms},
-    instrument::push_bounded,
+    host_call::HostCall,
+    instrument::{ClockPoint, push_bounded},
     instrument_automation::AutomationClock,
     midi_automation::{MidiAutomation, Sampling},
     prepare::custom_device,
@@ -314,10 +315,6 @@ impl TrackInstrument {
         if let Self::Rack(rack, _) = self {
             rack.midi_time_jump(beats);
         }
-    }
-
-    pub(crate) fn follows_tempo(&self) -> bool {
-        matches!(self, Self::Rack(..) | Self::Custom(_))
     }
 
     pub(crate) fn custom_faulted(&self) -> bool {
@@ -1003,7 +1000,7 @@ impl TrackMidi {
     pub(crate) fn process(
         &mut self,
         timeline: &MidiTimeline,
-        clock: AutomationClock<'_>,
+        (clock, segment, points): (AutomationClock<'_>, HostCall, &[ClockPoint]),
         start: u64,
         (frames, track, activity, sampling, track_panic): (
             u32,
@@ -1039,9 +1036,26 @@ impl TrackMidi {
             let mut note_limit = MAX_BLOCK_NOTES;
             while offset < frames {
                 let frame = start.saturating_add(u64::from(offset));
-                let beat = clock.beat(frame);
                 let mut span = (frames - offset) as usize;
+                let next = points.partition_point(|point| point.offset <= offset as usize);
+                let clock = points[..next].last().map_or(clock, |point| {
+                    if let Some(next) = points.get(next) {
+                        span = span.min(next.offset - offset as usize);
+                    }
+                    clock.session(start + point.offset as u64, point)
+                });
+                let beat = clock.playback_beat(frame);
+                let call = clock.call(segment, frame, 1);
+                span = span.min(call.left(frame));
+                let rolling = !matches!(sampling, Sampling::Stopped);
+                let midi_call = clock.midi_call(call);
+                stage.set_call(rolling.then_some(midi_call));
                 for (slot, automation) in automation.iter().enumerate() {
+                    if matches!(sampling, Sampling::SongGrid) {
+                        automation.pieces(clock, (frame, beat), call, |child, piece| {
+                            stage.set_piece(slot, child, clock.midi_call(piece));
+                        });
+                    }
                     automation.apply(
                         (clock, sampling),
                         frame,
@@ -1060,16 +1074,15 @@ impl TrackMidi {
                 }
                 let mut overflow = false;
                 let valid = stage.process(
-                    (frame, beat, clock.bpm(beat)),
+                    (frame, clock),
                     (span, track, activity),
                     (piece, note_limit, track_panic),
                     (
                         |note| {
-                            if clip_lengths {
-                                timeline.arrangement_note_length_beats(note)
-                            } else {
-                                None
-                            }
+                            let call = (segment.start, midi_call.samples_per_beat);
+                            clip_lengths
+                                .then(|| timeline.note_length_beats(note, rolling.then_some(call)))
+                                .flatten()
                         },
                         |event| replays.iter().any(|queued| queued.replays_note(event)),
                     ),
@@ -1114,6 +1127,24 @@ impl MidiStage {
         }
     }
 
+    fn set_call(&mut self, call: Option<MidiCall>) {
+        match self {
+            Self::Leaf(_, chain) => chain.set_call(call),
+            Self::Rack(_, rack) => rack.set_call(call),
+            Self::Custom(..) => {}
+        }
+    }
+
+    /// Narrow the call for a device whose own lanes divide it.
+    fn set_piece(&mut self, device: usize, child: Option<(usize, usize)>, piece: MidiCall) {
+        match (self, child) {
+            (Self::Leaf(_, chain), None) => chain.set_device_call(device, piece),
+            (Self::Rack(_, rack), None) => rack.set_call(Some(piece)),
+            (Self::Rack(_, rack), Some((chain, slot))) => rack.set_child_call(chain, slot, piece),
+            _ => {}
+        }
+    }
+
     fn set_automated(
         &mut self,
         device: usize,
@@ -1138,7 +1169,7 @@ impl MidiStage {
 
     fn process(
         &mut self,
-        (start, beat, bpm): (u64, f64, f64),
+        (start, clock): (u64, AutomationClock<'_>),
         (frames, track, activity): (
             u32,
             usize,
@@ -1163,13 +1194,14 @@ impl MidiStage {
                 },
             ),
             Self::Custom(_, custom) => {
+                let beat = clock.beat(start);
                 let _ = custom.process_midi_with_track_panic(
                     frames as usize,
                     input,
                     ndms_custom::ProcessContext {
                         start_frame: start,
                         beat,
-                        bpm,
+                        bpm: clock.bpm(beat),
                         playing: true,
                     },
                     track_panic,

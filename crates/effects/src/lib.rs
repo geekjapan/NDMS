@@ -22,6 +22,7 @@ mod eq;
 pub use eq::{EqAnnotations, EqBandResponse};
 mod eq3;
 pub use eq3::eq3_summary;
+mod fast_math;
 mod idle;
 mod metadata;
 mod modulation;
@@ -1037,5 +1038,5 @@ impl Effect {
 }
 
 pub(crate) fn db_gain(db: f32) -> f32 {
-    10.0_f32.powf(db * 0.05)
+    10.0_f32.powf(db / 20.0)
 }

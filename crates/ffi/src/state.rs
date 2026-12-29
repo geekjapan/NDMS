@@ -13,8 +13,8 @@ use std::{
 };
 
 use ndms_engine::{
-    EffectId, InstrumentParameterEdit, ModulatorObservers, NodeId, PanLaw, Renderer, ScopeObserver,
-    ScopeSample, StreamingPolicy, ValueObserver,
+    EffectId, HostClick, InstrumentParameterEdit, ModulatorObservers, NodeId, PanLaw, Renderer,
+    ScopeObserver, ScopeSample, StreamingPolicy, ValueObserver,
 };
 use ndms_instruments::{MosaicSourceKey, MosaicZoneAsset};
 use ndms_media::{Audio, DiskAudio};
@@ -3524,13 +3524,14 @@ impl Engine {
             .delivered_controller(track, controller)
     }
 
-    pub(crate) fn wrap_pending_seam(&mut self) {
+    /// Report whether the playhead went back to the loop start.
+    pub(crate) fn wrap_pending_seam(&mut self) -> bool {
         let transport = &self.document.manifest()["transport"];
         if !self.playing || transport["loopOn"] != true {
-            return;
+            return false;
         }
         let Some(end) = transport["loopEnd"].as_f64() else {
-            return;
+            return false;
         };
         let end = self.tempo.playback_sample_at(end, self.rate);
         // A half sample left at the beginning of a segment belongs to the next pass.
@@ -3541,7 +3542,9 @@ impl Engine {
                 renderer.wrap_to_loop_start();
             }
             self.position = landing;
+            return true;
         }
+        false
     }
 
     pub(crate) fn render_device(
@@ -3658,7 +3661,8 @@ impl Engine {
     pub(crate) fn render_stopped_preview(
         &mut self,
         out: &mut [[f32; 2]],
-        cue: Option<&mut [[f32; 2]]>,
+        mut cue: Option<&mut [[f32; 2]]>,
+        mut click: Option<&mut HostClick>,
     ) {
         if !out.is_empty() {
             self.meters.clear();
@@ -3673,6 +3677,7 @@ impl Engine {
                     .is_some_and(|lanes| lanes.iter().any(|lane| has_points(&lane["points"])))
             };
             if handoff
+                || click.is_some()
                 || has_points(&manifest["masterVolumeAutomation"])
                 || has_automation(&manifest["master"])
                 || manifest["tracks"].as_array().is_some_and(|tracks| {
@@ -3686,7 +3691,13 @@ impl Engine {
             }
         }
         if let Some(renderer) = self.renderer.as_mut() {
+            if let Some(click) = click.as_deref_mut() {
+                renderer.swap_host_click(click);
+            }
             renderer.process_live_preview(out, cue);
+            if let Some(click) = click {
+                renderer.swap_host_click(click);
+            }
             if !out.is_empty() && renderer.has_mixer_automation() {
                 crate::track_reads::invalidate();
             }
@@ -3698,8 +3709,11 @@ impl Engine {
                 .recycle_routed_capture(events);
         } else {
             out.fill([0.0; 2]);
-            if let Some(cue) = cue {
+            if let Some(cue) = &mut cue {
                 cue.fill([0.0; 2]);
+            }
+            if let Some(click) = click {
+                click.mix_stopped(out, cue);
             }
         }
     }
@@ -3761,11 +3775,12 @@ impl Engine {
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
         loop_record_replace: bool,
+        mut click: Option<&mut HostClick>,
     ) -> Result<(), NotaResult> {
         let first_frame = self.frame();
         let mut monitor = crate::recording::monitor::Block::prepare(self, out.len())?;
         if !self.playing && monitor.is_none() {
-            self.render_stopped_preview(out, cue);
+            self.render_stopped_preview(out, cue, click);
             return Ok(());
         }
         let loop_landing = crate::transport::loop_landing(self, &self.tempo);
@@ -3796,17 +3811,24 @@ impl Engine {
                         .seek_with_phase(first_frame, phase)
                         .map_err(|_| NotaResult::Unknown)?;
                 }
-                if let Some(track) = capture_track {
+                if let Some(click) = click.as_deref_mut() {
+                    renderer.swap_host_click(click);
+                }
+                let rendered = if let Some(track) = capture_track {
+                    meters.clear();
                     freeze
                         .process_capture(renderer.sample_rate(), out, |block, tap| match tap {
                             Some(tap) => renderer.process_freeze_tap(block, track, tap),
                             None => renderer.process(block),
                         })
-                        .map_err(|_| NotaResult::Unknown)?;
-                    meters.clear();
+                        .map_err(|_| NotaResult::Unknown)
                 } else {
-                    meters.render_hosted(renderer, out, cue)?;
+                    meters.render_hosted(renderer, out, cue)
+                };
+                if let Some(click) = click {
+                    renderer.swap_host_click(click);
                 }
+                rendered?;
                 let frame = renderer.position();
                 self.position.advance(frame, out.len(), loop_landing);
                 crate::recording::finish_taps(self);
@@ -3824,13 +3846,16 @@ impl Engine {
                 .observe_session_clock(out.len())
                 .map_err(|_| NotaResult::Unknown)?;
         }
-        if let Some(track) = capture_track {
+        if let Some(click) = click.as_deref_mut() {
+            renderer.swap_host_click(click);
+        }
+        let rendered = if let Some(track) = capture_track {
             self.freeze
                 .process_capture(renderer.sample_rate(), out, |block, tap| match tap {
                     Some(tap) => renderer.process_offline_freeze_tap(block, track, tap),
                     None => renderer.process_offline(block),
                 })
-                .map_err(|_| NotaResult::Unknown)?;
+                .map_err(|_| NotaResult::Unknown)
         } else {
             self.meters.render(
                 (renderer, &mut self.render_workers, self.simulated_device),
@@ -3843,8 +3868,12 @@ impl Engine {
                     }
                 },
                 monitor.as_mut().map(|monitor| (monitor, self.playing)),
-            )?;
+            )
+        };
+        if let Some(click) = click {
+            renderer.swap_host_click(click);
         }
+        rendered?;
         if renderer.faulted() {
             return Err(NotaResult::Unknown);
         }

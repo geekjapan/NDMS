@@ -2,9 +2,10 @@
 // Adapted from Nota's Eq3.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::fast_math::{db_to_linear, exp2, log2};
 use crate::{
-    DeviceState, DspPrepareSpec, EffectError, Frame, LayerWaves, ProcessContext, Processor,
-    ScopeLayout, eq::native_log2, observation::WaveWriter,
+    DeviceState, DspPrepareSpec, EffectError, Frame, Fused, LayerWaves, ProcessContext, Processor,
+    ScopeLayout, observation::WaveWriter,
 };
 use std::f64::consts::{PI, SQRT_2};
 use std::sync::{
@@ -174,8 +175,7 @@ pub fn eq3_summary(p: &[f32; 12]) -> String {
             format!("{value:.0} Hz")
         }
     };
-    let frequency =
-        |low: f64, high: f32, value: f32| low * f64::from((native_log2(high) * value).exp2());
+    let frequency = |low: f64, high: f32, value: f32| low * f64::from(exp2(value * log2(high)));
     let stages = if p[8] >= 0.5 { 8 } else { 4 };
     let mut text = format!(
         "LR{stages} {} dB/oct - low/mid {} - mid/high {}",
@@ -321,9 +321,8 @@ impl Processor for Eq3 {
             return;
         }
         let nyquist_limit = 20_000.0_f64.min(self.rate * 0.45);
-        let high =
-            (500.0 * f64::from((self.params[7] * native_log2(36.0)).exp2())).min(nyquist_limit);
-        let low = (50.0 * f64::from((self.params[6] * native_log2(40.0)).exp2())).min(high * 0.98);
+        let high = (500.0 * f64::from(exp2(self.params[7] * log2(36.0)))).min(nyquist_limit);
+        let low = (50.0 * f64::from(exp2(self.params[6] * log2(40.0)))).min(high * 0.98);
         let lr8 = self.params[8] >= 0.5;
         let damping = if lr8 {
             &[
@@ -344,15 +343,17 @@ impl Processor for Eq3 {
         let high_coeffs = &coefficients[1][..damping.len()];
         let isolator = self.params[10] >= 0.5;
         let target = [0, 1, 2].map(|band| {
-            let offset = if isolator { 24.0 } else { 15.0 };
+            let knob = self.params[band];
             if self.params[band + 3] >= 0.5 {
                 0.0
+            } else if isolator {
+                db_to_linear(knob.fma(30.0, -24.0))
             } else {
-                ((30.0 * self.params[band] - offset) * 0.166_096_4).exp2()
+                db_to_linear((knob - 0.5) * 30.0)
             }
         });
         let bands = self.bands.get_or_insert(target);
-        let output_gain = f64::from(((self.params[9] - 0.5) * 48.0 * 0.166_096_4).exp2());
+        let output_gain = f64::from(db_to_linear((self.params[9] - 0.5) * 48.0));
         let mut peak = 0.0_f32;
         let mut levels = [0.0_f32; 5];
         if let Some(meter) = &mut self.meter {
@@ -360,7 +361,7 @@ impl Processor for Eq3 {
         }
         for frame in frames.iter_mut() {
             for (gain, target) in bands.iter_mut().zip(target) {
-                *gain += (target - *gain) * self.smooth;
+                *gain = (target - *gain).fma(self.smooth, *gain);
             }
             for (channel, sample) in frame.iter_mut().enumerate() {
                 if self.meter.is_some() {

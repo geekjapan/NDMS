@@ -125,6 +125,29 @@ impl Automation {
         }
     }
 
+    /// First frame of the piece that `sample_piece` ends after `frame`.
+    pub fn piece_start(&self, frame: u64, beat: f64, sample_at: impl FnOnce(f64) -> f64) -> u64 {
+        let next = self
+            .points
+            .partition_point(|point| point.beat <= beat + BEAT_TOLERANCE);
+        let Some(previous) = next.checked_sub(1).map(|index| &self.points[index]) else {
+            return 0;
+        };
+        let breakpoint = (sample_at(previous.beat) - SAMPLE_TOLERANCE)
+            .ceil()
+            .max(0.0) as u64;
+        let ramps = self
+            .points
+            .get(next)
+            .is_some_and(|next| next.value != previous.value);
+        let grid = if ramps {
+            frame - frame % AUTOMATION_GRID
+        } else {
+            0
+        };
+        breakpoint.max(grid).min(frame)
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         !self.points.is_empty()
     }

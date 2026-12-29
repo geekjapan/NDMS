@@ -442,6 +442,11 @@ impl HostedOfflineRenderer {
         self.renderer.has_cue_audio()
     }
 
+    /// See [`Renderer::swap_host_click`].
+    pub fn swap_host_click(&mut self, click: &mut crate::HostClick) {
+        self.renderer.swap_host_click(click);
+    }
+
     pub fn process_observed(
         &mut self,
         output: &mut [Frame],
@@ -543,7 +548,7 @@ pub(crate) struct HostedClock {
 impl HostedClock {
     fn prepare(document: &ProjectDocument, rate: f64) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let tempo = TempoMap::from_manifest(manifest)?;
+        let tempo = crate::prepare::playback_tempo(manifest)?;
         let loop_region =
             crate::prepare::loop_window(&manifest["transport"], &tempo, rate)?.map(|window| {
                 ndms_plugins::PluginLoop {
@@ -584,7 +589,7 @@ impl HostedClock {
         let frame = if playing { frame } else { stopped };
         let beat = self
             .tempo
-            .beat_at_sample(frame as f64 + self.phase(), self.rate);
+            .playback_beat_at_sample(frame as f64 + self.phase(), self.rate);
         let meter = self.meter.at_beat(beat + 1e-10).marker;
         let sample_position = i64::try_from(frame).unwrap_or(i64::MAX);
         ndms_plugins::PluginTransport {

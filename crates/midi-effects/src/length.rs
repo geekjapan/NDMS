@@ -212,11 +212,11 @@ impl Length {
         let mut index = 0;
         while index < self.sounding.len() {
             if let Some(off) = self.sounding[index].off
-                && (block.sample(off) < block.sample(beat)
-                    || (inclusive && block.sample(off) == block.sample(beat)))
+                && (block.release_sample(off) < block.release_sample(beat)
+                    || (inclusive && block.release_sample(off) == block.release_sample(beat)))
             {
                 let sound = self.sounding.swap_remove(index);
-                out.push(sound.note.off(block.offset(off), 0.0));
+                out.push(sound.note.off(block.release_offset(off), 0.0));
                 self.finished(sound, off.max(block.beat));
             } else {
                 index += 1;
@@ -230,7 +230,7 @@ impl Length {
             let old = self.sounding[index];
             if legato || old.note.key(sound.note) {
                 self.sounding.swap_remove(index);
-                out.push(old.note.off(block.offset(beat), 0.0));
+                out.push(old.note.off(block.release_offset(beat), 0.0));
                 self.finished(old, beat);
             } else {
                 index += 1;

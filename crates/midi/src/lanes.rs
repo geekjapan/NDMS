@@ -108,7 +108,7 @@ impl MidiTimeline {
         if lanes == 0 {
             return 0;
         }
-        let frame = |beat| self.tempo.beat_to_frame(beat, self.sample_rate);
+        let frame = |beat| self.tempo.playback_frame_at(beat, self.sample_rate);
         let changes: Vec<_> = self.tempo.change_beats().map(frame).collect();
         let mut first = 0;
         let mut most = 0;
