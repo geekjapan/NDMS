@@ -1221,6 +1221,15 @@ impl Language {
             "Local translation file" => "ローカル翻訳ファイル",
             "Fetching available languages…" => "言語一覧を取得しています…",
             "Downloading translation…" => "翻訳をダウンロードしています…",
+            "Downloading {0}…" => "{0} をダウンロードしています…",
+            "Download {0}" => "{0} をダウンロード",
+            "Could not download {0}. {1}" => "{0} をダウンロードできませんでした。{1}",
+            "{0} is ready. Restart" => "{0} が利用できます。再起動",
+            "Not now" => "今はしない",
+            "The selected language is not in the catalog." => "選択した言語は一覧にありません。",
+            "Automatic checks also look for translations and download your saved language if it is missing." => {
+                "自動確認を有効にすると翻訳も確認し、保存した言語が未導入の場合はダウンロードします。"
+            }
             "Finishing previous translation request…" => "前の翻訳リクエストを終了しています…",
             "No downloadable languages were found." => "ダウンロードできる言語が見つかりません。",
             "Could not reach the public translation catalog." => {
@@ -1248,6 +1257,11 @@ impl Language {
             "Could not load translation." => "翻訳を読み込めませんでした。",
             "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
             "Unused translations" => "未使用の翻訳",
+            "Unused translations ({0})" | "Unused translation ({0})" => "未使用の翻訳 ({0})",
+            "{0} · Language not installed. Using English." => {
+                "{0} · 未導入の言語のため、英語で表示しています。"
+            }
+            "{0} · {1} translated · {2} unused" => "{0} · 翻訳率 {1} · 未使用 {2} 件",
             "translated labels" => "項目を翻訳済み",
             "Browser: Back" => "ブラウザーで戻る",
             "Browser: Forward" => "ブラウザーで進む",
@@ -2345,7 +2359,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        prefs.translations.normalize();
+        prefs.translations.normalize(&mut prefs.language);
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
@@ -3674,10 +3688,10 @@ impl Settings {
         )>,
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
+        self.poll_languages(ctx);
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        self.translation_catalog.poll(ctx, &mut draft.translations);
         let before = (
             draft.classic,
             draft.appearance,
@@ -3796,9 +3810,13 @@ impl Settings {
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
+                                ui.small(tr("Automatic checks also look for translations and download your saved language if it is missing."));
                             } else if self.page == Page::Connections {
                                 self.connections.show(ui, &translation);
                             } else if self.page == Page::Language {
+                                if self.current.automatic_update_checks && draft.automatic_update_checks {
+                                    self.translation_catalog.check_list(ctx);
+                                }
                                 if draft.language_restart_pending(&self.startup_translation) {
                                     ui.small(tr("Restart NDMS to apply the language everywhere."));
                                 }
@@ -3932,6 +3950,11 @@ impl Settings {
             }
         }
         if apply {
+            if draft.language != self.current.language
+                || draft.translations != self.current.translations
+            {
+                self.translation_catalog.language_changed(draft);
+            }
             draft.audio_input_setups.retain(|_, setup| {
                 setup.normalize();
                 !setup.is_empty()

@@ -556,3 +556,149 @@ fn f2138_restart_guidance_tracks_pending_language_until_relaunch() {
         |s| s == "適用して再起動" || s == "再起動すると、画面全体に言語の変更が反映されます。"
     ));
 }
+
+#[test]
+fn f2138_language_page_renders_valid_patterns_after_reload_without_replacing_arguments_twice() {
+    let file = serde_json::json!({
+        "formatVersion": 2, "code": "fr", "name": "Test {1}", "plural": "one_is_0_1",
+        "strings": {
+            "preferences.language.loaded_file": "{{{2}}} ignorée · {1} pour {0} · {1}",
+            "ndms.unused_entries": {"one": "Ignorée", "other": "{0} ignorées"},
+            "common.file": "Fichier {{test}}",
+            "common.close": "Fermer {2}"
+        }
+    });
+    let mut prefs = Preferences::default();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("test.json");
+    std::fs::write(&source, file.to_string()).unwrap();
+    prefs.import_test_translation(&source);
+    let mut store = Store::default();
+    eframe::set_value(&mut store, "preferences", &prefs);
+    let mut settings = Settings {
+        current: Preferences::load(Some(&store)),
+        ..Settings::default()
+    };
+    let labels = language_page(&mut settings);
+    assert!(
+        labels
+            .iter()
+            .any(|s| s == "{1} ignorée · 1% pour Test {1} · 1%"),
+        "{labels:?}"
+    );
+    assert!(labels.iter().any(|s| s == "Ignorée"));
+    assert_eq!(
+        settings.current.translation().text("File"),
+        "Fichier {test}"
+    );
+    assert_eq!(settings.current.translation().text("Close"), "Close");
+}
+
+fn synthetic_language(strings: serde_json::Value, plural: &str) -> Translation {
+    let file = serde_json::json!({
+        "formatVersion": 2, "code": "fr", "name": "Test", "plural": plural, "strings": strings
+    });
+    Translation {
+        pack: Some(Pack::parse(&serde_json::to_vec(&file).unwrap()).unwrap()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn f2138_bad_fields_only_fall_back_for_the_broken_entry() {
+    let english = "{0} · {1} translated · {2} unused";
+    for invalid in [
+        "{0} {1}",
+        "{0} {1} {2} {3}",
+        "{0} {1} {2} {name}",
+        "{0} {1} {2} }",
+        "{0} {1} {2",
+        "{0} {1} {2,abc}",
+        "{0} {1} {2,1000000}",
+        "{0} {1} {2:{0}}",
+        "{0} {1} {2} {9999999999999999999999}",
+        "{0} {1} {2} {10}",
+        "",
+        "  ",
+    ] {
+        let tr = synthetic_language(
+            serde_json::json!({
+                "preferences.language.loaded_file": invalid, "common.file": "Fichier"
+            }),
+            "one_is_1",
+        );
+        assert_eq!(
+            tr.format(english, &["Test", "50%", "1"]),
+            "Test · 50% translated · 1 unused",
+            "{invalid}"
+        );
+        assert_eq!(tr.text("File"), "Fichier");
+        assert_eq!(tr.unused_label_count(), 1);
+    }
+    let tr = synthetic_language(
+        serde_json::json!({
+            "preferences.language.loaded_file": "{0}{1}{2,256}".repeat(500)
+        }),
+        "one_is_1",
+    );
+    assert_eq!(
+        tr.format(english, &["Test", "50%", "1"]),
+        "Test · 50% translated · 1 unused"
+    );
+}
+
+#[test]
+fn f2138_counted_forms_preserve_the_rule_and_english_fallback() {
+    let count =
+        |tr: &Translation, n| tr.count("Unused translations ({0})", "Unused translation ({0})", n);
+    for (rule, zero) in [("one_is_0_1", "Une"), ("one_is_1", "  0.0 lignes")] {
+        let tr = synthetic_language(
+            serde_json::json!({
+                "ndms.unused_entries": {"one": "Une", "other": "{0,5:0.0} lignes"}
+            }),
+            rule,
+        );
+        let saved = serde_json::to_vec(&tr.pack).unwrap();
+        let restored = Translation {
+            pack: serde_json::from_slice(&saved).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(count(&restored, 0), zero);
+        assert_eq!(count(&restored, 1), "Une");
+        assert_eq!(count(&restored, 3), "  3.0 lignes");
+    }
+    for invalid in [
+        serde_json::json!("Seulement {0}"),
+        serde_json::json!({"other":"Seulement"}),
+        serde_json::json!({"other":"{0}", "one":"{1}"}),
+        serde_json::json!({"one":"Une"}),
+    ] {
+        let tr = synthetic_language(
+            serde_json::json!({"ndms.unused_entries": invalid}),
+            "one_is_0_1",
+        );
+        assert_eq!(count(&tr, 0), "Unused translations (0)");
+        assert_eq!(count(&tr, 1), "Unused translation (1)");
+    }
+}
+
+#[test]
+fn f2138_stored_labels_are_checked_against_the_current_reference() {
+    let saved = serde_json::json!({
+        "name": "Test", "code": "fr", "problems": [],
+        "labels": {
+            "File": "Fichier", "Close": "{0}",
+            "{0} · Language not installed. Using English.": "Cassé {1}"
+        }
+    });
+    let tr = Translation {
+        pack: Some(serde_json::from_value(saved).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(tr.text("File"), "Fichier");
+    assert_eq!(tr.text("Close"), "Close");
+    assert_eq!(
+        tr.format("{0} · Language not installed. Using English.", &["fr"]),
+        "fr · Language not installed. Using English."
+    );
+}

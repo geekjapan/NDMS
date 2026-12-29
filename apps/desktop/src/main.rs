@@ -793,6 +793,7 @@ impl Desktop {
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
+        app.settings.load_language_index(storage);
         app.playback.set_streaming(app.settings.current.stream_wav);
         app.playback.set_render_workers(
             app.settings.current.render_workers,
@@ -5964,6 +5965,9 @@ impl WindowApp for Desktop {
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         if self.startup.is_none() && !self.exit_approved {
             self.settings.updates.poll(ctx, &mut self.settings.current);
+            if !self.settings.is_open() {
+                self.settings.poll_languages(ctx);
+            }
         }
         if let Some(launch) = &self.startup {
             if deferred.is_empty()
@@ -6115,7 +6119,8 @@ impl WindowApp for Desktop {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
         if let Some(storage) = storage {
-            let changed_preferences = self.settings.current.appearance.scale != interface_scale
+            let changed_preferences = self.settings.take_language_change()
+                || self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
@@ -6124,7 +6129,11 @@ impl WindowApp for Desktop {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
-            if self.playback.save_custom_approvals(storage) || saved_profile || changed_preferences
+            let saved_language_index = self.settings.save_language_index(storage);
+            if self.playback.save_custom_approvals(storage)
+                || saved_profile
+                || changed_preferences
+                || saved_language_index
             {
                 storage.flush();
             }
@@ -6210,6 +6219,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         eframe::set_value(storage, "preferences", &self.settings.current);
+        self.settings.save_language_index(storage);
         eframe::set_value(
             storage,
             "loop_record_replace",

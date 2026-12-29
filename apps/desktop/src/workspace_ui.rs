@@ -2655,6 +2655,7 @@ impl Desktop {
                     );
                     if !self.settings.is_open() {
                         self.settings.updates.notice(ui, &translation, actions);
+                        self.settings.language_notice(ui, &translation, actions);
                     }
                     if let Some(fps) = self.settings.graphics_fps_label()
                         && ui.available_width() >= 100.0
