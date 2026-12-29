@@ -223,7 +223,7 @@ impl<'a> CvEndpoints<'a> {
             (DeviceKind::Audio, DeviceKind::Audio, None) => index,
             (DeviceKind::Midi, DeviceKind::Midi, None) => MIDI_BASE.checked_sub(index)?,
             (DeviceKind::Instrument, _, None) => -1,
-            // The engine has no CV path to a MIDI effect in a nested Drum Rack.
+            // A Drum Rack holds no MIDI effects (EngineRackChains.cpp:73-83).
             (DeviceKind::Instrument, DeviceKind::Instrument | DeviceKind::Audio, Some(pad)) => {
                 DRUM_BASE.checked_sub(i32::try_from(pad).ok()?)?
             }
@@ -455,10 +455,13 @@ fn read_children(
             } else {
                 -1
             };
-            let row = json!({
+            let mut row = json!({
                 "kind": kind, "builtinKind": kind,
                 "params": child.params, "bypassed": child.bypassed,
             });
+            if !child.plugin_id.is_empty() {
+                row["pluginId"] = json!(child.plugin_id);
+            }
             children.insert(address, (row, macros));
         };
         for (slot, child) in chain.midi.iter().enumerate() {

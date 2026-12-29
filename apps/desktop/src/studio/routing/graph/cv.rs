@@ -476,9 +476,9 @@ impl Editor {
                             ));
                         }
                     };
-                    let running = match (pick, device) {
-                        (Pick::Target(_), CvDevice::Track { id }) => graph.cv_ports.get(id),
-                        _ => None,
+                    let running = match pick {
+                        Pick::Target(_) => graph.cv_ports.get(device),
+                        Pick::Source(_) => None,
                     };
                     if let Some(ports) = running {
                         ports

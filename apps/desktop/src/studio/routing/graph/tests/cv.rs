@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Surface, egui, json, project};
-use ndms_session::{DeviceKind, ProjectSession};
+use ndms_session::{CvDevice, DeviceKind, ProjectSession};
 
 #[test]
 fn drag_to_labelled_cv_input_reconnect_and_remove_are_undoable() {
@@ -1032,7 +1032,10 @@ fn a_running_plugin_instrument_offers_its_own_control_names_and_current_values()
         port(2, "Tone", 0.125),
         port(3, "Tone", 0.75),
     ];
-    graph.devices.cv_ports.insert(device, ports.into());
+    graph
+        .devices
+        .cv_ports
+        .insert(CvDevice::Track { id: device }, ports.into());
     graph.frame(&session, vec![]);
     assert!(
         graph
@@ -1222,7 +1225,7 @@ fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
     let mut index = 0;
     for (device, parameter, end) in [
         ("Velocity", "Drive", json!([2, -1, 0, -1000])),
-        ("Synth", "cutoff", json!([1, -1, 0, -1])),
+        ("Synth", "Cutoff", json!([1, -1, 0, -1])),
         ("Utility", "Gain", json!([null, -1, 0, 0])),
         ("Volt", "Filter 1 Freq", json!([1, -100_001, 0, -1])),
         ("Reverb", "Size", json!([null, -100_001, 0, 0])),
@@ -1290,4 +1293,85 @@ fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
         session.undo(session.stamp()).unwrap();
     }
     assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn a_running_plugin_in_a_rack_chain_or_on_a_nested_pad_takes_a_cable() {
+    use crate::studio::CvPort;
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    const PLUGIN: &str = "vst3:4e444d53544553544e4f544556335431";
+    let holding = |kind, instrument| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            instrument,
+            ..Chain::default()
+        });
+        rack
+    };
+    for (outer, host) in [(None, -1), (Some(0), -100_000)] {
+        let mut child = Child {
+            plugin_id: PLUGIN.into(),
+            payload: Payload::Bytes(b"program".to_vec()),
+            ..Child::default()
+        };
+        if outer.is_some() {
+            child = Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(holding(RackKind::Drum, child))),
+                ..Child::default()
+            };
+        }
+        let state = holding(RackKind::Instrument, child).encode().unwrap();
+        let (document, state) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&state)
+            .unwrap();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}],
+            "instrument":{"kind":3,"state":state}
+        }]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let rack = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut graph = Surface::new(&session);
+        let input = format!("{PLUGIN} · CV parameter input");
+        assert!(!graph.has(&input), "not loaded");
+
+        let device = CvDevice::Rack {
+            rack,
+            outer,
+            chain: 0,
+            stage: DeviceKind::Instrument,
+            slot: 0,
+            kind_id: -1,
+        };
+        let ports = [("Level", 0.5), ("Tone", 0.75)];
+        let ports = ports
+            .iter()
+            .enumerate()
+            .map(|(index, &(name, value))| CvPort {
+                index,
+                name: name.into(),
+                value,
+            });
+        graph.devices.cv_ports.insert(device, ports.collect());
+        graph.frame(&session, vec![]);
+        assert!(graph.patch(&session, "Macro 3 · CV out", &input).is_empty());
+        graph.frame(&session, vec![]);
+        let add = graph.click(&session, "Tone");
+        session.apply(session.stamp(), &add.commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{
+                "source":3, "targetTrack":-1, "targetKind":1, "device":host,
+                "targetChain":0, "targetSlot":-1, "param":1, "base":0.75
+            }])
+        );
+        graph.frame(&session, vec![]);
+        graph.click(&session, &format!("{PLUGIN} · CV in"));
+        graph.frame(&session, vec![]);
+        graph.node("CV depth · Macro 3 → Tone");
+    }
 }

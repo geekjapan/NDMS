@@ -5,8 +5,8 @@ use std::{collections::HashMap, sync::Arc};
 use eframe::egui::Ui;
 use ndms_effects::{builtin_id, builtin_parameters};
 use ndms_session::{
-    Command, CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, DeviceId,
-    ProjectSession, Stamp, TrackId,
+    Command, CvDevice, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, ProjectSession,
+    Stamp, TrackId,
 };
 use serde_json::Value;
 
@@ -27,14 +27,11 @@ pub(crate) struct CvPort {
 }
 
 /// The project does not store a plug-in's controls, so they come from the running instance.
-pub(crate) type CvPorts = HashMap<DeviceId, Arc<[CvPort]>>;
+pub(crate) type CvPorts = HashMap<CvDevice, Arc<[CvPort]>>;
 
 pub(super) fn port(ports: &CvPorts, target: CvParameter) -> Option<&CvPort> {
-    let CvDevice::Track { id } = target.device else {
-        return None;
-    };
     ports
-        .get(&id)?
+        .get(&target.device)?
         .iter()
         .find(|port| port.index == target.parameter)
 }

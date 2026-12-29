@@ -49,11 +49,7 @@ impl Graph {
                     None => continue,
                 },
             };
-            let plugin = match device {
-                CvDevice::Track { id } => self.cv_ports.get(&id),
-                CvDevice::Master { .. } | CvDevice::Rack { .. } => None,
-            };
-            if plugin.is_some_and(|ports| !ports.is_empty())
+            if (self.cv_ports.get(&device)).is_some_and(|ports| !ports.is_empty())
                 || !endpoints.targets(device).is_empty()
             {
                 self.cv_devices.insert(node.id, device);

@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
+use ndms_session::{CvDevice, DeviceKind};
 
 use super::*;
 use crate::studio::{CvPort, CvPorts};
@@ -817,8 +818,53 @@ impl Playback {
     pub(crate) fn instrument_cv_ports(&self, session: &ProjectSession) -> CvPorts {
         self.current_track_workers(session)
             .filter(|(_, worker)| worker.binding.slot.is_none())
+            .map(|(id, worker)| (CvDevice::Track { id }, worker))
+            .chain(self.current_rack_instruments(session))
             .map(|(device, worker)| (device, worker.cv_ports.clone()))
             .collect()
+    }
+
+    fn current_rack_instruments<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+    ) -> impl Iterator<Item = (CvDevice, &'a HostedWorker)> {
+        self.hosted_workers.iter().filter_map(|worker| {
+            let binding = &worker.binding;
+            let HostedOwner::Rack {
+                track,
+                rack,
+                device,
+            } = binding.owner
+            else {
+                return None;
+            };
+            let leaf = session.hosted_rack_child(track, rack, device, binding.id)?;
+            let same_state = (binding.rack.as_ref()).is_some_and(|old| old.state == leaf.state);
+            (leaf.address.slot.is_none()
+                && !leaf.bypassed
+                && same_state
+                && self.is_approved(session, binding))
+            .then_some((
+                CvDevice::Rack {
+                    rack,
+                    outer: leaf.address.drum,
+                    chain: leaf.address.chain,
+                    stage: DeviceKind::Instrument,
+                    slot: 0,
+                    kind_id: -1,
+                },
+                worker,
+            ))
+        })
+    }
+
+    fn is_approved(&self, session: &ProjectSession, binding: &HostedBinding) -> bool {
+        self.hosted_permissions.iter().any(|permission| {
+            permission.owner == binding.owner
+                && permission.id == binding.id
+                && permission.generation == session.stamp().generation
+                && same_binary(permission.binary.as_ref(), binding.binary.as_ref())
+        })
     }
 
     fn current_track_workers<'a>(
@@ -833,12 +879,7 @@ impl Playback {
             let (_, node) = session.hosted_device(track, device, binding.id)?;
             (node["bypassed"] != true
                 && node["state"].as_str() == binding.state.as_deref()
-                && self.hosted_permissions.iter().any(|permission| {
-                    permission.owner == binding.owner
-                        && permission.id == binding.id
-                        && permission.generation == session.stamp().generation
-                        && same_binary(permission.binary.as_ref(), binding.binary.as_ref())
-                }))
+                && self.is_approved(session, binding))
             .then_some((device, worker))
         })
     }

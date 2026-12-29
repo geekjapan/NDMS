@@ -152,12 +152,18 @@ fn links(session: &ProjectSession, track: usize) -> Value {
 }
 
 fn reopen(session: &ProjectSession) -> ProjectSession {
+    let (_folder, reopened) = reload(session);
+    ndms_engine::Renderer::prepare(reopened.document(), 48_000).unwrap();
+    reopened
+}
+
+/// The song reads its rack states from the folder, so the folder comes along.
+fn reload(session: &ProjectSession) -> (tempfile::TempDir, ProjectSession) {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("cv.nota");
     ndms_storage::save_as(session.document(), &path).unwrap();
-    let document = ProjectDocument::open(&path).unwrap();
-    ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
-    ProjectSession::new(document)
+    let session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    (folder, session)
 }
 
 fn audio(session: &ProjectSession) -> Vec<f32> {
@@ -603,4 +609,76 @@ fn every_rack_macro_takes_a_cable_whatever_it_reaches() {
     assert!(row["targetChain"].is_null());
     let reopened = reopen(&session);
     assert_eq!(links(&reopened, 0), links(&session, 0));
+}
+
+/// The song does not hold a plug-in's controls, so a cable carries the running value.
+#[test]
+fn a_plugin_in_a_chain_takes_a_cable_by_position() {
+    let plugin = Child {
+        plugin_id: "vst3:4e444d53544553544e4f544556335431".into(),
+        payload: Payload::Bytes(b"program".to_vec()),
+        ..Default::default()
+    };
+    for outer in [None, Some(0)] {
+        let held = Chain {
+            instrument: plugin.clone(),
+            ..Default::default()
+        };
+        let chain = match outer {
+            None => held,
+            Some(_) => Chain {
+                instrument: drum(held),
+                ..Default::default()
+            },
+        };
+        let empty = |kind| rack(kind, vec![Chain::default()]);
+        let mut session = song(
+            rack(RackKind::Instrument, vec![chain]),
+            empty(RackKind::Midi),
+            empty(RackKind::Audio),
+        );
+        let path = (Host::Instrument, outer, 0, DeviceKind::Instrument, 0, -1);
+        let target = device(&session, path);
+        assert_eq!(session.cv_parameters(target).count(), 0);
+        let connect = |base| Command::EditCv {
+            edit: CvEdit::Connect {
+                source: modulator(&session, 0, 1),
+                target: CvParameter {
+                    device: target,
+                    parameter: 4,
+                },
+                base,
+            },
+        };
+        let [unloaded, loaded] = [None, Some(0.375)].map(connect);
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        assert!(session.apply(stamp, &[unloaded]).is_err());
+        assert_eq!(session.document().manifest(), &before);
+        session.apply(stamp, &[loaded]).unwrap();
+        let row = links(&session, 0)[0].clone();
+        assert_eq!(
+            json!([
+                row["targetKind"],
+                row["device"],
+                row["targetChain"],
+                row["targetSlot"],
+                row["param"],
+                row["base"]
+            ]),
+            json!([1, outer.map_or(-1, |_| -100_000), 0, -1, 4, 0.375])
+        );
+        let saved = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &saved);
+        let (_folder, reopened) = reload(&session);
+        let owner = CvOwner::Track {
+            track: reopened.track_id(0).unwrap(),
+        };
+        let (link, info) = reopened.cv_link(owner, 0).unwrap();
+        assert_eq!(link.target().device, device(&reopened, path));
+        assert_eq!((link.target().parameter, &*info.name), (4, "Parameter 5"));
+    }
 }
