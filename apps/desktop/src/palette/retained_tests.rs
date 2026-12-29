@@ -527,3 +527,43 @@ fn tool_keyboard_shortcuts_require_one_stable_bundle_id() {
     assert_eq!(reviewed.stable_id(), Some(id));
     assert_eq!(reviewed.unambiguous_id(&ambiguous), None);
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_form_and_midi_use_the_same_declaration_order() {
+    let mut app = PaletteFixture::new();
+    fs::write(
+        &app.paths[1],
+        r#"tool({name:'Ordered', can:'change',
+        params:{toggle:yesNo(true), z_first:int(80,160,121), a_last:number(80,160,99)},
+        run({toggle,z_first,a_last}){
+            if (!toggle || a_last !== 99) throw Error("wrong input");
+            nota.set_tempo({bpm:z_first});
+        }
+    });"#,
+    )
+    .unwrap();
+    app.inspect(1);
+    let session = &app.desktop.workspace.as_ref().unwrap().session;
+    let tool = app.desktop.scripts.palette_tools(session).pop().unwrap();
+    assert_eq!(
+        tool.declaration.first_numeric_parameter().unwrap().0,
+        "z_first"
+    );
+    assert!(has(&app.search("user_ordered"), EDIT));
+    assert!(app.enter().is_empty());
+    let (nodes, _) = app.frame(vec![]);
+    let y = |name| {
+        nodes
+            .iter()
+            .find(|node| node.value() == Some(name))
+            .unwrap()
+            .bounds()
+            .unwrap()
+            .y0
+    };
+    assert!(y("toggle") < y("z_first") && y("z_first") < y("a_last"));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 121.);
+}
