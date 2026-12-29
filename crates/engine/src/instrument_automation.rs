@@ -430,12 +430,13 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
-        frame: u64,
-        beat: f64,
+        (frame, beat): (u64, f64),
+        host_span: usize,
         span: &mut usize,
-    ) {
+    ) -> usize {
+        let mut ramp = host_span;
         if self.lanes.is_empty() {
-            return;
+            return ramp;
         }
         let (beat, phase) = match clock {
             AutomationClock::Song { tempo, rate } if tempo.has_playback_table() => (
@@ -458,13 +459,18 @@ impl InstrumentAutomation {
         };
         let mut grid_beat = None;
         for lane in &mut self.lanes {
+            let mut piece = host_span;
             let value = lane.curve.sample_piece(
                 grid_frame,
                 beat,
                 |grid| *grid_beat.get_or_insert_with(|| grid_at(grid)),
                 |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
-                span,
+                &mut piece,
             );
+            *span = (*span).min(piece);
+            if matches!(lane.address, Address::Macro(_)) {
+                ramp = ramp.min(piece);
+            }
             // Twin reads its pattern lane on the nominal step, independently
             // of swing. Every step rate is a multiple of 1/24 beat. Split at
             // those beats even when a ramp crosses between control samples.
@@ -522,6 +528,7 @@ impl InstrumentAutomation {
                 _ => {}
             }
         }
+        ramp
     }
 }
 
@@ -857,6 +864,14 @@ pub(crate) enum AutomationClock<'a> {
 }
 
 impl AutomationClock<'_> {
+    pub(crate) fn segment_span(self, end: u64, frame: u64, frames: usize) -> usize {
+        let tempo = match self {
+            Self::Song { tempo, rate } => Some((tempo, rate)),
+            Self::Session { .. } => None,
+        };
+        crate::effects::segment_span(end, tempo, frame, frames)
+    }
+
     fn instrument_beat(self, frame: u64) -> f64 {
         match self {
             Self::Song { tempo, rate } => tempo.playback_beat_at_sample(frame as f64, rate),

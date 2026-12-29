@@ -310,6 +310,30 @@ fn no_worker_path_is_reported_for_single_track_or_invalid_request() {
 }
 
 #[test]
+fn workers_keep_gain_ramps_as_long_as_the_serial_callback() {
+    let doc = routed_project();
+    let mut manifest = doc.manifest().clone();
+    for track in &mut manifest["tracks"].as_array_mut().unwrap()[..2] {
+        track["devices"] = json!([{"builtinKind":6}]);
+        track["automation"] = json!([{"target":2, "deviceIndex":0, "paramIndex":6, "points":[
+            {"beat":0,"value":2}, {"beat":743.0/24_000.0,"value":2}, {"beat":743.0/24_000.0,"value":8}
+        ]}]);
+    }
+    let doc = doc.with_manifest(manifest).unwrap();
+    let render = |block| {
+        let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+        let mut parallel = ParallelOfflineRenderer::prepare(&doc, RATE, 2).unwrap();
+        let expected = serial.render(FRAMES, block).unwrap().frames;
+        assert_eq!(parallel.render(FRAMES, block).unwrap().frames, expected);
+        expected
+    };
+    let short = render(256);
+    let long = render(FRAMES);
+    let first = long.iter().zip(&short).position(|(a, b)| a != b);
+    assert_eq!(first, Some(743));
+}
+
+#[test]
 fn serial_audio_callback_is_still_nonallocating_with_an_idle_offline_graph() {
     let doc = routed_project();
     let mut serial = Renderer::prepare(&doc, RATE).unwrap();
