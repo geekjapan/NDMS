@@ -453,3 +453,93 @@ fn f2228_replacing_an_authorization_on_the_same_track_invalidates_a_pending_stop
     assert!(!app.recording.capturing());
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
+
+#[test]
+fn f2228_moving_onto_a_playing_slot_replaces_the_graph_and_survives_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, directory.path());
+    app.mcp.host.launch = true;
+    connect(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let track = session.track_id(1).unwrap();
+    let source = session.session_clip_id(track, 0).unwrap();
+    let destination = session.session_clip_id(track, 1).unwrap();
+    result(&call(
+        &mut app,
+        &ctx,
+        "launch_slot",
+        json!({"trackId":track,"scene":1}),
+    ));
+    until(&mut app, &ctx, |app| active(app, track, 1));
+    assert_eq!(
+        result(&call(
+            &mut app,
+            &ctx,
+            "copy_session_slot",
+            json!({"srcTrackId":track,"srcScene":0,"dstTrackId":track,"dstScene":1,"move":true})
+        )),
+        true
+    );
+    until(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    });
+    assert_eq!(
+        result(&call(&mut app, &ctx, "get_session", json!({})))["filledSlots"][0]["state"],
+        "filled"
+    );
+    let after_move = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    result(&call(
+        &mut app,
+        &ctx,
+        "set_session_notes",
+        json!({"trackId":track,"scene":1,
+        "notes":[{"pitch":60,"start":0,"velocity":0.75,"length":0.25}]}),
+    ));
+    until(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    });
+    result(&call(
+        &mut app,
+        &ctx,
+        "launch_slot",
+        json!({"trackId":track,"scene":1}),
+    ));
+    until(&mut app, &ctx, |app| active(app, track, 1));
+    app.playback.stop();
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    assert_eq!(session.session_clip_id(track, 0), None);
+    assert_ne!(session.session_clip_id(track, 1), Some(destination));
+    let file = directory.path().join("Moved.nota");
+    ndms_storage::save_as(session.document(), &file).unwrap();
+    let reopened = ProjectDocument::open(&file).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], after["tracks"]);
+    let moved = reopened.manifest()["tracks"][1]["sessionSlots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["scene"] == 1)
+        .unwrap();
+    assert_eq!(moved["launchMode"], 1);
+    assert_eq!(moved["notes"][0]["length"], 0.25);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after_move);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.session_clip_id(track, 0), Some(source));
+    assert_eq!(session.session_clip_id(track, 1), Some(destination));
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
