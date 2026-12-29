@@ -23,6 +23,8 @@ pub(super) enum Choice {
     Default,
     /// One sample across the whole keyboard.
     Single,
+    /// A sound of the card's own list.
+    Sound(Sound),
     Preset(usize),
     Restore(Option<usize>, (u16, u16)),
     Articulation(BTreeMap<u8, u8>, Scope),

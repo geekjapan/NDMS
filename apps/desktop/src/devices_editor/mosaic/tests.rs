@@ -11,6 +11,7 @@ use serde_json::json;
 use super::*;
 mod drops;
 mod picker;
+mod sounds;
 use crate::devices_editor::{
     DeviceEditor,
     tests::{find_text_position, frame_with_events_at_height, test_context, text_position},

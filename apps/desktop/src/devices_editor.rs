@@ -1882,18 +1882,18 @@ impl DeviceEditor {
             ui.label(RichText::new(reason).color(WARNING).size(12.0));
             return;
         }
-        if !in_window
-            && card.stage == DeviceKind::Instrument
-            && kind(card) == Some(mosaic::KIND)
-            && mosaic::init_button(ui, chain.language)
-        {
-            commands.push(
-                mosaic::Target::Track {
-                    track: chain.track,
-                    device: card.id,
+        if !in_window && card.stage == DeviceKind::Instrument && kind(card) == Some(mosaic::KIND) {
+            let target = mosaic::Target::Track {
+                track: chain.track,
+                device: card.id,
+            };
+            ui.horizontal(|ui| {
+                if mosaic::init_button(ui, chain.language) {
+                    commands.push(target.command(ndms_session::MosaicEdit::ResetCard));
                 }
-                .command(ndms_session::MosaicEdit::ResetCard),
-            );
+                self.mosaic
+                    .sounds(ui, chain.session, target, (chain.language, true), commands);
+            });
         }
         let effect_size = if in_window && effect_panel::compact_view(card).is_some() {
             Some(false)

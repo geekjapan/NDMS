@@ -16,7 +16,7 @@ use ndms_mcp::{MAX_MULTISAMPLE_SOURCES, MultisampleSource, ScriptMultisampleCata
 use ndms_session::PreparedFactoryMosaicPreset;
 use serde_json::json;
 
-use super::*;
+use super::{sounds::Sound, *};
 
 mod picker;
 use picker::{Choice, Picker};
@@ -99,6 +99,18 @@ impl<T> Import<T> {
             relink: None,
             picker: None,
             choice: Choice::Default,
+        }
+    }
+
+    /// Loads a sound of the card's list. It replaces the program without asking.
+    pub(super) fn sound(ctx: &egui::Context, key: (Stamp, T), sound: Sound) -> Self {
+        let choice = Choice::Sound(sound);
+        Self {
+            key,
+            phase: Self::start(ctx, Vec::new(), None, choice.clone()),
+            relink: None,
+            picker: None,
+            choice,
         }
     }
 
@@ -417,13 +429,21 @@ pub(super) fn show(
         }
         return;
     };
-    // One sample goes straight into a Mosaic that holds nothing (MosaicInstrumentCard.cs:1288).
-    if matches!(import.choice, Choice::Single)
-        && layout.zones.is_empty()
+    // A sound of the list loads at once, and so does one sample into a Mosaic that holds nothing
+    // (MosaicInstrumentCard.cs:1288).
+    let direct = match import.choice {
+        Choice::Sound(_) => true,
+        Choice::Single => layout.zones.is_empty(),
+        _ => false,
+    };
+    if direct
         && import.poll(ui.ctx())
         && let Phase::Ready((preset, _)) = &import.phase
     {
         commands.push(replace(key.1, preset.clone()));
+        if let Choice::Sound(sound) = import.choice {
+            commands.extend(sound.settings(key.1));
+        }
         *active = None;
         return;
     }
@@ -677,6 +697,12 @@ fn prepare(
     cancelled: impl Fn() -> bool,
     mut update: impl FnMut(Update),
 ) -> Result<Prepared, String> {
+    if let Choice::Sound(sound) = choice {
+        return Ok((
+            sound.prepare(cancelled)?,
+            format!("Ready · {}", sound.name()),
+        ));
+    }
     let mut programs = paths
         .iter()
         .filter(|p| extension(p, "sfz") || extension(p, "sf2"));

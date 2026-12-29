@@ -22,6 +22,7 @@ pub(crate) use import::{FileImport, open};
 mod map;
 pub(crate) use map::show_mapping;
 mod rail;
+mod sounds;
 #[cfg(test)]
 mod tests;
 mod waveform;
@@ -185,6 +186,21 @@ struct Selection {
 }
 
 impl Editor {
+    fn layout(
+        &mut self,
+        session: &ProjectSession,
+        key: (Stamp, Target),
+    ) -> Result<Arc<MosaicLayout>, String> {
+        match &self.cached {
+            Some((cached, layout)) if *cached == key => layout.clone(),
+            _ => {
+                let layout = key.1.layout(session).map(Arc::new);
+                self.cached = Some((key, layout.clone()));
+                layout
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -196,18 +212,12 @@ impl Editor {
     ) {
         let stamp = session.stamp();
         let key = (stamp, target);
-        if !self
-            .cached
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == key)
-        {
-            self.cached = Some((key, target.layout(session).map(Arc::new)));
-        }
-        let Some((_, Ok(layout))) = &self.cached else {
-            if let Some((_, Err(error))) = &self.cached {
+        let layout = &match self.layout(session, key) {
+            Ok(layout) => layout,
+            Err(error) => {
                 ui.colored_label(theme::color(theme::WARNING), error);
+                return;
             }
-            return;
         };
         let zones = &layout.zones;
         let mini = ndms_instruments::REGISTRATIONS
