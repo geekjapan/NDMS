@@ -393,7 +393,7 @@ impl ProjectSession {
             {
                 if !row["loopTiming"].is_null() || !row["retainedTiming"].is_null() {
                     let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
-                    input.validated_warp_beats(&row, &clock)?;
+                    input.validate_sample_timing(&row, &clock)?;
                 }
                 assignment.root = root;
                 let (audio, channels) = input.read_regions(&regions)?;
@@ -409,19 +409,19 @@ impl ProjectSession {
                 geometry.sample_rate,
             )?;
             let reversed = row["reversed"] == true;
+            let warped = row["warpEnabled"]
+                .as_i64()
+                .is_some_and(|enabled| enabled != 0);
             if let Some((device, _)) = sampler
-                && (reversed || row["warpMode"] == 5)
-                && row["warpEnabled"]
-                    .as_i64()
-                    .is_some_and(|enabled| enabled != 0)
+                && (!warped || reversed || row["warpMode"] == 5)
             {
-                let beats = input.validated_warp_beats(&row, &bounce.clock)?;
+                let beats = input.validate_sample_timing(&row, &bounce.clock)?;
                 let region = sampler_source_region(&row, geometry, beats)?;
                 let (mut audio, channels) = input.read_regions(&[SampleRegion::Pcm(region)])?;
                 let program = if reversed {
                     audio.frames.reverse();
                     None
-                } else {
+                } else if let Some(beats) = beats {
                     let start = number(&row, "warpPlayStart", 0.)?;
                     let end = number(&row, "warpPlayEnd", 0.)?;
                     let span = if end > start { end - start } else { beats };
@@ -429,6 +429,8 @@ impl ProjectSession {
                     let mut program = SamplerProgram::default();
                     program.source_bpm = (span * 60. / duration).clamp(20., 400.);
                     Some((device, program))
+                } else {
+                    None
                 };
                 let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
                 return assignment
@@ -441,7 +443,7 @@ impl ProjectSession {
             };
             // A bounced warp already contains its final timing. Do not stretch it a second time.
             let fallback = if let Some((device, index)) = sampler
-                && row["warpEnabled"].as_i64().is_some_and(|value| value != 0)
+                && warped
             {
                 let instrument = &manifest["tracks"][index]["instrument"];
                 let state =
@@ -502,20 +504,21 @@ fn sampler_clip_root(
     Ok((controls[pitch_track] == 1.).then_some((60. - pitch) as u8))
 }
 
-// ClipAudioExport crops the original PCM proportionally for reverse and Re-Pitch.
+// ClipAudioExport applies a proportional crop only when warp is active.
 fn sampler_source_region(
     row: &Value,
     geometry: AudioGeometry,
-    beats: f64,
+    beats: Option<f64>,
 ) -> Result<Range<usize>, SessionError> {
     let (offset, frames) = source_region(row, geometry.frames)?;
-    let start = (number(row, "warpPlayStart", 0.)? / beats).clamp(0., 1.);
-    let end = number(row, "warpPlayEnd", 0.)?;
-    let end = if end > 0. {
-        (end / beats).clamp(start, 1.)
-    } else {
-        1.
-    };
+    let (mut start, mut end) = (0., 1.);
+    if let Some(beats) = beats {
+        start = (number(row, "warpPlayStart", 0.)? / beats).clamp(0., 1.);
+        let stop = number(row, "warpPlayEnd", 0.)?;
+        if stop > 0. {
+            end = (stop / beats).clamp(start, 1.);
+        }
+    }
     let frame =
         |fraction: f64| offset as usize + (frames as f64 * fraction).round_ties_even() as usize;
     let region = frame(start)..frame(end);
@@ -781,7 +784,19 @@ impl Input {
         }
     }
 
-    fn validated_warp_beats(&self, row: &Value, clock: &ClipTempo) -> Result<f64, SessionError> {
+    fn validate_sample_timing(
+        &self,
+        row: &Value,
+        clock: &ClipTempo,
+    ) -> Result<Option<f64>, SessionError> {
+        let warped = row["warpEnabled"]
+            .as_i64()
+            .is_some_and(|enabled| enabled != 0);
+        if !warped && let Self::Disk(audio) = self {
+            Clip::validate_streamed_loop(row, Arc::clone(audio), audio.sample_rate, clock, true)
+                .map_err(playback_error)?;
+            return Ok(None);
+        }
         let mut beats = None;
         let mut defer = |request: WarpRequest| {
             request.validate_stretch_pitch()?;
@@ -810,9 +825,12 @@ impl Input {
             ),
         }
         .map_err(playback_error)?;
-        beats.ok_or(SessionError::InvalidEdit(
-            "sample export requires an active warp",
-        ))
+        if warped && beats.is_none() {
+            return Err(SessionError::InvalidEdit(
+                "sample export requires an active warp",
+            ));
+        }
+        Ok(beats)
     }
 
     fn read(&self) -> Result<(Arc<Audio>, u16), SessionError> {
