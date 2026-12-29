@@ -603,17 +603,20 @@ impl Sampler {
         if frames == 0.0 {
             return;
         }
-        let mut region = if self.program.sliced {
+        let mut region = if self.program.sliced || self.stretch.is_some() {
             let start = (f64::from(self.params.start) * frames)
                 .round()
                 .clamp(0.0, frames - 1.0);
             let end = (f64::from(self.params.end) * frames)
                 .round()
                 .clamp(start + 1.0, frames);
-            let Some(region) = self.program.region(key.pitch, start..end, self.reverse) else {
+            if !self.program.sliced {
+                start..end
+            } else if let Some(region) = self.program.region(key.pitch, start..end, self.reverse) {
+                region
+            } else {
                 return;
-            };
-            region
+            }
         } else {
             let start = self.params.start * frames as f32;
             let end = self.params.end * frames as f32;
