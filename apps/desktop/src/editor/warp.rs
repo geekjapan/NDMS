@@ -427,7 +427,7 @@ pub(super) fn waveform(
     target: SelectedClip<'_>,
     wave: &Waveform,
     mut timing: Timing,
-    position: f64,
+    (position, seek): (f64, &mut Option<f64>),
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
@@ -536,16 +536,42 @@ pub(super) fn waveform(
         false
     };
     let [begin, end] = timing.window();
-    let mapping = &mut timing.warp;
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
         return;
     };
-    let total = mapping.beats;
-    let mirror = |beat| if reverse { total - beat } else { beat };
+    let total = timing.warp.beats;
+    let grid = EditGrid {
+        meter: &target.song.meter,
+        settings: *settings,
+        zoom: f64::from(rect.width()) / total,
+    };
+    let mut window = audio_tools::Window {
+        start: begin,
+        end,
+        total,
+        reversed: reverse,
+    };
+    let brackets = editable && !adsr_handles && !envelope;
+    let trimming = tools.trim(
+        &response,
+        target,
+        &mut window,
+        Some(grid),
+        brackets && !segment_owns_pointer,
+    );
+    if trimming && release.is_some() && [window.start, window.end] != [begin, end] {
+        timing.play_window[0] = window.start;
+        if window.end != end {
+            timing.play_window[1] = if window.end == total { 0.0 } else { window.end };
+        }
+        out.push(timing.clone().command(target.id));
+    }
+    let mapping = &mut timing.warp;
+    let mirror = |beat| window.mirror(beat);
     let screen_x = |played: f64| rect.left() + rect.width() * (played / total) as f32;
     let x = |content| screen_x(mirror(content));
-    let played_start = if reverse { total - end } else { begin };
-    let length = end - begin;
+    let played_start = window.played_start();
+    let length = window.end - window.start;
     let frame = audio_view::AdsrFrame {
         rect: Rect::from_min_max(
             pos2(
@@ -567,11 +593,6 @@ pub(super) fn waveform(
         (adsr_handles, value_preview),
         out,
     );
-    let grid = EditGrid {
-        meter: &target.song.meter,
-        settings: *settings,
-        zoom: f64::from(rect.width()) / mapping.beats,
-    };
     let mut moved = None;
     let mut commit = false;
     let played_at = |px: f32| f64::from((px - rect.left()) / rect.width()) * total;
@@ -591,7 +612,42 @@ pub(super) fn waveform(
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
     };
-    if edit.owns_pointer || canceled {
+    let origin = target.clip.start;
+    let first = origin - played_start;
+    let edit_frame = audio_tools::Frame {
+        rect: Rect::from_min_max(
+            pos2(screen_x(played_start), frame.rect.top()),
+            pos2(screen_x(played_start + length), frame.rect.bottom()),
+        ),
+        origin,
+        length,
+        grid,
+        clock: None,
+    };
+    *seek = tools.scrub_waveform(
+        &response,
+        target,
+        edit_frame,
+        position,
+        |pos, alt| {
+            if adsr_handles {
+                frame.over_handle(pos, edit.preview, alt)
+            } else {
+                trimming || editable && hit(pos.x).is_some()
+            }
+        },
+        |px, free| {
+            let beat = mirror(played_at(px).clamp(0.0, total));
+            let snapped = if free {
+                beat
+            } else {
+                grid.snap(origin + beat) - origin
+            };
+            first + mirror(snapped)
+        },
+    );
+    let position = seek.unwrap_or(position);
+    if edit.owns_pointer || canceled || tools.scrubbing() || adsr_handles || trimming {
         *drag = None;
     } else if !segment_owns_pointer
         && tool == Tool::Split
@@ -705,8 +761,6 @@ pub(super) fn waveform(
 
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, WELL);
-    let origin = target.clip.start;
-    let first = origin - played_start;
     let lines = grid.lines(origin, origin + total, PhraseBars::Off);
     for beat in lines
         .subdivisions
@@ -766,6 +820,9 @@ pub(super) fn waveform(
             AMBER
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
+    }
+    if brackets {
+        window.paint(&painter, wave_area);
     }
     if !envelope && !adsr_handles && rate > 0.0 {
         let stamp = target.session.stamp();
@@ -856,17 +913,7 @@ pub(super) fn waveform(
         }
     }
     if envelope {
-        let frame = audio_tools::Frame {
-            rect: Rect::from_min_max(
-                pos2(screen_x(played_start), frame.rect.top()),
-                pos2(screen_x(played_start + length), frame.rect.bottom()),
-            ),
-            origin,
-            length,
-            grid,
-            clock: None,
-        };
-        tools.interact(&response, target, frame, position, out);
+        tools.interact(&response, target, edit_frame, position, out);
     }
     if commit {
         out.push(Command::SetAudioClipWarp {

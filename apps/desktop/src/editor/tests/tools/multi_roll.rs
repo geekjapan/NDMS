@@ -1049,3 +1049,376 @@ fn track_mode_preference_round_trip_and_one_clip_use_the_arrangement_axis() {
             .any(|(_, node)| node.label() == Some("Piano roll"))
     );
 }
+
+#[test]
+fn strip_cycles_overlapping_clips_and_shades_only_uncovered_beats() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["startBeat"] = json!(3.0);
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, shapes) = grid(&mut roll);
+    let on_roll = |beat| at(canvas, beat, 60);
+    for (beat, shaded) in [
+        (1., true),
+        (2.5, false),
+        (4., false),
+        (6.5, false),
+        (7.5, true),
+        (8.5, false),
+    ] {
+        assert_eq!(shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(rect)
+            if rect.fill == egui::Color32::from_black_alpha(76) && rect.rect.contains(on_roll(beat)))),shaded,"beat {beat}");
+    }
+    let point = pos2(on_roll(4.0).x, canvas.top() - 30.);
+    assert!(
+        shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,Shape::Text(text)
+        if text.galley.text()=="2" && (text.visual_bounding_rect().center().y-point.y).abs()<6.))
+    );
+    for index in [1, 0, 1] {
+        assert!(roll.click(point, Modifiers::NONE).is_empty());
+        roll.frame(vec![]);
+        assert_eq!(
+            roll.editor.multi_clip.active,
+            roll.session
+                .clip_id(roll.selection.track, ClipKind::Midi, index)
+        );
+    }
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn strip_overflow_toggles_reference_tracks_and_gutter_menu_reveals_a_clip_by_bar() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        let tracks = manifest["tracks"].as_array_mut().unwrap();
+        tracks.truncate(2);
+        for name in ["Third", "Fourth", "Fifth"] {
+            tracks.push(json!({"type":1,"name":name,"midiClips":[{"name":name,"startBeat":0,"lengthBeats":2,"notes":[{"pitch":61,"start":1,"length":0.25}]}]}));
+        }
+        [(0, 1), (1, 0)]
+    });
+    for number in 2..5 {
+        let track = roll.session.track_id(number).unwrap();
+        let clip = roll.session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        roll.editor.reference_clips.push((
+            clip,
+            Selection {
+                track,
+                clip: Some(0),
+            },
+        ));
+    }
+    let output = roll.frame(Vec::new()).0;
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,Shape::Text(text) if text.galley.text()=="+2"))
+    );
+    let fourth = roll.session.track_id(3).unwrap();
+    for hidden in [true, false] {
+        assert!(roll.control("More reference tracks").1.is_empty());
+        assert!(roll.control("Fourth references").1.is_empty());
+        assert_eq!(
+            roll.editor.multi_clip.hidden_tracks.contains(&fourth),
+            hidden
+        );
+    }
+    roll.editor.zoom = 400.;
+    assert!(roll.control("Go to a clip").1.is_empty());
+    assert!(roll.control("Other track / Second · bar 3").1.is_empty());
+    roll.frame(vec![]);
+    assert_eq!(
+        roll.editor.multi_clip.active,
+        roll.session
+            .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+    );
+    assert_eq!(roll.editor.first, 8.);
+    assert!(!roll.session.can_undo());
+}
+
+fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+    roll.tick += 1;
+    let song = Song::read(&roll.session, &roll.assets);
+    let output = roll.ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),
+            time: Some(f64::from(roll.tick) / 60.),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(
+                    roll.editor
+                        .show(
+                            ui,
+                            &roll.session,
+                            &song,
+                            &roll.assets,
+                            Some(roll.selection),
+                            0.
+                        )
+                        .is_empty()
+                );
+            });
+        },
+    );
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let rect = |name: &str| {
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                node.label().filter(|label| label.starts_with(name))?;
+                node.bounds()
+            })
+            .unwrap_or_else(|| panic!("missing {name}"));
+        Rect::from_min_max(
+            pos2(bounds.x0 as f32, bounds.y0 as f32),
+            pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    };
+    let bar = rect("Scroll piano roll");
+    let notes = rect("Piano roll, 3 clips");
+    assert_eq!(bar.x_range(), (notes.left() + PIANO_GUTTER)..=notes.right());
+    assert!(bar.top() >= notes.bottom(), "{bar:?}, {notes:?}");
+    let thumb = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(r)
+                if bar.contains_rect(r.rect)
+                    && r.rect.width() < bar.width()
+                    && r.rect.height() == 8. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("scroll thumb");
+    (bar, thumb)
+}
+
+#[test]
+fn roll_scrollbar_tracks_dock_width_and_the_strip_preserves_the_zoom_anchor() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let (bar, thumb) = roll_layout(&mut roll, 940.);
+    assert!((thumb.width() / bar.width() - 1. / 3.).abs() < 0.001);
+    let from = thumb.center();
+    let to = from + vec2(50., 0.);
+    assert!(
+        roll.button(from, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    assert!(
+        roll.button(to, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    let scrolled = roll.editor.first;
+    assert!(scrolled > 0.);
+    let (wide, wide_thumb) = roll_layout(&mut roll, 1320.);
+    assert_eq!(roll.editor.first, scrolled);
+    assert!(wide_thumb.width() / wide.width() > thumb.width() / bar.width());
+    let (narrow, narrow_thumb) = roll_layout(&mut roll, 810.);
+    assert_eq!(roll.editor.first, scrolled);
+    assert!(narrow_thumb.width() / narrow.width() < thumb.width() / bar.width());
+    roll_layout(&mut roll, 940.);
+    let pointer = pos2(canvas.center().x, canvas.top() - 30.);
+    let x = f64::from(pointer.x - canvas.left());
+    let anchor = scrolled + x / roll.editor.zoom;
+    let before = roll.editor.zoom;
+    assert!(
+        roll.frame(vec![Event::PointerMoved(pointer), Event::Zoom(0.5)])
+            .1
+            .is_empty()
+    );
+    assert!((roll.editor.zoom - before * 0.5).abs() < 1e-6);
+    assert!((roll.editor.first + x / roll.editor.zoom - anchor).abs() < 1e-6);
+    assert!(roll.editor.first < 0.);
+    roll.editor.first = -1000.;
+    let (bar, thumb) = roll_layout(&mut roll, 810.);
+    assert!((roll.editor.first + f64::from(bar.width()) / roll.editor.zoom).abs() < 1e-6);
+    assert_eq!(thumb.left(), bar.left());
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn velocity_drag_preserves_fractional_levels_and_cancels_without_an_undo_entry() {
+    let mut roll = Roll::new();
+    let original = roll.session.document().manifest().clone();
+    let start = roll.at(1., 60) - vec2(0., 4.);
+    let up = start - vec2(0., 20.);
+    let stamp = roll.session.stamp();
+    assert!(
+        roll.button(start, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    let (output, edits) = roll.frame(vec![Event::PointerMoved(up)]);
+    assert!(edits.is_empty());
+    assert!(
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == "Velocity 112")
+        )
+    );
+    let (_, live) = roll.editor.piano_preview(stamp).unwrap();
+    assert!(
+        matches!(live, [Command::SetNoteVelocity{velocity, ..}] if (*velocity-(0.8+10./127.)).abs()<1e-8)
+    );
+    roll.choose(Key::Escape);
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    assert!(
+        roll.button(up, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.stroke(&[start, up, start]).is_empty());
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    assert!(!roll.session.can_undo());
+    let edits = roll.stroke(&[start, up]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let expected = roll.session.document().manifest().clone();
+    for clip in [0, 1] {
+        assert_eq!(roll.notes(clip)[0]["velocity"], json!(0.8 + 10. / 127.));
+        assert_eq!(roll.notes(clip)[0]["pitch"], 60);
+        assert_eq!(roll.notes(clip)[0]["extension"], json!({"tag":5+clip}));
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &original);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &expected);
+}
+
+#[test]
+fn velocity_drag_limits_the_whole_selection_across_tracks_and_leaves_no_change_at_the_limit() {
+    let mut roll = selected_roll(false, false);
+    let original = roll.session.document().manifest().clone();
+    let (canvas, _) = grid(&mut roll);
+    let a = at(canvas, 2.75, 60);
+    let b = at(canvas, 8.5, 63);
+    assert!(roll.click(a, Modifiers::NONE).is_empty());
+    assert!(roll.click(b, Modifiers::SHIFT).is_empty());
+    let anchor = b - vec2(0., 4.);
+    let up = anchor - vec2(0., 80.);
+    let edits = roll.stroke(&[anchor, up]);
+    assert_eq!(edits.len(), 2);
+    roll.apply(&edits);
+    let result = roll.session.document().manifest().clone();
+    let note = |track: usize| &result["tracks"][track]["midiClips"][0]["notes"][0];
+    assert_eq!(note(0)["velocity"], 1.);
+    assert!((note(1)["velocity"].as_f64().unwrap() - 0.9).abs() < 1e-8);
+    assert_eq!(note(1)["start"], 0.25);
+    assert!(roll.stroke(&[anchor, up]).is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &original);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &result);
+}
+
+#[test]
+fn note_start_handle_keeps_the_end_fixed_and_cancel_restores_linked_note_data() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let edge = roll.at(0.5, 60) + vec2(2., -4.);
+    let new_start = roll.at(0.75, 60) + vec2(2., -4.);
+    let stamp = roll.session.stamp();
+    assert!(
+        roll.button(edge, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(
+        roll.frame(vec![Event::PointerMoved(new_start)])
+            .1
+            .is_empty()
+    );
+    let (_, preview) = roll.editor.piano_preview(stamp).expect("note trim");
+    let candidate = roll.session.preview(stamp, preview).unwrap();
+    let expected = candidate.document().manifest().clone();
+    assert_eq!(
+        expected["tracks"][0]["midiClips"][0]["notes"][0]["length"],
+        0.75
+    );
+    roll.choose(Key::Escape);
+    assert!(
+        roll.button(new_start, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(!roll.session.can_undo());
+    assert!(roll.stroke(&[edge, new_start, edge]).is_empty());
+    let commands = roll.stroke(&[edge, new_start]);
+    roll.apply(&commands);
+    assert_eq!(roll.session.document().manifest(), &expected);
+    for clip in [0, 1] {
+        let note = &roll.notes(clip)[0];
+        assert_eq!(note["start"], 0.75);
+        assert_eq!(note["length"], 0.75);
+        assert_eq!(note["velocity"], 0.8);
+        assert_eq!(note["mpe"]["bend"], json!([0., 0., 0.75, 0.8]));
+        assert_eq!(note["mpe"]["pressure"], json!([0.1875, 0.4, 0.5625, 0.6]));
+        assert_eq!(note["mpe"]["extra"], "keep");
+        assert_eq!(note["extension"], json!({"tag":5+clip}));
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &expected);
+}
+
+#[test]
+fn note_handle_cursor_distinguishes_edges_velocity_and_a_cut_loop_repetition() {
+    let mut roll = Roll::new();
+    let hover = |roll: &mut Roll, point| {
+        let (output, commands) = roll.frame(vec![Event::PointerMoved(point)]);
+        assert!(commands.is_empty());
+        output.platform_output.cursor_icon
+    };
+    let upper = roll.at(1., 60) - vec2(0., 4.);
+    let start = roll.at(0.5, 60) + vec2(2., -4.);
+    assert_eq!(hover(&mut roll, upper), egui::CursorIcon::ResizeVertical);
+    assert_eq!(hover(&mut roll, start), egui::CursorIcon::ResizeHorizontal);
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["notes"][0]["length"] = json!(1.);
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    let full_end = at(canvas, 8.25, 58) - vec2(2., 0.);
+    let clipped_end = at(canvas, 10., 58) - vec2(2., 0.);
+    assert_eq!(
+        hover(&mut roll, full_end),
+        egui::CursorIcon::ResizeHorizontal
+    );
+    assert_ne!(
+        hover(&mut roll, clipped_end),
+        egui::CursorIcon::ResizeHorizontal
+    );
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn both_note_edges_resize_across_clips_and_the_first_clip_start_limits_the_selection() {
+    for left in [true, false] {
+        let mut roll = selected_roll(false, false);
+        let original = roll.session.document().manifest().clone();
+        let (canvas, _) = grid(&mut roll);
+        assert!(roll.click(at(canvas, 2.75, 60), Modifiers::NONE).is_empty());
+        assert!(roll.click(at(canvas, 8.5, 63), Modifiers::SHIFT).is_empty());
+        let (from, to) = if left { (2.5, 2.) } else { (3., 3.5) };
+        let edge = |beat| at(canvas, beat, 60) + vec2(if left { 2. } else { -2. }, -4.);
+        let edits = roll.stroke(&[edge(from), edge(to)]);
+        assert_eq!(edits.len(), if left { 4 } else { 2 });
+        roll.apply(&edits);
+        let result = roll.session.document().manifest().clone();
+        for (track, start) in [(0, 0.5), (1, 0.25)] {
+            let note = &result["tracks"][track]["midiClips"][0]["notes"][0];
+            assert_eq!(note["start"], if left { start - 0.25 } else { start });
+            assert_eq!(note["length"], if left { 0.75 } else { 1. });
+        }
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &original);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &result);
+    }
+}

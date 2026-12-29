@@ -1085,7 +1085,7 @@ impl Arrangement {
             pending_audio_track,
         } = transport.into();
         let ArrangementAudioImports {
-            placeholder: pending_audio_track,
+            placeholder,
             processing_tracks,
         } = pending_audio_track.unwrap_or_default();
         let links = GroupLinks::read(session);
@@ -1413,7 +1413,10 @@ impl Arrangement {
             .map_or(self.first_beat, |point| {
                 self.snap_beat(song, scale.beat(timeline.x_range().clamp(point.x)))
             });
-        let pending_height = pending_audio_track.as_ref().map_or(0.0, |_| ROW);
+        let pending_audio_track = placeholder
+            .as_ref()
+            .filter(|pending| pending.track.is_none());
+        let pending_height = pending_audio_track.map_or(0.0, |_| ROW);
         let reveal_pending = pending_audio_track.is_some() && !self.revealing_pending_audio;
         self.revealing_pending_audio = pending_audio_track.is_some();
         let ghost_height = if self.drag.is_some_and(ClipDrag::moving) {
@@ -1733,6 +1736,18 @@ impl Arrangement {
                         painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
                         take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
                     }
+                    if let Some(pending) =
+                        placeholder.as_ref().filter(|p| p.track == Some(track.id))
+                    {
+                        paint_pending_audio_clip(
+                            ui,
+                            lane,
+                            canonical_scale,
+                            &song.tempo,
+                            pending,
+                            track.color,
+                        );
+                    }
                     if let Some(index) = session.track_index(track.id) {
                         let slots = crate::song::array(
                             &session.document().manifest()["tracks"][index]["sessionSlots"],
@@ -1777,7 +1792,7 @@ impl Arrangement {
                         &mut result.commands,
                     );
                 }
-                if let Some(pending) = &pending_audio_track {
+                if let Some(pending) = pending_audio_track {
                     let top = top + rows.bottom();
                     let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
                     if reveal_pending {
@@ -3887,6 +3902,17 @@ fn paint_pending_audio_track(
             });
         },
     );
+    paint_pending_audio_clip(ui, lane, scale, clock, pending, 0);
+}
+
+fn paint_pending_audio_clip(
+    ui: &Ui,
+    lane: Rect,
+    scale: Scale<'_>,
+    clock: &TempoMap,
+    pending: &PendingAudioTrack<'_>,
+    color: usize,
+) {
     let end = pending
         .duration_seconds
         .map_or(pending.beat + 4.0, |seconds| {
@@ -3903,7 +3929,7 @@ fn paint_pending_audio_track(
         return;
     }
     let painter = ui.painter().with_clip_rect(visible);
-    let tone = track_color(0);
+    let tone = track_color(color);
     painter.rect_filled(clip, 4.0, tone.gamma_multiply(0.22));
     if let Some(fraction) = pending.progress {
         let fill = Rect::from_min_max(

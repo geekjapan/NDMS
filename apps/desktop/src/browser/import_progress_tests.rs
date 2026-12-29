@@ -88,6 +88,101 @@ fn painted(output: &egui::FullOutput, label: &str) -> bool {
 }
 
 #[test]
+fn f0945_existing_lane_preview_and_cancel_do_not_replace_audio_or_consume_redo() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("Preview.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 48_000],
+    }
+    .write_wav(&path)
+    .unwrap();
+    let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+    let queue = |app: &mut Desktop, beat| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.browser.request_drop(
+            AudioDrop::File(path.clone()),
+            session.stamp(),
+            AudioImportTarget::Arrangement { track, beat },
+        );
+        app.poll_panels(&ctx);
+    };
+    queue(&mut app, 0.0);
+    wait_for_audio_import(&ctx, &mut app);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let original = session.document().manifest().clone();
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 101.0 }])
+        .unwrap();
+    let before = session.undo(session.stamp()).unwrap();
+    queue(&mut app, 4.0);
+    let pending = timeline_frame(&ctx, &mut app, Default::default());
+    assert!(painted(&pending, "Preview.wav"));
+    assert!(!painted(&pending, "Processing…"));
+    let draw = |app: &mut Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_audio_import_progress(ui, 260.0);
+                });
+            },
+        )
+    };
+    let output = draw(&mut app, vec![]);
+    let cancel = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Cancel" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Cancel button in the import status bar");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: cancel,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(
+        &mut app,
+        vec![egui::Event::PointerMoved(cancel), button(true)],
+    );
+    draw(&mut app, vec![button(false)]);
+    assert!(!app.browser.importing_audio());
+    app.poll_panels(&ctx);
+    assert!(!painted(
+        &timeline_frame(&ctx, &mut app, Default::default()),
+        "Preview.wav"
+    ));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(before).unwrap();
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 101.0);
+    session.undo(session.stamp()).unwrap();
+    queue(&mut app, 4.0);
+    wait_for_audio_import(&ctx, &mut app);
+    let workspace = app.workspace.as_mut().unwrap();
+    let selection = workspace.arrangement.selection.unwrap();
+    assert_eq!((selection.track, selection.clip), (track, Some(1)));
+    let session = &mut workspace.session;
+    let placed = session.document().manifest().clone();
+    assert_eq!(placed["tracks"][1]["audioClips"][1]["startBeat"], 4.0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &placed);
+}
+
+#[test]
 fn f0945_dropped_loop_shows_processing_track_and_commits_in_one_undo() {
     let ctx = Context::default();
     let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());

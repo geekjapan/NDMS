@@ -9,6 +9,7 @@ pub(crate) mod audio_view;
 mod clip_set;
 mod fold;
 mod lanes;
+mod note_handles;
 mod pattern;
 mod pitch_expression;
 mod playhead;
@@ -94,7 +95,7 @@ pub(crate) struct Editor {
     note_index: usize,
     note_copy: Option<PendingNoteCopy>,
     duplicate_feedback: Option<&'static str>,
-    note_press: Option<(Stamp, bool)>,
+    note_press: Option<(Stamp, Modifiers)>,
     drag: Option<NoteDrag>,
     multi_clip: MultiClip,
     first: f64,
@@ -196,12 +197,12 @@ struct NoteDrag {
 }
 
 enum NoteDragKind {
-    Edit {
+    Handle(note_handles::Handle),
+    Move {
         note: NoteId,
         start: f64,
         length: f64,
         pitch: u8,
-        resize: bool,
     },
     MoveGroup {
         start: f64,
@@ -791,6 +792,7 @@ impl Editor {
         {
             self.note_press = None;
             self.drag = None;
+            self.multi_clip.cancel_drag();
         }
         if let Some((stamp, clip, name)) = self.palette_transform.take()
             && stamp == session.stamp()
@@ -1314,16 +1316,22 @@ impl Editor {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(if self.single_click_adds_note {
-                    "Click to add a note. Drag its right edge to resize."
+                    "Click to add a note. Drag either edge to resize."
                 } else {
-                    "Double-click to add a note. Drag its right edge to resize."
+                    "Double-click to add a note. Drag either edge to resize."
                 }));
             });
         }
         if let Some(message) = self.duplicate_feedback {
             ui.label(secondary(message));
         }
-        let available = ui.available_height();
+        let bottom = ui.available_rect_before_wrap().bottom();
+        let scroll_height = if ui.available_height() >= if show_lanes { 170.0 } else { 110.0 } {
+            10.0
+        } else {
+            0.0
+        };
+        let available = ui.available_height() - scroll_height;
         let height = if show_lanes || show_velocity {
             // The lanes scroll independently, leaving enough room for the notes in a short dock.
             (available * 0.6)
@@ -1565,11 +1573,17 @@ impl Editor {
                 input.pointer.hover_pos(),
             )
         });
-        if response.hovered()
+        let over_header = controls_available
+            && ui.rect_contains_pointer(Rect::from_min_max(
+                pos2(canvas.left(), area.top()),
+                canvas.right_top(),
+            ));
+        if (response.hovered() || over_header)
             && self.scrub.is_none()
             && !self.tools.active()
             && !self.multi_clip.dragging()
-            && let Some(pointer) = pointer.filter(|p| canvas.contains(*p) || keys.contains(*p))
+            && let Some(pointer) =
+                pointer.filter(|p| over_header || canvas.contains(*p) || keys.contains(*p))
         {
             let zoom_rows = (row_zoom - 1.0).abs() > f32::EPSILON;
             if zoom_rows
@@ -1586,7 +1600,7 @@ impl Editor {
                 self.pitch_row = Some(grid.row_height);
                 self.set_pitch_scroll(grid, grid.scroll);
             }
-            if canvas.contains(pointer) && (zoom - 1.0).abs() > f32::EPSILON {
+            if (over_header || canvas.contains(pointer)) && (zoom - 1.0).abs() > f32::EPSILON {
                 let x = f64::from(pointer.x - canvas.left());
                 let beat = self.first + x / self.zoom;
                 self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
@@ -1598,11 +1612,11 @@ impl Editor {
                     && canvas.contains(pointer)
                     && self.wheel_velocity(ui, clips, Some(grid), out))
             {
-                if canvas.contains(pointer) {
+                if over_header || canvas.contains(pointer) {
                     manual_scroll |= horizontal != 0.0;
                     self.first -= f64::from(horizontal) / self.zoom;
                 }
-                if vertical != 0.0 && self.key_zoom.is_none() {
+                if !over_header && vertical != 0.0 && self.key_zoom.is_none() {
                     grid.scroll = grid.clamp_scroll(grid.scroll - vertical / grid.row_height);
                     self.set_pitch_scroll(grid, grid.scroll);
                 }
@@ -1616,13 +1630,6 @@ impl Editor {
         let mut follow = false;
         if let Some(arrangement) = timeline.as_deref_mut() {
             follow = arrangement.follow;
-            if manual_scroll {
-                let was_suspended = arrangement.follow_suspended();
-                arrangement.suspend_follow();
-                if !was_suspended && arrangement.follow_suspended() {
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-            }
             if follow {
                 self.follow_end = self
                     .follow_end
@@ -1636,6 +1643,7 @@ impl Editor {
                 if visible_width > 0.0
                     && position.is_finite()
                     && !gesturing
+                    && !manual_scroll
                     && !zoomed
                     && arrangement.piano_should_center()
                 {
@@ -1649,10 +1657,15 @@ impl Editor {
             view.start = view.start.min(-clips.origin);
             view.end = view.end.max(self.follow_end - clips.origin);
         }
-        self.first = self.first.clamp(
-            view.start,
-            (view.end - visible_width / self.zoom).max(view.start),
-        );
+        let bar = Rect::from_x_y_ranges(canvas.x_range(), (bottom - scroll_height)..=bottom);
+        manual_scroll |= roll_scrollbar(ui, bar, &view, self.zoom, &mut self.first);
+        if manual_scroll && let Some(arrangement) = timeline.as_deref_mut() {
+            let was_suspended = arrangement.follow_suspended();
+            arrangement.suspend_follow();
+            if !was_suspended && arrangement.follow_suspended() {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
         grid.first = self.first;
         grid.zoom = self.zoom;
         let painter = ui.painter().with_clip_rect(area);
@@ -1722,6 +1735,7 @@ impl Editor {
             self.grid_settings,
             self.show_time,
         );
+        clips.paint_gaps(&body, grid, canvas);
         let arrangement_axis = follow || !clips.references.is_empty();
         let cursor = if arrangement_axis || clips.multi() {
             position - clips.origin
@@ -1784,6 +1798,7 @@ impl Editor {
                     first: grid.first + clips.origin - target.clip.start,
                     zoom: grid.zoom,
                     gutter,
+                    scroll_height,
                 }),
                 controls,
                 position,
@@ -1811,9 +1826,25 @@ impl Editor {
             }
         }
 
+        let handle_hover = response.hover_pos().filter(|p| {
+            canvas.contains(*p)
+                && !cancelled
+                && !previewing
+                && !scrubbing
+                && !pointer_held
+                && matches!(
+                    self.tools.current(using_secondary),
+                    tools::Tool::Select | tools::Tool::Draw
+                )
+        });
         if clips.multi() {
             let visible = clips.visible(grid);
             self.paint_multi_notes(&body, clips, grid, &visible);
+            if let Some(point) = handle_hover
+                && let Some(hit) = ClipSet::hit(&visible, point)
+            {
+                note_handles::Handle::hover(&response, grid, hit, point);
+            }
             if scrubbing {
                 return;
             }
@@ -1855,7 +1886,11 @@ impl Editor {
         let press = ui
             .input(|i| i.pointer.press_origin())
             .filter(|p| canvas.contains(*p));
-        let hit_pos = if drag_started { press } else { click_pos };
+        let hit_pos = if drag_started {
+            press
+        } else {
+            click_pos.or(handle_hover)
+        };
         let marquee = self.drag.as_ref().and_then(|drag| match drag.kind {
             NoteDragKind::Marquee { .. } => response
                 .interact_pointer_pos()
@@ -1924,6 +1959,17 @@ impl Editor {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
         }
+        if let Some(point) = handle_hover
+            && let Some((index, rect)) = hit
+            && let Some(note) = clips.active.note(index)
+        {
+            let visible = clip_set::VisibleNote {
+                note,
+                rect: rect.intersect(canvas),
+                offset: 0.,
+            };
+            note_handles::Handle::hover(&response, grid, visible, point);
+        }
         if previewing {
             generate.paint_clip(&body, grid, clips, clips.active);
             return;
@@ -1972,25 +2018,13 @@ impl Editor {
         {
             return;
         }
-        if !cancelled
-            && (response.is_pointer_button_down_on() || clicked)
-            && let Some(shift) = ui.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: pressed,
-                        pressed: true,
-                        modifiers,
-                    } if *pressed == button && canvas.contains(*pos) => Some(modifiers.shift),
-                    _ => None,
-                })
-            })
-        {
-            self.note_press = Some((target.session.stamp(), shift));
+        if !cancelled {
+            self.capture_note_press(&response, canvas, target.session.stamp());
         }
         if drag_started
-            && let (Some((stamp, shift)), Some(anchor)) = (self.note_press.take(), press)
+            && let (Some((stamp, modifiers)), Some(anchor)) = (self.note_press.take(), press)
         {
+            let shift = modifiers.shift;
             let kind = if let Some((index, rect)) = hit {
                 self.pick_note(target, index, shift);
                 if shift {
@@ -1998,19 +2032,28 @@ impl Editor {
                 } else {
                     self.note.map(|note| {
                         let original = &notes[index];
-                        let resize = anchor.x >= (rect.right() - 5.0).max(rect.center().x);
-                        if self.selected_notes.len() > 1 && !resize {
+                        if let Some(member) = clips.active.note(index)
+                            && let Some(handle) = note_handles::Handle::hit(
+                                grid,
+                                member,
+                                0.,
+                                rect.intersect(canvas),
+                                anchor,
+                                modifiers,
+                            )
+                        {
+                            NoteDragKind::Handle(handle)
+                        } else if self.selected_notes.len() > 1 {
                             NoteDragKind::MoveGroup {
                                 start: original.start,
                                 notes: self.selected_note_indices(ids),
                             }
                         } else {
-                            NoteDragKind::Edit {
+                            NoteDragKind::Move {
                                 note,
                                 start: original.start,
                                 length: original.end - original.start,
                                 pitch: original.pitch as u8,
-                                resize,
                             }
                         }
                     })
@@ -2033,36 +2076,36 @@ impl Editor {
             let free = ui.input(|input| input.modifiers.alt);
             let snap = |beat| if free { beat } else { self.snap(target, beat) };
             match &drag.kind {
-                NoteDragKind::Edit {
+                NoteDragKind::Handle(handle) => {
+                    let edits = handle.preview(self, ui, clips, grid, drag.anchor, pointer);
+                    if drag_stopped {
+                        out.extend(edits);
+                    } else {
+                        self.multi_clip.set_preview(drag.stamp, edits);
+                    }
+                }
+                NoteDragKind::Move {
                     note,
                     start,
                     length: note_length,
                     pitch,
-                    resize,
                 } => {
                     let (start, note_length, pitch) = (*start, *note_length, *pitch);
                     let mut next_start = start;
-                    let mut next_length = note_length;
-                    let mut next_pitch = pitch;
-                    if *resize {
-                        next_length = (snap(start + note_length + delta) - start)
-                            .clamp(MIN_LENGTH, (length - start).max(MIN_LENGTH));
-                    } else {
-                        if delta.abs() > 1e-9 {
-                            next_start += bounded_note_delta(
-                                start,
-                                start + note_length,
-                                length,
-                                snap(start + delta) - start,
-                            );
-                        }
-                        next_pitch =
-                            pitches.step(pitch, (pixel.y / grid.row_height).round() as isize);
+                    if delta.abs() > 1e-9 {
+                        next_start += bounded_note_delta(
+                            start,
+                            start + note_length,
+                            length,
+                            snap(start + delta) - start,
+                        );
                     }
+                    let next_pitch =
+                        pitches.step(pitch, (pixel.y / grid.row_height).round() as isize);
                     if grid.visible_pitch(next_pitch) {
                         paint_note_preview(
                             &body,
-                            grid.note_rect(next_start, next_start + next_length, next_pitch),
+                            grid.note_rect(next_start, next_start + note_length, next_pitch),
                         );
                     }
                     if drag_stopped {
@@ -2070,12 +2113,6 @@ impl Editor {
                             out.push(Command::MoveNote {
                                 note: *note,
                                 start: next_start,
-                            });
-                        }
-                        if (next_length - note_length).abs() > 1e-9 {
-                            out.push(Command::SetNoteLength {
-                                note: *note,
-                                length: next_length,
                             });
                         }
                         if next_pitch != pitch {
@@ -2135,12 +2172,14 @@ impl Editor {
             }
         }
         if drag_stopped {
+            self.multi_clip.cancel_drag();
             self.drag = None;
         }
         if clicked
             && let Some(pointer) = click_pos
-            && let Some((_, shift)) = self.note_press.take()
+            && let Some((_, modifiers)) = self.note_press.take()
         {
+            let shift = modifiers.shift;
             let beat = grid.beat(pointer.x);
             if (0.0..length).contains(&beat) {
                 self.anchor = beat;
@@ -2942,7 +2981,7 @@ impl Editor {
                 target,
                 wave,
                 mapping,
-                position,
+                (position, &mut self.seek),
                 &mut self.grid_settings,
                 self.show_time,
                 &mut self.warp_drag,
@@ -2977,12 +3016,48 @@ impl Editor {
         });
         let tool = self.audio_tools.tool(ui, &response);
         let envelope = self.audio_tools.envelope();
-        let duration = length as f64 / (f64::from(wave.sample_rate) * ratio);
-        let shown_length = tempo.beat_at_seconds(begin + duration) - target.clip.start;
+        let brackets = !envelope
+            && !adsr_handles
+            && audio_trim_supported(target.data)
+            && offset >= 0.0
+            && offset + length as f64 <= wave.frames as f64;
+        let mut window = audio_tools::Window {
+            start: offset,
+            end: offset + length as f64,
+            total: wave.frames as f64,
+            reversed: *reverse,
+        };
+        let trimming = self
+            .audio_tools
+            .trim(&response, target, &mut window, None, brackets);
+        let played = window.end - window.start;
+        if trimming
+            && audio_view::primary_release(&response).is_some()
+            && (window.start != offset || played.round() as u64 != length)
+        {
+            out.push(Command::SetAudioClipTrim {
+                clip,
+                source_offset_frames: window.start,
+                length_frames: played.round() as u64,
+            });
+            self.anchor = 0.0;
+        }
+        let rate = f64::from(wave.sample_rate) * ratio;
+        let shown_length = tempo.beat_at_seconds(begin + played / rate) - target.clip.start;
+        let view_start = if brackets { 0.0 } else { window.played_start() };
+        let span = if brackets { window.total } else { played };
+        let played_at = |x: f32| {
+            f64::from((x - rect.left()) / rect.width()) * span + view_start - window.played_start()
+        };
+        let x_at = |frames| {
+            rect.left()
+                + rect.width() * ((frames + window.played_start() - view_start) / span) as f32
+        };
+        let beat_at = |x| tempo.beat_at_seconds(begin + played_at(x) / rate);
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
-                pos2(rect.left() + 5.0, rect.top() + TIME_HEADER + 5.0),
-                rect.max - vec2(5.0, 5.0),
+                pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
+                pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
             ),
             length: shown_length,
         };
@@ -2996,40 +3071,56 @@ impl Editor {
         );
         let edit_frame = audio_tools::Frame {
             rect: Rect::from_min_max(
-                pos2(rect.left(), frame.rect.top()),
-                pos2(rect.right(), frame.rect.bottom()),
+                pos2(x_at(0.), frame.rect.top()),
+                pos2(x_at(played), frame.rect.bottom()),
             ),
             origin: target.clip.start,
             length: shown_length,
             grid: EditGrid {
                 meter: &target.song.meter,
                 settings: self.grid_settings,
-                zoom: f64::from(rect.width()) / shown_length,
+                zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
             clock: Some(tempo),
         };
-        if let Some(pointer) = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked() && !edit.owns_pointer && !envelope)
-        {
+        self.seek = self.audio_tools.scrub_waveform(
+            &response,
+            target,
+            edit_frame,
+            position,
+            |pos, alt| trimming || adsr_handles && frame.over_handle(pos, edit.preview, alt),
+            |x, _| beat_at(x.clamp(rect.left(), rect.right())),
+        );
+        let position = self.seek.unwrap_or(position);
+        if let Some(pointer) = response.interact_pointer_pos().filter(|_| {
+            response.clicked()
+                && !trimming
+                && !adsr_handles
+                && !edit.owns_pointer
+                && !envelope
+                && !self.audio_tools.scrubbing()
+        }) {
             response.request_focus();
             if tool == tools::Tool::Split && pointer.y >= rect.top() + TIME_HEADER {
                 let beat = edit_frame.beat(pointer.x, ui.input(|input| input.modifiers.alt));
                 audio_tools::split(target, target.clip.start + beat, out);
             } else {
-                self.anchor = (f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
-                    * length as f64)
-                    .round();
+                self.anchor = played_at(pointer.x).clamp(0.0, played).round();
             }
         }
-        if response.has_focus() && !envelope && can_split && consume(ui, Key::S) {
+        if response.has_focus()
+            && !trimming
+            && !self.audio_tools.scrubbing()
+            && !envelope
+            && can_split
+            && consume(ui, Key::S)
+        {
             out.push(Command::SplitAudioClip { clip, split_frame });
             self.anchor = 0.0;
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, WELL);
         let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
-        let progress = |x| f64::from((x - rect.left()) / rect.width());
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
         painter.hline(
             wave_area.x_range(),
@@ -3042,13 +3133,9 @@ impl Editor {
             wave,
             (WaveformStyle::Smooth, track_color(target.track.color)),
             edit.preview != ClipAdsr::default() || !volume.is_empty(),
+            |x| window.mirror(window.played_start() + played_at(x)),
             |x| {
-                let f = progress(x);
-                offset + (if *reverse { 1.0 - f } else { f }) * length as f64
-            },
-            |x| {
-                let beat =
-                    tempo.beat_at_seconds(begin + progress(x) * duration) - target.clip.start;
+                let beat = beat_at(x) - target.clip.start;
                 *gain as f32
                     * audio_view::gain_at(edit.preview, beat, shown_length)
                     * audio_tools::volume_at(&volume, beat)
@@ -3066,13 +3153,21 @@ impl Editor {
             rect,
             target.song,
             self.show_time,
-            [target.clip.start, tempo.beat_at_seconds(begin + duration)],
-            |beat| {
-                rect.left() + rect.width() * ((tempo.seconds_at(beat) - begin) / duration) as f32
-            },
+            [beat_at(rect.left()), beat_at(rect.right())],
+            |beat| x_at((tempo.seconds_at(beat) - begin) * rate),
         );
-        if (1..length).contains(&split_frame) {
-            let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
+        if brackets {
+            window.paint(&painter, wave_area);
+        }
+        if (0.0..=shown_length).contains(&(position - target.clip.start)) {
+            painter.vline(
+                edit_frame.x(position - target.clip.start),
+                rect.y_range(),
+                Stroke::new(1.0, SUBTLE),
+            );
+        }
+        if self.anchor > 0.0 && (1..length).contains(&split_frame) {
+            let x = x_at(split_frame as f64);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
             painter.text(
                 pos2(x + 5.0, rect.top() + 3.0),
@@ -3531,6 +3626,59 @@ impl RollGeometry<'_> {
             pos2(self.x(end).max(left + 3.0), y + self.row_height - 1.0),
         )
     }
+}
+
+// Recompute the thumb and the legal viewport on every layout, including dock resizes.
+fn roll_scrollbar(
+    ui: &mut Ui,
+    bar: Rect,
+    view: &std::ops::Range<f64>,
+    zoom: f64,
+    first: &mut f64,
+) -> bool {
+    let span = f64::from(bar.width().max(0.)) / zoom;
+    let min = view.start.min(-span);
+    let max = view.end;
+    *first = first.clamp(min, max);
+    if bar.width() < 32.0 || bar.height() <= 0.0 {
+        return false;
+    }
+    let response = ui.interact(
+        bar,
+        ui.id().with("roll-time-scroll"),
+        Sense::click_and_drag(),
+    );
+    response.widget_info(|| WidgetInfo::slider(true, *first, "Scroll piano roll"));
+    let thumb = (bar.width() * (span / (max - min + span)) as f32).max(16.);
+    let scale = f64::from(bar.width() - thumb) / (max - min);
+    let start = bar.left() + ((*first - min) * scale) as f32;
+    let jump = response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| !(start..=start + thumb).contains(&p.x));
+    let manual = response.dragged_by(egui::PointerButton::Primary) || jump;
+    if manual && let Some(pointer) = response.interact_pointer_pos() {
+        if jump {
+            *first = min + f64::from(pointer.x - bar.left() - thumb * 0.5) / scale;
+        } else {
+            *first += f64::from(response.drag_delta().x) / scale;
+        }
+        *first = first.clamp(min, max);
+        ui.ctx().request_repaint();
+    }
+    let x = bar.left() + ((*first - min) * scale) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(bar, 2., WELL);
+    painter.rect_filled(
+        Rect::from_min_size(pos2(x, bar.top() + 1.), vec2(thumb, bar.height() - 2.)),
+        3.,
+        if response.hovered() || manual {
+            MUTED
+        } else {
+            SUBTLE
+        },
+    );
+    manual
 }
 
 fn draw_time_grid(

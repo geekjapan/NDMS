@@ -216,6 +216,7 @@ struct Pending {
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
+    pub track: Option<TrackId>,
     pub name: std::borrow::Cow<'a, str>,
     pub beat: f64,
     pub duration_seconds: Option<f64>,
@@ -352,7 +353,7 @@ pub(crate) struct BrowserState {
     requests: Vec<Request>,
     midi_open: Option<PathBuf>,
     pending: Option<Pending>,
-    imported_track: Option<TrackId>,
+    imported_clip: Option<(TrackId, usize, ClipId)>,
     committed_audio_imports: Vec<CommittedAudioImport>,
     import_graph_notice: Option<ImportGraphNotice>,
     relink: Option<RelinkJob>,
@@ -726,28 +727,40 @@ impl BrowserState {
         self.pending.is_some()
     }
 
-    pub(crate) fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
+    pub(crate) fn cancel_audio_import(&mut self) {
+        // Dropping the only UI handle also interrupts the decoder at its next block.
+        if let Some(pending) = self.pending.take() {
+            let name = pending
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            self.notice = Some(Ok(format!("Cancelled import of {name}.")));
+        }
+    }
+
+    pub(crate) fn audio_import_progress(&self) -> Option<(f64, f32)> {
+        let (metadata, completed) = (*self.pending.as_ref()?.progress.lock().ok()?)?;
+        let total = metadata.frames?;
+        Some((
+            total as f64 / f64::from(metadata.sample_rate),
+            crate::operation_progress::fraction(completed, total)?,
+        ))
+    }
+
+    fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
         let pending = self.pending.as_ref()?;
-        let AudioImportTarget::NewArrangementTrack { beat } = pending.destination.target else {
-            return None;
-        };
         if pending.destination.stamp != stamp {
             return None;
         }
-        let (duration_seconds, progress) = pending
-            .progress
-            .lock()
-            .ok()
-            .and_then(|progress| *progress)
-            .and_then(|(metadata, completed)| {
-                let total = metadata.frames?;
-                Some((
-                    Some(total as f64 / f64::from(metadata.sample_rate)),
-                    crate::operation_progress::fraction(completed, total),
-                ))
-            })
-            .unwrap_or_default();
+        let (track, beat) = match pending.destination.target {
+            AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
+            AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
+            AudioImportTarget::Session { .. } => return None,
+        };
+        let (duration_seconds, progress) = self.audio_import_progress().unzip();
         Some(PendingAudioTrack {
+            track,
             name: pending.source.file_name()?.to_string_lossy(),
             beat,
             duration_seconds,
@@ -820,8 +833,8 @@ impl BrowserState {
         ctx.request_repaint();
     }
 
-    pub(crate) fn take_imported_track(&mut self) -> Option<TrackId> {
-        self.imported_track.take()
+    pub(crate) fn take_imported_clip(&mut self) -> Option<(TrackId, usize, ClipId)> {
+        self.imported_clip.take()
     }
 
     pub(crate) fn cancel_or_reset(&mut self) {
@@ -843,7 +856,7 @@ impl BrowserState {
             )
         });
         self.pending = None;
-        self.imported_track = None;
+        self.imported_clip = None;
         self.pending_clip_location = None;
         self.clip_source = None;
         let project_source = self.files.project_source.as_ref().map(|entry| &entry.path);
@@ -2895,9 +2908,6 @@ impl BrowserState {
                         AudioImportTarget::NewArrangementTrack { .. }
                     )
                     .then_some(track);
-                    if created_track.is_some() {
-                        self.imported_track = created_track;
-                    }
                     let name = pending
                         .source
                         .file_stem()
@@ -2917,23 +2927,26 @@ impl BrowserState {
                     ) && let Some(index) = session.track_index(track)
                         && let Some(clips) =
                             session.document().manifest()["tracks"][index]["audioClips"].as_array()
-                        && let Some(clip) = clips.last()
-                        && (clip["warpEnabled"] == 1
-                            || clip["pitchSemitones"]
-                                .as_i64()
-                                .is_some_and(|pitch| pitch != 0))
+                        && let Some(data) = clips.last()
                         && let Some(clip) =
                             session.clip_id(track, ndms_session::ClipKind::Audio, clips.len() - 1)
                     {
-                        self.committed_audio_imports.push(CommittedAudioImport {
-                            generation: session.stamp().generation,
-                            clip,
-                            created_track,
-                            name: name.into_owned(),
-                        });
-                    } else {
-                        self.notice = Some(Ok(format!("Added {name}")));
+                        self.imported_clip = Some((track, clips.len() - 1, clip));
+                        if data["warpEnabled"] == 1
+                            || data["pitchSemitones"]
+                                .as_i64()
+                                .is_some_and(|pitch| pitch != 0)
+                        {
+                            self.committed_audio_imports.push(CommittedAudioImport {
+                                generation: session.stamp().generation,
+                                clip,
+                                created_track,
+                                name: name.into_owned(),
+                            });
+                            return Ok(());
+                        }
                     }
+                    self.notice = Some(Ok(format!("Added {name}")));
                     Ok(())
                 });
             if let Err(error) = result {

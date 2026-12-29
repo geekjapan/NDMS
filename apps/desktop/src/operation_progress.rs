@@ -97,34 +97,44 @@ impl Desktop {
         }
     }
 
-    pub(super) fn show_audio_import_progress(&self, ui: &mut Ui, width: f32) -> bool {
-        let label = if self.workspace.as_ref().is_some_and(|workspace| {
+    pub(super) fn show_audio_import_progress(&mut self, ui: &mut Ui, width: f32) -> bool {
+        let decoding = self.browser.importing_audio();
+        let label = if decoding {
+            "Importing audio…"
+        } else if self.workspace.as_ref().is_some_and(|workspace| {
             self.browser
                 .processing_audio_import(&workspace.session)
                 .is_some()
         }) {
             "Processing…"
-        } else if self.browser.importing_audio() {
-            "Importing audio…"
         } else {
             return false;
         };
-        let label = self.settings.preview().ui_language().text(label);
+        let language = self.settings.preview().ui_language();
         ui.allocate_ui_with_layout(
             egui::vec2(width, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(label).size(11.0));
-                let (bar, _) = ui.allocate_exact_size(egui::vec2(60.0, 3.0), egui::Sense::hover());
-                ui.painter().rect_filled(bar, 1.5, theme::LINE);
-                let time = ui.input(|i| i.time);
-                let offset = (time * 2.0).sin().mul_add(0.5, 0.5) as f32;
-                let position = bar.left_top() + egui::vec2(42.0 * offset, 0.0);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(position, egui::vec2(18.0, bar.height())),
-                    1.5,
-                    theme::INK,
-                );
+                if decoding && ui.small_button(language.text("Cancel")).clicked() {
+                    self.browser.cancel_audio_import();
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                if ui.available_width() >= 95.0 {
+                    ui.label(egui::RichText::new(language.text(label)).size(11.0));
+                }
+                let width = ui.available_width().min(90.0);
+                if width > 0.0 {
+                    if let Some((_, progress)) = self.browser.audio_import_progress() {
+                        ui.add(
+                            egui::ProgressBar::new(progress)
+                                .desired_width(width)
+                                .show_percentage(),
+                        );
+                    } else {
+                        ui.spinner();
+                    }
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(32));
             },
         );

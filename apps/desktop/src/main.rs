@@ -4152,15 +4152,16 @@ impl Desktop {
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
         }
-        if let Some(track) = self.browser.take_imported_track()
+        if let Some((track, index, clip)) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace
-            && let Some(clip) = workspace
+            && workspace
                 .session
-                .clip_id(track, ndms_session::ClipKind::Audio, 0)
+                .clip_id(track, ndms_session::ClipKind::Audio, index)
+                == Some(clip)
         {
             workspace
                 .arrangement
-                .select_placed(std::iter::once((track, 0, clip)), false);
+                .select_placed(std::iter::once((track, index, clip)), false);
             workspace.arrangement.reveal_track(track);
         }
         if let Some(track) = self.browser.take_factory_kit_track()

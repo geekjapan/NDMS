@@ -146,6 +146,71 @@ fn f0945_import_graph_keeps_processing_until_the_current_warp_is_playable() {
 }
 
 #[test]
+fn f0945_tempo_rebuild_keeps_the_old_warp_audible_until_the_new_mix_is_ready() {
+    let ctx = Context::default();
+    let mut app = project(&ctx);
+    let scratch = tempfile::tempdir().unwrap();
+    commit_loop(&mut app, &ctx, scratch.path(), "Tone_Loop_90_Am", None);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let clip = session
+        .clip_id(
+            session.track_id(0).unwrap(),
+            ndms_session::ClipKind::Audio,
+            0,
+        )
+        .unwrap();
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.playback.peak[0] < 0.05 {
+        assert!(Instant::now() < deadline, "original tone did not start");
+        poll_playback(&mut app, &ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let start = app.playback.beat;
+    // Only the old renderer can produce the test tone after this edit.
+    app.edit(&ctx, |session| {
+        session.apply(
+            session.stamp(),
+            &[
+                Command::SetTempo { bpm: 95.0 },
+                Command::SetClipGain { clip, gain: 0.0 },
+            ],
+        )
+    });
+    let mut heard_old = false;
+    loop {
+        poll_playback(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.playing);
+        assert_eq!(app.playback.status_error(), None);
+        match app.playback.graph_readiness(session) {
+            GraphReadiness::Preparing => {
+                heard_old |= app.playback.beat > start && app.playback.peak[0] > 0.05;
+            }
+            GraphReadiness::Ready if app.playback.peak[0] == 0.0 => break,
+            GraphReadiness::Ready => (),
+            GraphReadiness::Disconnected | GraphReadiness::Failed => {
+                panic!("playback stopped during rebuild")
+            }
+        }
+        assert!(Instant::now() < deadline, "new mix did not take over");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(heard_old);
+    app.dispatch(Action::Undo, &ctx);
+    while app.playback.peak[0] < 0.05 {
+        assert!(Instant::now() < deadline, "undo did not restore the tone");
+        poll_playback(&mut app, &ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    );
+}
+
+#[test]
 fn f0945_import_graph_failure_and_disconnection_clear_processing_without_a_ready_notice() {
     let ctx = Context::default();
     let mut app = project(&ctx);
