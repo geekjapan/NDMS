@@ -7,8 +7,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 use ndms_effects::{Effect, ProcessContext};
 
+use super::Panel;
 use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
-use super::{Panel, oversampling};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
@@ -19,6 +19,7 @@ const STAGE_TYPE: usize = 11;
 const STAGE_ON: usize = 15;
 const STAGE_STRIDE: usize = 5;
 const MODELS: [&str; 6] = ["Tube", "Diode", "Tape", "Fuzz", "Digital", "Fold"];
+const RATES: [&str; 4] = ["Off", "2×", "4×", "8×"];
 const ROUTES: [&str; 4] = ["Serial", "Parallel", "M/S", "Multiband"];
 const TRIM: Scale = Scale::Linear(24., -12.);
 const BIPOLAR: Scale = Scale::Linear(200., -100.);
@@ -98,9 +99,11 @@ fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: 
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let controls = Controls::new(panel);
-    let selection = oversampling(ui, panel, OVERSAMPLE, "OVERSAMPLE");
+    ui.label("OVERSAMPLE")
+        .on_hover_text("Oversampling reduces aliasing during saturation");
+    controls.segments(ui, panel, OVERSAMPLE, "Oversample", &RATES);
     let active = active_stages(panel);
-    if selection == 0
+    if choice(panel.value(OVERSAMPLE), 3) == 0
         && active.iter().enumerate().any(|(stage, &on)| {
             on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4
         })

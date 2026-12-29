@@ -129,6 +129,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
         for (i, name) in ["Solo L", "Solo M", "Solo H"].into_iter().enumerate() {
             let lit = solo == i + 1;
             let response = ui.add_enabled(active.contains(&i), egui::Button::selectable(lit, name));
+            controls.automation(ui, panel, 10, &response, None);
             if response.clicked() {
                 panel.set(10, if lit { 0. } else { (i + 1) as f64 / 3. });
             }

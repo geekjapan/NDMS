@@ -458,6 +458,7 @@ fn prism_types_crossovers_in_hz_and_the_lower_handle_in_db_without_resetting() {
     let rect = plot(&ui.frame(vec![]).0);
     let cross = egui::pos2(rect.left() + rect.width() * 0.693, rect.center().y);
     ui.type_at(cross, "2 kHz", 4, 2. / 3.);
+    ui.verify_audio_edit(|ui| ui.apply(ui.set_value("Low/Mid Hz", 200.), 3, 1. / 3.));
     ui.tab("Band detail");
     let rect = plot(&ui.frame(vec![]).0).shrink(4.);
     let below = egui::pos2(
@@ -465,6 +466,67 @@ fn prism_types_crossovers_in_hz_and_the_lower_handle_in_db_without_resetting() {
         rect.top() + rect.height() * 40. / 72.,
     );
     ui.type_at(below, "-32 dB", 32, 0.6);
+}
+
+#[test]
+fn every_parameter_keeps_an_automation_control_on_the_large_card() {
+    let views: [(u32, usize, &[&[&str]]); 3] = [
+        (7, 26, &[&["Filter"], &["Envelope"], &["LFO"]]),
+        (
+            17,
+            36,
+            &[&["Global shape"], &["Stage 1"], &["Stage 2"], &["Stage 3"]],
+        ),
+        (
+            21,
+            52,
+            &[
+                &["Bands"],
+                &["Band detail", "Low"],
+                &["Mid"],
+                &["High"],
+                &["Time"],
+            ],
+        ),
+    ];
+    let mut lost = Vec::new();
+    for (kind, count, views) in views {
+        for index in 0..count {
+            let song = session(kind);
+            let mut manifest = song.document().manifest().clone();
+            manifest["tracks"][0]["automation"] = json!([{
+                "target":2, "deviceIndex":0, "paramIndex":index,
+                "points":[{"beat":0, "value":0.5}]
+            }]);
+            let song = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+            let ctx = editor::test_context();
+            ctx.enable_accesskit();
+            let frame =
+                |events| frame_in_viewport(&ctx, &song, events, egui::vec2(700., 2400.), None).0;
+            let shown = views.iter().any(|labels| {
+                for label in *labels {
+                    let at = editor::text_position(&frame(vec![]).shapes, label);
+                    frame(click(at, PointerButton::Primary, Modifiers::NONE));
+                }
+                // Let the collapsing section finish opening.
+                for _ in 0..5 {
+                    frame(vec![]);
+                }
+                let nodes = frame(vec![])
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes;
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.description() == Some("Automated"))
+            });
+            if !shown {
+                lost.push((kind, index));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "no automation control for {lost:?}");
 }
 
 #[test]

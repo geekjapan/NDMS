@@ -16,6 +16,7 @@ const COLORS: [Color32; 3] = [MUTED, SOLO, SUBTLE];
 const GAP: f64 = 0.0335;
 const VIEW_DB: f64 = 72.0;
 const SPECTRUM_FLOOR: f32 = -120.0;
+const CROSSOVER: Scale = Scale::Log(20., 20_000.);
 const MODES: [&str; 3] = ["3 bands", "2 bands", "1 band"];
 
 mod meters;
@@ -165,6 +166,14 @@ fn settings(
     if tab == 0 {
         controls.segments(ui, panel, 2, "Bands", &MODES);
         meters::show(ui, panel, controls, bands);
+        number_row(ui, |ui| {
+            for (index, label) in [(3, "Low/Mid Hz"), (4, "Mid/High Hz")]
+                .into_iter()
+                .take(bands.count - 1)
+            {
+                controls.number(ui, panel, index, (label, "hz"), CROSSOVER, 0);
+            }
+        });
         for band in bands.active() {
             let name = NAMES[band];
             let base = base(band);
