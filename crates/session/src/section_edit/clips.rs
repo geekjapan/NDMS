@@ -525,8 +525,9 @@ fn slice_midi(
     to: f64,
     keep_late_onsets: bool,
 ) -> Result<Option<Vec<usize>>, SessionError> {
-    let (from, to) = (from - start, to - start);
+    // Measured before the shift: two more roundings would move the end off the next clip.
     set_number(clip, "lengthBeats", to - from, 0.)?;
+    let (from, to) = (from - start, to - start);
     lanes::slice_envelope(clip, "volumeEnvelope", from, to)?;
     if !clip["loop"].is_null() {
         let previous = number(&clip["loop"], "offset", Some(0.))?;

@@ -247,3 +247,27 @@ fn reversed_warp_overwrite_preserves_retained_source_clock_and_window() {
         );
     }
 }
+
+#[test]
+fn a_midi_remainder_ends_exactly_where_its_clip_ended() {
+    // ClipHelpers.h keeps the part after the cut up to the old end. The next clip on the track
+    // starts there, so the two must still meet.
+    let document = ProjectDocument::new();
+    let tempo = TempoMap::from_manifest(document.manifest()).unwrap();
+    let mut media = Media::new(&document, tempo);
+    let beat = |frame: u32| f64::from(frame) / 24_000.0;
+    for start in (6_000..24_000).step_by(601).map(beat) {
+        let clip = json!({"startBeat":start,"lengthBeats":2.0 - start,"notes":[]});
+        assert_eq!(start + (2.0 - start), 2.0);
+        for cut in (24_001..47_000).step_by(401).map(beat) {
+            let parts = media
+                .overwrite_remainders(&clip, ClipKind::Midi, 1.0, cut)
+                .unwrap()
+                .unwrap();
+            let tail = parts.last().unwrap();
+            assert_eq!(tail["startBeat"], cut);
+            let length = tail["lengthBeats"].as_f64().unwrap();
+            assert_eq!(cut + length, 2.0, "start {start}, cut {cut}");
+        }
+    }
+}
