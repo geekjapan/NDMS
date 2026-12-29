@@ -156,7 +156,7 @@ impl AssistantPanel {
             self.status = None;
         }
         if mode == Mode::Ask {
-            self.history.show_transcript(ui);
+            self.history.show_transcript(ui, None);
         }
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {

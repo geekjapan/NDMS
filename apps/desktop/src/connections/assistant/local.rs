@@ -564,7 +564,7 @@ impl LocalPanel {
         match result {
             Ok(answer) => match target {
                 Some(target) => Some(Reply::Act(target, answer)),
-                None => ask.map(|question| Reply::Ask(Turn { question, answer })),
+                None => ask.map(|question| Reply::Ask(Turn::message(question, answer))),
             },
             Err(AssistantError::Cancelled) => None,
             Err(_) => {
