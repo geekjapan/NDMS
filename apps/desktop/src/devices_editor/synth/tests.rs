@@ -313,7 +313,7 @@ fn f1916_synth_oscillator_wears_field_radius_and_restores_its_bounds() {
     draft["id"] = json!("synthetic-oscillator-roundness");
     for (roundness, expected) in [
         (json!({"scale":0}), 0),
-        (json!({"scale":2}), 6),
+        (json!({"scale":2}), 12), // SkinGeometry.cs:36,61
         (json!({"scale":0,"steps":{"field":12}}), 12),
     ] {
         draft["radius"] = roundness;

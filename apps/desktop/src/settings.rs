@@ -5689,7 +5689,7 @@ mod tests {
             shown.visuals.window_fill,
             egui::Color32::from_rgb(245, 242, 239)
         );
-        assert_eq!(shown.visuals.window_corner_radius.nw, 12);
+        assert_eq!(shown.visuals.window_corner_radius.nw, 14); // SkinGeometry.cs:34,61
         assert_eq!(shown.visuals.widgets.inactive.corner_radius.nw, 2);
         assert!(settings.try_mcp_theme(&ctx, &theme::templates().studio));
         assert_eq!(ctx.theme(), egui::Theme::Dark);

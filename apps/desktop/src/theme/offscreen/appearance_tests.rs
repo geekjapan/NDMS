@@ -715,12 +715,9 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(ctx.theme(), egui::Theme::Light);
         let visuals = &ctx.style().visuals;
         assert_eq!(visuals.window_corner_radius.nw, 11);
-        assert_eq!(
-            visuals.widgets.inactive.corner_radius.nw,
-            if classic { 5 } else { 6 }
-        );
+        assert_eq!(visuals.widgets.inactive.corner_radius.nw, 9); // SkinGeometry.cs:36,61
         let arrangement = frame(&mut app, Arrangement);
-        let scaled_field = if classic { 5 } else { 6 };
+        let scaled_field = 9;
         assert_eq!(clip(&arrangement, scaled_field), Some(stock_clip));
         assert_eq!(clip(&arrangement, 12), None);
         assert!(panel(&arrangement, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));

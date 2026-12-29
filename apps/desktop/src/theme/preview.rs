@@ -100,9 +100,15 @@ impl Radii {
     }
 
     fn pixels(&self, step: RadiusStep, default: u8) -> u8 {
-        self.steps[step as usize]
-            .unwrap_or(f64::from(default) * self.scale)
-            .round() as u8
+        // A skin scales the design value of a step (SkinGeometry.cs:32-61). Without a scale of
+        // its own the controls keep their defaults here.
+        const DESIGN: [f64; 7] = [9.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0];
+        let own = if self.scale == 1.0 {
+            f64::from(default)
+        } else {
+            DESIGN[step as usize] * self.scale
+        };
+        self.steps[step as usize].unwrap_or(own).round() as u8
     }
 }
 
