@@ -2231,17 +2231,20 @@ impl Editor {
                 art_id
             };
             let articulation = entries.get(&display_id);
+            let own = if note_mutes.get(index) == Some(&true) {
+                Some(themed(MUTED))
+            } else if self.clip_panel.articulation_colours {
+                articulation.map(|entry| articulation::swatch(entry))
+            } else {
+                None
+            };
             body.rect_filled(
                 rect,
                 2.0,
                 if selected {
                     themed(AMBER)
-                } else if note_mutes.get(index) == Some(&true) {
-                    themed(MUTED)
-                } else if self.clip_panel.articulation_colours {
-                    articulation.map_or(color, |entry| articulation::swatch(entry))
                 } else {
-                    color
+                    own.unwrap_or(color)
                 },
             );
             if let Some(note) = clips.active.note(index) {
@@ -2252,11 +2255,12 @@ impl Editor {
                 };
                 self.scale
                     .hatch(&body, shown.rect, shown.note.note.pitch as i32);
-                self.placement.paint_overlap(&body, grid, shown);
+                self.placement.paint_overlap(&body, grid, shown, own);
                 shown.paint_expression(&body, grid, selected, expression_preview.get(&note.id));
             }
             if art_id != 0 && articulation.is_none() {
-                body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, themed(DANGER));
+                // PianoRollView.cs:2807
+                body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, role("Warning"));
             }
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, themed(INK)), StrokeKind::Inside);
@@ -2465,7 +2469,7 @@ impl Editor {
                     }
                 }
                 NoteDragKind::Marquee { extend } => {
-                    paint_note_preview(
+                    paint_marquee(
                         &body,
                         Rect::from_two_pos(drag.anchor, pointer).intersect(canvas),
                     );
@@ -4303,12 +4307,25 @@ fn take_key_input(
     pressed
 }
 
+// PianoRollView.cs:398-399
 fn paint_note_preview(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, 2.0, themed(AMBER_WELL));
+    painter.rect_filled(rect, 2.0, role("AccentSubtle"));
     painter.rect_stroke(
         rect,
         2.0,
-        Stroke::new(1.0, themed(AMBER)),
+        Stroke::new(1.0, role("AccentBright")),
+        StrokeKind::Inside,
+    );
+}
+
+// PianoRollView.cs:433-434
+fn paint_marquee(painter: &egui::Painter, rect: Rect) {
+    let ink = role("AccentBright");
+    painter.rect_filled(rect, 2.0, ink.gamma_multiply_u8(0x28));
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0, ink.gamma_multiply_u8(0xA0)),
         StrokeKind::Inside,
     );
 }
@@ -6075,7 +6092,7 @@ mod tests {
         assert!(commands.is_empty());
         let ghost = |frame: &egui::FullOutput| {
             frame.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == themed(AMBER_WELL) && rect.rect.contains(moved))
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == role("AccentSubtle") && rect.rect.contains(moved))
         })
         };
         assert!(ghost(&preview));

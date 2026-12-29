@@ -1017,7 +1017,7 @@ impl Editor {
             pos2(grid.canvas.left(), first_y),
             pos2(grid.canvas.right(), grid.canvas.top()),
         );
-        ui.painter().rect_filled(bounds, 0.0, themed(CONTROL));
+        ui.painter().rect_filled(bounds, 0.0, themed(PANEL));
         let tracks = clips.strip_tracks().collect::<Vec<_>>();
         for (row, &track) in tracks.iter().take(STRIP_ROWS).enumerate() {
             let y = first_y + row as f32 * STRIP_HEIGHT;
@@ -1034,7 +1034,12 @@ impl Editor {
                 let button = ui
                     .put(
                         Rect::from_min_size(pos2(bounds.left() - 23., y), vec2(22., STRIP_HEIGHT)),
-                        egui::Button::new(egui::RichText::new(label).size(10.)).frame(false),
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(10.)
+                                .color(role("TextSecondary")),
+                        )
+                        .frame(false),
                     )
                     .on_hover_text(tip);
                 button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip));
@@ -1055,7 +1060,15 @@ impl Editor {
                         pos2(bounds.left() - PIANO_GUTTER, y),
                         vec2(20.0, STRIP_HEIGHT),
                     ),
-                    egui::Button::selectable(visible, if visible { "◉" } else { "○" }),
+                    egui::Button::selectable(
+                        visible,
+                        if visible {
+                            egui::RichText::new("◉").color(role("TextSecondary"))
+                        } else {
+                            egui::RichText::new("○").color(role("TextMuted"))
+                        },
+                    )
+                    .fill(egui::Color32::TRANSPARENT),
                 )
                 .on_hover_text(&label);
             eye.widget_info(|| {
@@ -1124,20 +1137,27 @@ impl Editor {
                         .put(
                             title,
                             egui::Button::new(egui::RichText::new(&target.clip.title).color(
+                                // PianoRollView.ClipStrip.cs:245-276
                                 if active {
-                                    crate::theme::contrast_ink(tone)
-                                } else if clip.locked {
-                                    themed(MUTED)
+                                    ink_on(tone)
                                 } else {
-                                    themed(INK)
+                                    role(if clip.locked {
+                                        "TextTertiary"
+                                    } else {
+                                        "TextSecondary"
+                                    })
                                 },
                             ))
                             .truncate()
                             .selected(active)
-                            .fill(if active { tone } else { themed(PANEL) })
+                            .fill(if active { tone } else { themed(CONTROL) })
                             .stroke(Stroke::new(
                                 1.0,
-                                if active { themed(INK) } else { themed(LINE) },
+                                role(if active {
+                                    "TextPrimary"
+                                } else {
+                                    "BorderDefault"
+                                }),
                             )),
                         )
                         .on_hover_text(format!(
@@ -1162,7 +1182,12 @@ impl Editor {
                         let response = ui
                             .put(
                                 Rect::from_min_max(pos2(title.right(), rect.top()), rect.max),
-                                egui::Button::new(if locked { "▣" } else { "□" }).frame(false),
+                                egui::Button::new(if locked {
+                                    egui::RichText::new("▣").color(role("TextSecondary"))
+                                } else {
+                                    egui::RichText::new("□").color(role("TextTertiary"))
+                                })
+                                .frame(false),
                             )
                             .on_hover_text(if locked {
                                 "Unlock clip"
@@ -1350,7 +1375,7 @@ impl Editor {
                 }
                 DragKind::Marquee { extend } => {
                     let rect = Rect::from_two_pos(drag.anchor, pointer).intersect(grid.canvas);
-                    paint_note_preview(painter, rect);
+                    paint_marquee(painter, rect);
                     if stopped {
                         if !extend {
                             self.clear_notes();
@@ -1878,14 +1903,20 @@ impl Editor {
             });
             let tone = track_color(clip.target.track.color).gamma_multiply(0.8);
             let selected = !clip.locked && self.selected_notes.contains(&note.id);
+            // PianoRollView.cs:2779-2780
+            let own = if clip.target.id != clips.active.target.id {
+                None
+            } else if tools::is_muted(note.data()) {
+                Some(themed(MUTED))
+            } else if self.clip_panel.articulation_colours {
+                entry.map(articulation::swatch)
+            } else {
+                None
+            };
             let tone = if selected {
                 themed(AMBER)
-            } else if tools::is_muted(note.data()) {
-                themed(MUTED)
-            } else if self.clip_panel.articulation_colours {
-                entry.map_or(tone, articulation::swatch)
             } else {
-                tone
+                own.unwrap_or(tone)
             };
             painter.rect_filled(
                 shown.rect,
@@ -1898,7 +1929,7 @@ impl Editor {
             );
             self.scale
                 .hatch(painter, shown.rect, note.note.pitch as i32);
-            self.placement.paint_overlap(painter, grid, shown);
+            self.placement.paint_overlap(painter, grid, shown, own);
             shown.paint_expression(
                 painter,
                 grid,
@@ -1911,7 +1942,7 @@ impl Editor {
                 painter.circle_filled(
                     shown.rect.left_center() + vec2(5.0, 0.0),
                     2.5,
-                    themed(DANGER),
+                    role("Warning"),
                 );
             }
             if selected && self.note == Some(note.id) && self.selected_notes.len() > 1 {

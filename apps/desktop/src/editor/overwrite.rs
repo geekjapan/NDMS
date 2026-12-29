@@ -312,6 +312,7 @@ impl Placement {
         painter: &egui::Painter,
         grid: RollGeometry<'_>,
         shown: clip_set::VisibleNote<'_>,
+        own: Option<egui::Color32>,
     ) {
         let Some(&length) = self
             .pending
@@ -337,11 +338,7 @@ impl Placement {
             rect.left_top(),
         ];
         // PianoRollView.cs:2780,2819
-        let edge = if tools::is_muted(shown.note.data()) {
-            role("TextMuted")
-        } else {
-            track_color(shown.note.clip.target.track.color)
-        };
+        let edge = own.unwrap_or_else(|| track_color(shown.note.clip.target.track.color));
         painter.extend(egui::Shape::dashed_line(
             &path,
             Stroke::new(1., edge),
