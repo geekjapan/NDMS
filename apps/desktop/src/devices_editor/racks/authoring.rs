@@ -304,10 +304,12 @@ impl<'a> RackEditor<'a> {
     }
 
     pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
-        let Some(index) = self.session.track_index(self.track) else {
-            return;
+        let manifest = self.session.document().manifest();
+        let bus = match self.session.track_index(self.track) {
+            Some(index) => &manifest["tracks"][index],
+            None if self.track == TrackId::MASTER => &manifest["master"],
+            None => return,
         };
-        let bus = &self.session.document().manifest()["tracks"][index];
         let host = self.host_index();
         let row = array(&bus["nestedSidechains"]).iter().find(|row| {
             row["host"].as_i64().unwrap_or(0) == i64::from(host)

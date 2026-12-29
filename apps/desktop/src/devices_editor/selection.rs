@@ -245,7 +245,7 @@ impl DeviceEditor {
             return;
         }
         self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
-        self.racks.cancel_confirmation();
+        self.refresh(session, Some(TrackId::MASTER));
         self.cancel_instrument_transfer();
         let manifest = session.document().manifest();
         let node = &manifest["master"];
@@ -293,19 +293,14 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
-                        #[cfg(any(
-                            target_os = "macos",
-                            all(
-                                any(windows, target_os = "linux"),
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            )
-                        ))]
                         if self.selected == Some(card.id) {
-                            self.plugins.show_master_parameters(ui, session, card);
+                            self.master_card(ui, card, chain, commands);
                         }
                     });
                 }
             });
+        self.racks
+            .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);
     }
 
     pub(super) fn header_drag(

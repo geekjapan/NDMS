@@ -23,13 +23,18 @@ mod controller_focus;
 mod custom;
 mod effect_panel;
 use effect_panel::preview::Audition;
-pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
+pub(crate) use effect_panel::{
+    Request as EffectRequest,
+    preview::{insert_id, node_id},
+    take_effect_previews,
+};
 mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
 mod filter_graph;
 mod flux;
 mod grain;
+mod master;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -791,9 +796,13 @@ impl DeviceEditor {
         selected: Option<DeviceId>,
     ) {
         let stamp = session.stamp();
-        let node = track
-            .and_then(|track| session.track_index(track))
-            .map(|index| &session.document().manifest()["tracks"][index]);
+        let manifest = session.document().manifest();
+        let node = track.and_then(|track| match track {
+            TrackId::MASTER => Some(&manifest["master"]),
+            _ => session
+                .track_index(track)
+                .map(|index| &manifest["tracks"][index]),
+        });
         if !self
             .instrument_values
             .as_ref()
@@ -2107,14 +2116,9 @@ impl DeviceEditor {
                 });
                 if let Some(support) = automation_support {
                     match &support.parameters {
-                        Ok(eligible) => self.automation.show(
-                            ui,
-                            card,
-                            &chain.node["automation"],
-                            &params,
-                            eligible,
-                            commands,
-                        ),
+                        Ok(eligible) => self
+                            .automation
+                            .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing("Automation", |ui| {
                                 ui.label(RichText::new(error).color(WARNING).size(12.0));

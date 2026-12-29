@@ -7,6 +7,7 @@ use ndms_effects::ParameterInfo;
 use ndms_project::ProjectDocument;
 use ndms_session::{
     AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind, Stamp,
+    TrackId,
 };
 use serde_json::Value;
 
@@ -430,20 +431,32 @@ fn automation_control<'a>(
         DeviceKind::Midi => 4,
         DeviceKind::Instrument => return None,
     };
+    let (track, target) = lane_owner(chain.track, card, index);
     Some(crate::control_automation::Control {
         session: chain.session,
-        track: Some(chain.track),
+        track,
         key: AutomationLaneKey(kind, card.slot as i64, index as i64),
-        target: AutomationTarget::Device {
-            device: card.id,
-            param: index,
-        },
+        target,
         reset: Command::SetDeviceParameter {
             device: card.id,
             index,
             value: default,
         },
     })
+}
+
+/// Where a device control keeps its lane. The Master has no track of its own.
+pub(super) fn lane_owner(
+    owner: TrackId,
+    card: Card<'_>,
+    param: usize,
+) -> (Option<TrackId>, AutomationTarget) {
+    if owner == TrackId::MASTER {
+        let index = card.slot;
+        return (None, AutomationTarget::MasterDevice { index, param });
+    }
+    let device = card.id;
+    (Some(owner), AutomationTarget::Device { device, param })
 }
 
 pub(super) fn parameters(
@@ -782,7 +795,7 @@ impl AutomationEditor {
         &mut self,
         ui: &mut Ui,
         card: Card<'_>,
-        lanes: &Value,
+        chain: Chain<'_>,
         params: &[Parameter],
         support: &[usize],
         commands: &mut Vec<Command>,
@@ -793,6 +806,7 @@ impl AutomationEditor {
         let Some(first) = eligible.next() else {
             return;
         };
+        let lanes = &chain.node["automation"];
         ui.collapsing("Automation", |ui| {
             let selected = self
                 .selection
@@ -847,10 +861,7 @@ impl AutomationEditor {
             let Some(parameter) = params.iter().find(|parameter| parameter.index == current) else {
                 return;
             };
-            let target = AutomationTarget::Device {
-                device: card.id,
-                param: parameter.index,
-            };
+            let (_, target) = lane_owner(chain.track, card, parameter.index);
             let points = automation_points(lanes, card.slot, parameter.index);
             if !points.is_empty() {
                 ScrollArea::vertical()

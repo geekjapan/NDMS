@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A held rack or Rhythm control must be heard like the edit that its release saves.
 
-use ndms_engine::{EffectTarget, EffectTouch, NodeId, RackAddress, RackControl, Renderer};
+use ndms_engine::{
+    EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl, Renderer,
+};
 use ndms_racks::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
@@ -14,6 +16,7 @@ use super::{
 use crate::devices_editor::{Card, take_effect_previews};
 
 const TRACK: NodeId = NodeId::Track(0);
+const EFFECT_RACK: &str = "Audio Effect Rack";
 
 fn child(kind: i32) -> Child {
     Child {
@@ -144,6 +147,7 @@ fn song(place: Place) -> ProjectDocument {
             {"pitch":36,"start":0,"length":1.5,"velocity":0.8},
             {"pitch":38,"start":0.75,"length":1,"velocity":0.7},
             {"pitch":36,"start":2.25,"length":1,"velocity":0.6}]}]});
+    let mut master = json!([]);
     match place {
         Place::Keys => track["instrument"] = json!({"kind":3,"state":store(&keys())}),
         Place::Kit => track["instrument"] = json!({"kind":4,"state":store(&kit())}),
@@ -156,10 +160,13 @@ fn song(place: Place) -> ProjectDocument {
             track["instrument"] = json!({"kind":12});
             track["devices"] = json!([{"builtinKind":1}]);
         }
+        Place::Master => master = json!([{"builtinKind":5,"state":store(&insert())}]),
     }
     document
-        .with_manifest(json!({"formatVersion":39,"tracks":[track,
-            {"type":1,"name":"Other","instrument":{"kind":0},"devices":[{"builtinKind":4}]}]}))
+        .with_manifest(
+            json!({"formatVersion":39,"master":{"devices":master},"tracks":[track,
+            {"type":1,"name":"Other","instrument":{"kind":0},"devices":[{"builtinKind":4}]}]}),
+        )
         .unwrap()
 }
 
@@ -171,6 +178,7 @@ enum Place {
     Insert,
     Midi,
     Rhythm,
+    Master,
 }
 
 fn open(place: Place, path: &[&str]) -> DesktopTest {
@@ -185,6 +193,10 @@ fn open(place: Place, path: &[&str]) -> DesktopTest {
                 edit: ndms_session::RhythmEdit::AddVoiceFx { voice: 0, kind: 4 },
             }],
         )]);
+    }
+    if place == Place::Master {
+        let workspace = test.app.workspace.as_mut().unwrap();
+        workspace.arrangement.master_selected = true;
     }
     for label in path {
         test.open_control(label);
@@ -419,6 +431,45 @@ fn effect_and_midi_rack_controls_are_heard_while_held() {
     check(Place::Midi, &chain, "Velocity scale", midi(scale), 0);
     check(Place::Midi, &chain, "Transpose", midi(Transpose(0)), 0);
     check(Place::Midi, &macros, "Macro value", midi(Macro), 0);
+}
+
+#[test]
+fn master_rack_controls_and_devices_are_heard_while_held() {
+    use RackControl::*;
+    let rack = RackAddress::Audio(0);
+    let node = NodeId::Master;
+    let control = |control| EffectTarget::RackControl {
+        node,
+        rack,
+        control,
+    };
+    let settings = [EFFECT_RACK, "Rack settings"];
+    let chain = [EFFECT_RACK, "Lead", "Chain settings"];
+    let macros = [EFFECT_RACK, "Macros", "Macro 1"];
+    check(Place::Master, &settings, "Rack gain", control(Volume), 0);
+    check(Place::Master, &settings, "Dry/Wet", control(DryWet), 0);
+    check(Place::Master, &chain, "Chain gain", control(Gain(0)), 0);
+    check(Place::Master, &macros, "Macro level", control(Macro), 0);
+
+    let child = EffectTarget::Rack {
+        host: EffectId {
+            node,
+            slot: Some(0),
+        },
+        child: ndms_racks::HostedEffectAddress {
+            drum: None,
+            chain: 0,
+            slot: 0,
+        },
+    };
+    for editor in ["Utility", "Utility: Device parameters"] {
+        let path = [EFFECT_RACK, "Lead", editor];
+        check(Place::Master, &path, "Gain", child, 0);
+    }
+    let editor = "Utility: Dedicated device editor";
+    let mut test = open(Place::Master, &[EFFECT_RACK, "Lead", editor]);
+    test.until_visible("Balance C");
+    test.until_visible("Dock device editor");
 }
 
 #[test]

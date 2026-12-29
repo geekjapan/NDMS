@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
+use ndms_session::{AutomationLaneKey, Command, TrackId};
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, eq3, levels,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope},
+    parameters::{cv_control, focus::Scope, lane_owner},
 };
 use crate::{control_automation, mixer};
 
@@ -113,18 +113,9 @@ impl Scale {
 
 impl Controls {
     pub(super) fn new(panel: &Panel<'_>) -> Self {
-        let count = panel.session.document().manifest()["tracks"]
-            .as_array()
-            .map_or(0, Vec::len);
-        let track = (0..count).find_map(|index| {
-            let track = panel.session.track_id(index)?;
-            (panel
-                .session
-                .device_id(track, panel.card.stage, panel.card.slot)
-                == Some(panel.card.id))
-            .then_some(track)
-        });
-        Self { track }
+        Self {
+            track: panel.owner(),
+        }
     }
 
     pub(super) fn automation(
@@ -137,14 +128,12 @@ impl Controls {
     ) {
         cv_control(ui, response, index);
         if let Some(track) = self.track {
+            let (track, target) = lane_owner(track, panel.card, index);
             let control = control_automation::Control {
                 session: panel.session,
-                track: Some(track),
+                track,
                 key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target: AutomationTarget::Device {
-                    device: panel.card.id,
-                    param: index,
-                },
+                target,
                 reset: Command::SetDeviceParameter {
                     device: panel.card.id,
                     index,

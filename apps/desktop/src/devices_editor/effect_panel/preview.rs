@@ -194,17 +194,25 @@ impl Audition {
     }
 }
 
-fn node_id(session: &ProjectSession, track: TrackId) -> Option<NodeId> {
+pub(crate) fn node_id(session: &ProjectSession, track: TrackId) -> Option<NodeId> {
     if track == TrackId::MASTER {
         return Some(NodeId::Master);
     }
     session.track_index(track).map(NodeId::Track)
 }
 
-fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {
-    let (track, slot) = session.audio_device_slot(device)?;
+/// The playing insert of a track or the Master.
+pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {
+    let (node, slot) = if let Some((track, slot)) = session.audio_device_slot(device) {
+        (NodeId::Track(track), slot)
+    } else {
+        let slot = (0..)
+            .map_while(|slot| session.master_audio_device_id(slot))
+            .position(|id| id == device)?;
+        (NodeId::Master, slot)
+    };
     Some(EffectId {
-        node: NodeId::Track(track),
+        node,
         slot: Some(slot),
     })
 }
@@ -362,4 +370,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod drag;
+pub(in crate::devices_editor) mod drag;

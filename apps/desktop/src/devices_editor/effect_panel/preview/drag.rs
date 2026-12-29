@@ -352,12 +352,12 @@ fn view(kind: u32, compact: bool) -> ProjectSession {
 }
 
 #[derive(Clone)]
-struct Handle {
-    label: String,
-    rect: egui::Rect,
+pub(in crate::devices_editor) struct Handle {
+    pub(in crate::devices_editor) label: String,
+    pub(in crate::devices_editor) rect: egui::Rect,
     /// Graphs report no value and can hold several handles.
-    graph: bool,
-    drags: bool,
+    pub(in crate::devices_editor) graph: bool,
+    pub(in crate::devices_editor) drags: bool,
 }
 
 impl Handle {
@@ -373,7 +373,7 @@ impl Handle {
     }
 }
 
-fn handles(output: &FullOutput) -> Vec<Handle> {
+pub(in crate::devices_editor) fn handles(output: &FullOutput) -> Vec<Handle> {
     use egui::accesskit::Role;
     output
         .platform_output
@@ -401,13 +401,13 @@ fn handles(output: &FullOutput) -> Vec<Handle> {
 }
 
 /// What one held drag auditioned and what its release saved.
-struct Drag {
-    held: Vec<ndms_engine::EffectTouch>,
-    saved: Vec<Command>,
-    early: Vec<Command>,
+pub(in crate::devices_editor) struct Drag {
+    pub(in crate::devices_editor) held: Vec<ndms_engine::EffectTouch>,
+    pub(in crate::devices_editor) saved: Vec<Command>,
+    pub(in crate::devices_editor) early: Vec<Command>,
 }
 
-fn drag(
+pub(in crate::devices_editor) fn drag(
     ctx: &egui::Context,
     song: &ProjectSession,
     from: Pos2,

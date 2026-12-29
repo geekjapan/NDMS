@@ -39,15 +39,22 @@ impl Target {
         }
     }
 
-    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, usize, &serde_json::Value)> {
+    /// The device, the name of its track or the Master, and the row that holds it.
+    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let node = array(&session.document().manifest()["tracks"]).get(index)?;
+        let manifest = session.document().manifest();
+        let (name, node) = if self.track == TrackId::MASTER {
+            ("Master".into(), &manifest["master"])
+        } else {
+            let index = session.track_index(self.track)?;
+            let node = array(&manifest["tracks"]).get(index)?;
+            (track_name(node, index), node)
+        };
         Some((
             find_card(session, self.track, node, self.device)?,
-            index,
+            name,
             node,
         ))
     }
@@ -318,7 +325,7 @@ impl DeviceEditor {
             EditorLocation::Detached { target, focus_dock } => (target, focus_dock),
         };
         let tracks = array(&session.document().manifest()["tracks"]);
-        let Some((card, index, node)) = target.resolve(session) else {
+        let Some((card, track_name, node)) = target.resolve(session) else {
             self.close_window();
             ctx.request_repaint();
             return;
@@ -346,7 +353,6 @@ impl DeviceEditor {
             ctx.request_repaint();
             return;
         }
-        let track_name = track_name(node, index);
         let (name, location, stage, builtin) = match child_page {
             Some((page, _)) => (
                 &page.name,

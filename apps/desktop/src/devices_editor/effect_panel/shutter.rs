@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Pos2, Rect, Shape, Stroke, Ui};
-use ndms_session::{AutomationLaneKey, AutomationTarget, Command, Stamp, TrackId};
+use ndms_session::{AutomationLaneKey, Command, Stamp, TrackId};
 
 mod graphs;
 
@@ -24,7 +24,7 @@ const FILTER: usize = 13;
 const PEAK_HOLD: usize = 14;
 const EXTERNAL: usize = 15;
 
-use super::{Panel, tabs};
+use super::{super::parameters::lane_owner, Panel, tabs};
 use crate::theme::{GRID, INK, LINE, MUTED, SOLO};
 
 const TARGET: usize = 16;
@@ -91,15 +91,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, modular_small: Option<boo
     }
 
     let controls = Controls {
-        track: (0..super::super::array(&panel.session.document().manifest()["tracks"]).len())
-            .find_map(|index| {
-                (panel
-                    .session
-                    .device_id_at_track_index(index, panel.card.stage, panel.card.slot)
-                    == Some(panel.card.id))
-                .then(|| panel.session.track_id(index))
-                .flatten()
-            }),
+        track: panel.owner(),
     };
 
     if small {
@@ -326,14 +318,12 @@ impl Controls {
     fn automation(&self, ui: &Ui, panel: &Panel<'_>, index: usize, response: &egui::Response) {
         super::super::parameters::cv_control(ui, response, index);
         if let Some(track) = self.track {
+            let (track, target) = lane_owner(track, panel.card, index);
             crate::control_automation::Control {
                 session: panel.session,
-                track: Some(track),
+                track,
                 key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target: AutomationTarget::Device {
-                    device: panel.card.id,
-                    param: index,
-                },
+                target,
                 reset: Command::SetDeviceParameter {
                     device: panel.card.id,
                     index,

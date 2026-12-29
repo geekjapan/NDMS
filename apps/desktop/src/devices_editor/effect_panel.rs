@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::{EffectObserver, ParameterInfo};
-use ndms_session::{Command, Stamp};
+use ndms_session::{Command, Stamp, TrackId};
 
 use super::{Card, kind, parameters::Parameter};
 use crate::theme::{LINE, WELL, color, role_color};
@@ -276,6 +276,18 @@ struct Gesture {
 }
 
 impl Panel<'_> {
+    /// The track or the Master that holds this card. A device inside another device has none.
+    fn owner(&self) -> Option<TrackId> {
+        let tracks = super::array(&self.session.document().manifest()["tracks"]).len();
+        let Card {
+            id, stage, slot, ..
+        } = self.card;
+        (0..tracks)
+            .filter_map(|index| self.session.track_id(index))
+            .chain([TrackId::MASTER])
+            .find(|&track| self.session.device_id(track, stage, slot) == Some(id))
+    }
+
     fn export_wave(&mut self, name: &'static str, audio: ndms_media::Audio) {
         self.request = Some(Request::ExportWave(name, audio));
     }

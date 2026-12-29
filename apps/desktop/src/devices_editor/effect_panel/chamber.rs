@@ -229,7 +229,7 @@ fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls)
 }
 
 fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
+    let has_track_device = panel.owner().is_some();
     let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("chamber-ir-preset")

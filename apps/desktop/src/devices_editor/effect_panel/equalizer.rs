@@ -333,7 +333,7 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
                 band: bands.iter().position(|b| b.on && b.has_gain()).unwrap_or(0),
                 group: 0,
             });
-        let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
+        let has_track_device = panel.owner().is_some();
         let mut plot = |ui: &mut Ui, panel: &mut Panel<'_>| {
             controls::header(ui, panel, layout, placement.is_none().then_some(view));
             let reference = (has_track_device && !layout.is_dynamic())
