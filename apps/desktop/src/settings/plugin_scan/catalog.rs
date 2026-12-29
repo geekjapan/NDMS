@@ -79,7 +79,12 @@ impl Store {
     }
 
     pub(crate) fn log_dir(&self) -> Option<PathBuf> {
-        Some(self.directory.as_ref()?.parent()?.join("logs"))
+        Some(
+            self.directory
+                .as_ref()?
+                .parent()?
+                .join(crate::settings::storage::LOGS),
+        )
     }
 
     #[cfg(any(

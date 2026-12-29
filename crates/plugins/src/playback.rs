@@ -27,7 +27,6 @@ pub use workgroup::{AudioUnitTarget, AudioUnitWorkgroups};
 const MAX_CALLBACK_FRAMES: usize = 65_536;
 const SILENCE: AudioBlock = [[0.0; 2]; BLOCK_FRAMES];
 const CONTROL_QUEUE_CAPACITY: usize = 16;
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(40);
 
 /// The binary path belongs to the app installation. The project supplies neither paths nor IDs.
 pub struct PlaybackConfig {
@@ -96,6 +95,13 @@ impl PluginControl {
     pub fn poll_event(&mut self) -> Option<PluginEvent> {
         self.events.pop().ok()
     }
+
+    /// For tests that read what the worker recorded: detaching and closing wait for its answer,
+    /// up to the request timeout, instead of ending a worker that a busy machine slows down.
+    #[doc(hidden)]
+    pub fn wait_for_shutdown(&self) {
+        self.cancellation.wait_for_shutdown();
+    }
 }
 
 impl Drop for PluginControl {
@@ -107,7 +113,8 @@ impl Drop for PluginControl {
         worker.thread().unpark();
         // The control endpoint owns shutdown. Never wait on the audio endpoint.
         if matches!(
-            self.finished.recv_timeout(SHUTDOWN_GRACE),
+            self.finished
+                .recv_timeout(self.cancellation.shutdown_grace()),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             self.cancellation.interrupt(true);

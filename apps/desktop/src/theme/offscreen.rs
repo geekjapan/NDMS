@@ -287,11 +287,6 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
     match surface {
         ThemePreviewSurface::Preferences => desktop.settings.open(),
         ThemePreviewSurface::Dialog => desktop.modal = Some(Modal::Changes(Transition::New)),
-        ThemePreviewSurface::Menu => desktop.recent.push(super::RecentProject {
-            path: "Preview session.nota".into(),
-            title: "Preview session".into(),
-            modified: None,
-        }),
         _ => {}
     }
     desktop

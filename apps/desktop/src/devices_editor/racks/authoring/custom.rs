@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationTarget, DeviceKind, RackCustomParameter, RackEdit, Stamp};
+use ndms_session::{AutomationTarget, DeviceKind, RackCustomParameter, RackEdit, Stamp, TrackId};
 use std::sync::Arc;
 
 use super::RackEditor;
@@ -19,15 +19,20 @@ impl RackEditor<'_> {
         bypassed: bool,
     ) {
         let device = Target::Rack {
-            owner: RackOwner::Track(Device {
-                track: self.track,
-                id: self.rack,
-                stage: if matches!(self.address, ndms_engine::RackAddress::Audio(_)) {
-                    DeviceKind::Audio
-                } else {
-                    DeviceKind::Instrument
-                },
-            }),
+            owner: match self.address {
+                ndms_engine::RackAddress::Audio(slot) if self.track == TrackId::MASTER => {
+                    RackOwner::Master(slot)
+                }
+                address => RackOwner::Track(Device {
+                    track: self.track,
+                    id: self.rack,
+                    stage: if matches!(address, ndms_engine::RackAddress::Audio(_)) {
+                        DeviceKind::Audio
+                    } else {
+                        DeviceKind::Instrument
+                    },
+                }),
+            },
             outer_chain: self.outer_chain,
             chain,
             slot,
@@ -129,6 +134,7 @@ impl RackEditor<'_> {
                 ui.data_mut(|data| data.insert_temp(draft_id, draft));
             }
         });
+        let owner = (self.track != TrackId::MASTER).then_some(self.track);
         for parameter in &program.parameters {
             let control = RackCustomParameter {
                 outer_chain: self.outer_chain,
@@ -142,11 +148,10 @@ impl RackEditor<'_> {
                     return None;
                 }
                 telemetry.touched_parameter(parameter.slot).or_else(|| {
-                    let (Some(_), None) = crate::control_automation::lane_status(
-                        self.session,
-                        Some(self.track),
-                        |lane| custom_devices::rack_lane(lane) == Some(key),
-                    )?
+                    let (Some(_), None) =
+                        crate::control_automation::lane_status(self.session, owner, |lane| {
+                            custom_devices::rack_lane(lane) == Some(key)
+                        })?
                     else {
                         return None;
                     };
@@ -169,7 +174,7 @@ impl RackEditor<'_> {
             let command = |normalized| control.command(self.rack, normalized);
             crate::control_automation::Control {
                 session: self.session,
-                track: Some(self.track),
+                track: owner,
                 key,
                 target: AutomationTarget::RackCustom {
                     rack: self.rack,

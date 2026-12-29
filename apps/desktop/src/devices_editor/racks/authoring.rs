@@ -164,6 +164,46 @@ impl<'a> RackEditor<'a> {
         let _ = (ui, chain, slot, plugin, bypassed);
     }
 
+    /// The name and parameters of an approved plug-in with a loaded worker.
+    fn hosted_parameters(
+        &self,
+        chain: usize,
+        slot: Option<usize>,
+        plugin: ndms_plugins::PluginId,
+    ) -> Option<(String, &[ndms_plugins::ParameterInfo])> {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        {
+            let hosted = self.hosted.as_deref()?;
+            let address = ndms_session::RackHostedAddress {
+                drum: self.outer_chain,
+                chain,
+                slot,
+            };
+            let device = self.session.rack_hosted_id(self.rack, address)?;
+            let name = hosted
+                .plugin_name(plugin)
+                .map_or_else(|| plugin.to_string(), str::to_owned);
+            Some((name, hosted.rack_parameters(device)?))
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        {
+            let _ = (chain, slot, plugin);
+            None
+        }
+    }
+
     pub(super) fn device(&self) -> DeviceId {
         self.rack
     }

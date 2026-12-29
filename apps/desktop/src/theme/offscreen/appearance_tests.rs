@@ -569,6 +569,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         meter.grid_count = 8;
         meter.grid_accents = 1 << 3;
         workspace.song.meter = ndms_transport::MeterMap::new(&[meter]).unwrap();
+        workspace.song.bars = workspace.song.meter.screen_bars();
         app.settings.current.arrangement_grid =
             serde_json::from_value(json!({"density": "Narrow"})).unwrap();
         let frame = |app: &mut Desktop, surface| {

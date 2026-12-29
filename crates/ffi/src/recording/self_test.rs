@@ -274,6 +274,56 @@ fn arrangement_publishes_releases_and_undoes_the_take_once() {
 }
 
 #[test]
+fn recorded_wheel_and_pressure_keep_live_values_between_midi_steps() {
+    const LIVE: [(i32, f32); 3] = [(128, 0.200_03), (129, 0.503), (1, 0.251)];
+    let engine = crate::nota_engine_create();
+    let track = crate::access(engine, 0, 0, |engine| {
+        let track = engine
+            .add_track_row(json!({
+                "type":1, "armed":true, "instrument":{"kind":0}, "midiClips":[]
+            }))
+            .unwrap();
+        engine.history.clear();
+        track
+    });
+    let recorded = || {
+        let mut runs = Vec::new();
+        crate::access(engine, (), (), |engine| {
+            let clips = &row(engine, track).unwrap()["midiClips"];
+            for run in clips
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|clip| clip["controllers"].as_array().unwrap())
+            {
+                runs.push((
+                    run["ctl"].as_i64().unwrap() as i32,
+                    run["values"][0].as_f64().unwrap() as f32,
+                ));
+            }
+        });
+        runs
+    };
+    assert_eq!(super::nota_engine_set_recording(engine, 1), NotaResult::Ok);
+    for (controller, value) in LIVE {
+        assert_eq!(
+            crate::live_midi::nota_track_controller(engine, track, controller, value),
+            NotaResult::Ok
+        );
+    }
+    assert_eq!(crate::nota_transport_seek(engine, 1.0), NotaResult::Ok);
+    assert_eq!(super::nota_engine_set_recording(engine, 0), NotaResult::Ok);
+    let mut take = recorded();
+    take.sort_by_key(|(controller, _)| *controller);
+    assert_eq!(take, [LIVE[2], LIVE[0], LIVE[1]]);
+    assert_eq!(crate::history::nota_engine_undo(engine), NotaResult::Ok);
+    assert_eq!(recorded(), []);
+    assert_eq!(crate::history::nota_engine_redo(engine), NotaResult::Ok);
+    assert_eq!(recorded().len(), LIVE.len());
+    crate::nota_engine_destroy(engine);
+}
+
+#[test]
 fn retry_drops_recorded_automation_and_kept_automation_has_one_undo() {
     use crate::automation::write::{
         nota_engine_automation_record, nota_track_begin_automation_write,

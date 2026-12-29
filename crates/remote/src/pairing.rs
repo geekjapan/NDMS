@@ -4,25 +4,31 @@
 
 use std::{
     io,
-    time::{Duration, Instant},
+    net::Ipv4Addr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 const LOCKOUT: Duration = Duration::from_secs(30);
 const MAX_FAILURES: u8 = 5;
 const MAX_DEVICES: usize = 32;
+/// A device that has not connected for this long has to pair again.
+pub const TRUST_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Reconnecting more often than this does not need another save.
+const LAST_SEEN_STEP: u64 = 60 * 60;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
     #[default]
     PlayNotes,
     Control,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
     pub name: String,
@@ -49,9 +55,32 @@ impl std::fmt::Debug for PairingCode {
     }
 }
 
-struct Trusted {
-    device: Device,
-    hash: [u8; 32],
+/// A device that paired once. The host can save this. The token itself stays on the device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedDevice {
+    pub device: Device,
+    token_sha256: [u8; 32],
+    /// The listener the device paired with. Its token is refused on every other address.
+    pub address: Ipv4Addr,
+    /// Seconds since the Unix epoch.
+    pub last_seen: u64,
+}
+
+impl TrustedDevice {
+    pub fn unused_for(&self) -> Duration {
+        Duration::from_secs(unix_now().saturating_sub(self.last_seen))
+    }
+
+    /// Whether both entries come from the same pairing.
+    pub fn same_token(&self, other: &Self) -> bool {
+        self.token_sha256 == other.token_sha256
+    }
+
+    /// A time far in the future means a changed clock, so it does not extend the trust.
+    fn expired(&self) -> bool {
+        unix_now().abs_diff(self.last_seen) >= TRUST_LIFETIME.as_secs()
+    }
 }
 
 pub(crate) struct Pairing {
@@ -60,7 +89,10 @@ pub(crate) struct Pairing {
     ttl: Duration,
     failures: u8,
     lockout: Option<Instant>,
-    trusted: Vec<Trusted>,
+    trusted: Vec<TrustedDevice>,
+    address: Ipv4Addr,
+    remembers: bool,
+    revision: u64,
 }
 
 impl Pairing {
@@ -72,7 +104,34 @@ impl Pairing {
             failures: 0,
             lockout: None,
             trusted: Vec::new(),
+            address: Ipv4Addr::LOCALHOST,
+            remembers: false,
+            revision: 0,
         }
+    }
+
+    /// Continue with devices the host saved, and keep them across listeners from now on.
+    pub(crate) fn remember(&mut self, mut devices: Vec<TrustedDevice>) {
+        let saved = devices.len();
+        devices.retain(|trusted| !trusted.expired());
+        if devices.len() != saved {
+            self.revision += 1;
+        }
+        self.trusted = devices;
+        self.remembers = true;
+    }
+
+    pub(crate) fn remembers(&self) -> bool {
+        self.remembers
+    }
+
+    /// Changes whenever the host should save the devices again.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn listen(&mut self, address: Ipv4Addr) {
+        self.address = address;
     }
 
     fn refresh(&mut self, now: Instant) -> io::Result<()> {
@@ -110,11 +169,14 @@ impl Pairing {
         self.code = None;
     }
 
+    /// Cross a network boundary. A remembered device stays, tied to the address it paired with.
     pub(crate) fn clear_grants(&mut self) {
         self.invalidate_code();
         self.failures = 0;
         self.lockout = None;
-        self.trusted.clear();
+        if !self.remembers {
+            self.trusted.clear();
+        }
     }
 
     pub(crate) fn pair(
@@ -150,24 +212,58 @@ impl Pairing {
             name: clean_name(name),
             access: Access::PlayNotes,
         };
-        self.trusted.push(Trusted {
+        self.trusted.push(TrustedDevice {
             device: device.clone(),
-            hash: hash(&token),
+            token_sha256: hash(&token),
+            address: self.address,
+            last_seen: unix_now(),
         });
+        self.revision += 1;
         self.failures = 0;
         self.invalidate_code();
         Ok((device, token))
     }
 
-    pub(crate) fn authenticate(&self, token: &str) -> Option<Device> {
+    /// A device that paired again and still has its earlier token keeps its entry and access,
+    /// so scanning a code twice does not list it twice.
+    pub(crate) fn supersede(&mut self, earlier: &str, device: Device) -> Device {
+        let Some(index) = self.find(earlier) else {
+            return device;
+        };
+        let known = self.trusted.swap_remove(index).device;
+        for trusted in &mut self.trusted {
+            if trusted.device.id == device.id {
+                trusted.device = known.clone();
+            }
+        }
+        known
+    }
+
+    fn find(&self, token: &str) -> Option<usize> {
         if token.len() != 43 {
             return None;
         }
         let hash = hash(token);
-        self.trusted
-            .iter()
-            .find(|trusted| bool::from(trusted.hash.ct_eq(&hash)))
-            .map(|trusted| trusted.device.clone())
+        self.trusted.iter().position(|trusted| {
+            bool::from(trusted.token_sha256.ct_eq(&hash))
+                && trusted.address == self.address
+                && !trusted.expired()
+        })
+    }
+
+    pub(crate) fn authenticate(&mut self, token: &str) -> Option<Device> {
+        let index = self.find(token)?;
+        let trusted = &mut self.trusted[index];
+        let now = unix_now();
+        if now.abs_diff(trusted.last_seen) >= LAST_SEEN_STEP {
+            trusted.last_seen = now;
+            self.revision += 1;
+        }
+        Some(trusted.device.clone())
+    }
+
+    pub(crate) fn trusted(&self) -> Vec<TrustedDevice> {
+        self.trusted.clone()
     }
 
     pub(crate) fn device(&self, id: &str) -> Option<&Device> {
@@ -193,6 +289,7 @@ impl Pairing {
             return false;
         };
         trusted.device.access = access;
+        self.revision += 1;
         true
     }
 
@@ -203,6 +300,7 @@ impl Pairing {
             .find(|trusted| trusted.device.id == id)
         {
             trusted.device.name = clean_name(name);
+            self.revision += 1;
         }
     }
 
@@ -215,11 +313,18 @@ impl Pairing {
             return false;
         };
         self.trusted.swap_remove(index);
+        self.revision += 1;
         true
     }
 }
 
-fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes)
@@ -302,5 +407,29 @@ mod tests {
             Err("locked")
         ));
         assert!(pairing.pair(valid.as_str(), "", now + LOCKOUT).is_ok());
+    }
+
+    #[test]
+    fn a_remembered_device_outlives_the_listener_but_not_its_address() {
+        let now = Instant::now();
+        let wifi = Ipv4Addr::new(192, 168, 1, 10);
+        let mut pairing = Pairing::new(Duration::from_secs(120));
+        pairing.remember(Vec::new());
+        pairing.listen(wifi);
+        let code = pairing.code(now).unwrap();
+        let (device, token) = pairing.pair(code.as_str(), "Synthetic", now).unwrap();
+
+        pairing.clear_grants();
+        assert_eq!(pairing.authenticate(&token), Some(device.clone()));
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 1, 11)] {
+            pairing.listen(address);
+            assert!(pairing.authenticate(&token).is_none());
+        }
+
+        let mut next = Pairing::new(Duration::from_secs(120));
+        next.remember(pairing.trusted());
+        assert!(next.authenticate(&token).is_none());
+        next.listen(wifi);
+        assert_eq!(next.authenticate(&token), Some(device));
     }
 }

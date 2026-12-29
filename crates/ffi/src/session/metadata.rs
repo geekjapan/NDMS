@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use ndms_session::session_scenes::fixed_take_beats;
+
 use super::*;
 
 fn remap_rows(
@@ -251,6 +253,18 @@ fn take_length(engine: &Engine, track: i32, scene: i32) -> Result<NotaSlotTakeLe
     })
 }
 
+pub(crate) fn take_beats(engine: &Engine, track: i32, scene: i32) -> f64 {
+    let Ok(length) = take_length(engine, track, scene) else {
+        return 0.0;
+    };
+    let doc = engine.document().manifest();
+    match length.mode {
+        1 => 0.0,
+        2 => fixed_take_beats(doc, length.bars.into(), length.beats.into()),
+        _ => number(&doc["session"], "recordLength", 0.0),
+    }
+}
+
 /// # Safety
 /// A non-null output must be writable for one `NotaSlotTakeLength`.
 #[unsafe(no_mangle)]
@@ -308,21 +322,7 @@ pub extern "C" fn nota_session_slot_take_beats(
     track: i32,
     scene: i32,
 ) -> f64 {
-    access(engine, 0.0, 0.0, |engine| {
-        let Ok(length) = take_length(engine, track, scene) else {
-            return 0.0;
-        };
-        let doc = engine.document().manifest();
-        match length.mode {
-            1 => 0.0,
-            2 => ndms_transport::MeterMap::from_manifest(doc).map_or(0.0, |meter| {
-                f64::from(length.bars)
-                    * f64::from(meter.at_beat(engine.position()).marker.numerator)
-                    + f64::from(length.beats)
-            }),
-            _ => number(&doc["session"], "recordLength", 0.0),
-        }
-    })
+    access(engine, 0.0, 0.0, |engine| take_beats(engine, track, scene))
 }
 
 /// # Safety

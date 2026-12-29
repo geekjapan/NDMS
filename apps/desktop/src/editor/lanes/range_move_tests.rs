@@ -386,7 +386,7 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
                 if let MidiEventKind::ControlChange {
                     controller: 64,
                     value,
-                } = event.kind
+                } = event.kind.with_wire_controller()
                 {
                     self.0.store(value, Ordering::Relaxed);
                 }
@@ -419,7 +419,7 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
         if let MidiEventKind::ControlChange {
             controller: 64,
             value,
-        } = event.kind
+        } = event.kind.with_wire_controller()
         {
             assert_eq!((event.track, event.channel), (0, 0));
             events.push((event.frame_offset, value));
