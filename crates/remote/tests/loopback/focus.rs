@@ -144,12 +144,44 @@ fn macros_follow_new_focus_only_and_reconnect_respects_the_phone_choice() {
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(phone.until(|p| p["t"] == "mac")["pg"], 0);
     hub.set_controller_focus(stamp, controller(1));
-    hub.tick(&mut session, &mut transport, |_| {});
-    phone.send(json!({"t":"mfollow","on":false}));
+    phone.send(json!({"t":"sub","s":"Keys"}));
     phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "mac")["pg"], 0);
+
+    phone.send(json!({"t":"sub","s":"Pads"}));
+    phone.send(json!({"t":"track","id":pads}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "proj")["you"], json!(pads));
+    phone.send(json!({"t":"sub","s":"Macros","id":pads,"i":0}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let mac = phone.until(|p| p["t"] == "mac");
+    assert_eq!(mac["id"], json!(track));
+    assert_eq!(mac["pg"], 1);
+
+    hub.set_controller_focus(
+        stamp,
+        focus(KnobTarget::Device {
+            track: Some(pads),
+            device: None,
+            page: 0,
+        }),
+    );
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "proj")["you"], json!(pads));
     hub.set_controller_focus(stamp, controller(0));
     hub.tick(&mut session, &mut transport, |_| {});
-    phone.until(|p| p["t"] == "foc" && p["pg"] == 0);
+    assert_eq!(
+        phone.until(|p| p["t"] == "mac" && p["id"] == json!(track))["pg"],
+        0
+    );
+    phone.send(json!({"t":"mfollow","on":false}));
+    phone.received();
     hub.set_controller_focus(stamp, controller(1));
     hub.tick(&mut session, &mut transport, |_| {});
     phone.until(|p| p["t"] == "foc" && p["pg"] == 1);

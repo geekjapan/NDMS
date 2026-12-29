@@ -35,8 +35,14 @@ pub enum KnobTarget {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacroFocus {
+    pub(crate) track: TrackId,
+    cursor: Option<Cursor>,
+}
+
 impl ControllerFocus {
-    pub(crate) fn cursor(&self, controls: &Catalog) -> Option<(TrackId, Cursor)> {
+    fn cursor(&self, controls: &Catalog) -> Option<Cursor> {
         let KnobTarget::Device {
             track: Some(track),
             device: Some((id, _)),
@@ -54,7 +60,7 @@ impl ControllerFocus {
                 .is_some_and(|knob| knob.binding.device() == *id)
         })?;
         let page = (*page).min(devices[device].pages.len().saturating_sub(1));
-        Some((*track, Cursor { device, page }))
+        Some(Cursor { device, page })
     }
 
     pub(crate) fn packet(
@@ -111,7 +117,7 @@ impl ControllerFocus {
                 }
                 packet["pn"] = json!(1);
                 if controls.stamp == Some(session.stamp())
-                    && let Some((_, cursor)) = self.cursor(controls)
+                    && let Some(cursor) = self.cursor(controls)
                     && let Some(surface) = controls.on_track(*track)
                 {
                     let pages = &surface.devices[cursor.device].pages;
@@ -127,12 +133,23 @@ impl ControllerFocus {
 
 impl Core {
     pub(crate) fn follow_controller(&mut self, stamp: Stamp, events: &mut Vec<RemoteEvent>) {
-        let target = self
-            .focus
-            .as_ref()
-            .filter(|(at, _)| *at == stamp && self.controls.stamp == Some(stamp))
-            .and_then(|(_, focus)| focus.cursor(&self.controls))
-            .filter(|(track, _)| self.catalog.playable(*track));
+        let target = self.focus.as_ref().and_then(|(at, focus)| {
+            let KnobTarget::Device {
+                track: Some(track), ..
+            } = focus.target
+            else {
+                return None;
+            };
+            if *at != stamp || !self.catalog.playable(track) {
+                return None;
+            }
+            let cursor = if self.controls.stamp == Some(stamp) {
+                focus.cursor(&self.controls)
+            } else {
+                None
+            };
+            Some(MacroFocus { track, cursor })
+        });
         let mut releases = Vec::new();
         for (&connection, peer) in &mut self.connections {
             if peer.device.is_none()
@@ -146,7 +163,7 @@ impl Core {
                 continue;
             }
             peer.followed_focus = target;
-            let Some((track, cursor)) = target else {
+            let Some(MacroFocus { track, cursor }) = target else {
                 continue;
             };
             if peer.selection.track != Some(track) {
@@ -154,8 +171,10 @@ impl Core {
                 peer.release_pedals(connection, stamp.generation, &mut releases, |_| true);
                 peer.articulations.revoke();
                 peer.selection.track = Some(track);
+            } else if cursor.is_none() {
+                continue;
             }
-            peer.control_cursor = cursor;
+            peer.control_cursor = cursor.unwrap_or_default();
             peer.control_gesture = None;
             peer.macro_gesture = None;
         }

@@ -232,7 +232,7 @@ struct Peer {
     gestures: HashMap<Fader, Option<Touch>>,
     macro_gesture: Option<MacroGesture>,
     control_cursor: controls::Cursor,
-    followed_focus: Option<(TrackId, controls::Cursor)>,
+    followed_focus: Option<focus::MacroFocus>,
     control_gesture: Option<controls::Gesture>,
     articulations: articulations::PeerState,
     direct: mpsc::Sender<Value>,
@@ -1352,6 +1352,10 @@ impl Core {
                 if screen != peer.selection.screen {
                     peer.articulations.revoke();
                     peer.control_gesture = None;
+                    if screen == "Macros" {
+                        peer.followed_focus =
+                            peer.followed_focus.filter(|f| Some(f.track) == track);
+                    }
                 }
                 peer.selection.screen = screen;
                 if device.access == Access::Control
