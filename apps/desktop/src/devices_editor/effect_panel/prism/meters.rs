@@ -4,8 +4,8 @@
 
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, StrokeKind, Ui};
 
-use super::{Bands, COLORS, Controls, NAMES, Panel};
-use crate::theme::{AMBER, INK, MUTED, WELL, color as themed, numeric};
+use super::{Bands, Controls, NAMES, Panel, colors};
+use crate::theme::{AMBER, INK, MUTED, WELL, color as themed, numeric, role};
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut Bands) {
     let active = bands.active();
@@ -45,7 +45,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
         {
             bands.selected = i;
         }
-        let color = themed(COLORS[i]);
+        let color = colors()[i];
         let x = col.center().x;
         let bar = Rect::from_center_size(egui::pos2(x, y(6.)), egui::vec2(14., 60.));
         p.rect_filled(bar, 2, themed(WELL));
@@ -121,7 +121,12 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
             Align2::CENTER_BOTTOM,
             label,
             numeric(10.),
-            themed(if i == bands.selected { INK } else { COLORS[i] }),
+            // PrismDeviceBody.cs:444
+            if i == bands.selected {
+                role("TextPrimary")
+            } else {
+                role("TextTertiary")
+            },
         );
     }
     ui.data_mut(|d| d.insert_temp(id, peaks));
