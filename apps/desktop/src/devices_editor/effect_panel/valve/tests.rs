@@ -190,6 +190,8 @@ fn valve_observer_matches_reference_and_rejects_truncated_response() {
     let (_, at, on_axis) = response_samples(&moved, CAB.offset).unwrap();
     assert!(interpolate(at, t) < interpolate(on_axis, t) - 6.0);
 
+    let tone = narrow(6, &moved, 0, show);
+    editor::text_position(&tone.shapes, &format!("Aliasing {:.0} dBc", moved[15]));
     let amp = narrow(6, &moved[..RESPONSE_START + 1], 1, show);
     editor::text_position(&amp.shapes, "Response unavailable");
     let harmonics = narrow(6, &moved, 2, show);

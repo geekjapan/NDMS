@@ -67,6 +67,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
             _ => {
                 curve(ui, panel);
+                if let Some(&asym) = panel.scope.get(21).filter(|v| v.is_finite()) {
+                    ui.label(format!("Asymmetry {:.0}%", asym * 100.));
+                }
                 oversampling(ui, panel, OVERSAMPLE, "OS");
                 controls.choice(ui, panel, 0, "Mode", &MODES);
                 panel.dials(ui, &[Dial::new(DRIVE, "Drive")]);
@@ -118,6 +121,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     controls.toggle(ui, panel, 14, "Character");
                     controls.segments(ui, panel, 13, "Tone model", &["Warm", "Flat", "Dark"]);
                     panel.dials(ui, &[Dial::new(11, "Tone low"), Dial::new(12, "Tone high")]);
+                    if let Some((_, loudest)) = harmonic_balance(panel.scope) {
+                        ui.label(format!("Wear {:.0}% · {loudest}", panel.value(7) * 100.));
+                    }
                 }
             }
             ui.separator();

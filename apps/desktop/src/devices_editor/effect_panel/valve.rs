@@ -94,6 +94,13 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 }
                 _ => {
                     ui.strong("Tone");
+                    if let Some(&alias) = panel.scope.get(15).filter(|db| db.is_finite()) {
+                        ui.label(if alias <= -119. {
+                            "Aliasing < −120 dBc".to_owned()
+                        } else {
+                            format!("Aliasing {alias:.0} dBc")
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         controls.toggle(ui, panel, 21, "Bright");
                         controls.toggle(ui, panel, 22, "Deep");

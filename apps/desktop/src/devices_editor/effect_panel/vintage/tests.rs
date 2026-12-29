@@ -99,6 +99,10 @@ fn vintage_uses_real_curve_hiss_and_wear_history_and_handles_partial_scopes() {
     assert!(flutter.iter().any(|&v| v.abs() > 2.0));
     let transfer = narrow(8, &scope, 0, show);
     editor::text_position(&transfer.shapes, "Transfer curve");
+    editor::text_position(
+        &transfer.shapes,
+        &format!("Asymmetry {:.0}%", scope[21] * 100.),
+    );
     let wear = narrow(8, &scope, 1, show);
     editor::text_position(&wear.shapes, "Wow · Wow + Flutter");
     let output = narrow(8, &scope, 2, show);

@@ -66,6 +66,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                         Dial::new(5, "Noise"),
                     ],
                 );
+                let mode = (panel.value(MODE) * 2.).round() as usize;
+                ui.label(format!("Mode · {}", MODES[mode]));
                 let nyquist = reduced_rate(panel.rate, panel.value(RATE)) / 2.;
                 ui.label(if post_filter(panel.value(FILTER)) < nyquist {
                     "Filter cuts the images".to_owned()
@@ -115,12 +117,12 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         ui.label(format!("Auto gain {:+.1} dB", header[13]));
     }
     if let Some((header, _)) = spectrum_scope(panel.scope) {
-        ui.label(format!(
-            "Images above {:.0} Hz {} · THD+N {:.1}%",
-            header[20],
-            level(header[12]),
-            header[11] * 100.
-        ));
+        ui.label(if header[12] <= -119. {
+            format!("No images above {:.0} Hz", header[20])
+        } else {
+            format!("Images above {:.0} Hz {}", header[20], level(header[12]))
+        });
+        ui.label(format!("THD+N {:.1}%", header[11] * 100.));
     }
 }
 
@@ -306,11 +308,12 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     // Bands belong to the published Nyquist, even during a pending parameter gesture.
     if let Some((header, bands)) = spectrum_scope(panel.scope) {
         draw_bands(&p, rect, bands, f64::from(header[20]));
-        ui.label(format!(
-            "Added (THD+N) {:.1}% · Images {:+.1} dB",
-            header[11] * 100.0,
-            header[12],
-        )).on_hover_text("Bright bars show added content above the reduced Nyquist. Outlines show energy removed by the effect.");
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(INK, "Signal");
+            ui.label("Added").on_hover_text("Dim amber shows added content below Nyquist.");
+            ui.colored_label(AMBER, "Images")
+                .on_hover_text("Added content above the reduced Nyquist. Outlines show energy removed by the effect.");
+        });
     } else {
         ui.add(egui::Label::new("No live spectrum").truncate());
     }
@@ -452,7 +455,9 @@ mod tests {
 
     #[test]
     fn small_card_edits_mode_and_large_tabs_select_grit_or_output() {
-        use crate::devices_editor::effect_panel::tests::check_sound_edit;
+        use crate::devices_editor::effect_panel::tests::{
+            check_sound_edit, expect_parameter, type_value,
+        };
         let ctx = editor::test_context();
         let mut song = session(12);
         let press = |song: &ProjectSession, label| {
@@ -469,7 +474,7 @@ mod tests {
             }]
         ));
         let quant = frame(&ctx, &song, vec![]).0;
-        for label in ["Grit", "Dither", "Jitter", "Noise"] {
+        for label in ["Grit", "Dither", "Jitter", "Noise", "Mode · Digital"] {
             editor::text_position(&quant.shapes, label);
         }
         assert!(press(&song, "Spectrum").is_empty());
@@ -511,6 +516,15 @@ mod tests {
             }]
         ));
         check_sound_edit(&mut song, &mode);
+        for (label, text, index, raw) in [
+            ("Bits", "4 bit", BITS, 3. / 23.),
+            ("Rate", "4 kHz", RATE, 8_f64.log(46.08)),
+            ("Drive", "15 dB", DRIVE, 0.75),
+        ] {
+            let edits = type_value(&ctx, &song, label, text);
+            expect_parameter(&edits, index, raw);
+            check_sound_edit(&mut song, &edits);
+        }
     }
 
     #[test]
@@ -680,6 +694,10 @@ mod tests {
         let empty = draw(&scope[..HEADER + 2 * BANDS - 1]);
         editor::text_position(&empty.shapes, "No live spectrum");
         let observed = draw(&scope);
+        for label in ["Signal", "Added", "Images"] {
+            editor::text_position(&observed.shapes, label);
+        }
+        editor::text_position(&observed.shapes, &format!("THD+N {:.1}%", scope[11] * 100.));
         assert!(observed.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == AMBER && rect.rect.height() > 2.0)
         }));

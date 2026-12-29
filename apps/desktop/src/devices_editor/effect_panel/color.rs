@@ -429,15 +429,13 @@ pub(super) mod tests {
         let ctx = test_context();
         let track = song.track_id(0).unwrap();
         let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
-        song.apply(
-            song.stamp(),
-            &[Command::SetDeviceParameter {
-                device,
-                index: 0,
-                value: 2. / 11.,
-            }],
-        )
-        .unwrap();
+        assert!(press(&ctx, &song, "C").is_empty());
+        let mut roots = frame(&ctx, &song, vec![]).0;
+        // Select the popup entry in front of the keyboard's identically named key.
+        roots.shapes.reverse();
+        let root = frame(&ctx, &song, click(painted_text(&roots, "D"))).1;
+        expect_parameter(&root, 0, 2. / 11.);
+        song.apply(song.stamp(), &root).unwrap();
         assert!(press(&ctx, &song, "Minor").is_empty());
         let major = press(&ctx, &song, "Major");
         expect_parameter(&major, 1, 0.);
