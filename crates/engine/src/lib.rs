@@ -1643,6 +1643,18 @@ impl Renderer {
         self.mixer.track_latency(track)
     }
 
+    pub fn bind_instrument_sleep_inhibition(
+        &mut self,
+        track: usize,
+        inhibited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        if let Some(TrackSource::Instrument(source)) = self.tracks.get_mut(track)
+            && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
+        {
+            instrument.bind_sleep_inhibition(inhibited);
+        }
+    }
+
     /// Keeps silent instrument inserts processing while a device requires it.
     pub fn bind_sleep_inhibition(
         &mut self,

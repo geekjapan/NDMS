@@ -26,6 +26,53 @@ fn event(track: usize, kind: MidiEventKind) -> LiveMidiEvent {
 }
 
 #[test]
+fn pendulum_never_sleep_only_advances_the_selected_instrument() {
+    use ndms_instruments::{Instrument, PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let track = json!({"type":1,"instrument":{"kind":8}});
+    assert!(Instrument::track_uses_stopped_idle_render(&track));
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[track, track]
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+    let never = Arc::new(AtomicBool::new(false));
+    renderer.bind_instrument_sleep_inhibition(1, never.clone());
+    let observer = renderer.observe_instruments().unwrap().unwrap();
+    let phase = |track| {
+        let mut values = [0.; PENDULUM_SCOPE_VALUES];
+        observer.scope(track, &mut values);
+        PendulumSnapshot::read(&values).unwrap().balls[0].phase
+    };
+    let mut frames = [[1.; 2]; 256];
+    for _ in 0..65 {
+        renderer.process_live_preview(&mut frames, None);
+    }
+    assert!(!renderer.has_live_preview());
+    let stopped = phase(0);
+    assert_eq!(stopped, phase(1));
+    never.store(true, Ordering::Relaxed);
+    assert!(renderer.has_live_preview());
+    for _ in 0..80 {
+        renderer.process_live_preview(&mut frames, None);
+        assert_eq!(frames, [[0.; 2]; 256]);
+    }
+    assert_eq!(phase(0), stopped);
+    assert_ne!(phase(1), stopped);
+    never.store(false, Ordering::Relaxed);
+    for _ in 0..65 {
+        renderer.process_live_preview(&mut frames, None);
+    }
+    assert!(!renderer.has_live_preview());
+    assert_eq!(renderer.position(), 0);
+}
+
+#[test]
 fn stopped_pendulum_reset_wakes_after_sleep_and_remains_silent() {
     use ndms_instruments::{PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumSnapshot};
 

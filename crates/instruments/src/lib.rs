@@ -51,6 +51,7 @@ pub use pendulum::{
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
@@ -201,6 +202,7 @@ pub(crate) trait VoiceEngine: Send {
     fn needs_stopped_idle_render(&self) -> bool {
         false
     }
+    fn wake_from_idle(&mut self) {}
     fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         None
     }
@@ -303,6 +305,7 @@ pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
+    sleep_inhibition: Option<Arc<AtomicBool>>,
     pedals: pedals::Pedals,
     scope: Option<ScopeTiming>,
     mosaic_readback: Option<MosaicReadback>,
@@ -335,6 +338,7 @@ impl Instrument {
             device,
             actions: None,
             pitch_wheel: None,
+            sleep_inhibition: None,
             pedals: Default::default(),
             scope: None,
             mosaic_readback,
@@ -483,9 +487,13 @@ impl Instrument {
                     device.render_with_key(&mut output[start..end], key);
                 }
             };
+        let force_awake = self.sleep_inhibited();
         let Some(device) = &mut self.device else {
             return;
         };
+        if force_awake {
+            device.wake_from_idle();
+        }
         if let Some(scope) = &mut self.scope {
             scope.begin(output.len());
         }
@@ -648,6 +656,7 @@ impl Instrument {
             && read_kind(instrument).is_ok_and(|kind| {
                 kind == i64::from(flux::REGISTRATION.kind)
                     || kind == i64::from(monolith::REGISTRATION.kind)
+                    || kind == i64::from(pendulum::REGISTRATION.kind)
             })
     }
 
@@ -655,9 +664,20 @@ impl Instrument {
         self.actions.as_ref().is_some_and(ActionQueue::is_pending)
     }
 
+    pub fn bind_sleep_inhibition(&mut self, inhibited: Arc<AtomicBool>) {
+        self.sleep_inhibition = self.device.as_ref().map(|_| inhibited);
+    }
+
+    fn sleep_inhibited(&self) -> bool {
+        self.sleep_inhibition
+            .as_ref()
+            .is_some_and(|never| never.load(Ordering::Relaxed))
+    }
+
     /// A stopped, silent graph still drains editor commands such as phase reset.
     pub fn needs_stopped_idle_render(&self) -> bool {
         self.has_pending_action()
+            || self.sleep_inhibited()
             || self
                 .device
                 .as_deref()

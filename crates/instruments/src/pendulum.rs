@@ -432,6 +432,10 @@ impl VoiceEngine for Pendulum {
         self.quiet_samples <= IDLE_SAMPLES
     }
 
+    fn wake_from_idle(&mut self) {
+        self.quiet_samples = 0;
+    }
+
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         Some(crate::SynthScope::Pendulum)
     }
