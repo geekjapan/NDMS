@@ -74,7 +74,11 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub sample_rate: u32,
     /// Half-open range in frames at the export rate. Defaults to the full arrangement.
+    /// A range starts from silence: effects hear nothing from before it, and notes that are
+    /// already down are struck again (AudioExporter.cs 173-175 at ea4778c2).
     pub range: Option<Range<u64>>,
+    /// Signed distance in frames from the range's first frame to the song position there.
+    pub start_phase: f64,
     pub one_bar_tail: bool,
     pub stem_routing: StemRouting,
     pub stem_destination: StemDestination,
@@ -92,6 +96,7 @@ impl Default for ExportOptions {
             format: ExportFormat::WavF32,
             sample_rate: 48_000,
             range: None,
+            start_phase: 0.0,
             one_bar_tail: false,
             stem_routing: StemRouting::Nota,
             stem_destination: StemDestination::NewFolder,
@@ -496,17 +501,19 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         mut progress: impl FnMut(u64, u64),
         mut process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
-        progress(0, self.range.end);
-        // MIDI voices and DSP state must be the same as playback through the range start.
-        while self.renderer.position() < self.range.start {
-            self.render_next(self.range.start, |renderer, frames| {
-                Ok(renderer.render_block(frames)?)
-            })?;
-            progress(self.renderer.position(), self.range.end);
+        let (start, len) = (self.range.start, self.len());
+        progress(0, len);
+        if start != 0 || self.options.start_phase != 0.0 {
+            self.renderer.seek(start, self.options.start_phase)?;
+            if self.renderer.position() != start {
+                return Err(ExportError::Invalid(
+                    "offline renderer could not start at the range",
+                ));
+            }
         }
         while self.renderer.position() < self.range.end {
             self.render_next(self.range.end, &mut process)?;
-            progress(self.renderer.position(), self.range.end);
+            progress(self.renderer.position() - start, len);
         }
         check_cancel(self.cancel)
     }

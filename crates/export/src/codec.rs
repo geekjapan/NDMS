@@ -10,7 +10,6 @@ use flacenc::component::{BitRepr, Stream, StreamInfo};
 use flacenc::config;
 use flacenc::error::{Verified, Verify};
 use flacenc::source::{Context, Fill, FrameBuf};
-use hound::{SampleFormat, WavSpec, WavWriter};
 use mp3lame_encoder::{Bitrate, Builder, Encoder, FlushGap, InterleavedPcm};
 
 use crate::{ExportError, ExportFormat, ExportOptions, Frame};
@@ -23,7 +22,7 @@ pub(super) struct Output<W: Write + Seek> {
 
 enum Writer<W: Write + Seek> {
     Raw(BufWriter<W>),
-    Wav(WavWriter<BufWriter<W>>),
+    Wav(Wav<W>),
     Flac(Box<Flac<W>>),
     Mp3(Mp3Writer<W>),
 }
@@ -52,17 +51,7 @@ impl<W: Write + Seek> Output<W> {
                 {
                     return Err(ExportError::Invalid("audio exceeds RIFF WAV limits"));
                 }
-                let spec = WavSpec {
-                    channels: 2,
-                    sample_rate: rate,
-                    bits_per_sample: bits,
-                    sample_format: if bits == 32 {
-                        SampleFormat::Float
-                    } else {
-                        SampleFormat::Int
-                    },
-                };
-                Writer::Wav(WavWriter::new(BufWriter::new(open()?), spec).map_err(encoding)?)
+                Writer::Wav(Wav::new(BufWriter::new(open()?), rate, bits)?)
             }
             Flac16 | Flac24 => {
                 if frames >= (1 << 36) || !(1..=655_350).contains(&rate) {
@@ -116,12 +105,13 @@ impl<W: Write + Seek> Output<W> {
             }
             Writer::Wav(wav) if self.pcm.bits == 32 => {
                 for value in samples {
-                    wav.write_sample(value).map_err(encoding)?;
+                    wav.write(&value.to_le_bytes())?;
                 }
             }
             Writer::Wav(wav) => {
+                let bytes = usize::from(self.pcm.bits / 8);
                 for value in samples {
-                    wav.write_sample(self.pcm.wav(value)).map_err(encoding)?;
+                    wav.write(&self.pcm.wav(value).to_le_bytes()[..bytes])?;
                 }
             }
             Writer::Flac(flac) => {
@@ -140,7 +130,7 @@ impl<W: Write + Seek> Output<W> {
     pub fn finish(self) -> Result<(), ExportError> {
         match self.writer {
             Writer::Raw(mut raw) => Ok(raw.flush()?),
-            Writer::Wav(wav) => wav.finalize().map_err(encoding),
+            Writer::Wav(wav) => wav.finish(),
             Writer::Flac(flac) => flac.finish(),
             Writer::Mp3(mp3) => mp3.finish(),
         }
@@ -192,6 +182,49 @@ fn uniform(state: &mut u32) -> f32 {
     *state ^= *state >> 17;
     *state ^= *state << 5;
     (*state >> 8) as f32 / 16_777_216.0
+}
+
+/// Nota writes the plain 44-byte header at every depth (WavWriter.cs 64-88).
+struct Wav<W: Write + Seek> {
+    writer: BufWriter<W>,
+    bytes: u32,
+}
+
+impl<W: Write + Seek> Wav<W> {
+    fn new(mut writer: BufWriter<W>, rate: u32, bits: u16) -> io::Result<Self> {
+        const CHANNELS: u16 = 2;
+        const PCM: u16 = 1;
+        const FLOAT: u16 = 3;
+
+        let format = if bits == 32 { FLOAT } else { PCM };
+        let align = CHANNELS * bits / 8;
+        writer.write_all(b"RIFF\0\0\0\0WAVEfmt ")?;
+        writer.write_all(&16_u32.to_le_bytes())?;
+        writer.write_all(&format.to_le_bytes())?;
+        writer.write_all(&CHANNELS.to_le_bytes())?;
+        writer.write_all(&rate.to_le_bytes())?;
+        writer.write_all(&(rate * u32::from(align)).to_le_bytes())?;
+        writer.write_all(&align.to_le_bytes())?;
+        writer.write_all(&bits.to_le_bytes())?;
+        writer.write_all(b"data\0\0\0\0")?;
+        Ok(Self { writer, bytes: 0 })
+    }
+
+    fn write(&mut self, sample: &[u8]) -> Result<(), ExportError> {
+        self.bytes = self
+            .bytes
+            .checked_add(sample.len() as u32)
+            .ok_or(ExportError::Invalid("audio exceeds RIFF WAV limits"))?;
+        Ok(self.writer.write_all(sample)?)
+    }
+
+    fn finish(mut self) -> Result<(), ExportError> {
+        self.writer.seek(SeekFrom::Start(4))?;
+        self.writer.write_all(&(36 + self.bytes).to_le_bytes())?;
+        self.writer.seek(SeekFrom::Start(40))?;
+        self.writer.write_all(&self.bytes.to_le_bytes())?;
+        Ok(self.writer.flush()?)
+    }
 }
 
 struct Flac<W: Write + Seek> {

@@ -38,7 +38,9 @@ impl ExportDraft {
         let mut options = self.options.clone();
         if let Some(beats) = self.beats {
             // A submitted beat range includes the release. Round its total duration only once.
-            options.range = Some(frame_range(tempo, options.sample_rate, beats));
+            let (range, phase) = frame_range(tempo, options.sample_rate, beats);
+            options.range = Some(range);
+            options.start_phase = phase;
             options.one_bar_tail = false;
         }
         options
@@ -293,7 +295,7 @@ impl ExportForm {
         let output_beats = if let Some((start, end)) = beats
             && end > start
         {
-            let frames = frame_range(&self.tempo, rate, (start, end));
+            let (frames, _) = frame_range(&self.tempo, rate, (start, end));
             let seconds = frames.end.saturating_sub(frames.start) as f64 / f64::from(rate);
             ui.label(secondary(format!(
                 "{} → {} · {seconds:.1} s",
@@ -305,7 +307,7 @@ impl ExportForm {
             } else {
                 end
             };
-            let output = frame_range(&self.tempo, rate, (start, end));
+            let (output, _) = frame_range(&self.tempo, rate, (start, end));
             let frames = output.end - output.start;
             let seconds = frames as f64 / f64::from(rate);
             let megabytes = estimated_bytes(options, frames) / 1_000_000.0;
@@ -358,11 +360,17 @@ impl ExportForm {
     }
 }
 
-fn frame_range(tempo: &TempoMap, rate: u32, (start, end): (f64, f64)) -> Range<u64> {
+/// The frames of a beat range and the distance from the first one to the song position there.
+fn frame_range(tempo: &TempoMap, rate: u32, (start, end): (f64, f64)) -> (Range<u64>, f64) {
+    let mut tempo = tempo.clone();
+    tempo.prepare_playback();
+    let sample = tempo.playback_sample_at(start, f64::from(rate));
+    let first = sample.round();
     // AudioExporter.FramesFor rounds the duration once, independently of the seek.
-    let first = tempo.beat_to_frame(start, rate);
-    let frames = ((tempo.seconds_at(end) - tempo.seconds_at(start)) * f64::from(rate)).ceil();
-    first..first.saturating_add(frames as u64)
+    let seconds = |beat| tempo.playback_sample_at(beat, 1.0);
+    let frames = ((seconds(end) - seconds(start)) * f64::from(rate)).ceil() as u64;
+    let start = first as u64;
+    (start..start.saturating_add(frames), sample - first)
 }
 
 fn position_text(meter: &MeterMap, position: f64) -> String {
