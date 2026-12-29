@@ -19,7 +19,7 @@ mod pendulum;
 mod pentad;
 mod physical;
 mod pitch_wheel;
-pub use physical::physical_partials;
+pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::render_rhythm_voice;

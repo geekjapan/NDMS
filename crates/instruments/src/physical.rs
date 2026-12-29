@@ -17,6 +17,8 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 
 const SEED: u32 = 0x2545_F491;
 const RELEASE_FLOOR: f32 = 1e-10;
+/// Four meters, two banks of ratio, amplitude and ring rows, and the noise contour.
+pub const PHYSICAL_SCOPE_VALUES: usize = 4 + 6 * MODES + 2;
 
 const PARAMETERS: [Parameter; 41] = [
     Parameter {
@@ -582,7 +584,7 @@ impl Physical {
 // Expand the resonators on the reader thread. Only the two banks of eight controls,
 // the four meters and the noise contour need to cross the audio thread boundary.
 pub(super) fn read_scope(values: [f32; 22], output: &mut [f32]) -> usize {
-    let mut scope = [0.; 4 + 6 * MODES + 2];
+    let mut scope = [0.; PHYSICAL_SCOPE_VALUES];
     let count = output.len().min(scope.len());
     scope[..4].copy_from_slice(&values[..4]);
     for (bank, row) in values[4..20]

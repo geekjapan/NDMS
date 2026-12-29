@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES};
+use ndms_instruments::{
+    PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS,
+    TWIN_SCOPE_VALUES,
+};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
@@ -146,7 +149,8 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 
 struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
-    instrument_scope: Option<ndms_instruments::InstrumentScope>,
+    /// The running instrument and the output rate it is tuned for.
+    instrument_scope: Option<(ndms_instruments::InstrumentScope, u32)>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -277,14 +281,16 @@ impl Resolved<'_> {
             && view.playing == transport.playing
         {
             self.instrument_scope = (view.read)(session, self.address.track)
-                .filter(|scope| scope.kind() == Some(self.kind));
+                .filter(|scope| scope.kind() == Some(self.kind))
+                .map(|scope| (scope, view.sample_rate));
         }
         self
     }
 
     fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
         let mut values = [0.; N];
-        (self.instrument_scope.as_ref()?.read(&mut values) == N).then_some(values)
+        let (scope, _) = self.instrument_scope.as_ref()?;
+        (scope.read(&mut values) == N).then_some(values)
     }
 
     fn identity(&self) -> Value {
@@ -399,7 +405,12 @@ impl Resolved<'_> {
                     Profile::Keys => {
                         keys::readouts(parameters, self.read_instrument_scope().as_ref())
                     }
-                    Profile::Physical => physical::readouts(parameters, &[], 0.),
+                    Profile::Physical => {
+                        let scope = self.read_instrument_scope::<PHYSICAL_SCOPE_VALUES>();
+                        let rate = self.instrument_scope.as_ref().map_or(0, |(_, rate)| *rate);
+                        let scope = scope.as_ref().map_or(&[][..], |scope| scope);
+                        physical::readouts(parameters, scope, rate.into())
+                    }
                     Profile::Pendulum => {
                         let scope = self.read_instrument_scope::<PENDULUM_SCOPE_VALUES>();
                         let meter = ndms_transport::MeterMap::from_manifest(document.manifest())
