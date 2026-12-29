@@ -1206,7 +1206,7 @@ impl BrowserState {
                     if preview_tab
                         && !target.blocked
                         && commands.is_empty()
-                        && !preview_rows.activated
+                        && !preview_rows.dismiss
                     {
                         self.select_preview_row(
                             ui,
@@ -2503,7 +2503,7 @@ impl BrowserState {
     fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
         let space = self.preview_row_focused(ui.ctx())
             && !blocked
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+            && ui.input_mut(audition::rows::take_space);
         let current = self
             .preset_preview
             .current

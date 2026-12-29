@@ -41,13 +41,33 @@ impl Item {
     }
 }
 
+pub(in crate::browser) fn take_space(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: egui::Key::Space,
+            pressed: true,
+            modifiers,
+            repeat,
+            ..
+        } = event
+            && modifiers.is_none()
+        {
+            pressed |= !repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
+
 pub(in crate::browser) struct Rows {
     pub(in crate::browser) items: Vec<(Id, Item)>,
     pub(in crate::browser) manual: Option<Id>,
     pub(in crate::browser) selection: Option<Id>,
     pub(in crate::browser) scroll: Option<Id>,
     focused: bool,
-    pub(in crate::browser) activated: bool,
+    pub(in crate::browser) dismiss: bool,
     previous_click: Option<(Id, f64)>,
     pub(in crate::browser) click: Option<(Id, f64)>,
 }
@@ -60,7 +80,7 @@ impl Rows {
             selection: None,
             scroll,
             focused: false,
-            activated: false,
+            dismiss: false,
             previous_click: None,
             click: None,
         }
@@ -120,12 +140,17 @@ impl Rows {
                 })
             })?
         };
-        self.activated = true;
+        self.dismiss = true;
         row.surrender_focus();
         Some(modifiers)
     }
 
     pub(in crate::browser) fn record(&mut self, row: &Response, item: Item, play: bool) {
+        if row.drag_started_by(egui::PointerButton::Primary) {
+            self.dismiss = true;
+            row.surrender_focus();
+            return;
+        }
         self.items.push((row.id, item));
         if play || row.clicked_by(egui::PointerButton::Primary) {
             row.request_focus();

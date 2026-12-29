@@ -916,6 +916,11 @@ impl State {
                                 {
                                     row.dnd_set_drag_payload(drag);
                                 }
+                                preview_rows.record(
+                                    &row,
+                                    Item::Unavailable("This device has no self-contained preview."),
+                                    false,
+                                );
                                 let activation = preview_rows.activation(&row);
                                 let mut add = activation.is_some();
                                 row.context_menu(|ui| {
