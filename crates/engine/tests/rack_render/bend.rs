@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{FPB, ProjectDocument, Value, json, note, tap};
+use super::{
+    Chain, Child, FPB, HEAP_OPS, ProjectDocument, RATE, RackKind, RackState, Renderer, Value,
+    instrument, json, note, project, tap,
+};
 
 fn lane(id: &str, points: &[(f64, f32, f32)]) -> Value {
     let points: Vec<_> = points
@@ -64,7 +67,7 @@ fn operator_bend_still_follows_the_song_grid() {
         &pcm,
         &[
             (1023, -0.1957811, -0.1957811),
-            (1045, -0.20003401, -0.20003401),
+            (1045, -0.200034, -0.200034),
             (1087, 0.15323506, 0.15323506),
             (1103, 0.20164727, 0.20164727),
             (1152, -0.19940557, -0.19940557),
@@ -73,4 +76,165 @@ fn operator_bend_still_follows_the_song_grid() {
         ],
     );
     assert_eq!(pcm, tap(&doc, 0, 4096, 256));
+}
+
+fn curved_bend() -> Value {
+    lane(
+        "bend",
+        &[
+            (17.25, 0.17, -0.7),
+            (883., 0.83, 0.66),
+            (901., 0.24, 0.),
+            (901., 0.8, 0.25),
+            (2638.5, 0.65, -0.24),
+            (7079., 0.02, 0.),
+        ],
+    )
+}
+
+#[test]
+fn curved_bend_keeps_exact_steps_while_gain_cutoff_and_range_use_the_grid() {
+    let lanes = json!([
+        curved_bend(),
+        lane(
+            "gain",
+            &[
+                (100., 0.67, 0.),
+                (101., 0.19, 0.),
+                (117., 0.67, -0.125),
+                (1019., 0.42, 0.8),
+                (6000., 0.28, 0.)
+            ]
+        ),
+        lane("cutoff", &[(0., 0.9, -0.6), (4352., 0.67, 0.)]),
+        lane(
+            "bendrange",
+            &[(0., 0.1, 0.), (1800., 0.4, 0.), (4311., 0.1, 0.)]
+        )
+    ]);
+    let doc = song(5, lanes, json!([note(69, 127, 0, 6231)]));
+    let pcm = tap(&doc, 0, 8192, 73);
+    assert_native(
+        &pcm,
+        &[
+            (100, -0.1203647, -0.0910046),
+            (101, -0.03297721, -0.0270213),
+            (883, -0.04062006, 0.04152765),
+            (901, -0.09946456, -0.0510981),
+            (1044, 0.0909423, 0.04794231),
+            (1811, 0.04805743, 0.01629458),
+            (4049, -0.05660293, -0.03379227),
+            (6333, 0.02252293, -0.01103585),
+        ],
+    );
+    assert_eq!(pcm, tap(&doc, 0, 8192, 256));
+}
+
+#[test]
+fn a_bend_across_silence_reaches_the_first_note_in_a_partial_block() {
+    let bend = lane("bend", &[(12000., 0.25, 0.23), (24100., 0.92, 0.)]);
+    let doc = song(5, json!([bend]), json!([note(69, 127, 22461, 26711)]));
+    let pcm = tap(&doc, 0, 28672, 256);
+    assert!(pcm[..22461].iter().flatten().all(|&x| x == 0.));
+    assert_native(
+        &pcm,
+        &[
+            (22505, 0.09514289, 0.1174695),
+            (22912, 0.04955931, 0.1350287),
+            (23671, 0.05758468, -0.05260324),
+            (25111, -0.06105499, -0.05414241),
+            (26730, -0.1430876, -0.06303354),
+        ],
+    );
+    assert_eq!(pcm, tap(&doc, 0, 28672, 73));
+}
+
+#[test]
+fn seeking_back_into_a_curve_resumes_at_the_destination_sample() {
+    let doc = song(
+        5,
+        json!([curved_bend()]),
+        json!([note(69, 127, 1053, 4137)]),
+    );
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut main = [[0.; 2]; 4096];
+    let mut pcm = main;
+    renderer.process(&mut main);
+    HEAP_OPS.set(Some(0));
+    renderer.seek(1053);
+    renderer.process_track_tap(&mut main, 0, &mut pcm).unwrap();
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_native(
+        &pcm,
+        &[
+            (12, 0.01793684, -0.02818122),
+            (77, -0.1593697, 0.00674371),
+            (726, -0.07635753, -0.1502103),
+            (1927, 0.2028894, 0.2103333),
+            (2906, 0.04982128, 0.0494233),
+            (3172, -0.08058251, -0.06573561),
+        ],
+    );
+}
+
+fn compare_parallel(doc: &ProjectDocument) {
+    let mut live = Renderer::prepare(doc, RATE).unwrap();
+    let mut offline = Renderer::prepare(doc, RATE).unwrap();
+    let mut workers = ndms_engine::RenderWorkers::new(4).unwrap();
+    let mut a = [[0.; 2]; 4096];
+    let mut b = a;
+    HEAP_OPS.set(Some(0));
+    for out in a.chunks_mut(73) {
+        live.process(out);
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    for out in b.chunks_mut(256) {
+        workers
+            .process_offline_observed(&mut offline, out, None, |_, _, _| {}, |_| {})
+            .unwrap();
+    }
+    assert!(a.iter().flatten().any(|x| x.abs() > 0.001));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn parallel_voices_and_rack_children_keep_independent_bend_values() {
+    let notes: Vec<_> = (0..12).map(|v| note(69 - v, 127, 0, 3592)).collect();
+    compare_parallel(&song(5, json!([curved_bend()]), json!(notes)));
+
+    let mut rack = RackState::empty(RackKind::Instrument);
+    let mut lanes = vec![];
+    let notes = json!([note(69, 127, 0, 3592)]);
+    let mut expected = vec![[0.; 2]; 4096];
+    for (kind, mut bend) in [
+        (5, curved_bend()),
+        (9, curved_bend()),
+        (5, lane("bend", &[(0., 0.7, 0.), (4000., 0.1, -0.3)])),
+    ] {
+        let direct = song(kind, json!([bend]), notes.clone());
+        for (frame, signal) in expected.iter_mut().zip(tap(&direct, 0, 4096, 73)) {
+            frame[0] += signal[0];
+            frame[1] += signal[1];
+        }
+        bend["chain"] = json!(rack.chains.len());
+        bend["slot"] = json!(-1);
+        lanes.push(bend);
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind,
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let mut track = instrument(3, "rack.bin", notes);
+    track["automation"] = json!(lanes);
+    let dir = tempfile::tempdir().unwrap();
+    let doc = project(
+        dir.path(),
+        json!([track]),
+        &[("rack.bin", &rack.encode().unwrap())],
+    );
+    assert_eq!(expected, tap(&doc, 0, 4096, 256));
+    compare_parallel(&doc);
 }
