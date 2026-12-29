@@ -1679,7 +1679,7 @@ impl DeviceEditor {
         if card.stage == DeviceKind::Audio
             && !compact_effect
             && kind(card).is_some_and(|kind| {
-                !matches!(kind, 19 | 26 | 29) && DeviceKind::builtin_sidechain(kind)
+                !matches!(kind, 19 | 22 | 26 | 29) && DeviceKind::builtin_sidechain(kind)
             })
         {
             let label = ui.label(theme::secondary("Sidechain source"));
@@ -1938,7 +1938,7 @@ impl DeviceEditor {
                 let has_parameter_controls = card.stage == DeviceKind::Midi
                     || compact_effect
                     || (card.stage == DeviceKind::Audio
-                        && matches!(kind(card), Some(19 | 26 | 29)))
+                        && matches!(kind(card), Some(19 | 22 | 26 | 29)))
                     || matches!(
                         instrument_kind,
                         Some(

@@ -27,6 +27,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        22 => super::lens::small,
         26 => super::vocoder::small,
         29 => super::fusion::small,
         _ => return None,
@@ -148,6 +149,7 @@ impl Controls {
         let info = &panel.info[index];
         let min = scale.display(info.minimum.into());
         let max = scale.display(info.maximum.into());
+        let (min, max) = (min.min(max), min.max(max));
         let original = scale.display(panel.value(index));
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         cell(ui, |ui| {

@@ -235,3 +235,58 @@ fn synced_scope_uses_live_beat_span_without_exporting_the_triggered_window() {
     assert!(!has_text(&output, "Export WAV") && !has_text(&output, "Δt"));
     assert!(edits.is_empty() && request.is_none());
 }
+
+#[test]
+fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
+    let ctx = editor::test_context();
+    let mut song = session(22);
+    let draw = |song: &ProjectSession| frame_with_live(&ctx, song, vec![], 700., None).0;
+    let spectrum = draw(&song);
+    for name in [
+        "Average", "Smooth %", "Decay s", "Tilt dB", "Floor dB", "Peak s", "Top dB", "Range dB",
+    ] {
+        editor::text_position(&spectrum.shapes, name);
+    }
+    set(&mut song, 0, 1.);
+    let waterfall = draw(&song);
+    for name in [
+        "16384",
+        "Blackman-Harris",
+        "Overlap",
+        "75%",
+        "Gain dB",
+        "Floor dB",
+        "Contrast %",
+        "Rate fps",
+        "Average",
+    ] {
+        editor::text_position(&waterfall.shapes, name);
+    }
+    set(&mut song, 0, 0.5);
+    let scope = draw(&song);
+    for name in [
+        "Time/Div ms",
+        "Volt/Div",
+        "Trig level",
+        "Key gain dB",
+        "Holdoff ms",
+        "Persist s",
+        "Traces",
+        "Bright %",
+    ] {
+        editor::text_position(&scope.shapes, name);
+    }
+    assert!(!has_text(&scope, "Export WAV"));
+    set(&mut song, 25, 1.);
+    let cursors = draw(&song);
+    for name in [
+        "A pos ms",
+        "B pos ms",
+        "Re-arm",
+        "Export WAV",
+        "Snap to peaks",
+    ] {
+        editor::text_position(&cursors.shapes, name);
+    }
+    assert!(!has_text(&cursors, "Holdoff ms"));
+}
