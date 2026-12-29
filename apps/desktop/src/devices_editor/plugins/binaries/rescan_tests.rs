@@ -477,3 +477,53 @@ fn f1676_restart_skips_unchanged_failure_until_explicit_review_or_a_change() {
     restarted.wait_for("NDMS Gain · VST2 · NDMS · Effect");
     assert_eq!(restarted.live().len(), 1);
 }
+
+#[test]
+#[ignore = "requires a sibling NDMS scanner and the self-built VST2 fixture"]
+fn f2076_replacing_a_file_with_identical_bytes_retries_only_the_new_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let session = ProjectSession::new(crate::project_template::new());
+    let mut inspector = BinaryInspector::default();
+    let source = synthetic(root.path());
+    approve(
+        &mut inspector,
+        &session,
+        &ctx,
+        &source,
+        worker("ndms-plugin-scan").unwrap(),
+        None,
+    );
+    let id = inspector
+        .browser_catalog(session.stamp().generation)
+        .next()
+        .unwrap()
+        .id;
+    let previous = inspector.approved(id).unwrap().clone();
+    let backup = root.path().join("previous");
+    fs::rename(&source, &backup).unwrap();
+    fs::copy(&backup, &source).unwrap();
+    assert!(previous.validate_for_launch().is_err());
+    approve(
+        &mut inspector,
+        &session,
+        &ctx,
+        &source,
+        root.path().join("unavailable"),
+        None,
+    );
+    assert!(inspector.approved(id).is_none());
+    inspector.inventory = Some(
+        Scan::start(
+            inspector.inventory_jobs(),
+            Roots::default(),
+            None,
+            Arc::default(),
+        )
+        .unwrap(),
+    );
+    wait(&mut inspector, &ctx, &session);
+    let replacement = inspector.approved(id).unwrap();
+    assert!(!replacement.same_approval(&previous));
+    assert!(replacement.validate_for_launch().is_ok());
+}

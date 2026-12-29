@@ -44,6 +44,7 @@ fn file_snapshot_binds_source_bytes_and_survives_until_last_permission_drops() {
     let separately_confirmed = StagedBinary::stage(BinaryFormat::Vst2, &file)
         .unwrap()
         .approve();
+    assert!(approval.same_source(&separately_confirmed));
     assert!(!approval.same_approval(&separately_confirmed));
     drop(approval);
     assert!(copy.exists());

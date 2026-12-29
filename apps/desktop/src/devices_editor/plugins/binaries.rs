@@ -197,6 +197,19 @@ impl BinaryInspector {
             && let Some((request, candidate)) = self.candidate.take()
         {
             let binary = candidate.approve();
+            self.retries.remove(binary.source_path());
+            let count = self.approved.len();
+            self.approved.retain(|id, (_, previous)| {
+                if previous.source_path() == binary.source_path() && !previous.same_source(&binary)
+                {
+                    self.from_settings.remove(id);
+                    return false;
+                }
+                true
+            });
+            if self.approved.len() != count {
+                self.approval_revision += 1;
+            }
             match resolve_worker().and_then(|path| {
                 scan(
                     path,
@@ -241,26 +254,21 @@ impl BinaryInspector {
         binary: ApprovedBinary,
         result: ScanResult,
     ) {
-        let path = binary.source_path().to_owned();
         match result {
             Ok(descriptors) => {
-                self.retries.remove(&path);
                 self.register(binary, request.from_settings, descriptors);
                 self.notice = None;
             }
             Err(error) => {
                 self.scan_error(request, &binary, error);
-                if self.approved.values().any(|(_, current)| {
-                    current.source_path() == path
-                        && current.digest() == binary.digest()
-                        && request
-                            .expected
-                            .is_none_or(|id| self.approved.contains_key(&id))
+                if self.approved.iter().any(|(id, (_, current))| {
+                    current.same_source(&binary)
+                        && request.expected.is_none_or(|expected| *id == expected)
                 }) {
                     return;
                 }
                 self.retries.insert(
-                    path,
+                    binary.source_path().to_owned(),
                     Job {
                         approval: binary,
                         from_settings: request.from_settings,

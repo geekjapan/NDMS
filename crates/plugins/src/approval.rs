@@ -150,6 +150,13 @@ impl ApprovedBinary {
         self.selection.format
     }
 
+    /// Matches the selected file identity and contents, independent of the approval session.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.format() == other.format()
+            && self.source_path() == other.source_path()
+            && self.selection.selected == other.selection.selected
+    }
+
     /// Compares approval sessions, even when separate selections have identical bytes.
     pub fn same_approval(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.selection, &other.selection)
