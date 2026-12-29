@@ -597,3 +597,48 @@ fn learn_master_volume_from_the_song_picker_without_a_track_or_a_local_binding()
     session.undo(session.stamp()).unwrap();
     assert!(poll(&mut input, &session, &[[0xb1, 49, 0]]).is_empty());
 }
+
+#[test]
+fn overlapping_local_and_song_notes_toggle_each_target_once_and_restore_on_undo() {
+    let mut session = song();
+    let track = session.track_id(0).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&session));
+    for t in [
+        LearnTarget::Selected(Parameter::Mute),
+        LearnTarget::Fixed(track, Parameter::Mute),
+        LearnTarget::Fixed(track, Parameter::Pan),
+    ] {
+        c.learn_target(t);
+        assert!(poll(&mut c, &session, &[[0x90, 65, 90], [0x80, 65, 0]]).is_empty());
+    }
+    let play = |c: &mut Controller, s: &ProjectSession| {
+        poll(c, s, &[[0x90, 65, 127], [0x90, 65, 127], [0x80, 65, 0]])
+    };
+    let mute = Command::SetMute { track, value: true };
+    let pan = Command::SetPan { track, value: 1.0 };
+    let local = play(&mut c, &session);
+    assert!(local.contains(&mute) && local.contains(&pan), "{local:?}");
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    for p in [Parameter::Mute, Parameter::Solo] {
+        c.learn_target(LearnTarget::Fixed(track, p));
+        let edits = poll(&mut c, &session, &[[0x90, 65, 127], [0x80, 65, 0]]);
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::SetSongMidiMapping { .. }]
+        ));
+        session.apply_manual(session.stamp(), &edits).unwrap();
+    }
+    let commands = play(&mut c, &session);
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    assert!(commands.contains(&mute) && commands.contains(&pan));
+    assert!(commands.contains(&Command::SetSolo { track, value: true }));
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), commands);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), local);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), commands);
+}

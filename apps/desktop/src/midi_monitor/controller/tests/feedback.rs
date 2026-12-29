@@ -732,3 +732,50 @@ fn f1055_transport_lamps_follow_the_local_port_during_recording_and_loop_undo() 
     app.playback.playing = false;
     assert!(poll(&mut app, &project, true).is_empty());
 }
+
+#[test]
+fn song_note_feedback_follows_first_mapping_and_yields_on_remove_and_undo() {
+    use ndms_session::{ControllerTarget, LaunchSource, SongMidiTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    let edit = |target, enable: bool| Command::SetSongMidiMapping {
+        target: SongMidiTarget::Mixer(target),
+        mapping: enable.then_some(LaunchMapping::new(LaunchSource::Note {
+            channel: 1,
+            number: 56,
+        })),
+        name: String::new(),
+    };
+    let gain = ControllerTarget::Gain(track);
+    project
+        .apply_manual(
+            project.stamp(),
+            &[edit(gain, true), edit(ControllerTarget::Pan(track), true)],
+        )
+        .unwrap();
+    let mut c = controller("Unassigned", "Lights", None);
+    let poll = |c: &mut Controller, s: &ProjectSession| {
+        c.sync_project(Some(s));
+        assert!(
+            c.poll(
+                &Context::default(),
+                Some(s),
+                Some(track),
+                true,
+                &mut |_, _, _, _| {}
+            )
+            .is_empty()
+        );
+        std::mem::take(&mut output(c).packets)
+    };
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 85]]);
+    assert!(poll(&mut c, &project).is_empty());
+    project
+        .apply_manual(project.stamp(), &[edit(gain, false)])
+        .unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 64]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 85]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 0]]);
+}
