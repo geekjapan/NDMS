@@ -7,8 +7,9 @@ mod edits;
 mod tests;
 mod topology;
 
-use ndms_effects::builtin_parameters;
+use ndms_effects::{CvOutput, builtin_parameters};
 use ndms_midi_effects::MidiEffectKind;
+use ndms_racks::MacroMapping;
 use serde_json::{Value, json};
 
 use super::{Owner, aligned_or_null, builtin_param_is_configuration, list, list_mut, signed};
@@ -57,7 +58,7 @@ const _: () = {
     assert!(offset_of!(NotaCvRoute, mode) == 52);
 };
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Address {
     track: i32,
     kind: i32,
@@ -67,7 +68,129 @@ struct Address {
     param: i32,
 }
 
+pub(crate) fn invalid_cv_mapping(
+    engine: &Engine,
+    track: i32,
+    host: i32,
+    mapping: MacroMapping,
+) -> bool {
+    if mapping.device < 0 {
+        return false;
+    }
+    let target = Address::mapped(track, host, mapping);
+    if target.output(engine).is_some() {
+        return true;
+    }
+    let chain = match crate::rack::Address::from_host(host) {
+        Ok(crate::rack::Address::Instrument) => -1,
+        Ok(crate::rack::Address::Pad(index)) => index as i32,
+        _ => return false,
+    };
+    let source = Address {
+        track,
+        kind: 1,
+        device: -1,
+        chain,
+        slot: -1,
+        param: mapping.macro_index,
+    };
+    source.output_feedback(engine, target, None)
+}
+
 impl Address {
+    fn mapped(track: i32, host: i32, map: MacroMapping) -> Self {
+        Self {
+            track,
+            kind: 0,
+            device: host,
+            chain: map.chain,
+            slot: map.device,
+            param: map.parameter,
+        }
+    }
+
+    fn macro_host(self) -> Option<i32> {
+        match (self.kind, self.device, self.chain) {
+            (1, -1, -1) => Some(-1),
+            (1, -1, chain) => (-100_000_i32).checked_sub(chain),
+            _ => None,
+        }
+    }
+
+    fn output_feedback(self, engine: &Engine, target: Address, replacing: Option<usize>) -> bool {
+        let start = self;
+        let track = start.track;
+        let mut pending = vec![(target, false)];
+        let mut visited = std::collections::HashSet::new();
+        while let Some((input, via_output)) = pending.pop() {
+            if !visited.insert((input, via_output)) {
+                continue;
+            }
+            if let Some(host) = input.macro_host()
+                && let Ok(rack) = crate::rack::read_rack(engine, input.track, host)
+            {
+                for map in rack.mappings {
+                    if map.macro_index == input.param && map.device >= 0 {
+                        pending.push((Self::mapped(input.track, host, map), via_output));
+                    }
+                }
+            }
+            let feeds = |source: Address| {
+                (Address {
+                    param: input.param,
+                    ..source
+                }) == input
+                    && source
+                        .output(engine)
+                        .is_some_and(|out| out.depends_on(input.param as usize))
+            };
+            if feeds(start) || (via_output && input == start) {
+                return true;
+            }
+            let Some(owner) = Owner::resolve(engine, input.track) else {
+                continue;
+            };
+            let links = list(&owner.view(engine.document().manifest())["cvLinks"]);
+            for (index, row) in links.iter().enumerate() {
+                if input.track == track && Some(index) == replacing {
+                    continue;
+                }
+                let route = NotaCvRoute::from_row(engine, row);
+                if route.source_kind == 1 {
+                    let source = route.source_address(input.track);
+                    if input == source || feeds(source) {
+                        pending.push((
+                            route.target_address(input.track),
+                            via_output || input != source,
+                        ));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn output(self, engine: &Engine) -> Option<CvOutput> {
+        if self.kind != 0 {
+            return None;
+        }
+        let kind = if self.chain < 0 {
+            let owner = Owner::resolve(engine, self.track)?.view(engine.document().manifest());
+            signed(
+                &owner["devices"].get(self.device as usize)?["builtinKind"],
+                0,
+            )
+        } else {
+            let rack = crate::rack::read_rack(engine, self.track, self.device).ok()?;
+            rack.chains
+                .get(self.chain as usize)?
+                .effects
+                .get(self.slot as usize)?
+                .kind
+        };
+        CvOutput::from_parameter(kind.try_into().ok()?, self.param.try_into().ok()?)
+    }
+
     fn resolves(self, engine: &Engine) -> bool {
         let Ok(param) = usize::try_from(self.param) else {
             return false;
@@ -85,7 +208,9 @@ impl Address {
             0 => usize::try_from(self.slot)
                 .ok()
                 .and_then(|slot| chain.effects.get(slot))
-                .is_some_and(|child| audio_param(child.kind, param)),
+                .is_some_and(|child| {
+                    audio_param(child.kind, param, |i| child.params.get(i).copied())
+                }),
             1 => self.slot == -1 && child_instrument_param(&chain.instrument, param),
             2 => usize::try_from(i64::from(MIDI_SLOT_BASE) - i64::from(self.slot))
                 .ok()
@@ -118,7 +243,11 @@ impl Address {
         match self.kind {
             0 => row["devices"]
                 .get(self.device as usize)
-                .is_some_and(|device| audio_param(signed(&device["builtinKind"], 0), param)),
+                .is_some_and(|device| {
+                    audio_param(signed(&device["builtinKind"], 0), param, |i| {
+                        device["params"][i].as_f64().map(|v| v as f32)
+                    })
+                }),
             1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
                 self.device == -1
                     && crate::rack::read_rack(engine, self.track, -1)
@@ -144,13 +273,19 @@ impl Address {
     }
 }
 
-fn audio_param(kind: i32, param: usize) -> bool {
+fn audio_param(kind: i32, param: usize, authored: impl FnOnce(usize) -> Option<f32>) -> bool {
     let Ok(kind) = u32::try_from(kind) else {
         return false;
     };
-    builtin_parameters(kind)
-        .and_then(|parameters| parameters.get(param))
-        .is_some_and(|parameter| !builtin_param_is_configuration(kind, param, parameter))
+    let Some(info) = builtin_parameters(kind).and_then(|parameters| parameters.get(param)) else {
+        return false;
+    };
+    if ndms_effects::builtin_id(kind) == Some("shutter") {
+        return CvOutput::from_parameter(kind, param).is_some()
+            || (info.flags & ndms_effects::ParameterInfo::EDITOR_VIEW == 0
+                && ndms_effects::builtin_parameter_mappable_with(kind, param, authored));
+    }
+    !builtin_param_is_configuration(kind, param, info)
 }
 
 fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::RackState> {
@@ -244,6 +379,14 @@ impl NotaCvRoute {
         }
     }
 
+    fn output_feedback(self, engine: &Engine, track: i32, replacing: Option<usize>) -> bool {
+        if self.source_kind != 1 {
+            return false;
+        }
+        self.source_address(track)
+            .output_feedback(engine, self.target_address(track), replacing)
+    }
+
     fn same_endpoints(self, other: Self) -> bool {
         self.source_kind == other.source_kind
             && (if self.source_kind == 0 {
@@ -295,6 +438,7 @@ fn restore(
     let (owner, route, destination) = resolve_route(engine, track, route)?;
     let row = owner.view(engine.document().manifest());
     if !base.is_finite()
+        || route.output_feedback(engine, track, None)
         || route.source_chain < 0
             && route.target_chain < 0
             && list(&row["cvLinks"])
@@ -343,7 +487,7 @@ fn resolve_route(
         }
     }
     let target = route.target_address(track);
-    if !target.resolves(engine) {
+    if !target.resolves(engine) || target.output(engine).is_some() {
         return Err(NotaResult::InvalidArg);
     }
     let destination = if target.track == track {

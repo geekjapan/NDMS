@@ -142,7 +142,8 @@ impl Playback {
         let mut route = self.route.clone();
         route.settings.buffer_frames = frames;
         let resume = self.playing.then_some(self.beat);
-        self.connect_at(ctx, session, route, resume, true)?;
+        self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
+        self.preferred.buffer_frames = frames;
         if let Some(beat) = resume.filter(|_| !self.preparing) {
             self.start_playing(tempo, beat);
         }
@@ -162,7 +163,7 @@ fn buffer_owner(_output: &Output) -> BufferOwner {
     }
 }
 
-fn buffer_label(language: Language, rate: Option<u32>, frames: Option<u32>) -> String {
+pub(super) fn buffer_label(language: Language, rate: Option<u32>, frames: Option<u32>) -> String {
     let Some(frames) = frames else {
         return language.text("Device default").into();
     };

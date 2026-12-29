@@ -46,19 +46,18 @@ impl MidiEffectKind {
             .find(|item| category == Self::CATEGORY && *item as i64 == kind && item.slug() == slug)
     }
 
-    /// Authoring lanes preserve a bounded MIDI event tail and avoid editor commands.
+    /// ArrangementView.Automation offers sound controls, including all seven Arp lanes.
     pub fn automation_parameter_supported(self, index: usize) -> bool {
-        let Some(parameter) = self.param(index) else {
-            return false;
-        };
-        !matches!(parameter.name.as_ref(), "View" | "Learn")
-            && match self {
-                Self::Arpeggiator => matches!(index, 0 | 3..=7 | 9 | 10 | 12 | 13 | 111..=126),
-                Self::Chord => index != 6,
-                Self::NoteLength => false,
-                Self::Random => !matches!(index, 0 | 3),
-                Self::Scale | Self::Velocity => true,
-            }
+        self.automation_parameter_playable(index)
+            && !matches!(
+                (self, index),
+                (Self::NoteLength, 0 | 1) | (Self::Random, 12)
+            )
+    }
+
+    /// Old Length and Random lanes can still be present in saved projects.
+    pub fn automation_parameter_playable(self, index: usize) -> bool {
+        self.info(index).is_some_and(|p| p.name != "View")
     }
 
     /// Control-rate targets with a fixed render timing bound.

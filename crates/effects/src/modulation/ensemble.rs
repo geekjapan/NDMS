@@ -260,6 +260,7 @@ impl Processor for Chorus {
         let mut feed_peak: f32 = 0.;
         let mut out_peak: f32 = 0.;
         let mut peaks = [0.0_f32; 3];
+        let mut delay_phase = self.clock.phase;
         for (i, frame) in frames.iter_mut().enumerate() {
             let phase = lfo.phase(&mut self.clock, i);
             if let Some(meter) = &mut self.meter {
@@ -271,6 +272,7 @@ impl Processor for Chorus {
                 } else if self.clock.phase < phase {
                     meter.cycle = meter.cycle.wrapping_add(1);
                 }
+                delay_phase = phase;
                 meter.phase = self.clock.phase;
                 peaks[0] = peaks[0].max(peak(*frame));
             }
@@ -373,14 +375,14 @@ impl Processor for Chorus {
             let count = if mode == 1 { 3 } else { 2 };
             meter.mode = mode;
             for (voice, offset) in phases.into_iter().enumerate() {
-                let phase = (meter.phase + offset) * TAU;
                 let depth = SWING_MS[mode] * state.values[0];
                 meter.delays[voice] = if voice < count {
-                    DELAY_MS[mode] + depth * phase.sin()
+                    DELAY_MS[mode] + depth * ((delay_phase + offset) * TAU).sin()
                 } else {
                     0.0
                 };
                 meter.detune[voice] = if voice < count {
+                    let phase = (meter.phase + offset) * TAU;
                     1200.0
                         * (1.0 - depth * 0.001 * TAU * meter.rate * phase.cos())
                             .max(0.01)
@@ -499,6 +501,11 @@ impl Processor for Chorus {
                 self.line.reset();
                 self.hp_state = [[0.; 2]; 2];
                 self.lp_state = [0.; 2];
+            }
+            2 => {
+                if let Some(meter) = &mut self.meter {
+                    meter.peaks = [0.; 3];
+                }
             }
             _ => return false,
         }

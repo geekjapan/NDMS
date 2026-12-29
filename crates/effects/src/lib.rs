@@ -32,6 +32,7 @@ pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
+pub use utility::UtilityGain;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -237,6 +238,11 @@ pub trait Processor: Send + std::any::Any {
         }
     }
 
+    /// Read-only CV value from the last completed processing span.
+    fn cv_output(&self, _index: u32) -> Option<f32> {
+        None
+    }
+
     fn supports_parameter(&self, index: u32) -> bool {
         index < self.parameter_count()
     }
@@ -307,6 +313,10 @@ pub trait Processor: Send + std::any::Any {
         None
     }
 
+    fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
     fn observed_gain(&self) -> f32 {
         0.0
     }
@@ -373,6 +383,27 @@ const DEVICE_IDS: [&str; 31] = [
 
 pub fn builtin_id(kind: u32) -> Option<&'static str> {
     DEVICE_IDS.get(kind as usize).copied()
+}
+
+/// A read-only parameter produced by the DSP, identified even on a bypassed insert.
+#[derive(Clone, Copy)]
+pub enum CvOutput {
+    ShutterPattern,
+}
+
+impl CvOutput {
+    pub fn from_parameter(kind: u32, parameter: usize) -> Option<Self> {
+        match (builtin_id(kind)?, parameter) {
+            ("shutter", rhythmic::PATTERN_OUT) => Some(Self::ShutterPattern),
+            _ => None,
+        }
+    }
+
+    pub fn depends_on(self, parameter: usize) -> bool {
+        match self {
+            Self::ShutterPattern => matches!(parameter, 6 | 16..=24 | 28..=59),
+        }
+    }
 }
 
 pub fn builtin_is_supported(kind: u32) -> bool {
@@ -678,6 +709,10 @@ impl Effect {
             .is_some_and(Processor::has_pending_update)
     }
 
+    pub fn cv_output(&self, index: u32) -> Option<f32> {
+        self.processor.as_deref()?.cv_output(index)
+    }
+
     pub fn supports_parameter(&self, index: u32) -> bool {
         self.processor
             .as_deref()
@@ -786,6 +821,10 @@ impl Effect {
 
     pub fn level_measurement(&self) -> Option<LevelMeasurement> {
         self.processor.as_deref()?.level_measurement()
+    }
+
+    pub fn utility_gain_match(&self) -> Option<UtilityGain> {
+        self.processor.as_deref()?.utility_gain_match()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {

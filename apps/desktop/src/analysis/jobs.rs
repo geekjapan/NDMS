@@ -9,11 +9,12 @@ use std::{
 
 use ndms_analysis::{
     AnalysisError, AssetStatus, Cancellation, Candidate, Job, Model, Note, OnnxRuntime,
-    OnnxSession, Pin, Progress, SampleKind, Stage, Stems, Timbre, availability, lilt, rank_similar,
-    runtime_pin, separate, timbre, transcribe,
+    OnnxSession, Pin, Progress, SampleKind, Stage, Timbre, availability, lilt, rank_similar,
+    runtime_pin, timbre, transcribe,
 };
 use ndms_import::Preview;
-use ndms_media::Audio;
+use ndms_media::{Audio, WavReader};
+use ndms_project::StreamedAudio;
 
 pub(super) const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3"];
 pub(super) const MAX_CANDIDATES: usize = 32;
@@ -68,7 +69,7 @@ impl Assets {
 
 pub(super) enum Output {
     Midi(Vec<Note>),
-    Stems(Stems),
+    Stems(Box<[StreamedAudio; 4]>),
     Matches {
         rows: Vec<Similar>,
         skipped: usize,
@@ -183,35 +184,94 @@ pub(super) fn run_with_samples(
     retain_audio: bool,
     job: &mut Job<'_>,
 ) -> Result<Output, AnalysisError> {
+    if operation == Operation::Separation {
+        let folder = folder.ok_or(AnalysisError::Asset(AssetStatus::Missing))?;
+        return separate_file(source, folder, job)
+            .map(Box::new)
+            .map(Output::Stems);
+    }
     let (source, audio, _) = read_audio(source, job)?;
-    let Some(model) = operation.model() else {
+    if operation == Operation::Similarity {
         return find_similar(&source, &audio, candidates, retain_audio, job);
-    };
+    }
     let folder = folder.ok_or(AnalysisError::Asset(AssetStatus::Missing))?;
-    run_model(model, &audio, folder, job)
+    run_pitch(&audio, folder, job).map(Output::Midi)
 }
 
-pub(super) fn run_model(
-    model: Model,
+fn separate_file(
+    source: &Path,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<[StreamedAudio; 4], AnalysisError> {
+    job.cancellation.check()?;
+    let path = audio_path(source, false)?;
+    let scratch =
+        tempfile::tempdir().map_err(|_| AnalysisError::Audio("cannot stage the selected audio"))?;
+    let staged = ndms_import::stage_import_with_progress(&path, scratch.path(), |info, decoded| {
+        let rate = u64::from(info.sample_rate);
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(ndms_import::ImportError::Unsupported(
+                "sample rate must be between 8 kHz and 192 kHz",
+            ));
+        }
+        let limit = super::clip_stems::MAX_STEM_SECONDS * rate;
+        if decoded > limit || info.frames.is_some_and(|frames| frames > limit) {
+            return Err(ndms_import::ImportError::TooLarge);
+        }
+        (job.progress)(Progress {
+            stage: Stage::PrepareAudio,
+            completed: decoded,
+            total: info.frames.unwrap_or_default(),
+        });
+        if job.cancellation.is_cancelled() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        Ok(())
+    });
+    job.cancellation.check()?;
+    let staged = staged.map_err(|err| match err {
+        ndms_import::ImportError::TooLarge => {
+            AnalysisError::Audio("choose audio up to 10 minutes long")
+        }
+        ndms_import::ImportError::Unsupported(reason) => AnalysisError::Audio(reason),
+        _ => AnalysisError::Audio("cannot decode the selected WAV, FLAC or MP3 audio"),
+    })?;
+    let file = fs::File::open(staged.wav_path)
+        .map_err(|_| AnalysisError::Audio("cannot open staged audio"))?;
+    let mut reader =
+        WavReader::open(file).map_err(|_| AnalysisError::Audio("invalid staged audio"))?;
+    let frames = reader.len();
+    if frames < (reader.sample_rate() as usize).div_ceil(10) {
+        return Err(AnalysisError::Audio("the file is too short to separate"));
+    }
+    super::clip_stems::separate_region(&mut reader, 0..frames, folder, job)
+}
+
+pub(super) fn run_pitch(
     audio: &Audio,
     folder: &Path,
     job: &mut Job<'_>,
-) -> Result<Output, AnalysisError> {
+) -> Result<Vec<Note>, AnalysisError> {
     #[cfg(test)]
     if folder == Path::new(super::mcp::tests::SCRIPT_FIXTURE) {
         job.cancellation.check()?;
-        return Ok(super::mcp::tests::synthetic_output(model, audio));
+        return Ok(super::mcp::tests::synthetic_notes(audio));
     }
-    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
-    let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
-    let mut session = runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)?;
-    match model {
-        Model::BasicPitch => transcribe(audio, &mut session, job).map(Output::Midi),
-        Model::HtDemucs => separate(audio, &mut session, job).map(Output::Stems),
-    }
+    let mut session = open_model(Model::BasicPitch, folder, job)?;
+    transcribe(audio, &mut session, job)
 }
 
-fn audio_path(path: &Path) -> Result<PathBuf, AnalysisError> {
+pub(super) fn open_model(
+    model: Model,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<OnnxSession, AnalysisError> {
+    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
+    let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
+    runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)
+}
+
+fn audio_path(path: &Path, resident: bool) -> Result<PathBuf, AnalysisError> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -232,7 +292,7 @@ fn audio_path(path: &Path) -> Result<PathBuf, AnalysisError> {
     if !metadata.is_file() {
         return Err(AnalysisError::Audio("choose a regular audio file"));
     }
-    if metadata.len() > MAX_SOURCE_BYTES {
+    if resident && metadata.len() > MAX_SOURCE_BYTES {
         return Err(AnalysisError::Audio("the selected file exceeds 64 MiB"));
     }
     Ok(path)
@@ -240,7 +300,7 @@ fn audio_path(path: &Path) -> Result<PathBuf, AnalysisError> {
 
 fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), AnalysisError> {
     job.cancellation.check()?;
-    let path = audio_path(path)?;
+    let path = audio_path(path, true)?;
     let reader = Preview::open(&path)
         .map_err(|_| AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio"))?;
     let (audio, channels) = read_preview(reader, job)?;
@@ -309,7 +369,7 @@ fn read_candidate(
     path: &Path,
     job: &mut Job<'_>,
 ) -> Result<(Audio, u16, Option<Audio>), AnalysisError> {
-    let path = audio_path(path)?;
+    let path = audio_path(path, true)?;
     if let Ok(reader) = Preview::open(&path) {
         let (audio, channels) = read_preview(reader, job)?;
         return Ok((audio, channels, None));
@@ -343,6 +403,76 @@ fn read_candidate(
         decoded.metadata.channels,
         decoded.right_input,
     ))
+}
+
+pub(super) fn selected_samples(
+    paths: &[PathBuf],
+    job: &mut Job<'_>,
+) -> Result<Arc<[SampleProfile]>, AnalysisError> {
+    if paths.is_empty() || paths.len() > ndms_mcp::McpServer::MAX_SAMPLE_REFERENCES {
+        return Err(AnalysisError::Controls(
+            "select samples within the file limit",
+        ));
+    }
+    let mut remaining = ndms_project::PreparedAudio::MAX_VERIFIED_FRAMES;
+    let mut unique = BTreeSet::new();
+    let mut profiles = Vec::with_capacity(paths.len());
+    for path in paths {
+        job.cancellation.check()?;
+        let selected = path
+            .canonicalize()
+            .map_err(|_| AnalysisError::Audio("cannot read the selected sample"))?;
+        if !selected.is_file() || !unique.insert(selected.clone()) {
+            return Err(AnalysisError::Audio("choose distinct, regular audio files"));
+        }
+        let result =
+            ndms_import::decode_preview(&selected, remaining, || job.cancellation.is_cancelled());
+        job.cancellation.check()?;
+        let decoded = result.map_err(|error| match error {
+            ndms_import::ImportError::TooLarge => {
+                AnalysisError::Audio("the selected samples exceed the total frame limit")
+            }
+            _ => AnalysisError::Audio("cannot decode the selected sample"),
+        })?;
+        let audio = decoded.audio;
+        if audio.frames.is_empty() || !(8000..=192000).contains(&audio.sample_rate) {
+            return Err(AnalysisError::Audio(
+                "choose a nonempty sample at 8–192 kHz",
+            ));
+        }
+        remaining -= audio.frames.len();
+        profiles.push(SampleProfile {
+            name: file_label(path),
+            duration_sec: audio.frames.len() as f64 / f64::from(audio.sample_rate),
+            timbre: timbre(&audio, job)?,
+            audio: Some(sample_candidate(
+                path,
+                audio,
+                decoded.metadata.channels,
+                None,
+            )),
+        });
+    }
+    job.cancellation.check()?;
+    Ok(profiles.into())
+}
+
+fn sample_candidate(
+    path: &Path,
+    audio: Audio,
+    channels: u16,
+    right_input: Option<Audio>,
+) -> Arc<super::sharing::SampleCandidate> {
+    Arc::new(super::sharing::SampleCandidate {
+        audio: Arc::new(audio),
+        right_input: right_input.map(Arc::new),
+        channels,
+        name: file_label(path),
+        detected_root: path
+            .file_name()
+            .and_then(|file| file.to_str())
+            .and_then(super::sharing::detect_root),
+    })
 }
 
 fn find_similar(
@@ -387,16 +517,7 @@ fn find_similar(
                     .saturating_mul(size_of::<[f32; 2]>());
                 let audio = (retain_audio && retained + bytes <= MAX_RETAINED_AUDIO).then(|| {
                     retained += bytes;
-                    Arc::new(super::sharing::SampleCandidate {
-                        audio: Arc::new(audio),
-                        right_input: right_input.map(Arc::new),
-                        channels,
-                        name: name.clone(),
-                        detected_root: path
-                            .file_name()
-                            .and_then(|file| file.to_str())
-                            .and_then(super::sharing::detect_root),
-                    })
+                    sample_candidate(path, audio, channels, right_input)
                 });
                 Ok(SampleProfile {
                     name,
@@ -462,7 +583,7 @@ pub(super) fn save(
     cancel.check().map_err(|error| error.to_string())?;
     let result = match output {
         Output::Midi(notes) => ndms_analysis::save_transcription(notes, destination, cancel),
-        Output::Stems(stems) => ndms_analysis::save_stems(stems, destination, cancel),
+        Output::Stems(stems) => ndms_analysis::save_streamed_stems(stems, destination, cancel),
         Output::Matches { .. } => {
             return Err("Similarity results do not contain editable tracks.".into());
         }

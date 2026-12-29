@@ -436,6 +436,7 @@ pub(super) fn send_level(session: &ProjectSession, track: TrackId, bus: u8) -> O
 
 #[derive(Clone)]
 pub(crate) enum DeviceKnob {
+    Empty,
     Local {
         device: DeviceId,
         index: usize,
@@ -487,6 +488,7 @@ impl PendingKnob {
 impl DeviceKnob {
     pub(super) fn name(&self) -> &str {
         match self {
+            Self::Empty => "",
             Self::Local { name, .. } | Self::Hosted { name, .. } => name,
         }
     }
@@ -497,6 +499,7 @@ impl DeviceKnob {
 
     pub(super) fn normalized_at(&self, live: Option<f64>) -> Option<f64> {
         let value = match *self {
+            Self::Empty => return None,
             Self::Local {
                 value, low, high, ..
             } => (live.unwrap_or(value) - low) / (high - low),
@@ -505,15 +508,17 @@ impl DeviceKnob {
         value.is_finite().then_some(value.clamp(0.0, 1.0))
     }
 
-    pub(super) fn key(&self) -> Target {
+    pub(super) fn key(&self) -> Option<Target> {
         match *self {
-            Self::Local { device, index, .. } => Target::Device { id: device, index },
-            Self::Hosted { address, .. } => Target::Hosted(address),
+            Self::Empty => None,
+            Self::Local { device, index, .. } => Some(Target::Device { id: device, index }),
+            Self::Hosted { address, .. } => Some(Target::Hosted(address)),
         }
     }
 
     pub(super) fn current(&self, edits: &Edits) -> Option<f64> {
         match *self {
+            Self::Empty => None,
             Self::Local { device, index, .. } => {
                 let live = edits
                     .devices
@@ -537,6 +542,7 @@ impl DeviceKnob {
 
     pub(super) fn move_absolute(&self, normalized: f64, edits: &mut Edits) -> f64 {
         match *self {
+            Self::Empty => normalized,
             Self::Local {
                 device,
                 index,
@@ -583,6 +589,7 @@ impl DeviceKnob {
         pending: &mut BTreeMap<(DeviceId, u32), PendingKnob>,
     ) {
         match *self {
+            Self::Empty => (),
             Self::Local {
                 device,
                 index,

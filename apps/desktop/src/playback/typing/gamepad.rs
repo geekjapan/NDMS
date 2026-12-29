@@ -424,8 +424,7 @@ impl Typing {
                     return;
                 }
                 let live = !self.pitch_held(pitch);
-                let record = self.gamepads.route_records(output.take)
-                    && !self.gamepads.held.values().any(|&held| held == pitch);
+                let record = live && self.gamepads.route_records(output.take);
                 if output.note(self, pitch, true, live, record, edge.host_time) {
                     self.gamepads.held.insert(key, pitch);
                 }
@@ -452,7 +451,7 @@ impl Typing {
         let recording = self.gamepads.route_records(output.take);
         for pitch in (0..128).filter(|&pitch| released & (1 << pitch) != 0) {
             let live = !self.pitch_held(pitch);
-            let record = recording && !self.gamepads.held.values().any(|&held| held == pitch);
+            let record = recording && live;
             output.note(self, pitch, false, live, record, host_time);
         }
     }

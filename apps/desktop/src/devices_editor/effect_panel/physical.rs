@@ -11,7 +11,7 @@ use crate::devices_editor::parameters::{
     graph_entry::{self, Edit, Field},
     units::Quantity,
 };
-use crate::theme::{AMBER, GRID, INK, MUTED, SOLO};
+use crate::theme::{AMBER, GRID, INK, MUTED, SUBTLE, color as themed, role_color};
 
 impl Plot {
     pub(super) fn drag(&self, ui: &Ui) -> Option<super::Gesture> {
@@ -206,13 +206,13 @@ impl Panel<'_> {
         };
         let label = self.info[index].name;
         let mut raw = unit.position(self.value(index));
-        let color = if !dial.enabled {
+        let color = themed(if !dial.enabled {
             MUTED
         } else if dial.active {
             AMBER
         } else {
             INK
-        };
+        });
         let title = ui.colored_label(color, dial.label);
         cv_control(ui, &title, index);
         let (rect, knob) = ui.allocate_exact_size(egui::Vec2::splat(30.0), Sense::click_and_drag());
@@ -234,14 +234,19 @@ impl Panel<'_> {
                 .map(|i| center + dir(i as f32 / 28.0 * to) * 13.0)
                 .collect()
         };
-        p.add(Shape::line(arc(1.), Stroke::new(2.5, GRID)));
-        p.add(Shape::line(
-            arc(raw as f32),
-            Stroke::new(2.5, if dial.active { SOLO } else { color }),
-        ));
+        let track = role_color("KnobTrack", themed(GRID));
+        let value = if !dial.enabled {
+            role_color("TextDisabled", themed(MUTED))
+        } else if knob.hovered() || knob.dragged() {
+            themed(AMBER)
+        } else {
+            themed(SUBTLE)
+        };
+        p.add(Shape::line(arc(1.), Stroke::new(2.5, track)));
+        p.add(Shape::line(arc(raw as f32), Stroke::new(2.5, value)));
         p.line_segment(
             [center, center + dir(raw as f32) * 9.0],
-            Stroke::new(1.8, color),
+            Stroke::new(1.8, if dial.enabled { themed(INK) } else { value }),
         );
         let knob = knob
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)

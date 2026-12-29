@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 
 use ndms_media::Audio;
 
@@ -79,6 +79,35 @@ pub enum Sf2ImportError {
     Sample(#[from] std::io::Error),
 }
 
+fn read_font(reader: impl Read + Seek) -> Result<super::SoundFont, Sf2ImportError> {
+    parse(reader, &mut String::new()).map_err(|error| match error {
+        Error::NotSf2 => Sf2ImportError::NotSf2,
+        Error::Truncated => Sf2ImportError::Truncated,
+        Error::Invalid => Sf2ImportError::Invalid,
+        Error::Unsupported => Sf2ImportError::Unsupported,
+    })
+}
+
+fn presets(font: &super::SoundFont) -> Vec<Sf2Preset> {
+    let mut ordered: Vec<_> = font.presets[..font.presets.len() - 1]
+        .iter()
+        .enumerate()
+        .map(|(index, preset)| Sf2Preset {
+            bank: preset.bank,
+            program: preset.program,
+            index,
+            name: preset.name.clone(),
+        })
+        .collect();
+    ordered.sort_by_key(|preset| (preset.bank, preset.program));
+    ordered
+}
+
+/// All presets in display order, with original header indices even for duplicate addresses.
+pub fn soundfont_presets(reader: impl Read + Seek) -> Result<Vec<Sf2Preset>, Sf2ImportError> {
+    Ok(presets(&read_font(reader)?))
+}
+
 /// Prepare one preset from caller-supplied SF2 bytes. File records refer to the returned samples
 /// by zero-based bundle index. The caller owns sample staging and project edits.
 pub fn prepare_mosaic_soundfont(
@@ -95,39 +124,24 @@ pub fn prepare_mosaic_soundfont(
         return Err(Sf2ImportError::Limit("4 KiB name"));
     }
     let mut reader = Cursor::new(bytes);
-    let font = parse(&mut reader, &mut String::new()).map_err(|error| match error {
-        Error::NotSf2 => Sf2ImportError::NotSf2,
-        Error::Truncated => Sf2ImportError::Truncated,
-        Error::Invalid => Sf2ImportError::Invalid,
-        Error::Unsupported => Sf2ImportError::Unsupported,
-    })?;
-    let mut ordered: Vec<_> = font.presets[..font.presets.len() - 1]
-        .iter()
-        .enumerate()
-        .collect();
-    ordered.sort_by_key(|(_, preset)| (preset.bank, preset.program));
+    let font = read_font(&mut reader)?;
+    let mut ordered = presets(&font);
     let chosen = match selector {
         Sf2PresetSelector::Default => ordered.first(),
         Sf2PresetSelector::BankProgram { bank, program } => ordered
             .iter()
-            .find(|(_, preset)| preset.bank == bank && preset.program == program),
-        Sf2PresetSelector::Index(index) => ordered.iter().find(|(i, _)| *i == index),
+            .find(|preset| preset.bank == bank && preset.program == program),
+        Sf2PresetSelector::Index(index) => ordered.iter().find(|p| p.index == index),
         Sf2PresetSelector::Name(name) => {
             let name = name.trim().to_lowercase();
             ordered
                 .iter()
-                .find(|(_, preset)| preset.name.to_lowercase() == name)
+                .find(|preset| preset.name.to_lowercase() == name)
         }
     }
     .ok_or(Sf2ImportError::PresetNotFound)?;
-    let describe = |&(index, preset): &(usize, &super::Preset)| Sf2Preset {
-        bank: preset.bank,
-        program: preset.program,
-        index,
-        name: preset.name.clone(),
-    };
-    let preset = describe(chosen);
-    let presets = ordered.iter().take(128).map(describe).collect();
+    let preset = chosen.clone();
+    ordered.truncate(128);
     let (mut zones, mut missing) =
         flatten_preset(&font, preset.index).map_err(Sf2ImportError::Limit)?;
     let regions = zones.len() + missing;
@@ -219,7 +233,7 @@ pub fn prepare_mosaic_soundfont(
         samples,
         parameter_overrides,
         preset,
-        presets,
+        presets: ordered,
         report,
     })
 }

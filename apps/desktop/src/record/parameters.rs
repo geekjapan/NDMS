@@ -9,7 +9,7 @@ use ndms_session::{
     ProjectSession, SessionError, Stamp,
 };
 
-use super::{Capture, Phase, capture::ParameterPosition};
+use super::{Capture, Phase, automation_loop::LoopWrites, capture::ParameterPosition};
 use crate::{Action, Desktop};
 
 pub(super) type Write = (Command, Vec<Point>);
@@ -22,6 +22,7 @@ pub(crate) struct ParameterRecording {
     pointer: Vec<Pass>,
     latched: Vec<Pass>,
     cancelled: Vec<AutomationTarget>,
+    custom_drag: Option<(Stamp, Command)>,
 }
 
 struct Pass {
@@ -33,6 +34,7 @@ struct Pass {
     released: bool,
     simplified: bool,
     hardware_touch: bool,
+    playback_loop: Option<Box<LoopWrites<Write>>>,
 }
 
 impl Pass {
@@ -46,7 +48,33 @@ impl Pass {
             released: false,
             simplified: false,
             hardware_touch: false,
+            playback_loop: None,
         }
+    }
+
+    fn restart(&mut self, beat: f64) {
+        let last = *self.samples.last().unwrap();
+        self.samples.clear();
+        self.samples.push(Point { beat, ..last });
+        self.last_beat = beat;
+    }
+
+    fn advance_playback(&mut self, beat: f64) {
+        if let Some(laps) = &mut self.playback_loop
+            && let Some(start) = laps.advance(beat, &mut self.samples, |samples| {
+                (self.command.clone(), samples)
+            })
+        {
+            self.last_beat = start;
+        }
+    }
+
+    fn append_writes(&self, writes: &mut Vec<Write>, end: f64) -> Result<(), SessionError> {
+        if let Some(laps) = &self.playback_loop {
+            writes.extend(laps.completed().cloned());
+        }
+        writes.push(self.finish(end)?);
+        Ok(())
     }
 
     fn sample(&mut self, beat: f64, value: f64, command: Command) -> Result<(), SessionError> {
@@ -161,14 +189,7 @@ impl ParameterRecording {
                     break;
                 };
                 for pass in self.pointer.iter_mut().chain(&mut self.latched) {
-                    let value = pass.samples.last().unwrap().value;
-                    pass.samples.clear();
-                    pass.samples.push(Point {
-                        beat: next.start_beat,
-                        value,
-                        curve: 0.0,
-                    });
-                    pass.last_beat = next.start_beat;
+                    pass.restart(next.start_beat);
                     pass.simplified = false;
                 }
                 previous = next;
@@ -251,15 +272,12 @@ impl ParameterRecording {
         let stamp = session.stamp();
         self.follow_revision(session);
         let mut simplified = false;
-        let writes = self
-            .pointer
-            .iter()
-            .chain(&self.latched)
-            .map(|pass| {
-                simplified |= pass.simplified;
-                pass.finish(end.max(pass.last_beat))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut writes = Vec::new();
+        for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+            pass.advance_playback(end);
+            simplified |= pass.simplified;
+            pass.append_writes(&mut writes, end.max(pass.last_beat))?;
+        }
         if writes.is_empty() {
             return Ok((stamp, false));
         }
@@ -327,7 +345,7 @@ impl ParameterRecording {
 }
 
 impl Desktop {
-    fn parameter_write_available(&self) -> bool {
+    pub(crate) fn parameter_write_available(&self) -> bool {
         self.modal.is_none()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
@@ -349,8 +367,14 @@ impl Desktop {
         .then_some(self.playback.beat)
     }
 
-    fn advance_arrangement_parameter_lap(&mut self) -> Option<f64> {
+    fn advance_parameter_lap(&mut self) -> Option<f64> {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
+            if let Some(beat) = self.parameter_write_position() {
+                let recording = &mut self.parameter_recording;
+                for pass in recording.pointer.iter_mut().chain(&mut recording.latched) {
+                    pass.advance_playback(beat);
+                }
+            }
             return None;
         };
         let position = capture.parameter_position()?;
@@ -380,6 +404,7 @@ impl Desktop {
     }
 
     pub(crate) fn publish_graph_recording(&self, ctx: &Context) {
+        self.playback.publish_custom_readbacks(ctx);
         let stamp = self
             .workspace
             .as_ref()
@@ -396,7 +421,7 @@ impl Desktop {
     }
 
     fn sample_parameter(&mut self, stamp: Stamp, command: Command, latched: bool, immediate: bool) {
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
         let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
             return;
         };
@@ -429,6 +454,9 @@ impl Desktop {
                 .check_parameter_recording_start(target, beat, immediate)
                 .and_then(|()| {
                     let mut pass = Pass::new(stamp, target, command.clone(), beat);
+                    if take_beat.is_none() {
+                        pass.playback_loop = LoopWrites::new(session, beat);
+                    }
                     pass.sample(beat, value, command)?;
                     passes.retain(|pass| pass.target != target);
                     passes.push(pass);
@@ -465,10 +493,21 @@ impl Desktop {
         if cancelled {
             self.parameter_recording.cancel_pointer();
         }
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
         let can_touch = self.parameter_write_available() && !cancelled;
+        self.parameter_recording.custom_drag = touches
+            .as_ref()
+            .filter(|_| self.playback.playing && !clock_available && !cancelled)
+            .and_then(|rows| {
+                rows.iter().find(|(_, command, released)| {
+                    !released
+                        && (matches!(command, Command::SetCustomDeviceParameter { .. })
+                            || command.custom_rack_parameter().is_some())
+                })
+            })
+            .map(|(stamp, command, _)| (*stamp, command.clone()));
         if !cancelled && clock_available && !can_touch {
             self.parameter_recording.cancel_pointer();
         }
@@ -708,7 +747,7 @@ impl Desktop {
         if self.draining_take_parameters() {
             return;
         }
-        self.advance_arrangement_parameter_lap();
+        self.advance_parameter_lap();
         let Some(stamp) = self
             .workspace
             .as_ref()
@@ -764,7 +803,24 @@ impl Desktop {
     }
 
     pub(crate) fn hold_parameter_latches(&mut self) {
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
+        if let Some(workspace) = &self.workspace {
+            let stamp = workspace.session.stamp();
+            let recording = &self.parameter_recording;
+            let active = recording
+                .latched
+                .iter()
+                .chain(&recording.pointer)
+                .filter(|pass| pass.stamp == stamp)
+                .map(|pass| &pass.command);
+            let drag = recording
+                .custom_drag
+                .as_ref()
+                .filter(|(start, _)| *start == stamp && self.playback.playing)
+                .map(|(_, command)| command);
+            self.playback
+                .preview_custom_parameters(stamp, active.chain(drag));
+        }
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;
         };
@@ -788,7 +844,7 @@ impl Desktop {
 
     pub(crate) fn finish_transport_automation(&mut self, ctx: &Context) -> bool {
         let finished = self.finish_parameter_recording(ctx);
-        self.tempo_recording.transport_armed = false;
+        self.tempo_recording.stop_transport();
         ctx.request_repaint();
         finished
     }
@@ -858,22 +914,14 @@ impl Desktop {
         };
         let end = position.map_or(self.playback.beat, |position| position.beat);
         let mut simplified = false;
-        let writes = passes
-            .into_iter()
-            .filter(|pass| pass.stamp == stamp)
-            .map(|pass| {
-                simplified |= pass.simplified;
-                pass.finish(end)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let writes = match writes {
-            Ok(writes) if !writes.is_empty() => writes,
-            Ok(_) => return false,
-            Err(error) => {
+        let mut writes = Vec::new();
+        for pass in passes.into_iter().filter(|pass| pass.stamp == stamp) {
+            simplified |= pass.simplified;
+            if let Err(error) = pass.append_writes(&mut writes, end) {
                 self.error("Could not record automation", error);
                 return false;
             }
-        };
+        }
         self.commit_parameter_writes(stamp, position, writes, simplified, ctx)
     }
 
@@ -885,6 +933,9 @@ impl Desktop {
         mut simplified: bool,
         ctx: &Context,
     ) -> bool {
+        if writes.is_empty() {
+            return false;
+        }
         if let Phase::Capturing(capture) = &mut self.recording.phase
             && let Some(position) = position
         {
@@ -1461,8 +1512,14 @@ mod tests {
             assert!((points[1]["beat"].as_f64().unwrap() - end + 1. / 24000.).abs() < 1e-12);
             assert_eq!(points[2]["beat"], end);
             assert_eq!(points[2]["value"], 0.);
+            assert_eq!(
+                session(&app).document().manifest()["tracks"][0]["automation"][0],
+                *lane
+            );
         }
-        assert_eq!(session(&app).stamp(), stamp);
+        app.dispatch(Action::Undo, &ctx);
+        assert!(!session(&app).can_undo());
+        assert!(session(&app).document().manifest()["tracks"][0]["automation"].is_null());
     }
 
     #[test]

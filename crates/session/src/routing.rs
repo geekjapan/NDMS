@@ -519,6 +519,8 @@ pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
         }
         main.push(edges);
     }
+    let mut hosted_keys = Vec::new();
+    let mut immediate_keys = Vec::new();
     for (target, node) in tracks.iter().enumerate() {
         let instrument = &node["instrument"];
         let flux = (node["type"].as_u64() == Some(1)
@@ -530,9 +532,18 @@ pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
                 .as_u64()
                 .map(|index| index as usize)
             {
-                main.get_mut(source)
-                    .ok_or(SessionError::InvalidEdit("missing sidechain track"))?
-                    .push(target);
+                let destinations = main
+                    .get_mut(source)
+                    .ok_or(SessionError::InvalidEdit("missing sidechain track"))?;
+                if source != target
+                    && crate::device::hosted_sidechain(device)
+                    && device["sidechainPart"].as_i64().unwrap_or(-1) == -1
+                {
+                    hosted_keys.push((source, target));
+                } else {
+                    immediate_keys.push((source, target));
+                    destinations.push(target);
+                }
             }
         }
         for key in items(&node["nestedSidechains"]) {
@@ -540,11 +551,37 @@ pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
                 main.get_mut(source)
                     .ok_or(SessionError::InvalidEdit("missing nested sidechain track"))?
                     .push(target);
+                immediate_keys.push((source, target));
             }
         }
     }
     validate_dag(&groups, "group membership has a cycle or missing track")?;
-    validate_dag(&main, "audio routing has a cycle or missing track")
+    let error = "audio routing has a cycle or missing track";
+    validate_dag(&main, error)?;
+    if hosted_keys.is_empty() || immediate_keys.is_empty() {
+        return Ok(());
+    }
+    // Only whole-track hosted keys can close a loop using the previous block.
+    for (source, target) in hosted_keys {
+        main[source].push(target);
+    }
+    let mut seen = vec![false; tracks.len()];
+    let mut pending = Vec::new();
+    immediate_keys.sort_unstable();
+    for listeners in immediate_keys.chunk_by(|a, b| a.0 == b.0) {
+        let source = listeners[0].0;
+        seen.fill(false);
+        pending.extend(listeners.iter().map(|&(_, target)| target));
+        while let Some(node) = pending.pop() {
+            if node == source {
+                return Err(SessionError::InvalidEdit(error));
+            }
+            if !std::mem::replace(&mut seen[node], true) {
+                pending.extend(main[node].iter().copied());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_dag(edges: &[Vec<usize>], message: &'static str) -> Result<(), SessionError> {

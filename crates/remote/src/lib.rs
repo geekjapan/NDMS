@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 pub use articulations::ArticulationSelection;
 pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
-    DisplayReadback, TrackControls,
+    DisplayReadback, PhoneControls, PhoneMove, TrackControls,
 };
 pub use focus::{ControllerFocus, KnobTarget};
 pub use listener_policy::PrivateNetwork;
@@ -61,6 +61,8 @@ pub struct RemoteHub {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteEvent {
+    /// Timestamp sampled on the socket thread in the host's MIDI clock domain.
+    pub host_time: Option<u64>,
     pub connection: u64,
     pub generation: u64,
     pub action: HostAction,
@@ -68,6 +70,10 @@ pub struct RemoteEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostAction {
+    PhoneControls {
+        moves: Vec<PhoneMove>,
+        learning: bool,
+    },
     Play,
     Stop,
     Seek {
@@ -168,6 +174,8 @@ pub struct HostCapabilities {
     pub expression: bool,
     pub cc: bool,
     pub recording: bool,
+    /// Keep the take's project revision fixed while accepting live performance.
+    pub performance_only: bool,
     pub master_volume: bool,
     pub scenes: bool,
     pub macros: bool,
@@ -207,6 +215,7 @@ pub struct Client {
 }
 
 struct Core {
+    input_clock: Option<fn() -> u64>,
     pairing: Pairing,
     connections: BTreeMap<u64, Peer>,
     next_connection: u64,
@@ -222,6 +231,7 @@ struct Core {
     session_previews: Option<previews::Previews>,
     track_colors: Option<(Stamp, BTreeMap<TrackId, String>)>,
     controls: controls::Catalog,
+    phone: Option<PhoneControls>,
     focus: Option<(Stamp, ControllerFocus)>,
     articulations: articulations::State,
     selected_track: Option<TrackId>,
@@ -300,6 +310,7 @@ struct MacroGesture {
 }
 
 struct Queued {
+    host_time: Option<u64>,
     connection: u64,
     generation: u64,
     revision: u64,
@@ -322,6 +333,7 @@ impl RemoteHub {
         Self {
             name: "NDMS".to_owned(),
             core: Arc::new(Mutex::new(Core {
+                input_clock: None,
                 pairing: Pairing::new(CODE_TTL),
                 connections: BTreeMap::new(),
                 next_connection: 1,
@@ -337,6 +349,7 @@ impl RemoteHub {
                 session_previews: None,
                 track_colors: None,
                 controls: controls::Catalog::default(),
+                phone: None,
                 focus: None,
                 articulations: articulations::State::default(),
                 selected_track: None,
@@ -563,6 +576,32 @@ impl RemoteHub {
         }
     }
 
+    pub fn set_input_clock(&self, clock: fn() -> u64) {
+        lock(&self.core).input_clock = Some(clock);
+    }
+
+    /// Route validated gestures to the host's MIDI Learn and automation writer.
+    pub fn set_phone_controls(&self, controls: PhoneControls) {
+        let mut core = lock(&self.core);
+        if core
+            .phone
+            .as_ref()
+            .is_some_and(|old| old.writing != controls.writing || old.pending != controls.pending)
+        {
+            // Never turn a queued write into a manual edit after stop or cancellation.
+            core.queue.retain(|item| {
+                !matches!(
+                    item.action,
+                    QueuedAction::Command(Action::Mac { .. } | Action::Xy { .. })
+                )
+            });
+            for peer in core.connections.values_mut() {
+                peer.control_gesture = None;
+            }
+        }
+        core.phone = Some(controls);
+    }
+
     pub fn set_host_capabilities(&self, capabilities: HostCapabilities) {
         lock(&self.core).capabilities = capabilities;
     }
@@ -638,11 +677,12 @@ impl RemoteHub {
             core.presentation_generation = generation;
             core.extras = messages
                 .iter()
-                .filter(|message| {
-                    matches!(
-                        message["t"].as_str(),
-                        Some("theme" | "ses" | "mac" | "xy" | "foc" | "learn" | "clips" | "led")
-                    ) && message.to_string().len() <= 64 * 1024
+                .filter(|message| match message["t"].as_str() {
+                    Some("ses") => true,
+                    Some("theme" | "mac" | "xy" | "foc" | "learn" | "clips" | "led") => {
+                        message.to_string().len() <= 64 * 1024
+                    }
+                    _ => false,
                 })
                 .take(16)
                 .cloned()
@@ -839,29 +879,45 @@ impl Peer {
     fn control(
         &mut self,
         session: &mut ProjectSession,
-        track: TrackId,
+        phone: Option<&PhoneControls>,
+        (track, kind): (TrackId, controls::GestureKind),
         phase: u8,
-        kind: controls::GestureKind,
         bindings: [Option<ControlBinding>; 2],
         values: [f64; 2],
-    ) {
+    ) -> Option<HostAction> {
+        let stamp = session.stamp();
         if phase == 1 {
             self.control_gesture = Some(controls::Gesture::new(
-                session.stamp(),
+                stamp,
                 track,
                 kind,
-                bindings,
+                bindings.clone(),
                 values[0],
             ));
-        } else if phase == 0
-            && let Some(gesture) = &mut self.control_gesture
+        } else if !self
+            .control_gesture
+            .as_mut()?
+            .update(stamp, track, kind, &bindings, values[0])
         {
-            gesture.update(session.stamp(), track, kind, &bindings, values[0]);
-        } else if phase == 2
-            && let Some(gesture) = self.control_gesture.take()
-        {
-            gesture.finish(session, track, kind, &bindings, values);
+            self.control_gesture = None;
+            return None;
         }
+        if phase == 2 {
+            let gesture = self.control_gesture.take()?;
+            if phone.is_none() {
+                gesture.finish(session, track, kind, &bindings, values);
+                return None;
+            }
+        }
+        let phone = phone?;
+        let learning = phone.pending.is_some();
+        if (learning && phase != 1) || (!learning && !phone.writing && phase != 2) {
+            return None;
+        }
+        Some(HostAction::PhoneControls {
+            moves: phone.moves(track, kind, bindings, values),
+            learning,
+        })
     }
 
     fn release_pedals(
@@ -875,6 +931,7 @@ impl Peer {
             if release(key) {
                 let (track, channel, cc) = key;
                 events.push(RemoteEvent {
+                    host_time: None,
                     connection,
                     generation,
                     action: HostAction::ControlChange {
@@ -926,6 +983,7 @@ impl Peer {
                 return true;
             }
             events.push(RemoteEvent {
+                host_time: None,
                 connection,
                 generation: note.generation,
                 action: HostAction::NoteOff {
@@ -943,12 +1001,12 @@ impl Core {
         for peer in self.connections.values_mut() {
             peer.close("bye");
         }
+        self.queue.clear();
         self.session_previews = None;
         self.track_colors = None;
         self.focus = None;
         if private {
             self.pairing.clear_grants();
-            self.queue.clear();
         } else {
             self.pairing.invalidate_code();
         }
@@ -1020,6 +1078,11 @@ impl Core {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
                         return true;
                     }
+                    if self.capabilities.performance_only
+                        && !request.action.performance(self.phone.as_ref())
+                    {
+                        return true;
+                    }
                     if self.suspended {
                         if let Action::Sub { s, .. } = &request.action {
                             peer.selection.screen = clean_screen(s);
@@ -1061,6 +1124,7 @@ impl Core {
             return false;
         }
         self.queue.push_back(Queued {
+            host_time: self.input_clock.map(|clock| clock()),
             connection,
             generation,
             revision: self.catalog_revision,
@@ -1159,6 +1223,7 @@ impl Core {
         let now = Instant::now();
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
+            let drain_notes = *peer.closed.borrow() == Some("bye");
             let can_edit = peer
                 .device
                 .as_deref()
@@ -1178,7 +1243,8 @@ impl Core {
                 || !can_edit
                 || selected != peer.selection.track;
             peer.gestures.retain(|&fader, touch| {
-                if project_changed
+                if self.capabilities.performance_only
+                    || project_changed
                     || !can_edit
                     || !fader.available(session, self.capabilities.master_volume)
                 {
@@ -1198,7 +1264,7 @@ impl Core {
                 |(track, _, _)| clear_pedals || session.track_index(track).is_none(),
             );
             peer.release(connection, &mut events, |_, track| {
-                !closed
+                (!closed || drain_notes)
                     && !project_changed
                     && self.capabilities.notes
                     && session.track_index(track).is_some()
@@ -1218,7 +1284,6 @@ impl Core {
             }
             peer.selection.track = selected;
         }
-        self.connections.retain(|_, peer| !peer.is_closed());
 
         self.coalesce_pedal_releases(&mut events);
         while let Some(queued) = self.queue.pop_front() {
@@ -1235,9 +1300,16 @@ impl Core {
                 .and_then(|id| self.pairing.device(id))
                 .cloned()
             {
+                let closed = peer.is_closed();
                 let track = peer.selection.track;
                 let panic = matches!(queued.action, QueuedAction::Command(Action::Panic));
                 match queued.action {
+                    QueuedAction::Command(ref action)
+                        if (self.capabilities.performance_only
+                            && !action.performance(self.phone.as_ref()))
+                            || (closed
+                                && (*peer.closed.borrow() != Some("bye")
+                                    || !action.note_input())) => {}
                     QueuedAction::Held(held) => {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
@@ -1260,6 +1332,7 @@ impl Core {
                             let action = self.apply(action, &device, &mut peer, session, transport);
                             if let Some(action) = action {
                                 events.push(RemoteEvent {
+                                    host_time: queued.host_time,
                                     connection,
                                     generation,
                                     action,
@@ -1278,6 +1351,15 @@ impl Core {
             }
             self.connections.insert(connection, peer);
         }
+        self.connections.retain(|&connection, peer| {
+            // A full outbound queue can close a peer during this tick. Let the next
+            // tick reconcile its pedals with those held by the other phones.
+            if !peer.is_closed() || !peer.pedals.is_empty() {
+                return true;
+            }
+            peer.release(connection, &mut events, |_, _| false);
+            false
+        });
         self.follow_controller(before, &mut events);
         self.catalog_revision = session.stamp().revision;
         if session.stamp() != before {
@@ -1669,26 +1751,25 @@ impl Core {
                         return None;
                     }
                     let track = track?;
-                    let (_, pair) = self.controls.on_track(Some(track))?.xy.as_ref()?;
-                    let bindings = [
-                        (i != 2).then(|| pair[0].binding.clone()),
-                        (i != 1).then(|| pair[1].binding.clone()),
-                    ];
+                    let pair = self.controls.on_track(Some(track))?.xy.as_ref();
+                    let bindings = std::array::from_fn(|index| {
+                        let (_, pair) = pair?;
+                        (i == 0 || i == index as u8 + 1).then(|| pair[index].binding.clone())
+                    });
                     // The pinned phone starts tilt with a move packet instead of a down packet.
                     let phase = if tilt && ph == 0 && peer.control_gesture.is_none() {
                         1
                     } else {
                         ph
                     };
-                    peer.control(
+                    return peer.control(
                         session,
-                        track,
+                        self.phone.as_ref(),
+                        (track, controls::GestureKind::Xy { axis: i, tilt }),
                         phase,
-                        controls::GestureKind::Xy { axis: i, tilt },
                         bindings,
                         [v, v2],
                     );
-                    return None;
                 }
                 let source = if tilt { s } else { "pad".into() };
                 return Some(HostAction::Xy {
@@ -1717,24 +1798,25 @@ impl Core {
                         return None;
                     }
                     let surface = self.controls.on_track(Some(track))?;
-                    let Some(knob) = peer.control_cursor.knob(
-                        surface,
-                        i,
-                        (di, pg),
-                        peer.selection.macro_pages != 0,
-                    ) else {
+                    let paged = peer.selection.macro_pages != 0;
+                    if !peer.control_cursor.matches_page(surface, (di, pg), paged) {
                         peer.control_gesture = None;
                         return None;
-                    };
-                    peer.control(
+                    }
+                    let binding = peer
+                        .control_cursor
+                        .valid(surface)
+                        .page(surface)
+                        .and_then(|page| page.knobs.get(usize::from(i)))
+                        .map(|knob| knob.binding.clone());
+                    return peer.control(
                         session,
-                        track,
+                        self.phone.as_ref(),
+                        (track, controls::GestureKind::Macro(i)),
                         ph,
-                        controls::GestureKind::Macro(i),
-                        [Some(knob.binding.clone()), None],
+                        [binding, None],
                         [v, 0.0],
                     );
-                    return None;
                 }
                 if ph == 1 && id.is_none_or(|id| id == track) {
                     peer.macro_gesture = Some(MacroGesture {

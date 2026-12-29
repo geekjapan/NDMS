@@ -20,6 +20,9 @@ pub(crate) enum ManualTarget {
     Pan(TrackId),
     MasterPan,
     Parameter(DeviceId, usize),
+    Custom(DeviceId, u32),
+    RackMidi(DeviceId, usize, usize, usize),
+    RackCustom(DeviceId, crate::RackCustomParameter),
     HostedParameter(DeviceId, crate::PluginId, u32),
     RackHostedParameter {
         rack: DeviceId,
@@ -32,6 +35,9 @@ pub(crate) enum ManualTarget {
 
 impl ManualTarget {
     pub(super) fn from_command(command: &Command) -> Option<Self> {
+        if let Some((rack, control, _)) = command.custom_rack_parameter() {
+            return Some(Self::RackCustom(rack, control));
+        }
         match *command {
             Command::SetVolume { track, .. } => Some(Self::Volume(track)),
             Command::SetPan { track, .. } => Some(Self::Pan(track)),
@@ -39,17 +45,35 @@ impl ManualTarget {
             Command::SetDeviceParameter { device, index, .. } => {
                 Some(Self::Parameter(device, index))
             }
+            Command::SetCustomDeviceParameter {
+                device,
+                parameter_id,
+                ..
+            } => Some(Self::Custom(device, parameter_id)),
+            Command::SetRackDeviceParameter {
+                rack,
+                chain,
+                kind: DeviceKind::Midi,
+                slot,
+                index,
+                ..
+            } => Some(Self::RackMidi(rack, chain, slot, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             _ => None,
         }
     }
 
     pub(crate) fn locate(self, snapshot: &Snapshot) -> Option<(Option<usize>, usize)> {
-        self.locate_in(snapshot.document.manifest(), &snapshot.ids)
+        self.locate_in(
+            &snapshot.document,
+            snapshot.document.manifest(),
+            &snapshot.ids,
+        )
     }
 
     pub(crate) fn locate_in(
         self,
+        document: &ProjectDocument,
         manifest: &Value,
         ids: &Identities,
     ) -> Option<(Option<usize>, usize)> {
@@ -60,18 +84,9 @@ impl ManualTarget {
             Self::MasterPan => (None, 1, -1, -1),
             Self::Tempo => (None, 6, -1, -1),
             Self::HostedParameter(device, plugin, parameter) => {
-                let pos = ids.device_position(device)?;
-                let node = crate::device::node(manifest, pos);
-                if crate::hosted::id(node).ok()?? != plugin {
-                    return None;
-                }
-                let index = match pos.kind {
-                    DeviceKind::Audio => pos.index as i64,
-                    DeviceKind::Instrument => -1,
-                    DeviceKind::Midi => return None,
-                };
+                let (track, slot, _) = crate::hosted::automation_at(manifest, ids, device, plugin)?;
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
-                (Some(pos.track), 3, index, -1)
+                (track, 3, slot.map_or(-1, |index| index as i64), -1)
             }
             Self::RackHostedParameter {
                 rack,
@@ -84,6 +99,44 @@ impl ManualTarget {
                 let track = Some(leaf.track);
                 return locate_lane(manifest, track, |lane| {
                     leaf.active_automation_parameter(lane, plugin) == Some(parameter)
+                });
+            }
+            Self::RackCustom(rack, control) => {
+                let address =
+                    super::LaneAddress::rack_custom(document, manifest, ids, rack, control).ok()?;
+                let owner = automation_owner(manifest, address.track);
+                let lane = address.matching(owner).ok()??;
+                return (!items(&owner["automation"][lane]["points"]).is_empty())
+                    .then_some((address.track, lane));
+            }
+            Self::Custom(device, id) => {
+                let pos = ids.device_position(device)?;
+                let row = crate::device::node(manifest, pos);
+                let controls =
+                    super::CustomControls::read(document, manifest, pos.kind, row).ok()?;
+                let slot = controls.parameters.iter().find(|p| p.id == id)?.slot;
+                let address = super::LaneAddress::from_custom(
+                    Some(pos.track),
+                    pos.kind,
+                    pos.index,
+                    row,
+                    controls,
+                    usize::from(slot),
+                )
+                .ok()?;
+                let owner = automation_owner(manifest, address.track);
+                let lane = address.matching(owner).ok()??;
+                return (!items(&owner["automation"][lane]["points"]).is_empty())
+                    .then_some((address.track, lane));
+            }
+            Self::RackMidi(rack, chain, slot, param) => {
+                let pos = ids.device_position(rack)?;
+                let host = crate::rack_edit::host(pos).ok()?;
+                return locate_lane(manifest, Some(pos.track), |lane| {
+                    lane["target"] == 4
+                        && lane["deviceIndex"] == host
+                        && lane["paramIndex"] == param
+                        && super::RackMidiLane::matches(lane, chain, slot)
                 });
             }
             Self::Parameter(device, parameter) => {
@@ -109,7 +162,7 @@ impl ManualTarget {
                 && lane["target"].as_i64().unwrap_or(0) == target
                 && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
                 && lane["chain"].is_null()
-                && if let Some(id) = parameter_id {
+                && if let Some(id) = &parameter_id {
                     id.matches(lane)
                 } else {
                     lane["slot"].is_null() && lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
@@ -151,7 +204,7 @@ impl crate::edit::Candidate<'_> {
                     .chain(std::iter::once(ManualTarget::Tempo))
                     .filter(|target| {
                         let Some((target_track, lane_index)) =
-                            target.locate_in(&self.manifest, &self.ids)
+                            target.locate_in(&self.document, &self.manifest, &self.ids)
                         else {
                             return false;
                         };
@@ -159,7 +212,10 @@ impl crate::edit::Candidate<'_> {
                             return false;
                         }
                         let lane = &lanes[lane_index];
-                        AutomationLaneKey::editable(owner, lane)
+                        matches!(
+                            target,
+                            ManualTarget::Custom(..) | ManualTarget::RackCustom(..)
+                        ) || AutomationLaneKey::editable(owner, lane)
                             && AutomationLaneKey::builtin(owner, lane)
                                 .is_some_and(|key| key.owner_range(owner, track.is_none()).is_ok())
                     }),
@@ -191,6 +247,24 @@ impl ProjectSession {
             && let Some(control) = crate::LiveMix::single(commands)
         {
             return self.apply_live_mix(expected, commands, control);
+        }
+        if let [Command::EditRhythm { track, edit }] = commands
+            && let Some(device) = self.device_id(*track, DeviceKind::Instrument, 0)
+        {
+            // An XY gesture changes both lanes in a single undoable command.
+            let (values, single) = match edit {
+                crate::RhythmEdit::SetParameters { values } => (values.as_slice(), None),
+                _ => (
+                    &[][..],
+                    crate::device::rhythm::automation_value(edit).map(|(index, _)| index),
+                ),
+            };
+            let indices = values.iter().map(|&(index, _)| index).chain(single);
+            return self.apply_with_overrides(
+                expected,
+                indices.map(|index| ManualTarget::Parameter(device, index)),
+                |session| session.apply(expected, commands),
+            );
         }
         self.apply_with_overrides(
             expected,
@@ -303,7 +377,7 @@ impl ProjectSession {
         ))?;
         let (rack, device) = match *state {
             Command::SetHostedPluginState { device, .. } => {
-                if self.plugin_id(device)? != Some(plugin) {
+                if self.hosted_automation_device(device, plugin).is_none() {
                     return Err(SessionError::InvalidEdit("hosted device identity changed"));
                 }
                 (None, device)
@@ -477,6 +551,9 @@ impl ProjectSession {
                 None => &mut manifest["master"],
             };
             owner["automation"][lane]["points"] = Value::Array(Vec::new());
+        }
+        if self.tempo_overridden() {
+            super::mapping::place_starts(&mut manifest, None)?;
         }
         Ok(Cow::Owned(document.with_manifest(manifest)?))
     }

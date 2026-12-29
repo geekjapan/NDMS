@@ -20,7 +20,7 @@ use crate::{
 };
 
 pub(crate) const MAX_FILES: usize = 8192;
-const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_FILES: usize = 128;
 
 pub(crate) enum Primary {
@@ -286,6 +286,43 @@ pub(crate) fn declared_bundle(asset: &Asset) -> Option<PathBuf> {
 
 pub(crate) fn valid_bundle_name(name: &str) -> bool {
     !name.contains('/') && safe_path(name).is_ok() && plugin_module(name).is_some()
+}
+
+pub(crate) fn bundle_sha256(root: &Path, cancel: &Cancellation) -> Result<String, Error> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = BTreeSet::new();
+    let mut count = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            cancel.check()?;
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).map_err(|_| Error::Unavailable)?;
+            count += 1;
+            if count > MAX_FILES || relative.components().count() > 12 {
+                return Err(Error::Invalid("VST3 bundle exceeds the directory limits"));
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                files.insert(relative.to_owned());
+            } else {
+                return Err(Error::Invalid("Unexpected entry in VST3 bundle"));
+            }
+        }
+    }
+    let mut sha = Sha256::new();
+    let mut remaining = MAX_PACK_EXPANDED_BYTES;
+    for relative in files {
+        let mut file = source::regular_file(&root.join(&relative))?;
+        let name = relative.to_str().ok_or(Error::Unavailable)?;
+        sha.update((name.len() as u64).to_le_bytes());
+        sha.update(name.as_bytes());
+        sha.update(file.metadata()?.len().to_le_bytes());
+        remaining -= source::copy(&mut file, &mut sha, remaining, cancel, |_| {})?;
+    }
+    Ok(format!("{:x}", sha.finalize()))
 }
 
 pub(crate) fn plugin_module(bundle: &str) -> Option<PathBuf> {

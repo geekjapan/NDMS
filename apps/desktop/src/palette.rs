@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
@@ -15,17 +16,18 @@ use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
 use crate::{Action, Desktop, View, Workspace, theme};
 
+pub(crate) mod commands;
 mod devices;
 mod search;
 mod semantic;
 mod session;
-pub(crate) use devices::{Insert, UndoNotice};
+pub(crate) use devices::{Insert, PendingKit, UndoNotice};
 pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
     generation: u64,
     settings_only: bool,
-    suggest_effects: bool,
+    suggestions: Suggestions,
     target: Option<(Stamp, ClipId)>,
     envelope_target: Option<EnvelopeTarget>,
     query: String,
@@ -41,13 +43,15 @@ pub(crate) struct Palette {
     form: Option<Form>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum UsageKey {
     Command(PaletteCommand),
+    #[serde(skip)]
     Track(u64, Option<TrackId>),
     Builtin(DeviceKind, i32),
     Plugin(ndms_plugins::PluginId),
-    Factory(&'static str),
+    Factory(Cow<'static, str>),
+    Kit(i32, Cow<'static, str>),
     User(UserPresetId),
     Modular(u8),
 }
@@ -73,10 +77,31 @@ impl UserPresetId {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct StoredPresetUsage {
-    recent: Vec<UserPresetId>,
-    counts: Vec<(UserPresetId, u32, u64)>,
+#[derive(Deserialize, Serialize)]
+struct StoredUsage<T> {
+    recent: Vec<T>,
+    counts: Vec<(T, u32, u64)>,
+}
+
+impl UsageKey {
+    fn persistent(&self) -> bool {
+        match self {
+            Self::Track(..) => false,
+            Self::Command(PaletteCommand::Standard(id)) => {
+                id.info().is_some() || SessionStep::ALL.iter().any(|row| row.1 == *id)
+            }
+            Self::User(id) => id.valid(),
+            Self::Factory(id) => ndms_session::preset::factory_catalog()
+                .iter()
+                .any(|row| row.id == *id),
+            Self::Kit(4 | 12, id) => ndms_instruments::factory_kits::factory_kits()
+                .iter()
+                .any(|kit| kit.id == *id),
+            Self::Kit(..) => false,
+            Self::Modular(kind) => usize::from(*kind) < MODULAR_NODES.len(),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,26 +118,41 @@ fn usage_time() -> u64 {
 }
 
 impl Usage {
-    const STORAGE_KEY: &str = "palette_user_preset_usage";
+    const STORAGE_KEY: &str = "palette_usage";
     const MAX_RECENT: usize = 5;
     const MAX_COUNTS: usize = 400;
 
     pub(crate) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let stored: StoredPresetUsage = storage
-            .and_then(|storage| eframe::get_value(storage, Self::STORAGE_KEY))
-            .unwrap_or_default();
+        let Some(storage) = storage else {
+            return Self::default();
+        };
+        let stored = eframe::get_value::<StoredUsage<UsageKey>>(storage, Self::STORAGE_KEY)
+            .or_else(|| {
+                let old = eframe::get_value::<StoredUsage<UserPresetId>>(
+                    storage,
+                    "palette_user_preset_usage",
+                )?;
+                Some(StoredUsage {
+                    recent: old.recent.into_iter().map(UsageKey::User).collect(),
+                    counts: old
+                        .counts
+                        .into_iter()
+                        .map(|(id, count, last)| (UsageKey::User(id), count, last))
+                        .collect(),
+                })
+            });
+        let Some(stored) = stored else {
+            return Self::default();
+        };
         let now = usage_time();
         let mut usage = Self::default();
-        for (id, count, last) in stored.counts.into_iter().take(Self::MAX_COUNTS) {
-            if id.valid() && count > 0 {
-                let key = UsageKey::User(id);
-                if !usage.counts.iter().any(|(old, _, _)| *old == key) {
-                    usage.counts.push((key, count, last.min(now)));
-                }
+        for (key, count, last) in stored.counts.into_iter().take(Self::MAX_COUNTS) {
+            if count > 0 && key.persistent() && !usage.counts.iter().any(|(old, _, _)| *old == key)
+            {
+                usage.counts.push((key, count, last.min(now)));
             }
         }
-        for id in stored.recent.into_iter().take(Self::MAX_RECENT) {
-            let key = UsageKey::User(id);
+        for key in stored.recent.into_iter().take(Self::MAX_RECENT) {
             if usage.counts.iter().any(|(old, _, _)| *old == key) && !usage.recent.contains(&key) {
                 usage.recent.push(key);
             }
@@ -121,19 +161,20 @@ impl Usage {
     }
 
     pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
-        let preset_key = |key: &UsageKey| match key {
-            UsageKey::User(id) => Some(id.clone()),
-            _ => None,
-        };
         eframe::set_value(
             storage,
             Self::STORAGE_KEY,
-            &StoredPresetUsage {
-                recent: self.recent.iter().filter_map(preset_key).collect(),
+            &StoredUsage {
+                recent: self
+                    .recent
+                    .iter()
+                    .filter(|key| !matches!(key, UsageKey::Track(..)))
+                    .collect(),
                 counts: self
                     .counts
                     .iter()
-                    .filter_map(|(key, count, time)| Some((preset_key(key)?, *count, *time)))
+                    .filter(|(key, ..)| !matches!(key, UsageKey::Track(..)))
+                    .map(|(key, count, time)| (key, *count, *time))
                     .collect(),
             },
         );
@@ -151,7 +192,14 @@ impl Usage {
             self.recent.truncate(Self::MAX_RECENT);
         }
         self.counts.insert(0, (key, count, usage_time()));
-        self.counts.truncate(Self::MAX_COUNTS);
+        if self.counts.len() > Self::MAX_COUNTS {
+            let now = usage_time();
+            self.counts.sort_by(|a, b| {
+                Self::weight(b.1, b.2, now).total_cmp(&Self::weight(a.1, a.2, now))
+            });
+            self.counts
+                .truncate(self.counts.len() - Self::MAX_COUNTS / 4);
+        }
     }
 
     fn score(&self, key: Option<&UsageKey>) -> f32 {
@@ -159,9 +207,13 @@ impl Usage {
             .iter()
             .find(|(old, _, _)| Some(old) == key)
             .map_or(0.0, |(_, count, last)| {
-                let weeks = usage_time().saturating_sub(*last) as f32 / 604_800.0;
-                ((1.0 + *count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
+                Self::weight(*count, *last, usage_time())
             })
+    }
+
+    fn weight(count: u32, last: u64, now: u64) -> f32 {
+        let weeks = now.saturating_sub(last) as f32 / 604_800.0;
+        ((1.0 + count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
     }
 }
 
@@ -185,7 +237,7 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
         return ndms_session::preset::factory_catalog()
             .iter()
             .find(|preset| preset.id == *id)
-            .map(|preset| UsageKey::Factory(&preset.id));
+            .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
     }
     commands.iter().find_map(|command| match command {
         Command::InsertNamedHostedPlugin { plugin_id, .. } => Some(UsageKey::Plugin(*plugin_id)),
@@ -203,6 +255,17 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
 pub(crate) struct ModularTarget {
     pub(crate) track: Option<TrackId>,
     pub(crate) position: Option<egui::Pos2>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Suggestions {
+    Effects,
+    Session,
+    Piano,
+    Browser,
+    Arrangement,
+    NoTrack,
+    Other,
 }
 
 enum PaletteOrigin {
@@ -234,171 +297,10 @@ pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
     ("Scope", "oscilloscope monitor modulation"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PaletteCommand {
-    TapTempo,
-    RetryTake,
-    ToggleAutomationMode,
-    ToggleClipTrackMode,
-    EditSelectedClips,
-    FadeAtSplits,
-    ShowScripts,
-    ImportCustomDevice,
     Envelope(EnvelopeCommand),
-    Standard(StandardCommand),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SettingsPage {
-    Audio,
-    Graphics,
-    Shortcuts,
-    Updates,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StandardCommand {
-    Arrangement(crate::arrangement::ArrangementCommand),
-    MoveSession(SessionStep),
-    Undo,
-    Redo,
-    Metronome,
-    ShowPlayhead,
-    ShowView(View),
-    AudioSettings,
-    ShortcutSettings,
-    GraphicsSettings,
-    UpdateSettings,
-}
-
-type StandardItem = (
-    StandardCommand,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<Shortcut>,
-);
-
-impl StandardCommand {
-    fn opens_settings(self) -> bool {
-        matches!(
-            self,
-            Self::AudioSettings
-                | Self::ShortcutSettings
-                | Self::GraphicsSettings
-                | Self::UpdateSettings
-        )
-    }
-
-    const ALL: [StandardItem; 11] = [
-        (
-            Self::Undo,
-            "Undo",
-            "Edit",
-            "back revert",
-            Some(Shortcut::Undo),
-        ),
-        (Self::Redo, "Redo", "Edit", "forward", Some(Shortcut::Redo)),
-        (
-            Self::Metronome,
-            "Metronome",
-            "Transport",
-            "click",
-            Some(Shortcut::Metronome),
-        ),
-        (
-            Self::ShowPlayhead,
-            "Show playhead",
-            "View",
-            "find locate scroll reveal cursor position",
-            Some(Shortcut::ShowPlayhead),
-        ),
-        (
-            Self::ShowView(View::Arrangement),
-            "Show Arrangement",
-            "View",
-            "timeline linear",
-            None,
-        ),
-        (
-            Self::ShowView(View::Session),
-            "Show Session",
-            "View",
-            "clips grid launch",
-            None,
-        ),
-        (
-            Self::ShowView(View::Modular),
-            "Show Modular",
-            "View",
-            "graph patch cv",
-            None,
-        ),
-        (
-            Self::AudioSettings,
-            "Settings: Audio",
-            "Settings",
-            "preferences driver asio sample rate buffer latency cpu",
-            None,
-        ),
-        (
-            Self::ShortcutSettings,
-            "Settings: Shortcuts",
-            "Settings",
-            "preferences hotkeys keys keyboard",
-            None,
-        ),
-        (
-            Self::GraphicsSettings,
-            "Settings: Graphics",
-            "Settings",
-            "graphics rendering opengl frame presentation vsync fps",
-            None,
-        ),
-        (
-            Self::UpdateSettings,
-            "Settings: Updates",
-            "Settings",
-            "release version github updates",
-            None,
-        ),
-    ];
-
-    fn action(
-        self,
-        desktop: &Desktop,
-        workspace: &Workspace,
-        host: egui::ViewportId,
-    ) -> Result<Action, &'static str> {
-        if desktop.recording.busy() {
-            return Err("Finish recording before running this command.");
-        }
-        if desktop.after_export.is_some() {
-            return Err("Close the export result before running this command.");
-        }
-        Ok(match self {
-            Self::Undo if workspace.session.can_undo() || desktop.parameter_recording_pending() => {
-                Action::Undo
-            }
-            Self::Undo => return Err("Nothing to undo"),
-            Self::Redo if desktop.parameter_recording_pending() => {
-                return Err("Finish the automation recording before redoing a project edit.");
-            }
-            Self::Redo if workspace.session.can_redo() => Action::Redo,
-            Self::Redo => return Err("Nothing to redo"),
-            Self::Arrangement(command) => Action::ArrangementCommand(command),
-            Self::MoveSession(step) if desktop.view == View::Session => Action::MoveSession(step),
-            Self::MoveSession(_) => return Err("Open the Session view first."),
-            Self::Metronome => Action::ToggleMetronome,
-            Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
-            Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
-            Self::ShowView(view) => Action::ShowWorkspaceView(view),
-            Self::AudioSettings => Action::OpenPaletteSettings(SettingsPage::Audio, host),
-            Self::ShortcutSettings => Action::OpenPaletteSettings(SettingsPage::Shortcuts, host),
-            Self::GraphicsSettings => Action::OpenPaletteSettings(SettingsPage::Graphics, host),
-            Self::UpdateSettings => Action::OpenPaletteSettings(SettingsPage::Updates, host),
-        })
-    }
+    Standard(Shortcut),
 }
 
 pub(crate) struct Contents<'a> {
@@ -482,6 +384,18 @@ impl ResultItem<'_> {
         }
         let (name, description, category) = self.text();
         let search = match self {
+            Self::Command {
+                command: PaletteCommand::Standard(id),
+                ..
+            } => {
+                let (english, code) = id.info().map_or((name, ""), |item| (item.1, item.3));
+                if !query.is_empty()
+                    && (query.eq_ignore_ascii_case(code) || query.eq_ignore_ascii_case(english))
+                {
+                    return Some(semantic::Match::lexical(0));
+                }
+                format!("{name} {english} {code} {description} {category}")
+            }
             Self::Tool(tool) => format!(
                 "{name} {description} {category} {} {}",
                 tool.declaration.name,
@@ -499,6 +413,9 @@ impl ResultItem<'_> {
                 .split_whitespace()
                 .all(|word| search.contains(word))
                 .then_some(1)
+                .or_else(|| {
+                    devices::score(query, &name.to_lowercase(), &search).map(|score| score.max(3))
+                })
         }
         .map(semantic::Match::lexical)
     }
@@ -579,30 +496,33 @@ fn input_focused(input: &egui::InputState) -> bool {
         && !input.events.contains(&egui::Event::WindowFocused(false))
 }
 
-pub(crate) fn shortcut(ctx: &Context) -> bool {
-    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+type PaletteKeys = [Option<egui::KeyboardShortcut>; 2];
+
+pub(crate) fn shortcut(ctx: &Context, keys: PaletteKeys) -> bool {
     ctx.input_mut(|input| {
         if !input_focused(input) {
             return false;
         }
-        let pressed = input.events.iter().any(|event| {
-            matches!(event,
-                egui::Event::Key { key: Key::P, repeat: false, pressed: true, modifiers, .. }
-                    if modifiers.matches_exact(chord)
-            )
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+                && keys.iter().flatten().any(|binding| {
+                    *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+                })
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
         });
-        if pressed {
-            input.consume_key(chord, Key::P);
-        }
         pressed
     })
-}
-
-pub(crate) fn shortcut_label(ctx: &Context) -> String {
-    ctx.format_shortcut(&egui::KeyboardShortcut::new(
-        Modifiers::COMMAND | Modifiers::SHIFT,
-        Key::P,
-    ))
 }
 
 impl Desktop {
@@ -625,12 +545,12 @@ impl Desktop {
 
     pub(crate) fn run_palette_command(
         &mut self,
-        command: StandardCommand,
+        command: Shortcut,
         stamp: Stamp,
         host: egui::ViewportId,
         ctx: &Context,
     ) {
-        if self.settings.is_open() && !command.opens_settings()
+        if self.settings.is_open() && command.settings_page().is_none()
             || host != self.palette_host
             || self.palette.is_some()
             || !ctx.input_for(host, |input| {
@@ -641,11 +561,11 @@ impl Desktop {
         {
             return;
         }
-        if let Some(workspace) = self
+        if self
             .workspace
             .as_ref()
-            .filter(|ws| ws.session.stamp() == stamp)
-            && let Ok(action) = command.action(self, workspace, host)
+            .is_some_and(|ws| ws.session.stamp() == stamp)
+            && let Ok(action) = self.command_action(command, ctx, host)
         {
             self.palette_usage
                 .record(UsageKey::Command(PaletteCommand::Standard(command)), true);
@@ -655,25 +575,23 @@ impl Desktop {
 
     pub(crate) fn open_palette_settings(
         &mut self,
-        page: SettingsPage,
+        page: crate::settings::Page,
         host: egui::ViewportId,
         ctx: &Context,
     ) {
         if self.palette.is_some()
-            || host != self.palette_host
+            || host != egui::ViewportId::ROOT && host != self.palette_host
             || !ctx.input_for(host, input_focused)
             || !self.palette_host_available(host)
         {
             return;
         }
         match page {
-            SettingsPage::Audio => self.settings.open_audio(),
-            SettingsPage::Graphics => self.settings.open_graphics(),
-            SettingsPage::Shortcuts => self.settings.open_shortcuts(),
-            SettingsPage::Updates if self.can_open_updates() => {
+            crate::settings::Page::Updates if self.can_open_updates() => {
                 self.settings.open_updates(ctx, false)
             }
-            SettingsPage::Updates => return,
+            crate::settings::Page::Updates => return,
+            _ => self.settings.open_page(page),
         }
         if host != egui::ViewportId::ROOT {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -770,6 +688,7 @@ impl Desktop {
         {
             self.palette_host = host;
             self.palette_return_focus = focus;
+            let from_clip = matches!(origin, PaletteOrigin::Detached(_, DetachedOrigin::Clip));
             let (target, modular, suggest_effects) = match origin {
                 PaletteOrigin::Current => {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
@@ -797,13 +716,29 @@ impl Desktop {
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
+            let suggestions = if self.settings.is_open() || modular.is_some() {
+                Suggestions::Other
+            } else if suggest_effects {
+                Suggestions::Effects
+            } else if !from_clip && self.browser_visible && self.browser.files_have_focus(ctx) {
+                Suggestions::Browser
+            } else if from_clip || self.grid_target(ctx) == Some(crate::edit_grid::GridTarget::Clip)
+            {
+                Suggestions::Piano
+            } else if self.view == View::Session {
+                Suggestions::Session
+            } else if target.track.is_some() {
+                Suggestions::Arrangement
+            } else {
+                Suggestions::NoTrack
+            };
             self.palette = Some(Palette::new(
                 workspace,
                 target,
                 modular,
                 envelope,
                 self.settings.is_open(),
-                suggest_effects,
+                suggestions,
             ));
         }
         ctx.request_repaint_of(self.palette_host);
@@ -905,106 +840,15 @@ impl Desktop {
         } else {
             Vec::new()
         };
-        let arrangement = self.view == crate::View::Arrangement;
-        let midi_selection = Editor::palette_target(
-            &workspace.session,
-            &workspace.song,
-            workspace.arrangement.selection,
-        )
-        .is_some();
-        let commands = [
-            ResultItem::Command {
-                command: PaletteCommand::TapTempo,
-                category: tr("Transport"),
-                name: tr("Tap tempo"),
-                aliases: "Tap tempo bpm beat tap",
-                enabled: self.can_tap_tempo(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::RetryTake,
-                category: tr("Transport"),
-                name: tr("Discard and retry take"),
-                aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
-                enabled: self.recording.can_retry_take(),
-                disabled_reason: None,
-                shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ToggleAutomationMode,
-                name: tr("Toggle automation mode"),
-                category: tr("View"),
-                aliases: "Toggle automation mode envelopes lanes",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ToggleClipTrackMode,
-                name: tr("Toggle clip editor track mode"),
-                category: tr("Piano roll"),
-                aliases: "Track mode whole track all clips every clip piano roll",
-                enabled: arrangement,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::EditSelectedClips,
-                name: tr("Edit selected clips together"),
-                category: tr("Piano roll"),
-                aliases: "Multi clip editing arrangement selected MIDI clips",
-                enabled: arrangement
-                    && midi_selection
-                    && !workspace
-                        .arrangement
-                        .additional_midi_selections(&workspace.session, &workspace.song)
-                        .is_empty(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::FadeAtSplits,
-                category: tr("Arrangement"),
-                name: tr("Fade at splits"),
-                aliases: "fade crossfade declick",
-                enabled: arrangement
-                    && can_edit
-                    && !workspace
-                        .arrangement
-                        .fade_selected_splits(&workspace.session, &workspace.song)
-                        .is_empty(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ImportCustomDevice,
-                category: tr("Devices"),
-                name: tr("Import custom device…"),
-                aliases: "Import custom DSP notadevice patch saved device library",
-                enabled: can_insert && self.browser.saved_devices.available(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ShowScripts,
-                category: tr("View"),
-                name: tr("Show scripts"),
-                aliases: "Show scripts scripting panel dock",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-        ];
         let envelope = self.envelope_context().filter(|context| {
             self.palette
                 .as_ref()
                 .and_then(|palette| palette.envelope_target)
                 == Some(context.target)
         });
-        let standard_item = |(command, name, category, aliases, shortcut): StandardItem| {
-            let disabled_reason = command
-                .action(self, workspace, self.palette_host)
+        let standard_item = |(command, name, category, _, aliases): commands::Item| {
+            let disabled_reason = self
+                .command_action(command, ctx, self.palette_host)
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -1014,31 +858,13 @@ impl Desktop {
                 aliases,
                 enabled: disabled_reason.is_none(),
                 disabled_reason,
-                shortcut: shortcut.map_or_else(String::new, |shortcut| {
-                    self.settings.current.label(ctx, shortcut)
-                }),
+                shortcut: self.settings.current.label(ctx, command),
             }
         };
-        let standard_commands = StandardCommand::ALL.map(standard_item);
-        let session_commands = SessionStep::ALL.map(|(step, shortcut, name, aliases)| {
-            standard_item((
-                StandardCommand::MoveSession(step),
-                name,
-                "Session",
-                aliases,
-                Some(shortcut),
-            ))
+        let standard_commands = commands::CATALOG.iter().copied().map(standard_item);
+        let session_commands = SessionStep::ALL.map(|(_, shortcut, name, aliases)| {
+            standard_item((shortcut, name, "Session", "", aliases))
         });
-        let arrangement_commands =
-            crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
-                standard_item((
-                    StandardCommand::Arrangement(command),
-                    name,
-                    category,
-                    "arrangement",
-                    None,
-                ))
-            });
         let envelope_commands =
             EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
                 command: PaletteCommand::Envelope(command),
@@ -1064,10 +890,7 @@ impl Desktop {
             plugins,
             user_presets,
             tools,
-            commands: commands
-                .into_iter()
-                .chain(standard_commands)
-                .chain(arrangement_commands)
+            commands: standard_commands
                 .chain(session_commands)
                 .chain(envelope_commands)
                 .filter(|item| {
@@ -1077,7 +900,7 @@ impl Desktop {
                             ResultItem::Command {
                                 command: PaletteCommand::Standard(command),
                                 ..
-                            } if command.opens_settings()
+                            } if command.settings_page().is_some()
                         )
                 })
                 .collect(),
@@ -1359,11 +1182,11 @@ impl Palette {
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
         settings_only: bool,
-        suggest_effects: bool,
+        suggestions: Suggestions,
     ) -> Self {
         Self {
             settings_only,
-            suggest_effects,
+            suggestions,
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             envelope_target,
@@ -1483,6 +1306,7 @@ impl Palette {
                 workspace
                     .into_iter()
                     .flat_map(|_| Editor::palette_transforms())
+                    .filter(|(name, _)| *name != "Randomize")
                     .map(|(name, description)| ResultItem::Transform {
                         name,
                         description,
@@ -1542,7 +1366,9 @@ impl Palette {
             .iter()
             .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
             .count();
-        hits.truncate(60);
+        if prefix != Some('>') {
+            hits.truncate(60);
+        }
         let results = hits.iter().map(|hit| &hit.4);
 
         if hits.is_empty() {
@@ -1654,7 +1480,7 @@ impl Palette {
             };
             ui.label(text);
         }
-        theme::palette::results(ui).show(ui, |ui| {
+        theme::palette::results(ui, self.settings_only).show(ui, |ui| {
             for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
                 if recent_count > 0 && index == 0 {
                     ui.strong("Recent");
@@ -1742,30 +1568,15 @@ impl Palette {
                 project.session.stamp(),
                 ui.ctx().viewport_id(),
             )),
-            ResultItem::Command { command, .. } => {
-                usage.record(UsageKey::Command(*command), true);
-                Some(match command {
-                    PaletteCommand::Standard(_) => unreachable!(),
-                    PaletteCommand::Envelope(command) => {
-                        Action::AudioEnvelopeCommand(self.envelope_target?, *command)
-                    }
-                    PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
-                    PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
-                    PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
-                    PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
-                    PaletteCommand::ShowScripts => Action::OpenScripts,
-                    PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
-                    PaletteCommand::FadeAtSplits => {
-                        let workspace = workspace?;
-                        let commands = workspace
-                            .arrangement
-                            .fade_selected_splits(&workspace.session, &workspace.song);
-                        Action::PanelCommands(workspace.session.stamp(), commands)
-                    }
-                    PaletteCommand::EditSelectedClips => Action::ShowSelectionDetail(
-                        crate::arrangement::SelectionDetail::OpenSelectedMidi,
-                    ),
-                })
+            ResultItem::Command {
+                command: PaletteCommand::Envelope(command),
+                ..
+            } => {
+                usage.record(UsageKey::Command(PaletteCommand::Envelope(*command)), true);
+                Some(Action::AudioEnvelopeCommand(
+                    self.envelope_target?,
+                    *command,
+                ))
             }
             ResultItem::Track { id, .. } => Some(Action::NavigatePaletteTrack(
                 self.generation,
@@ -1826,7 +1637,11 @@ enum FormOutcome {
 
 impl Form {
     fn new(tool: PaletteTool) -> Self {
-        let fields = tool.declaration.params.values().map(Field::new).collect();
+        let fields = tool
+            .declaration
+            .ordered_params()
+            .map(|(_, param)| Field::new(param))
+            .collect();
         Self {
             tool,
             fields,
@@ -1838,8 +1653,7 @@ impl Form {
         let values = self
             .tool
             .declaration
-            .params
-            .iter()
+            .ordered_params()
             .zip(&self.fields)
             .try_fold(
                 Map::new(),
@@ -1881,8 +1695,7 @@ impl Form {
                     for (index, ((name, parameter), field)) in self
                         .tool
                         .declaration
-                        .params
-                        .iter()
+                        .ordered_params()
                         .zip(&mut self.fields)
                         .enumerate()
                     {

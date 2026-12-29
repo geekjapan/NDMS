@@ -140,4 +140,25 @@ fn f2327_midi_run_context_menu_learns_midi_edges_and_keeps_tool_id_on_reopen() {
     assert_eq!(turn.len(), 1);
     assert_eq!(turn[0].id, id);
     assert_eq!(turn[0].value, Some(87.0 / 127.0));
+
+    let library_id = format!("library/{id}");
+    let pick = learn::Pick {
+        stamp: session.stamp(),
+        id: library_id.clone(),
+    };
+    learn::prepare(&ctx, Some(pick.clone()));
+    reopened.learn_target(LearnTarget::Tool(pick));
+    assert!(poll(&mut reopened, &session, &[[0x90, 65, 120]]).is_empty());
+    reopened.save(&mut storage);
+    let mut restored = Controller::load(Some(&storage));
+    restored.test = Some(TestPort::default());
+    poll(&mut restored, &session, &[]);
+    // Learning CC 74 replaced the project tool's original note for this port.
+    assert!(poll(&mut restored, &session, &[[0x90, 60, 120]]).is_empty());
+    let triggers = poll(&mut restored, &session, &[[0xB1, 74, 87], [0x90, 65, 120]]);
+    assert_eq!(triggers.len(), 2);
+    assert_eq!(triggers[0].id, id);
+    assert_eq!(triggers[0].value, Some(87.0 / 127.0));
+    assert_eq!(triggers[1].id, library_id);
+    assert_eq!(triggers[1].value, None);
 }

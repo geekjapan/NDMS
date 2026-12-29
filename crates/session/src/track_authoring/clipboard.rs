@@ -298,7 +298,7 @@ fn insert(
             }
         }
         if let Some((from, to)) = placement {
-            place_audio_track(&mut row, from, to);
+            place_audio_track(&mut row, from, to)?;
         }
         if let Err(error) =
             crate::assets::check_track_assets(&snapshot.document, &edit.document, &mut row)
@@ -393,52 +393,12 @@ fn flat_bpm(session: &ProjectSession) -> Option<f64> {
     (bpm.is_finite() && bpm > 0.0).then_some(bpm)
 }
 
-fn place_audio_track(track: &mut Value, from: f64, to: f64) {
-    let ratio = to / from;
-    if let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) {
-        for clip in clips {
-            if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
-                clip["startBeat"] = json!(time * to / 60.0);
-                continue;
-            }
-            let warped = clip["warpEnabled"]
-                .as_bool()
-                .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
-            if warped {
-                continue;
-            }
-            scale(clip, &["startBeat"], ratio);
-            for name in ["volumeEnvelope", "panEnvelope"] {
-                if let Some(points) = clip.get_mut(name).and_then(Value::as_array_mut) {
-                    for point in points {
-                        scale(point, &["beat"], ratio);
-                    }
-                }
-            }
-            for (name, fields) in [
-                ("adsr", &["attack", "decay", "release"][..]),
-                ("loop", &["begin", "end", "offset", "duration"][..]),
-                ("loopTiming", &["offset", "duration"][..]),
-            ] {
-                if let Some(node) = clip.get_mut(name) {
-                    scale(node, fields, ratio);
-                }
-            }
-        }
-    }
+fn place_audio_track(track: &mut Value, from: f64, to: f64) -> Result<(), SessionError> {
+    crate::curves::mapping::place_audio_clips(track, from, to)?;
     if let Some(takes) = track.get_mut("takes").and_then(Value::as_array_mut) {
         for take in takes {
-            scale(take, &["originBeat"], ratio);
+            crate::curves::mapping::scale_beats(take, &["originBeat"], to / from)?;
         }
     }
-}
-
-fn scale(row: &mut Value, fields: &[&str], ratio: f64) {
-    for field in fields {
-        if let Some(slot) = row.get_mut(field)
-            && let Some(number) = slot.as_f64()
-        {
-            *slot = json!(number * ratio);
-        }
-    }
+    Ok(())
 }

@@ -10,7 +10,7 @@ use ndms_racks::{
 };
 use serde_json::{Value, json};
 
-use crate::device;
+use crate::device::{self, Location};
 use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
 use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, TrackId, rack_transactions};
@@ -21,12 +21,10 @@ pub(crate) fn read(
     rack: DeviceId,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
-    let position = ids
-        .device_position(rack)
-        .ok_or(SessionError::UnknownDevice(rack))?;
+    let position = Location::resolve(ids, rack)?;
     read_bounded(
         document,
-        device::node(document.manifest(), position),
+        position.node(document.manifest()),
         position,
         budget,
     )
@@ -35,19 +33,19 @@ pub(crate) fn read(
 pub(super) fn read_at(
     document: &ProjectDocument,
     node: &Value,
-    position: DevicePosition,
+    position: impl Into<Location>,
 ) -> Result<RackState, SessionError> {
-    read_bounded(document, node, position, &mut Default::default())
+    read_bounded(document, node, position.into(), &mut Default::default())
 }
 
 fn read_bounded(
     document: &ProjectDocument,
     node: &Value,
-    position: DevicePosition,
+    position: Location,
     budget: &mut ndms_racks::RackReadBudget,
 ) -> Result<RackState, SessionError> {
     let kind = match (
-        position.kind,
+        position.kind(),
         node["kind"].as_i64(),
         node["builtinKind"].as_i64(),
     ) {
@@ -321,8 +319,7 @@ pub(super) fn apply_operation(
                 && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
                     child.params.get(index).copied()
                 })
-                && let LinkOwner::Track(track) = owner
-                && links::nested_sidechains(&manifest["tracks"][track])?
+                && links::nested_sidechains(device::bus_mut(manifest, owner))?
                     .iter()
                     .any(|route| {
                         route.host == host
@@ -343,11 +340,12 @@ pub(super) fn apply_operation(
     Ok(true)
 }
 
-pub(super) fn host(position: DevicePosition) -> Result<i32, SessionError> {
-    match position.kind {
-        DeviceKind::Audio => i32::try_from(position.index).ok(),
+pub(super) fn host(position: impl Into<Location>) -> Result<i32, SessionError> {
+    let position = position.into();
+    match position.kind() {
+        DeviceKind::Audio => i32::try_from(position.index()).ok(),
         DeviceKind::Instrument => Some(-1),
-        DeviceKind::Midi => i32::try_from(position.index)
+        DeviceKind::Midi => i32::try_from(position.index())
             .ok()
             .and_then(|index| (-1000_i32).checked_sub(index)),
     }
@@ -358,27 +356,28 @@ pub(super) fn host(position: DevicePosition) -> Result<i32, SessionError> {
 
 pub(super) fn stage(
     edit: &mut Candidate<'_>,
-    position: DevicePosition,
+    position: impl Into<Location>,
     state: &RackState,
 ) -> Result<(), SessionError> {
     let reference = edit.stage_tracked_state(&state.encode()?)?;
-    object(device::get_mut(edit, position)?, "rack")?.insert("state".into(), json!(reference));
+    object(position.into().get_mut(edit)?, "rack")?.insert("state".into(), json!(reference));
     Ok(())
 }
 
 pub(super) fn stage_with_hosted(
     edit: &mut Candidate<'_>,
-    position: DevicePosition,
+    position: impl Into<Location>,
     rack: DeviceId,
     state: &RackState,
     change: Option<(Option<usize>, &RackEdit)>,
 ) -> Result<(), SessionError> {
-    let previous = device::get(edit, position)["state"]
+    let position = position.into();
+    let previous = position.node(&edit.manifest)["state"]
         .as_str()
         .map(str::to_owned);
     stage(edit, position, state)?;
     if let Some((None, operation)) = change {
-        crate::rack_grouping::cards::remap(device::get_mut(edit, position)?, operation);
+        crate::rack_grouping::cards::remap(position.get_mut(edit)?, operation);
     }
     hosted::update(edit, rack, position, previous.as_deref(), state, change);
     Ok(())

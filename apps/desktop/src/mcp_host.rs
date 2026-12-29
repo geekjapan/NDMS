@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::io;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Context};
 use ndms_export::{ExportError, ExportFormat, ExportOptions, ExportReport};
@@ -26,9 +27,24 @@ pub(crate) mod controllers;
     )
 ))]
 mod device_reading_tests;
+#[cfg(test)]
+mod export_tests;
 mod factory_kit;
 pub(crate) mod history;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, target_pointer_width = "64")
+    )
+))]
+mod instrument_activity_tests;
+#[cfg(test)]
+mod master;
 mod midi;
+#[cfg(test)]
+mod midi_effects_tests;
 mod mixer;
 pub(crate) mod mosaic_import;
 #[cfg(unix)]
@@ -38,6 +54,7 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
+pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
@@ -92,12 +109,21 @@ pub(super) struct Grants {
     pending: Option<HostRequest>,
     writing: Option<HostRequest>,
     exports: u64,
+    export_parent: Option<(u64, PathBuf, ndms_scripts::LibraryDirectoryIdentity)>,
 }
 
 impl Grants {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_export_for_test(&mut self) {
         self.allow_export = true;
+    }
+
+    pub(crate) fn needs_midi_inventory(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.controllers.share {
+            return true;
+        }
+        self.midi.sharing
     }
 
     pub(super) fn show(
@@ -108,7 +134,7 @@ impl Grants {
         playback: &Playback,
         preferences: &crate::settings::Preferences,
     ) {
-        self.midi.show(ui, server);
+        self.midi.show(ui, server, preferences);
         if server.has_toolset("mixer") {
             self.mixer.show(ui, recording, playback, preferences);
         }
@@ -125,7 +151,8 @@ impl Grants {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
-            self.controllers.show(ui, server.has_toolset("scripting"));
+            self.controllers
+                .show(ui, server.has_toolset("scripting"), preferences);
         }
         if server.has_toolset("instruments") {
             self.factory_kits.controls(ui);
@@ -162,7 +189,10 @@ impl Grants {
         }
         if server.has_toolset("session") {
             ui.checkbox(&mut self.session, "Share Session playback positions");
-            ui.checkbox(&mut self.launch, "Allow Session commands during playback");
+            ui.checkbox(
+                &mut self.launch,
+                "Allow Session playback commands, including starting the clock",
+            );
         }
         if server.has_toolset("core") || server.has_toolset("session") {
             ui.checkbox(
@@ -205,15 +235,15 @@ impl Grants {
         if server.has_toolset("settings") {
             ui.checkbox(
                 &mut self.diagnostics,
-                "Share output rate, dropouts and DSP load",
+                "Share output rate, dropouts, DSP load, and MIDI effect and instrument activity",
             );
-            ui.small("Approved local scripts can also read these diagnostics.");
+            ui.small("Approved local scripts can also read output rate, dropouts and DSP load.");
             self.appearance.controls(ui, server);
             self.preview.controls(ui, server);
         }
         if server.has_toolset("export") {
             ui.checkbox(&mut self.allow_export, "Review export requests");
-            ui.small("You choose the destination for each approved export.");
+            ui.small("Choose each destination. The picker starts in the last approved export folder for this project.");
         }
     }
 
@@ -262,6 +292,7 @@ impl Grants {
         playback: &Playback,
         recording: &crate::record::RecordingState,
         session: &ProjectSession,
+        history_enabled: bool,
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
             playback.session_view(session).map(|mut view| {
@@ -277,6 +308,19 @@ impl Grants {
             None
         })?;
         let stamp = session.stamp();
+        if self.diagnostics
+            && let Some(meters) = playback.device_meters(session)
+        {
+            if playback.transport_applied() {
+                let meters = meters.clone();
+                server.set_instrument_reader(stamp, playback.playing, move |session, track| {
+                    meters.instrument_scope(session, track).cloned()
+                });
+            }
+            server.set_midi_effect_reader(stamp, move |session, track, slot| {
+                meters.midi_effect(session, track, slot).cloned()
+            });
+        }
         server
             .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());
         if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {
@@ -288,11 +332,29 @@ impl Grants {
         playback.sync_mcp_effects(server, session, &mut self.effect_meters);
         self.sync_automation_tools(server, playback, Some(session));
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
+        if !self.allow_export
+            || self
+                .export_parent
+                .as_ref()
+                .is_some_and(|(generation, ..)| *generation != stamp.generation)
+        {
+            self.export_parent = None;
+        }
         server.set_export_requests_enabled(self.allow_export);
         server.set_recorder_requests_enabled(self.allow_recorder);
         server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
-        self.history.sync(server, session)
+        self.history.sync(server, session, history_enabled)
+    }
+
+    pub(super) fn export_parent(&self, request: &HostRequest) -> Option<&Path> {
+        let (generation, path, identity) = self.export_parent.as_ref()?;
+        (*generation == request.expected_stamp().generation
+            && ndms_scripts::LibraryDirectory::open(path, false)
+                .ok()?
+                .identity()
+                == *identity)
+            .then_some(path)
     }
 
     pub(super) fn finish_export(
@@ -303,6 +365,20 @@ impl Grants {
         let Some(request) = self.writing.take() else {
             return;
         };
+        if let (HostAction::Export(spec), Ok(report)) = (request.action(), result)
+            && !request.is_cancelled()
+            && request.expected_stamp() == session.stamp()
+            && let Some(file) = report.files.first()
+        {
+            let parent = match spec.kind {
+                ExportKind::Master => file.parent(),
+                ExportKind::Stems => file.parent().and_then(Path::parent),
+            };
+            self.export_parent = parent.and_then(|path| {
+                let dir = ndms_scripts::LibraryDirectory::open(path, false).ok()?;
+                Some((session.stamp().generation, path.to_owned(), dir.identity()))
+            });
+        }
         let outcome = match (request.action(), result) {
             (HostAction::Export(spec), Ok(_)) if spec.kind == ExportKind::Master => {
                 self.exports += 1;
@@ -320,7 +396,7 @@ impl Grants {
     }
 }
 
-fn export_draft(spec: &ExportRequest) -> ExportDraft {
+fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
     let format = match (spec.format, spec.depth) {
         (RequestedFormat::Wav, ExportDepth::Float32) => ExportFormat::WavF32,
         (RequestedFormat::Wav, ExportDepth::Pcm16) => ExportFormat::Wav16,
@@ -332,6 +408,11 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
     ExportDraft {
         options: ExportOptions {
             format,
+            sample_rate: match rate {
+                Some(0) | None => 48_000,
+                Some(hz) if format == ExportFormat::Mp3 && !matches!(hz, 44_100 | 48_000) => 48_000,
+                Some(hz) => hz,
+            },
             mp3_bitrate_kbps: spec.bitrate_kbps,
             ..Default::default()
         },
@@ -340,7 +421,7 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
             ExportKind::Master => ExportMode::Mix,
             ExportKind::Stems => ExportMode::Stems,
         },
-        stems_folder: "NDMS stems".into(),
+        stems_folder: spec.suggested_name.clone(),
     }
 }
 
@@ -354,8 +435,10 @@ impl Desktop {
             self.mcp.scripts = Default::default();
         }
         self.device_editor.revoke_mcp_device_draft();
+        self.device_editor.cancel_mcp_parameters();
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
+        self.browser.clear_mcp_sample_folders();
         self.analysis.clear_mcp();
         self.mosaic_import.revoke();
         self.downloads.clear_mcp();
@@ -382,23 +465,26 @@ impl Desktop {
             return;
         };
         let Some(workspace) = &self.workspace else {
+            self.mcp.host.midi = midi::Grants::default();
+            self.playback.allow_external_midi(None);
             server.set_midi_route_view(None);
             return;
         };
-        let session = &workspace.session;
-        let permission = self.mcp.host.midi.output_permission(
-            session.stamp().generation,
+        self.mcp.host.midi.sync(
+            workspace.session.stamp().generation,
+            &self.settings.current,
             server.has_toolset("arrangement"),
             self.playback.playing || self.playback.preparing,
             self.playback.external_midi_failed(),
         );
-        self.playback.allow_external_midi(permission);
+        self.playback
+            .allow_external_midi(self.mcp.host.midi.playback_ports());
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
-        let midi_view = self.mcp.host.midi.view(
-            session.stamp().generation,
-            &self.settings.selected_midi_sources(),
-            idle,
-        );
+        let midi_view = self
+            .mcp
+            .host
+            .midi
+            .view(&self.settings.selected_midi_sources(), idle);
         server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));
     }
 
@@ -484,6 +570,9 @@ impl Desktop {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.sync_mcp_controllers();
+        if !self.mcp.host.launch {
+            self.playback.withdraw_session_requests();
+        }
         if !self.mcp.host.device_actions {
             self.playback.withdraw_mcp_device_action();
         }
@@ -499,15 +588,20 @@ impl Desktop {
             return Ok(());
         };
         let session = &workspace.session;
+        self.browser.sync_mcp_sample_folders(server)?;
         self.analysis.sync_mcp(server)?;
         self.analysis
             .sync_analysis_requests(server, session.stamp());
         self.analysis.sync_sample_loads(server, session.stamp())?;
         self.mosaic_import.sync(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
-        self.mcp
-            .host
-            .sync(server, &self.playback, &self.recording, session)?;
+        self.mcp.host.sync(
+            server,
+            &self.playback,
+            &self.recording,
+            session,
+            self.settings.current.record_version_history,
+        )?;
         self.mcp.host.appearance.sync(server, &mut self.settings);
         self.mcp.host.preview.sync(
             server,
@@ -542,10 +636,13 @@ impl Desktop {
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
         }
-        self.mcp
-            .host
-            .plugins
-            .sync(server, &self.device_editor, session.stamp());
+        self.mcp.host.plugins.sync(
+            server,
+            &self.device_editor,
+            session,
+            &self.playback,
+            &self.settings.current.plugin_visibility,
+        );
         if let Some(request) = &self.mcp.host.writing
             && (request.is_cancelled() || request.expected_stamp() != session.stamp())
             && let Some(job) = &self.export
@@ -572,20 +669,36 @@ impl Desktop {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
             }
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
-            HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::Session(action) => {
+                let action = *action;
+                if recorder::allows_playback(&self.recording, &workspace.session, action) {
+                    if self.playback.submit_session(&workspace.session, request)
+                        && !self.recording.busy()
+                        && self.recording.holds_transport()
+                    {
+                        // A take may already be saved but still waiting to launch.
+                        self.stop_session_landing(action);
+                    }
+                } else if self.mcp.host.allow_recorder
+                    && self.recording.slot_indicator().is_some()
+                    && recorder::recording_stop(action).is_some()
+                {
+                    self.submit_recording_review(request, stamp);
+                } else {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                }
+            }
             HostAction::DeviceAction(_) if self.mcp.host.device_actions => self
                 .playback
                 .submit_device_action(&workspace.session, request),
             HostAction::DeviceAction(_) => request.finish(Err(HostRequestError::Denied), stamp),
-            HostAction::Recorder(_) => {
-                self.mcp
-                    .host
-                    .recorder
-                    .submit(request, stamp, self.recording.active_take_journal())
-            }
+            HostAction::Recorder(_) => self.submit_recording_review(request, stamp),
             HostAction::Appearance(_) | HostAction::Theme(_) => {
                 let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
-                self.mcp.host.appearance.submit(request, stamp, scene)
+                self.mcp
+                    .host
+                    .appearance
+                    .submit(request, stamp, scene, &self.settings)
             }
             HostAction::Analysis(_) => self
                 .analysis
@@ -639,6 +752,14 @@ impl Desktop {
                 }
                 request.finish(Err(HostRequestError::Denied), stamp);
             }
+            HostAction::PluginParameters(_) => {
+                if self.mcp_plugin_busy(stamp) {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                } else {
+                    self.device_editor
+                        .start_mcp_parameters(request, &workspace.session);
+                }
+            }
             HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
@@ -647,7 +768,41 @@ impl Desktop {
         }
     }
 
+    fn mcp_plugin_busy(&self, stamp: ndms_session::Stamp) -> bool {
+        self.recording.busy()
+            || self.modal.is_some()
+            || self.after_export.is_some()
+            || self.export.is_some()
+            || self.freeze.is_some()
+            || self.pending_project_save.is_some()
+            || self.parameter_recording.pending(stamp)
+            || self.tempo_recording.transport_drag_pending()
+            || self.playback.playing && self.tempo_recording.write_armed()
+    }
+
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
+        if self.device_editor.pending_mcp_parameters()
+            && let Some(workspace) = self.workspace.as_ref()
+        {
+            // Sharing and processing consent can change in the UI after this frame's MCP tick.
+            let busy = self.mcp_plugin_busy(workspace.session.stamp());
+            if let Some(server) = &mut self.mcp.server {
+                self.mcp.host.plugins.sync(
+                    server,
+                    &self.device_editor,
+                    &workspace.session,
+                    &self.playback,
+                    &self.settings.current.plugin_visibility,
+                );
+            }
+            if let Some(workspace) = &mut self.workspace
+                && self
+                    .device_editor
+                    .poll_mcp_parameters(&mut workspace.session, busy || self.mcp.server.is_none())
+            {
+                self.revision_changed(ctx);
+            }
+        }
         #[cfg(unix)]
         if self.scripts.take_generated_multisample() {
             self.mcp.host.mosaic.refresh_generated(ctx);
@@ -655,6 +810,7 @@ impl Desktop {
         if self.pending_project_save.is_some() || self.review_mcp_history(ctx) {
             return;
         }
+        let take = self.mcp.host.recorder.current_take(self);
         let Some(workspace) = self
             .workspace
             .as_mut()
@@ -693,14 +849,14 @@ impl Desktop {
                 return;
             }
         }
-        let (shown, approved) = self.mcp.host.recorder.show(
-            ctx,
-            &workspace.session,
-            self.recording.active_take_journal(),
-        );
+        let (shown, approved) = self.mcp.host.recorder.show(ctx, &workspace.session, take);
         if shown {
             if let Some(request) = approved {
-                if matches!(
+                if let HostAction::Session(action) = *request.action() {
+                    if self.playback.submit_session(&workspace.session, request) {
+                        self.stop_session_landing(action);
+                    }
+                } else if matches!(
                     request.action(),
                     HostAction::Recorder(ndms_mcp::RecorderAction::CaptureScene { .. })
                 ) {
@@ -791,12 +947,18 @@ impl Desktop {
         let HostAction::Export(spec) = request.action() else {
             return;
         };
-        let draft = export_draft(spec);
+        let draft = export_draft(spec, self.playback.active_render_sample_rate());
         let modal = egui::Modal::new("mcp-export-approval".into()).show(ctx, |ui| {
             ui.set_width(390.0);
             ui.heading("Review local MCP export");
             ui.label(format!("Project · {}", workspace.title()));
-            ui.label(format!("Requested name · {}", spec.suggested_name));
+            if draft.mode == ExportMode::Mix {
+                ui.label(format!(
+                    "Suggested file · {}.{}",
+                    spec.mix_title(),
+                    draft.options.format.extension()
+                ));
+            }
             ui.label(format!(
                 "{:?} · {:?} · {} Hz",
                 draft.mode, draft.options.format, draft.options.sample_rate

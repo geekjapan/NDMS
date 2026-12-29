@@ -30,6 +30,26 @@ impl Route {
         }
     }
 
+    fn caption(self, tracks: &[Value], internal: &str, info: Option<&Parts>) -> String {
+        match self.source {
+            None => internal.to_owned(),
+            Some(index) => match tracks.get(index) {
+                None => "Missing source".into(),
+                Some(track) => {
+                    let name = track_name(track, index);
+                    if self.part == -1 {
+                        name
+                    } else {
+                        let part = usize::try_from(self.part)
+                            .ok()
+                            .and_then(|part| info?.names.get(part));
+                        format!("{name} · {}", part.map_or("Missing part", String::as_str))
+                    }
+                }
+            },
+        }
+    }
+
     pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
         Self {
             instrument_only: kind == 10,
@@ -59,9 +79,10 @@ pub(crate) fn effect(
     label: (Id, &str),
 ) -> Option<Command> {
     let kind = super::builtin_kind(DeviceKind::Audio, row)?;
-    let parts = DeviceKind::builtin_sidechain_part(kind, |index| {
-        row["params"][index].as_f64().map(|value| value as f32)
-    });
+    let parts = kind == -1
+        || DeviceKind::builtin_sidechain_part(kind, |index| {
+            row["params"][index].as_f64().map(|value| value as f32)
+        });
     let change = picker(ui, session, track, Route::track(row), label, parts, parts)?;
     Some(if change.part.is_none() && change.pre.is_none() {
         Command::SetDeviceSidechain {
@@ -80,6 +101,70 @@ pub(crate) fn effect(
     })
 }
 
+pub(super) fn hosted(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    card: super::Card<'_>,
+    supported: bool,
+    full: bool,
+    commands: &mut Vec<Command>,
+) {
+    let row = card.value;
+    let current = Route::track(row);
+    if !full || !supported {
+        if supported || current.source.is_some() {
+            let parts = (current.part >= 0).then(|| part_catalog(ui, session));
+            let caption = current.caption(
+                array(&session.document().manifest()["tracks"]),
+                "Off",
+                parts.as_ref().and_then(|parts| parts.get(&current.source?)),
+            );
+            let label = if supported {
+                "Sidechain"
+            } else {
+                "Saved sidechain (unavailable)"
+            };
+            ui.label(crate::theme::secondary(format!("{label} · {caption}")));
+            if !supported && ui.small_button("Disconnect sidechain").clicked() {
+                commands.push(Command::SetDeviceSidechain {
+                    device: card.id,
+                    source: None,
+                });
+            }
+        }
+        return;
+    }
+    let label = ui.label("Sidechain");
+    ui.horizontal_wrapped(|ui| {
+        commands.extend(effect(
+            ui,
+            session,
+            track,
+            card.id,
+            card.slot,
+            row,
+            (label.id, "Off"),
+        ));
+    });
+    ui.horizontal_wrapped(|ui| {
+        use crate::mixer::number;
+        let gain = row["sidechainGain"].as_f64().unwrap_or(0.);
+        let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
+        ui.label("Key dB");
+        let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
+        ui.label("Mix %");
+        let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
+        if next_gain.is_some() || next_mix.is_some() {
+            commands.push(Command::SetHostedSidechainLevels {
+                device: card.id,
+                gain_db: next_gain.unwrap_or(gain),
+                mix: next_mix.map_or(mix, |value| value / 100.),
+            });
+        }
+    });
+}
+
 pub(super) fn picker(
     ui: &mut Ui,
     session: &ProjectSession,
@@ -94,28 +179,12 @@ pub(super) fn picker(
     let combo = ComboBox::from_id_salt(("sidechain-source", stamp.generation, stamp.revision));
     let catalog = (parts && current.part >= 0).then(|| part_catalog(ui, session));
     let part_info = |index| catalog.as_ref().and_then(|parts| parts.get(&index));
-    let caption = match current.source {
-        None => internal.to_owned(),
-        Some(index) => match tracks.get(index) {
-            None => "Missing source".into(),
-            Some(track) => {
-                let name = track_name(track, index);
-                if current.part == -1 {
-                    name
-                } else {
-                    let part = usize::try_from(current.part)
-                        .ok()
-                        .and_then(|part| part_info(index)?.names.get(part));
-                    format!("{name} · {}", part.map_or("Missing part", String::as_str))
-                }
-            }
-        },
-    };
+    let caption = current.caption(tracks, internal, current.source.and_then(part_info));
 
     let mut change = None;
     combo
         .selected_text(caption)
-        .width(ui.available_width().min(185.0))
+        .width(ui.available_size_before_wrap().x.clamp(80.0, 185.0))
         .truncate()
         .height(220.0)
         .show_ui(ui, |ui| {

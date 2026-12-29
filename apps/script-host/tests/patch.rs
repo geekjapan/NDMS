@@ -573,3 +573,64 @@ fn a_reviewed_patch_uses_transcription_fields_to_request_a_new_export() {
     let (_, log) = next.unwrap().finish(json!(5)).unwrap();
     assert_eq!(log, ["5"]);
 }
+
+#[test]
+fn f2344_builtin_wires_reject_text_as_a_list_even_in_imported_json() {
+    let mut data = json!({
+        "format":"nota.patch","kind":"tool","formatVersion":1,
+        "blocks":[{"id":"start","type":"event.run"},{"id":"text","type":"value.text"},{"id":"len","type":"list.length"}],
+        "wires":[{"from":"text.out","to":"len.list"}],
+    });
+    let error = ndms_scripts::preview_tool_patch(&data.to_string()).unwrap_err();
+    assert!(error.to_string().contains("needs a list"));
+    data["blocks"][1]["type"] = json!("list.make");
+    ndms_scripts::preview_tool_patch(&data.to_string()).unwrap();
+}
+
+#[test]
+fn f2344_reported_javascript_line_maps_to_the_emitting_box_without_editing_source() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let patch=json!({
+        "format":"nota.patch","kind":"tool","formatVersion":1,
+        "meta":{"name":"Mapped"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"loop","type":"logic.repeat","params":{"times":1}},
+            {"id":"trace","type":"logic.print","params":{"value":"printed"}},
+            {"id":"bad-id","type":"op.set_tempo","params":{"bpm":"invalid"}},
+            {"id":"beat","type":"event.beat"}
+        ],
+        "wires":[{"from":"start.fired","to":"loop.run"},{"from":"loop.each","to":"trace.run"},{"from":"trace.done","to":"bad-id.run"}],
+        "layout":{"bad-id":[101,42]}
+    }).to_string();
+    let before = put_patch(&mut session, patch.clone());
+    let script = before.javascript().unwrap();
+    let line = script
+        .lines()
+        .position(|s| s.contains("nota.set_tempo"))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        ndms_scripts::tool_patch_block_at(&patch, &[], line).as_deref(),
+        Some("bad-id")
+    );
+    assert_eq!(
+        ndms_scripts::tool_patch_block_at(&patch, &[], line - 1).as_deref(),
+        Some("trace")
+    );
+    assert_eq!(
+        ndms_scripts::tool_patch_block_at(&patch, &[], usize::MAX),
+        None
+    );
+    host.approve(before.fingerprint());
+    let run = host.prepare_bundle(&session, &before, json!({})).unwrap();
+    let error = match host.execute_with_source_diagnostics(run, &Cancellation::default()) {
+        Err(ScriptError::Source(error)) => error,
+        Err(error) => panic!("missing generated source line: {error:?}"),
+        Ok(_) => panic!("invalid action accepted"),
+    };
+    assert_eq!(error.line.get() as usize, line);
+    assert_eq!(error.log, ["printed"]);
+    assert_eq!(review_session_script(&session, 0).unwrap().source(), patch);
+}

@@ -687,6 +687,8 @@ impl Voice {
             self.drive = Drive::default();
             self.feedback = 0.0;
         }
+        self.pending = None;
+        self.fade = 0;
         self.part = note.part;
         self.active = true;
         self.gate = true;

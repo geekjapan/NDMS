@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "grain/automation.rs"]
+mod automation;
+
 #[path = "mosaic/fixtures.rs"]
 mod fixtures;
 

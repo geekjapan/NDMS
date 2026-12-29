@@ -20,11 +20,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use thiserror::Error;
 
-pub use format::{Curve, Kind, Parameter, SourceLocation};
+pub use format::{Curve, Kind, MAX_PARAMETERS, Parameter, SourceLocation};
 pub use instance::{Instance, ProcessContext};
 pub use state::SavedState;
 
 pub type Frame = [f32; 2];
+
+/// Nota stores instrument lanes by exact name, or by slot when the name was unavailable.
+pub fn instrument_parameter_slot(parameters: &[Parameter], id: &str) -> Option<usize> {
+    let parameter = parameters.iter().find(|p| p.name == id).or_else(|| {
+        let slot = id.strip_prefix("slot")?.parse::<u8>().ok()?;
+        parameters.iter().find(|p| p.slot == slot)
+    })?;
+    Some(usize::from(parameter.slot))
+}
 
 /// Maximum duration of a host-verified instrument sample.
 pub const MAX_SAMPLE_SECONDS: usize = 600;

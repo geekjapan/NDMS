@@ -122,7 +122,9 @@ impl Insert {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
+            Self::Hosted(hosted) => {
+                hosted.process_with_sidechain(frames, context.start_frame, &[], context.sidechain)
+            }
         }
     }
 
@@ -519,6 +521,10 @@ impl Effects {
         effect.level_measurement()
     }
 
+    pub(crate) fn utility_gain_match(&self, id: EffectId) -> Option<ndms_effects::UtilityGain> {
+        self.leaf_effect(id)?.utility_gain_match()
+    }
+
     pub(crate) fn run_builtin_action(
         &mut self,
         id: EffectId,
@@ -709,6 +715,21 @@ impl Effects {
             active_parameter_previews,
             midi_keys,
         })
+    }
+
+    pub(crate) fn cv_output(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        match (self.insert(id)?, child) {
+            (Insert::Leaf(effect), None) => effect.cv_output(parameter),
+            (Insert::Rack(rack), Some((chain, slot))) => {
+                rack.chain_cv_output(chain, slot, parameter)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn supports_cv(
@@ -1207,7 +1228,8 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
-            hosted.process(frames, start, &[]);
+            let key = effect_sidechain(tracks, key, 0, frames.len());
+            hosted.process_with_sidechain(frames, start, &[], key);
             return false;
         }
         let mut offset = 0;
@@ -1293,7 +1315,11 @@ impl Effects {
                 .iter()
                 .filter_map(|route| Some((route, route.insert_child(slot)?)))
             {
-                match (route.value.get(), child, &mut *effect) {
+                let NodeId::Track(track) = id.node else {
+                    continue;
+                };
+                let value = route.insert_value(&tracks[track], frame, &mut span);
+                match (value, child, &mut *effect) {
                     (Some(value), None, effect) => {
                         effect.set_parameter(route.parameter, value);
                     }
@@ -1327,6 +1353,7 @@ impl Effects {
             offset = end;
         }
         matches!(effect, Insert::Custom(custom) if custom.faulted())
+            || matches!(effect, Insert::Rack(rack) if rack.custom_faulted())
     }
 }
 
@@ -1553,6 +1580,7 @@ fn prepare_insert(
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
+                && !leaf.is_hosted_effect()
                 && ndms_effects::builtin_accepts_sidechain(leaf.kind as u32) != Some(true)
             {
                 return Err(unsupported(location, "rack child audio sidechain"));
@@ -1581,22 +1609,14 @@ fn prepare_insert(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        let hosts = {
-            let rack = _hosted.take_rack(id);
-            if !rack.instruments.is_empty() {
-                return Err(invalid(
-                    location,
-                    "hosted instrument in an audio effect rack",
-                ));
-            }
-            rack.effects
-        };
+        let mut hosts = _hosted.take_rack(id);
         #[cfg(not(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         )))]
-        let hosts = ndms_racks::HostedEffects::new();
-        let rack = AudioRack::prepare_with_hosted(&state, spec, hosts)
+        let mut hosts = ndms_racks::RackHosts::default();
+        custom.prepare_rack(id, &state, &mut hosts, sample_rate, location)?;
+        let rack = AudioRack::prepare_with_bindings(&state, spec, hosts)
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
@@ -1712,6 +1732,8 @@ fn validate_automation(
             (Insert::Rack(rack), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, index)
             }
+            // A script edit can retire a slot. Its saved lane stays dormant.
+            (Insert::Custom(_), None) => (index as usize) < ndms_custom::MAX_PARAMETERS,
             (_, None) => effect.supports_parameter(index),
             _ => false,
         };

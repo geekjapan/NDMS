@@ -5,6 +5,7 @@ use ndms_scripts::ImportedTool;
 use ndms_session::{ScriptAsset, ScriptAssetKind};
 
 use super::*;
+use crate::custom_devices::export::Destination;
 
 const PROJECT: &str = "// project source\r\n";
 const SAVED: &str = "// library source\r\n";
@@ -91,6 +92,10 @@ impl View {
     }
 
     fn click(&mut self, session: &mut ProjectSession, label: &str) {
+        self.try_click(session, label).unwrap();
+    }
+
+    fn try_click(&mut self, session: &mut ProjectSession, label: &str) -> Result<(), String> {
         let (target, node) = self
             .frame(session, None)
             .into_iter()
@@ -102,7 +107,10 @@ impl View {
             "{label:?} is out of bounds: {rect:?}"
         );
         self.frame(session, Some(target));
-        assert!(!matches!(self.panel.feedback, Some(Err(_))));
+        match &self.panel.feedback {
+            Some(Err(message)) => Err(message.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn send(&mut self, session: &mut ProjectSession, intent: Intent) -> Result<(), String> {
@@ -429,14 +437,14 @@ fn saved_user_tool_blocks_can_be_reviewed_but_never_lowered() {
 }
 
 #[test]
-fn export_preserves_nota_v1_bytes_and_rejects_occupied_or_invalid_destinations() {
+fn export_preserves_nota_v1_bytes_and_rejects_unconfirmed_or_invalid_destinations() {
     let (root, _, mut session) = fixture(PROJECT.as_bytes());
     let root = root.path().canonicalize().unwrap();
     let mut view = View::new(&root);
     let output = root.join("Synthetic.notatool");
     let before = session.stamp();
     view.send(&mut session, Intent::Edit(0)).unwrap();
-    view.send(&mut session, Intent::ExportTool(output.clone()))
+    view.send(&mut session, Intent::ExportTool(Destination::new(&output)))
         .unwrap();
     let bytes = fs::read(&output).unwrap();
     let tool = ImportedTool::open(&output).unwrap();
@@ -446,13 +454,16 @@ fn export_preserves_nota_v1_bytes_and_rejects_occupied_or_invalid_destinations()
     assert_eq!(tool.version(), 1);
 
     assert!(
-        view.send(&mut session, Intent::ExportTool(output.clone()))
+        view.send(&mut session, Intent::ExportTool(Destination::new(&output)))
             .unwrap_err()
             .contains("already exists")
     );
     assert!(
-        view.send(&mut session, Intent::ExportTool(root.join("invalid.txt")))
-            .is_err()
+        view.send(
+            &mut session,
+            Intent::ExportTool(Destination::new(root.join("invalid.txt")))
+        )
+        .is_err()
     );
     assert_eq!(session.stamp(), before);
     assert_eq!(fs::read(output).unwrap(), bytes);
@@ -468,7 +479,7 @@ fn export_preserves_nota_v1_bytes_and_rejects_occupied_or_invalid_destinations()
         description: None,
     };
     let output = root.join("bad.notatool");
-    assert!(library::export(&output, &invalid).is_err());
+    assert!(library::export(&Destination::new(&output), &invalid).is_err());
     assert!(!output.exists());
 }
 
@@ -1028,4 +1039,102 @@ fn f2352_grouped_review_rejects_source_changes_and_io_without_partial_grants() {
         view.send(&mut session, Intent::Review(0)).unwrap();
         assert!(view.panel.review.as_ref().unwrap().approval.is_none());
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod remembered;
+#[test]
+fn f2402_tool_overwrite_requires_confirmation_and_reopens_without_approval() {
+    let (root, _, mut session) = fixture(PROJECT.as_bytes());
+    let root = root.path().canonicalize().unwrap();
+    let output = root.join("共有 tool.notatool");
+    fs::write(&output, b"previous").unwrap();
+    let mut view = View::new(&root);
+    let stamp = session.stamp();
+    view.click(&mut session, "Edit");
+    for choice in ["Cancel export", "Replace"] {
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
+        view.click(&mut session, "Export .notatool…");
+        assert_eq!(fs::read(&output).unwrap(), b"previous");
+        view.click(&mut session, choice);
+        assert_eq!(session.stamp(), stamp);
+    }
+    let exported = ImportedTool::open(&output).unwrap();
+    assert_eq!(exported.source(), PROJECT);
+    assert_eq!(exported.name(), "Synthetic");
+    assert_eq!(exported.version(), 1);
+    assert_eq!(exported.id(), entries(session.document())[0]["id"]);
+
+    let mut recipient = ProjectSession::new(ndms_project::ProjectDocument::new());
+    let destination = root.join("Receiver");
+    let mut imported = View::new(&destination);
+    imported
+        .send(&mut recipient, Intent::Import(output))
+        .unwrap();
+    let mut reopened = View::new(&destination);
+    let (entry, tool) = reopened.panel.library.find(exported.id()).unwrap().unwrap();
+    assert_eq!(tool.source(), PROJECT);
+    assert_eq!(tool.name(), exported.name());
+    assert_eq!(tool.version(), exported.version());
+    assert_eq!(tool.author(), exported.author());
+    assert_eq!(tool.description(), exported.description());
+    assert!(entries(recipient.document()).is_empty());
+    assert!(reopened.panel.kept.is_empty());
+    reopened
+        .send(&mut recipient, Intent::ReviewLibrary(entry))
+        .unwrap();
+    assert_eq!(
+        reopened.send(&mut recipient, Intent::Run).unwrap_err(),
+        "Approve these bytes first."
+    );
+}
+
+#[test]
+fn f2402_library_row_exports_the_saved_tool_even_when_the_project_uses_its_id() {
+    let (root, sidecar, mut session) = fixture(PROJECT.as_bytes());
+    let root = root.path().canonicalize().unwrap();
+    let id = entries(session.document())[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = legacy(&root, &id, "script", SAVED);
+    let source = dir.join(format!("{id}.js"));
+    let output = root.join("Library.notatool");
+    fs::write(&output, "old").unwrap();
+    let mut view = View::new(&root);
+    let stamp = session.stamp();
+    view.click(&mut session, "Open script library");
+    for (choice, change) in [
+        ("Cancel export", false),
+        ("Replace", true),
+        ("Replace", false),
+    ] {
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
+        view.click(&mut session, "Export…");
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+        if change {
+            fs::write(&source, "// external edit").unwrap();
+        }
+        let result = view.try_click(&mut session, choice);
+        if change {
+            assert!(result.unwrap_err().contains("library copy changed"));
+            assert_eq!(fs::read(&output).unwrap(), b"old");
+            fs::write(&source, SAVED).unwrap();
+            view.click(&mut session, "Refresh library");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert!(view.panel.review.is_none() && view.panel.draft.is_none());
+    }
+    let tool = ImportedTool::open(&output).unwrap();
+    assert_eq!(tool.id(), id);
+    assert_eq!(tool.name(), "Library example");
+    assert_eq!(tool.kind(), BundleScriptKind::JavaScript);
+    assert_eq!(tool.author(), "Synthetic");
+    assert_eq!(tool.description(), "Library draft");
+    assert_eq!(tool.version(), 3);
+    assert_eq!(tool.source(), SAVED);
+    assert_eq!(fs::read_to_string(sidecar).unwrap(), PROJECT);
+    assert_eq!(fs::read_to_string(source).unwrap(), SAVED);
 }

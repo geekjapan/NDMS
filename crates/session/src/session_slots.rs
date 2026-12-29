@@ -531,6 +531,12 @@ fn validate_note(
     Ok(())
 }
 
+impl crate::ProjectSession {
+    pub fn session_scene_count(&self) -> Result<usize, SessionError> {
+        scene_count(self.document().manifest())
+    }
+}
+
 pub(crate) fn scene_count(manifest: &Value) -> Result<usize, SessionError> {
     match manifest.get("sceneCount").filter(|count| !count.is_null()) {
         Some(count) => count

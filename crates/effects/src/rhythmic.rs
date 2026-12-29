@@ -6,7 +6,9 @@ mod auto_shift;
 pub use auto_shift::AutoShiftScale;
 mod beat_repeat;
 mod shutter;
-pub(crate) use shutter::supports_authored_parameter as shutter_supports_authored_parameter;
+pub(crate) use shutter::{
+    PATTERN_OUT, supports_authored_parameter as shutter_supports_authored_parameter,
+};
 
 use crate::{DeviceState, DspPrepareSpec, EffectError, Processor};
 

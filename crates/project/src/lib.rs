@@ -29,6 +29,7 @@ pub use staged_state::MAX_STATE_BYTES;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
+pub mod vst3_identity;
 mod wavetable;
 #[cfg(windows)]
 pub mod windows_files;
@@ -126,6 +127,8 @@ pub struct ProjectDocument {
     controller_overrides: midi_map::MidiMap,
     // Holding another Arc to the original manifest would force a full copy on note edits.
     source_digest: Option<[u8; 32]>,
+    // Valid only while the session proves the original track and audio clip ID order.
+    source_audio_order: bool,
     midi_geometry: midi_geometry::MidiGeometry,
     rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
@@ -216,6 +219,7 @@ impl ProjectDocument {
             midi_map,
             controller_overrides,
             source_digest: Some(source_digest),
+            source_audio_order: true,
             manifest,
             original_version,
             import_warnings,
@@ -749,7 +753,20 @@ impl ProjectDocument {
     }
 
     /// Replacement from a session candidate that already mapped Pattern track slots.
-    pub fn with_session_manifest(&self, mut manifest: Value) -> Result<Self, ProjectError> {
+    pub fn with_session_manifest(&self, manifest: Value) -> Result<Self, ProjectError> {
+        let mut document = self.with_same_audio_order(manifest)?;
+        if self.manifest()["tracks"] != document.manifest()["tracks"] {
+            document.source_audio_order = false;
+        }
+        Ok(document)
+    }
+
+    pub fn has_source_audio_order(&self, source: &Self) -> bool {
+        self.source_audio_order && self.source_digest == source.source_digest
+    }
+
+    /// Session-only replacement after verifying the same ordered TrackIds and audio ClipIds.
+    pub fn with_same_audio_order(&self, mut manifest: Value) -> Result<Self, ProjectError> {
         let root = manifest_object(&mut manifest)?;
         if version(root)? != CURRENT_VERSION {
             return Err(ProjectError::InvalidManifest(
@@ -773,6 +790,7 @@ impl ProjectDocument {
             midi_map: self.midi_map.clone(),
             controller_overrides: self.controller_overrides.clone(),
             source_digest: self.source_digest,
+            source_audio_order: self.source_audio_order,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
             rack_grain_sources: self.rack_grain_sources.clone(),
@@ -799,6 +817,7 @@ impl ProjectDocument {
             midi_map: Default::default(),
             controller_overrides: Default::default(),
             source_digest: None,
+            source_audio_order: false,
             manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",

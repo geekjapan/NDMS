@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Automation addresses adapted from Nota DAW Team and contributors (2026).
 
-use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -141,11 +140,7 @@ impl AutomationLaneKey {
 
     pub fn owner_range(self, owner: &Value, master: bool) -> Result<(f64, f64), SessionError> {
         self.range(master, owner["type"] == 1 && !master, |kind, index| {
-            let node = match kind {
-                DeviceKind::Audio => owner["devices"].get(index)?,
-                DeviceKind::Instrument => &owner["instrument"],
-                DeviceKind::Midi => owner["midiEffects"].get(index)?,
-            };
+            let node = device_node(owner, kind, index);
             device::code(node, kind).ok()
         })
     }
@@ -269,15 +264,38 @@ fn unavailable() -> SessionError {
     SessionError::InvalidEdit("automation target is unavailable")
 }
 
-pub(crate) fn apply(
-    edit: &mut Candidate<'_>,
-    track: Option<TrackId>,
+pub(super) fn device_node(owner: &Value, stage: DeviceKind, index: usize) -> &Value {
+    match stage {
+        DeviceKind::Audio => &owner["devices"][index],
+        DeviceKind::Instrument => &owner["instrument"],
+        DeviceKind::Midi => &owner["midiEffects"][index],
+    }
+}
+
+fn edit_range(
+    edit: &Candidate<'_>,
+    track: Option<usize>,
     expected: AutomationLaneKey,
     action: &BuiltinAutomationEdit,
-) -> Result<(), SessionError> {
-    let track_index = track.map(|track| edit.track_index(track)).transpose()?;
-    let owner = automation_owner(&edit.manifest, track_index);
+) -> Result<(f64, f64), SessionError> {
+    let owner = automation_owner(&edit.manifest, track);
     let lanes = items(&owner["automation"]);
+    if let Some((stage, index, slot)) = expected.device()
+        && crate::program_authoring::custom_kind(stage, device_node(owner, stage, index)).is_ok()
+    {
+        let address = super::LaneAddress::custom(edit, track, stage, index, slot)?;
+        let existing = address.matching(owner)?;
+        let valid = match action {
+            BuiltinAutomationEdit::Add { key } => *key == expected,
+            BuiltinAutomationEdit::AddInstrumentParameter { id } => address
+                .parameter_id
+                .as_ref()
+                .is_some_and(|p| p.matches_id(id)),
+            BuiltinAutomationEdit::Remove { index }
+            | BuiltinAutomationEdit::Replace { index, .. } => existing == Some(*index),
+        };
+        return valid.then_some(address.range).ok_or_else(unavailable);
+    }
     let key = match action {
         BuiltinAutomationEdit::Add { key } => *key,
         BuiltinAutomationEdit::AddInstrumentParameter { id } => {
@@ -306,14 +324,26 @@ pub(crate) fn apply(
     {
         return Err(unavailable());
     }
-    let from = match action {
-        BuiltinAutomationEdit::Remove { .. } | BuiltinAutomationEdit::Replace { .. }
-            if key.0 == 6 =>
-        {
-            Some(TempoMap::from_manifest(&edit.manifest)?)
-        }
-        _ => None,
-    };
+    if let BuiltinAutomationEdit::Replace { index, points } = action
+        && matches!(key, AutomationLaneKey(2, -1, _))
+        && !points.is_empty()
+        && AutomationLaneKey::named_instrument(owner, &lanes[*index]).is_none()
+    {
+        return Err(unavailable());
+    }
+    Ok(range)
+}
+
+pub(crate) fn apply(
+    edit: &mut Candidate<'_>,
+    track: Option<TrackId>,
+    key: AutomationLaneKey,
+    action: &BuiltinAutomationEdit,
+) -> Result<(), SessionError> {
+    let track_index = track.map(|track| edit.track_index(track)).transpose()?;
+    let owner = automation_owner(&edit.manifest, track_index);
+    let lanes = items(&owner["automation"]);
+    let range = edit_range(edit, track_index, key, action)?;
     match action {
         BuiltinAutomationEdit::Add { .. }
         | BuiltinAutomationEdit::AddInstrumentParameter { .. } => {
@@ -348,12 +378,6 @@ pub(crate) fn apply(
         BuiltinAutomationEdit::Remove { index } => super::remove_automation(edit, track, *index),
         BuiltinAutomationEdit::Replace { index, points } => {
             let lane = &lanes[*index];
-            if matches!(key, AutomationLaneKey(2, -1, _))
-                && !points.is_empty()
-                && AutomationLaneKey::named_instrument(owner, lane).is_none()
-            {
-                return Err(unavailable());
-            }
             if !lane["points"].is_null() && !lane["points"].is_array() {
                 return Err(SessionError::MalformedField("automation points"));
             }
@@ -363,44 +387,11 @@ pub(crate) fn apply(
                 ));
             }
             let points = key.sorted_points(points, range)?;
-            let owner = automation_owner_mut(&mut edit.manifest, track_index)?;
-            list(owner, "automation")?[*index]["points"] = json!(points);
-            Ok(())
-        }
-    }?;
-    if let Some(from) = from {
-        keep_unwarped_starts(&mut edit.manifest, &from)?;
-    }
-    Ok(())
-}
-
-fn keep_unwarped_starts(manifest: &mut Value, from: &TempoMap) -> Result<(), SessionError> {
-    let to = TempoMap::from_manifest(manifest)?;
-    if *from == to {
-        return Ok(());
-    }
-    for track in manifest
-        .get_mut("tracks")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for clip in clips {
-            let warped = clip["warpEnabled"]
-                .as_bool()
-                .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
-            let Some(beat) = clip["startBeat"].as_f64() else {
-                continue;
-            };
-            if !warped && clip["retainedTiming"].is_null() {
-                let new_beat = to.beat_at_seconds(from.seconds_at(beat));
-                validate_position(new_beat)?;
-                clip["startBeat"] = json!(new_beat);
-            }
+            super::mapping::edit_lane(edit, key.0 == 6, |manifest| {
+                let owner = automation_owner_mut(manifest, track_index)?;
+                list(owner, "automation")?[*index]["points"] = json!(points);
+                Ok(())
+            })
         }
     }
-    Ok(())
 }

@@ -31,7 +31,7 @@ impl Retry {
         matches!(self.target, Destination::LiveSlot(_))
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancelled
             || self
                 .request
@@ -78,8 +78,8 @@ impl Retry {
 }
 
 pub(super) struct RetiredSlotTake {
-    journal: PathBuf,
-    receiver: mpsc::Receiver<Finished>,
+    pub(super) journal: PathBuf,
+    pub(super) receiver: mpsc::Receiver<Finished>,
 }
 
 fn previous_issue(finished: &Finished) -> String {
@@ -124,6 +124,16 @@ impl RecordingState {
         }
     }
 
+    pub(crate) fn active_take_journals(&self) -> impl Iterator<Item = &Path> {
+        self.active_take_journal().into_iter().chain(
+            self.joined_slots
+                .iter()
+                .filter_map(super::slot::Joined::capture)
+                .filter(|capture| !capture.stopping())
+                .map(super::Capture::directory),
+        )
+    }
+
     pub(crate) fn restore_loop_record_mode(&mut self, storage: Option<&dyn eframe::Storage>) {
         if let Some(replace) =
             storage.and_then(|storage| eframe::get_value(storage, "loop_record_replace"))
@@ -155,9 +165,12 @@ impl RecordingState {
 
 impl Desktop {
     pub(super) fn retry_take(&mut self, request: Option<super::mcp::Request>) {
-        let Phase::Capturing(capture) = &self.recording.phase else {
+        if !self.recording.can_retry_take() {
             if let Some(request) = request {
-                let result = if self.recording.retry.is_some() {
+                let result = if self.recording.retry.is_some()
+                    || self.recording.slot_take_in_progress()
+                    || matches!(self.recording.phase, Phase::Capturing(_))
+                {
                     Err(HostRequestError::Unavailable)
                 } else {
                     Ok(HostOutcome::TakeRetried(TakeRetryResult::None))
@@ -167,21 +180,10 @@ impl Desktop {
             }
             return;
         };
-        if capture.stopping()
-            || !self.recording.joined_slots.is_empty()
-            || self.recording.joining_slot.is_some()
-            || self
-                .recording
-                .active_slot
-                .as_ref()
-                .is_some_and(|active| active.retry_boundary.is_some())
-        {
-            if let Some(request) = request {
-                let stamp = request.expected_stamp();
-                request.finish(Err(HostRequestError::Unavailable), stamp);
-            }
-            return;
-        }
+        self.recording.promote_remaining_slot();
+        let Phase::Capturing(capture) = &self.recording.phase else {
+            unreachable!("a retry has a live input")
+        };
         let target = if let Some(active) = &self.recording.active_slot {
             let (track, scene) = (active.plan.track, active.plan.scene);
             if active.count_in_clock.is_some() && self.playback.slot_count_pending() {
@@ -227,15 +229,13 @@ impl Desktop {
             expected_transport: None,
             output_stop_deadline: None,
         });
-        let Phase::Capturing(capture) = &mut self.recording.phase else {
-            unreachable!("take is still capturing");
-        };
-        if let Some(active) = &mut self.recording.active_slot {
-            active.cancel_waiting(&mut self.playback, capture);
+        if self.recording.active_slot.is_some() {
+            self.stop_attempt_inputs();
+        } else if let Phase::Capturing(capture) = &mut self.recording.phase {
+            capture.poll_arrangement_count_in(&mut self.playback);
+            capture.cancel_arrangement_count_in(&mut self.playback);
+            capture.request_stop();
         }
-        capture.poll_arrangement_count_in(&mut self.playback);
-        capture.cancel_arrangement_count_in(&mut self.playback);
-        capture.request_stop();
         if let Some(retry) = &mut self.recording.retry {
             retry.pin_transport(&self.playback);
         }
@@ -259,6 +259,7 @@ impl Desktop {
             unreachable!("only live Session retries start before journal finalization");
         };
         self.recording.active_slot = None;
+        let others = self.recording.retire_joined_slots();
         let stamp = self
             .workspace
             .as_ref()
@@ -277,7 +278,7 @@ impl Desktop {
         } else if stamp != Some(retry.stamp) {
             Err("The recording's project changed before the restart.".into())
         } else {
-            self.start_slot_retry(plan, open_slot)
+            self.start_slot_retry(plan, others, open_slot)
         };
         let status = format!("Previous recovery journal: {}", journal.display());
         self.recording
@@ -297,6 +298,7 @@ impl Desktop {
             }
             Err(error) => {
                 self.recording.mcp_slots.clear();
+                self.recording.clear_finished_slot_take();
                 self.recording.message = Some(format!("Take could not restart. {error} {status}"));
                 let stamp = stamp.unwrap_or(retry.stamp);
                 retry.finish(TakeRetryResult::Failed, stamp);
@@ -398,6 +400,7 @@ impl Desktop {
                     && !recording.takes().is_empty()
                 {
                     self.recording.phase = Phase::Review(Box::new(Review {
+                        applied: None,
                         origin: finished.origin,
                         recording,
                         report: finished.report,
@@ -438,7 +441,7 @@ mod tests {
                 "session": {"launchQuant":1},
                 "sceneCount": 2,
                 "tracks": [{
-                    "type":1, "armed":true, "instrument":{"kind":0},
+                    "type":1, "armed":true, "instrument":{"kind":0}, "midiInputUid":"offline",
                     "sessionSlots":[{"scene":1,"lengthBeats":4,"notes":[]}]
                 }]
             }))
@@ -662,6 +665,7 @@ mod tests {
         assert!(!preserved_events.is_empty());
         let replacement_origin = super::super::Origin::from_session(session);
         let finished = Finished {
+            prepared: None,
             origin,
             recording,
             report: super::super::CaptureReport {

@@ -61,6 +61,12 @@ impl<const N: usize> Held<N> {
     pub fn keys(&self) -> &[Key] {
         &self.keys[..self.count]
     }
+
+    pub fn restore_last_position(&mut self, index: usize) {
+        if index < self.count {
+            self.keys[index..self.count].rotate_right(1);
+        }
+    }
 }
 
 pub fn voice_slot<T>(voices: &[T], envelope: impl Fn(&T) -> Envelope) -> usize {
@@ -116,24 +122,6 @@ impl Envelope {
         !matches!(self.stage, Stage::Off | Stage::Release)
     }
 
-    pub(crate) fn stage_progress(self, sustain: f32) -> f32 {
-        let level = self.level;
-        let progress = match self.stage {
-            Stage::Attack => level,
-            Stage::Decay if sustain < 1.0 => (1.0 - level) / (1.0 - sustain),
-            Stage::Release => {
-                if self.previous == Stage::Release && self.from > 0.0 {
-                    1.0 - level / self.from
-                } else {
-                    1.0 - level
-                }
-            }
-            Stage::Off => 0.0,
-            _ => 1.0,
-        };
-        progress.clamp(0.0, 1.0)
-    }
-
     pub fn tick(&mut self, params: &Adsr) {
         self.advance::<false>(params);
     }
@@ -168,6 +156,27 @@ impl Envelope {
             }
         };
         [self.stage as u8 as f32, progress]
+    }
+
+    pub(crate) fn rc_trace(&mut self, sustain: f32) -> [f32; 2] {
+        if self.stage != Stage::Sustain
+            && !(self.stage == Stage::Decay && (self.level - sustain).abs() < 1e-3)
+        {
+            return self.trace(sustain);
+        }
+        // The RC decay keeps approaching sustain. Preserve its origin when the dot reaches Held.
+        if !matches!(self.previous, Stage::Decay | Stage::Sustain) {
+            self.from = self.level;
+        }
+        self.previous = Stage::Sustain;
+        self.progress = -1.;
+        let span = self.from - sustain;
+        let progress = if span > 1e-6 {
+            ((self.from - self.level) / span).clamp(0., 1.)
+        } else {
+            1.
+        };
+        [2., progress]
     }
 
     fn advance<const TRACK: bool>(&mut self, params: &Adsr) {

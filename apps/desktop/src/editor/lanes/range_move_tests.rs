@@ -124,7 +124,7 @@ impl Harness {
         let (output, commands) = self.pointer(end, false, Modifiers::SHIFT);
         assert!(commands.is_empty());
         assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == AMBER_WELL
+            matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
                 && (mark.rect.left() - start.x).abs() < 0.1
                 && (mark.rect.right() - end.x).abs() < 0.1)
         }));
@@ -210,7 +210,9 @@ fn plot(output: &FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            Shape::Rect(rect) if rect.fill == WELL && rect.rect.height() > 100.0 => {
+            Shape::Rect(rect)
+                if rect.fill == crate::theme::color(WELL) && rect.rect.height() > 100.0 =>
+            {
                 Some(rect.rect.shrink2(vec2(6.0, 4.0)))
             }
             _ => None,
@@ -345,7 +347,7 @@ fn selected_volume_moves_vertically_with_fine_preview_escape_and_one_undo() {
     );
     assert!(commands.is_empty());
     assert!(!output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Rect(mark) if mark.fill == AMBER_WELL
+        matches!(&shape.shape, Shape::Rect(mark) if mark.fill == crate::theme::color(AMBER_WELL)
             && mark.rect.height() > 100.0)
     }));
 }

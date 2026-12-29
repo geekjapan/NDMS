@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Slider, Ui};
+use ndms_engine::BendRoute;
 use ndms_session::{Command, NoteId};
 
 use super::{ClipSet, clip_set::RollNote};
@@ -15,6 +16,7 @@ pub(super) struct Controls {
     phase: f64,
     delay: f64,
     fade: f64,
+    output: Option<BendOutput>,
     pub(super) lilt: lilt::Lilt,
 }
 
@@ -26,6 +28,7 @@ impl Default for Controls {
             phase: 0.0,
             delay: 50.0,
             fade: 50.0,
+            output: None,
             lilt: lilt::Lilt::default(),
         }
     }
@@ -43,29 +46,29 @@ impl Controls {
         notes: &BTreeSet<NoteId>,
         out: &mut Vec<Command>,
     ) {
-        ui.menu_button("Pitch expression", |ui| {
-            let target = clips.active.target;
-            let mut groups = BTreeMap::new();
-            for note in selected(clips, notes) {
-                groups
-                    .entry(note.clip.target.id)
-                    .or_insert_with(Vec::new)
-                    .push(note.id);
-            }
-            ui.add(Slider::new(&mut self.depth, 0.0..=100.0).text("Depth (cents)"));
-            ui.add(Slider::new(&mut self.rate, 4.0..=8.0).text("Rate (Hz)"));
-            ui.add(Slider::new(&mut self.phase, -1.0..=1.0).text("Phase (rad)"));
-            ui.add(Slider::new(&mut self.delay, 0.0..=1000.0).text("Delay (ms)"));
-            ui.add(Slider::new(&mut self.fade, 10.0..=1000.0).text("Fade (ms)"));
-            for (label, replace_bend) in [
-                ("Generate vibrato", false),
-                ("Replace bend with vibrato", true),
-            ] {
-                if ui.button(label).clicked() {
-                    out.extend(
-                        groups
-                            .iter()
-                            .map(|(&clip, notes)| Command::GenerateNoteVibrato {
+        let menu =
+            ui.menu_button("Pitch expression", |ui| {
+                let target = clips.active.target;
+                let mut groups = BTreeMap::new();
+                let selected = selected(clips, notes);
+                for note in &selected {
+                    groups
+                        .entry(note.clip.target.id)
+                        .or_insert_with(Vec::new)
+                        .push(note.id);
+                }
+                ui.add(Slider::new(&mut self.depth, 0.0..=100.0).text("Depth (cents)"));
+                ui.add(Slider::new(&mut self.rate, 4.0..=8.0).text("Rate (Hz)"));
+                ui.add(Slider::new(&mut self.phase, -1.0..=1.0).text("Phase (rad)"));
+                ui.add(Slider::new(&mut self.delay, 0.0..=1000.0).text("Delay (ms)"));
+                ui.add(Slider::new(&mut self.fade, 10.0..=1000.0).text("Fade (ms)"));
+                for (label, replace_bend) in [
+                    ("Generate vibrato", false),
+                    ("Replace bend with vibrato", true),
+                ] {
+                    if ui.button(label).clicked() {
+                        out.extend(groups.iter().map(|(&clip, notes)| {
+                            Command::GenerateNoteVibrato {
                                 clip,
                                 notes: notes.clone(),
                                 depth_cents: self.depth,
@@ -74,56 +77,132 @@ impl Controls {
                                 delay_ms: self.delay,
                                 fade_ms: self.fade,
                                 replace_bend,
-                            }),
-                    );
+                            }
+                        }));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let mut editable = selected.iter().filter(|note| note.data()["muted"] != true);
+                if let Some(first) = editable.next() {
+                    let output = ui.menu_button("Bend output", |ui| {
+                        let controls = self.output.get_or_insert_with(|| {
+                            BendOutput::from_route(target.session.note_bend_route(first.id))
+                        });
+                        if let Some(route) = controls.show(ui) {
+                            out.extend(std::iter::once(first).chain(editable).map(|note| {
+                                Command::SetNoteBendRoute {
+                                    note: note.id,
+                                    route,
+                                }
+                            }));
+                            ui.close();
+                        }
+                    });
+                    if output.inner.is_none() {
+                        self.output = None;
+                    }
+                }
+                let (mut active, mut bypassed) = (false, false);
+                for &note in groups.values().flatten() {
+                    match target.session.note_lilt_bypassed(note) {
+                        Some(false) => active = true,
+                        Some(true) => bypassed = true,
+                        None => {}
+                    }
+                    if active && bypassed {
+                        break;
+                    }
+                }
+                if self.lilt.show(ui, clips, notes, active || bypassed) {
                     ui.close();
                 }
-            }
-            ui.separator();
-            let (mut active, mut bypassed) = (false, false);
-            for &note in groups.values().flatten() {
-                match target.session.note_lilt_bypassed(note) {
-                    Some(false) => active = true,
-                    Some(true) => bypassed = true,
-                    None => {}
-                }
-                if active && bypassed {
-                    break;
-                }
-            }
-            if self.lilt.show(ui, clips, notes, active || bypassed) {
-                ui.close();
-            }
-            for (label, enabled, bypassed) in [
-                ("Bypass LILT", active, true),
-                ("Restore LILT", bypassed, false),
-            ] {
-                if ui
-                    .add_enabled(enabled, eframe::egui::Button::new(label))
-                    .clicked()
-                {
-                    out.extend(
-                        groups
-                            .iter()
-                            .map(|(&clip, notes)| Command::SetNoteLiltBypass {
+                for (label, enabled, bypassed) in [
+                    ("Bypass LILT", active, true),
+                    ("Restore LILT", bypassed, false),
+                ] {
+                    if ui
+                        .add_enabled(enabled, eframe::egui::Button::new(label))
+                        .clicked()
+                    {
+                        out.extend(groups.iter().map(|(&clip, notes)| {
+                            Command::SetNoteLiltBypass {
                                 clip,
                                 notes: notes.clone(),
                                 bypassed,
-                            }),
-                    );
+                            }
+                        }));
+                        ui.close();
+                    }
+                }
+                if ui
+                    .add_enabled(active || bypassed, eframe::egui::Button::new("Remove LILT"))
+                    .clicked()
+                {
+                    out.extend(groups.iter().map(|(&clip, notes)| Command::RemoveNoteLilt {
+                        clip,
+                        notes: notes.clone(),
+                    }));
                     ui.close();
                 }
+            });
+        if menu.inner.is_none() {
+            self.output = None;
+        }
+    }
+}
+
+struct BendOutput {
+    mpe: bool,
+    channel: u8,
+    range: u8,
+    mapped: bool,
+    cc: u8,
+}
+
+impl BendOutput {
+    fn from_route(route: Option<BendRoute>) -> Self {
+        let channel = route.map_or(1, BendRoute::channel);
+        let cc = route.and_then(BendRoute::controller);
+        Self {
+            mpe: channel == 0,
+            channel: channel.max(1),
+            range: route.map_or(2, BendRoute::range),
+            mapped: cc.is_some(),
+            cc: cc.unwrap_or(11),
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui) -> Option<BendRoute> {
+        if ui.checkbox(&mut self.mpe, "MPE members").changed() {
+            self.range = if self.mpe { 48 } else { 2 };
+        }
+        if self.mpe {
+            ui.label("One channel per note (2–16)");
+        } else {
+            ui.add(Slider::new(&mut self.channel, 1..=16).text("Channel"));
+        }
+        ui.add(Slider::new(&mut self.range, 1..=96).text("Bend range (±st)"));
+        ui.checkbox(&mut self.mapped, "Map bend to CC");
+        if self.mapped {
+            ui.add(Slider::new(&mut self.cc, 1..=119).text("Controller"));
+            if self.cc == 74 {
+                ui.label("CC74 replaces slide.");
             }
-            if ui
-                .add_enabled(active || bypassed, eframe::egui::Button::new("Remove LILT"))
-                .clicked()
-            {
-                out.extend(groups.iter().map(|(&clip, notes)| Command::RemoveNoteLilt {
-                    clip,
-                    notes: notes.clone(),
-                }));
-                ui.close();
-            }
-        });
+        }
+        let route = BendRoute::new(
+            if self.mpe { 0 } else { self.channel },
+            self.range,
+            self.mapped.then_some(self.cc),
+        )?;
+        if !route.selectable() {
+            ui.label("Choose a continuous controller.");
+        }
+        ui.add_enabled(
+            route.selectable(),
+            eframe::egui::Button::new("Apply bend output"),
+        )
+        .clicked()
+        .then_some(route)
     }
 }

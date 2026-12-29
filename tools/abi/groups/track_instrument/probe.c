@@ -241,6 +241,18 @@ static void instrument_voices(void) {
     nota_engine_destroy(engine);
 }
 
+static NotaMosaicStatus loaded_mosaic(NotaEngine *engine, int32_t track) {
+    NotaMosaicStatus status = {0};
+    const struct timespec tick = {0, 1000000};
+    for (int attempt = 0; attempt < 500; ++attempt) {
+        assert(nota_track_mosaic_status(engine, track, &status) == 1);
+        if (status.state == 2) break;
+        nanosleep(&tick, NULL);
+    }
+    assert(status.state == 2 && status.files_done == 1 && status.files_total == 1);
+    return status;
+}
+
 static void mosaic_readback(const char *path) {
     NotaEngine *engine = nota_engine_create();
     assert(engine);
@@ -253,14 +265,8 @@ static void mosaic_readback(const char *path) {
     int length = snprintf(program, sizeof program, "mosaic 1\nfile %s\nzone f=0 root=60\nzone f=0 root=67\n", path);
     assert(length > 0 && (size_t)length < sizeof program);
     assert(nota_track_mosaic_set_program(engine, track, program, 1) == 1);
-    const struct timespec tick = {0, 1000000};
-    for (int attempt = 0; attempt < 500; ++attempt) {
-        assert(nota_track_mosaic_status(engine, track, &status) == 1);
-        if (status.state == 2) break;
-        nanosleep(&tick, NULL);
-    }
-    assert(status.state == 2 && status.files_done == 1 && status.files_total == 1 &&
-           status.missing == 0 && status.zones == 2 && status.serial != 0);
+    status = loaded_mosaic(engine, track);
+    assert(status.missing == 0 && status.zones == 2 && status.serial != 0);
     assert(status.disk_done == 8236 && status.disk_total == 8236 && status.ram_bytes == 16384);
     const int ready_serial = status.serial;
     assert(nota_track_mosaic_status(engine, track, &status) == 1 && status.serial == ready_serial);
@@ -488,9 +494,13 @@ int main(int argc, char **argv) {
     assert(length > 0 && (size_t)length < sizeof named);
     impulse(named);
     const char program[] = "mosaic 1\nfile samples:pulse.wav\nzone f=0\n";
-    assert(nota_track_mosaic_set_program(engine, mosaic, program, 1) == 0);
+    assert(nota_track_mosaic_set_program(engine, mosaic, program, 1) == 1);
+    assert(loaded_mosaic(engine, mosaic).missing == 1);
+    assert(nota_track_mosaic_zone_sample_id(engine, mosaic, 0) == 0);
     nota_path_root_set("samples", argv[1]);
     assert(nota_track_mosaic_set_program(engine, mosaic, program, 1) == 1);
+    assert(loaded_mosaic(engine, mosaic).missing == 0);
+    assert(nota_track_mosaic_zone_sample_id(engine, mosaic, 0) > 0);
     assert(nota_track_mosaic_program(engine, mosaic, NULL, 0) == (int32_t)strlen(program));
     CALL(nota_path_root_set);
 

@@ -193,6 +193,8 @@ fn valve_observer_matches_reference_and_rejects_truncated_response() {
     let (_, at, on_axis) = response_samples(&moved, CAB.offset).unwrap();
     assert!(interpolate(at, t) < interpolate(on_axis, t) - 6.0);
 
+    let tone = narrow(6, &moved, 0, show);
+    editor::text_position(&tone.shapes, &format!("Aliasing {:.0} dBc", moved[15]));
     let amp = narrow(6, &moved[..RESPONSE_START + 1], 1, show);
     editor::text_position(&amp.shapes, "Response unavailable");
     let harmonics = narrow(6, &moved, 2, show);
@@ -371,4 +373,51 @@ fn valve_and_vintage_oversampling_reduce_folded_harmonics() {
             "device kind {kind}: {ratios:?}"
         );
     }
+}
+
+#[test]
+fn valve_large_tabs_set_model_tone_cabinet_and_restore_the_last_gate() {
+    use super::super::tests::{check_sound_edit, expect_parameter, press, type_value};
+    let ctx = editor::test_context();
+    let mut song = session(6);
+    let click = |song: &ProjectSession, label: &str| press(&ctx, song, label);
+    for (label, index) in [("Bright", 21), ("Deep", 22)] {
+        expect_parameter(&click(&song, label), index, 1.);
+    }
+    expect_parameter(&type_value(&ctx, &song, "Output dB", "-6 dB"), 6, 2.5);
+    assert!(click(&song, "Blues").is_empty());
+    let model = click(&song, "Heavy");
+    expect_parameter(&model, 0, 5.);
+    check_sound_edit(&mut song, &model);
+    assert!(click(&song, "Cab").is_empty());
+    assert!(click(&song, "Match").is_empty());
+    let cab = click(&song, "4×12 Closed");
+    expect_parameter(&cab, 9, 3.);
+    check_sound_edit(&mut song, &cab);
+    for (label, index, value) in [
+        ("Cabinet sim", 8, 0.),
+        ("Cond", 10, 1.),
+        ("Ribbon", 10, 2.),
+        ("Edge", 16, 1.),
+    ] {
+        expect_parameter(&click(&song, label), index, value);
+    }
+    for (label, text, index, expected) in [
+        ("Mic Distance", "10 cm", 15, 10_f64.ln() / 30_f64.ln()),
+        ("Low Cut", "100 Hz", 17, 5_f64.ln() / 15_f64.ln()),
+        ("High Cut", "5 kHz", 18, 2.5_f64.log10()),
+    ] {
+        expect_parameter(&type_value(&ctx, &song, label, text), index, expected);
+    }
+    assert!(click(&song, "Harmonics").is_empty());
+    expect_parameter(&click(&song, "Even only"), 19, 1.);
+    expect_parameter(&click(&song, "Auto-compensation"), 20, 1.);
+    expect_parameter(&click(&song, "Noise gate"), 12, 0.3);
+    let level = type_value(&ctx, &song, "Gate", "-42 dB");
+    expect_parameter(&level, 12, 0.6);
+    song.apply(song.stamp(), &level).unwrap();
+    let off = click(&song, "Noise gate");
+    expect_parameter(&off, 12, 0.);
+    song.apply(song.stamp(), &off).unwrap();
+    expect_parameter(&click(&song, "Noise gate"), 12, 0.6);
 }

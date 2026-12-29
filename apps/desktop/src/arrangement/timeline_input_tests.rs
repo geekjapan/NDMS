@@ -103,7 +103,13 @@ fn paints(output: &FullOutput, predicate: impl Fn(&Shape, Rect) -> bool) -> bool
         .any(|entry| any(&entry.shape, entry.clip_rect, &predicate))
 }
 
-fn assert_grid_line(output: &FullOutput, x: f32, expected: Color32) {
+/// The worn palette file's colour for a grid role. A role it lacks matches no paint.
+fn grid_ink(role: &str) -> Color32 {
+    role_color(role, Color32::PLACEHOLDER)
+}
+
+fn assert_grid_line(output: &FullOutput, x: f32, role: &str) {
+    let expected = grid_ink(role);
     assert!(
         paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment { points: [top, bottom], stroke }
@@ -111,37 +117,37 @@ fn assert_grid_line(output: &FullOutput, x: f32, expected: Color32) {
                     && (top.x - x).abs() < 0.05 && (bottom.x - x).abs() < 0.05
                     && bottom.y - top.y > ROW && clip.x_range().contains(x))
         }),
-        "missing painted grid line at x={x}"
+        "missing painted {role} line at x={x}"
     );
 }
 
 #[test]
 fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
-    for (zoom, before_line, before_color, after_line) in [
-        (48., 7.5, mix(CANVAS, GRID, 0.55), 9.5),
-        (6., 8., GRID, 11.),
-    ] {
+    for (zoom, before_line, before_role, after_line) in
+        [(48., 7.5, "GridSubBeat", 9.5), (6., 8., "GridBar", 11.)]
+    {
         let mut ui = Harness::new(zoom);
         let initial = ui.frame(vec![]);
         let ruler = bounds(control(&initial, "Seek using time ruler").1);
         let x = |beat: f32| ruler.left() + beat * zoom as f32;
         let y = bounds(control(&initial, "Phrase").1).center().y;
         let point = |beat| pos2(x(beat), y);
-        assert_grid_line(&initial, x(before_line), before_color);
-        assert_grid_line(&initial, x(after_line), GRID);
+        assert_grid_line(&initial, x(before_line), before_role);
+        assert_grid_line(&initial, x(after_line), "GridBar");
         let stamp = ui.workspace().session.stamp();
         let press = point(3.);
         ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
 
-        for (cursor_beat, snapped, color) in
-            [(9.6, before_line, before_color), (11.6, after_line, GRID)]
-        {
+        for (cursor_beat, snapped, role) in [
+            (9.6, before_line, before_role),
+            (11.6, after_line, "GridBar"),
+        ] {
             let preview = ui.frame(vec![Event::PointerMoved(point(cursor_beat))]);
-            assert_grid_line(&preview, x(snapped), color);
+            assert_grid_line(&preview, x(snapped), role);
             assert!(
                 paints(&preview, |shape, clip| {
                     matches!(shape, Shape::Rect(rect)
-                        if rect.fill == AMBER.linear_multiply(0.22)
+                        if rect.fill == themed(AMBER).linear_multiply(0.22)
                             && (rect.rect.left() - x(snapped)).abs() < 0.05
                             && clip.contains(rect.rect.left_center()))
                 }),
@@ -155,7 +161,7 @@ fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
         assert_eq!(ui.authored_start(), f64::from(after_line));
         assert_eq!(ui.workspace().session.stamp().revision, stamp.revision + 1);
         let committed = ui.frame(vec![]);
-        assert_grid_line(&committed, x(after_line), GRID);
+        assert_grid_line(&committed, x(after_line), "GridBar");
         assert!(paints(&committed, |shape, clip| {
             matches!(shape, Shape::Rect(rect)
                 if (rect.rect.left() - x(after_line)).abs() < 0.05
@@ -230,7 +236,7 @@ fn stopped_tempo_edit_preserves_playhead_beat_and_ruler_position() {
         let x = ruler.left() + 7.25 * 48.;
         assert!(paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment {points: [start, end], stroke}
-                if stroke.color == AMBER && (start.x - x).abs() < 0.05
+                if stroke.color == themed(AMBER) && (start.x - x).abs() < 0.05
                     && (end.x - x).abs() < 0.05 && (ruler.top() - start.y).abs() < 0.05
                     && clip.contains(pos2(x, ruler.center().y)))
         }));
@@ -424,7 +430,7 @@ fn assert_playhead_at(output: &FullOutput, fraction: f32) {
     assert!(
         paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment { points: [start, end], stroke }
-                if stroke.color == AMBER && (start.x - x).abs() < 0.05
+                if stroke.color == themed(AMBER) && (start.x - x).abs() < 0.05
                     && (end.x - x).abs() < 0.05 && (start.y - ruler.top()).abs() < 0.05
                     && clip.contains(pos2(x, ruler.center().y)))
         }),
@@ -600,6 +606,9 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
         modifiers,
     );
 }
+
+#[path = "command_key_tests.rs"]
+mod command_key_tests;
 
 #[test]
 fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
@@ -827,7 +836,7 @@ fn copy_drag_uses_press_modifiers_and_live_snap_then_selects_only_the_new_clip()
         let left = bounds(control(&initial, "Phrase").1).left() + (start as f32 - 1.) * 48.;
         assert!(paints(
             &preview,
-            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == AMBER.linear_multiply(0.22) && (r.rect.left()-left).abs() < 0.05)
+            |shape, _| matches!(shape, Shape::Rect(r) if r.fill == themed(AMBER).linear_multiply(0.22) && (r.rect.left()-left).abs() < 0.05)
         ));
         assert_eq!(ui.workspace().session.stamp(), stamp);
         ui.frame_with_modifiers(vec![pointer(end, false)], live);
@@ -995,3 +1004,6 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &after);
 }
+
+#[path = "clip_edit_tests.rs"]
+mod clip_edit_tests;

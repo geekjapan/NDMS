@@ -291,7 +291,10 @@ fn piano_row_zoom_keeps_folded_drum_names_and_limits_note_placement() {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            Shape::Rect(rect) if rect.rect.width() == 95.0 && rect.fill == CONTROL => {
+            Shape::Rect(rect)
+                if rect.rect.width() == 95.0
+                    && rect.fill == role_color("KeyBlack", themed(WELL)) =>
+            {
                 Some(rect.rect.center())
             }
             _ => None,

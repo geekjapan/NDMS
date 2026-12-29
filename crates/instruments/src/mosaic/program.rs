@@ -79,7 +79,65 @@ impl Zone {
 pub struct MosaicLayout {
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
+    pub import: Option<ImportInfo>,
     soundfont: Option<relink::LinkedFont>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct ImportInfo {
+    pub file: String,
+    pub label: String,
+    pub catalog: Option<u64>,
+    pub preset_index: Option<usize>,
+    pub preset_address: Option<(u16, u16)>,
+    pub controllers: BTreeMap<u8, u8>,
+    pub ignored: Vec<(String, usize)>,
+}
+
+impl ImportInfo {
+    fn read(text: &str) -> Option<Self> {
+        let mut info = Self::default();
+        let mut source = false;
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            match fields.next() {
+                Some("source") => {
+                    let kind = fields.next()?;
+                    source = matches!(kind, "sf2" | "sfz");
+                    if kind == "sf2" {
+                        if let Some(path) = fields.next().and_then(|path| unescape(path).ok()) {
+                            info.file = path.rsplit(['/', '\\']).next()?.to_owned();
+                        }
+                        info.preset_address = fields.next().and_then(|s| {
+                            let (bank, program) = s.split_once(':')?;
+                            Some((bank.parse().ok()?, program.parse().ok()?))
+                        });
+                    }
+                }
+                Some("pidx") => info.preset_index = fields.next().and_then(|s| s.parse().ok()),
+                Some("ccs") => info.controllers.extend(fields.filter_map(|s| {
+                    let (cc, value) = s.split_once('=')?;
+                    let pair = (cc.parse::<u8>().ok()?, value.parse::<u8>().ok()?);
+                    (pair.0 < 128 && pair.1 < 128).then_some(pair)
+                })),
+                Some("report") => {
+                    for (key, value) in fields.filter_map(|s| s.split_once('=')) {
+                        match key {
+                            "file" => info.file = unescape(value).ok()?,
+                            "label" => info.label = unescape(value).ok()?,
+                            "catalog" => info.catalog = value.parse().ok(),
+                            _ => {}
+                        }
+                    }
+                }
+                Some("rign") => info
+                    .ignored
+                    .push((unescape(fields.next()?).ok()?, fields.next()?.parse().ok()?)),
+                _ => {}
+            }
+        }
+        (source && !info.file.is_empty()).then_some(info)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,6 +155,7 @@ impl MosaicLayout {
             return Ok(Self {
                 groups: Vec::new(),
                 zones: Vec::new(),
+                import: None,
                 soundfont: None,
             });
         }
@@ -132,6 +191,7 @@ impl MosaicLayout {
         Ok(Self {
             groups,
             zones: program.zone_layout(),
+            import: ImportInfo::read(text),
             soundfont: relink::LinkedFont::read(text, files),
         })
     }

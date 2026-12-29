@@ -37,7 +37,7 @@ fn shipped_rows() -> impl Iterator<Item = CatalogRow> {
 #[test]
 fn every_shipped_parameter_preset_is_listed_under_its_device() {
     // (group, built-in kind, count), from Nota ea4778c2 FactoryPresetCatalog and VoltPort.
-    // Sample-bearing Mosaic rows and Twin sequencer programs live outside this inventory.
+    // Sample-bearing Mosaic rows are excluded. Twin sequence entries contain sound controls only.
     type PresetCount = (&'static str, i32, usize);
     let inventory: [(DeviceKind, &[PresetCount]); 3] = [
         (
@@ -58,7 +58,7 @@ fn every_shipped_parameter_preset_is_listed_under_its_device() {
                 ("consort", 15, 28),
                 ("keys", 16, 40),
                 ("mosaic", 17, 1),
-                ("twin", 18, 101),
+                ("twin", 18, 117),
             ],
         ),
         (
@@ -321,6 +321,30 @@ fn explicit_init_clears_only_the_preset_tag_through_history_and_reopen() {
         device(&ProjectDocument::open(&path).unwrap(), preset),
         &reset
     );
+}
+
+#[test]
+fn shutter_presets_survive_recall_edits_history_and_reopen() {
+    let rows: Vec<_> = shipped_rows()
+        .filter(|row| row.kind == DeviceKind::Audio && row.builtin_kind == 19)
+        .collect();
+    assert_eq!(rows.len(), 45);
+    assert_eq!(
+        rows.iter().filter(|row| row.category == "Pattern").count(),
+        15
+    );
+    for preset in factory_catalog()
+        .iter()
+        .filter(|p| p.kind == DeviceKind::Audio && p.builtin_kind == 19)
+    {
+        assert_eq!(
+            preset.patch(true).unwrap().values[27],
+            None,
+            "{}",
+            preset.id
+        );
+    }
+    verify_recall(rows.into_iter());
 }
 
 #[test]
