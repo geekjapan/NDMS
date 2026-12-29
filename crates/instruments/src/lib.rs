@@ -13,7 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod names;
-pub use names::parameter_name;
+pub use names::{control_name, display_name, parameter_name};
 mod operator;
 pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;

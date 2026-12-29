@@ -20,6 +20,7 @@ pub(super) mod parameter;
 #[derive(Default)]
 pub(super) struct Editor {
     snapshot: Option<Result<Snapshot, String>>,
+    read_at: f64,
     editing: bool,
     selected: Option<usize>,
     query: String,
@@ -78,6 +79,33 @@ impl Snapshot {
 impl Editor {
     pub(super) fn refresh(&mut self) {
         self.snapshot = None;
+    }
+
+    /// The saved program is gone from the project. Looks for it again twice a second, as
+    /// `CustomDeviceCard.Poll` in Nota DAW does.
+    pub(super) fn source_missing(
+        &mut self,
+        ui: &Ui,
+        session: &ProjectSession,
+        device: Device,
+    ) -> bool {
+        const INTERVAL: f64 = 0.5;
+        fn missing(snapshot: &Result<Snapshot, String>) -> bool {
+            matches!(snapshot, Err(error) if error == crate::custom_devices::MISSING_SOURCE)
+        }
+        let now = ui.input(|input| input.time);
+        if now - self.read_at >= INTERVAL {
+            self.snapshot.take_if(|snapshot| missing(snapshot));
+        }
+        let missing = missing(self.snapshot.get_or_insert_with(|| {
+            self.read_at = now;
+            Snapshot::read(session, device)
+        }));
+        if missing {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(INTERVAL));
+        }
+        missing
     }
 
     pub(super) fn show(

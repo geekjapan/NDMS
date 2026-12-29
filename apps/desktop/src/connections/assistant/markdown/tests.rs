@@ -126,3 +126,220 @@ fn reply_formats_prose_and_tables_but_leaves_code_and_escapes_literal() {
         vec![egui::OutputCommand::CopyText(markdown.into())]
     );
 }
+
+struct Page {
+    /// Each drawn text with its left edge and its top.
+    texts: Vec<(String, egui::Pos2)>,
+    italic: Vec<String>,
+    strong: Vec<String>,
+    links: Vec<String>,
+}
+
+impl Page {
+    fn new(markdown: &str) -> Self {
+        let ctx = egui::Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let frame = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(ui, markdown);
+                    });
+                },
+            )
+        };
+        frame();
+        let output = frame();
+        let mut page = Self {
+            texts: vec![],
+            italic: vec![],
+            strong: vec![],
+            links: output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Link)
+                .map(|(_, node)| node.label().unwrap().to_owned())
+                .collect(),
+        };
+        for shape in &output.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let job = &text.galley.job;
+            page.texts.push((job.text.clone(), text.pos));
+            for span in &job.sections {
+                let words = job.text[span.byte_range.clone()].to_owned();
+                if span.format.italics {
+                    page.italic.push(words);
+                } else if span.format.font_id.size == 14.0 {
+                    page.strong.push(words);
+                }
+            }
+        }
+        page
+    }
+
+    fn at(&self, text: &str) -> egui::Pos2 {
+        self.texts
+            .iter()
+            .find(|(drawn, _)| drawn == text)
+            .unwrap_or_else(|| panic!("{:?} lacks {text:?}", self.texts))
+            .1
+    }
+
+    fn words(&self) -> Vec<&str> {
+        self.texts.iter().map(|(text, _)| text.as_str()).collect()
+    }
+}
+
+#[test]
+fn lists_keep_their_markers_order_and_nesting() {
+    let page = Page::new(
+        "* Drums\n  * Kick\n    goes on\n    * Deep\n  * Snare\n* Bass\n\n\
+         3. Third\n   - Under third\n4. Fourth\n\n+ Plus\n\t- Tab",
+    );
+    assert_eq!(
+        page.words(),
+        [
+            "•",
+            "Drums",
+            "•",
+            "Kick goes on",
+            "•",
+            "Deep",
+            "•",
+            "Snare",
+            "•",
+            "Bass",
+            "3.",
+            "Third",
+            "•",
+            "Under third",
+            "4.",
+            "Fourth",
+            "•",
+            "Plus",
+            "•",
+            "Tab",
+        ]
+    );
+    assert!(page.italic.is_empty());
+    let left = |text| page.at(text).x;
+    assert_eq!(left("Drums"), left("Bass"));
+    assert_eq!(left("Kick goes on"), left("Snare"));
+    assert!(left("Drums") < left("Kick goes on") && left("Kick goes on") < left("Deep"));
+    assert!(left("Third") < left("Under third") && left("Plus") < left("Tab"));
+}
+
+#[test]
+fn a_list_item_holds_code_and_later_paragraphs() {
+    let page = Page::new(
+        "1. Run\n\n   ```\n   a\n     b\n   ```\n\n   Then stop.\n2. Next\nlazy end\n\nOutside",
+    );
+    assert_eq!(
+        page.words(),
+        [
+            "1.",
+            "Run",
+            "a\n  b",
+            "Then stop.",
+            "2.",
+            "Next lazy end",
+            "Outside"
+        ]
+    );
+    assert_eq!(page.at("Run").x, page.at("Then stop.").x);
+    assert!(page.at("Outside").x < page.at("Run").x);
+}
+
+#[test]
+fn prose_that_only_looks_like_a_list_stays_prose() {
+    let page = Page::new("Made in\n1986. A -6 dB pad\n\n***\n\n*Soft* start\n\n-6 dB");
+    assert_eq!(
+        page.words(),
+        ["Made in 1986. A -6 dB pad", "Soft start", "-6 dB"]
+    );
+    assert_eq!(page.italic, ["Soft"]);
+}
+
+#[test]
+fn emphasis_follows_word_edges() {
+    let page = Page::new(
+        "_soft_ __loud__ ***both*** **a *b* c** file_name_here 2 * 3 * 4 _open and snake_case_",
+    );
+    assert_eq!(
+        page.italic,
+        ["soft", "both", "b", "open and snake", "_", "case"]
+    );
+    assert_eq!(page.strong, ["loud", "a ", " c"]);
+    let text = page.words().concat();
+    assert_eq!(
+        text,
+        "soft loud both a b c file_name_here 2 * 3 * 4 open and snake_case"
+    );
+}
+
+#[test]
+fn tables_need_no_outer_pipes() {
+    let page = Page::new(
+        "Levels:\nName | Peak\n:--- | ---:\nKick | -3\n`a|b` | _-6_\n\nafter | all\n\n- a | b\n  --|--\n  c | d",
+    );
+    assert_eq!(
+        page.words(),
+        [
+            "Levels:",
+            "Name",
+            "Peak",
+            "Kick",
+            "-3",
+            "a|b",
+            "-6",
+            "after | all",
+            "•",
+            "a",
+            "b",
+            "c",
+            "d"
+        ]
+    );
+    assert_eq!(page.strong, ["Name", "Peak", "a", "b"]);
+    assert_eq!(page.at("Name").x, page.at("Kick").x);
+    assert_eq!(page.at("Kick").y, page.at("-3").y);
+    assert!(page.at("Kick").x < page.at("-3").x);
+}
+
+#[test]
+fn bare_addresses_link_only_where_the_reply_may_open_them() {
+    let mut page = Page::new(
+        "See www.example.org/a_b, _https://example.org/c_ and http://plain.test \
+         www.nodot mailto:a@b.test ftp://f.test awww.example.org",
+    );
+    page.links.sort_unstable();
+    assert_eq!(page.links, ["https://example.org/c", "www.example.org/a_b"]);
+    assert_eq!(
+        inline::targets("See www.example.org/a_b and [it](https://example.org)"),
+        ["https://www.example.org/a_b", "https://example.org"]
+    );
+}
+
+#[test]
+fn quotes_hold_lists_and_deep_nesting_ends() {
+    let page = Page::new("> [!TIP]\n> Try\n>\n> * one\n> * two");
+    assert_eq!(page.words(), ["Tip", "Try", "•", "one", "•", "two"]);
+    let deep = format!("{}end", "> ".repeat(5000));
+    assert!(Page::new(&deep).words().concat().ends_with("end"));
+    let deep = format!("{}end", "- ".repeat(5000));
+    assert!(Page::new(&deep).words().concat().ends_with("end"));
+    Page::new(&"*a **b _c ".repeat(5000));
+}
