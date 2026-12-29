@@ -315,19 +315,6 @@ pub(crate) fn saved_envelope(
         .collect()
 }
 
-fn validate_midi_right_edge(clip: &Value, length: f64) -> Result<(), SessionError> {
-    if clip["loop"].is_null()
-        && items(&clip["notes"]).iter().any(|note| {
-            note["start"].as_f64().unwrap_or(0.) + note["length"].as_f64().unwrap_or(0.) > length
-        })
-    {
-        return Err(SessionError::InvalidEdit(
-            "new clip length would conceal notes",
-        ));
-    }
-    Ok(())
-}
-
 fn trim_midi(clip: &mut Value, start: f64, new_length: Option<f64>) -> Result<(), SessionError> {
     let previous_start = beat(clip, "startBeat", 0.)?;
     let previous_length = beat(clip, "lengthBeats", 0.)?;
@@ -393,9 +380,6 @@ fn trim_midi(clip: &mut Value, start: f64, new_length: Option<f64>) -> Result<()
             }
         }
         object(clip, "midi clip")?.remove("clipSourceId");
-    }
-    if new_length.is_some() {
-        validate_midi_right_edge(clip, length)?;
     }
     set_number(clip, "startBeat", start, 0.)?;
     set_number(clip, "lengthBeats", length, 0.)?;
