@@ -37,6 +37,13 @@ common.record_input	Record input
 common.sample	Sample
 common.save_preset	Save preset
 common.solo	Solo
+common.attack	Attack
+common.decay	Decay
+common.sustain	Sustain
+common.release	Release
+common.type_value	Type value…
+control.value_entry.parameter	Parameter
+control.value_entry.reset_to_default	Reset to default
 common.volume	Volume
 about.audio_engine	Audio engine
 about.contributors	Contributors

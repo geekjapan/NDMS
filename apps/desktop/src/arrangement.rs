@@ -34,6 +34,7 @@ mod audio_waveform;
 use audio_waveform::AudioWaveform;
 mod automation;
 pub(crate) use automation::automation_notice;
+mod clip_adsr;
 mod clip_edits;
 pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
@@ -169,6 +170,8 @@ pub struct Arrangement {
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
+    adsr_entry: Option<clip_adsr::Entry>,
+    adsr_menu: Option<(ClipId, audio_view::Handle)>,
     waveform_details: std::collections::HashMap<(ClipId, bool), (u64, audio_tools::Detail)>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
@@ -241,6 +244,8 @@ impl Default for Arrangement {
             drag: None,
             sample_hover: None,
             adsr_drag: None,
+            adsr_entry: None,
+            adsr_menu: None,
             waveform_details: Default::default(),
             drag_edges: Vec::new(),
             picked_alone: false,
@@ -3088,6 +3093,11 @@ impl Arrangement {
             )
         });
         let shaping = adsr_edit.as_ref().is_some_and(|edit| edit.owns_pointer);
+        let shape = (id, session.stamp());
+        let on_handle = adsr_edit.is_some() && {
+            let adsr = audio_view::read_adsr(authored);
+            self.press_adsr(ui, &response, shape, adsr_frame, adsr)
+        };
         let partner = selected_partners.contains(&id);
         if !shaping
             && response.is_pointer_button_down_on()
@@ -3122,7 +3132,8 @@ impl Arrangement {
             self.begin_selection(&response, session.stamp(), modifiers);
         }
         let start_drag = start_drag && !band;
-        let selecting = response.clicked() || response.secondary_clicked() || start_drag;
+        let selecting =
+            !on_handle && (response.clicked() || response.secondary_clicked() || start_drag);
         if selecting && let Some(pointer) = response.interact_pointer_pos() {
             self.paste_cursor = scale.beat(pointer.x).max(0.0);
         }
@@ -3207,15 +3218,10 @@ impl Arrangement {
             }
         }
         if let Some(adsr) = adsr_edit.as_ref().and_then(|edit| edit.commit) {
-            commands.extend(
-                linked_targets(session, song, track, index, self.picked_alone)
-                    .into_iter()
-                    .filter(|target| matches!(target.clip.content, ClipContent::Audio { .. }))
-                    .map(|target| Command::SetAudioClipAdsr {
-                        clip: target.id,
-                        adsr,
-                    }),
-            );
+            let alone = self.picked_alone;
+            commands.extend(clip_adsr::commands(
+                session, song, track, index, alone, adsr,
+            ));
         }
         let audio_trim = matches!(clip.content, ClipContent::Audio { .. })
             && arrangement_trim_supported(authored);
@@ -3249,6 +3255,14 @@ impl Arrangement {
         };
         self.clip_keys(ui, &response, session, song, commands);
         response.context_menu(|ui| {
+            let adsr = adsr_frame.fit(audio_view::read_adsr(authored));
+            if let Some(reset) = self.adsr_menu(ui, shape, adsr, language) {
+                let alone = self.picked_alone;
+                commands.extend(reset.into_iter().flat_map(|adsr| {
+                    clip_adsr::commands(session, song, track, index, alone, adsr)
+                }));
+                return;
+            }
             let picked = self.selected_scope(session, song);
             if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
                 let count = language
@@ -3662,6 +3676,20 @@ impl Arrangement {
                 adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
+        let typed = self.show_adsr_entry(
+            ui.ctx(),
+            painter.clip_rect(),
+            shape,
+            adsr_frame,
+            audio_view::read_adsr(authored),
+            song.tempo.clock_bpm(self.playhead),
+        );
+        if let Some(adsr) = typed {
+            let alone = self.picked_alone;
+            commands.extend(clip_adsr::commands(
+                session, song, track, index, alone, adsr,
+            ));
+        }
     }
 
     fn waveform_detail(

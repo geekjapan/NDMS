@@ -18,7 +18,7 @@ pub(crate) enum Scale {
 }
 
 impl Scale {
-    pub(super) fn format(self, value: f64) -> String {
+    pub(crate) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
             Self::Gain => {
@@ -30,14 +30,7 @@ impl Scale {
                 }
             }
             Self::PadDecay if value >= 0.999 => "hold".into(),
-            Self::PadDecay => {
-                let seconds = 0.02 * 100.0_f64.powf(value);
-                if seconds < 0.9995 {
-                    format!("{:.0} ms", seconds * 1000.0)
-                } else {
-                    format!("{seconds:.2} s")
-                }
-            }
+            Self::PadDecay => time_text(0.02 * 100.0_f64.powf(value)),
             Self::Pan | Self::PadPan => {
                 let full = if matches!(self, Self::Pan) {
                     100.0
@@ -68,7 +61,7 @@ impl Scale {
         }
     }
 
-    pub(super) fn parse(self, text: &str, max: f64) -> Option<f64> {
+    pub(crate) fn parse(self, text: &str, max: f64) -> Option<f64> {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
@@ -119,6 +112,15 @@ fn parse_note(text: &str) -> Option<f64> {
     let octave: i32 = octave.trim().parse().ok()?;
     let note = octave.checked_add(1)?.checked_mul(12)? + natural + shift;
     Some(f64::from(note))
+}
+
+/// NotaNum.cs 80-81.
+pub(crate) fn time_text(seconds: f64) -> String {
+    if seconds < 0.9995 {
+        format!("{:.0} ms", seconds * 1000.0)
+    } else {
+        format!("{seconds:.2} s")
+    }
 }
 
 fn clean(text: &str) -> String {

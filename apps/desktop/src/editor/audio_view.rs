@@ -226,7 +226,7 @@ fn attack_level(adsr: ClipAdsr) -> f64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     Attack,
     Decay,
     Release,
@@ -303,7 +303,7 @@ impl Stage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Handle {
+pub(crate) enum Handle {
     Attack,
     DecaySustain,
     Release,
@@ -320,7 +320,7 @@ pub(crate) struct AdsrFrame {
 impl AdsrFrame {
     pub(crate) const MIN_WIDTH: f32 = 12.0;
 
-    fn fit(self, mut a: ClipAdsr) -> ClipAdsr {
+    pub(crate) fn fit(self, mut a: ClipAdsr) -> ClipAdsr {
         a.attack = a.attack.min(self.length);
         a.decay = a.decay.min(self.length - a.attack);
         a.release = a.release.min(self.length);
@@ -354,6 +354,20 @@ impl AdsrFrame {
 
     pub(super) fn over_handle(self, pos: Pos2, adsr: ClipAdsr, alt: bool) -> bool {
         self.hit(pos, self.fit(adsr), alt, false).is_some()
+    }
+
+    /// The square under `pos`. The lines between the squares have no value to type.
+    pub(crate) fn handle_at(self, pos: Pos2, adsr: ClipAdsr) -> Option<Handle> {
+        self.hit(pos, self.fit(adsr), false, false)
+    }
+
+    pub(crate) fn handle_point(self, handle: Handle, adsr: ClipAdsr) -> Pos2 {
+        let [attack, decay, release] = self.points(adsr);
+        match handle {
+            Handle::Attack => attack,
+            Handle::Release => release,
+            _ => decay,
+        }
     }
 
     fn hit(self, pos: Pos2, mut a: ClipAdsr, alt: bool, double: bool) -> Option<Handle> {
@@ -541,6 +555,27 @@ impl AdsrFrame {
 }
 
 impl Handle {
+    /// What a double-click leaves of the stages that the handle sets.
+    pub(crate) fn reset(self, mut adsr: ClipAdsr) -> ClipAdsr {
+        if matches!(self, Self::Attack | Self::Shared) {
+            adsr.attack = 0.0;
+            adsr.attack_curve = 0.0;
+        }
+        if matches!(self, Self::DecaySustain | Self::Shared) {
+            adsr.decay = 0.0;
+            adsr.decay_curve = 0.0;
+            adsr.sustain = 1.0;
+        }
+        if self == Self::Release {
+            adsr.release = 0.0;
+            adsr.release_curve = 0.0;
+        }
+        if let Self::Bend(stage) = self {
+            *stage.curve(&mut adsr) = 0.0;
+        }
+        adsr
+    }
+
     fn readout(self, mut adsr: ClipAdsr, bpm: f64) -> String {
         let ms = |beats: f64| beats * 60_000.0 / bpm.max(1.0);
         match self {
@@ -560,7 +595,7 @@ impl Handle {
     }
 }
 
-pub(super) fn clear_empty_curves(mut adsr: ClipAdsr) -> ClipAdsr {
+pub(crate) fn clear_empty_curves(mut adsr: ClipAdsr) -> ClipAdsr {
     if adsr.attack == 0.0 {
         adsr.attack_curve = 0.0;
     }
@@ -729,23 +764,7 @@ pub(crate) fn adsr_interaction(
     };
     result.hot = pointer.and_then(|pos| frame.hit(pos, a, alt, double));
     if let Some(hot) = result.hot.filter(|_| double) {
-        let mut next = a;
-        if matches!(hot, Handle::Attack | Handle::Shared) {
-            next.attack = 0.0;
-            next.attack_curve = 0.0;
-        }
-        if matches!(hot, Handle::DecaySustain | Handle::Shared) {
-            next.decay = 0.0;
-            next.decay_curve = 0.0;
-            next.sustain = 1.0;
-        }
-        if hot == Handle::Release {
-            next.release = 0.0;
-            next.release_curve = 0.0;
-        }
-        if let Handle::Bend(stage) = hot {
-            *stage.curve(&mut next) = 0.0;
-        }
+        let next = hot.reset(a);
         result.preview = next;
         result.commit = (next != authored).then_some(next);
         result.owns_pointer = true;

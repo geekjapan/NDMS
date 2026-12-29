@@ -1203,3 +1203,6 @@ fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
     assert_eq!(spans(&ui, 2), [(1., 6.)]);
     ui.history_and_save(&before);
 }
+
+#[path = "clip_adsr_tests.rs"]
+mod clip_adsr_tests;
