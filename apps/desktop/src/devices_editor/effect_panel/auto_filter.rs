@@ -5,7 +5,9 @@
 use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 
-use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
+use super::compact::{
+    Controls, LFO_DIVISIONS, PERCENT, Scale, WIDE, card_columns, number_row, selector_row,
+};
 use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::units::FILTER_DRIVE;
@@ -18,7 +20,11 @@ const ENV_AMOUNT: usize = 5;
 const LFO_AMOUNT: usize = 9;
 const LFO_OFFSET: usize = 24;
 const TARGET: usize = 21;
-const TARGETS: [&str; 3] = ["Cutoff", "Resonance", "Both"];
+const TARGETS: [&str; 3] = ["Freq", "Reso", "Both"];
+/// Three dials in a row, the output strip under the right panel.
+const RIGHT: f32 = 296.0;
+/// The graph and its caption stand as high as the three dials beside them. XL grows from here.
+const WIDE_GRAPH: f32 = 240.0;
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     response_graph(ui, panel, 120.0);
@@ -51,13 +57,14 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
 pub(super) fn show_at_height(ui: &mut Ui, panel: &mut Panel<'_>, height: Option<f32>) {
     let controls = Controls::new(panel);
     let tab = tabs(ui, &["Filter", "Envelope", "LFO"]);
-    if ui.available_width() >= 600. {
-        ui.columns(2, |columns| {
-            plot_tab(&mut columns[0], panel, &controls, tab, height);
-            settings(&mut columns[1], panel, &controls, tab);
+    if ui.available_width() >= WIDE {
+        let height = Some(height.unwrap_or(0.0).max(WIDE_GRAPH));
+        card_columns(ui, [None, Some(RIGHT)], |[centre, right]| {
+            plot_tab(centre, panel, &controls, tab, height, true);
+            settings(right, panel, &controls, tab);
         });
     } else {
-        plot_tab(ui, panel, &controls, tab, height);
+        plot_tab(ui, panel, &controls, tab, height, false);
         settings(ui, panel, &controls, tab);
     }
 }
@@ -68,17 +75,18 @@ fn plot_tab(
     controls: &Controls,
     tab: usize,
     height: Option<f32>,
+    wide: bool,
 ) {
     match tab {
         1 => {
-            target(ui, panel, controls, "Envelope →");
+            target_title(ui, panel, controls, "Envelope");
             envelope(ui, panel, height.unwrap_or(116.0));
         }
         2 => {
-            target(ui, panel, controls, "LFO →");
+            target_title(ui, panel, controls, "LFO");
             lfo(ui, panel, height.unwrap_or(116.0));
         }
-        _ => response(ui, panel, height.unwrap_or(120.0), controls),
+        _ => response(ui, panel, height.unwrap_or(120.0), controls, wide),
     }
 }
 
@@ -87,7 +95,11 @@ fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize)
         1 => envelope_controls(ui, panel, controls),
         2 => lfo_controls(ui, panel, controls),
         _ => {
-            target(ui, panel, controls, "Modulation");
+            ui.label("Modulation");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Target");
+                controls.segments(ui, panel, TARGET, "Target", &TARGETS);
+            });
             panel.dials(
                 ui,
                 &[
@@ -241,9 +253,26 @@ fn lfo_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     panel.dials(ui, &dials[usize::from(synced)..]);
 }
 
-fn target(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, label: &str) {
-    ui.label(label);
-    controls.segments(ui, panel, TARGET, label, &TARGETS);
+/// The graph's title names what its source moves, and picks it (AutoFilterDeviceBody.cs:462-480).
+fn target_title(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, source: &str) {
+    const NAMES: [&str; 3] = ["Freq", "Reso", "Freq + Reso"];
+    let current = (panel.value(TARGET) * 2.0).round() as usize;
+    let title = egui::Button::new(format!("{source} → {}", NAMES[current])).frame(false);
+    let title = ui
+        .horizontal(|ui| ui.add(title))
+        .inner
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Pick the modulation target");
+    controls.automation(ui, panel, TARGET, &title, None);
+    egui::Popup::menu(&title)
+        .id(title.id.with("target"))
+        .show(|ui| {
+            for (i, name) in NAMES.into_iter().enumerate() {
+                if ui.selectable_label(i == current, name).clicked() {
+                    panel.set(TARGET, i as f64 / 2.0);
+                }
+            }
+        });
 }
 
 fn hz(value: f64) -> f64 {
@@ -284,19 +313,35 @@ impl Response {
     }
 }
 
-fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, controls: &Controls) {
-    response_graph(ui, panel, height);
-    controls.segments(ui, panel, 2, "Type", &["LP", "BP", "HP", "Notch"]);
-    controls.segments(ui, panel, 3, "Slope", &["12 dB/oct", "24 dB/oct"]);
-    controls.segments(ui, panel, 18, "Circuit", &["Clean", "Analog"]);
-    panel.dials(
-        ui,
-        &[
-            Dial::new(0, "Freq"),
-            Dial::new(1, "Res"),
-            Dial::new(4, "Morph"),
-        ],
-    );
+fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, controls: &Controls, wide: bool) {
+    let dials = [
+        Dial::new(0, "Freq"),
+        Dial::new(1, "Res"),
+        Dial::new(4, "Morph"),
+    ];
+    let types = ["LP", "BP", "HP", "Notch"];
+    let circuits = ["Clean", "Analog"];
+    if wide {
+        card_columns(ui, [None, Some(92.0)], |[graph, knobs]| {
+            response_graph(graph, panel, height);
+            for dial in &dials {
+                panel.dials(knobs, std::slice::from_ref(dial));
+            }
+        });
+        selector_row(ui, |ui| {
+            controls.segments(ui, panel, 2, "Type", &types);
+            ui.add_space(6.0);
+            controls.segments(ui, panel, 3, "Slope dB/oct", &["12", "24"]);
+            ui.add_space(6.0);
+            controls.segments(ui, panel, 18, "Circuit", &circuits);
+        });
+    } else {
+        response_graph(ui, panel, height);
+        controls.segments(ui, panel, 2, "Type", &types);
+        controls.segments(ui, panel, 3, "Slope", &["12 dB/oct", "24 dB/oct"]);
+        controls.segments(ui, panel, 18, "Circuit", &circuits);
+        panel.dials(ui, &dials);
+    }
     let cutoff = panel
         .scope
         .first()

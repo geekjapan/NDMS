@@ -74,6 +74,15 @@ impl Editor {
         self.apply(commands, index, raw);
     }
 
+    /// Pick the modulation target from the title over the Envelope or LFO graph
+    /// (AutoFilterDeviceBody.cs:316, 359 and 462-480).
+    fn aim(&mut self, title: &str, name: &str, raw: f64) {
+        self.tab(title);
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.click(name, 21, raw);
+    }
+
     fn apply(&mut self, commands: Vec<Command>, index: usize, raw: f64) {
         assert!(
             matches!(&commands[..], [Command::SetDeviceParameter { index:i, value, .. }]
@@ -176,9 +185,9 @@ fn auto_filter_envelope_hold_and_key_gain_reach_the_rendered_track() {
     ui.click("Up", 5, 0.69);
     ui.click("Hold", 8, 1.);
     ui.type_value("∞", "100 ms", 22, 0.5);
-    ui.click("Both", 21, 1.);
+    ui.aim("Envelope → Freq", "Freq + Reso", 1.);
     editor::text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% +38%");
-    ui.click("Cutoff", 21, 0.);
+    ui.aim("Envelope → Freq + Reso", "Freq", 0.);
     assert!(editor::find_text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% +38%").is_none());
     ui.verify_audio_edit(|ui| {
         let commands = ui.set_value("Key gain dB", 12.);
@@ -205,9 +214,9 @@ fn auto_filter_wave_sync_division_retrigger_and_stereo_use_the_lfo() {
     ui.apply(ui.press("Stereo 90°", PointerButton::Secondary), 20, 0.75);
     ui.type_value("0°", "90°", 24, 0.25);
     ui.type_value("0%", "75%", 9, 0.75);
-    ui.click("Both", 21, 1.);
+    ui.aim("LFO → Freq", "Freq + Reso", 1.);
     editor::text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% ±38%");
-    ui.click("Cutoff", 21, 0.);
+    ui.aim("LFO → Freq + Reso", "Freq", 0.);
     ui.verify_audio_edit(|ui| ui.click("Saw", 11, 0.5));
     ui.click("S&H", 11, 1.);
     ui.verify_audio_edit(|ui| ui.click("LFO on", 16, 0.));
@@ -265,7 +274,8 @@ fn forge_stage_controls_bind_to_each_algorithm_drive_feedback_and_shape() {
             ("Diode", 0.2),
             ("Fuzz", 0.6),
             ("Fold", 1.),
-            ("Digital", 0.8),
+            // ForgeViews.cs:33 shortens the chip. The stage tile keeps "Digital" (31).
+            ("Dig", 0.8),
             ("Tube", 0.),
         ] {
             ui.click(label, base, raw);
@@ -289,7 +299,7 @@ fn forge_route_and_lfo_keep_the_selected_stage_across_edits() {
     for (label, raw) in [
         ("Parallel", 1. / 3.),
         ("M/S", 2. / 3.),
-        ("Multiband", 1.),
+        ("Multi", 1.), // ForgeDeviceBody.cs:46
         ("Serial", 0.),
     ] {
         ui.verify_audio_edit(|ui| ui.click(label, 6, raw));
@@ -479,7 +489,12 @@ fn every_parameter_keeps_an_automation_control_on_the_large_card() {
         (
             17,
             36,
-            &[&["Global shape"], &["Stage 1"], &["Stage 2"], &["Stage 3"]],
+            &[
+                &["Master offsets"], // Forge.h:15-17
+                &["Stage 1"],
+                &["Stage 2"],
+                &["Stage 3"],
+            ],
         ),
         (
             21,
@@ -645,7 +660,7 @@ fn field(ui: &Editor, name: &str) -> String {
         .unwrap_or_else(|| panic!("no text in {name}"))
 }
 
-/// AutoFilterDeviceBody.cs:566 and 583 read a drive up to 0.1 % as "off".
+/// AutoFilterDeviceBody.cs:566 and 580 read a drive up to 0.1 % as "off".
 #[test]
 fn auto_filter_drive_reads_off_at_zero_and_takes_off_as_a_value() {
     let mut ui = Editor::new(7);
@@ -693,5 +708,200 @@ fn forge_feedback_reads_a_dash_at_zero_and_takes_it_as_a_value() {
         let drive = format!("S{} drive %", stage + 1);
         ui.apply(ui.set_value(&drive, 0.), index - 2, 0.);
         assert_eq!(field(&ui, &drive), "0");
+    }
+}
+
+/// AutoFilterDeviceBody.cs:462-486: the chips read Freq, Reso and Both; the Envelope and LFO
+/// graphs carry the target in their title, and the title picks it.
+#[test]
+fn auto_filter_names_its_target_like_the_pinned_card_on_every_tab() {
+    let mut ui = Editor::new(7);
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Target");
+    for (chip, raw, name) in [
+        ("Reso", 0.5, "Reso"),
+        ("Both", 1., "Freq + Reso"),
+        ("Freq", 0., "Freq"),
+    ] {
+        let shapes = ui.frame(vec![]).0.shapes;
+        let right = editor::text_position(&shapes, "Target").x;
+        let at = texts(&shapes, chip)
+            .into_iter()
+            .find(|at| at.x > right)
+            .unwrap();
+        let commands = ui
+            .frame(click(at, PointerButton::Primary, Modifiers::NONE))
+            .1;
+        ui.apply(commands, 21, raw);
+        for (tab, source) in [("Envelope", "Envelope"), ("LFO", "LFO")] {
+            ui.tab(tab);
+            editor::text_position(&ui.frame(vec![]).0.shapes, &format!("{source} → {name}"));
+        }
+        ui.tab("Filter");
+    }
+    ui.tab("Envelope");
+    ui.aim("Envelope → Freq", "Reso", 0.5);
+    ui.aim("Envelope → Reso", "Freq + Reso", 1.);
+    ui.song.undo(ui.song.stamp()).unwrap();
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Envelope → Reso");
+}
+
+fn texts(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<Pos2> {
+    shapes
+        .iter()
+        .filter_map(|entry| match &entry.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn in_row(points: &[Pos2]) -> bool {
+    points
+        .windows(2)
+        .all(|pair| (pair[0].y - pair[1].y).abs() < 1.5 && pair[0].x < pair[1].x)
+}
+
+fn stacked(points: &[Pos2]) -> bool {
+    points.windows(2).all(|pair| pair[0].y + 4. < pair[1].y)
+}
+
+/// CardLayout.cs:8-14 and AutoFilterDeviceBody.cs:273-300, 562-570.
+#[test]
+fn wide_auto_filter_puts_knobs_beside_the_graph_and_the_output_under_the_right_panel() {
+    let ui = Editor::new(7);
+    let output = ui.frame(vec![]).0;
+    let graph = plot(&output);
+    let at = |label| editor::text_position(&output.shapes, label);
+    let knobs = ["Freq", "Res", "Morph"].map(at);
+    assert!(stacked(&knobs), "{knobs:?}");
+    for knob in knobs {
+        assert!(knob.x > graph.right(), "{knob:?} {graph:?}");
+        assert!(graph.y_range().contains(knob.y), "{knob:?} {graph:?}");
+    }
+    let row = ["LP", "BP", "HP", "Notch", "12", "24", "Clean", "Analog"].map(at);
+    assert!(in_row(&row), "{row:?}");
+    assert!(row[0].y > graph.bottom() && row[0].x > graph.left());
+
+    let panel = ["Modulation", "Target", "Env amount", "Drive"].map(at);
+    assert!(stacked(&panel), "{panel:?}");
+    assert!(panel.iter().all(|at| at.x > knobs[2].x + 20.), "{panel:?}");
+    let strip = ["Drive", "Dry/wet", "Gain"].map(at);
+    assert!(in_row(&strip), "{strip:?}");
+    for (tab, first) in [("Envelope", "Envelope on key"), ("LFO", "LFO on")] {
+        ui.tab(tab);
+        let output = ui.frame(vec![]).0;
+        let graph = plot(&output);
+        let at = |label| editor::text_position(&output.shapes, label);
+        assert!(at(first).x > graph.right());
+        let strip = ["Drive", "Dry/wet", "Gain"].map(at);
+        assert!(in_row(&strip) && strip[0].x > graph.right(), "{strip:?}");
+        assert!(strip[0].y > at(first).y);
+    }
+}
+
+/// ForgeDeviceBody.cs:153-240 (left), 243-266 (centre), 269-351 (right).
+#[test]
+fn wide_forge_shows_stages_curve_and_shape_in_three_columns() {
+    let ui = Editor::new(17);
+    let output = ui.frame(vec![]).0;
+    let graph = plot(&output);
+    let at = |label| editor::text_position(&output.shapes, label);
+    let routes = ["Serial", "Parallel", "M/S", "Multi"].map(at);
+    assert!(in_row(&routes) && routes[3].x < graph.left(), "{routes:?}");
+    let stages = ["Stage 1", "Stage 2", "Stage 3"].map(at);
+    assert!(stacked(&stages), "{stages:?}");
+    assert!(stages[0].y > routes[0].y);
+    assert!(stages.iter().all(|at| at.x < graph.left()), "{stages:?}");
+
+    let macros = ["Amount dB", "Dry/wet %", "Out dB"].map(at);
+    assert!(in_row(&macros), "{macros:?}");
+    for label in macros {
+        assert!(graph.x_range().contains(label.x) && label.y < graph.top());
+    }
+    let shape = [
+        "Shape · Stage 1",
+        "Tube",
+        "Bias %",
+        "LFO → Drive %",
+        "OVERSAMPLE",
+        "8×",
+    ]
+    .map(at);
+    assert!(stacked(&shape[..5]), "{shape:?}");
+    assert!(shape.iter().all(|at| at.x > graph.right()), "{shape:?}");
+}
+
+/// CardLayout.cs:8-14 and PrismDeviceBody.cs:246-290, 295-370, 385-420, 427-575.
+#[test]
+fn wide_prism_keeps_bands_in_the_centre_and_meters_or_detector_on_the_right() {
+    let ui = Editor::new(21);
+    let output = ui.frame(vec![]).0;
+    let graph = plot(&output);
+    let at = |label| editor::text_position(&output.shapes, label);
+    let rows = [
+        "Low · 2.00:1 / off",
+        "Mid · 2.00:1 / off",
+        "High · 2.00:1 / off",
+    ]
+    .map(at);
+    assert!(stacked(&rows) && rows[0].y > graph.bottom(), "{rows:?}");
+    assert!(rows.iter().all(|at| at.x < graph.right()), "{rows:?}");
+    let panel = ["3 bands", "Gain reduction · dB", "Solo L", "Amount %"].map(at);
+    assert!(stacked(&panel), "{panel:?}");
+    assert!(panel.iter().all(|at| at.x > graph.right()), "{panel:?}");
+
+    ui.tab("Band detail");
+    let output = ui.frame(vec![]).0;
+    let graph = plot(&output);
+    let at = |label| editor::text_position(&output.shapes, label);
+    let knobs = ["Mid · Above", "Below", "Auto makeup"].map(at);
+    assert!(knobs[0].y < knobs[1].y);
+    for knob in knobs {
+        assert!(knob.x > graph.right(), "{knob:?} {graph:?}");
+    }
+    assert!(graph.y_range().contains(knobs[0].y));
+    let threshold = texts(&output.shapes, "Threshold");
+    assert!(
+        threshold
+            .iter()
+            .all(|at| at.x > graph.right() && at.x < knobs[2].x)
+    );
+
+    ui.tab("Time");
+    let output = ui.frame(vec![]).0;
+    let graph = plot(&output);
+    let at = |label| editor::text_position(&output.shapes, label);
+    assert!(at("Low auto release").y > graph.bottom());
+    assert!(at("Low auto release").x < graph.right());
+    let detector = ["RMS", "Lookahead ms", "Amount %"].map(at);
+    assert!(stacked(&detector), "{detector:?}");
+    assert!(detector.iter().all(|at| at.x > graph.right()));
+}
+
+/// The host asserts on every frame that the panel stays inside its width.
+#[test]
+fn panels_fit_from_the_inspector_to_a_wide_window() {
+    let tabs: [(u32, &[&str]); 3] = [
+        (7, &["Filter", "Envelope", "LFO"]),
+        (17, &["Stage 1", "Stage 2", "Stage 3"]),
+        (21, &["Bands", "Band detail", "Time"]),
+    ];
+    for (kind, tabs) in tabs {
+        for width in [246., 330., 610., 616., 700., 1000.] {
+            let ui = Editor::new(kind);
+            let frame = |events| {
+                frame_in_viewport(&ui.ctx, &ui.song, events, egui::vec2(width, 1600.), None).0
+            };
+            for label in tabs {
+                let at = editor::text_position(&frame(vec![]).shapes, label);
+                frame(click(at, PointerButton::Primary, Modifiers::NONE));
+                let output = frame(vec![]);
+                let graph = plot(&output);
+                assert!(graph.width() >= 100., "{kind} {label} {width}: {graph:?}");
+                assert!(graph.right() <= width, "{kind} {label} {width}: {graph:?}");
+            }
+        }
     }
 }

@@ -49,7 +49,7 @@ pub(in crate::devices_editor) enum Quantity {
 }
 
 // Percentages that read as a word up to a small raw value.
-/// AutoFilterDeviceBody.cs:566 and 583.
+/// AutoFilterDeviceBody.cs:566 and 580.
 pub(in crate::devices_editor) const FILTER_DRIVE: Quantity = Quantity::PercentOr("off", 0.001);
 /// ForgeDeviceBody.cs:99.
 pub(in crate::devices_editor) const FORGE_FEEDBACK: Quantity = Quantity::PercentOr("—", 0.005);

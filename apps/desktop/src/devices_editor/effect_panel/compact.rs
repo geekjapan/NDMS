@@ -372,6 +372,56 @@ impl Controls {
     }
 }
 
+/// The width from which a large card lays out in columns like Nota's.
+pub(super) const WIDE: f32 = 600.0;
+
+/// Side panels keep their width and the centre takes the rest (CardLayout.cs:8-14).
+pub(super) fn card_columns<const N: usize>(
+    ui: &mut Ui,
+    widths: [Option<f32>; N],
+    show: impl FnOnce(&mut [Ui; N]),
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let fixed: f32 = widths.iter().flatten().sum();
+    let open = widths.iter().filter(|width| width.is_none()).count();
+    let rest = (ui.available_width() - gap * (N - 1) as f32 - fixed).max(0.0) / open.max(1) as f32;
+    let top = ui.next_widget_position();
+    let mut left = top.x;
+    let mut columns = widths.map(|width| {
+        let width = width.unwrap_or(rest);
+        let area = egui::Rect::from_min_max(
+            egui::pos2(left, top.y),
+            egui::pos2(left + width, ui.max_rect().bottom()),
+        );
+        left += width + gap;
+        let mut column = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::top_down_justified(egui::Align::LEFT)),
+        );
+        column.set_width(width);
+        column
+    });
+    show(&mut columns);
+    let bottom = columns
+        .iter()
+        .map(|column| column.min_rect().bottom())
+        .fold(top.y, f32::max);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        top,
+        egui::pos2(left - gap, bottom),
+    ));
+}
+
+/// Selectors side by side, close enough to share one row of a column.
+pub(super) fn selector_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding.x = 6.0;
+        show(ui);
+    });
+}
+
 /// Keep the inputs aligned even when their labels wrap to different heights.
 pub(super) fn number_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
