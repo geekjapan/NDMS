@@ -154,7 +154,8 @@ def ndms_api(root):
             '&& (name != "reload_controller_profiles" || can_reload_profiles) };',
             "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() .chain(can_copy.then_some(&crate::project_history::SWITCH_OPERATION)) "
             ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
-            ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .collect();",
+            ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) "
+            ".chain( crate::host_tools::DESTROY_OPERATIONS .iter() .filter(|(name, _)| host_available(name)), ) .collect();",
             "serialize(&(edits, reads, destructive, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available',
@@ -182,7 +183,10 @@ def ndms_api(root):
     host = (source / "host_tools.rs").read_text(encoding="utf-8")
     host_reads = rust_entries(host, "READ_OPERATIONS")
     host_changes = rust_entries(host, "CHANGE_OPERATIONS")
-    if host_reads != {"controller_sent"} or host_changes != {"controller_inject"}:
+    host_destroys = rust_entries(host, "DESTROY_OPERATIONS")
+    if (host_reads != {"controller_sent"}
+            or host_changes != {"controller_inject", "convert_audio_to_midi", "separate_stems"}
+            or host_destroys != {"export_master", "export_stems"}):
         raise ValueError("unexpected reviewed host operations")
     require(" ".join(worker.split()),
             "let host_available = move |name: &str| direct && offered.iter().any(|operation| operation == name);",
@@ -195,6 +199,7 @@ def ndms_api(root):
             "nota.controller_sent = args => stage('controller_sent', args, checkNumber); }")
     changes = unique([*changes, *midi_changes, *host_changes])
     reads = unique([*reads, *host_reads])
+    destroys = unique([*destroys, *host_destroys])
     destroys = unique([*destroys, *midi_destroys])
     kits = rust_entries((source / "factory_kits.rs").read_text(encoding="utf-8"), "OPERATIONS")
     require(wire, ".chain(crate::live::READ_OPERATIONS)")
@@ -305,9 +310,12 @@ def ndms_api(root):
     entries["preview_file"]["requires"] += " for the selected shared sample"
     for name in session:
         entries[name]["source"] = "crates/scripts/src/playback.rs"
-    for name in host_reads | host_changes:
+    for name in host_reads | host_changes | host_destroys:
+        permission = ("virtual test port permission" if name.startswith("controller_") else
+                      "a declared destroy tool and owner-selected destination" if name in host_destroys else
+                      "approved local model and clip analysis permission")
         entries[name].update(source="crates/scripts/src/host_tools.rs",
-                             requires="direct local run with virtual test port permission and owner confirmation")
+                             requires=f"direct local run with {permission} and owner confirmation")
     for name in (*midi_changes, *midi_destroys):
         permission = "separate removal permission" if name in destroys else "controller permission"
         if name == "reload_controller_profiles":

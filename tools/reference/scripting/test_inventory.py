@@ -63,6 +63,10 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "destroy" if removal else "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
             self.assertIn("separate removal permission" if removal else "controller permission", inventory[name]["requires"])
+        for name in ("export_master", "export_stems", "convert_audio_to_midi", "separate_stems"):
+            self.assertEqual(inventory[name]["kind"], "destroy" if name.startswith("export_") else "change")
+            self.assertIn("owner confirmation", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
         for name, kind in (("controller_sent", "read"), ("controller_inject", "change")):
             self.assertEqual(inventory[name]["kind"], kind)
             self.assertIn("virtual test port", inventory[name]["requires"])
@@ -132,6 +136,8 @@ class InventoryTest(unittest.TestCase):
             ("prelude.js", "name === 'controller_sent'", "true"),
             ("host_tools.rs", '"controller_inject"', '"controller_sent"'),
             ("host_tools.rs", '"controller_sent"', '"missing"'),
+            ("host_tools.rs", '"export_master"', '"export_stems"'),
+            ("host_tools.rs", '"separate_stems"', '"missing"'),
             ("worker.rs", "direct && offered.iter()", "offered.iter()"),
             ("prelude.js", "callUserTool(name, args", "reference(name, args"),
             ("worker.rs", "reads, destructive, user_operations", "reads, destructive"),

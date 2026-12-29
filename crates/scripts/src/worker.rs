@@ -1873,6 +1873,11 @@ fn install_bridge<'js>(
                 .iter()
                 .filter(|(name, _)| theme_available(name)),
         )
+        .chain(
+            crate::host_tools::DESTROY_OPERATIONS
+                .iter()
+                .filter(|(name, _)| host_available(name)),
+        )
         .collect();
     let operations = serialize(&(edits, reads, destructive, user_operations))?;
     let read_insert_macros = Function::new(ctx.clone(), {
@@ -3032,6 +3037,7 @@ fn registered_argument_names_match_their_published_contracts() {
         ])
         .chain(crate::host_tools::READ_OPERATIONS)
         .chain(crate::host_tools::CHANGE_OPERATIONS)
+        .chain(crate::host_tools::DESTROY_OPERATIONS)
         .chain(crate::controller::CHANGE_OPERATIONS)
         .chain(crate::controller::DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
@@ -3080,6 +3086,7 @@ fn registered_argument_names_match_their_published_contracts() {
                 .iter()
                 .chain(crate::controller::DESTROY_OPERATIONS)
                 .chain(crate::theme::DESTROY_OPERATIONS)
+                .chain(crate::host_tools::DESTROY_OPERATIONS)
                 .chain([&crate::project_history::SWITCH_OPERATION])
                 .any(|(operation, _)| *operation == name),
             "{name}"

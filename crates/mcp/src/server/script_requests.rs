@@ -3,7 +3,14 @@
 use super::*;
 use crate::host_request::{self, HostPublications};
 
-const SCRIPT_TOOLS: &[&str] = &["controller_inject", "controller_sent"];
+const SCRIPT_TOOLS: &[&str] = &[
+    "controller_inject",
+    "controller_sent",
+    "export_master",
+    "export_stems",
+    "convert_audio_to_midi",
+    "separate_stems",
+];
 
 type ScriptReply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 
@@ -43,7 +50,12 @@ impl McpServer {
             names.extend(
                 tools::catalog(&self.toolsets)
                     .map(|tool| tool.name)
-                    .filter(|name| SCRIPT_TOOLS.contains(name) && host.enabled(name)),
+                    .filter(|name| {
+                        SCRIPT_TOOLS.contains(name)
+                            && host.enabled(name)
+                            && (crate::AnalysisKind::tool(name).is_none()
+                                || host.analysis_generation == Some(stamp.generation))
+                    }),
             );
         }
         (host.version, names)

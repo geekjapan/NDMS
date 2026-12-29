@@ -8,8 +8,35 @@ use serde_json::Value;
 use crate::{ScriptError, ScriptRun, ToolAccess, wire::RunMode};
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[("controller_sent", &["portName"])];
-pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] =
-    &[("controller_inject", &["portName", "bytes"])];
+pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
+    ("controller_inject", &["portName", "bytes"]),
+    ("convert_audio_to_midi", &["trackId", "clipIndex", "mode"]),
+    ("separate_stems", &["trackId", "clipIndex"]),
+];
+pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "export_master",
+        &[
+            "path",
+            "totalBeats",
+            "bitDepth",
+            "format",
+            "bitrateKbps",
+            "startBeat",
+        ],
+    ),
+    (
+        "export_stems",
+        &[
+            "folder",
+            "totalBeats",
+            "bitDepth",
+            "format",
+            "bitrateKbps",
+            "startBeat",
+        ],
+    ),
+];
 
 pub(crate) const MAX_BYTES: usize = 2048;
 
@@ -17,6 +44,7 @@ pub(crate) fn access(name: &str) -> Option<ToolAccess> {
     [
         (READ_OPERATIONS, ToolAccess::Read),
         (CHANGE_OPERATIONS, ToolAccess::Change),
+        (DESTROY_OPERATIONS, ToolAccess::Destroy),
     ]
     .into_iter()
     .find_map(|(operations, kind)| operations.iter().any(|(op, _)| *op == name).then_some(kind))
@@ -133,5 +161,86 @@ mod tests {
             assert_eq!(staged.name, name);
             assert_eq!(staged.arguments["portName"], "Local");
         }
+    }
+
+    #[test]
+    fn audio_requests_preserve_host_defaults_and_require_the_declared_access() {
+        for (name, arguments, can, lower) in [
+            (
+                "export_master",
+                "{path:'test.wav',totalBeats:2}",
+                "destroy",
+                "change",
+            ),
+            (
+                "export_stems",
+                "{folder:'test',totalBeats:2}",
+                "destroy",
+                "change",
+            ),
+            (
+                "convert_audio_to_midi",
+                "{trackId:1,clipIndex:0}",
+                "change",
+                "read",
+            ),
+            (
+                "separate_stems",
+                "{trackId:1,clipIndex:0}",
+                "change",
+                "read",
+            ),
+        ] {
+            let body = format!("return nota.{name}({arguments});");
+            assert!(run(&[], can, &body).is_err());
+            assert!(run(&[name], lower, &body).is_err());
+            let output = run(&[name], can, &body).unwrap();
+            assert!(output.result.is_null());
+            let request = output.host_request.unwrap();
+            assert_eq!(request.name, name);
+            match name {
+                "convert_audio_to_midi" => assert_eq!(request.arguments["mode"], "harmony"),
+                "separate_stems" => {
+                    assert_eq!(request.arguments, json!({"trackId":1,"clipIndex":0}))
+                }
+                _ => {
+                    assert_eq!(request.arguments["format"], "wav");
+                    assert_eq!(request.arguments["bitDepth"], "float32");
+                    assert_eq!(request.arguments["startBeat"], 0);
+                    assert_eq!(request.arguments["bitrateKbps"], 320);
+                }
+            }
+        }
+        for args in [
+            "{path:'../x',totalBeats:1}",
+            "{path:'a',totalBeats:4097}",
+            "{path:'a',totalBeats:NaN}",
+            "{path:'a',totalBeats:1,bitrateKbps:129}",
+        ] {
+            assert!(
+                run(
+                    &["export_master"],
+                    "destroy",
+                    &format!("return nota.export_master({args});")
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            run(
+                &["convert_audio_to_midi"],
+                "change",
+                "return nota.convert_audio_to_midi({trackId:1,clipIndex:0,mode:'mix'});"
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &["separate_stems"],
+                "change",
+                "return nota.separate_stems({trackId:1,clipIndex:-1});"
+            )
+            .is_err()
+        );
     }
 }

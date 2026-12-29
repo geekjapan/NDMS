@@ -119,6 +119,7 @@ fn run_operations() -> impl Iterator<Item = &'static Operation> {
     [
         crate::host_tools::READ_OPERATIONS,
         crate::host_tools::CHANGE_OPERATIONS,
+        crate::host_tools::DESTROY_OPERATIONS,
         crate::controller::CHANGE_OPERATIONS,
         crate::controller::DESTROY_OPERATIONS,
         crate::playback::SESSION_OPERATIONS,
@@ -707,6 +708,7 @@ impl<'a> Graph<'a> {
                         .iter()
                         .chain(crate::controller::DESTROY_OPERATIONS)
                         .chain(crate::theme::DESTROY_OPERATIONS)
+                        .chain(crate::host_tools::DESTROY_OPERATIONS)
                         .any(|(name, _)| *name == operation)
                         || (operation == "move_device_to_track"
                             && !self.values.contains_key(&(id, "chain"))
