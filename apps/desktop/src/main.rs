@@ -657,6 +657,7 @@ struct Desktop {
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
+    listener_restore: Option<connections::ListenerRestore>,
     assistant: connections::AssistantPanel,
     browser: browser::BrowserState,
     browser_visible: bool,
@@ -788,6 +789,7 @@ impl Desktop {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
+        app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
@@ -883,9 +885,10 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
-            remote: connections::RemotePanel::default(),
+            remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
+            listener_restore: None,
             assistant: connections::AssistantPanel::new(state_root),
             browser: browser::BrowserState::default(),
             browser_visible: false,
@@ -2429,24 +2432,40 @@ impl Desktop {
         if self.workspace.is_none() || self.mcp.server.is_some() {
             return;
         }
-        match Toolsets::parse(&self.mcp.toolsets)
-            .and_then(|toolsets| McpServer::start_with_toolsets(self.mcp.port, toolsets))
-        {
-            Ok(mut server) => {
-                server.enable_transport_commands(self.mcp.allow_transport);
-                self.mcp.error = None;
-                self.mcp.server = Some(server);
-                self.status("Local MCP server running");
-                self.tick_mcp(ctx);
-                if self.mcp.server.is_some() {
-                    self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
-                        port: self.mcp.port,
-                        toolsets: self.mcp.toolsets.clone(),
-                    });
-                }
-            }
-            Err(error) => self.mcp.error = Some(error.to_string()),
+        let port = self.mcp.port;
+        let toolsets = self.mcp.toolsets.clone();
+        if let Ok(bound) = self.listen_mcp(port, &toolsets, ctx) {
+            self.status("Local MCP server running");
+            self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                port,
+                toolsets,
+                keep_on: Some(bound),
+            });
         }
+    }
+
+    /// Open the MCP listener and return its port. A failure is also shown in the MCP settings.
+    fn listen_mcp(&mut self, port: u16, toolsets: &str, ctx: &Context) -> Result<u16, String> {
+        let started = Toolsets::parse(toolsets)
+            .and_then(|toolsets| McpServer::start_with_toolsets(port, toolsets));
+        let mut server = match started {
+            Ok(server) => server,
+            Err(error) => {
+                let message =
+                    connections::port_in_use(port, &error).unwrap_or_else(|| error.to_string());
+                self.mcp.error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let bound = server.local_addr().port();
+        server.enable_transport_commands(self.mcp.allow_transport);
+        self.mcp.error = None;
+        self.mcp.server = Some(server);
+        self.tick_mcp(ctx);
+        if self.mcp.server.is_none() {
+            return Err(self.mcp.error.clone().unwrap_or_default());
+        }
+        Ok(bound)
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
@@ -3365,7 +3384,8 @@ impl Desktop {
             Action::Remote(action) => {
                 let running = self.remote.running();
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-                self.remote.dispatch(action, session);
+                self.remote
+                    .dispatch(action, session, &mut self.settings.current.remote_listener);
                 if running && !self.remote.running() {
                     self.tick_remote(ctx, true);
                 }
@@ -3411,6 +3431,9 @@ impl Desktop {
             Action::StopMcp => {
                 self.stop_mcp();
                 self.mcp.error = None;
+                if let Some(listener) = &mut self.settings.current.mcp_listener {
+                    listener.keep_on = None;
+                }
                 self.status("Local MCP server stopped");
             }
             Action::LocateClip(stamp, location) => {
@@ -4856,6 +4879,7 @@ impl Desktop {
         self.remote.reset();
         self.remote_clock = None;
         self.assistant.reset();
+        self.listener_restore = Some(Default::default());
     }
 
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
@@ -4866,6 +4890,7 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.save_devices();
         let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
@@ -5235,6 +5260,7 @@ impl Desktop {
         {
             self.poll_midi_controller(ctx);
         }
+        self.restore_listeners(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_strata(ctx);
@@ -5972,6 +5998,8 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
+        let kept_listeners = self.settings.current.kept_listeners();
+        let remote_port = self.settings.current.remote_listener.last;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6147,7 +6175,10 @@ impl WindowApp for Desktop {
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
-                || self.settings.current.show_graphics_fps != showed_fps;
+                || self.settings.current.show_graphics_fps != showed_fps
+                // Saved now, so a crash cannot turn a stopped listener back on.
+                || self.settings.current.kept_listeners() != kept_listeners
+                || self.settings.current.remote_listener.last != remote_port;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }

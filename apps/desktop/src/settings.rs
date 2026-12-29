@@ -1896,6 +1896,13 @@ impl Language {
             "Start the server to copy the automatically selected port." => {
                 "自動選択されたポートをコピーするにはサーバーを起動してください。"
             }
+            "MCP is set to start with NDMS, but it is not running." => {
+                "MCP は NDMS と一緒に起動する設定ですが、停止しています。"
+            }
+            "Turn off MCP" => "MCP をオフにする",
+            "It stays on for each project you open and starts with NDMS until you stop it. Optional access is granted again each time." => {
+                "停止するまで、開いたプロジェクトごとに起動し、NDMS の起動時にも再開します。追加の許可は毎回設定し直してください。"
+            }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
             "Cancelling…" => "キャンセル中…",
@@ -2092,6 +2099,31 @@ impl Language {
 pub(crate) struct McpListenerPreferences {
     pub(crate) port: u16,
     pub(crate) toolsets: String,
+    /// The port in use while the user leaves the server on, so it returns where clients expect
+    /// it even when `port` is zero. Settings saved before this existed stay off.
+    #[serde(default)]
+    pub(crate) keep_on: Option<u16>,
+}
+
+/// Remote on this computer. Private network access is approved for each start, so it is not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RemoteListenerPreferences {
+    pub(crate) port: u16,
+    pub(crate) keep_on: Option<u16>,
+    /// The port in use at the last start, tried first when `port` is zero.
+    pub(crate) last: Option<u16>,
+}
+
+impl RemoteListenerPreferences {
+    /// The port the user asked for and the address the listener got.
+    pub(crate) fn started(port: u16, address: std::net::SocketAddr) -> Self {
+        Self {
+            port,
+            keep_on: address.ip().is_loopback().then_some(address.port()),
+            last: Some(address.port()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2209,6 +2241,7 @@ pub struct Preferences {
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
+    pub(crate) remote_listener: RemoteListenerPreferences,
     pub(crate) arrangement_grid: crate::edit_grid::GridSettings,
     #[serde(default = "crate::edit_grid::GridSettings::clip_default")]
     pub(crate) clip_grid: crate::edit_grid::GridSettings,
@@ -2277,6 +2310,7 @@ impl Default for Preferences {
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
+            remote_listener: Default::default(),
             arrangement_grid: crate::edit_grid::GridSettings::default(),
             clip_grid: crate::edit_grid::GridSettings::clip_default(),
             controller_lanes: Default::default(),
@@ -2383,6 +2417,15 @@ impl Preferences {
             return true;
         }
         cfg!(target_os = "macos")
+    }
+
+    /// The listeners to bring back at the next launch.
+    pub(crate) fn kept_listeners(&self) -> [Option<u16>; 2] {
+        let mcp = self.mcp_listener.as_ref();
+        [
+            mcp.and_then(|listener| listener.keep_on),
+            self.remote_listener.keep_on,
+        ]
     }
 
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
@@ -4122,6 +4165,7 @@ impl Settings {
             });
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
