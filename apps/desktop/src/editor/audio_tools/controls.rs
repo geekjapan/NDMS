@@ -657,7 +657,7 @@ impl Controls {
             }
             Action::Paste { between, at } => {
                 if let Some(copy) = &self.clipboard {
-                    let playhead = playhead - frame.origin;
+                    let playhead = frame.material.position(playhead).unwrap_or(-1.);
                     let at = self.range.map(|range| range.start).or(at).unwrap_or(
                         if (0.0..=bounds.length).contains(&playhead) {
                             playhead

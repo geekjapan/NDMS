@@ -55,7 +55,7 @@ impl WaveView {
         window: Window,
         frames: usize,
         fit_played: bool,
-    ) -> (Axis, Response) {
+    ) -> Response {
         let width = ui.available_width().max(1.);
         let max_zoom = (frames as f64 * 8. / f64::from(width)).max(60.);
         let view = if fit_played {
@@ -125,14 +125,16 @@ impl WaveView {
         if view.zoom > 1.001 && width > 32. {
             view.scrollbar(ui, width);
         }
-        (
-            Axis {
-                rect,
-                first: view.first * window.total,
-                pixels_per_unit: f64::from(width) * view.zoom / window.total,
-            },
-            response,
-        )
+        response
+    }
+
+    pub(in crate::editor) fn axis(&self, rect: Rect, total: f64) -> Axis {
+        let view = self.played.unwrap_or(self.sample);
+        Axis {
+            rect,
+            first: view.first * total,
+            pixels_per_unit: f64::from(rect.width()) * view.zoom / total,
+        }
     }
 }
 

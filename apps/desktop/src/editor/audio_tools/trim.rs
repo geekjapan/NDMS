@@ -131,7 +131,11 @@ impl AudioTools {
                 } else {
                     (at, 1e-4)
                 };
-                *window = window.dragged(edge, beat, minimum);
+                if let Some([first, last]) =
+                    ndms_session::ClipWarp::edit_bounds(target.data, window.total)
+                {
+                    *window = window.dragged(edge, beat.clamp(first, last), minimum);
+                }
             } else {
                 let length = match edge {
                     Edge::Start => window.end - at,

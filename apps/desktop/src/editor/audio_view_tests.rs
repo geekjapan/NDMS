@@ -2413,3 +2413,149 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
         }
     }
 }
+#[test]
+fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order() {
+    for warp in [false, true] {
+        for reverse in [false, true] {
+            let mut clip = json!({"sample":SAMPLE,"startBeat":4,"lengthFrames":96000,"reversed":reverse,
+                "loop":{"begin":0.5,"end":2.5,"offset":2.25,"duration":7.5},
+                "volumeEnvelope":[{"beat":1.25,"value":0.4}]});
+            if warp {
+                clip["warpEnabled"] = json!(1);
+                clip["warpBeats"] = json!(8);
+                clip["warpPlayStart"] = json!(1.);
+                clip["warpPlayEnd"] = json!(5.);
+            }
+            let session = session(clip);
+            let mut view = EnvelopeView::new();
+            let (output, _) = view.draw(&session, 0, 8.5, vec![]);
+            let rect = wave_rect(&output);
+            let at = |beat: f32| {
+                rect.left_center().lerp(
+                    rect.right_center(),
+                    if warp {
+                        (beat + if reverse { 3. } else { 1. }) / 8.
+                    } else {
+                        beat / 4.
+                    },
+                )
+            };
+            let line = |output: &FullOutput, at: Pos2| {
+                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
+            };
+            assert!(line(&output, at(1.25)));
+            let ruler = pos2(at(2.).x, rect.top() + 4.);
+            let (_, edits) = view.draw(
+                &session,
+                0,
+                8.5,
+                vec![Event::PointerMoved(ruler), button(ruler, true)],
+            );
+            assert!(edits.is_empty());
+            assert_eq!(view.editor.take_seek(), Some(5.25));
+            view.draw(&session, 0, 5.25, vec![button(ruler, false)]);
+            let (output, _) = view.click(&session, 0, 5.25, &output, "Split");
+            let cut = at(1.25);
+            let (_, commands) = view.draw(
+                &session,
+                0,
+                5.25,
+                vec![
+                    Event::PointerMoved(cut),
+                    button(cut, true),
+                    button(cut, false),
+                ],
+            );
+            assert!(
+                matches!(&commands[..],[Command::SplitAudioClipAtBeat{beat,..}] if (*beat-4.5).abs()<1e-5),
+                "{commands:?}"
+            );
+            let (output, _) = view.click(&session, 0, 8.5, &output, "Envelope");
+            let rect = wave_rect(&output);
+            let x = rect.left() + rect.width() * 1.25 / 4.;
+            assert!(line(&output, pos2(x, 0.)));
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape,Shape::Circle(c) if c.fill==AMBER && (c.center.x-x).abs()<0.6)
+            ));
+            let point = rect.left_center().lerp(rect.right_center(), 0.5);
+            let (_, commands) = view.draw(
+                &session,
+                0,
+                8.5,
+                vec![Event::PointerMoved(point), button(point, true)],
+            );
+            assert!(
+                matches!(&commands[..],[Command::SplitAudioClipAtBeat{beat,..}] if (*beat-5.25).abs()<1e-5),
+                "{commands:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phase() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48000,
+        frames: vec![[0.2; 2]; 96000],
+    }
+    .write_wav(&root.path().join(SAMPLE))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":SAMPLE,"startBeat":4,"lengthFrames":96000,"warpEnabled":1,"warpBeats":4,
+        "warpPlayStart":0.5,"warpPlayEnd":3.5,"reversed":true,
+        "warpMarkers":[{"src":0,"beat":0},{"src":54000,"beat":2},{"src":96000,"beat":4}],
+        "loop":{"begin":0.25,"end":2.25,"duration":8,"offset":3.25}
+    }]}]);
+    std::fs::write(root.path().join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root.path()).unwrap());
+    let before = session.document().manifest().clone();
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 8., vec![]);
+    let rect = wave_rect(&output);
+    let at = |x| rect.left_center().lerp(rect.right_center(), x);
+    view.draw(
+        &session,
+        0,
+        8.,
+        vec![Event::PointerMoved(at(0.5)), Event::Zoom(2.)],
+    );
+    view.draw(&session, 0, 8., wave_wheel(at(0.5), vec2(0., -1.), false));
+    let from = at(0.38);
+    let to = at(0.63);
+    for cancel in [true, false] {
+        view.draw(
+            &session,
+            0,
+            8.,
+            vec![Event::PointerMoved(from), button(from, true)],
+        );
+        let (preview, commands) = view.draw(&session, 0, 8., vec![Event::PointerMoved(to)]);
+        assert!(commands.is_empty());
+        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-to.x).abs()<0.5)));
+        let mut events = vec![button(to, false)];
+        if cancel {
+            events.push(envelope_key(Key::Escape, Modifiers::NONE));
+        }
+        let (_, commands) = view.draw(&session, 0, 8., events);
+        assert!(view.editor.take_seek().is_none());
+        if cancel {
+            assert!(commands.is_empty());
+            assert!(!session.can_undo());
+            continue;
+        }
+        assert_eq!(commands.len(), 1);
+        session.apply(session.stamp(), &commands).unwrap();
+        let after = session.document().manifest().clone();
+        let clip = &after["tracks"][0]["audioClips"][0];
+        assert_eq!(clip["loop"], before["tracks"][0]["audioClips"][0]["loop"]);
+        assert!((clip["warpMarkers"][1]["beat"].as_f64().unwrap() - 1.5).abs() < 1e-5);
+        assert_eq!(clip["warpMarkers"][1]["src"], 54000.);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}

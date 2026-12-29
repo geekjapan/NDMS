@@ -37,8 +37,8 @@ use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, 
 use serde_json::Value;
 
 use crate::arrangement::{
-    Arrangement, Selection, audio_split_supported, audio_trim_supported, clip_document, clip_id,
-    delete_pressed, midi_loop,
+    Arrangement, Selection, audio_split_supported, clip_document, clip_id, delete_pressed,
+    midi_loop,
 };
 use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
@@ -2840,10 +2840,23 @@ impl Editor {
         let mut mapping = source
             .clone()
             .filter(|_| warped)
-            .and_then(|source| warp::Timing::read(target, source, true));
+            .and_then(|source| warp::Timing::read(target, source, true, 0.));
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
-        let begin = tempo.seconds_at(target.clip.start);
+        let anchor = target.clip.start - number(&target.data["loopTiming"]["offset"], 0.);
+        let begin = tempo.seconds_at(anchor);
+        let source_length = |frames: f64| {
+            wave.map_or(0., |wave| {
+                tempo.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
+                    - anchor
+            })
+        };
+        let material = audio_tools::Material::new(
+            target,
+            mapping
+                .as_ref()
+                .map_or_else(|| source_length(length as f64), warp::Timing::length),
+        );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
         } else {
@@ -2879,6 +2892,7 @@ impl Editor {
                     audio_trim(ui, target, wave, offset, length, out);
                 };
                 if target.session_slot.is_none()
+                    && audio_split_supported(target.data)
                     && ui
                         .add_enabled(can_split, egui::Button::new("Split"))
                         .on_hover_text("Split at the marked waveform position or playhead")
@@ -2924,7 +2938,8 @@ impl Editor {
                     Section::Playback => playback(ui, out),
                     Section::Warp => {
                         if let Some((source, wave)) = source.clone().zip(wave) {
-                            mapping = warp::controls(ui, target, wave, source, out);
+                            mapping =
+                                warp::controls(ui, target, wave, source, material.length, out);
                         } else {
                             ui.label(secondary("Source audio required for warp."));
                         }
@@ -2937,7 +2952,8 @@ impl Editor {
                     | Section::EnvelopeShapes
                     | Section::EnvelopeCleanUp => {
                         if picked {
-                            self.audio_tools.panel_section(ui, target, section);
+                            self.audio_tools
+                                .panel_section(ui, target, section, material);
                         }
                     }
                     _ => unreachable!(),
@@ -2948,7 +2964,7 @@ impl Editor {
             clip_controls(ui, out, false);
             adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
-                mapping = warp::controls(ui, target, wave, source, out);
+                mapping = warp::controls(ui, target, wave, source, material.length, out);
             }
             ui.available_rect_before_wrap()
         };
@@ -2956,7 +2972,7 @@ impl Editor {
         self.adsr_value_preview =
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
-        self.audio_tools.bar(ui, target, out);
+        self.audio_tools.bar(ui, target, material, out);
         let adsr_handles = adsr_handles && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;
@@ -2995,7 +3011,7 @@ impl Editor {
         let envelope = self.audio_tools.envelope();
         let brackets = !envelope
             && !adsr_handles
-            && audio_trim_supported(target.data)
+            && source_editable(target.data)
             && offset >= 0.0
             && offset + length as f64 <= wave.frames as f64;
         let mut window = audio_tools::Window {
@@ -3004,11 +3020,12 @@ impl Editor {
             total: wave.frames as f64,
             reversed: *reverse,
         };
-        let (axis, response) =
+        let response =
             self.audio_tools
                 .view
                 .show(ui, window, wave.frames, envelope || adsr_handles);
         let rect = response.rect;
+        let axis = self.audio_tools.view.axis(rect, window.total);
         response.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -3041,16 +3058,18 @@ impl Editor {
             self.anchor = 0.0;
         }
         let rate = f64::from(wave.sample_rate) * ratio;
-        let shown_length = tempo.beat_at_seconds(begin + played / rate) - target.clip.start;
+        let shown_length = source_length(played);
+        let material = audio_tools::Material::new(target, shown_length);
         let played_at = |x| axis.at(x) - window.played_start();
         let x_at = |frames| axis.x(frames + window.played_start());
-        let beat_at = |x| tempo.beat_at_seconds(begin + played_at(x) / rate);
+        let beat_at =
+            |x| material.origin + (tempo.beat_at_seconds(begin + played_at(x) / rate) - anchor);
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
                 pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
                 pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
             ),
-            length: shown_length,
+            length: material.shape_length,
         };
         let edit = edit_waveform_adsr(
             &response,
@@ -3065,8 +3084,8 @@ impl Editor {
                 pos2(x_at(0.), frame.rect.top()),
                 pos2(x_at(played), frame.rect.bottom()),
             ),
-            origin: target.clip.start,
-            length: shown_length,
+            origin: anchor,
+            material,
             grid: EditGrid {
                 meter: &target.song.meter,
                 settings: self.grid_settings,
@@ -3094,8 +3113,8 @@ impl Editor {
             response.request_focus();
             if tool == tools::Tool::Split && pointer.y >= rect.top() + TIME_HEADER {
                 let beat = edit_frame.beat(pointer.x, ui.input(|input| input.modifiers.alt));
-                audio_tools::split(target, target.clip.start + beat, out);
-            } else {
+                audio_tools::split(target, material.origin + beat, out);
+            } else if audio_split_supported(target.data) {
                 self.anchor = played_at(pointer.x).clamp(0.0, played).round();
             }
         }
@@ -3131,33 +3150,30 @@ impl Editor {
             edit.preview != ClipAdsr::default() || !volume.is_empty(),
             |x| source_at(x) - base,
             |x| {
-                let beat = beat_at(x) - target.clip.start;
+                let beat = beat_at(x) - material.origin;
+                if !(0. ..=shown_length).contains(&beat) {
+                    return *gain as f32;
+                }
                 *gain as f32
-                    * audio_view::gain_at(edit.preview, beat, shown_length)
+                    * material.gain(edit.preview, beat, adsr_handles)
                     * audio_tools::volume_at(&volume, beat)
             },
         );
-        frame.paint(
-            &painter,
-            &edit,
-            adsr_handles,
-            color(SUBTLE),
-            tempo.bpm_at(position),
-        );
+        material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
         paint_audio_ruler(
             &painter,
             rect,
             target.song,
             self.show_time,
             [beat_at(rect.left()), beat_at(rect.right())],
-            |beat| x_at((tempo.seconds_at(beat) - begin) * rate),
+            |beat| x_at((tempo.seconds_at(anchor + (beat - material.origin)) - begin) * rate),
         );
         if brackets {
             window.paint(&painter, wave_area, axis);
         }
-        if (0.0..=shown_length).contains(&(position - target.clip.start)) {
+        if let Some(local) = material.position(position) {
             painter.vline(
-                edit_frame.x(position - target.clip.start),
+                edit_frame.x(local),
                 rect.y_range(),
                 Stroke::new(1.0, SUBTLE),
             );
@@ -3259,6 +3275,12 @@ fn edit_waveform_adsr(
     edit
 }
 
+fn source_editable(data: &Value) -> bool {
+    data["warpEnabled"].as_i64().unwrap_or(0) == 0
+        && data["warpSourceWindow"].is_null()
+        && ndms_session::ClipWarp::edit_bounds(data, 0.).is_some()
+}
+
 fn audio_trim(
     ui: &mut Ui,
     target: SelectedClip<'_>,
@@ -3267,9 +3289,9 @@ fn audio_trim(
     length: u64,
     out: &mut Vec<Command>,
 ) {
-    if !audio_trim_supported(target.data) {
+    if !source_editable(target.data) {
         ui.label(secondary(
-            "Source trim and split require a plain, unwarped clip.",
+            "This clip has retained timing or a take reference.",
         ));
     } else {
         ui.horizontal_wrapped(|ui| {

@@ -7,9 +7,7 @@ use std::ops::Range;
 use eframe::egui::{
     self, Key, PointerButton, Rect, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
 };
-use ndms_session::{
-    ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
-};
+use ndms_session::{ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker};
 
 use super::{
     SelectedClip,
@@ -19,7 +17,7 @@ use super::{
 };
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
-use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, color, secondary, track_color};
+use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, secondary, track_color};
 use serde_json::Value;
 
 const MIN_BPM: f64 = 20.0;
@@ -39,13 +37,9 @@ impl Timing {
         target: SelectedClip<'_>,
         source: Range<f64>,
         enabled: bool,
+        material_beats: f64,
     ) -> Option<Self> {
-        let warp = read_mapping(
-            target.data,
-            source,
-            target.clip.end - target.clip.start,
-            enabled,
-        )?;
+        let warp = read_mapping(target.data, source, material_beats, enabled)?;
         let [start, end] = play_window(target.data, warp.beats);
         let play_window = if number(&target.data["warpPlayEnd"], 0.0) > 0.0 {
             [start, end]
@@ -59,6 +53,11 @@ impl Timing {
         let [start, end] = self.play_window;
         let window = ndms_session::warp_play_window(start, end, self.warp.beats);
         [window.start, window.end]
+    }
+
+    pub(super) fn length(&self) -> f64 {
+        let [start, end] = self.window();
+        end - start
     }
 
     fn bpm(&self, rate: f64) -> Option<f64> {
@@ -173,19 +172,23 @@ pub(super) fn controls(
     target: SelectedClip<'_>,
     wave: &Waveform,
     source: Range<f64>,
+    material_beats: f64,
     out: &mut Vec<Command>,
 ) -> Option<Timing> {
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
-    let editable = audio_warp_editable(target.data);
-    let mut timing = Timing::read(target, source.clone(), enabled);
+    let mut timing = Timing::read(target, source.clone(), enabled, material_beats);
+    let split = !target.data["warpSourceWindow"].is_null();
+    let editable = timing
+        .as_ref()
+        .is_some_and(|t| ClipWarp::edit_bounds(target.data, t.warp.beats).is_some());
     let mut warp_toggled = false;
     let mode = ClipWarpMode::from_clip(target.data).ok();
     ui.horizontal_wrapped(|ui| {
         let mut warp = enabled;
         if ui
             .add_enabled(
-                editable && mode.is_some() && (enabled || timing.is_some()),
+                editable && !split && mode.is_some(),
                 egui::Checkbox::new(&mut warp, "Warp"),
             )
             .changed()
@@ -223,6 +226,7 @@ pub(super) fn controls(
         .and_then(|timing| timing.bpm(rate));
     ui.add_enabled_ui(
         editable
+            && !split
             && !warp_toggled
             && mode.is_some()
             && rate > 0.0
@@ -450,7 +454,7 @@ pub(super) fn waveform(
     };
     let (adsr_drag, adsr_handles, value_preview) = adsr;
     let [begin, end] = timing.window();
-    let (axis, response) = tools.view.show(
+    let response = tools.view.show(
         ui,
         audio_tools::Window {
             start: begin,
@@ -477,7 +481,10 @@ pub(super) fn waveform(
         )
     });
     let stamp = target.session.stamp();
-    let editable = audio_warp_editable(target.data) && ClipWarpMode::from_clip(target.data).is_ok();
+    let editable = ClipWarp::edit_bounds(target.data, timing.warp.beats)
+        .is_some_and(|[first, last]| first <= begin && end <= last)
+        && ClipWarpMode::from_clip(target.data).is_ok();
+    let tempo_editable = editable && target.data["warpSourceWindow"].is_null();
     let (focused, escape, down, pressed, alt) = ui.input(|input| {
         (
             input.focused,
@@ -545,6 +552,7 @@ pub(super) fn waveform(
     };
     let [begin, end] = timing.window();
     let total = timing.warp.beats;
+    let axis = tools.view.axis(rect, total);
     let grid = EditGrid {
         meter: &target.song.meter,
         settings: *settings,
@@ -578,6 +586,7 @@ pub(super) fn waveform(
     let x = |content| screen_x(mirror(content));
     let played_start = window.played_start();
     let length = window.end - window.start;
+    let material = audio_tools::Material::new(target, length);
     let frame = audio_view::AdsrFrame {
         rect: Rect::from_min_max(
             pos2(
@@ -586,7 +595,7 @@ pub(super) fn waveform(
             ),
             pos2(screen_x(played_start + length) - 5.0, rect.bottom() - 5.0),
         ),
-        length,
+        length: material.shape_length,
     };
     let edit = edit_waveform_adsr(
         &response,
@@ -616,14 +625,14 @@ pub(super) fn waveform(
             .map(|(index, _)| index)
     };
     let origin = target.clip.start;
-    let first = origin - played_start;
+    let first = material.origin - played_start;
     let edit_frame = audio_tools::Frame {
         rect: Rect::from_min_max(
             pos2(screen_x(played_start), frame.rect.top()),
             pos2(screen_x(played_start + length), frame.rect.bottom()),
         ),
         origin,
-        length,
+        material,
         grid,
         clock: None,
     };
@@ -659,8 +668,8 @@ pub(super) fn waveform(
         && pointer.y >= rect.top() + super::TIME_HEADER
     {
         response.request_focus();
-        let at = snap(played_at(pointer.x) - played_start);
-        audio_tools::split(target, target.clip.start + at, out);
+        let at = mirror(snap(mirror(played_at(pointer.x))));
+        audio_tools::split(target, first + at, out);
     } else if editable && !segment_owns_pointer {
         if response.clicked_by(PointerButton::Primary) {
             response.request_focus();
@@ -796,7 +805,7 @@ pub(super) fn waveform(
         |x| {
             let played = played_at(x) - played_start;
             let level = if (0.0..=length).contains(&played) {
-                audio_view::gain_at(edit.preview, played, length)
+                material.gain(edit.preview, played, adsr_handles)
                     * audio_tools::volume_at(&volume, played)
             } else {
                 1.0
@@ -804,11 +813,11 @@ pub(super) fn waveform(
             gain as f32 * level
         },
     );
-    frame.paint(
+    material.paint_adsr(
         &painter,
+        frame,
         &edit,
         adsr_handles,
-        color(SUBTLE),
         target.song.tempo.bpm_at(position),
     );
     paint_audio_ruler(
@@ -819,9 +828,9 @@ pub(super) fn waveform(
         [first + left, first + right],
         |beat| screen_x(beat - first),
     );
-    if (0.0..=length).contains(&(position - origin)) {
+    if let Some(local) = material.position(position) {
         painter.vline(
-            screen_x(position - first),
+            screen_x(played_start + local),
             rect.y_range(),
             Stroke::new(1.0, SUBTLE),
         );
@@ -876,7 +885,7 @@ pub(super) fn waveform(
                     index,
                 ))
                 .max_rect(bounds);
-            let mut chip = ui.new_child(if editable {
+            let mut chip = ui.new_child(if tempo_editable {
                 builder
             } else {
                 builder.disabled()
@@ -897,7 +906,7 @@ pub(super) fn waveform(
             let label = format!("Warp segment {} BPM", index + 1);
             ui.ctx()
                 .accesskit_node_builder(response.id, |node| node.set_label(label));
-            if canceled || !editable || edit.owns_pointer || commit {
+            if canceled || !tempo_editable || edit.owns_pointer || commit {
                 continue;
             }
             if pressed

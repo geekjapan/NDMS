@@ -11,9 +11,11 @@ mod commands;
 mod controls;
 mod detail;
 mod edits;
+mod material;
 mod trim;
 mod view;
 
+pub(super) use material::Material;
 pub(super) use trim::Window;
 
 pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -67,7 +69,7 @@ pub(super) struct AudioTools {
 pub(super) struct Frame<'a> {
     pub(super) rect: Rect,
     pub(super) origin: f64,
-    pub(super) length: f64,
+    pub(super) material: Material,
     pub(super) grid: EditGrid<'a>,
     pub(super) clock: Option<&'a ndms_transport::TempoMap>,
 }
@@ -148,11 +150,12 @@ impl AudioTools {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         section: side_panel::Section,
+        material: Material,
     ) {
         if let Some(lane) = self.lane {
             let bounds = Bounds {
                 lane,
-                length: target.clip.end - target.clip.start,
+                length: material.length,
             };
             let authored = read_points(target.data, lane);
             self.sync_selection(&authored, bounds);
@@ -167,7 +170,13 @@ impl AudioTools {
         }
     }
 
-    pub(super) fn bar(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    pub(super) fn bar(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        material: Material,
+        out: &mut Vec<Command>,
+    ) {
         let owner = (target.id, target.session.stamp());
         if target.session_slot.is_some() && self.primary == Tool::Split {
             self.primary = Tool::Select;
@@ -213,7 +222,7 @@ impl AudioTools {
             if let Some(lane) = self.lane {
                 let bounds = Bounds {
                     lane,
-                    length: target.clip.end - target.clip.start,
+                    length: material.length,
                 };
                 ui.add_enabled_ui(self.held.is_none() && bounds.length > 0.0, |ui| {
                     egui::containers::menu::MenuButton::new("Edit envelope")
@@ -336,10 +345,8 @@ impl AudioTools {
             }
             let ruler = pointer.y < response.rect.top() + TIME_HEADER;
             if !ruler {
-                let local = position - frame.origin;
-                if !(0.0..=frame.length).contains(&local)
-                    || (pointer.x - frame.x(local)).abs() > 4.0
-                {
+                let local = frame.material.position(position)?;
+                if (pointer.x - frame.x(local)).abs() > 4.0 {
                     return None;
                 }
                 if let Some(lane) = self.lane {
@@ -349,7 +356,7 @@ impl AudioTools {
                     let points = read_points(target.data, lane);
                     let bounds = Bounds {
                         lane,
-                        length: frame.length,
+                        length: frame.material.length,
                     };
                     let (point, curve) = frame.hits(&points, bounds, pointer);
                     if point.is_some()
@@ -392,7 +399,7 @@ impl AudioTools {
         let (Some(lane), rect) = (self.lane, frame.rect) else {
             return;
         };
-        if !rect.is_positive() || frame.length <= 0.0 {
+        if !rect.is_positive() || frame.material.length <= 0.0 {
             self.cancel();
             return;
         }
@@ -411,7 +418,7 @@ impl AudioTools {
         let authored = read_points(target.data, lane);
         let bounds = Bounds {
             lane,
-            length: frame.length,
+            length: frame.material.length,
         };
         self.sync_selection(&authored, bounds);
         self.controls.range = self
@@ -457,7 +464,7 @@ impl AudioTools {
             let at = frame.point(lane, pointer, mods.alt);
             let toggle = mods.command || mods.ctrl;
             if self.primary == Tool::Split {
-                split(target, frame.origin + at.beat, out);
+                split(target, frame.material.origin + at.beat, out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
                 let (nearest, curve) = frame.hits(&authored, bounds, pointer);
@@ -480,7 +487,8 @@ impl AudioTools {
                         if let Some(beat) = frame.fade_edge(pointer.x) {
                             start.beat = beat;
                         }
-                        if lane == Lane::Volume && (start.beat == 0.0 || start.beat == frame.length)
+                        if lane == Lane::Volume
+                            && (start.beat == 0.0 || start.beat == frame.material.length)
                         {
                             start.value = 0.0;
                         }
@@ -1027,7 +1035,7 @@ impl AudioTools {
                     points,
                     Bounds {
                         lane,
-                        length: frame.length,
+                        length: frame.material.length,
                     },
                 ),
             )
@@ -1039,7 +1047,7 @@ impl AudioTools {
         }
         let bounds = Bounds {
             lane,
-            length: frame.length,
+            length: frame.material.length,
         };
         for (i, &point) in points.iter().enumerate() {
             if !bounds.shows(point.beat) {
@@ -1114,7 +1122,7 @@ fn paint_curve(
         let a = pair[0];
         let b = pair[1];
         let begin = a.beat.max(0.0);
-        let end = b.beat.min(frame.length);
+        let end = b.beat.min(frame.material.length);
         if end < begin {
             continue;
         }
@@ -1130,8 +1138,8 @@ fn paint_curve(
         line.push(frame.position(lane, *point));
     }
     line.push(pos2(
-        frame.x(frame.length),
-        frame.y(lane, value_at(&sorted, lane, frame.length)),
+        frame.x(frame.material.length),
+        frame.y(lane, value_at(&sorted, lane, frame.material.length)),
     ));
     painter.add(egui::Shape::line(line, stroke));
 }
@@ -1171,7 +1179,7 @@ fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Poi
 
 impl Frame<'_> {
     fn fade_edge(self, x: f32) -> Option<f64> {
-        [0.0, self.length]
+        [0.0, self.material.length]
             .into_iter()
             .find(|&beat| (x - self.x(beat)).abs() <= 2.0 * GRAB)
     }
@@ -1199,19 +1207,20 @@ impl Frame<'_> {
     }
 
     pub(super) fn x(self, beat: f64) -> f32 {
-        let ratio = self.clock.map_or(beat / self.length, |clock| {
+        let ratio = self.clock.map_or(beat / self.material.length, |clock| {
             let start = clock.seconds_at(self.origin);
             (clock.seconds_at(self.origin + beat) - start)
-                / (clock.seconds_at(self.origin + self.length) - start)
+                / (clock.seconds_at(self.origin + self.material.length) - start)
         });
         self.rect.left() + self.rect.width() * ratio as f32
     }
 
     pub(super) fn raw_beat(self, x: f32) -> f64 {
         let ratio = f64::from((x - self.rect.left()) / self.rect.width()).clamp(0.0, 1.0);
-        self.clock.map_or(ratio * self.length, |clock| {
+        self.clock.map_or(ratio * self.material.length, |clock| {
             let seconds = egui::lerp(
-                clock.seconds_at(self.origin)..=clock.seconds_at(self.origin + self.length),
+                clock.seconds_at(self.origin)
+                    ..=clock.seconds_at(self.origin + self.material.length),
                 ratio,
             );
             clock.beat_at_seconds(seconds) - self.origin
@@ -1223,7 +1232,7 @@ impl Frame<'_> {
         if free {
             beat
         } else {
-            (self.grid.snap(self.origin + beat) - self.origin).clamp(0.0, self.length)
+            (self.grid.snap(self.origin + beat) - self.origin).clamp(0.0, self.material.length)
         }
     }
 
@@ -1378,7 +1387,7 @@ fn move_points(
     let Some((first, last, low, high)) = bounds else {
         return;
     };
-    let time = time.clamp((-first).min(0.0), (frame.length - last).max(0.0));
+    let time = time.clamp((-first).min(0.0), (frame.material.length - last).max(0.0));
     let level = level.clamp((minimum(lane) - low).min(0.0), (1.0 - high).max(0.0));
     points.copy_from_slice(before);
     for &i in selected {
