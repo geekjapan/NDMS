@@ -599,7 +599,8 @@ impl Player {
             dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum);
         });
         if let Some(sample) = &self.sample {
-            ui.label(theme::secondary(&sample.metadata));
+            // PreviewPlayer.cs:137.
+            ui.label(theme::secondary(&sample.metadata).color(theme::role("TextTertiary")));
         }
         if let Some(error) = &self.error {
             ui.label(theme::secondary(error).color(theme::role("Warning")));
@@ -715,7 +716,7 @@ pub(super) fn waveform(
             painter.vline(
                 cursor,
                 plot.y_range(),
-                Stroke::new(1.0, ui.visuals().strong_text_color()),
+                Stroke::new(1.0, theme::role("AccentBright")),
             );
         }
     }
@@ -1058,10 +1059,11 @@ mod tests {
             .expect("sample well");
         let plot = well.shrink2(vec2(4.0, 3.0));
         let cursor_x = plot.left() + plot.width() * 0.25;
+        // PreviewPlayer.cs:1129.
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::LineSegment { points, stroke }
             if *points == [pos2(cursor_x, plot.top()), pos2(cursor_x, plot.bottom())]
-                && stroke.color == ctx.style().visuals.strong_text_color())));
+                && stroke.color == theme::role("AccentBright"))));
         // PreviewPlayer.cs:1120.
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::LineSegment { points, stroke }
