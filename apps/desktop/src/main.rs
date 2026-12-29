@@ -662,7 +662,7 @@ struct Desktop {
     freeze: Option<freeze::Job>,
     bounce_key_down: bool,
     /// A paste, or a press of its key, arrived before the key's release.
-    paste_key_seen: bool,
+    paste_key: PasteKey,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -902,7 +902,7 @@ impl Desktop {
             export: None,
             freeze: None,
             bounce_key_down: false,
-            paste_key_seen: false,
+            paste_key: PasteKey::default(),
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -6238,27 +6238,49 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
 
 /// egui-winit swallows the press of a paste key and sends the system clipboard's text, so an
 /// empty clipboard leaves only the key's release. NDMS's own clipboards still paste then.
-fn paste_without_text(events: &mut Vec<Event>, seen: &mut bool) {
-    let mut index = 0;
-    while let Some(event) = events.get(index) {
-        match event {
-            Event::Paste(_)
-            | Event::Key {
-                key: egui::Key::V,
-                pressed: true,
-                ..
-            } => *seen = true,
-            Event::Key {
-                key: egui::Key::V,
-                modifiers,
-                ..
-            } if !std::mem::take(seen) && modifiers.command => {
-                events.insert(index, Event::Paste(String::new()));
-                index += 1;
+#[derive(Default)]
+struct PasteKey {
+    /// The press since the last release, or the text sent for it, came through.
+    seen: bool,
+    /// The command key has been down with nothing pressed since, and Shift and Alt were not.
+    alone: Option<bool>,
+}
+
+impl PasteKey {
+    fn paste_without_text(&mut self, input: &mut egui::RawInput) {
+        let mut index = 0;
+        while let Some(event) = input.events.get(index) {
+            match event {
+                Event::Paste(_)
+                | Event::Key {
+                    key: egui::Key::V,
+                    pressed: true,
+                    ..
+                } => self.seen = true,
+                Event::Key {
+                    key: egui::Key::V,
+                    modifiers,
+                    ..
+                } => {
+                    // The command key may be let go first.
+                    let command = self.alone.take() == Some(true) || modifiers.command;
+                    if !std::mem::take(&mut self.seen) && command {
+                        input.events.insert(index, Event::Paste(String::new()));
+                        index += 1;
+                    }
+                }
+                Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Ime(_)
+                | Event::WindowFocused(_) => self.alone = None,
+                _ => {}
             }
-            _ => {}
+            index += 1;
         }
-        index += 1;
+        let held = input.modifiers;
+        if held.command {
+            self.alone = Some(self.alone.unwrap_or(true) && !held.shift && !held.alt);
+        }
     }
 }
 
@@ -6585,7 +6607,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
-        paste_without_text(&mut input.events, &mut self.paste_key_seen);
+        self.paste_key.paste_without_text(input);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }

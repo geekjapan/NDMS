@@ -313,21 +313,21 @@ fn a_slot_copied_across_never_covers_a_clip() {
 
 #[test]
 fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
-    use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+    use eframe::egui::{Event, ImeEvent, Key, Modifiers, RawInput, Rect, pos2, vec2};
 
     let ctx = Context::default();
     let mut app = desktop(&ctx);
-    let v = |pressed| Event::Key {
+    let v_up = |modifiers| Event::Key {
         key: Key::V,
         physical_key: None,
-        pressed,
+        pressed: false,
         repeat: false,
-        modifiers: Modifiers::COMMAND,
+        modifiers,
     };
-    let frame = |app: &mut Desktop, events| {
+    let frame_with = |app: &mut Desktop, modifiers, events| {
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1440., 1000.))),
-            modifiers: Modifiers::COMMAND,
+            modifiers,
             focused: true,
             events,
             ..Default::default()
@@ -337,6 +337,7 @@ fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
             eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
         });
     };
+    let frame = |app: &mut Desktop, events| frame_with(app, Modifiers::COMMAND, events);
     frame(&mut app, vec![]);
     let at = slot(&app, 0, 1);
     slot_edit(&mut app, &ctx, at, Shortcut::EditCopy);
@@ -346,7 +347,7 @@ fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
     frame(&mut app, vec![]);
 
     // egui-winit swallows the press: with no text to paste, only the release arrives.
-    frame(&mut app, vec![v(false)]);
+    frame(&mut app, vec![v_up(Modifiers::COMMAND)]);
     assert_eq!(slots(&app, 2), named(&[(0., "Old")]));
 
     // With text it sends the text on the press, and the release must not paste again.
@@ -359,6 +360,26 @@ fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
     frame(&mut app, vec![Event::Paste("text".into())]);
     assert_eq!(slots(&app, 2), named(&[(0., "Old")]));
     undo(&mut app);
-    frame(&mut app, vec![v(false)]);
+    frame(&mut app, vec![v_up(Modifiers::COMMAND)]);
     assert!(slots(&app, 2).is_empty());
+
+    // Ctrl may be let go before V. What was pressed in between, or another chord, is no paste.
+    let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+    let focused = Event::WindowFocused(true);
+    let typed = Event::Ime(ImeEvent::Preedit("v".into()));
+    for (chord, between, pasted) in [
+        (Modifiers::COMMAND, vec![], true),
+        (Modifiers::COMMAND, vec![focused], false),
+        (Modifiers::COMMAND, vec![typed], false),
+        (shifted, vec![], false),
+        (Modifiers::NONE, vec![], false),
+    ] {
+        frame_with(&mut app, chord, vec![]);
+        frame_with(&mut app, Modifiers::NONE, between.clone());
+        frame_with(&mut app, Modifiers::NONE, vec![v_up(Modifiers::NONE)]);
+        assert_eq!(!slots(&app, 2).is_empty(), pasted, "{chord:?} {between:?}");
+        if pasted {
+            undo(&mut app);
+        }
+    }
 }
