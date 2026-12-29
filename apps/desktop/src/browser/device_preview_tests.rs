@@ -292,9 +292,10 @@ fn hold_drone_factory_preview_plays_and_releases_within_the_existing_budget() {
     search_devices(&ctx, &mut desktop, "Hold Drone");
     key_click(&ctx, &mut desktop, "Preview Hold Drone");
     let pcm = prepared_audio(&ctx, &mut desktop);
-    assert_eq!(pcm.len(), 96_000);
+    // Two bars and two seconds of tail (PresetAudition.cs 325, 351).
+    assert_eq!(pcm.len(), 288_000);
     assert!(
-        pcm[72_000..81_600]
+        pcm[240_000..264_000]
             .iter()
             .flatten()
             .any(|sample| sample.abs() > 0.001)
@@ -590,16 +591,20 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
         desktop_draw(&ctx, &mut desktop, vec![]);
         let pending = desktop_draw(&ctx, &mut desktop, vec![]);
         assert_eq!(shown(&pending), only_this, "pending {device}");
+        // The tail follows each sound, so the time comes from the rendered PCM.
+        let hundredths = expected[index].len() / 480;
+        assert!((400..=850).contains(&hundredths), "{device}: {hundredths}");
+        let timed = format!("pad chord · {}.{:02} s", hundredths / 100, hundredths % 100);
         assert!(
             text_position(&pending, "pad chord").is_some()
-                || text_position(&pending, "pad chord · 2.00 s").is_some()
+                || text_position(&pending, &timed).is_some()
         );
         let pcm = prepared_audio(&ctx, &mut desktop);
         assert!(pcm == expected[index], "{device} played another sound");
         desktop_draw(&ctx, &mut desktop, vec![]);
         let ready = desktop_draw(&ctx, &mut desktop, vec![]);
         assert_eq!(shown(&ready), only_this, "ready {device}");
-        assert!(text_position(&ready, "pad chord · 2.00 s").is_some());
+        assert!(text_position(&ready, &timed).is_some());
     }
     let session = &desktop.workspace.as_ref().unwrap().session;
     assert!(!session.can_undo() && session.track_id(0).is_none());
