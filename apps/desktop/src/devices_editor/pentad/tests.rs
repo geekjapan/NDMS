@@ -346,9 +346,10 @@ fn pentad_strip_only_lights_reported_voice_slots() {
             .shapes
             .into_iter()
             .filter_map(|s| match s.shape {
+                // PentadViews.cs:141-142
                 egui::Shape::Rect(r)
-                    if r.stroke.color == crate::theme::AMBER
-                        || r.stroke.color == crate::theme::LINE =>
+                    if r.stroke.color == crate::theme::role("Accent")
+                        || r.stroke.color == crate::theme::role("BorderDefault") =>
                 {
                     Some(r)
                 }
@@ -363,7 +364,7 @@ fn pentad_strip_only_lights_reported_voice_slots() {
         cells
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.stroke.color == crate::theme::AMBER)
+            .filter(|(_, r)| r.stroke.color == crate::theme::role("Accent"))
             .map(|(i, _)| i)
             .collect::<Vec<_>>(),
         [3, 14]
