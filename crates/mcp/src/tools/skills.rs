@@ -2,9 +2,10 @@
 // Adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use ndms_assistant::SkillNote;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -40,6 +41,11 @@ static SKILLS: LazyLock<Vec<Skill<'static>>> = LazyLock::new(|| {
     skills
 });
 pub(crate) static BUNDLED: LazyLock<SkillLibrary> = LazyLock::new(SkillLibrary::default);
+/// Short forms and Russian names by skill id.
+static ALIASES: LazyLock<HashMap<&'static str, Vec<&'static str>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../resources/skills/aliases.json"))
+        .expect("bundled skill aliases")
+});
 
 /// Metadata and literal text of an immutable reference bundled with NDMS.
 #[derive(Clone, Copy)]
@@ -180,10 +186,17 @@ pub(crate) struct SkillLibrary {
     index: OnceLock<Index>,
 }
 
-/// Reads verified public documents on demand, scoped to a single MCP publication.
+/// Reads verified public documents on demand, for one MCP publication or for the Assistant.
 pub struct SkillSource {
     load: Box<dyn Fn() -> Vec<SkillDocument> + Send + Sync>,
     current: Mutex<SkillLibrary>,
+}
+
+/// Only the skills bundled with NDMS.
+impl Default for SkillSource {
+    fn default() -> Self {
+        Self::new(Vec::new)
+    }
 }
 
 impl SkillSource {
@@ -192,6 +205,28 @@ impl SkillSource {
             load: Box::new(load),
             current: Mutex::default(),
         }
+    }
+
+    /// The skills a request names, genres first, then in the order it names them. Adapted from
+    /// Nota SkillLibrary.NamedIn.
+    pub fn named_in(&self, request: &str) -> Vec<SkillNote> {
+        self.read(|library| {
+            let skills = library.active();
+            let mut found: Vec<_> = named(&skills, request, 0..skills.len())
+                .into_iter()
+                .map(|index| &skills[index])
+                .collect();
+            found.sort_by_key(|skill| skill.entry.kind != "genre");
+            found
+                .into_iter()
+                .map(|skill| SkillNote {
+                    id: skill.entry.id.into(),
+                    title: skill.entry.title.into(),
+                    version: skill.entry.version.into(),
+                    text: skill.body.trim().replace("\r\n", "\n"),
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn read<R>(&self, read: impl FnOnce(&SkillLibrary) -> R) -> R {
@@ -249,7 +284,6 @@ impl SkillLibrary {
 }
 
 struct Index {
-    aliases: HashMap<&'static str, Vec<&'static str>>,
     postings: HashMap<String, BTreeMap<usize, Posting>>,
     lengths: Vec<f64>,
     average_length: f64,
@@ -257,15 +291,12 @@ struct Index {
 
 impl Index {
     fn new(skills: &[Skill<'_>]) -> Self {
-        let aliases: HashMap<&str, Vec<&str>> =
-            serde_json::from_str(include_str!("../../resources/skills/aliases.json"))
-                .expect("bundled skill aliases");
         let mut postings = HashMap::<_, BTreeMap<usize, Posting>>::new();
         let mut lengths = vec![0.0; skills.len()];
         for (index, skill) in skills.iter().enumerate() {
             let entry = &skill.entry;
             let names = format!("{} {}", entry.title, entry.id.replace('-', " "));
-            let alias_text = aliases
+            let alias_text = ALIASES
                 .get(entry.id)
                 .map_or_else(String::new, |a| a.join(" "));
             let tag_text = entry.tags.join(" ");
@@ -286,7 +317,6 @@ impl Index {
         }
         let average_length = (lengths.iter().sum::<f64>() / skills.len() as f64).max(1.0);
         Self {
-            aliases,
             postings,
             lengths,
             average_length,
@@ -312,50 +342,50 @@ impl Index {
         }
         scores
     }
+}
 
-    fn named(
-        &self,
-        skills: &[Skill<'_>],
-        query: &str,
-        shortlist: &[(usize, bool)],
-    ) -> HashSet<usize> {
-        let query = name_words(query);
-        let mut names = Vec::new();
-        for &(index, _) in shortlist {
-            let entry = &skills[index].entry;
-            let aliases = self.aliases.get(entry.id).into_iter().flatten().copied();
-            for name in entry.title.split('/').chain([entry.id]).chain(aliases) {
-                let words = name_words(name);
-                if !words.is_empty() {
-                    names.push((index, words));
-                }
+/// The skills `text` names out of `among`, in the order it names them. Whole words only, the
+/// longest name first, and a word counts once: "deep house" is Deep House and not House too.
+fn named(skills: &[Skill<'_>], text: &str, among: impl Iterator<Item = usize>) -> Vec<usize> {
+    let text = name_words(text);
+    let mut names = Vec::new();
+    for index in among {
+        let entry = &skills[index].entry;
+        let aliases = ALIASES.get(entry.id).into_iter().flatten().copied();
+        for name in entry.title.split('/').chain([entry.id]).chain(aliases) {
+            let words = name_words(name);
+            if !words.is_empty() {
+                names.push((index, words));
             }
         }
-        names.sort_by_cached_key(|(_, words)| {
-            std::cmp::Reverse((
-                words.len(),
-                words.iter().map(|word| word.chars().count()).sum::<usize>(),
-            ))
-        });
-
-        let mut used = vec![false; query.len()];
-        let mut matched = HashSet::new();
-        for (index, words) in names {
-            for (start, phrase) in query.windows(words.len()).enumerate() {
-                let occupied = &mut used[start..start + words.len()];
-                if !occupied.contains(&true)
-                    && phrase
-                        .iter()
-                        .zip(&words)
-                        .all(|(word, name)| same_name(word, name))
-                {
-                    occupied.fill(true);
-                    matched.insert(index);
-                }
-            }
-        }
-        matched
     }
+    names.sort_by_cached_key(|(_, words)| {
+        std::cmp::Reverse((
+            words.len(),
+            words.iter().map(|word| word.chars().count()).sum::<usize>(),
+        ))
+    });
+
+    let mut used = vec![false; text.len()];
+    let mut found = Vec::new();
+    for (index, words) in names {
+        for (start, phrase) in text.windows(words.len()).enumerate() {
+            let occupied = &mut used[start..start + words.len()];
+            if !occupied.contains(&true)
+                && phrase
+                    .iter()
+                    .zip(&words)
+                    .all(|(word, name)| same_name(word, name))
+            {
+                occupied.fill(true);
+                if !found.iter().any(|&(_, known)| known == index) {
+                    found.push((start, index));
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found.into_iter().map(|(_, index)| index).collect()
 }
 
 fn normalize(text: &str) -> String {
@@ -566,7 +596,7 @@ fn search(skills: &[Skill<'_>], index: &OnceLock<Index>, args: &Value) -> Result
     });
     hits.truncate(limit);
     if device_kind.is_none() && !query.is_empty() {
-        let named = index.named(skills, query, &hits);
+        let named = named(skills, query, hits.iter().map(|&(index, _)| index));
         hits.sort_by_key(|&(index, target)| (!target, !named.contains(&index)));
     }
     Ok(json!(
@@ -578,6 +608,8 @@ fn search(skills: &[Skill<'_>], index: &OnceLock<Index>, args: &Value) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::tools::Toolsets;
 
@@ -769,6 +801,57 @@ requires:
             ),
             json!([])
         );
+    }
+
+    #[test]
+    fn f2032_a_request_names_its_skills_as_nota_finds_them() {
+        let source = SkillSource::default();
+        let ids = |request: &str| {
+            source
+                .named_in(request)
+                .into_iter()
+                .map(|skill| skill.id)
+                .collect::<Vec<_>>()
+        };
+        for (request, expected) in [
+            ("write a UK garage loop", &["uk-garage"][..]),
+            ("напиши луп в стиле дабстеп", &["dubstep"]),
+            ("make a deep house beat", &["deep-house"]),
+            ("house, then deep house", &["house", "deep-house"]),
+            ("an R&B groove", &["r-and-b"]),
+            // Genres come first, then the order of the request.
+            (
+                "add a compressor to the techno track",
+                &["techno", "nota-compressor"],
+            ),
+            ("How do I export audio?", &[]),
+            ("", &[]),
+        ] {
+            assert_eq!(ids(request), expected, "{request}");
+        }
+        let skill = source.named_in("techno").remove(0);
+        assert_eq!(skill.title, "Techno");
+        assert!(skill.text.starts_with("# Techno\n"));
+        assert!(!skill.text.contains("license:"));
+    }
+
+    #[test]
+    fn f2032_installed_documents_replace_the_bundled_skill_a_request_names() {
+        let bundled = SkillSource::default().named_in("techno").remove(0);
+        let text = "---\nname: techno\nkind: genre\nversion: 9.0.0\nauthor: Test author\n\
+                    license: CC-BY-4.0\ndescription: Fixture\ntags: [fixture]\ntargets:\n  genre: techno\n---\n\
+                    # Techno\r\nFixture body.\r\n";
+        let source = SkillSource::new(|| {
+            vec![SkillDocument {
+                id: "techno".into(),
+                version: "9.0.0".into(),
+                license: "CC-BY-4.0".into(),
+                text: text.into(),
+            }]
+        });
+        let skill = source.named_in("techno").remove(0);
+        assert_eq!((skill.id, skill.version), (bundled.id, "9.0.0".into()));
+        assert_eq!(skill.text, "# Techno\nFixture body.");
     }
 
     #[test]
