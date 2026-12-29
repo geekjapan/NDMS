@@ -1053,3 +1053,51 @@ fn f2392_stopped_apply_checks_the_render_block_before_replacing_approved_state()
     assert!(editor.approved(DeviceKind::Instrument, 0));
     assert_eq!(editor.render(), previous);
 }
+
+#[test]
+fn f2356_stopped_apply_cannot_reuse_a_review_after_revocation() {
+    use crate::custom_devices::Action;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Revoked.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let stage = DeviceKind::Audio;
+    let target = device(editor.session(), stage);
+    let stamp = editor.session().stamp();
+    editor.click("Edit source");
+    editor.click(super::EFFECT);
+    editor.replace_text("export default device({process(l,r){return [r,l];}});");
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    editor.click("Approve and apply");
+    let action = editor.app.device_editor.poll_custom_action().unwrap();
+    editor
+        .app
+        .apply_custom_device_action(
+            Action::Revoke {
+                stamp,
+                device: target.into(),
+            },
+            &editor.ctx,
+        )
+        .unwrap();
+    assert_eq!(editor.session().stamp(), stamp);
+    let error = editor
+        .app
+        .apply_custom_device_action(action, &editor.ctx)
+        .err()
+        .unwrap();
+    assert!(error.contains("approval changed"));
+    assert_eq!(editor.session().stamp(), stamp);
+    assert_eq!(
+        super::Review::read(editor.session(), target)
+            .unwrap()
+            .source,
+        super::EFFECT
+    );
+    assert!(!editor.approved(stage, 0));
+}

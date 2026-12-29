@@ -1065,3 +1065,5 @@ fn contains_custom(document: &ProjectDocument) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::mono_wav;

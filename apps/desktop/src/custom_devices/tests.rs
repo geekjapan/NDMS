@@ -44,7 +44,7 @@ fn program(
     (state_file, file)
 }
 
-fn mono_wav() -> Vec<u8> {
+pub(crate) fn mono_wav() -> Vec<u8> {
     let mut wav = b"RIFF".to_vec();
     wav.extend(44_u32.to_le_bytes());
     wav.extend(b"WAVEfmt ");

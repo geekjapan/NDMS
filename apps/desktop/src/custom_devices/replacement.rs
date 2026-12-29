@@ -25,6 +25,14 @@ impl ReplacementReview {
         matches!(self.mode, ApplyMode::Live(_))
     }
 
+    pub(crate) fn clears_sample(&self, slot: usize) -> bool {
+        self.successor.samples[slot] == [0; 32]
+            && self
+                .outgoing
+                .as_ref()
+                .is_some_and(|previous| previous.samples[slot] != [0; 32])
+    }
+
     pub(crate) fn outgoing_digest(&self) -> Option<ProgramDigest> {
         Some(self.outgoing.as_ref()?.validation.as_ref().ok()?.digest)
     }

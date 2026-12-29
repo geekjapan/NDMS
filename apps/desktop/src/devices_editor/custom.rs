@@ -764,6 +764,8 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
                     slot + 1,
                     ProgramDigest::from_bytes(*fingerprint),
                 ));
+            } else if review.clears_sample(slot) {
+                ui.label(format!("Sample {} will be cleared.", slot + 1));
             }
         }
         ui.label(if !review.live() {
@@ -841,9 +843,11 @@ fn edit_source(
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(
-                "Draft validated. Save it to the project, then review it for playback.",
-            )),
+            Ok(()) => ui.label(theme::secondary(if kind == Kind::Midi {
+                "Draft validated. Save it to the project, then review it for playback."
+            } else {
+                "Draft validated. Review and apply it now, or save without approval."
+            })),
             Err(error) => ui.label(RichText::new(error).color(WARNING)),
         };
     }
