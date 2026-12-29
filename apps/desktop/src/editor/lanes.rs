@@ -15,7 +15,9 @@ use crate::theme::*;
 pub(super) mod controller;
 mod range_move;
 pub(super) mod rows;
+mod segment;
 use range_move::{AutomationLane, Interaction, RangeGesture};
+use segment::CurveStyle;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum AutomationControl {
@@ -436,9 +438,10 @@ impl Lanes {
         }
         let selection = self.automation_range;
         let current = automation.as_ref().map(|(lane, _)| lane.current);
-        let held = automation
-            .as_ref()
-            .is_some_and(|(lane, _)| lane.holds_between_points());
+        let style = CurveStyle {
+            lane: automation.as_ref().map(|(lane, _)| *lane),
+            highlighted: None,
+        };
         let interaction = if let Some((lane, out)) = automation {
             let hot = |pos: Pos2| {
                 selection.is_some_and(|[from, to]| from < to && band(from, to).contains(pos))
@@ -489,7 +492,7 @@ impl Lanes {
                 return;
             }
 
-            draw_curve(painter, points, screen, plot.time, current, held, color);
+            draw_curve(painter, points, screen, plot.time, current, style, color);
         };
         if let Interaction::Preview {
             points: shifted,
@@ -600,7 +603,7 @@ fn draw_curve(
     screen: impl Fn(Point) -> Pos2,
     time_range: [f64; 2],
     current: Option<f64>,
-    held: bool,
+    style: CurveStyle,
     color: Color32,
 ) {
     if let Some(current) = current {
@@ -628,7 +631,7 @@ fn draw_curve(
             }
         }
     }
-    for pair in points.windows(2) {
+    for (index, pair) in points.windows(2).enumerate() {
         let a = screen(pair[0]);
         let b = screen(pair[1]);
         if b.x < painter.clip_rect().left() || a.x > painter.clip_rect().right() {
@@ -638,12 +641,24 @@ fn draw_curve(
             painter.line_segment([a, b], Stroke::new(1.5, color));
             continue;
         }
-        if held {
-            painter.add(eframe::egui::Shape::line(
-                vec![a, pos2(b.x, a.y), b],
-                Stroke::new(1.5, color),
-            ));
-            continue;
+        let stroke = if style.highlighted == Some(index) {
+            Stroke::new(2.5, INK)
+        } else {
+            Stroke::new(1.5, color)
+        };
+        if let Some(lane) = style.lane {
+            if lane.holds_between_points() {
+                painter.add(eframe::egui::Shape::line(
+                    vec![a, pos2(b.x, a.y), b],
+                    stroke,
+                ));
+                continue;
+            }
+            if lane.levels >= 2 {
+                let path = lane.stairs(pair[0], pair[1]).map(&screen).collect();
+                painter.add(eframe::egui::Shape::line(path, stroke));
+                continue;
+            }
         }
         let steps = if pair[0].curve.abs() < 1e-9 {
             1
@@ -660,7 +675,7 @@ fn draw_curve(
                 })
             })
             .collect();
-        painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, color)));
+        painter.add(eframe::egui::Shape::line(path, stroke));
     }
     let marker_clip = painter.clip_rect().expand(3.0);
     for pos in points

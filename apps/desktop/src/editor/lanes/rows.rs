@@ -66,7 +66,7 @@ struct Control {
 #[derive(Clone, Copy)]
 enum Drag {
     Point(usize),
-    Bend(usize, f32),
+    Bend(usize),
 }
 
 struct Owner<'a> {
@@ -741,7 +741,7 @@ impl ArrangementLanes {
                 },
                 [scale.beat(graph.left()), scale.beat(graph.right())],
                 Some(focus.normalized),
-                false,
+                CurveStyle::default(),
                 color(AMBER),
             );
             response.context_menu(|ui| {
@@ -772,7 +772,9 @@ impl ArrangementLanes {
         if response.drag_started_by(PointerButton::Primary) || response.clicked() {
             response.request_focus();
         }
-        let data = row.resolve(&owner, key).zip(owner.points(key));
+        let data = row
+            .resolve(&owner, key)
+            .zip(owner.points(key).and_then(read_points));
         let target = data.as_ref().map(|(control, _)| control.lane.target);
         if row.selection_target != target {
             row.clear_drag();
@@ -781,43 +783,63 @@ impl ArrangementLanes {
         }
         let overridden = owner.override_index(|lane| owner.lane_key(lane) == Some(key));
         let mut context_action = None;
-        if response.secondary_clicked() {
-            row.paste_beat = response
-                .interact_pointer_pos()
-                .map(|pos| grid.snap(scale.beat(pos.x)));
-        }
-        response.context_menu(|ui| {
-            if let Some(index) = overridden {
-                owner.reenable_item(ui, index);
+        if response.secondary_clicked()
+            && let Some((control, points)) = &data
+            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(index) = (segment::Plot {
+                scale,
+                rect: rect.shrink2(vec2(0., 4.)),
+                lane: control.lane,
+            })
+            .hit(points, pointer)
+        {
+            let left = points[index];
+            if left.curve != 0. {
+                out.push(Command::SetAutomationPoint {
+                    target: control.lane.target,
+                    beat: left.time,
+                    point: Some(AutomationPoint {
+                        value: left.value,
+                        curve: 0.,
+                    }),
+                });
             }
-            if data.is_some() {
-                let selected = row.edit.automation_range.is_some();
-                for (action, label, enabled) in [
-                    (RangeAction::Copy, "Copy automation", selected),
-                    (RangeAction::Cut, "Cut automation", selected),
-                    (
-                        RangeAction::Paste,
-                        "Paste automation",
-                        self.clipboard.contents.is_some(),
-                    ),
-                    (RangeAction::Delete, "Delete automation selection", selected),
-                ] {
-                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                        context_action = Some(action);
-                        response.request_focus();
-                        ui.close();
-                    }
+        } else {
+            if response.secondary_clicked() {
+                row.paste_beat = response
+                    .interact_pointer_pos()
+                    .map(|pos| grid.snap(scale.beat(pos.x)));
+            }
+            response.context_menu(|ui| {
+                if let Some(index) = overridden {
+                    owner.reenable_item(ui, index);
                 }
-                ui.separator();
-            }
-            if let Some(selected) = owner.choose(ui, row, Some(key), false) {
-                row.select(&owner, selected);
-            }
-        });
-        let Some((control, raw)) = data else {
-            return;
-        };
-        let Some(mut points) = read_points(raw) else {
+                if data.is_some() {
+                    let selected = row.edit.automation_range.is_some();
+                    for (action, label, enabled) in [
+                        (RangeAction::Copy, "Copy automation", selected),
+                        (RangeAction::Cut, "Cut automation", selected),
+                        (
+                            RangeAction::Paste,
+                            "Paste automation",
+                            self.clipboard.contents.is_some(),
+                        ),
+                        (RangeAction::Delete, "Delete automation selection", selected),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            context_action = Some(action);
+                            response.request_focus();
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                }
+                if let Some(selected) = owner.choose(ui, row, Some(key), false) {
+                    row.select(&owner, selected);
+                }
+            });
+        }
+        let Some((control, mut points)) = data else {
             return;
         };
         if row.drag.is_none() && row.edit.range_gesture.is_none() {
@@ -871,8 +893,12 @@ impl ArrangementLanes {
             ui,
             response,
             session.stamp(),
-            control.lane,
-            scale,
+            segment::Plot {
+                lane: control.lane,
+                scale,
+                rect: rect.shrink2(vec2(0., 4.)),
+            },
+            grid,
             &points,
             overridden.is_some(),
             out,
@@ -905,20 +931,19 @@ impl Row {
         ui: &mut Ui,
         response: egui::Response,
         stamp: Stamp,
-        lane: AutomationLane,
-        scale: Scale<'_>,
+        plot: segment::Plot<'_>,
+        grid: &EditGrid<'_>,
         points: &[Point],
         overridden: bool,
         out: &mut Vec<Command>,
     ) {
         let area = response.rect;
-        let rect = area.shrink2(vec2(0., 4.));
+        let segment::Plot { lane, rect, scale } = plot;
         if !rect.is_positive() {
             return;
         }
         let [lo, hi] = lane.range;
-        let y = |value: f64| rect.bottom() - rect.height() * ((value - lo) / (hi - lo)) as f32;
-        let pos = |p: Point| pos2(scale.x(p.time), y(p.value));
+        let pos = |p: Point| plot.pos(p);
         let value = |p: Pos2| {
             let mut t = f64::from((rect.bottom() - p.y) / rect.height()).clamp(0., 1.);
             if lane.levels > 1 {
@@ -927,7 +952,11 @@ impl Row {
             }
             (lo + t * (hi - lo)).clamp(lo, hi)
         };
-        let beat = |p: Pos2| (scale.beat(p.x).max(0.) * 1024.).round() / 1024.;
+        let bypass = ui.input(|i| i.modifiers.alt);
+        let beat = |p: Pos2| {
+            let beat = scale.beat(p.x).max(0.);
+            if bypass { beat } else { grid.snap(beat) }
+        };
         let band = |[start, end]: [f64; 2]| {
             Rect::from_min_max(
                 pos2(scale.x(start), rect.top()),
@@ -992,6 +1021,7 @@ impl Row {
         }
         let mut view = std::borrow::Cow::Borrowed(points);
         let mut label = None;
+        let mut highlighted = None;
         if let Interaction::Preview {
             points,
             label: text,
@@ -1001,12 +1031,20 @@ impl Row {
             label = Some(text);
         } else if matches!(gesture, Interaction::Inactive) {
             let primary = PointerButton::Primary;
-            let (pointer, origin, alt, cancel, pressed, released) = ui.input(|i| {
+            let (pointer, press, alt, cancel, pressed, released) = ui.input(|i| {
                 (
                     i.pointer.latest_pos(),
-                    i.pointer.press_origin(),
+                    i.events.iter().find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                        } => Some((*pos, modifiers.alt)),
+                        _ => None,
+                    }),
                     i.modifiers.alt,
-                    i.key_pressed(Key::Escape) || !i.focused,
+                    i.key_pressed(Key::Escape) || !i.focused || !i.pointer.has_pointer(),
                     i.pointer.primary_down(),
                     i.pointer.button_released(primary),
                 )
@@ -1033,31 +1071,26 @@ impl Row {
                         point,
                     });
                 }
-            } else if response.drag_started_by(primary)
-                && let Some(press) = origin
+            } else if response.is_pointer_button_down_on()
+                && let Some((press, bend)) = press
             {
                 self.edit.automation_range = None;
                 self.drag = if on_jump(press) {
                     None
-                } else if alt && !lane.holds_between_points() {
-                    points
-                        .windows(2)
-                        .enumerate()
-                        .find(|(index, pair)| {
-                            (*index == 0 || points[*index - 1].time != pair[0].time)
-                                && scale.x(pair[0].time) < press.x
-                                && press.x < scale.x(pair[1].time)
-                                && pair[0].value != pair[1].value
-                        })
-                        .map(|(i, _)| Drag::Bend(i, press.y))
+                } else if let Some(index) = near(press) {
+                    Some(Drag::Point(index))
+                } else if bend {
+                    plot.hit(points, press).map(Drag::Bend)
                 } else {
-                    near(press).map(Drag::Point)
+                    None
                 };
             } else if response.clicked() && !alt {
                 self.drag = None;
                 self.edit.automation_range = None;
             }
-            if let Some((drag, p)) = self.drag.zip(pointer) {
+            if let Some((drag, p)) = self.drag.zip(pointer)
+                && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            {
                 let edited = view.to_mut();
                 match drag {
                     Drag::Point(index) => {
@@ -1073,24 +1106,29 @@ impl Row {
                         edited[index].value = value(p);
                         edited.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
                     }
-                    Drag::Bend(index, press_y) if p.y != press_y => {
+                    Drag::Bend(index) => {
                         let a = points[index];
                         let b = points[index + 1];
-                        let mid = interpolate(a, b, 0.5);
-                        let moved = mid + f64::from((press_y - p.y) / rect.height()) * (hi - lo);
+                        let moved =
+                            lo + f64::from((rect.bottom() - p.y) / rect.height()) * (hi - lo);
                         edited[index].curve = crate::arrangement::bend(a.value, b.value, moved);
+                        highlighted = Some(index);
                     }
-                    Drag::Bend(..) => {}
                 }
                 if released {
                     append_changes(lane.target, points, edited, out);
-                    self.drag = None;
                 }
             }
-            if let Some(p) = response.hover_pos()
-                && (hot(p) || alt)
-            {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            if released {
+                self.drag = None;
+            }
+            if let Some(p) = response.hover_pos() {
+                if !hot(p) && !on_jump(p) && near(p).is_none() {
+                    highlighted = highlighted.or_else(|| plot.hit(points, p));
+                }
+                if hot(p) || alt && highlighted.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                }
             }
         }
         draw_curve(
@@ -1099,7 +1137,10 @@ impl Row {
             pos,
             [scale.beat(rect.left()), scale.beat(rect.right())],
             Some(lane.current),
-            lane.holds_between_points(),
+            CurveStyle {
+                lane: Some(lane),
+                highlighted,
+            },
             color(AMBER),
         );
         if let Some((text, span)) = label.zip(selection) {
