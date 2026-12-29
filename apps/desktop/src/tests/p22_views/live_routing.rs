@@ -140,6 +140,7 @@ impl Harness {
         let frame = self.await_frame("the active scene and new return meter", |ui| {
             let (levels, main) = ui.app.playback.mixer_meters(ui.session());
             levels.len() == 3
+                && levels.iter().all(Option::is_some)
                 && levels[1 + channel].is_some_and(|level| level.peak[channel] > 0.01)
                 && main.is_some_and(|level| level.peak[channel] > 0.01)
                 && ui

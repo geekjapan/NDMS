@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Context, Event, Key, Modifiers, RawInput, Rect,
-    accesskit::{Action as AccessAction, ActionRequest, NodeId, TreeUpdate},
+    accesskit::{Action as AccessAction, ActionRequest, NodeId, Role, TreeUpdate},
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId};
@@ -138,23 +138,31 @@ impl DesktopTest {
         self.click_at(point)
     }
 
+    fn wells(&self) -> Vec<Rect> {
+        let well = crate::theme::color(crate::theme::WELL);
+        let rect = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == well => Some(rect.rect),
+            _ => None,
+        };
+        self.shapes.iter().filter_map(rect).collect()
+    }
+
+    /// The Sampler's pitch wheel has a caption that reads the same as the tab.
+    fn open_pitch_page(&mut self) {
+        let (tree, _) = self.frame(vec![]);
+        let tab = tree.nodes.iter().find_map(|(id, node)| {
+            (node.role() == Role::Button && node.label() == Some("Pitch")).then_some(*id)
+        });
+        assert!(self.press(tab.expect("the Pitch tab")).is_empty());
+    }
+
     /// The Sampler's keyboard starts at C2 for a root around C4 (SamplerViews.cs:607-690).
     fn click_root_key(&mut self, note: u8) -> Vec<Action> {
         let (_, actions) = self.frame(vec![]);
         assert!(actions.is_empty());
-        let board = self
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == crate::theme::color(crate::theme::WELL)
-                        && rect.rect.height() == 72.0 =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .expect("the root keyboard");
+        let board = (self.wells().into_iter())
+            .find(|rect| (rect.height() - 72.0).abs() < 0.1)
+            .unwrap_or_else(|| panic!("no root keyboard in {:?}", self.wells()));
         let key = f32::from(note - 36) + 0.5;
         self.click_at(egui::pos2(
             board.left() + 4.0 + key * (board.width() - 8.0) / 49.0,
@@ -2565,29 +2573,17 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
                     clip: source_clip,
                 },
             );
-            assert!(
-                test.frame(vec![
-                    Event::PointerMoved(point),
-                    Event::PointerButton {
-                        pos: point,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Modifiers::NONE,
-                    },
-                ])
-                .1
-                .is_empty()
-            );
-            assert!(
-                test.frame(vec![Event::PointerButton {
+            // A press in the frame of a move drags the page by that move.
+            assert!(test.frame(vec![Event::PointerMoved(point)]).1.is_empty());
+            for pressed in [true, false] {
+                let button = Event::PointerButton {
                     pos: point,
                     button: egui::PointerButton::Primary,
-                    pressed: false,
+                    pressed,
                     modifiers: Modifiers::NONE,
-                }])
-                .1
-                .is_empty()
-            );
+                };
+                assert!(test.frame(vec![button]).1.is_empty());
+            }
         };
         if nested {
             queue_drop(&mut test);
@@ -2694,7 +2690,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         .unwrap();
         assert_eq!([values[4], values[7], values[8]], [0.5, 0.5, 0.5]);
 
-        assert!(test.click_text("Pitch").is_empty());
+        test.open_pitch_page();
         let actions = test.click_root_key(61);
         assert!(
             matches!(actions.as_slice(), [Action::PanelCommands(_, commands)]
@@ -2790,7 +2786,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         test.dispatch(vec![Action::Redo, Action::Redo, Action::Redo]);
         assert_eq!(test.session().rack_state(rack).unwrap(), after);
 
-        test.open_control("Pitch");
+        test.open_pitch_page();
         let late = test.click_root_key(62);
         test.open_control("Sample");
         test.until_visible("Zoom in");

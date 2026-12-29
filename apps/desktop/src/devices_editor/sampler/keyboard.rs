@@ -90,7 +90,7 @@ pub(super) fn show(
             Stroke::new(1.0, grid)
         };
         painter.rect(key, 2, fill, edge, StrokeKind::Inside);
-        if note == root || note % 12 == 0 {
+        if note == root || note.is_multiple_of(12) {
             let color = if note == root { well } else { ink };
             painter.text(
                 pos2(key.center().x, key.bottom() - 2.0),
