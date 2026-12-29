@@ -1000,3 +1000,24 @@ fn f2372_master_custom_fx_obeys_automation_and_suppression() {
     manifest["master"]["automation"][0]["suppressRead"] = json!(true);
     check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
 }
+
+#[test]
+fn f2372_custom_instrument_cv_follows_automation_in_render_order() {
+    let (mut manifest, programs) =
+        automation_project(json!({"target":3,"deviceIndex":-1,"pluginParamId":"level"}));
+    manifest["tracks"][0]["modulators"] = json!([{"id":0,"kind":4,"depth":0.25}]);
+    manifest["tracks"][0]["cvLinks"] = json!([{"source":0,"targetKind":1,"device":-1,"param":1}]);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.125; 2]);
+}
+
+#[test]
+fn f2372_suppressed_audio_knob_does_not_drive_another_custom_parameter() {
+    let (mut manifest, programs) =
+        automation_project(json!({"target":2,"deviceIndex":0,"paramIndex":1,"suppressRead":true}));
+    manifest["tracks"][0]["cvLinks"] = json!([{
+        "sourceKind":1,"sourceDevice":0,"sourceParam":1,"targetKind":1,"device":-1,"param":1
+    }]);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.0625, 1.0]);
+}
