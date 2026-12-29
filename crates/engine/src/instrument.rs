@@ -718,13 +718,18 @@ impl MidiRender {
     }
 
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
-        self.seam = Seam::None;
-        self.preview_releases.clear();
-        self.player.clear_note_edit();
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
+        self.seek_schedule(frame, phase);
+    }
+
+    /// Move the scheduled notes and leave the live ones alone.
+    pub(crate) fn seek_schedule(&mut self, frame: u64, phase: f64) {
+        self.seam = Seam::None;
+        self.preview_releases.clear();
+        self.player.clear_note_edit();
         if frame == 0 && phase == 0.0 {
             self.player.sync_arrangement(frame);
             self.mode = Schedule::Indexed;

@@ -298,7 +298,7 @@ impl Port {
         let notes = Self::send(control, graph, notes, true);
         let pedals = Self::send(control, graph, pedals, true);
         if pedals == Err(LiveMidiSubmitError::Stale) {
-            control.seek(control.snapshot().position);
+            control.release_live_voices();
         }
         notes.and(pedals)
     }
@@ -318,7 +318,7 @@ impl Port {
         }
         let result = control.enqueue_live_midi(graph, &events);
         if release && result == Err(LiveMidiSubmitError::Full) {
-            control.seek(control.snapshot().position);
+            control.release_live_voices();
         }
         result
     }

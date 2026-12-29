@@ -155,7 +155,7 @@ pub(super) fn route(
         )
     {
         // A dropped release must not leave an instrument sounding.
-        control.seek(control.snapshot().position);
+        control.release_live_voices();
     }
     if result.is_ok()
         && let Some(key) = binding

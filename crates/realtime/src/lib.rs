@@ -1563,6 +1563,16 @@ impl Control {
         self.set_seek(SeekPosition::Beat(beat));
     }
 
+    /// End every voice where the transport is, because a live release was lost.
+    pub fn release_live_voices(&mut self) {
+        let snapshot = self.snapshot();
+        if !snapshot.playing {
+            // A resting transport moves under held keys. Only a stop ends them.
+            self.intent.stop_version = self.intent.seek_version.wrapping_add(1);
+        }
+        self.seek(snapshot.position);
+    }
+
     fn set_seek(&mut self, position: SeekPosition) {
         self.clear_effect_parameter_previews();
         if self.count_in_pending() {
@@ -2646,7 +2656,9 @@ impl AudioEndpoint {
         }
         let active = graph.stamp;
         let render_stamp = graph.render_stamp;
-        let arrangement_running = self.playing && self.stop_version == intent.stop_version;
+        let stopped = self.stop_version != intent.stop_version;
+        let arrangement_running = self.playing && !stopped;
+        let resting = !self.playing && !stopped;
         if intent.stamp.generation == active.generation {
             self.count_in.sync(
                 intent.count_in_version,
@@ -2661,7 +2673,9 @@ impl AudioEndpoint {
                         SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
                     };
                     let emit = |change| session.transition(stamp, change);
-                    if intent.seek_version == intent.stop_version {
+                    if resting && renderer.has_live_input() {
+                        renderer.seek_under_live_input(frame, emit);
+                    } else if intent.seek_version == intent.stop_version {
                         renderer.stop_with_session_changes(frame, emit);
                     } else if arrangement_running && playing {
                         renderer.seek_while_playing(frame, emit);
@@ -2672,6 +2686,9 @@ impl AudioEndpoint {
                     return;
                 }
                 self.seek_version = intent.seek_version;
+                if !resting {
+                    self.live.reset_at(intent.seek_version);
+                }
             }
             self.stop_version = intent.stop_version;
             self.playing = playing;
