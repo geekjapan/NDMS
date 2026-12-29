@@ -5,6 +5,14 @@ use crate::{Desktop, Workspace};
 use ndms_realtime::Snapshot;
 
 fn setup(source: &[u8], volume: f64) -> (tempfile::TempDir, Desktop, Context) {
+    setup_with(source, volume, |_| {})
+}
+
+fn setup_with(
+    source: &[u8],
+    volume: f64,
+    configure: impl FnOnce(&mut Value),
+) -> (tempfile::TempDir, Desktop, Context) {
     let (root, _, session) = fixture(source);
     let mut data = session.document().manifest().clone();
     data["transport"] = json!({"bpm":120});
@@ -15,6 +23,7 @@ fn setup(source: &[u8], volume: f64) -> (tempfile::TempDir, Desktop, Context) {
         {"name":"Silent","type":0},
         {"name":"Bus","type":2,"returnIndex":0}
     ]);
+    configure(&mut data);
     let mut app = Desktop::empty(None, Vec::new());
     let document = session.document().clone().with_manifest(data).unwrap();
     let mut workspace = Workspace::new(document, &Context::default(), false);
@@ -50,6 +59,8 @@ fn wait_for(
             panic!("listener failed: {error}");
         }
         let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .apply_mix_previews(session, app.scripts.mix_previews(session), None);
         let clock = app.playback.slot_start_clock(session);
         if !app.playback.preparing
             && app.scripts.pending.is_none()
@@ -401,4 +412,135 @@ fn f2337_track_header_shows_temporary_controls_and_restores_when_hidden() {
     assert!(!track.mute);
     assert_eq!(track.color, 0);
     assert!(!workspace.session.can_undo() && !workspace.session.is_dirty());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_explicit_base_bpm_overrides_automation_and_restores_the_lane() {
+    let (_root, mut app, ctx) = setup_with(
+        br#"
+        on("midiCc", () => nota.set_tempo({bpm:120}));
+        "#,
+        1.,
+        |data| {
+            data["master"] = json!({"automation":[{"target":6,
+            "points":[{"beat":0.,"value":90.},{"beat":128.,"value":90.}]}]})
+        },
+    );
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "tempo lane", |s| {
+        audible(s) && s.session_bpm == 90.
+    });
+    app.scripts.midi_event(&ctx, None, false, 0, 1, 1);
+    wait_for(&mut app, &ctx, "base tempo over lane", |s| {
+        audible(s) && s.session_bpm == 120.
+    });
+    app.scripts.stop_event_watch();
+    wait_for(&mut app, &ctx, "tempo lane restored", |s| {
+        audible(s) && s.session_bpm == 90.
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        session.document().manifest()["master"]["automation"][0]["points"][0]["value"],
+        90.
+    );
+    assert!(!session.tempo_overridden() && !session.is_dirty() && !session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_temporary_faders_and_stop_handler_follow_playback_edges() {
+    let (_root, mut app, ctx) = setup(
+        br#"
+        on("transportStart", () => {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.set_track_volume({trackId,volume:0.5});
+            nota.set_track_pan({trackId,pan:1});
+        });
+        on("transportStop", () => nota.set_tempo({bpm:90}));
+        "#,
+        0.,
+    );
+    let right =
+        |s: Snapshot| s.playing && s.session_bpm == 120. && s.peak[0] < 1e-5 && s.peak[1] > 1e-3;
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "right only", right);
+    app.playback.stop();
+    wait_for(&mut app, &ctx, "stop handler", |s| {
+        !s.playing && s.session_bpm == 90.
+    });
+    assert!(
+        app.scripts
+            .mix_previews(&app.workspace.as_ref().unwrap().session)
+            .is_empty()
+    );
+    app.playback.seek(12.);
+    app.playback
+        .start_listener_test_clock(&app.workspace.as_ref().unwrap().song.tempo);
+    // Allow the device to render before the UI frame that observes the start.
+    let session = &app.workspace.as_ref().unwrap().session;
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let first = app.playback.slot_start_clock(session).unwrap();
+        if first.playing {
+            assert!(
+                (12.0..15.0).contains(&first.session_beat),
+                "resumed at {}",
+                first.session_beat
+            );
+            break;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let resumed = wait_for(&mut app, &ctx, "after restart", right);
+    assert!((12.0..15.0).contains(&resumed.session_beat));
+    app.scripts.stop_event_watch();
+    wait_for(&mut app, &ctx, "faders restored", silent);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_revoking_while_preparing_drops_the_unpublished_listener_graph() {
+    let (_root, mut app, ctx) = setup(br#"on("midiCc", () => nota.set_tempo({bpm:180}));"#, 1.);
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "ready", audible);
+    app.scripts.midi_event(&ctx, None, false, 0, 1, 1);
+    let until = Instant::now() + Duration::from_secs(4);
+    while !app.playback.preparing {
+        assert!(Instant::now() < until);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    let start = app.playback.slot_start_clock(session).unwrap().session_beat;
+    app.scripts.revoke_approval();
+    wait_for(&mut app, &ctx, "cancelled preparation", |s| {
+        assert_eq!(s.session_bpm, 120.);
+        audible(s) && s.session_beat > start + 0.2
+    });
+    assert!(!app.playback.listener_restore_pending());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_failed_restoration_does_not_arm_or_leave_recording_waiting() {
+    use crate::record::RecordingAction;
+    let (root, mut app, ctx) = setup(
+        br#"on("transportStart", () => nota.set_tempo({bpm:180}));"#,
+        1.,
+    );
+    app.recording.use_test_recording_input(root.path());
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "live preview", |s| {
+        s.playing && s.session_bpm == 180.
+    });
+    app.recording_action(RecordingAction::Start, &ctx);
+    assert!(app.recording.capturing());
+    app.playback.error = Some("Synthetic output error".into());
+    app.recording_tick(&ctx);
+    assert!(app.recording.gamepad_take().is_none());
+    assert!(!app.recording.capturing());
+    assert!(app.scripts.watch.is_none());
 }

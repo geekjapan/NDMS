@@ -121,3 +121,11 @@ impl Playback {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+impl Playback {
+    /// Resume on the connected software output without negotiating a hardware route.
+    pub(crate) fn start_listener_test_clock(&mut self, tempo: &TempoMap) {
+        self.start_playing(tempo, self.beat);
+    }
+}
