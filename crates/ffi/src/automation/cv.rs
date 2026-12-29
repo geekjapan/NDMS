@@ -9,6 +9,7 @@ mod topology;
 
 use ndms_effects::{CvOutput, builtin_parameters};
 use ndms_midi_effects::MidiEffectKind;
+use ndms_racks::MacroMapping;
 use serde_json::{Value, json};
 
 use super::{Owner, aligned_or_null, builtin_param_is_configuration, list, list_mut, signed};
@@ -57,7 +58,7 @@ const _: () = {
     assert!(offset_of!(NotaCvRoute, mode) == 52);
 };
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Address {
     track: i32,
     kind: i32,
@@ -67,7 +68,108 @@ struct Address {
     param: i32,
 }
 
+pub(crate) fn invalid_cv_mapping(
+    engine: &Engine,
+    track: i32,
+    host: i32,
+    mapping: MacroMapping,
+) -> bool {
+    if mapping.device < 0 {
+        return false;
+    }
+    let target = Address::mapped(track, host, mapping);
+    if target.output(engine).is_some() {
+        return true;
+    }
+    let chain = match crate::rack::Address::from_host(host) {
+        Ok(crate::rack::Address::Instrument) => -1,
+        Ok(crate::rack::Address::Pad(index)) => index as i32,
+        _ => return false,
+    };
+    let source = Address {
+        track,
+        kind: 1,
+        device: -1,
+        chain,
+        slot: -1,
+        param: mapping.macro_index,
+    };
+    source.output_feedback(engine, target, None)
+}
+
 impl Address {
+    fn mapped(track: i32, host: i32, map: MacroMapping) -> Self {
+        Self {
+            track,
+            kind: 0,
+            device: host,
+            chain: map.chain,
+            slot: map.device,
+            param: map.parameter,
+        }
+    }
+
+    fn macro_host(self) -> Option<i32> {
+        match (self.kind, self.device, self.chain) {
+            (1, -1, -1) => Some(-1),
+            (1, -1, chain) => (-100_000_i32).checked_sub(chain),
+            _ => None,
+        }
+    }
+
+    fn output_feedback(self, engine: &Engine, target: Address, replacing: Option<usize>) -> bool {
+        let start = self;
+        let track = start.track;
+        let mut pending = vec![(target, false)];
+        let mut visited = std::collections::HashSet::new();
+        while let Some((input, via_output)) = pending.pop() {
+            if !visited.insert((input, via_output)) {
+                continue;
+            }
+            if let Some(host) = input.macro_host()
+                && let Ok(rack) = crate::rack::read_rack(engine, input.track, host)
+            {
+                for map in rack.mappings {
+                    if map.macro_index == input.param && map.device >= 0 {
+                        pending.push((Self::mapped(input.track, host, map), via_output));
+                    }
+                }
+            }
+            let feeds = |source: Address| {
+                (Address {
+                    param: input.param,
+                    ..source
+                }) == input
+                    && source
+                        .output(engine)
+                        .is_some_and(|out| out.depends_on(input.param as usize))
+            };
+            if feeds(start) || (via_output && input == start) {
+                return true;
+            }
+            let Some(owner) = Owner::resolve(engine, input.track) else {
+                continue;
+            };
+            let links = list(&owner.view(engine.document().manifest())["cvLinks"]);
+            for (index, row) in links.iter().enumerate() {
+                if input.track == track && Some(index) == replacing {
+                    continue;
+                }
+                let route = NotaCvRoute::from_row(engine, row);
+                if route.source_kind == 1 {
+                    let source = route.source_address(input.track);
+                    if input == source || feeds(source) {
+                        pending.push((
+                            route.target_address(input.track),
+                            via_output || input != source,
+                        ));
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn output(self, engine: &Engine) -> Option<CvOutput> {
         if self.kind != 0 {
             return None;
@@ -281,47 +383,8 @@ impl NotaCvRoute {
         if self.source_kind != 1 {
             return false;
         }
-        let start = self.source_address(track);
-        let mut pending = vec![(self.target_address(track), false)];
-        let mut visited = Vec::new();
-        while let Some((input, via_output)) = pending.pop() {
-            if visited.contains(&(input, via_output)) {
-                continue;
-            }
-            visited.push((input, via_output));
-            let feeds = |source: Address| {
-                (Address {
-                    param: input.param,
-                    ..source
-                }) == input
-                    && source
-                        .output(engine)
-                        .is_some_and(|out| out.depends_on(input.param as usize))
-            };
-            if feeds(start) || (via_output && input == start) {
-                return true;
-            }
-            let Some(owner) = Owner::resolve(engine, input.track) else {
-                continue;
-            };
-            let links = list(&owner.view(engine.document().manifest())["cvLinks"]);
-            for (index, row) in links.iter().enumerate() {
-                if input.track == track && Some(index) == replacing {
-                    continue;
-                }
-                let route = Self::from_row(engine, row);
-                if route.source_kind == 1 {
-                    let source = route.source_address(input.track);
-                    if input == source || feeds(source) {
-                        pending.push((
-                            route.target_address(input.track),
-                            via_output || input != source,
-                        ));
-                    }
-                }
-            }
-        }
-        false
+        self.source_address(track)
+            .output_feedback(engine, self.target_address(track), replacing)
     }
 
     fn same_endpoints(self, other: Self) -> bool {

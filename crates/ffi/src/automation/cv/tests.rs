@@ -502,3 +502,36 @@ fn shutter_pattern_output_only_drives_other_inputs() {
     assert_eq!(nota_track_cv_link_count(e, track), 1);
     nota_engine_destroy(e);
 }
+
+#[test]
+fn shutter_output_cannot_feed_a_macro_mapped_to_its_pattern() {
+    use crate::rack::{nota_rack_add_chain_device, nota_rack_add_macro_mapping};
+
+    let e = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 6), 0);
+    assert_eq!(nota_rack_add_chain_device(e, track, 0, 19), 0);
+    for (index, parameter) in [(0, 18), (1, 0)] {
+        assert_eq!(
+            nota_rack_add_macro_mapping(e, track, index, 0, 0, parameter, 0.0, 1.0),
+            index
+        );
+    }
+    let link = |control| {
+        nota_track_add_nested_cv_link(e, track, 1, -1, -1, 0, 0, 27, 1, track, -1, -1, -1, control)
+    };
+    assert_eq!(link(0), -1);
+    assert_eq!(link(1), 0);
+    assert_eq!(
+        nota_rack_add_macro_mapping(e, track, 1, 0, 0, 28, 0.0, 1.0),
+        -1
+    );
+    assert_eq!(
+        nota_rack_add_macro_mapping(e, track, 2, 0, 0, 27, 0.0, 1.0),
+        -1
+    );
+    assert_eq!(crate::rack::nota_rack_mapping_count(e, track), 2);
+    assert_eq!(nota_track_cv_link_count(e, track), 1);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.8), NotaResult::Ok);
+    nota_engine_destroy(e);
+}
