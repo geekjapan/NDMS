@@ -98,6 +98,8 @@ pub struct MosaicLayout {
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
     pub import: Option<ImportInfo>,
+    /// Zones that the import left out because their sample was not there.
+    pub missing_on_import: usize,
     soundfont: Option<relink::LinkedFont>,
 }
 
@@ -220,6 +222,11 @@ impl MosaicLayout {
                         let (bank, preset) = address.split_once(':')?;
                         Some((bank.parse().ok()?, preset.parse().ok()?))
                     });
+                }
+                Some("report") => {
+                    layout.missing_on_import = fields
+                        .find_map(|field| field.strip_prefix("miss=")?.parse().ok())
+                        .unwrap_or_default();
                 }
                 Some("group") => {
                     names.push(label(fields.find_map(|field| field.strip_prefix("name="))))
@@ -519,6 +526,12 @@ fn number_field<'a>(mut fields: impl Iterator<Item = &'a str>, key: &str, defaul
 
 fn zone_file<'a>(fields: impl Iterator<Item = &'a str>) -> Option<usize> {
     usize::try_from(number_field(fields, "f", -1.0) as i32).ok()
+}
+
+/// The file that a `zone` line plays, counted from the first `file` line.
+pub fn mosaic_zone_file(line: &str) -> Option<usize> {
+    let mut fields = line.split_ascii_whitespace();
+    (fields.next() == Some("zone")).then(|| zone_file(fields))?
 }
 
 /// The lines that Nota keeps. It leaves out a file without a path and a zone whose file is not

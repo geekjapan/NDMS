@@ -303,7 +303,7 @@ fn sfz_import_rejects_unsafe_references_and_bounded_expansion() {
     assert!(matches!(result, Err(SfzError::Limit("include count"))));
     let result = convert_sfz(
         "main.sfz",
-        &"<region> sample=tone.wav\n".repeat(4097),
+        &"<region> sample=tone.wav\n".repeat(ndms_instruments::mosaic_sfz::MAX_REGIONS + 1),
         &BTreeMap::new(),
         |_| None,
         |_| panic!("region limit was not enforced before sample resolution"),

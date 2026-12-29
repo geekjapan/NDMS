@@ -12,7 +12,7 @@ use super::*;
 mod picker;
 use crate::devices_editor::{
     DeviceEditor,
-    tests::{frame_with_events_at_height, test_context, text_position},
+    tests::{find_text_position, frame_with_events_at_height, test_context, text_position},
 };
 
 const PROGRAM: &str = "mosaic 1\nfile bundleSample:0\ngroup seq=2\ngroup\n\
@@ -507,7 +507,6 @@ fn mosaic_map_resizes_each_edge_and_drops_a_stale_drag() {
 
 #[test]
 fn saved_mosaic_card_shows_file_progress_and_forgets_the_previous_revision() {
-    use crate::devices_editor::tests::find_text_position;
     use ndms_instruments::{MosaicAddress, MosaicLoader};
 
     let mut h = Harness::new();
@@ -582,6 +581,55 @@ fn saved_mosaic_card_shows_file_progress_and_forgets_the_previous_revision() {
         )
         .unwrap();
     assert!(find_text_position(&h.render().shapes, label).is_none());
+}
+
+#[test]
+fn mosaic_card_counts_the_samples_that_the_player_could_not_read() {
+    let mut h = Harness::new();
+    let folder = tempfile::tempdir().unwrap();
+    let mut samples = ndms_mcp::SfzSamples::default();
+    for name in ["a.wav", "b.wav"] {
+        let audio = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 480],
+        };
+        let path = folder.path().join(name);
+        audio.write_wav_with_channels(&path, 2).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        assert!(samples.add(file, || false).unwrap());
+    }
+    let samples = samples.into_files();
+    let second = samples[1].path().to_owned();
+    let (preview, _) = h
+        .session
+        .preview_mosaic_program(
+            h.session.stamp(),
+            Some(h.track),
+            "Two files",
+            "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\nzone f=0 root=60\nzone f=1 root=72\n",
+            samples,
+            &[],
+        )
+        .unwrap();
+    h.session.commit_preview(preview).unwrap();
+    let label = "Missing · 1 / 2 files";
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&second, "not audio").unwrap();
+        }
+        let stamp = h.session.stamp();
+        let graph = ndms_realtime::GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        let mut renderer = Renderer::prepare(h.session.document(), 48_000).unwrap();
+        h.editor.device_meters =
+            crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+        assert_eq!(
+            find_text_position(&h.render().shapes, label).is_some(),
+            damaged
+        );
+    }
 }
 
 #[test]
@@ -1171,7 +1219,7 @@ fn check_rack_import(kind: ndms_racks::RackKind, outer_chain: Option<usize>) {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    editor.show(ui, &session, target, &[], &mut commands, &[]);
+                    editor.show(ui, &session, target, &[], &mut commands, &[], None);
                 });
             },
         )

@@ -19,7 +19,7 @@ pub use measure::{
     SampleMeasurements, SampleSummary, inspect_sample, measure_sample, sample_analysis_frames,
 };
 pub use stage::{
-    ImportJob, ImportProgress, StagedImport, stage_import, stage_import_with_peaks,
+    ImportJob, ImportProgress, StagedImport, convert_to_wav, stage_import, stage_import_with_peaks,
     stage_import_with_progress, stage_library_sample,
 };
 pub use tempo::{TempoDetector, beat_markers, detect_tempo, detect_warp};

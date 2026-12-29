@@ -6,14 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
+use ndms_import::ImportReader;
 use ndms_instruments::mosaic_sfz;
 use ndms_mcp::{
-    MosaicPresetDocument, MosaicPresetPlan, MosaicPresetRow, MultisampleSource, mosaic_escape,
-    mosaic_pack_folders, valid_mosaic_label, valid_mosaic_sample_path,
+    MosaicPresetDocument, MosaicPresetPlan, MosaicPresetRow, MultisampleSource, SfzSamples,
+    mosaic_escape, mosaic_pack_folders, valid_mosaic_label, valid_mosaic_sample_path,
     valid_mosaic_storage_directory,
 };
-use ndms_media::{Audio, WavReader};
-use ndms_project::PreparedAudio;
+use ndms_media::Audio;
+use ndms_project::StagedWav;
 use rustix::fs::FileType;
 use serde::Deserialize;
 
@@ -25,8 +26,9 @@ const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SFZ: usize = 64;
 const MAX_PACKS: usize = 64;
 pub(super) const MAX_PRESETS: usize = 512;
-const MAX_WAV: u64 = 256 * 1024 * 1024;
-const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
+const MAX_PITCH_BYTES: u64 = 256 * 1024 * 1024;
+/// One WAV file cannot be longer.
+const MAX_SAMPLE_BYTES: u64 = u32::MAX as u64;
 const MAX_PITCH_FRAMES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -77,13 +79,17 @@ pub(super) fn index(root: &Directory) -> io::Result<(Vec<Entry>, u64)> {
     Ok((entries, bytes))
 }
 
+/// The plan's samples in order. One that is not there or cannot be read is `None`.
 pub(super) fn prepare_audio(
     root: Option<&Directory>,
     plan: &MosaicPresetPlan,
     cancelled: impl Fn() -> bool,
-) -> io::Result<Vec<PreparedAudio>> {
+) -> io::Result<Vec<Option<StagedWav>>> {
     prepare_audio_with(plan, cancelled, |path, limit| {
-        root.ok_or_else(invalid)?.file(path, limit)
+        match root.ok_or_else(invalid)?.file(path, limit) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            file => file.map(Some),
+        }
     })
 }
 
@@ -91,7 +97,7 @@ pub(super) fn prepare_relocated_audio(
     root: &Directory,
     plan: &MosaicPresetPlan,
     cancelled: impl Fn() -> bool,
-) -> io::Result<Vec<PreparedAudio>> {
+) -> io::Result<Vec<Option<StagedWav>>> {
     if plan.sample_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -99,7 +105,7 @@ pub(super) fn prepare_relocated_audio(
     let paths: BTreeSet<_> = root
         .files(&cancelled, &mut budget)?
         .into_iter()
-        .filter(|path| wav(path))
+        .filter(|path| audio(path))
         .collect();
     let mut folded = BTreeMap::new();
     for path in &paths {
@@ -110,7 +116,7 @@ pub(super) fn prepare_relocated_audio(
     }
     let mut sources = BTreeMap::new();
     prepare_audio_with(plan, cancelled, |path, limit| {
-        let selected = std::iter::successors(Some(path), |tail| {
+        let mut found = std::iter::successors(Some(path), |tail| {
             tail.split_once('/').map(|(_, rest)| rest)
         })
         .find_map(|tail| {
@@ -120,74 +126,56 @@ pub(super) fn prepare_relocated_audio(
                     .map(|candidate| candidate.ok_or_else(invalid))
             })
         })
-        .transpose()?
-        .or_else(|| {
-            let name = path.rsplit('/').next()?;
+        .transpose()?;
+        if found.is_none() {
+            let name = path.rsplit('/').next();
             let mut matches = paths.iter().filter(|candidate| {
                 candidate
                     .rsplit('/')
                     .next()
-                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+                    .zip(name)
+                    .is_some_and(|(file, name)| file.eq_ignore_ascii_case(name))
             });
-            matches.next().filter(|_| matches.next().is_none())
-        })
-        .ok_or_else(invalid)?;
+            found = matches.next();
+            if matches.next().is_some() {
+                return Err(invalid());
+            }
+        }
+        let Some(selected) = found else {
+            return Ok(None);
+        };
         let original = sources.entry(selected).or_insert_with(|| path.to_owned());
         if original != path {
             return Err(invalid());
         }
-        root.file(selected, limit)
+        root.file(selected, limit).map(Some)
     })
 }
 
 fn prepare_audio_with(
     plan: &MosaicPresetPlan,
     cancelled: impl Fn() -> bool,
-    mut open: impl FnMut(&str, u64) -> io::Result<std::fs::File>,
-) -> io::Result<Vec<PreparedAudio>> {
-    let mut samples = Vec::with_capacity(plan.sample_paths.len());
-    let mut frames_left = MAX_PCM_FRAMES;
-    let mut bytes_left = MAX_WAV;
+    mut open: impl FnMut(&str, u64) -> io::Result<Option<std::fs::File>>,
+) -> io::Result<Vec<Option<StagedWav>>> {
+    let mut samples = SfzSamples::default();
+    let mut read = Vec::with_capacity(plan.sample_paths.len());
     for path in &plan.sample_paths {
-        if cancelled() || !valid_mosaic_sample_path(path) || !wav(path) {
+        if cancelled() || !valid_mosaic_sample_path(path) || !audio(path) {
             return Err(invalid());
         }
-        let input = open(path, bytes_left)?;
-        let size = input.metadata()?.len();
-        bytes_left = bytes_left.checked_sub(size).ok_or_else(invalid)?;
-        let reader = WavReader::open_bounded(input, size).map_err(|_| invalid())?;
-        let length = reader.len();
-        frames_left = frames_left.checked_sub(length).ok_or_else(invalid)?;
-        let (audio, channels) = decode(reader, length, &cancelled)?;
-        samples.push(PreparedAudio::stage(Arc::new(audio), channels).map_err(|_| invalid())?);
+        read.push(match open(path, MAX_SAMPLE_BYTES)? {
+            Some(input) => samples.add(input, &cancelled).map_err(|_| invalid())?,
+            None => false,
+        });
     }
-    Ok(samples)
-}
-
-fn decode(
-    mut reader: WavReader,
-    length: usize,
-    cancelled: &impl Fn() -> bool,
-) -> io::Result<(Audio, u16)> {
-    let sample_rate = reader.sample_rate();
-    let channels = reader.channels();
-    if length == 0 || !(8000..=192_000).contains(&sample_rate) || !(1..=2).contains(&channels) {
+    if !read.is_empty() && !read.contains(&true) {
         return Err(invalid());
     }
-    let mut frames = Vec::new();
-    frames.try_reserve_exact(length).map_err(|_| invalid())?;
-    frames.resize(length, [0.0; 2]);
-    for (index, block) in frames.chunks_mut(8192).enumerate() {
-        if cancelled() || reader.read_frames(index * 8192, block).ok() != Some(block.len()) {
-            return Err(invalid());
-        }
-    }
-    let audio = Audio {
-        sample_rate,
-        frames,
-    };
-    audio.validate().map_err(|_| invalid())?;
-    Ok((audio, channels))
+    let mut files = samples.into_files().into_iter();
+    Ok(read
+        .into_iter()
+        .map(|read| read.then(|| files.next()).flatten())
+        .collect())
 }
 
 struct NewPreset {
@@ -207,7 +195,7 @@ impl Scan {
         let mut budget = SCAN_BUDGET;
         let mut text_budget = MAX_CATALOG_BYTES;
         let mut sample_budget = MAX_PITCH_FRAMES;
-        let mut wav_budget = MAX_WAV;
+        let mut wav_budget = MAX_PITCH_BYTES;
         let mut generated = Vec::new();
         let mut total_bytes = 0_u64;
         for Pack {
@@ -397,9 +385,9 @@ fn sfz_presets(
     cancelled: &impl Fn() -> bool,
 ) -> io::Result<Vec<MosaicPresetDocument>> {
     let mut text_files = BTreeMap::new();
-    let wav_files: BTreeSet<_> = paths
+    let audio_files: BTreeSet<_> = paths
         .iter()
-        .filter(|path| wav(path))
+        .filter(|path| audio(path))
         .map(String::as_str)
         .collect();
     for path in paths.iter().filter(|path| has_extension(path, "sfz")) {
@@ -426,7 +414,7 @@ fn sfz_presets(
                 included.insert(key);
                 text_files.get(key).cloned()
             },
-            |path| match_path(path, wav_files.iter().copied()).map(str::to_owned),
+            |path| match_path(path, audio_files.iter().copied()).map(str::to_owned),
         );
         if let Ok(parsed) = parsed
             && !parsed.sample_paths.is_empty()
@@ -487,37 +475,37 @@ fn pitch_inputs(
     cancelled: &impl Fn() -> bool,
 ) -> io::Result<Vec<MultisampleSource>> {
     let mut sources = Vec::new();
-    for path in paths.iter().filter(|path| wav(path)) {
+    for path in paths.iter().filter(|path| audio(path)) {
         if sources.len() >= 1024 || cancelled() {
             return Err(invalid());
         }
         let input = pack.file(path, *wav_budget)?;
         let size = input.metadata()?.len();
         *wav_budget = wav_budget.checked_sub(size).ok_or_else(invalid)?;
-        let Ok(reader) = WavReader::open_bounded(input, size) else {
+        let Ok(mut reader) = ImportReader::open_file(input) else {
             continue;
         };
-        let available = reader.len().min(reader.sample_rate() as usize * 3 / 2);
-        let length = available.min(*sample_budget);
-        let sample_rate = reader.sample_rate();
-        let channels = reader.channels();
-        let audio = if length == 0 {
-            Audio {
-                sample_rate,
-                frames: Vec::new(),
-            }
-        } else {
-            *sample_budget -= length;
-            let Ok((audio, _)) = decode(reader, length, cancelled) else {
-                continue;
-            };
-            audio
+        let source = reader.metadata();
+        if !(8000..=192_000).contains(&source.sample_rate) {
+            continue;
+        }
+        let wanted = (source.sample_rate as usize * 3 / 2).min(*sample_budget);
+        let Ok(frames) = reader.read(wanted) else {
+            continue;
         };
+        *sample_budget -= frames.len();
+        let audio = Audio {
+            sample_rate: source.sample_rate,
+            frames,
+        };
+        if audio.validate().is_err() {
+            continue;
+        }
         sources.push(MultisampleSource {
             reference: path.clone(),
             name: path.rsplit('/').next().unwrap().into(),
             audio: Arc::new(audio),
-            channels,
+            channels: source.channels,
         });
     }
     Ok(sources)
@@ -551,8 +539,11 @@ fn has_extension(path: &str, ext: &str) -> bool {
         .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext))
 }
 
-fn wav(path: &str) -> bool {
-    has_extension(path, "wav")
+/// The formats that Nota decodes.
+fn audio(path: &str) -> bool {
+    ["wav", "flac", "mp3"]
+        .iter()
+        .any(|kind| has_extension(path, kind))
 }
 
 fn pretty(stem: &str) -> String {
@@ -579,6 +570,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap();
         (temp, path)
+    }
+
+    fn level(sample: &Option<StagedWav>) -> f32 {
+        Audio::read(sample.as_ref().unwrap().path()).unwrap().frames[0][0]
     }
 
     fn wave(path: &Path) {
@@ -629,7 +624,7 @@ mod tests {
         let plan = rows[0].preset.plan().unwrap();
         let audio = prepare_audio(Some(&samples), &plan, || false).unwrap();
         assert_eq!(audio.len(), 1);
-        assert_eq!(audio[0].audio().frames.len(), 2048);
+        assert_eq!(audio[0].as_ref().unwrap().frames(), 2048);
         assert_eq!(
             Scan::generate(&samples, &presets, || false)
                 .unwrap()
@@ -644,6 +639,65 @@ mod tests {
         symlink(root.join("ungranted.wav"), pack.join("Audio/Key.wav")).unwrap();
         assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
         assert!(Directory::open(&root.join("Samples/Downloaded/Other")).is_err());
+    }
+
+    #[test]
+    fn mosaic_packs_play_flac_and_count_the_samples_that_cannot_be_read() {
+        let (_temp, root) = fixture();
+        let pack = root.join("Samples/Downloaded/Mixed Pack");
+        let target = root.join("Mosaic Packs");
+        fs::create_dir_all(&pack).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(pack.join(".nota-pack"), "mixed-pack").unwrap();
+        fs::write(
+            pack.join("main.sfz"),
+            "<region> sample=lost.wav key=59\n<region> sample=a.flac key=60\n\
+             <region> sample=broken.wav key=61\n<region> sample=key.wav key=62\n",
+        )
+        .unwrap();
+        let flac = include_bytes!("../../../../../crates/import/tests/fixtures/impulses.flac");
+        fs::write(pack.join("a.flac"), flac).unwrap();
+        for name in ["lost.wav", "broken.wav", "key.wav"] {
+            wave(&pack.join(name));
+        }
+        let samples = Directory::open(&root.join("Samples")).unwrap();
+        let presets = Directory::open(&target).unwrap();
+        let scan = Scan::generate(&samples, &presets, || false).unwrap();
+        assert_eq!(scan.commit(&presets).unwrap(), 1);
+        let preset = &list(&presets).unwrap()[0].preset;
+        assert_eq!(preset.plan().unwrap().sample_paths.len(), 4);
+
+        fs::remove_file(pack.join("lost.wav")).unwrap();
+        fs::write(pack.join("broken.wav"), "not audio").unwrap();
+        let picked = Directory::open(&pack).unwrap();
+        for relocated in [false, true] {
+            let plan = preset.plan().unwrap();
+            let read = if relocated {
+                prepare_relocated_audio(&picked, &plan, || false)
+            } else {
+                prepare_audio(Some(&samples), &plan, || false)
+            };
+            let (plan, files) = plan.with_readable(read.unwrap());
+            assert_eq!(
+                files.iter().map(StagedWav::frames).collect::<Vec<_>>(),
+                [5000, 2048]
+            );
+            let layout =
+                ndms_instruments::MosaicLayout::read(plan.program.as_deref().unwrap()).unwrap();
+            assert_eq!(layout.missing_on_import, 2);
+            assert_eq!(layout.file_slots, [Some(0), Some(1)]);
+            let zones: Vec<_> = layout.zones.iter().map(|z| (z.file, z.root)).collect();
+            assert_eq!(zones, [(0, 60), (1, 62)]);
+            let mut session = ndms_session::ProjectSession::new(Default::default());
+            let (preview, track) = session
+                .prepare_mosaic_preset(session.stamp(), None, None, "Mixed")
+                .unwrap()
+                .unwrap()
+                .prepare(plan.program.as_deref(), files, &[])
+                .unwrap();
+            session.commit_preview(preview).unwrap();
+            assert_eq!(session.mosaic_layout(track).unwrap().zones.len(), 2);
+        }
     }
 
     #[test]
@@ -745,11 +799,7 @@ mod tests {
         let original = fs::read(&saved).unwrap();
         let plan = list(&presets).unwrap()[0].preset.plan().unwrap();
         assert!(
-            (prepare_audio(Some(&samples), &plan, || false).unwrap()[0]
-                .audio()
-                .frames[0][0]
-                - 0.3)
-                .abs()
+            (level(&prepare_audio(Some(&samples), &plan, || false).unwrap()[0]) - 0.3).abs()
                 < 0.001
         );
 
@@ -766,21 +816,21 @@ mod tests {
         assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
         let picked = Directory::open(&new).unwrap();
         let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
-        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+        assert!((level(&relocated[0]) - 0.75).abs() < 0.001);
         assert_eq!(fs::read(&saved).unwrap(), original);
         assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
 
         fs::rename(new.join("Audio/Key.wav"), new.join("Audio/temporary.wav")).unwrap();
         fs::rename(new.join("Audio/temporary.wav"), new.join("Audio/KEY.WAV")).unwrap();
         let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
-        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+        assert!((level(&relocated[0]) - 0.75).abs() < 0.001);
 
         fs::create_dir(new.join("Other")).unwrap();
         fs::create_dir(new.join("Sibling")).unwrap();
         fs::remove_file(new.join("Key.wav")).unwrap();
         fs::rename(new.join("Audio/KEY.WAV"), new.join("Other/KEY.WAV")).unwrap();
         let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
-        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+        assert!((level(&relocated[0]) - 0.75).abs() < 0.001);
 
         wave(&new.join("Sibling/key.wav"));
         assert!(prepare_relocated_audio(&picked, &plan, || false).is_err());

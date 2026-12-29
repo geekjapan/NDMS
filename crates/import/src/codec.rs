@@ -592,7 +592,12 @@ pub struct ImportReader {
 
 impl ImportReader {
     pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let mut blocks = AudioBlocks::open_import(open_file(path)?)?;
+        Self::open_file(open_file(path)?)
+    }
+
+    /// Read a file that the caller has already opened under its own rules.
+    pub fn open_file(file: File) -> Result<Self, ImportError> {
+        let mut blocks = AudioBlocks::open_import(file)?;
         if let BlockSource::Wav(reader) = &blocks.source {
             blocks.metadata.frames = Some(reader.declared_len() as u64);
         }

@@ -12,9 +12,9 @@ const MAX_PATH: usize = 1024;
 const MAX_INCLUDES: usize = 256;
 const MAX_DEPTH: usize = 16;
 const MAX_DEFINES: usize = 256;
-const MAX_REGIONS: usize = 4096;
-const MAX_SAMPLES: usize = 1024;
-const MAX_OPCODES: usize = 128 * 1024;
+pub const MAX_REGIONS: usize = 16 * 1024;
+const MAX_SAMPLES: usize = 4096;
+const MAX_OPCODES: usize = 512 * 1024;
 const MAX_LAYER_OPCODES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

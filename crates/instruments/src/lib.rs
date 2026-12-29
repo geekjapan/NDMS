@@ -46,7 +46,8 @@ pub use mosaic::{
     MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey,
     MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
     mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
-    mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample, with_mosaic_program,
+    mosaic_zone_file, mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample,
+    with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,

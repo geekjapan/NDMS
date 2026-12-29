@@ -519,6 +519,7 @@ impl Page {
                                 params,
                                 commands,
                                 scope,
+                                rack.and_then(|(rack, i)| rack.mosaic(i)),
                             );
                         }
                     }

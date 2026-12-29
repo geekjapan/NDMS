@@ -825,3 +825,27 @@ fn cut_flac_and_mp3_import_the_frames_before_the_cut() {
         assert_eq!(head.audio.frames, audio.frames);
     }
 }
+
+#[test]
+fn converting_keeps_the_readable_frames_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("cut.flac");
+    fs::write(&source, &FLAC[..FLAC.len() - 5]).unwrap();
+    let convert = |max_frames, cancelled: bool| {
+        let path = dir.path().join("out.wav");
+        let mut out = File::create(&path).unwrap();
+        let source = File::open(&source).unwrap();
+        ndms_import::convert_to_wav(source, &mut out, max_frames, || cancelled)
+            .map(|metadata| (metadata, Audio::read(&path).unwrap()))
+    };
+    let (metadata, audio) = convert(4608, false).unwrap();
+    assert_eq!(metadata.frames, Some(4608));
+    assert_eq!(audio.frames.len(), 4608);
+    assert_eq!(audio.sample_rate, metadata.sample_rate);
+    let path = dir.path().join("whole.flac");
+    fs::write(&path, FLAC).unwrap();
+    let whole = decode(&path).unwrap().0;
+    assert_eq!(audio.frames, whole.frames[..4608]);
+    assert!(matches!(convert(4607, false), Err(ImportError::TooLarge)));
+    assert!(convert(4608, true).is_err());
+}

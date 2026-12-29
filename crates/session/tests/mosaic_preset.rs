@@ -90,7 +90,9 @@ fn mosaic_preset_loads_rack_chain_and_survives_undo_and_reopen() {
         .prepare_mosaic_preset(session.stamp(), Some(track), Some(0), "Init")
         .unwrap()
         .unwrap();
-    let (preview, _) = init.prepare(None, vec![], &[("volume", 0.4)]).unwrap();
+    let (preview, _) = init
+        .prepare(None, Vec::<PreparedAudio>::new(), &[("volume", 0.4)])
+        .unwrap();
     session.commit_preview(preview).unwrap();
     let changed = render(session.document());
     assert!(changed.iter().flatten().any(|sample| sample.abs() > 0.001));

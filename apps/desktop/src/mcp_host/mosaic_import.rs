@@ -20,7 +20,8 @@ use ndms_session::{ProjectSession, Stamp};
 use crate::Desktop;
 use crate::devices_editor::MosaicFileImport;
 
-const MAX_DEPENDENCIES: usize = 128;
+/// One Mosaic program holds up to 4096 samples.
+const MAX_DEPENDENCIES: usize = 4096;
 
 #[derive(Clone)]
 struct Inputs {
@@ -74,7 +75,7 @@ impl Inputs {
             .parent()
             .ok_or("The SFZ must have a parent folder.")?;
         if selected.len() > MAX_DEPENDENCIES {
-            return Err("Select up to 128 dependency files.");
+            return Err("Select up to 4096 dependency files.");
         }
         let mut dependencies = self.dependencies.clone();
         for path in selected {
@@ -101,7 +102,7 @@ impl Inputs {
             dependencies.insert(name, path);
         }
         if dependencies.len() > MAX_DEPENDENCIES {
-            return Err("Select up to 128 dependency files.");
+            return Err("Select up to 4096 dependency files.");
         }
         self.dependencies = dependencies;
         Ok(())
@@ -201,7 +202,7 @@ impl Selection {
                 "{} SFZ dependencies selected",
                 self.inputs.dependencies.len()
             ));
-            if ui.button("Add WAV samples and include files…").clicked() {
+            if ui.button("Add samples and include files…").clicked() {
                 let mut picker = crate::chooser::FileDialog::new()
                     .set_title("Choose exact SFZ dependency files");
                 if let Some(root) = self.inputs.source.parent() {

@@ -55,8 +55,8 @@ pub use mosaic_authoring::{
     factory_mosaic_presets,
 };
 pub use mosaic_authoring::{
-    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSampleMarker, MosaicZoneEdit,
-    PreparedMosaicProgram,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSample, MosaicSampleMarker,
+    MosaicZoneEdit, PreparedMosaicProgram,
 };
 mod note_journal;
 mod prepared_sample;
