@@ -1612,6 +1612,63 @@ mod tests {
     }
 
     #[test]
+    fn rhythm_macro_gesture_restores_manual_targets_even_if_only_the_targets_moved() {
+        use crate::{
+            automation::write::{
+                nota_track_begin_automation_write, nota_track_end_automation_write,
+            },
+            history::{
+                nota_engine_can_redo, nota_engine_can_undo, nota_engine_clear_undo_history,
+                nota_engine_redo, nota_engine_undo,
+            },
+        };
+
+        let handle = Engine(nota_engine_create());
+        let e = handle.0;
+        let t = nota_engine_add_rhythm_track(e);
+        let set = |index, value| {
+            assert_eq!(
+                nota_plugin_param_set(e, t, -1, index, value),
+                NotaResult::Ok
+            )
+        };
+        let gesture = |value| {
+            unsafe { nota_track_begin_automation_write(e, t, 3, -1, -1, c"macro1".as_ptr(), 0) };
+            set(85, value);
+            unsafe { nota_track_end_automation_write(e, t, 3, -1, -1, c"macro1".as_ptr()) };
+        };
+        let values = || {
+            (
+                nota_plugin_param_get(e, t, -1, 85),
+                nota_plugin_param_get(e, t, -1, 5),
+                nota_rhythm_voice_device_param_get(e, t, 0, 0, 0),
+            )
+        };
+        assert_eq!(nota_rhythm_add_voice_device(e, t, 0, 4), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, 0, 0, 0., -12.), 1);
+        set(85, 0.75);
+        for value in [0.75, 0.5] {
+            set(5, 0.25);
+            nota_rhythm_voice_device_param_set(e, t, 0, 0, 0, -3.);
+            nota_engine_clear_undo_history(e);
+            gesture(value);
+            let recalled = (value, value, -12. * value);
+            assert_eq!(values(), recalled);
+            assert_eq!(nota_engine_can_undo(e), 1);
+            gesture(value);
+            set(6, 0.625);
+            assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+            assert_eq!(values(), (0.75, 0.25, -3.));
+            assert_eq!(nota_plugin_param_get(e, t, -1, 6), 0.625);
+            assert_eq!(nota_engine_can_undo(e), 0);
+            assert_eq!(nota_engine_can_redo(e), 1);
+            assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+            assert_eq!(values(), recalled);
+        }
+    }
+
+    #[test]
     fn rhythm_macro_recall_changes_a_sounding_kick_without_restarting_it() {
         fn hit(mute: bool) -> [f32; 512] {
             let handle = Engine(nota_engine_create());
