@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 fn session(tracks: Value) -> ProjectSession {
     ProjectSession::new(
         ProjectDocument::new()
-            .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+            .with_manifest(json!({"formatVersion":39,"uid":"00000000-0000-4000-8000-000000000001","tracks":tracks}))
             .unwrap(),
     )
 }

@@ -11,6 +11,7 @@ use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
 };
 
+pub(crate) mod auto_shift;
 pub(crate) mod clipboard;
 pub(crate) mod eq;
 mod instrument;
