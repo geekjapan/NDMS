@@ -948,7 +948,7 @@ impl Desktop {
                 Intent::Existing
             };
             let stamp = session
-                .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+                .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
             self.revision_changed(ctx);
             if connected {
