@@ -9,7 +9,10 @@ use super::{
     Card, Chain,
     parameters::{Parameter, child_touch},
 };
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 
 mod controls;
 mod lfo_delay;
@@ -362,6 +365,18 @@ struct Entry {
     target: Depth,
     label: String,
     value: f64,
+    before: f64,
+}
+
+impl Entry {
+    fn new(target: Depth, label: &str, value: f64) -> Self {
+        Self {
+            target,
+            label: label.into(),
+            value,
+            before: value,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -783,19 +798,43 @@ fn matrix(ui: &mut Ui, patch: &Patch, state: &mut State, edit: &mut Option<Edit>
                         {
                             *edit = Some(Edit::Set(route, DEFAULT_DEPTH));
                         }
-                        if let Some(cable) = cable {
-                            response.context_menu(|ui| {
-                                if ui.button("Remove cable").clicked() {
-                                    *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
-                                    ui.close();
-                                }
-                            });
-                        }
+                        response.context_menu(|ui| {
+                            let interaction = &mut state.interaction;
+                            cell_menu(ui, route, cable, interaction, edit);
+                        });
                     }
                     ui.end_row();
                 }
             });
         });
+}
+
+/// The menu of every matrix cell (ConsortViews.cs 672-692). An empty cell reads 0 %.
+fn cell_menu(
+    ui: &mut Ui,
+    route: Route,
+    cable: Option<Cable>,
+    interaction: &mut Interaction,
+    edit: &mut Option<Edit>,
+) {
+    let name = route.name();
+    menu::header(ui, &name, None, "Parameter");
+    if menu::item(ui, Glyph::Edit, "Type value…", true, "") {
+        interaction.last_depth_click = None;
+        interaction.entry = Some(Entry::new(
+            Depth::Cell(route),
+            &name,
+            cable.map_or(0.0, |cable| cable.depth.round()),
+        ));
+        ui.close();
+    }
+    let clear = Button::new(RichText::new("Clear").color(theme::DANGER));
+    if ui.add(clear).clicked() {
+        if let Some(cable) = cable {
+            *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
+        }
+        ui.close();
+    }
 }
 
 fn attenuators(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &mut Option<Edit>) {
@@ -919,11 +958,8 @@ fn depth_button(
             }
         }
         if response.clicked() && (color.is_some() || ui.input(|input| input.modifiers.alt)) {
-            interaction.entry = Some(Entry {
-                target,
-                label: label.into(),
-                value: if color.is_some() { value.round() } else { 0.0 },
-            });
+            let value = if color.is_some() { value.round() } else { 0.0 };
+            interaction.entry = Some(Entry::new(target, label, value));
         }
         response
     })
@@ -944,7 +980,10 @@ fn entry(ui: &mut Ui, interaction: &mut Interaction, edit: &mut Option<Edit>) {
                 .fixed_decimals(0),
         );
         if ui.button("Apply depth").clicked() {
-            *edit = Some(entry.target.edit(entry.value));
+            // An unchanged number edits nothing, so 0 % makes no cable (ValueEntry.cs).
+            if entry.value != entry.before {
+                *edit = Some(entry.target.edit(entry.value));
+            }
             close = true;
         }
         close |= ui.button("Cancel").clicked();
