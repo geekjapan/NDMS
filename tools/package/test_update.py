@@ -66,6 +66,12 @@ class LocalUpdateTest(unittest.TestCase):
     def active(self):
         return status(self.root)["active"]
 
+    def test_noncanonical_version_cannot_be_staged(self):
+        source, digest = self.package("2.01.0")
+        with self.assertRaises(ValueError):
+            stage(self.root, source, digest)
+        self.assertIsNone(status(self.root)["pending"])
+
     def test_inconsistent_state_cannot_replace_active_version(self):
         stage(self.root, self.new, self.new_digest)
         database = sqlite3.connect(self.namespace / "state.sqlite3")

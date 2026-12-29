@@ -18,7 +18,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_notices, release_version, sha256, source
+from inventory import collect, collect_notices, is_release_version, release_version, sha256, source
 from native import command, inspect, text, version
 from source_build import ARCHIVE, compile_source, inventory_source, verify_build
 
@@ -201,6 +201,8 @@ def verify_package(triple, stage, *, signed_artifact=None):
     document = json.loads(raw_manifest)
     if document["schema_version"] != 1 or document["target"] != triple:
         raise ValueError("Package metadata schema or architecture target differs")
+    if not is_release_version(document["version"]):
+        raise ValueError("Expected a three-part numeric NDMS release version")
     if set(document["dependencies"]) != set(file_names(kind)):
         raise ValueError("Expected desktop, CLI and all three sibling helper executables")
     for name in file_names(kind):

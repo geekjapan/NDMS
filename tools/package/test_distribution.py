@@ -409,6 +409,11 @@ class DistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Commit local source changes"):
             self.build_source_stage()
 
+    def test_release_notes_are_build_inputs(self):
+        self.write("docs/release-notes/1.2.3.ja.md", b"uncommitted desktop text")
+        with self.assertRaisesRegex(ValueError, "Commit local source changes"):
+            self.build_source_stage()
+
     def test_rejects_notice_with_recomputed_manifest_checksums(self):
         notice = self.resources / "notices/fonts-1.0.0/LICENSE"
         notice.write_text("Replaced license fixture")

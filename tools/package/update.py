@@ -16,6 +16,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
+from inventory import is_release_version
 from package import BUNDLE_ID, MANIFEST, STAGE_NAMES, TARGETS, layout, sha256, smoke_versions, verify_package
 from native import version
 
@@ -56,10 +57,7 @@ def check_manifest(target, stage, digest):
 
 def check_release(target, stage, digest):
     check_manifest(target, stage, digest)
-    release = verify_package(target, stage)["version"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release):
-        raise ValueError("Expected a three-part numeric NDMS release version")
-    return release
+    return verify_package(target, stage)["version"]
 
 
 def payload_path(versions, target, digest):
@@ -134,7 +132,7 @@ def release_version(database, digest):
     if digest is None:
         return None
     row = database.execute("SELECT version FROM releases WHERE digest = ?", (digest_key(digest),)).fetchone()
-    if not row or not isinstance(row[0], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", row[0]):
+    if not row or not is_release_version(row[0]):
         raise ValueError("Invalid or missing NDMS release record")
     return row[0]
 

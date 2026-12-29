@@ -22,9 +22,10 @@ class ReleaseVersionTest(unittest.TestCase):
             manifest.write_text('[workspace.package]\nversion = "2.3.4"\n', encoding="utf-8")
             self.assertEqual(release_version(repo), "2.3.4")
 
-            manifest.write_text('[workspace.package]\nversion = "2.3.4-beta.1"\n', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Expected a three-part numeric release version"):
-                release_version(repo)
+            for version in ("2.3.4-beta.1", "02.3.4", "1.02.3", "1.0.00", "1.0.２"):
+                manifest.write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, "three-part numeric"):
+                    release_version(repo)
 
             manifest.write_text('[workspace.package]\nversion = "2.3.4"\n', encoding="utf-8")
             (repo / "apps/cli/Cargo.toml").write_text('[package]\nversion = "1.0.0"\n', encoding="utf-8")
