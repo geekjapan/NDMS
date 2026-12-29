@@ -3,7 +3,9 @@
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
-use ndms_instruments::{MosaicActivity, MosaicLayout, MosaicZoneLayout};
+use ndms_instruments::{
+    MosaicActivity, MosaicAddress, MosaicLayout, MosaicProgress, MosaicZoneLayout,
+};
 use ndms_session::{
     Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, RackEdit, Stamp,
     TrackId,
@@ -98,8 +100,55 @@ type ZoneCache = ((Stamp, Target), Result<MosaicLayout, String>);
 #[derive(Default)]
 pub(super) struct Editor {
     cached: Option<ZoneCache>,
+    loading: Option<((Stamp, Target), MosaicProgress)>,
     import: Option<import::Import>,
     waveform: waveform::Editor,
+}
+
+impl super::DeviceEditor {
+    pub(crate) fn set_mosaic_progress(
+        &mut self,
+        session: &ProjectSession,
+        update: Option<(MosaicAddress, MosaicProgress)>,
+    ) {
+        self.mosaic.loading = update.and_then(|(address, progress)| {
+            let index = match address {
+                MosaicAddress::Track(track) | MosaicAddress::Rack { track, .. } => track,
+            };
+            let device = session.device_id_at_track_index(index, DeviceKind::Instrument, 0)?;
+            let target = match address {
+                MosaicAddress::Track(_) => Target::Track {
+                    track: session.track_id(index)?,
+                    device,
+                },
+                MosaicAddress::Rack { drum, chain, .. } => Target::Rack {
+                    rack: device,
+                    outer_chain: drum,
+                    chain,
+                },
+            };
+            Some(((session.stamp(), target), progress))
+        });
+    }
+}
+
+fn show_loading(ui: &mut Ui, progress: MosaicProgress) {
+    let fraction = progress.fraction() as f32;
+    ui.add(egui::ProgressBar::new(fraction).text(format!("Loading {:.0}%", fraction * 100.0)));
+    let estimated = progress.estimated_pcm_bytes();
+    let (unit, divisor) = match estimated {
+        0..1024 => ("B", 1.0),
+        1024..1048576 => ("KiB", 1024.0),
+        _ => ("MiB", 1048576.0),
+    };
+    ui.label(theme::secondary(format!(
+        "{} / {} files · {:.1} / {:.1} {unit}",
+        progress.files_done,
+        progress.files_total,
+        progress.pcm_bytes as f64 / divisor,
+        estimated as f64 / divisor
+    )))
+    .on_hover_text("Decoded audio / estimated total in memory");
 }
 
 #[derive(Clone, Default)]
@@ -152,6 +201,9 @@ impl Editor {
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
             import::show(ui, &mut self.import, key, commands);
+            if let Some((_, progress)) = self.loading.filter(|(target, _)| *target == key) {
+                show_loading(ui, progress);
+            }
             // A trigger edit or history step can move the selected zone to the other view.
             if let Some(zone) = selection.zone.and_then(|index| zones.get(index)) {
                 selection.release = zone.release;

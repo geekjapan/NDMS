@@ -1605,6 +1605,7 @@ pub(super) mod tests {
             .unwrap();
         playback.pending = Some(GraphRequest {
             result,
+            mosaic: Default::default(),
             target,
             destination: GraphDestination::Publish {
                 beat: 0.0,
@@ -1966,6 +1967,7 @@ pub(super) mod tests {
             let (sender, result) = mpsc::channel();
             playback.pending = Some(GraphRequest {
                 result,
+                mosaic: Default::default(),
                 target,
                 destination: GraphDestination::Publish {
                     beat: 0.0,

@@ -15,6 +15,46 @@ fn wait_validation(assets: &mut Assets) -> &Result<u64, String> {
 }
 
 #[test]
+fn saved_mosaic_validation_replaces_progress_on_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("tone.wav");
+    Audio {
+        sample_rate: EXPORT_RATE,
+        frames: vec![[0.125; 2]; 2048],
+    }
+    .write_wav(&sample)
+    .unwrap();
+    let state = ndms_instruments::with_mosaic_program(None, "file tone.wav\nzone f=0\n").unwrap();
+    std::fs::create_dir(dir.path().join("plugin-states")).unwrap();
+    std::fs::write(dir.path().join("plugin-states/s.bin"), state).unwrap();
+    std::fs::write(
+        dir.path().join("project.json"),
+        serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 17, "state": "plugin-states/s.bin"}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let doc = ProjectDocument::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut assets = Assets::load(&doc, &ctx);
+    let first = assets.mosaic.latest.clone();
+    let cancelled = assets.cancelled.clone();
+    wait_validation(&mut assets).as_ref().unwrap();
+    let (address, progress) = first.lock().unwrap().unwrap();
+    assert_eq!(address, MosaicAddress::Track(0));
+    assert_eq!((progress.files_done, progress.files_total), (1, 1));
+    assert_eq!(progress.pcm_bytes, 2048 * 8);
+    assert!(assets.mosaic.active().is_none());
+    assets.refresh(&ProjectDocument::new(), &ctx);
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(!Arc::ptr_eq(&first, &assets.mosaic.latest));
+    wait_validation(&mut assets).as_ref().unwrap();
+    assert!(assets.mosaic.active().is_none());
+}
+
+#[test]
 fn waveform_uses_real_sample_extrema_and_preserves_offsets() {
     let wave = Waveform::from_audio(Audio {
         sample_rate: 48_000,
