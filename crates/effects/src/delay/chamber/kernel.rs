@@ -96,6 +96,9 @@ impl Kernel {
         }
         for (stage, previous) in self.stages.iter_mut().zip(&mut old.stages) {
             stage.fill = previous.fill;
+            if stage.fill != 0 {
+                stage.phase = Phase::Partial;
+            }
             std::mem::swap(&mut stage.input, &mut previous.input);
             if stage.parts <= previous.parts {
                 std::mem::swap(&mut stage.history, &mut previous.history);
@@ -171,9 +174,46 @@ impl Kernel {
     }
 }
 
-struct InputSpectrum {
+#[derive(PartialEq)]
+enum Phase {
+    Partial,
+    RebuildOverlap,
+    Running,
+}
+
+struct Spectrum {
     channels: [Vec<Bin>; 2],
-    live: [bool; 2],
+    active: [bool; 2],
+}
+
+impl Spectrum {
+    fn new(hop: usize) -> Self {
+        Self {
+            channels: std::array::from_fn(|_| vec![Bin::default(); hop]),
+            active: [false; 2],
+        }
+    }
+
+    fn clear(&mut self) {
+        for channel in &mut self.channels {
+            channel.fill(Bin::default());
+        }
+        self.active = [false; 2];
+    }
+
+    fn add(&mut self, paths: &[Path], kernel: &[Vec<Bin>], part: usize, slot: &Spectrum) {
+        let bins = self.channels[0].len();
+        for path in paths {
+            if slot.active[path.input] {
+                self.active[path.output] = true;
+                fft::accumulate(
+                    &mut self.channels[path.output],
+                    &slot.channels[path.input],
+                    &kernel[path.impulse][part * bins..(part + 1) * bins],
+                );
+            }
+        }
+    }
 }
 
 struct Stage {
@@ -183,27 +223,28 @@ struct Stage {
     fill: usize,
     fft: RealFft,
     kernel: Vec<Vec<Bin>>,
-    history: VecDeque<InputSpectrum>,
+    history: VecDeque<Spectrum>,
     input: Vec<Frame>,
     output: Vec<Frame>,
     overlap: Vec<Frame>,
     time: Vec<f32>,
-    sum: Vec<Bin>,
+    sum: Spectrum,
+    previous: Spectrum,
+    phase: Phase,
 }
 
 impl Stage {
     fn new(hop: usize, impulse: &[Vec<f32>], start: usize, end: usize, mono: bool) -> Self {
         let parts = (end - start).div_ceil(hop);
-        let bins = hop;
         let mut fft = RealFft::new(2 * hop);
         let mut time = vec![0.0; 2 * hop];
         let scale = 1.0 / (2 * hop) as f32;
         let kernel = impulse
             .iter()
             .map(|impulse| {
-                let mut spectra = vec![Bin::default(); parts * bins];
+                let mut spectra = vec![Bin::default(); parts * hop];
                 for (output, partition) in spectra
-                    .chunks_exact_mut(bins)
+                    .chunks_exact_mut(hop)
                     .zip(impulse[start..end].chunks(hop))
                 {
                     time[..partition.len()].copy_from_slice(partition);
@@ -223,24 +264,24 @@ impl Stage {
             fill: 0,
             fft,
             kernel,
-            history: (0..parts)
-                .map(|_| InputSpectrum {
-                    channels: std::array::from_fn(|_| vec![Bin::default(); bins]),
-                    live: [false; 2],
-                })
-                .collect(),
+            history: (0..parts).map(|_| Spectrum::new(hop)).collect(),
             input: vec![[0.0; 2]; hop],
             output: vec![[0.0; 2]; hop],
             overlap: vec![[0.0; 2]; hop],
             time,
-            sum: vec![Bin::default(); bins],
+            sum: Spectrum::new(hop),
+            previous: Spectrum::new(hop),
+            phase: Phase::Running,
         }
     }
 
     fn reset(&mut self) {
         self.fill = 0;
+        self.sum.clear();
+        self.previous.clear();
+        self.phase = Phase::Running;
         for slot in &mut self.history {
-            slot.live = [false; 2];
+            slot.active = [false; 2];
         }
         self.output.fill([0.0; 2]);
         self.overlap.fill([0.0; 2]);
@@ -254,6 +295,9 @@ impl Stage {
 
     fn tick(&mut self, input: Frame, paths: &[Path], shared: Option<&Self>) -> Frame {
         let output = self.output[self.fill];
+        if self.fill.is_multiple_of(super::CHUNK) && self.phase != Phase::Partial {
+            self.accumulate_tail(paths, shared);
+        }
         if shared.is_none() {
             self.input[self.fill] = input;
         }
@@ -270,7 +314,7 @@ impl Stage {
         let slot = &mut self.history[0];
         for channel in 0..self.channels {
             let active = self.input.iter().any(|sample| sample[channel] != 0.0);
-            slot.live[channel] = active;
+            slot.active[channel] = active;
             if active {
                 for (value, sample) in self.time.iter_mut().zip(&self.input) {
                     *value = sample[channel];
@@ -281,7 +325,38 @@ impl Stage {
         }
     }
 
+    fn accumulate_tail(&mut self, paths: &[Path], shared: Option<&Self>) {
+        let history = shared.map_or(&self.history, |stage| &stage.history);
+        let start = self.fill * self.parts / self.hop;
+        let end = (self.fill + super::CHUNK) * self.parts / self.hop;
+        for (age, slot) in (start..end).zip(history.range(start..end)) {
+            if age + 1 < self.parts {
+                self.sum.add(paths, &self.kernel, age + 1, slot);
+            }
+            if self.phase == Phase::RebuildOverlap && age != 0 {
+                self.previous.add(paths, &self.kernel, age, slot);
+            }
+        }
+    }
+
+    fn rebuild_overlap(&mut self, paths: &[Path]) {
+        self.previous.add(paths, &self.kernel, 0, &self.history[0]);
+        for channel in 0..2 {
+            if self.previous.active[channel] {
+                self.fft
+                    .inverse(&self.previous.channels[channel], &mut self.time);
+                for (dst, &sample) in self.overlap.iter_mut().zip(&self.time[self.hop..]) {
+                    dst[channel] = sample;
+                }
+            }
+        }
+        self.phase = Phase::Running;
+    }
+
     fn compute(&mut self, paths: &[Path], shared: Option<&Self>) {
+        if self.phase == Phase::RebuildOverlap {
+            self.rebuild_overlap(paths);
+        }
         let history = if let Some(stage) = shared {
             debug_assert_eq!(stage.fill, 0);
             &stage.history
@@ -289,22 +364,15 @@ impl Stage {
             self.push_spectrum();
             &self.history
         };
+        if self.phase == Phase::Partial {
+            self.phase = Phase::RebuildOverlap;
+            return;
+        }
+        self.sum.add(paths, &self.kernel, 0, &history[0]);
         for channel in 0..2 {
-            let mut active = false;
-            self.sum.fill(Bin::default());
-            for path in paths.iter().filter(|path| path.output == channel) {
-                for (kernel, slot) in self.kernel[path.impulse]
-                    .chunks_exact(self.hop)
-                    .zip(history)
-                {
-                    if slot.live[path.input] {
-                        active = true;
-                        fft::accumulate(&mut self.sum, &slot.channels[path.input], kernel);
-                    }
-                }
-            }
-            if active {
-                self.fft.inverse(&self.sum, &mut self.time);
+            if self.sum.active[channel] {
+                self.fft
+                    .inverse(&self.sum.channels[channel], &mut self.time);
                 for (i, (out, overlap)) in self.output.iter_mut().zip(&mut self.overlap).enumerate()
                 {
                     out[channel] = self.time[i] + overlap[channel];
@@ -317,6 +385,7 @@ impl Stage {
                 }
             }
         }
+        self.sum.clear();
     }
 }
 
