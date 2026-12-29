@@ -54,6 +54,7 @@ const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 pub(crate) struct RecordingState {
     open: bool,
     devices: Option<Vec<AudioDeviceInfo>>,
+    pending_input: Option<String>,
     settings: Settings,
     phase: Phase,
     loop_preview: live_midi::LoopPreview,
@@ -199,7 +200,19 @@ impl RecordingState {
         if self.settings.audio_device.as_deref().is_some_and(|id| {
             id.starts_with("asio:") && active.is_none_or(|active| active.config.device_id != id)
         }) {
-            self.settings.audio_device = None;
+            self.pending_input = self
+                .settings
+                .audio_device
+                .take()
+                .map(|id| InputSetup::key(&id).to_owned());
+            return;
+        }
+        if self.settings.audio_device.is_none()
+            && let Some(input) = active
+            && self.pending_input.as_deref() == Some(InputSetup::key(&input.config.device_id))
+        {
+            self.settings.audio_device = Some(input.config.device_id.clone());
+            self.pending_input = None;
         }
     }
 
@@ -682,22 +695,7 @@ impl Desktop {
         midi: Result<ndms_io::MidiInventory, String>,
     ) {
         self.recording.message = audio.as_ref().err().cloned();
-        if let Ok(devices) = &audio
-            && self
-                .recording
-                .settings
-                .audio_device
-                .as_ref()
-                .is_some_and(|id| {
-                    !id.starts_with("asio:")
-                        && !devices.iter().any(|device| {
-                            &device.id == id && device.input_channels.unwrap_or(0) > 0
-                        })
-                })
-        {
-            self.recording.settings.audio_device = None;
-        }
-        self.recording.devices = audio.ok();
+        self.recording.set_audio_inventory(audio.ok());
         self.settings.set_midi_inventory(midi);
     }
 

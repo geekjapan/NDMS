@@ -712,6 +712,8 @@ impl Desktop {
         )?);
         app.startup_notes_pending = true;
         app.recording.restore_loop_record_mode(creation.storage);
+        app.recording
+            .restore_input_inventory(|| ndms_io::enumerate_audio().ok());
         app.settings.apply_stored_appearance(&creation.egui_ctx);
         #[cfg(target_os = "macos")]
         let app = Self {
@@ -743,7 +745,6 @@ impl Desktop {
         theme::install(ctx);
         let mut app = Self::empty(state_root, Vec::new());
         app.playback.load_custom_approvals(storage);
-        app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
         app.palette_usage = palette::Usage::load(storage);
         if let Some(listener) = &preferences.mcp_listener {
@@ -759,6 +760,8 @@ impl Desktop {
             app.settings.current.render_workers,
             app.settings.current.lookahead,
         );
+        app.playback.load_audio_settings(storage, &mut app.devices);
+        app.recording.load_input_device(storage);
         app
     }
 
@@ -4265,7 +4268,10 @@ impl Desktop {
                         &workspace.song.tempo,
                         frames,
                     ) {
-                        Ok(()) => self.notice = None,
+                        Ok(()) => {
+                            self.devices.sync_buffer(&self.playback);
+                            self.notice = None;
+                        }
                         Err(error) => self.error("Could not change the audio buffer", error),
                     }
                 }
@@ -4293,7 +4299,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::ConnectAsio(selection) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();
@@ -4301,6 +4307,7 @@ impl Desktop {
                         .playback
                         .connect_asio(ctx, &workspace.session, selection);
                     self.recording.sync_asio_input(self.playback.asio_input());
+                    self.devices.sync_asio_rate(&self.playback);
                     match result {
                         Ok(()) => self.notice = None,
                         Err(error) => self.error("Could not connect audio output", error),
@@ -4309,7 +4316,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::AsioControlPanel => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before opening the ASIO control panel.");
                 } else if let Err(error) = self.playback.open_asio_panel() {
                     self.error("Could not open the ASIO control panel", error);
@@ -4337,7 +4344,7 @@ impl Desktop {
                 }
             }
             Action::Connect(route) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();
@@ -5827,7 +5834,8 @@ impl eframe::App for Desktop {
         self.midi_monitor.save(storage);
         self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
-        self.playback.save_output_pairs(storage);
+        self.playback.save_audio_settings(storage);
+        self.recording.save_input_device(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

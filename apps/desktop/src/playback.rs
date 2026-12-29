@@ -6,6 +6,8 @@ mod automation;
 mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
+mod device_settings;
+mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
 #[cfg(any(
@@ -380,6 +382,13 @@ impl From<OutputSettings> for OutputRoute {
             ..Self::default()
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeConnection {
+    Select,
+    Resume,
+    ChangeBuffer,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -839,6 +848,7 @@ pub struct Playback {
     remote_input: remote::Input,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
+    diagnostics: diagnostics::Diagnostics,
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
@@ -865,6 +875,7 @@ pub struct Playback {
     unpublished_non_routing_edit: Option<GraphChange>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
+    preferred: device_settings::Preference,
     output_pairs: BTreeMap<String, OutputPairs>,
     output_click: BTreeMap<String, ClickOutput>,
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -1832,6 +1843,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        let preference = device_settings::Preference::native(&route);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1844,13 +1856,17 @@ impl Playback {
                 self.release_output();
             }
             if route.mode.is_exclusive() {
-                return self.connect_wasapi_exclusive(ctx, session, route);
+                self.connect_wasapi_exclusive(ctx, session, route)?;
+                self.preferred = preference;
+                return Ok(());
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, false);
+        let result = self.connect_at(ctx, session, route, None, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
+        } else {
+            self.preferred = preference;
         }
         result
     }
@@ -1861,24 +1877,29 @@ impl Playback {
         session: &ProjectSession,
         mut route: OutputRoute,
         start_at: Option<f64>,
-        change_buffer: bool,
+        reason: NativeConnection,
     ) -> Result<(), String> {
-        let pairs_device = self.restore_output_pairs(&mut route);
-        let settings = &route.settings;
-        if asio_id(settings).is_some() {
+        if asio_id(&route.settings).is_some() {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
         }
+        let pairs_device = self.restore_output_pairs(&mut route);
+        let settings = &route.settings;
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        let negotiation = if change_buffer {
-            Output::negotiate_buffer_change(settings)
-        } else {
-            Output::negotiate_playback(settings)
+        let negotiation = match reason {
+            NativeConnection::ChangeBuffer => Output::negotiate_buffer_change(settings),
+            #[cfg(target_os = "macos")]
+            NativeConnection::Select if settings.buffer_frames.is_some() => {
+                Output::negotiate_buffer_change(settings)
+            }
+            #[cfg(target_os = "linux")]
+            NativeConnection::Resume => Output::negotiate_resume(settings),
+            _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
         }
-        if change_buffer
+        if reason == NativeConnection::ChangeBuffer
             && let (Some(output), Ok(next)) = (&self.output, &negotiation)
             && output.config().device_id != next.config().device_id
         {
@@ -2141,6 +2162,7 @@ impl Playback {
         }
         self.transport_changed();
         self.dropouts = Default::default();
+        self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2282,7 +2304,13 @@ impl Playback {
             return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
         }
         if needs_reconnect || self.external_midi.graph_dirty {
-            self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
+            self.connect_at(
+                ctx,
+                session,
+                self.route.clone(),
+                Some(self.beat),
+                NativeConnection::Resume,
+            )?;
             if self.preparing {
                 return Ok(());
             }
@@ -2455,6 +2483,7 @@ impl Playback {
     }
 
     fn release_output(&mut self) {
+        self.stop_audio_tests();
         self.transport_changed();
         self.cancel_mapped_session();
         self.mapped_output = None;
@@ -2468,7 +2497,9 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
-        self.route.mode = OutputMode::Default;
+        if !self.route.mode.is_exclusive() {
+            self.route.mode = OutputMode::Default;
+        }
         self.playing = false;
         self.peak = [0.0; 2];
         self.disk_observer = None;
@@ -3673,6 +3704,12 @@ impl Playback {
     }
 
     pub fn status_error(&self) -> Option<&str> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(fallback) = &self.asio_fallback
+            && self.error.is_none()
+        {
+            return Some(&fallback.reason);
+        }
         self.error.as_deref().or_else(|| {
             self.custom_audio_attach_error
                 .as_deref()
@@ -3933,15 +3970,13 @@ impl Playback {
     pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
         let missing = Arc::new(AtomicBool::new(false));
         self.startup_output_missing = Some(missing.clone());
+        let settings = self.route.settings.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("ndms-output-discovery".into())
             .spawn(move || {
                 // ALSA advertises virtual plugins even when there is no default PCM.
-                if matches!(
-                    Output::negotiate(&OutputSettings::default()),
-                    Err(ndms_io::IoError::NoDefaultOutput)
-                ) {
+                if Output::negotiate_resume(&settings).is_ok_and(|plan| plan.config().is_silent()) {
                     missing.store(true, Ordering::Relaxed);
                     ctx.request_repaint();
                 }
@@ -4542,7 +4577,9 @@ pub struct Devices {
     drafts: [OutputRoute; 2],
     active_draft: usize,
     editing_device: Option<(usize, String)>,
+    output_names: Vec<String>,
     inventory: Option<Result<DeviceInventory, String>>,
+    settings_audio: Option<Result<Vec<AudioDeviceInfo>, String>>,
 }
 
 impl Devices {
@@ -4552,7 +4589,11 @@ impl Devices {
     }
 
     fn refresh(&mut self) {
+        self.editing_device = None;
+        self.settings_audio = None;
         self.inventory = Some(ndms_io::enumerate().map_err(|error| error.to_string()));
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        self.asio.refresh();
     }
 
     pub fn show(
@@ -4570,160 +4611,24 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        let mut refresh = false;
         egui::Window::new("Audio and MIDI devices")
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
             .vscroll(true)
             .show(ctx, |ui| {
-                ui.label(strong("Audio output", 16.0));
-                ui.horizontal(|ui| {
-                    ui.label(secondary("Device"));
-                    if ui.add(quiet_button("Refresh devices")).clicked() {
-                        refresh = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.active_draft, 0, "Primary route");
-                    ui.selectable_value(&mut self.active_draft, 1, "Backup route");
-                });
-                let route = &mut self.drafts[self.active_draft];
-                let draft = &mut route.settings;
-                let active_id = draft.device_id.as_deref();
+                action = self.audio_panel(
+                    ui,
+                    playback,
+                    has_project,
+                    capture_active,
+                    None,
+                    crate::settings::Language::English,
+                );
                 let inventory = self
                     .inventory
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
-                let audio = inventory.map_or(&[][..], |inventory| inventory.audio.as_slice());
-                let device = select_device(audio, active_id);
-                let label = match (device, active_id) {
-                    (Some(device), None) => format!("System default ({})", device.name),
-                    (Some(device), Some(_)) => device.name.clone(),
-                    (None, None) => "System default".into(),
-                    (None, Some(_)) => "Selected device unavailable".into(),
-                };
-                egui::ComboBox::from_id_salt("output-device")
-                    .selected_text(label)
-                    .width(370.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.device_id, None, "System default");
-                        for device in audio
-                            .iter()
-                            .filter(|device| device.output_channels.is_some_and(|count| count > 0))
-                        {
-                            ui.selectable_value(
-                                &mut draft.device_id,
-                                Some(device.id.clone()),
-                                &device.name,
-                            );
-                        }
-                    });
-                let device = select_device(audio, draft.device_id.as_deref());
-                let device_id = device
-                    .map(|device| device.id.clone())
-                    .or_else(|| draft.device_id.clone());
-                let editing_device = device_id.clone().map(|id| (self.active_draft, id));
-                let saved = device_id.as_deref()
-                    .and_then(|id| playback.output_pairs.get(id).copied())
-                    .unwrap_or_default();
-                if self.editing_device != editing_device {
-                    saved.write(draft);
-                    self.editing_device = editing_device;
-                }
-                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-                ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
-                let live = playback.output.as_ref()
-                    .filter(|output| output.is_available()
-                        && playback.route.mode.is_exclusive() == route.mode.is_exclusive())
-                    .map(Output::config);
-                let channels = output_routing::device_output_channels(
-                    device_id.as_deref(),
-                    device.and_then(|device| device.output_channels),
-                    live,
-                );
-                let before = OutputPairs::from(draft);
-                ui.add_enabled_ui(!playback.preparing && !capture_active && channels >= 2, |ui| {
-                    ui.horizontal(|ui| {
-                        channel(ui, "Left", &mut draft.pair.left, channels);
-                        channel(ui, "Right", &mut draft.pair.right, channels);
-                    });
-                    cue_channels(ui, draft, channels);
-                });
-                let after = OutputPairs::from(draft);
-                let edited = after != before && draft.validate_channels(channels).is_ok();
-                if let Some(id) = device_id {
-                    let saved = playback.output_click.get(&id).copied().unwrap_or_default();
-                    let mut click = saved;
-                    ui.add_enabled_ui(!playback.preparing && !capture_active && channels >= 2, |ui| {
-                        click.picker(ui, draft.cue_pair.is_some());
-                    });
-                    if edited {
-                        action = Some(crate::Action::SetOutputPairs(id, after));
-                    } else if click != saved {
-                        action = Some(crate::Action::SetClickOutput(id, click));
-                    }
-                }
-                let mut candidate = route.clone();
-                if after == saved {
-                    let available = saved.available(channels);
-                    if saved != available && channels >= 2 {
-                        ui.label(secondary("Some saved output channels are unavailable. Main falls back to 1/2 if needed and unavailable Cue stays silent."));
-                    }
-                    available.write(&mut candidate.settings);
-                }
-                let routing = candidate.settings.validate_channels(channels);
-                let changed = candidate != playback.route;
-                let label = if playback.output.is_none() {
-                    "Connect output"
-                } else if changed {
-                    "Apply output"
-                } else {
-                    "Reconnect output"
-                };
-                if ui
-                    .add_enabled(
-                        has_project && !playback.preparing && routing.is_ok(),
-                        primary_button(label),
-                    )
-                    .clicked()
-                {
-                    action = Some(crate::Action::Connect(candidate));
-                }
-                if !has_project {
-                    ui.label(secondary("Open or create a project to connect an output."));
-                } else if channels == 1 {
-                    ui.label(secondary("Select a device with at least two channels."));
-                } else if channels > 1
-                    && let Err(error) = routing
-                {
-                    ui.label(secondary(error.to_string()));
-                }
-                if let Some(Err(error)) = &self.inventory {
-                    ui.label(RichText::new(error).color(DANGER));
-                }
-                if let Some(error) = &playback.error {
-                    ui.label(RichText::new(error).color(DANGER));
-                }
-                #[cfg(all(windows, target_pointer_width = "64"))]
-                if let Some(GraphRequest {
-                    destination: GraphDestination::Open { route, .. },
-                    ..
-                }) = &playback.pending
-                    && let OutputMode::WasapiSharedFallback(reason) = &route.mode
-                {
-                    ui.label(RichText::new(reason).color(WARNING));
-                    ui.label(secondary("Connecting WASAPI shared output."));
-                }
-                #[cfg(all(windows, target_pointer_width = "64"))]
-                {
-                    ui.separator();
-                    if let Some(next) = self.asio.show(ui, playback, has_project, capture_active) {
-                        action = Some(next);
-                    }
-                }
-                ui.separator();
-                playback.device_details(ui);
                 ui.separator();
                 ui.label(strong("MIDI ports", 16.0));
                 if let Some(inventory) = inventory {
@@ -4737,15 +4642,16 @@ impl Devices {
                             target_os = "linux",
                             target_os = "windows"
                         ))]
-                        _midi.show(ui, &inventory.midi, session, _selected_track, capture_active);
+                        _midi.show(
+                            ui,
+                            &inventory.midi,
+                            session,
+                            _selected_track,
+                            capture_active,
+                        );
                     }
                 }
             });
-        if refresh {
-            self.refresh();
-            #[cfg(all(windows, target_pointer_width = "64"))]
-            self.asio.refresh();
-        }
         self.visible = visible;
         action
     }
@@ -4764,13 +4670,13 @@ fn select_device<'a>(
         .find(|device| id.map_or(device.is_default_output, |id| device.id == id))
 }
 
-fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
+fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &[String]) {
     let mut free = (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
-    let available = free.next().zip(free.next());
+    let available = free.next().map(|left| (left, free.next().unwrap_or(left)));
     let mut enabled = draft.cue_pair.is_some();
     if ui
         .add_enabled(
-            (channels >= 4 && available.is_some()) || enabled,
+            available.is_some() || enabled,
             egui::Checkbox::new(&mut enabled, "Separate Cue output"),
         )
         .changed()
@@ -4780,7 +4686,8 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
             .map(|(left, right)| ChannelPair { left, right });
     }
     if let Some(cue) = &mut draft.cue_pair {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
             channel(ui, "Cue left", &mut cue.left, channels);
             channel(ui, "Cue right", &mut cue.right, channels);
         });
@@ -4826,7 +4733,8 @@ fn cue_selection_uses_free_outputs_and_can_be_disabled_after_reconnect() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| cue_channels(ui, draft, channels));
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| cue_channels(ui, draft, channels, &[]));
             },
         );
         output

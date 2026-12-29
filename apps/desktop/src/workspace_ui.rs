@@ -444,6 +444,13 @@ impl Desktop {
                 }
             }
         }
+        if !self.settings.showing_audio_tests()
+            || self.modal.is_some()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
+            self.playback.stop_audio_tests();
+        }
         if self.modal.is_none()
             && !self.operation_modal_active()
             && self
@@ -2991,7 +2998,28 @@ impl Desktop {
             &tools,
             plugin_target,
             |page, ui, draft| match page {
+                page @ (ConnectionPage::Audio | ConnectionPage::Outputs) => {
+                    if let Some(action) = self.devices.audio_panel(
+                        ui,
+                        &self.playback,
+                        session.is_some(),
+                        self.recording.busy(),
+                        Some(page),
+                        draft.ui_language(),
+                    ) {
+                        actions.push(action);
+                    }
+                    self.playback
+                        .audio_tests(ui, page, self.recording.busy(), draft.ui_language());
+                }
                 ConnectionPage::Inputs => {
+                    #[cfg(all(windows, target_pointer_width = "64"))]
+                    if let Some(action) =
+                        self.devices
+                            .driver_inputs(ui, &self.playback, self.recording.busy())
+                    {
+                        actions.push(action);
+                    }
                     self.recording
                         .show_input_setup(ui, self.playback.asio_input(), draft, actions)
                 }
