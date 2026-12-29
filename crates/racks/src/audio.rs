@@ -625,7 +625,7 @@ impl AudioChild {
 
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
-            Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
+            Self::Effect(effect) => (effect.enable_observation(), effect.enable_nested_actions()),
             Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) | Self::Custom(_) => {
                 (None, None)
             }

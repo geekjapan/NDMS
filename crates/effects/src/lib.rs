@@ -771,8 +771,21 @@ impl Effect {
 
     /// Enables the existing realtime-safe device actions before graph publication.
     pub fn enable_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::effect_filter)
+    }
+
+    /// Like `enable_actions`, with every card action. A queued insert stays off the worker
+    /// lanes, so track inserts take their remaining actions as graph commands instead.
+    pub fn enable_nested_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::nested_filter)
+    }
+
+    fn queue_actions(
+        &mut self,
+        filter: fn(&str) -> Option<fn(u32, i32) -> bool>,
+    ) -> Option<ActionSender> {
         self.processor.as_ref()?;
-        let filter = action::effect_filter(self.id?)?;
+        let filter = filter(self.id?)?;
         let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
         Some(queue.sender().clone())
     }

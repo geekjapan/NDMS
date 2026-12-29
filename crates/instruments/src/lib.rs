@@ -322,6 +322,11 @@ pub(crate) trait VoiceEngine: Send {
         0
     }
     fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, EffectObserver)) {}
+    fn enable_rhythm_effects(
+        &mut self,
+        _: &mut dyn FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+    }
     fn rhythm_effect_observer(&self, _: usize, _: usize) -> Option<&EffectObserver> {
         None
     }
@@ -759,6 +764,15 @@ impl Instrument {
     }
 
     fn swap_voices(&mut self, previous: &mut Self) {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            next.exchange_insert_readback(old);
+        }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
@@ -997,6 +1011,17 @@ impl Instrument {
     ) {
         if let Some(device) = &mut self.device {
             device.enable_rhythm_observation(&mut emit);
+        }
+    }
+
+    /// Like `enable_rhythm_observation`, with each insert's actions. The readback stays with
+    /// this graph when an edited graph takes over the playing pads.
+    pub fn enable_rhythm_effects(
+        &mut self,
+        mut emit: impl FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+        if let Some(device) = &mut self.device {
+            device.enable_rhythm_effects(&mut emit);
         }
     }
 

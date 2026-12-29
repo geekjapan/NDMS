@@ -60,6 +60,8 @@ pub(crate) enum Request {
     ExportWave(&'static str, ndms_media::Audio),
     ExportWavePrepared(&'static str, PrepareWave),
     ExportMono(&'static str, u32, Vec<f32>),
+    /// An export read from an effect inside the target rack or Rhythm.
+    ExportChild(Box<Request>),
     DeviceAction(ndms_effects::DeviceAction),
     MasterUtilityGain(ndms_effects::UtilityGain),
     LoadIr(Option<std::path::PathBuf>),

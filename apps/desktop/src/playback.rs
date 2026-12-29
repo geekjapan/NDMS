@@ -407,6 +407,15 @@ pub(crate) struct DeviceMeters {
     effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
     racks: Arc<Vec<ndms_engine::RackObserver>>,
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
+    rhythm: Arc<Vec<ndms_engine::RhythmObserver>>,
+}
+
+/// Readback and actions of one prepared effect inside a rack or a Rhythm voice.
+#[derive(Clone, Copy)]
+pub(crate) struct NestedEffect<'a> {
+    pub(crate) rate: f64,
+    pub(crate) observer: &'a ndms_engine::EffectObserver,
+    pub(crate) actions: Option<&'a ndms_effects::ActionSender>,
 }
 
 impl DeviceMeters {
@@ -430,6 +439,8 @@ impl DeviceMeters {
             .into_iter()
             .map(|effect| ((effect.track, effect.slot), effect.observer))
             .collect();
+        // Rhythm itself has an instrument reader, so its voices need no check below.
+        let rhythm = renderer.enable_rhythm_observers();
         Ok((reader.is_some()
             || !effects.is_empty()
             || !racks.is_empty()
@@ -441,6 +452,7 @@ impl DeviceMeters {
             effects: Arc::new(effects),
             racks: Arc::new(racks),
             midi_effects: Arc::new(midi_effects),
+            rhythm: Arc::new(rhythm),
         }))
     }
 
@@ -560,24 +572,41 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
+    pub(crate) fn rack_effect(
         &self,
         session: &ProjectSession,
         track: TrackId,
         address: ndms_engine::RackAddress,
         chain: usize,
         slot: usize,
-    ) -> Option<(
-        f64,
-        &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
-    )> {
+    ) -> Option<NestedEffect<'_>> {
         let rack = self.rack(session, track, address)?;
-        Some((
-            self.rate,
-            rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
-        ))
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: rack.effect(chain, slot)?,
+            actions: rack.effect_actions(chain, slot),
+        })
+    }
+
+    pub(crate) fn rhythm_effect(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        voice: u8,
+        slot: u8,
+    ) -> Option<NestedEffect<'_>> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let track = session.track_index(track)?;
+        let effect = self.rhythm.iter().find(|effect| {
+            (effect.track, effect.voice, effect.slot) == (track, voice.into(), slot.into())
+        })?;
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: &effect.observer,
+            actions: effect.actions.as_ref(),
+        })
     }
 
     pub(crate) fn rack(

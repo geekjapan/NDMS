@@ -115,6 +115,17 @@ pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
     })
 }
 
+/// Actions for an effect inside a rack or a Rhythm voice, which graph commands cannot address.
+pub(crate) fn nested_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
+    Some(match effect {
+        "eq" | "vintage" | "crush" | "eq3" | "auto-gain" => |id, _| id == 0,
+        "ceiling" => |id, _| id <= 1,
+        "lens" => |id, _| id <= 2,
+        "strata" => |id, layer| id <= 5 || (id <= 7 && (0..8).contains(&layer)),
+        _ => return effect_filter(effect),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

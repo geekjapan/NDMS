@@ -244,6 +244,7 @@ pub struct RhythmObserver {
     pub voice: usize,
     pub slot: usize,
     pub observer: ndms_effects::EffectObserver,
+    pub actions: Option<ndms_effects::ActionSender>,
 }
 
 /// An in-place control change to a leaf in a sample-aligned graph.
@@ -1400,12 +1401,13 @@ impl Renderer {
             if let TrackSource::Instrument(source) = source
                 && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
             {
-                instrument.enable_rhythm_observation(|voice, slot, observer| {
+                instrument.enable_rhythm_effects(|voice, slot, observer, actions| {
                     observers.push(RhythmObserver {
                         track,
                         voice,
                         slot,
                         observer,
+                        actions,
                     });
                 });
             }

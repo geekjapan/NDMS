@@ -343,48 +343,68 @@ impl Page {
                     };
                     effect_panel::View::RackChamber(destination, ir)
                 });
-                let utility = meters
-                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
-                    .and_then(|m| {
-                        let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_utility(chain.session, chain.track, rack, index, slot)
-                    });
+                let live = meters
+                    .filter(|_| parent.value["bypassed"] != true && self.value["bypassed"] != true)
+                    .and_then(|m| address.effect_readback(parent, chain, m));
+                let mut with_rate = Vec::new();
+                let params = match live {
+                    Some(live) if self.builtin == 12 => {
+                        with_rate.extend_from_slice(params);
+                        if let Some(control) = with_rate.iter_mut().find(|p| p.index == 1) {
+                            control.set_crush_rate(live.rate);
+                        }
+                        &with_rate
+                    }
+                    _ => params,
+                };
                 let request = effect_panel::show(
                     ui,
                     card,
                     chain.session,
                     params,
                     &mut edits,
-                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    live.map(|live| (live.rate, live.observer)),
                     view,
                 );
-                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
-                    (destination, &request)
-                {
+                let file_request = match request {
+                    Some(effect_panel::Request::LoadIr(path)) => {
+                        destination.map(|target| effect_panel::Request::LoadRackIr(target, path))
+                    }
+                    Some(
+                        request @ (effect_panel::Request::ExportWave(..)
+                        | effect_panel::Request::ExportWavePrepared(..)
+                        | effect_panel::Request::ExportMono(..)),
+                    ) => Some(effect_panel::Request::ExportChild(Box::new(request))),
+                    Some(effect_panel::Request::DeviceAction(action)) => {
+                        let sent = live.and_then(|live| live.actions).is_some_and(|actions| {
+                            actions.enqueue(action.id as i32, action.index, action.value)
+                        });
+                        if !sent {
+                            ui.label(
+                                egui::RichText::new("The device did not take the command")
+                                    .color(theme::color(theme::WARNING)),
+                            );
+                        } else if (self.builtin, action.id) == (4, 1)
+                            && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                        {
+                            edits.push(Command::SetDeviceParameter {
+                                device: id,
+                                index: 0,
+                                value: 0.0,
+                            });
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(request) = file_request {
                     *effect_request = Some(crate::devices_editor::EffectTarget {
                         stamp: chain.session.stamp(),
                         track: chain.track,
                         device: parent.id,
                         slot: parent.slot,
-                        request: effect_panel::Request::LoadRackIr(destination, path.clone()),
+                        request,
                     });
-                }
-                if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && action.id == 1
-                    && let Some((_, _, actions)) = utility
-                {
-                    if !actions.enqueue(1, 0, 0.0) {
-                        ui.label(
-                            egui::RichText::new("Meter reset queue full")
-                                .color(theme::color(theme::WARNING)),
-                        );
-                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
-                        edits.push(Command::SetDeviceParameter {
-                            device: id,
-                            index: 0,
-                            value: 0.0,
-                        });
-                    }
                 }
             }
             DeviceKind::Midi => {
@@ -922,6 +942,20 @@ impl ChildAddress {
             DeviceKind::Midi => return None,
         };
         Some((rack, chain, slot))
+    }
+
+    fn effect_readback<'a>(
+        self,
+        parent: Card<'_>,
+        context: Chain<'_>,
+        meters: &'a crate::playback::DeviceMeters,
+    ) -> Option<crate::playback::NestedEffect<'a>> {
+        let (session, track) = (context.session, context.track);
+        if let Self::Rhythm { voice, index } = self {
+            return meters.rhythm_effect(session, track, voice, index);
+        }
+        let (rack, chain, slot) = self.rack_audio(parent)?;
+        meters.rack_effect(session, track, rack, chain, slot)
     }
 
     fn rack_instrument(self) -> Option<(ndms_engine::RackAddress, usize)> {

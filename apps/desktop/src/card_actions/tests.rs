@@ -101,6 +101,34 @@ fn captured_waves_preserve_channels_and_cannot_overwrite_or_publish_invalid_audi
 }
 
 #[test]
+fn rack_child_export_writes_its_capture_and_rejects_a_changed_project() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("rack.wav");
+    let choose = || files::TEST_DESTINATION.with_borrow_mut(|value| *value = Some(dest.clone()));
+    let mut app = desk(&ctx, 5);
+    let export = || {
+        let capture = EffectRequest::ExportMono("scope.wav", 32_000, vec![0.5, -0.25]);
+        EffectRequest::ExportChild(Box::new(capture))
+    };
+    let mut stale = target(&app, export());
+    stale.slot += 1;
+    choose();
+    assert!(app.card_request(&ctx, stale).is_err());
+    let nested = target(&app, EffectRequest::ExportChild(Box::new(export())));
+    assert!(app.card_request(&ctx, nested).is_err());
+    assert!(!dest.exists());
+
+    let request = target(&app, export());
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, false);
+    let (output, channels) = ndms_import::decode(&dest).unwrap();
+    assert_eq!((output.sample_rate, channels), (32_000, 1));
+    assert_eq!(output.frames, [[0.5; 2], [-0.25; 2]]);
+    assert!(!app.dirty());
+}
+
+#[test]
 fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
