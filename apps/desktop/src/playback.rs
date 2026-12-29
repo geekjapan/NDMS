@@ -3903,14 +3903,18 @@ impl Playback {
     /// over at the swap. A replaced graph starts its instruments afresh, so it has none.
     pub(crate) fn continuing_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         let target = stamp(session);
+        let output = self.output.as_ref()?;
         let mut meters = self.device_meters.clone()?;
+        if output.snapshot().stamp == meters.graph {
+            meters.outgoing = None;
+        }
         (self.graph_target == Some(target)
             && meters.graph.generation == target.generation
             && !matches!(
                 self.unpublished_non_routing_edit,
                 Some(GraphChange::Replace | GraphChange::Tempo)
             )
-            && !self.output.as_ref()?.status().needs_reconnect)
+            && !output.status().needs_reconnect)
             .then(|| {
                 meters.graph = target;
                 meters
