@@ -109,7 +109,7 @@ fn flux_retargets_the_sidechain_immediately_but_advances_motion_on_its_grid() {
 
 #[test]
 fn named_lanes_cover_the_native_sound_controls() {
-    for (kind, count) in [(0, 19), (11, 13), (9, 64)] {
+    for (kind, count) in [(0, 19), (11, 13), (9, 64), (13, 58)] {
         assert_eq!(parameters(kind).len(), count + usize::from(kind == 0));
         for (i, parameter) in parameters(kind).iter().enumerate() {
             assert_eq!(
@@ -119,6 +119,59 @@ fn named_lanes_cover_the_native_sound_controls() {
         }
         assert_eq!(named_automation_parameter(kind, usize::MAX), None);
     }
+}
+
+#[test]
+fn monolith_switches_mix_sources_and_contours_on_an_existing_note() {
+    held_note(
+        13,
+        &[
+            ("unison", 0.4),
+            ("o1range", 0.8),
+            ("o1wave", 1.),
+            ("mix2on", 1.),
+            ("basscomp", 1.),
+            ("kbd2", 1.),
+            ("fenvexp", 1.),
+            ("aenvexp", 1.),
+        ],
+        &[
+            (508, [0.11623303; 2]),
+            (509, [0.098475345; 2]),
+            (607, [-0.3188861; 2]),
+            (1402, [-0.48796853; 2]),
+            (1403, [-0.4722209; 2]),
+            (1597, [0.09437136; 2]),
+            (1911, [-0.057502896; 2]),
+        ],
+    );
+}
+
+#[test]
+fn monolith_decay_switch_updates_both_contours_and_preserves_the_release() {
+    let decay = index(13, "decayon");
+    let mut live = prepared(13, &[("adecay", 0.72)]);
+    let mut saved = prepared(13, &[("adecay", 0.72), ("decayon", 1.)]);
+    let short = live.tail_frames();
+    let mut pcm = [[0.; 2]; 1024];
+    let mut reference = pcm;
+    no_allocations(|| {
+        live.process(&mut pcm, &[note(0, 69, 127)]);
+        saved.process(&mut reference, &[note(0, 69, 127)]);
+        live.set_automated_parameter(decay, 1.);
+        live.process(&mut pcm, &[note(0, 69, 0)]);
+        saved.process(&mut reference, &[note(0, 69, 0)]);
+    });
+    assert!(pcm == reference);
+    assert!(pcm[short as usize..].iter().any(|s| s[0].abs() > 0.01));
+    assert!(
+        ndms_instruments::automation_release_frames(13, decay, 1., RATE.into())
+            >= saved.tail_frames()
+    );
+    live.set_automated_parameter(decay, 0.);
+    assert_eq!(live.tail_frames(), short);
+    live.process(&mut pcm, &[]);
+    assert!(pcm[short as usize..].iter().all(|s| *s == [0.; 2]));
 }
 
 #[test]

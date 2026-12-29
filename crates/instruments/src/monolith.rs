@@ -28,6 +28,9 @@ macro_rules! parameters {
 
         struct Params { $($field: f32),* }
         impl Params {
+            const CONTROLS: [fn(&mut Params) -> &mut f32; PARAMETERS.len()] =
+                [$(|p| &mut p.$field),*];
+
             fn read(values: [f32; 58]) -> Self {
                 let [$($field),*] = values;
                 Self { $($field),* }
@@ -47,6 +50,7 @@ parameters! {
     drift: 0.15, "normalized";
     legato: 0.0, "normalized";
     decayon: 0.0, "normalized";
+    // Nota exposes the A-440 switch for state and automation but never mixes a tone.
     a440: 0.0, "normalized";
     bendrange: 0.0, "2–12 semitones";
     priority: 1.0, "low, high, last";
@@ -95,46 +99,6 @@ parameters! {
     adcurve: 0.5, "normalized";
     arcurve: 0.5, "normalized";
     aenvexp: 0.0, "normalized";
-}
-
-fn control(index: usize) -> Option<fn(&mut Params) -> &mut f32> {
-    Some(match index {
-        0 => |p| &mut p.tune,
-        1 => |p| &mut p.glide,
-        3 => |p| &mut p.modmix,
-        7 => |p| &mut p.drift,
-        14 => |p| &mut p.unidetune,
-        15 => |p| &mut p.volume,
-        17 => |p| &mut p.velvca,
-        18 => |p| &mut p.velvcf,
-        19 => |p| &mut p.bend,
-        20 => |p| &mut p.modwheel,
-        24 => |p| &mut p.o2tune,
-        27 => |p| &mut p.o3tune,
-        29 => |p| &mut p.mix1lvl,
-        31 => |p| &mut p.mix2lvl,
-        33 => |p| &mut p.mix3lvl,
-        35 => |p| &mut p.noiselvl,
-        38 => |p| &mut p.extlvl,
-        40 => |p| &mut p.feedback,
-        41 => |p| &mut p.cutoff,
-        42 => |p| &mut p.emph,
-        43 => |p| &mut p.contour,
-        46 => |p| &mut p.fattack,
-        47 => |p| &mut p.fdecay,
-        48 => |p| &mut p.fsustain,
-        49 => |p| &mut p.aattack,
-        50 => |p| &mut p.adecay,
-        51 => |p| &mut p.asustain,
-        52 => |p| &mut p.fdcurve,
-        53 => |p| &mut p.frcurve,
-        55 => |p| &mut p.adcurve,
-        56 => |p| &mut p.arcurve,
-        _ => return None,
-    })
-}
-pub(super) fn automatable(index: usize) -> bool {
-    control(index).is_some()
 }
 
 pub(crate) const REGISTRATION: Registration = Registration {
@@ -279,8 +243,6 @@ impl Monolith {
             decode_params(bytes, &mut values, true)?;
         }
         let params = Params::read(values);
-        // A-440 is editor state in Nota and does not enter the audio path.
-        let _ = params.a440;
         Ok(Self {
             amp: params.amp(sample_rate),
             filter: params.filter(sample_rate),
@@ -408,15 +370,19 @@ impl Params {
 
 impl VoiceEngine for Monolith {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        let Some(control) = control(index) else {
+        let Some(control) = Params::CONTROLS.get(index) else {
             return;
         };
         *control(&mut self.params) = value;
         match index {
             19 => self.bend = value,
             20 => self.mod_wheel = value,
-            46..=48 | 52 | 53 => self.filter = self.params.filter(self.sample_rate),
-            49..=51 | 55 | 56 => self.amp = self.params.amp(self.sample_rate),
+            9 => {
+                self.filter = self.params.filter(self.sample_rate);
+                self.amp = self.params.amp(self.sample_rate);
+            }
+            46..=48 | 52..=54 => self.filter = self.params.filter(self.sample_rate),
+            49..=51 | 55..=57 => self.amp = self.params.amp(self.sample_rate),
             _ => {}
         }
     }

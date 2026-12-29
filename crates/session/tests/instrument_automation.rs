@@ -169,7 +169,13 @@ fn editor_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
 #[test]
 fn discrete_instrument_lanes_record_undo_redo_and_reopen_by_name() {
     let dir = tempfile::tempdir().unwrap();
-    for (kind, id) in [(0, "wave"), (11, "target"), (9, "algo")] {
+    for (kind, id) in [
+        (0, "wave"),
+        (11, "target"),
+        (9, "algo"),
+        (13, "priority"),
+        (13, "a440"),
+    ] {
         let mut s = instrument_session(kind, json!([]));
         let track = s.track_id(0).unwrap();
         let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();

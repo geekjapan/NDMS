@@ -141,7 +141,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (7, _) if bass::automatable(index) => Some(id),
         (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
         (9, _) => Some(id),
-        (13, _) if monolith::automatable(index) => Some(id),
+        (13, _) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),
         (
@@ -176,6 +176,10 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
         (6 | 7, Some("release")) => (0.002, 5.0),
+        // Decay can enable a long release from a saved patch without an adecay lane.
+        (13, Some("decayon")) if peak > 0.5 => {
+            return dsp::release_frames(dsp::rate(1., 0.004, 20., sample_rate));
+        }
         (13, Some("adecay")) => (0.004, 20.),
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
