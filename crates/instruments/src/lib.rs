@@ -135,7 +135,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
     match (kind, id) {
         (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
         (1, _) if sampler::automatable(index) => Some(id),
-        (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
+        (2, _) => Some(id),
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
@@ -168,6 +168,8 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
         (1 | 17, Some("release")) => (0.002, 6.),
+        // The lane peak cannot bound an inverted release time.
+        (2, Some("noteoff")) => return physical::longest_release(sample_rate),
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
         // Listen and Space can open the three-second reverb even on a dry preset.

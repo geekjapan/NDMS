@@ -40,7 +40,15 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
-        assert_eq!(named_automation_parameter(kind, index(configuration)), None);
+        if kind == 2 {
+            assert_eq!(
+                named_automation_parameter(kind, index(configuration)),
+                Some(configuration)
+            );
+            assert_eq!(named_automation_parameter(kind, init.len()), None);
+        } else {
+            assert_eq!(named_automation_parameter(kind, index(configuration)), None);
+        }
         assert_eq!(
             named_automation_parameter(kind, index(control)),
             Some(control)
