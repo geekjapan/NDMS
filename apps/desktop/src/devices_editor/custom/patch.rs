@@ -97,7 +97,13 @@ impl Editor {
         self.feedback.get_or_insert_with(|| {
             feedback::Feedback::check(source, kind, &patch, self.applied.as_ref())
         });
-        let mut document: Value = serde_json::from_str(source).expect("parsed patch");
+        let mut document: Value = match serde_json::from_str(source) {
+            Ok(document) => document,
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+                return false;
+            }
+        };
         let definitions = definitions(kind);
         let script = patch.blocks.iter().any(|b| b.block_type == "script");
         let add = if script {
@@ -107,7 +113,7 @@ impl Editor {
         } else {
             self.palette.show(ui, &patch, &definitions)
         };
-        let mut edit = self.board(ui, &patch, &ports, add, &document);
+        let mut edit = self.board(ui, &patch, &ports, add, Some(&document));
 
         self.feedback(ui);
         if let Some(inspection) = self.inspect(ui, &patch, &ports, &definitions, &document) {
@@ -128,6 +134,12 @@ impl Editor {
                 }
             });
         }
+        ui.collapsing("Preview DSP code", |ui| match patch.to_code() {
+            Ok(code) => super::readonly_source(ui, "custom-dsp-preview", &code),
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+            }
+        });
         let Some(edit) = edit else {
             return false;
         };
@@ -150,6 +162,19 @@ impl Editor {
             return false;
         }
         self.commit(source, edited, field)
+    }
+
+    fn script_box(&mut self, ui: &mut Ui, source: &str, kind: Kind) {
+        let wrapped = ndms_session::device_patch::faceplate::write(source, kind, json!({}));
+        match wrapped.and_then(|s| DevicePatch::parse(&s)) {
+            Ok(patch) => {
+                let ports = patch.ports().expect("known script kind");
+                self.board(ui, &patch, &ports, None, None);
+            }
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+            }
+        }
     }
 
     fn find_node(
@@ -262,13 +287,15 @@ impl Editor {
         patch: &DevicePatch,
         ports: &[BlockPorts<'_>],
         add: Option<palette::Placement<'_>>,
-        document: &Value,
+        document: Option<&Value>,
     ) -> Option<Edit> {
         let reveal = self.find_node(ui, patch, ports).or_else(|| {
             let id = self.reveal.take()?;
             patch.blocks.iter().position(|b| b.id == id)
         });
-        if self.pending.is_some() {
+        if document.is_none() {
+            ui.label("Edit this Script box in the code field below.");
+        } else if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Choose a destination input.");
                 if ui.button("Cancel wiring").clicked()
@@ -579,7 +606,9 @@ impl Editor {
                         self.pending = None;
                         handle.request_focus();
                     }
-                    if let Some(delta) = super::faceplate::drag_displacement(&handle) {
+                    if document.is_some()
+                        && let Some(delta) = super::faceplate::drag_displacement(&handle)
+                    {
                         self.view = Some(view);
                         rect = rect.translate(delta);
                         if handle.drag_stopped() && delta != Vec2::ZERO {
@@ -773,11 +802,12 @@ impl Editor {
                 None
             })
             .inner;
-        if let Some((index, block)) = patch
-            .blocks
-            .iter()
-            .enumerate()
-            .find(|(_, b)| self.selected.as_ref() == Some(&b.id))
+        if let Some(document) = document
+            && let Some((index, block)) = patch
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(_, b)| self.selected.as_ref() == Some(&b.id))
         {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("{} · {}", block.id, ports[index].title));

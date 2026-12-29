@@ -88,7 +88,6 @@ fn f2379_patch_edited_on_the_card_changes_audio_after_approval_and_reopening() {
     editor.click("Inspect saved source");
     editor.click("Edit source");
     editor.click("Start a patch");
-    editor.click("Patch JSON");
     editor.click("Add box");
     editor.patch_click("Find a box to add");
     editor.frame(vec![Event::Text("audio.gain".into())]);

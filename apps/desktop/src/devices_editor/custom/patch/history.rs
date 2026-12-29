@@ -88,16 +88,17 @@ impl Editor {
                     changed |= egui::ScrollArea::vertical()
                         .id_salt("custom-patch-board")
                         .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-                        .show(ui, |ui| self.edit(ui, source, kind))
-                        .inner;
-                    egui::CollapsingHeader::new("Patch JSON")
-                        .default_open(true)
                         .show(ui, |ui| {
-                            changed |= super::super::source_text(ui, self, source);
-                        });
+                            let mut changed = false;
+                            ui.collapsing("Patch JSON", |ui| {
+                                changed |= super::super::source_text(ui, self, source);
+                            });
+                            changed | self.edit(ui, source, kind)
+                        })
+                        .inner;
                 } else {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.strong("Script");
+                        ui.collapsing("Show script box", |ui| self.script_box(ui, source, kind));
                         changed |= super::super::source_text(ui, self, source);
                     });
                 }
@@ -126,8 +127,14 @@ impl Editor {
             self.history.editing = None;
         }
         ui.horizontal_wrapped(|ui| {
-            let undo = ui.add_enabled(!self.history.undo.is_empty(), egui::Button::new("Undo patch edit"));
-            let redo = ui.add_enabled(!self.history.redo.is_empty(), egui::Button::new("Redo patch edit"));
+            let undo = ui.add_enabled(
+                !self.history.undo.is_empty(),
+                egui::Button::new("Undo patch edit"),
+            );
+            let redo = ui.add_enabled(
+                !self.history.redo.is_empty(),
+                egui::Button::new("Redo patch edit"),
+            );
             let history = &mut self.history;
             let step = if project_focus(ui, undo).clicked() || self.shortcut == Some(Shortcut::Undo) {
                 history.undo.pop().map(|s| (s, &mut history.redo))

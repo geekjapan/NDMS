@@ -332,3 +332,53 @@ fn f2379_box_keyboard_commands_stay_in_the_draft_and_leave_text_undo_alone() {
     ui.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(ui.graph(), copied);
 }
+
+#[test]
+fn f2379_script_box_and_code_preview_are_read_only_and_preserve_draft_validation() {
+    let source = crate::devices_editor::custom::starter(Kind::Audio);
+    let mut ui = Headless::new(source);
+    ui.click("Validate draft");
+    ui.click("Show script box");
+    ui.click("Select source");
+    ui.click("Zoom in");
+    assert!(ui.find("Remove box").is_none());
+    assert_eq!(ui.draft().source, source);
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    ui.click("Start a patch");
+    ui.click("Validate draft");
+    let patch = ui.draft().source.clone();
+    ui.click("Preview DSP code");
+    ui.click("Convert to code");
+    let code = ui.draft().source.clone();
+    assert!(code.contains("return [$left, $right]"));
+    ui.click("Undo patch edit");
+    assert_eq!(ui.draft().source, patch);
+    ui.click("Undo patch edit");
+    assert_eq!(ui.draft().source, source);
+}
+
+#[test]
+fn f2379_drop_on_an_empty_board_then_add_and_remove_io_without_touching_extras() {
+    let mut ui = Headless::new(
+        r#"{"format":"nota.patch","kind":"audioEffect","formatVersion":1,"extra":true}"#,
+    );
+    ui.click("Add box");
+    let button = ui.bounds("Add Audio in").center();
+    let board = ui.bounds("Patch board");
+    let drop = board.center() - eframe::egui::vec2(140.0, 20.0);
+    ui.pointer_drag(button, drop);
+    assert_eq!(ui.graph()["layout"]["in1"], serde_json::json!([-140, -20]));
+    ui.click("Add box");
+    ui.click("Add Audio out");
+    ui.click("in1.out output");
+    ui.click("out1.in input");
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    let connected = ui.graph();
+    ui.click("Select in1");
+    ui.click("Remove box");
+    assert_eq!(ui.graph()["wires"], serde_json::json!([]));
+    assert_eq!(ui.graph()["extra"], true);
+    ui.click("Undo patch edit");
+    assert_eq!(ui.graph(), connected);
+}
