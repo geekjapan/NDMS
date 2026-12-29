@@ -1120,10 +1120,7 @@ pub(crate) fn query(
             if kind != ClipKind::Midi {
                 return Err("Clip does not contain MIDI notes".into());
             }
-            Ok(json!(items(&clip["notes"]).iter().map(|note| json!({
-                "pitch": note["pitch"], "start": note["start"], "length": note["length"],
-                "velocity": note["velocity"], "articulation": note["articulation"].as_u64().unwrap_or(0)
-            })).collect::<Vec<_>>()))
+            Ok(note_rows(items(&clip["notes"])))
         }
         "list_automation" | "get_automation_points" => automation::query(name, args, session),
         "get_clip_controllers" | "get_session_notes" | "list_sections" | "get_piano_fold" | "get_group_link" |
@@ -1571,6 +1568,23 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
         }),
         _ => Err("Unsupported edit".into()),
     }
+}
+
+fn note_rows(notes: &[Value]) -> Value {
+    Value::Array(
+        notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "pitch":note["pitch"].as_u64().unwrap_or(0),
+                    "start":number(&note["start"],0.),
+                    "length":note["length"],
+                    "velocity":number(&note["velocity"],1.),
+                    "articulation":note["articulation"].as_u64().unwrap_or(0)
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]

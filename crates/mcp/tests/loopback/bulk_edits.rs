@@ -477,3 +477,55 @@ fn tempo_edits_keep_take_and_retained_audio_times_until_manual_takeover() {
     assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 90.);
     assert_eq!(session.document().manifest()["tracks"], tracks);
 }
+
+#[test]
+fn read_modify_write_keeps_trimmed_notes_and_each_unisons_extra_fields() {
+    let first = json!({"pitch":60,"start":-0.25,"length":1,"velocity":0.5,
+        "muted":true,"mpe":{"pressure":[0.0,0.5,0.75,0.25]},"tag":"first"});
+    let second = json!({"pitch":60,"start":-0.25,"length":1,"velocity":0.5,
+        "releaseVelocity":0.125,"tag":"second"});
+    let sparse = json!({"pitch":61,"length":1,"probability":0.5});
+    let mut session =
+        instrument(json!({"startBeat":4,"lengthBeats":8,"notes":[first,second,sparse]}));
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = || {
+            result(&client.tool(
+                "get_clip_notes",
+                json!({"trackId":track,"clipIndex":0}),
+                None,
+            ))
+        };
+        let write = |notes: &Value| {
+            client.tool(
+                "set_clip_notes",
+                json!({"trackId":track,"clipIndex":0,"notes":notes}),
+                None,
+            )
+        };
+        let mut notes = read();
+        assert_eq!(notes[2]["start"].as_f64(), Some(0.));
+        assert_eq!(notes[2]["velocity"].as_f64(), Some(1.));
+        notes[0]["velocity"] = json!(0.75);
+        notes.as_array_mut().unwrap().rotate_right(1);
+        let saved = write(&notes);
+        result(&saved);
+        assert_eq!(read(), notes);
+        notes[1]["length"] = json!(0.25);
+        let refused = write(&notes);
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(recent(&refused), recent(&saved));
+    });
+    let stored = &session.document().manifest()["tracks"][0]["midiClips"][0]["notes"];
+    assert_eq!(stored[0]["probability"], 0.5);
+    assert_eq!(stored[1]["muted"], true);
+    assert_eq!(stored[1]["mpe"], first["mpe"]);
+    assert_eq!(stored[1]["tag"], "first");
+    assert_eq!(stored[1]["velocity"], 0.75);
+    assert_eq!(stored[2]["tag"], "second");
+    assert_eq!(stored[2]["releaseVelocity"], 0.125);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
