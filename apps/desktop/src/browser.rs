@@ -26,6 +26,7 @@ mod results;
 mod sample_index;
 mod sample_player;
 mod spectrum;
+mod system_trash;
 mod tags;
 mod track;
 mod user_dirs;
@@ -338,6 +339,7 @@ pub(crate) struct BrowserState {
     library_locations: OnceCell<user_dirs::Locations>,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
+    system_trash: system_trash::SystemTrash,
     pack_roots: Vec<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
@@ -2727,6 +2729,10 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
+        if let Some(result) = self.system_trash.poll(ctx) {
+            self.notice = Some(result);
+            self.refresh_projects();
+        }
         let generation = session.stamp().generation;
         self.sync_preset_preview_generation(generation);
         let (mut changed, preset_saved) =
