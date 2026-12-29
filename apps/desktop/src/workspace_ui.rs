@@ -1100,6 +1100,7 @@ impl Desktop {
             Shortcut::UngroupTracks,
         ]
         .map(|shortcut| self.settings.current.label(ctx, shortcut));
+        workspace.arrangement.players = self.remote.players();
         let mut modular_palette = None;
         let mut view_area = Rect::NOTHING;
         egui::CentralPanel::default()
@@ -4506,6 +4507,25 @@ impl crate::McpSettings {
                     .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
                 if ui.add(quiet_button("Copy endpoint")).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
+                }
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(secondary("Port"));
+                ui.add(
+                    egui::DragValue::new(&mut self.port)
+                        .range(1..=u16::MAX)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label.id);
+                let moves = can_start && self.port != 0 && self.port != server.local_addr().port();
+                if ui
+                    .add_enabled(moves, quiet_button("Change port"))
+                    .on_hover_text(
+                        "Clients need the new address. Optional access is granted again.",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::StartMcp);
                 }
             });
             ui.add_space(8.0);

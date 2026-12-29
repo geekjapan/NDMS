@@ -13,7 +13,7 @@ use super::{
     Action, Command, DesktopTest, DeviceKind, Duration, Event, Instant, Language, Modifiers,
     ProjectDocument, ProjectSession, RackEdit, egui,
 };
-use crate::devices_editor::{Card, take_effect_previews};
+use crate::devices_editor::{Card, rack_macros, take_effect_previews};
 
 const TRACK: NodeId = NodeId::Track(0);
 const EFFECT_RACK: &str = "Audio Effect Rack";
@@ -846,4 +846,28 @@ fn rect(node: &egui::accesskit::Node) -> Option<egui::Rect> {
         egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
         egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
     ))
+}
+
+#[test]
+fn a_racks_macros_are_found_wherever_the_rack_stands() {
+    for place in [
+        Place::Keys,
+        Place::Kit,
+        Place::Insert,
+        Place::Midi,
+        Place::Master,
+    ] {
+        let document = song(place);
+        let session = ProjectSession::new(document.clone());
+        let track = session.track_id(0).unwrap();
+        let rack = match place {
+            Place::Insert => session.device_id(track, DeviceKind::Audio, 0),
+            Place::Midi => session.device_id(track, DeviceKind::Midi, 0),
+            Place::Master => session.master_audio_device_id(0),
+            _ => session.device_id(track, DeviceKind::Instrument, 0),
+        };
+        let target = rack_macros(&session, rack.unwrap()).unwrap();
+        let held = play(&document, &[(target, 0, 0.9)]);
+        assert!(held != play(&document, &[]), "{place:?}: {target:?}");
+    }
 }
