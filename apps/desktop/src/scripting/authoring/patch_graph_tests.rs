@@ -1028,3 +1028,39 @@ fn f2344_typed_fields_and_wires_reject_known_mismatches_before_running() {
     assert!(app.sees("nota.set_tempo({\"bpm\":133.75})"));
     assert_eq!(app.session.stamp(), before);
 }
+
+#[test]
+fn f2344_drag_wires_respects_types_and_one_step_undo() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    let start = app.center("start.fired output");
+    let bpm = app.center("tempo.bpm input");
+    app.drag(start, bpm);
+    assert!(app.sees("Connect an event output"));
+    assert!(app.patch()["wires"].as_array().unwrap().is_empty());
+    let run = app.center("tempo.run input");
+    app.drag(start, run);
+    assert_eq!(
+        app.patch()["wires"][0],
+        json!({"from":"start.fired","to":"tempo.run"})
+    );
+    let number = app.center("number.out output");
+    app.drag(number, bpm);
+    assert_eq!(
+        app.patch()["wires"][1],
+        json!({"from":"number.out","to":"tempo.bpm"})
+    );
+    app.click("Undo patch edit");
+    assert_eq!(app.patch()["wires"].as_array().unwrap().len(), 1);
+    app.click("Redo patch edit");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":112})"));
+    let before = app.patch();
+    app.drag(start - egui::vec2(30., 65.), start - egui::vec2(10., 55.));
+    let moved = app.center("start.fired output");
+    assert!((moved - start - egui::vec2(20., 10.)).length() < 1.);
+    assert_eq!(app.patch(), before);
+}

@@ -68,7 +68,7 @@ fn user_tool_declaration<'a>(
         .find(|declaration| declaration.mcp_name() == name)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WireKind {
     Event,
     Value,
@@ -541,7 +541,7 @@ impl Editor {
         {
             self.output = None;
         }
-        changed |= self.board(ui, &mut graph);
+        changed |= self.board(ui, &mut graph, tools);
         if let Some(id) = self.selected.clone() {
             changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }

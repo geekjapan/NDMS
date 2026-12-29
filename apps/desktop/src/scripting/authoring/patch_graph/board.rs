@@ -7,7 +7,7 @@ use eframe::egui::{
 use serde_json::json;
 use std::collections::HashMap;
 
-use super::{Editor, Graph, WireKind, theme};
+use super::{Arc, CallableTool, Editor, Graph, WireKind, block_ports, theme};
 
 const CARD: Vec2 = vec2(168., 44.);
 
@@ -68,11 +68,16 @@ impl Graph {
 }
 
 fn slot(index: usize) -> Pos2 {
-    pos2((index % 3) as f32 * 208., (index / 3) as f32 * 96.)
+    pos2((index % 3) as f32 * 208., (index / 3) as f32 * 132.)
 }
 
 impl Editor {
-    pub(super) fn board(&mut self, ui: &mut Ui, graph: &mut Graph) -> bool {
+    pub(super) fn board(
+        &mut self,
+        ui: &mut Ui,
+        graph: &mut Graph,
+        tools: &[Arc<CallableTool>],
+    ) -> bool {
         let mut bounds = Rect::NOTHING;
         let cards: Vec<_> = graph
             .blocks()
@@ -82,8 +87,9 @@ impl Editor {
                 let id = b["id"].as_str().expect("checked block ID");
                 let kind = b["type"].as_str().expect("checked block type");
                 let at = graph.position(id, i);
-                bounds = bounds.union(Rect::from_min_size(at, CARD));
-                (id, kind, at)
+                let ports = Ports::new(kind, tools);
+                bounds = bounds.union(Rect::from_min_size(at, ports.size()));
+                (id, kind, at, ports)
             })
             .collect();
         if cards.is_empty() {
@@ -97,7 +103,7 @@ impl Editor {
         };
         let view = self.board.view.get_or_insert_with(fit);
         if self.board.reveal {
-            if let Some((_, _, at)) = cards
+            if let Some((_, _, at, _)) = cards
                 .iter()
                 .find(|(id, ..)| Some(*id) == self.selected.as_deref())
             {
@@ -133,8 +139,9 @@ impl Editor {
         let layer = painter.add(Shape::Noop);
         let mut wires = Vec::new();
         let mut moved = None;
-        let mut rects = HashMap::new();
-        for (id, kind, at) in cards {
+        let mut sockets = HashMap::new();
+        let mut target = None;
+        for (id, kind, at, ports) in cards {
             let mut rect = Rect::from_min_size(screen(at), CARD * zoom);
             let response = ui.interact(
                 rect.intersect(area),
@@ -163,60 +170,175 @@ impl Editor {
                     self.board.moving = None;
                 }
             }
-            rects.insert(id, rect);
-            if !area.intersects(rect) {
-                continue;
-            }
+            let body = Rect::from_min_size(rect.min, ports.size() * zoom);
             let selected = self.selected.as_deref() == Some(id);
-            let color = if selected {
+            let error = self
+                .preview
+                .as_ref()
+                .and_then(|check| check.as_ref().err())
+                .filter(|reason| {
+                    reason.starts_with(&format!("script rejected: patch block {id:?}:"))
+                });
+            let color = if error.is_some() {
+                theme::DANGER
+            } else if selected {
                 theme::AMBER
             } else if kind.starts_with("event.") {
                 theme::GREEN
             } else {
                 theme::SOLO
             };
-            painter.rect(
-                rect,
-                4.,
-                if selected {
-                    theme::SELECTED
-                } else {
-                    theme::PANEL
-                },
-                Stroke::new(if selected { 2. } else { 1. }, color),
-                StrokeKind::Inside,
-            );
-            painter.with_clip_rect(rect.shrink(2.)).text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                &label,
-                FontId::proportional((13. * zoom).max(7.)),
-                theme::INK,
-            );
-            response
-                .on_hover_text(format!("{id} · {kind}"))
-                .on_hover_cursor(egui::CursorIcon::Grab);
+            if area.intersects(body) {
+                painter.rect(
+                    body,
+                    4.,
+                    theme::PANEL,
+                    Stroke::new(if selected || error.is_some() { 2. } else { 1. }, color),
+                    StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    rect.shrink(2.),
+                    3.,
+                    if selected {
+                        theme::SELECTED
+                    } else {
+                        theme::CONTROL
+                    },
+                );
+                painter.with_clip_rect(rect.shrink(2.)).text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    &label,
+                    FontId::proportional((13. * zoom).max(7.)),
+                    theme::INK,
+                );
+                response
+                    .on_hover_text(error.cloned().unwrap_or_else(|| format!("{id} · {kind}")))
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+            }
+            for (output, rows) in [
+                (false, ports.inputs.as_slice()),
+                (true, ports.outputs.as_slice()),
+            ] {
+                for (row, &(name, wire)) in rows.iter().enumerate() {
+                    let pos = pos2(
+                        if output { body.right() } else { body.left() },
+                        rect.bottom() + (row as f32 + 0.5) * ROW * zoom,
+                    );
+                    sockets.insert((id, name, wire, output), pos);
+                    if !area.contains(pos) {
+                        continue;
+                    }
+                    let color = if wire == WireKind::Event {
+                        theme::GREEN
+                    } else {
+                        theme::SOLO
+                    };
+                    let radius = (3.5 * zoom).max(2.);
+                    if wire == WireKind::Event {
+                        painter.rect_filled(
+                            Rect::from_center_size(pos, Vec2::splat(radius * 2.)),
+                            0.,
+                            color,
+                        );
+                    } else {
+                        painter.add(Shape::convex_polygon(
+                            vec![
+                                pos + vec2(-radius, 0.),
+                                pos + vec2(0., -radius),
+                                pos + vec2(radius, 0.),
+                                pos + vec2(0., radius),
+                            ],
+                            color,
+                            Stroke::NONE,
+                        ));
+                    }
+                    let (dir, align, side) = if output {
+                        (-1., Align2::RIGHT_CENTER, "output")
+                    } else {
+                        (1., Align2::LEFT_CENTER, "input")
+                    };
+                    let hit = Rect::from_center_size(
+                        pos + vec2(dir * body.width() * 0.2, 0.),
+                        vec2(body.width() * 0.4 + 12., ROW * zoom),
+                    );
+                    let response = ui.interact(
+                        hit.intersect(area),
+                        ui.id().with((id, side, row)),
+                        Sense::click_and_drag(),
+                    );
+                    let tip = format!("{id}.{name} {side}");
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            response.enabled(),
+                            &tip,
+                        )
+                    });
+                    if zoom >= 0.55 {
+                        painter.with_clip_rect(hit).text(
+                            pos + vec2(dir * (radius + 4.), 0.),
+                            align,
+                            name,
+                            FontId::proportional(11. * zoom),
+                            if response.hovered() {
+                                theme::INK
+                            } else {
+                                color
+                            },
+                        );
+                    }
+                    if output && (response.clicked() || response.drag_started()) {
+                        self.output = Some((id.into(), ports.outputs[row].0));
+                        self.selected = Some(id.into());
+                        self.field = None;
+                        self.error = None;
+                    } else if !output
+                        && self.output.is_some()
+                        && (response.clicked()
+                            || response.contains_pointer()
+                                && ui.input(|i| i.pointer.primary_released()))
+                    {
+                        target = Some((id, name, wire));
+                    }
+                    response
+                        .on_hover_text(tip)
+                        .on_hover_cursor(egui::CursorIcon::Crosshair);
+                }
+            }
         }
         for (from, to, kind) in graph.connections() {
-            let (Some(a), Some(b)) = (rects.get(from.0), rects.get(to.0)) else {
-                continue;
-            };
-            let event = kind == Some(WireKind::Event);
-            let offset = vec2(0., if event { -6. } else { 6. }) * zoom;
-            let start = a.right_center() + offset;
-            let end = b.left_center() + offset;
-            let arm = vec2(10. * zoom, 0.);
-            let points = [start, start + arm, end - arm, end];
-            let color = if event { theme::GREEN } else { theme::SOLO };
-            let stroke = Stroke::new(1.5, color);
-            let mut shapes = if event && start.distance(end) < 4096. {
-                Shape::dashed_line(&points, stroke, 4., 3.)
-            } else {
-                vec![Shape::line(points.to_vec(), stroke)]
-            };
-            shapes.push(Shape::circle_filled(start, 3., color));
-            shapes.push(Shape::circle_filled(end, 3., color));
-            wires.extend(shapes);
+            let Some(kind) = kind else { continue };
+            if let (Some(&a), Some(&b)) = (
+                sockets.get(&(from.0, from.1, kind, true)),
+                sockets.get(&(to.0, to.1, kind, false)),
+            ) {
+                wires.extend(wire(a, b, kind, zoom));
+            }
+        }
+        if let Some((origin, port)) = &self.output {
+            if let Some((id, input, kind)) = target {
+                let id = id.to_owned();
+                let input = input.to_owned();
+                self.selected = Some(id.clone());
+                self.field = None;
+                match graph.connect((origin, port), (&id, &input), kind, tools) {
+                    Ok(()) => {
+                        self.output = None;
+                        return true;
+                    }
+                    Err(reason) => self.error = Some(reason),
+                }
+            } else if let Some(mouse) = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|p| area.contains(*p))
+            {
+                for kind in [WireKind::Event, WireKind::Value] {
+                    if let Some(&start) = sockets.get(&(origin.as_str(), *port, kind, true)) {
+                        wires.extend(wire(start, mouse, kind, zoom));
+                    }
+                }
+            }
         }
         painter.set(layer, Shape::Vec(wires));
         if let Some((id, at)) = moved {
@@ -224,5 +346,46 @@ impl Editor {
             return true;
         }
         false
+    }
+}
+
+const ROW: f32 = 17.;
+
+struct Ports<'a> {
+    inputs: Vec<(&'a str, WireKind)>,
+    outputs: Vec<(&'static str, WireKind)>,
+}
+
+impl<'a> Ports<'a> {
+    fn new(kind: &str, tools: &'a [Arc<CallableTool>]) -> Self {
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        if let Some((ports, fields)) = block_ports(kind, tools) {
+            if ports.event_input {
+                inputs.push(("run", WireKind::Event));
+            }
+            inputs.extend(fields.into_iter().map(|p| (p, WireKind::Value)));
+            outputs.extend(ports.event_outputs.iter().map(|&p| (p, WireKind::Event)));
+            outputs.extend(ports.value_outputs.iter().map(|&p| (p, WireKind::Value)));
+        }
+        Self { inputs, outputs }
+    }
+
+    fn size(&self) -> Vec2 {
+        CARD + vec2(
+            0.,
+            ROW * self.inputs.len().max(self.outputs.len()) as f32 + 4.,
+        )
+    }
+}
+
+fn wire(start: Pos2, end: Pos2, kind: WireKind, zoom: f32) -> Vec<Shape> {
+    let arm = vec2(10. * zoom, 0.);
+    let points = [start, start + arm, end - arm, end];
+    if kind == WireKind::Event {
+        let dash = (start.distance(end) / 200.).max(4.);
+        Shape::dashed_line(&points, Stroke::new(1.5, theme::GREEN), dash, dash * 0.75)
+    } else {
+        vec![Shape::line(points.to_vec(), Stroke::new(1.5, theme::SOLO))]
     }
 }
