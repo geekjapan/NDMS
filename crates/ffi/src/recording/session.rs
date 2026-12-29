@@ -294,7 +294,8 @@ fn activate(
             .map_err(|_| NotaResult::InvalidArg)?;
             if !immediate {
                 next.start_frame = frame;
-                next.start_beat = engine.beat_at_seconds(frame as f64 / engine.sample_rate());
+                let beat = engine.beat_at_seconds(frame as f64 / engine.sample_rate());
+                next.start_beat = super::launch_beat(engine, index, beat);
             }
         }
     } else if !engine.playing() {

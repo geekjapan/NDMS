@@ -1346,6 +1346,11 @@ fn slot_warped(engine: &Engine, index: usize, scene: usize) -> bool {
         .is_some_and(|slot| slot["audio"]["warpEnabled"].as_i64().unwrap_or(0) != 0)
 }
 
+fn launch_beat(engine: &Engine, track: usize, beat: f64) -> f64 {
+    let beats_per_frame = engine.bpm() / (60.0 * engine.sample_rate());
+    ndms_recording::launch_beat(engine.document().manifest(), track, beat, beats_per_frame)
+}
+
 pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition) {
     let Some(track) = engine.track_id(event.track) else {
         return;
@@ -1360,7 +1365,7 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
             .map(|clock| clock.beat)
             .or_else(|| (event.frame == renderer.position()).then(|| renderer.session_beat()))
     });
-    let Some(take) = &mut engine.recording.take else {
+    let Some(take) = &engine.recording.take else {
         return;
     };
     let beat = take.session_clock.transition_beat(
@@ -1368,6 +1373,10 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
             .beat_at_sample(event.frame as f64, f64::from(take.rate)),
         session_beat,
     );
+    let beat = launch_beat(engine, event.track, beat);
+    let Some(take) = &mut engine.recording.take else {
+        return;
+    };
     if event.started {
         add_span(
             take,

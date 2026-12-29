@@ -9,8 +9,14 @@ use serde_json::Value;
 
 use super::tempo_table_tests::{RISING, Rig, clips_near, keep_timing, near};
 use super::{nota_clip_set_arrangement_loop, snapshot_info};
+use crate::recording::nota_engine_set_recording;
+use crate::session::media::nota_session_add_audio_file;
+use crate::session::nota_session_set_launch_quant;
+use crate::session::playback::{nota_session_launch_slot, nota_session_stop_slot};
+use crate::track_clip::nota_track_set_armed;
+use crate::track_instrument::nota_engine_add_instrument_track;
 use crate::transport::nota_transport_set_loop;
-use crate::{NotaResult, access};
+use crate::{NotaResult, access, nota_transport_play, nota_transport_seek};
 
 fn window(clip: &Value) -> [f64; 2] {
     ["warpPlayStart", "warpPlayEnd"].map(|key| clip[key].as_f64().unwrap())
@@ -126,4 +132,39 @@ fn the_length_of_a_kept_clip_is_the_audio_that_it_plays() {
             [1.7, 2.021_748_441_375, 42_092., 53_908.],
         ],
     );
+}
+
+/// EngineSessionPass.cpp:61 writes a launch on its grid beat. Its frame is only the nearest one,
+/// so here the frame reads as beat 1.999 989 837.
+#[test]
+fn a_quantized_launch_is_written_on_its_grid_beat() {
+    let rig = Rig::with_clip(RISING);
+    let (engine, wav) = (rig.engine, rig.wav());
+    let keys = nota_engine_add_instrument_track(engine);
+    assert_eq!(
+        unsafe { nota_session_add_audio_file(engine, rig.track, 0, wav.as_ptr()) },
+        1
+    );
+    for done in [
+        nota_session_set_launch_quant(engine, 1.0),
+        nota_transport_seek(engine, 1.3),
+        nota_track_set_armed(engine, keys, 1),
+        nota_engine_set_recording(engine, 1),
+        nota_transport_play(engine),
+        nota_session_launch_slot(engine, rig.track, 0),
+    ] {
+        assert_eq!(done, NotaResult::Ok);
+    }
+    (0..700).for_each(|_| rig.spin());
+    assert_eq!(nota_session_stop_slot(engine, rig.track), NotaResult::Ok);
+    (0..700).for_each(|_| rig.spin());
+    assert_eq!(nota_engine_set_recording(engine, 0), NotaResult::Ok);
+    let track = rig.track();
+    let starts: Vec<_> = track["audioClips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|clip| clip["startBeat"].as_f64().unwrap())
+        .collect();
+    assert!(starts.contains(&2.0), "{starts:?}");
 }
