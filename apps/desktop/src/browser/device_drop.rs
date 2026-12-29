@@ -743,6 +743,9 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
 }
 
 #[cfg(test)]
+mod grain_tests;
+
+#[cfg(test)]
 mod tests {
     use ndms_project::ProjectDocument;
 
