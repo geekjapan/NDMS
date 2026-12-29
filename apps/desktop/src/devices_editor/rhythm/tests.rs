@@ -755,3 +755,48 @@ fn rhythm_region_shows_pcm_and_discards_it_when_the_next_sample_is_missing() {
     let missing = wait_for(&panel, "Waveform unavailable");
     assert!(tests::find_text_position(&missing, "0.000 – 0.250 s").is_none());
 }
+
+#[test]
+fn rhythm_lane_picker_lists_the_kit_and_card_macro_drag_records_its_own_id() {
+    let panel = Panel::new(460.);
+    let session = &panel.session;
+    let track = session.track_id(0).unwrap();
+    let doc = session.document();
+    let lanes = parameters::automation_parameters(
+        doc,
+        DeviceKind::Instrument,
+        &doc.manifest()["tracks"][0]["instrument"],
+    )
+    .collect::<Vec<_>>();
+    assert_eq!(lanes.len(), 95);
+    for (i, name, value, _) in lanes {
+        assert_eq!(
+            ndms_instruments::named_automation_parameter(12, i),
+            Some(name.as_str())
+        );
+        assert_eq!(
+            value,
+            f64::from(session.rhythm_state(track).unwrap().parameters[i])
+        );
+    }
+    assert!(panel.click("Macros", Modifiers::NONE).is_empty());
+    let shapes = panel.frame(vec![]).0;
+    let at = tests::text_position(&shapes, "0.000");
+    let moved = at + egui::vec2(40., 0.);
+    panel.frame(vec![
+        Event::PointerMoved(at),
+        pointer(at, true, Modifiers::NONE),
+    ]);
+    panel.frame(vec![Event::PointerMoved(moved)]);
+    let commands = panel.frame(vec![pointer(moved, false, Modifiers::NONE)]).1;
+    let [command] = commands.as_slice() else {
+        panic!("expected one gesture")
+    };
+    let (target, value) = session.recordable_parameter(command).unwrap();
+    assert!(value > 0.);
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    assert_eq!(
+        target,
+        ndms_session::AutomationTarget::Device { device, param: 85 }
+    );
+}

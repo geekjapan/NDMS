@@ -307,3 +307,48 @@ fn protected_or_ambiguous_named_curves_are_not_replaced() {
     });
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn rhythm_pad_region_and_macro_automation_use_the_same_ids_as_the_card() {
+    let mut session = session(json!([{
+        "type":1, "instrument":{"kind":12},
+        "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":36,"start":0,"length":0.25,"velocity":0.8}]}]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let ids = [
+        ("v0_level", 5),
+        ("v7_reverse", 83),
+        ("glue", 84),
+        ("macro8", 92),
+    ];
+    owner(&mut server, &mut session, |client| {
+        for (i, (id, parameter)) in ids.into_iter().enumerate() {
+            let added = client.tool(
+                "add_instrument_param_automation",
+                json!({"trackId":track,"paramId":id}),
+                None,
+            );
+            assert_eq!(result(&added), i);
+            result(&client.tool(
+                "set_automation_points",
+                json!({"trackId":track,"laneIndex":i,
+                "points":[{"beat":0,"value":0.,"curve":0}]}),
+                None,
+            ));
+            let list = result(&client.tool("list_automation", json!({"trackId":track}), None));
+            assert_eq!(list[i]["paramIndex"], parameter);
+            assert_eq!(list[i]["pointCount"], 1);
+        }
+    });
+    let doc = session.document();
+    for (i, (id, _)) in ids.iter().enumerate() {
+        assert_eq!(
+            doc.manifest()["tracks"][0]["automation"][i]["pluginParamId"],
+            *id
+        );
+    }
+    let mut audio = [[1.; 2]; 512];
+    ndms_engine::Renderer::render_audition(doc, 48000, &mut audio, || false).unwrap();
+    assert!(audio.iter().flatten().all(|sample| *sample == 0.));
+}
