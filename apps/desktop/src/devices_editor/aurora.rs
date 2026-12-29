@@ -7,16 +7,22 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use eframe::egui::{self, ComboBox, Id, Rect, Response, Sense, Stroke, Ui, Vec2, pos2};
+use eframe::egui::{self, ComboBox, Rect, Response, Sense, Stroke, Ui, Vec2, pos2};
 use ndms_instruments::aurora_authoring::{
     BANK_NAMES, ImportedTable, TableEdit, WavetablePreview, read_embedded_previews, read_previews,
 };
 use ndms_session::{Command, DeviceId, Stamp, TrackId};
 
-use super::{Card, Chain, envelope, filter_graph, parameters::Parameter};
+use super::{
+    Card, Chain, envelope,
+    fields::{Fields, PERCENT, Unit, row, tabs},
+    filter_graph,
+    parameters::Parameter,
+    volt::wheel,
+};
 use crate::{
     browser::{BrowserAudio, kit_samples},
-    mixer, theme,
+    theme,
 };
 
 pub(super) use ndms_instruments::aurora_authoring::KIND;
@@ -40,7 +46,7 @@ struct Target {
 
 pub(super) enum Source<'a> {
     Track(Option<(&'a [f32], f64, &'a [f32])>),
-    Rack(&'a [u8], &'a [f32]),
+    Rack(&'a [u8], &'a [f32], Option<wheel::Route<'a>>),
 }
 
 type Import = mpsc::Receiver<Result<Arc<ImportedTable>, String>>;
@@ -86,7 +92,7 @@ impl Editor {
             *self = Self::default();
             self.target = Some(target);
             let previews = match source {
-                Source::Rack(bytes, _) => read_embedded_previews(bytes),
+                Source::Rack(bytes, ..) => read_embedded_previews(bytes),
                 Source::Track(_) => read_previews(chain.session.document(), card.value),
             };
             match previews {
@@ -94,29 +100,20 @@ impl Editor {
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
-        let (scope, live) = match source {
-            Source::Track(live) => (live.map_or(&[][..], |(values, _, _)| values), live),
-            Source::Rack(_, scope) => (scope, None),
+        let (scope, live, wheel) = match source {
+            Source::Track(live) => (
+                live.map_or(&[][..], |(values, _, _)| values),
+                live,
+                Some(wheel::Route::Track(chain.track, card.id)),
+            ),
+            Source::Rack(_, scope, wheel) => (scope, None, wheel),
+        };
+        let Some(mut controls) = Fields::new(card, chain, params, commands) else {
+            return;
         };
         let importing = self.jobs.iter().any(Option::is_some);
         ui.push_id(("aurora", target.stamp.generation, target.device), |ui| {
-            let tab_id = ui.id().with("tab");
-            let mut tab = ui.data(|data| data.get_temp::<usize>(tab_id).unwrap_or_default());
-            ui.horizontal_wrapped(|ui| {
-                for (index, title) in ["Osc", "Filter", "Env", "LFO", "Mod", "FX"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    ui.selectable_value(&mut tab, index, title);
-                }
-            });
-            ui.data_mut(|data| data.insert_temp(tab_id, tab));
-            let mut controls = Controls {
-                card,
-                chain,
-                params,
-                commands,
-            };
+            let tab = tabs(ui, &["Osc", "Filter", "Env", "LFO", "Mod", "FX"]);
             match tab {
                 0 => {
                     if let Some(error) = &self.preview_error {
@@ -155,14 +152,14 @@ impl Editor {
                 5 => panels::effects(ui, &mut controls),
                 _ => {}
             }
-            panels::global(ui, tab == 4, &mut controls);
+            panels::global(ui, tab == 4, wheel, &mut controls);
         });
         if importing && ui.is_enabled() {
-            self.finish_imports(card.id, commands);
+            self.finish_imports(card.id, controls.commands);
         }
     }
 
-    fn oscillator(&mut self, ui: &mut Ui, osc: usize, scope: &[f32], controls: &mut Controls<'_>) {
+    fn oscillator(&mut self, ui: &mut Ui, osc: usize, scope: &[f32], controls: &mut Fields<'_>) {
         ui.push_id(osc, |ui| {
             let device = controls.card.id;
             let bank = (controls.value(TABLE[osc]) * 3.0).round() as usize;
@@ -249,9 +246,11 @@ impl Editor {
                         ui.close();
                     }
                 });
+            let mut table = show_table.response;
             if !preview.name.is_empty() {
-                show_table.response.on_hover_text(&preview.name);
+                table = table.on_hover_text(&preview.name);
             }
+            controls.control(ui, &table, TABLE[osc]);
             let frames = if preview.active {
                 preview.frames.max(1)
             } else {
@@ -297,24 +296,28 @@ impl Editor {
                 self.start_import(ui, osc, move || import_table(&path));
             }
             controls.toggle(ui, ON[osc], "Enabled");
-            controls.number(ui, POSITION[osc], "Position");
             let prefix = if osc == 0 { "osc1" } else { "osc2" };
-            controls.choice(
-                ui,
-                &format!("{prefix}warpmode"),
-                "Warp mode",
-                &["Off", "Sync", "Bend", "PWM", "Fold"],
-            );
-            for (id, label) in [(WARP[osc], "Warp"), (&format!("{prefix}level"), "Level")] {
-                controls.number(ui, id, label);
-            }
-            for (id, label, radius, unit) in [
-                ("oct", "Octave", 3.0, ""),
-                ("semi", "Semitone", 12.0, ""),
-                ("detune", "Detune", 50.0, "¢"),
-            ] {
-                controls.scaled(ui, &format!("{prefix}{id}"), label, -radius, radius, unit);
-            }
+            row(ui, |ui| {
+                controls.number(ui, POSITION[osc], "Position", Unit::Frame(frames));
+                controls.menu(
+                    ui,
+                    &format!("{prefix}warpmode"),
+                    "Warp mode",
+                    &["Off", "Sync", "Bend", "PWM", "Fold"],
+                );
+                controls.number(ui, WARP[osc], "Warp", PERCENT);
+                controls.number(ui, &format!("{prefix}level"), "Level", PERCENT);
+            });
+            row(ui, |ui| {
+                for (id, caption, radius, unit) in [
+                    ("oct", "Octave", 3.0, ""),
+                    ("semi", "Semi", 12.0, ""),
+                    ("detune", "Fine", 50.0, "c"),
+                ] {
+                    let unit = Unit::Range(-radius, radius, unit, 0);
+                    controls.number(ui, &format!("{prefix}{id}"), caption, unit);
+                }
+            });
         });
     }
 
@@ -493,119 +496,8 @@ fn waveform_stack<const N: usize>(
         position,
         Stroke::new(
             2.0,
-            theme::color(if on { theme::SELECTED } else { theme::MUTED }),
+            theme::color(if on { theme::INK } else { theme::SUBTLE }),
         ),
     );
     response
-}
-
-struct Controls<'a> {
-    card: Card<'a>,
-    chain: Chain<'a>,
-    params: &'a [Parameter],
-    commands: &'a mut Vec<Command>,
-}
-
-impl Controls<'_> {
-    fn parameter(&self, id: &str) -> Option<&Parameter> {
-        let registration = ndms_instruments::REGISTRATIONS
-            .iter()
-            .find(|reg| reg.kind == KIND)?;
-        self.params.get(
-            registration
-                .parameters
-                .iter()
-                .position(|parameter| parameter.id == id)?,
-        )
-    }
-
-    fn value(&self, id: &str) -> f64 {
-        self.parameter(id)
-            .map_or(0.0, |param| param.value().clamp(0.0, 1.0))
-    }
-
-    fn set(&mut self, id: &str, value: f64) {
-        if let Some(param) = self.parameter(id)
-            && (self.value(id) - value).abs() > 1.0e-7
-        {
-            self.commands.push(Command::SetDeviceParameter {
-                device: self.card.id,
-                index: param.index,
-                value,
-            });
-        }
-    }
-
-    fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
-        let mut checked = self.value(id) >= 0.5;
-        if ui.checkbox(&mut checked, label).changed() {
-            self.set(id, f64::from(u8::from(checked)));
-        }
-    }
-
-    fn number(&mut self, ui: &mut Ui, id: &str, label: &str) {
-        self.scaled(ui, id, label, 0.0, 100.0, "%");
-    }
-
-    fn scaled(&mut self, ui: &mut Ui, id: &str, label: &str, min: f64, max: f64, unit: &str) {
-        ui.push_id(id, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let value = self.value(id) * (max - min) + min;
-                let label = if unit.is_empty() {
-                    label.into()
-                } else {
-                    format!("{label} · {unit}")
-                };
-                ui.label(&label);
-                let (changed, response, touch) = mixer::number_response_with_touch(
-                    ui,
-                    value,
-                    min..=max,
-                    (max - min) / 250.0,
-                    0,
-                    &label,
-                );
-                if let Some(param) = self.parameter(id)
-                    && self.chain.session.device_id(
-                        self.chain.track,
-                        self.card.stage,
-                        self.card.slot,
-                    ) == Some(self.card.id)
-                {
-                    super::parameters::record_touch(
-                        ui,
-                        self.card,
-                        self.chain,
-                        param.index,
-                        touch.map(|(next, released)| ((next - min) / (max - min), released)),
-                    );
-                    super::parameters::instrument_control(
-                        ui,
-                        &response,
-                        self.card,
-                        self.chain,
-                        param.index,
-                    );
-                }
-                if let Some(next) = changed {
-                    self.set(id, (next - min) / (max - min));
-                }
-            });
-        });
-    }
-
-    fn choice(&mut self, ui: &mut Ui, id: &str, label: &str, options: &[&str]) {
-        let limit = (options.len() - 1) as f64;
-        let mut selected = (self.value(id) * limit).round() as usize;
-        let response = ComboBox::from_id_salt(Id::new(id))
-            .selected_text(options[selected])
-            .width(ui.available_width().min(142.0))
-            .truncate()
-            .show_index(ui, &mut selected, options.len(), |index| options[index])
-            .on_hover_text(label);
-        ui.label(theme::secondary(label));
-        if response.changed() {
-            self.set(id, selected as f64 / limit);
-        }
-    }
 }

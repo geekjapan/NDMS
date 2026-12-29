@@ -403,16 +403,24 @@ impl Arrangement {
         track: Option<TrackId>,
         language: crate::settings::Language,
     ) {
-        self.track_height_row(ui, track.as_slice(), language);
+        self.track_height_row(ui, track.as_slice(), &[], language);
     }
 
+    /// Alt sizes every track. Returns keep their own heights, so their menu ignores it.
     pub(super) fn track_height_menu(
         &mut self,
         ui: &mut Ui,
+        song: &Song,
         targets: &[TrackId],
         language: crate::settings::Language,
     ) {
-        if self.track_height_row(ui, targets, language) {
+        let regular = regular_tracks(song);
+        let all = if targets.iter().all(|id| regular.contains(id)) {
+            regular.as_slice()
+        } else {
+            &[]
+        };
+        if self.track_height_row(ui, targets, all, language) {
             ui.close();
         }
     }
@@ -421,6 +429,7 @@ impl Arrangement {
         &mut self,
         ui: &mut Ui,
         targets: &[TrackId],
+        all: &[TrackId],
         language: crate::settings::Language,
     ) -> bool {
         let (label, names) = match language {
@@ -453,6 +462,8 @@ impl Arrangement {
                     clicked = true;
                     let changed = if targets.is_empty() {
                         self.sizing.set_master_height(height)
+                    } else if !all.is_empty() && ui.input(|input| input.modifiers.alt) {
+                        self.sizing.set_heights(all, height)
                     } else {
                         self.sizing.set_heights(targets, height)
                     };
@@ -540,11 +551,7 @@ impl Arrangement {
                 .map_or(1, |index| index + 1)
         };
         let targets = if all {
-            song.tracks
-                .iter()
-                .filter(|track| track.kind != "Return")
-                .map(|track| track.id)
-                .collect()
+            regular_tracks(song)
         } else if selected.contains(&track.id) {
             selected
         } else {
@@ -566,6 +573,14 @@ impl Arrangement {
             });
         }
     }
+}
+
+fn regular_tracks(song: &Song) -> Vec<TrackId> {
+    song.tracks
+        .iter()
+        .filter(|track| track.kind != "Return")
+        .map(|track| track.id)
+        .collect()
 }
 
 fn snap_height(height: f32) -> f32 {

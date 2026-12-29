@@ -7,8 +7,8 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
-    ClipId, ClipKind, ClipSnapshot, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
-    SampleInstrumentKind, Stamp, TrackId,
+    AudioRegion, AudioSource, ClipId, ClipKind, ClipSnapshot, Command, DeviceKind,
+    PreparedSampleTarget, ProjectSession, SampleInstrumentKind, Stamp, TrackId,
 };
 use ndms_transport::{MeterMap, TempoMap};
 
@@ -106,6 +106,19 @@ struct ClipTarget<'a> {
     track: &'a Track,
     clip: &'a Clip,
     partner: bool,
+}
+
+impl ClipTarget<'_> {
+    /// Place the clip as one edit. Its index counts the track's MIDI clips first.
+    fn placement(&self, start_beat: f64, length_beats: f64) -> Command {
+        let is_midi = |clip: &&Clip| matches!(clip.content, ClipContent::Midi(_));
+        Command::SetArrangementClipPlacement {
+            track: self.track.id,
+            index: self.track.clips.iter().filter(is_midi).count() + self.index,
+            start_beat,
+            length_beats: Some(length_beats),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2498,7 +2511,7 @@ impl Arrangement {
             };
             TrackMenu::caption(ui, caption, color);
             self.track_color_menu(ui, language, session, &targets, &mut result.commands);
-            self.track_height_menu(ui, &targets, language);
+            self.track_height_menu(ui, song, &targets, language);
 
             if single {
                 ui.separator();
@@ -3207,7 +3220,7 @@ impl Arrangement {
         let edge_at = |point: Pos2| {
             // Keep the existing warp and loop title grip for moves and sampler drops.
             if audio_trim
-                && !audio_trim_supported(authored)
+                && !trims_source_frames(authored)
                 && point.y < (rect.top() + 17.).min(rect.center().y)
             {
                 return None;
@@ -4414,7 +4427,7 @@ pub(crate) fn clip_document<'a>(
 }
 
 fn arrangement_trim_supported(clip: &Value) -> bool {
-    if !clip["retainedTiming"].is_null() || !clip["takeId"].is_null() {
+    if !clip["takeId"].is_null() {
         return false;
     }
     if !clip["loop"].is_null() {
@@ -4426,6 +4439,14 @@ fn arrangement_trim_supported(clip: &Value) -> bool {
 
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
     ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+}
+
+/// The clip plays its source at its own speed once, so its edges are source frames.
+fn trims_source_frames(clip: &Value) -> bool {
+    audio_trim_supported(clip)
+        || !clip["retainedTiming"].is_null()
+            && clip["loop"].is_null()
+            && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
@@ -4501,72 +4522,59 @@ fn trim_clip<'a>(
             reference, reverse, ..
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
-            if !audio_trim_supported(authored) {
+            let kept = !authored["retainedTiming"].is_null();
+            if !trims_source_frames(authored) {
                 let audio =
                     AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);
             }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-            let available = (wave.frames as f64 - offset).floor();
+            let available = AudioRegion::frames_after(offset, wave.frames as u64);
             if available < 1.0 {
                 return None;
             }
-            let playback_frames = wave.frames.saturating_sub(offset as usize) as f64;
-            let old_length = authored["lengthFrames"]
+            let frames = authored["lengthFrames"]
                 .as_u64()
                 .filter(|length| *length > 0)
-                .map_or(playback_frames, |length| {
-                    (length as f64).min(playback_frames)
-                });
-            if old_length > available {
-                return None;
-            }
-            let seconds = |beat| song.tempo.seconds_at(beat);
+                .map_or(available, |length| (length as f64).min(available));
             let rate = f64::from(wave.sample_rate)
                 * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
-            let anchor = seconds(clip.start);
-            let old_end = anchor + old_length / rate;
-            let (desired_length, keep_source_end) = match edge {
-                TrimEdge::End => ((seconds(target) - anchor) * rate, *reverse),
-                TrimEdge::Start => ((old_end - seconds(target)) * rate, !*reverse),
+            let source = AudioSource {
+                frames: wave.frames as u64,
+                rate,
+                reversed: *reverse,
             };
-            let mut maximum = if keep_source_end {
-                (offset + old_length).floor()
+            let current = AudioRegion {
+                start_beat: clip.start,
+                offset,
+                frames,
+            };
+            let (start, end) = match edge {
+                TrimEdge::Start => (target, clip.end),
+                TrimEdge::End => (clip.start, target),
+            };
+            let region = current.resize(&song.tempo, &source, start, end - start);
+            let start = region.start_beat;
+            let end = region.end_beat(&song.tempo, &source);
+            let commands = if kept {
+                vec![item.placement(start, end - start)]
             } else {
-                available
-            };
-            if edge == TrimEdge::Start {
-                maximum = maximum.min(old_length + (anchor * rate).floor());
-            }
-            let length = desired_length.round().clamp(1.0, maximum);
-            let new_offset = if keep_source_end {
-                offset + old_length - length
-            } else {
-                offset
-            };
-            let mut commands = vec![Command::SetAudioClipTrim {
-                clip: id,
-                source_offset_frames: new_offset,
-                length_frames: length as u64,
-            }];
-            let start;
-            let end;
-            if edge == TrimEdge::Start {
-                start = song
-                    .tempo
-                    .beat_at_seconds((old_end - length / rate).max(0.0));
-                end = song.tempo.beat_at_seconds(old_end);
-                commands.push(Command::MoveClip {
+                let trim = Command::SetAudioClipTrim {
+                    clip: id,
+                    source_offset_frames: region.offset,
+                    length_frames: region.frames as u64,
+                };
+                let place = Command::MoveClip {
                     clip: id,
                     track: track.id,
                     start_beat: start,
-                });
-            } else {
-                start = clip.start;
-                end = song.tempo.beat_at_seconds(anchor + length / rate);
-            }
+                };
+                std::iter::once(trim)
+                    .chain((edge == TrimEdge::Start).then_some(place))
+                    .collect()
+            };
             let mut audio = AudioWaveform::read(item, wave, authored, start, end - start);
-            audio.set_linear(new_offset, length, rate);
+            audio.set_linear(region.offset, region.frames, rate);
             Some(TrimEdit {
                 start,
                 end,
@@ -4950,16 +4958,20 @@ mod tests {
             clip_document(&session, track, 0),
         )
         .unwrap();
-        assert!((trim.start - clip.start).abs() < 1e-9);
-        assert!((trim.end - clip.end).abs() < 1e-9);
-        assert_eq!(
-            trim.commands[0],
-            Command::SetAudioClipTrim {
-                clip: id,
-                source_offset_frames: 800.0,
-                length_frames: 1_000,
-            }
-        );
+        // Nota rounds the new length and pins the source at the right edge
+        // (ClipArrangementOps.cpp:614-720): 1000.6 frames play as 1001.
+        assert!(trim.start.abs() < 1e-9);
+        assert!((trim.end - 1_001.0 / 24_000.0).abs() < 1e-9);
+        let Command::SetAudioClipTrim {
+            clip,
+            source_offset_frames,
+            length_frames,
+        } = trim.commands[0]
+        else {
+            panic!("{:?}", trim.commands);
+        };
+        assert_eq!((clip, length_frames), (id, 1_001));
+        assert!((source_offset_frames - 799.6).abs() < 1e-6);
     }
 
     fn linked_fixture() -> (ProjectSession, egui::Context) {
@@ -5535,6 +5547,8 @@ mod tests {
 
 #[cfg(test)]
 mod consolidation_tests;
+#[cfg(test)]
+mod edge_tests;
 
 #[cfg(test)]
 mod timeline_input_tests;

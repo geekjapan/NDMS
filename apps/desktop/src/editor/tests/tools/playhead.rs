@@ -51,6 +51,55 @@ impl Roll {
 }
 
 #[test]
+fn f2154_remapped_split_and_join_select_both_halves_and_round_trip_linked_clips() {
+    let mut roll = Roll::new();
+    let prefs = serde_json::from_value(json!({
+        "shortcuts":{"roll.splitNotes":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts":{"roll.joinNotes":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)}
+    })).unwrap();
+    editor_keys::install(&roll.ctx, &prefs);
+    let before = roll.session.document().manifest().clone();
+    assert!(roll.click(roll.at(1.25, 58), Modifiers::NONE).is_empty());
+    assert!(roll.transport_frame(1., vec![press(Key::I)]).1.is_empty());
+    assert!(
+        roll.transport_frame(0.75, vec![press(Key::F6)])
+            .1
+            .is_empty()
+    );
+    roll.key(Key::F6, Modifiers::NONE, false);
+    let edits = roll.transport_frame(1., vec![press(Key::F6)]).1;
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let split = roll.session.document().manifest().clone();
+    for clip in [0, 1] {
+        close(&roll.notes(clip)[1]["length"], 0.25);
+        close(&roll.notes(clip)[3]["start"], 1.);
+        assert_eq!(roll.notes(clip)[3]["muted"], true);
+    }
+    let edits = roll.transport_frame(1., vec![press(Key::F7)]).1;
+    roll.apply(&edits);
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &split);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f2154_split_interpolates_expression_and_join_rejects_expression_or_different_notes() {
+    let mut roll = Roll::new();
+    assert!(roll.click(roll.at(0.75, 60), Modifiers::NONE).is_empty());
+    let edits = roll.transport_frame(1., vec![press(Key::I)]).1;
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["mpe"]["bend"], json!([0., 0.4, 0.5, 0.8]));
+    assert!(roll.transport_frame(1., vec![press(Key::N)]).1.is_empty());
+    roll.undo();
+    roll.focus_grid();
+    roll.key(Key::A, Modifiers::COMMAND, true);
+    assert!(roll.transport_frame(1., vec![press(Key::N)]).1.is_empty());
+}
+
+#[test]
 fn playhead_scrubs_only_empty_space_and_preserves_selected_notes_and_history() {
     let mut roll = Roll::new();
     let note = roll.at(1., 60);
@@ -494,4 +543,19 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
         roll.session.document().manifest()["tracks"],
         expected["tracks"]
     );
+}
+
+#[test]
+fn f2154_join_must_not_drop_distinct_note_extensions() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = json!([
+            {"pitch":60, "start":0.5, "length":1.0, "velocity":0.8, "extension":{"tag":5}},
+            {"pitch":60, "start":1.5, "length":1.0, "velocity":0.8, "extension":{"tag":7}}
+        ]);
+    });
+    roll.focus_grid();
+    roll.key(Key::A, Modifiers::COMMAND, true);
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    let edits = roll.transport_frame(1., vec![press(Key::N)]).1;
+    assert!(edits.is_empty(), "{edits:?}");
 }

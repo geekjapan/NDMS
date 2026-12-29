@@ -173,6 +173,7 @@ fn forge_main_scrolls_while_stopped_and_marks_the_selected_tracks_peak() {
         .map(|(track, device)| TrackControls {
             track,
             devices: vec![ControlDevice {
+                device,
                 name: "Forge".into(),
                 pages: vec![ControlPage {
                     name: "Main".into(),

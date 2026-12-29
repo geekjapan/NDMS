@@ -103,10 +103,12 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     let (open, edits) = frame(&session, vec![]);
     assert!(edits.is_empty(), "{title}");
     let scaled = match (stage, kind) {
-        (DeviceKind::Instrument, 2) => Some(("Decay (s)", "r1decay", 0.04, 18.0)),
-        (DeviceKind::Instrument, 5) => Some(("Sub level · %", "sublevel", 0.0, 100.0)),
+        // Nota names these three fields after the parameter and drives them by its stored 0–1
+        // value: PhysicalSynth.cpp:94, WavetableParams.cpp:215, BassSynth.cpp:98, Knob.cs:141-143.
+        (DeviceKind::Instrument, 2) => Some(("Noise Env", "noiseenv", 0.0, 1.0)),
+        (DeviceKind::Instrument, 5) => Some(("Sub Level", "sublevel", 0.0, 1.0)),
         (DeviceKind::Instrument, 6) => Some(("Mod wheel", "modwheel", 0.0, 1.0)),
-        (DeviceKind::Instrument, 7) => Some(("Bend range", "bendrange", 1.0, 12.0)),
+        (DeviceKind::Instrument, 7) => Some(("Bend Range", "bendrange", 0.0, 1.0)),
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
         (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
@@ -117,6 +119,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Audio, 2) => Some(("Decay s", 0, 0.2, 12.0, 1.0)),
         (DeviceKind::Audio, 6) => Some(("Output dB", 6, -12.0, 12.0, 10.0)),
         (DeviceKind::Audio, 8) => Some(("Tone", 2, -5.0, 5.0, 1.0)),
+        // Eq3.cpp 158
         (DeviceKind::Audio, 16) => Some(("Output", 9, -24.0, 24.0, 1.0)),
         (DeviceKind::Audio, 17) => Some(("Amount dB", 0, 0.0, 30.0, 1.0)),
         (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0, 1.0)),

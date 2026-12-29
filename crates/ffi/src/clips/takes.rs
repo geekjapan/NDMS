@@ -454,7 +454,7 @@ fn plain_section<'a>(
         return None;
     }
     let offset = offset.round() as usize;
-    let length = length as usize;
+    let length = (length as usize).min(asset.frame_count().saturating_sub(offset));
     let start = take_beat(e, origin, offset as f64, f64::from(asset.sample_rate()));
     if length == 0
         || offset.checked_add(length)? > asset.frame_count()
