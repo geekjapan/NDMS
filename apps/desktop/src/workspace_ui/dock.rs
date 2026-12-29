@@ -12,6 +12,12 @@ pub(super) const MAIN_HEIGHT: f32 = 170.0;
 /// The least that Nota leaves above a docked Mixer (MainWindow.axaml:517).
 pub(super) const LEAST_MAIN_HEIGHT: f32 = 120.0;
 pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
+/// A bottom panel that still shows its first rows.
+pub(super) const SHORT_DETAIL: f32 = 178.0;
+/// BodyLayout.cs 25-26 and 146.
+const BROWSER_WIDTH: f32 = 344.0;
+pub(super) const LEAST_BROWSER: f32 = 160.0;
+const MOST_BROWSER: f32 = 480.0;
 pub(super) const MIXER_HEADER: f32 = 32.;
 pub(super) const WINDOW_HEADER: f32 = 36.;
 
@@ -27,16 +33,18 @@ pub(super) fn mixer_heights(ctx: &Context) -> crate::mixer::Heights {
     heights
 }
 
+/// The least that the main view and a bottom panel of this least height need under the
+/// transport while the Mixer is docked between them.
+pub(super) fn beside_mixer(detail: f32) -> f32 {
+    (DETAIL_MAIN_HEIGHT + SHORT_DETAIL).max(LEAST_MAIN_HEIGHT + detail)
+}
+
 // The initial viewport in main.rs uses 940 x 620. Grow its lower limit only
 // while a docked mixer needs the extra space, and reset it when the mixer folds.
-pub(super) fn fit_main_window(ctx: &Context, mixer: bool, detail: bool) {
+pub(super) fn fit_main_window(ctx: &Context, mixer: bool, detail: Option<f32>) {
     let minimum = if mixer {
         let chrome = ctx.content_rect().height() - ctx.available_rect().height();
-        let other = if detail {
-            DETAIL_MAIN_HEIGHT + super::detail::Tab::MIN_HEIGHT
-        } else {
-            MAIN_HEIGHT
-        };
+        let other = detail.map_or(MAIN_HEIGHT, beside_mixer);
         (chrome + other + mixer_grip(ctx) as f32 + mixer_heights(ctx).minimum)
             .ceil()
             .max(620.)
@@ -110,7 +118,7 @@ pub(super) enum Edge {
     Browser(BrowserSide),
     RightDock { scripts: bool },
     Mixer(crate::mixer::Heights),
-    Clip(super::detail::Tab),
+    Clip(super::detail::Tab, bool),
     DevicesXl,
 }
 
@@ -118,7 +126,7 @@ impl Edge {
     pub(super) fn size(self, ctx: &Context, preferred: &mut Option<f32>, cap: f32) -> f32 {
         let rect = ctx.available_rect();
         let (default, min, max) = match self {
-            Self::Browser(_) => (270.0, 190.0, cap.min(480.0)),
+            Self::Browser(_) => (BROWSER_WIDTH, LEAST_BROWSER, cap.min(MOST_BROWSER)),
             Self::RightDock { scripts } => {
                 (360.0, if scripts { 320.0 } else { 280.0 }, cap.min(560.0))
             }
@@ -132,10 +140,10 @@ impl Edge {
                     cap,
                 )
             }
-            Self::Clip(tab) => (tab.default_height(), super::detail::Tab::MIN_HEIGHT, cap),
+            Self::Clip(tab, midi) => (tab.default_height(), tab.least_height(midi), cap),
             Self::DevicesXl => (
                 crate::devices_editor::DeviceEditor::XL_DOCK_HEIGHT,
-                super::detail::Tab::MIN_HEIGHT,
+                super::detail::LEAST_XL_HEIGHT,
                 cap,
             ),
         };
@@ -154,7 +162,7 @@ impl Edge {
                     Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
                         rect.right() - pointer.x
                     }
-                    Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
+                    Self::Mixer(_) | Self::Clip(..) | Self::DevicesXl => rect.bottom() - pointer.y,
                 }));
             }
         }
@@ -169,7 +177,7 @@ impl Edge {
             Self::Browser(BrowserSide::Right) => "resize-browser-right",
             Self::RightDock { .. } => "resize-scripts-assistant-dock",
             Self::Mixer(_) => "resize-mixer-dock",
-            Self::Clip(_) => "resize-clip-dock",
+            Self::Clip(..) => "resize-clip-dock",
             Self::DevicesXl => "resize-devices-xl-dock",
         })
     }
@@ -187,7 +195,7 @@ impl Edge {
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => {
+            Self::Mixer(_) | Self::Clip(..) | Self::DevicesXl => {
                 rect.max.y -= size - radius;
                 rect.min.y = rect.max.y - radius * 2.0;
                 (CursorIcon::ResizeVertical, true)

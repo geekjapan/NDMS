@@ -375,6 +375,10 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     assert!(paints_text(&track_details, "Add audio effect", SCREEN));
     let clip = bounds(control(&track_details, "Phrase").1).center();
     click(&mut restarted, clip);
+    // One click follows with the devices, a double-click opens the clip
+    // (DetailDecision.cs 20-23, MainWindow.Detail.cs 155).
+    assert!(restarted.app.devices_detail_visible && !restarted.app.editor_visible);
+    click(&mut restarted, clip);
     let clip_details = restarted.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));
@@ -411,6 +415,8 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
 #[path = "meter_track/tests.rs"]
 mod meter_track;
 
+#[path = "detail_follow_tests.rs"]
+mod detail_follow_tests;
 #[path = "track_order_tests.rs"]
 mod track_order_tests;
 

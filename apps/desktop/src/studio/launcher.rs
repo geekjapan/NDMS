@@ -1858,7 +1858,7 @@ impl GridControls<'_> {
     }
 
     fn master_header(&mut self, ui: &mut Ui, width: f32) {
-        let header = column_header(
+        let (header, _) = column_header(
             ui,
             width,
             self.track_menu.language.text("Master"),
@@ -1876,9 +1876,7 @@ impl GridControls<'_> {
         }
         if header.clicked() {
             self.input.select_master = true;
-        }
-        if header.double_clicked() {
-            self.input.open_mixer = true;
+            self.input.open_devices = crate::workspace_ui::pointer_double_click(&header);
         }
     }
 
@@ -2399,7 +2397,8 @@ fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
     })
 }
 
-fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response {
+/// A column heading and the place of its name.
+fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> (Response, Rect) {
     let header = ui
         .add_sized([width.max(1.), 28.], Button::new("").truncate())
         .on_hover_text(format!("{title} · {detail}"));
@@ -2409,6 +2408,7 @@ fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response
     ui.ctx()
         .accesskit_node_builder(header.id, |node| node.set_description(detail));
     let bounds = header.rect.shrink2(egui::vec2(4., 1.));
+    let mut name = Rect::NOTHING;
     if bounds.is_positive() && ui.is_rect_visible(bounds) {
         let painter = ui.painter().with_clip_rect(bounds);
         for (text, font, ink, y) in [
@@ -2417,10 +2417,15 @@ fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response
         ] {
             let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
             job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width());
-            painter.galley(bounds.min + egui::vec2(0., y), painter.layout_job(job), ink);
+            let galley = painter.layout_job(job);
+            let place = bounds.min + egui::vec2(0., y);
+            if y == 0. {
+                name = Rect::from_min_size(place, galley.size());
+            }
+            painter.galley(place, galley, ink);
         }
     }
-    header
+    (header, name)
 }
 
 fn show_track(
@@ -2486,10 +2491,17 @@ fn show_track(
         detail.push_str(" · ");
         detail.push_str(&parent.name);
     }
-    let header = column_header(ui, header_width, &track.name, &detail);
+    let (header, name) = column_header(ui, header_width, &track.name, &detail);
     mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
+        // The name of a track or group is left to its own double-click
+        // (SessionView.Grid.cs 328-342).
+        input.open_devices = crate::workspace_ui::pointer_double_click(&header)
+            && (track.kind == TrackKind::Return
+                || header
+                    .interact_pointer_pos()
+                    .is_some_and(|pointer| !name.contains(pointer)));
     }
     TrackMenu::context(&header, |ui| {
         let kind = language.text(match track.kind {

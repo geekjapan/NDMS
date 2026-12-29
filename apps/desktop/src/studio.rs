@@ -90,6 +90,7 @@ pub(crate) struct StudioInput {
     pub(crate) session_grid: Option<SessionGridOrientation>,
     pub(crate) session_inspector: Option<bool>,
     pub(crate) open_mixer: bool,
+    pub(crate) open_devices: bool,
     pub(crate) window_actions: Vec<crate::Action>,
     pub(crate) modular_palette: Option<crate::palette::ModularTarget>,
     pub(crate) clip_detail: Option<SessionClipDetail>,

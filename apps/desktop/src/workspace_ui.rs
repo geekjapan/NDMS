@@ -28,6 +28,7 @@ mod automation_override_tests;
 mod clip_maximized_tests;
 pub(crate) mod detached_keys;
 mod detail;
+pub(crate) use detail::{LEAST_WINDOW as LEAST_DETAIL_WINDOW, WINDOW as DETAIL_WINDOW};
 pub(crate) mod dock;
 pub(crate) mod documentation;
 mod export;
@@ -75,6 +76,19 @@ const CLIP_KEY_FOCUS: &str = "arrangement-clip-key-focus";
 const CLIP_DOCK_ID: &str = "clip-editor-dock";
 const CLIP_WINDOW_ID: &str = "detached-clip-editor";
 const MIXER_WINDOW_ID: &str = "detached-mixer";
+
+/// What the docked panel shows.
+struct Detail {
+    tab: detail::Tab,
+    /// The clip holds notes.
+    midi: bool,
+    /// A take that is being recorded.
+    live_midi: bool,
+    /// A track heading keeps the clip without selecting it.
+    held: bool,
+    shown: Option<crate::arrangement::Selection>,
+    session_slot: Option<(ndms_session::TrackId, usize)>,
+}
 
 impl Desktop {
     pub(super) fn arrangement_visible(&self) -> bool {
@@ -154,17 +168,17 @@ impl Desktop {
                 .is_some_and(|workspace| !workspace.editor.is_floating())
     }
 
-    fn mixer_fits(ctx: &Context, detail_docked: bool, height: f32) -> bool {
+    fn mixer_fits(ctx: &Context, detail: Option<f32>, height: f32) -> bool {
         // If the native window is already smaller than both panels, keep a short
         // scrollable mixer while its toolbar and a few control rows still fit.
         let short = dock::MIXER_HEADER
             + 3. * (ctx.style().spacing.interact_size.y + ctx.style().spacing.item_spacing.y);
-        !detail_docked
-            || height
-                >= dock::DETAIL_MAIN_HEIGHT
+        detail.is_none_or(|detail| {
+            height
+                >= dock::beside_mixer(detail)
                     + dock::mixer_grip(ctx) as f32
                     + dock::mixer_heights(ctx).minimum.min(short)
-                    + detail::Tab::MIN_HEIGHT
+        })
     }
 
     pub(crate) fn can_maximize_clip(&self) -> bool {
@@ -180,10 +194,8 @@ impl Desktop {
         }
         match self.view {
             View::Session => self.studio.selected_clip_slot(&ws.session).is_some(),
-            View::Modular => false,
-            View::Arrangement => ws
-                .arrangement
-                .selection
+            View::Arrangement | View::Modular => self
+                .docked_clip()
                 .and_then(|selection| {
                     let track = ws.song.track(selection.track)?;
                     crate::arrangement::clip_id(&ws.session, track, selection.clip?)
@@ -357,9 +369,10 @@ impl Desktop {
                 self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
             let maximized = self.clip_maximized;
             let mixer_requested = self.show_mixer && !self.detached && !maximized;
-            dock::fit_main_window(ctx, mixer_requested, detail_docked);
+            let detail = detail_docked.then(|| self.detail_least_height());
+            dock::fit_main_window(ctx, mixer_requested, detail);
             let mixer_docked = mixer_requested
-                && Self::mixer_fits(ctx, detail_docked, ctx.available_rect().height());
+                && Self::mixer_fits(ctx, detail, ctx.available_rect().height());
             if maximized {
                 // The filled editor keeps the Assistant beside it, so it claims its side first.
                 self.right_dock(ctx, actions);
@@ -423,7 +436,7 @@ impl Desktop {
                 mixer_visible |= self.mixer_window(ctx, actions);
             }
         } else {
-            dock::fit_main_window(ctx, false, false);
+            dock::fit_main_window(ctx, false, None);
             self.device_editor.close_window();
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
@@ -899,7 +912,7 @@ impl Desktop {
             || self.settings.is_open()
             || self.modal.is_some()
             || self.pending_project_save.is_some();
-        let detail_docked = self.detail_docked();
+        let detail = self.detail_docked().then(|| self.detail_least_height());
         let available = ctx.available_rect();
         let frame = panel(worn_surface(BASE, self.settings.preview().classic), 15, 0);
         let now = ctx.input(|input| input.time);
@@ -920,7 +933,7 @@ impl Desktop {
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
         transport.mixer_fits =
-            Self::mixer_fits(ctx, detail_docked, available.height() - fit.height());
+            Self::mixer_fits(ctx, detail, available.height() - fit.height());
         egui::TopBottomPanel::top("transport")
             .exact_height(fit.height())
             .frame(frame)
@@ -1301,6 +1314,11 @@ impl Desktop {
                     } else if let Some(track) = input.select_track {
                         actions.push(Action::SelectTrack(track));
                     }
+                    if input.open_devices {
+                        actions.push(Action::ShowSelectionDetail(
+                            crate::arrangement::SelectionDetail::Open,
+                        ));
+                    }
                     if !input.commands.is_empty() {
                         actions.push(Action::PanelCommands(
                             workspace.session.stamp(),
@@ -1594,7 +1612,7 @@ impl Desktop {
         let width = edge.size(
             ctx,
             &mut self.settings.current.dock_sizes.browser,
-            (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
+            (area.width() - inspector_width - 360.0).max(area.width().min(dock::LEAST_BROWSER)),
         );
         let browser_panel = match side {
             dock::BrowserSide::Left => egui::SidePanel::left("sample-browser"),
@@ -1677,6 +1695,7 @@ impl Desktop {
     }
 
     fn read_clip_presses(&mut self, ctx: &Context) {
+        let shown = self.docked_clip();
         let workspace = self
             .workspace
             .as_mut()
@@ -1686,9 +1705,7 @@ impl Desktop {
                 .selected_clip_slot(&workspace.session)
                 .map(|(track, _)| track)
         } else {
-            workspace
-                .arrangement
-                .selection
+            shown
                 .filter(|selection| selection.clip.is_some())
                 .map(|selection| selection.track)
         };
@@ -1702,7 +1719,48 @@ impl Desktop {
         }
     }
 
+    /// Whether the Clip and Pattern tabs have a clip to open: the selected one, or the take
+    /// that is being recorded.
+    fn clip_tab_available(&self) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let selection = workspace.arrangement.selection;
+        let clip = if self.view == View::Session {
+            self.studio.selected_clip_slot(&workspace.session).is_some()
+        } else {
+            selection.is_some_and(|selection| selection.clip.is_some())
+        };
+        clip || self.live_midi_target(workspace).is_some()
+    }
+
+    fn live_midi_target<'a>(&'a self, workspace: &Workspace) -> Option<&'a MidiTake> {
+        MidiTake::editor_target(
+            &self.live_midi_takes,
+            (self.view == View::Session)
+                .then(|| self.studio.session_selection(&workspace.session))
+                .flatten(),
+            (self.view == View::Arrangement)
+                .then_some(workspace.arrangement.selection)
+                .flatten(),
+        )
+    }
+
+    /// The arrangement clip in the docked editor.
+    pub(crate) fn docked_clip(&self) -> Option<crate::arrangement::Selection> {
+        let workspace = self.workspace.as_ref()?;
+        workspace.editor.docked_selection(
+            &workspace.session,
+            &workspace.song,
+            &workspace.arrangement,
+            self.settings.current.clip_panel.track_mode,
+        )
+    }
+
     fn close_detail_dock(&mut self, ctx: &Context) {
+        if self.detail_docked() {
+            self.detail_reopens_clip = !self.devices_detail_visible;
+        }
         if !self.devices_detail_visible
             && let Some(workspace) = &mut self.workspace
         {
@@ -1714,6 +1772,63 @@ impl Desktop {
         self.clip_maximized = false;
         self.focus_clip_toggle = false;
         ctx.request_repaint();
+    }
+
+    fn detail(&self, workspace: &Workspace) -> Detail {
+        use detail::Tab;
+        let session_view = self.view == View::Session;
+        let session_slot = session_view
+            .then(|| self.studio.selected_clip_slot(&workspace.session))
+            .flatten();
+        let shown = (!session_view).then(|| self.docked_clip()).flatten();
+        let clip = shown.and_then(|selection| {
+            workspace
+                .song
+                .track(selection.track)?
+                .clips
+                .get(selection.clip?)
+        });
+        let held = clip.is_some()
+            && workspace
+                .arrangement
+                .selection
+                .is_none_or(|selection| selection.clip.is_none());
+        let live_midi = self.live_midi_target(workspace).is_some();
+        let midi = live_midi
+            || clip.is_some_and(|clip| matches!(clip.content, ClipContent::Midi(_)))
+            || session_slot.is_some_and(|(track, scene)| {
+                crate::studio::slot_audio(&workspace.session, track, scene).is_none()
+            });
+        // Audio, an empty editor and the first clip of another track open on the Clip tab.
+        let pattern = !live_midi
+            && midi
+            && workspace.editor.pattern_is_active()
+            && (!held
+                || workspace
+                    .editor
+                    .shows(&workspace.session, &workspace.song, shown));
+        Detail {
+            tab: if self.devices_detail_visible {
+                Tab::Devices
+            } else if pattern {
+                Tab::Pattern
+            } else {
+                Tab::Clip
+            },
+            midi,
+            live_midi,
+            held,
+            shown,
+            session_slot,
+        }
+    }
+
+    /// The least height of the docked panel.
+    fn detail_least_height(&self) -> f32 {
+        self.workspace.as_ref().map_or(0., |workspace| {
+            let detail = self.detail(workspace);
+            detail.tab.least_height(detail.midi)
+        })
     }
 
     fn detail_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>, mixer_docked: bool) {
@@ -1729,49 +1844,22 @@ impl Desktop {
         let show_toggle = self.can_maximize_clip();
         let maximized = self.clip_maximized;
         let blocked = self.device_editing_blocked();
+        let window_blocked = self.device_window_blocked();
         let toggle_shortcut = self.settings.current.label(ctx, Shortcut::MaximizeClip);
         let workspace = self
             .workspace
             .as_ref()
             .expect("a dock requires a workspace");
         let session_view = self.view == View::Session;
-        let session_slot = session_view
-            .then(|| self.studio.selected_clip_slot(&workspace.session))
-            .flatten();
-        let clip = (!session_view)
-            .then_some(workspace.arrangement.selection)
-            .flatten()
-            .and_then(|selection| {
-                workspace
-                    .song
-                    .track(selection.track)?
-                    .clips
-                    .get(selection.clip?)
-            });
-        let recording = MidiTake::editor_target(
-            &self.live_midi_takes,
-            (self.view == View::Session)
-                .then(|| self.studio.session_selection(&workspace.session))
-                .flatten(),
-            (self.view == View::Arrangement)
-                .then_some(workspace.arrangement.selection)
-                .flatten(),
-        );
-        let live_midi = recording.is_some();
-        let midi = live_midi
-            || clip.is_some_and(|clip| matches!(clip.content, ClipContent::Midi(_)))
-            || session_slot.is_some_and(|(track, scene)| {
-                crate::studio::slot_audio(&workspace.session, track, scene).is_none()
-            });
-        let tab = if self.devices_detail_visible {
-            Tab::Devices
-        } else if !live_midi && midi && workspace.editor.pattern_is_active() {
-            Tab::Pattern
-        } else {
-            Tab::Clip
-        };
-        let clip_available = (clip.is_some() || session_slot.is_some() || live_midi)
-            && !workspace.editor.is_floating();
+        let Detail {
+            tab,
+            midi,
+            live_midi,
+            held,
+            shown,
+            session_slot,
+        } = self.detail(workspace);
+        let clip_available = self.clip_tab_available() && !workspace.editor.is_floating();
         let devices_track = workspace
             .arrangement
             .clip_sample_devices_track(ctx)
@@ -1794,7 +1882,7 @@ impl Desktop {
                 .device_editor
                 .has_docked_xl(&workspace.session, devices_track);
         let area = ctx.available_rect();
-        let edge = dock::Edge::Clip(tab);
+        let edge = dock::Edge::Clip(tab, midi);
         let mixer_space = if mixer_docked {
             dock::mixer_grip(ctx) as f32 + dock::mixer_heights(ctx).minimum
         } else {
@@ -1806,8 +1894,9 @@ impl Desktop {
         } else {
             dock::MAIN_HEIGHT
         };
+            .max((available - dock::LEAST_MAIN_HEIGHT).min(dock::SHORT_DETAIL))
         let cap = (available - main)
-            .max(available.min(Tab::MIN_HEIGHT))
+            .max(available.min(tab.least_height(midi)))
             .max(0.0);
         let height = if maximized {
             area.height().max(0.0)
@@ -1902,7 +1991,7 @@ impl Desktop {
                         close = button.clicked();
                         let label = tr("Open detail in its own window");
                         let pop = ui
-                            .add_enabled(!blocked && !live_midi, Button::new("⧉").small())
+                            .add_enabled(!window_blocked, Button::new("⧉").small())
                             .on_hover_text(label);
                         pop.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -2042,6 +2131,9 @@ impl Desktop {
                         return;
                     }
                 }
+                if tab == Tab::Clip && !live_midi && next == tab {
+                    workspace.editor.select_detail_tab(false);
+                }
                 workspace.editor.dock_tabs = true;
                 workspace.editor.set_envelope_shortcuts(
                     (!blocked
@@ -2061,11 +2153,13 @@ impl Desktop {
                 workspace.editor.clip_panel_side =
                     self.settings.preview().dock_placement.clip_panel;
                 workspace.editor.clip_panel = self.settings.current.clip_panel;
-                workspace.editor.set_arrangement_references(
-                    workspace
-                        .arrangement
-                        .additional_midi_selections(&workspace.session, &workspace.song),
-                );
+                if !held {
+                    workspace.editor.set_arrangement_references(
+                        workspace
+                            .arrangement
+                            .additional_midi_selections(&workspace.session, &workspace.song),
+                    );
+                }
                 let commands = if session_view
                     && !live_midi
                     && let Some((track, scene)) = session_slot
@@ -2091,7 +2185,7 @@ impl Desktop {
                         &workspace.session,
                         &workspace.song,
                         &workspace.assets,
-                        workspace.arrangement.selection,
+                        shown,
                         crate::editor::EditorTransport {
                             beat: self.playback.beat,
                             recording: MidiTake::editor_target(
@@ -2157,8 +2251,8 @@ impl Desktop {
             ViewportId::from_hash_of(CLIP_WINDOW_ID),
             ViewportBuilder::default()
                 .with_title("NDMS Clip Editor")
-                .with_inner_size([900.0, 620.0])
-                .with_min_inner_size([390.0, 330.0]),
+                .with_inner_size(detail::WINDOW)
+                .with_min_inner_size(detail::LEAST_WINDOW),
             self.settings.preview().ui_language(),
             |ctx, class| self.floating_clip_editor_contents(ctx, class, actions),
         );
@@ -2224,6 +2318,17 @@ impl Desktop {
                 .additional_midi_selections(&workspace.session, &workspace.song),
         );
         let selected_track = workspace.selected_track();
+        let master = workspace.arrangement.master_selected;
+        let chain_height = if self
+            .device_editor
+            .has_docked_xl(&workspace.session, selected_track)
+        {
+            let docked = self.settings.current.dock_sizes.devices_xl;
+            docked.unwrap_or(crate::devices_editor::DeviceEditor::XL_DOCK_HEIGHT)
+                - detail::DEVICES_HEADER
+        } else {
+            detail::CHAIN_HEIGHT
+        };
         let mut chain = None;
         let recording = MidiTake::editor_target(
             &self.live_midi_takes,
@@ -2268,11 +2373,21 @@ impl Desktop {
                 shown: &mut show_devices,
                 label: translation.text("Devices"),
                 can_toggle: can_toggle_devices,
+                height: chain_height,
             },
             |ui, clip_track, commands| {
                 let track = clip_track.or(selected_track);
                 chain = Some((ui.clip_rect(), track));
                 ui.add_enabled_ui(!device_blocked, |ui| {
+                    if master {
+                        self.device_editor.show_master_chain(
+                            ui,
+                            &workspace.session,
+                            language,
+                            commands,
+                        );
+                        return;
+                    }
                     self.device_editor.show_clip_chain(
                         ui,
                         &workspace.session,
@@ -2283,7 +2398,8 @@ impl Desktop {
                 });
             },
         );
-        let active = workspace.editor.is_floating() && floating;
+        let docked = !workspace.editor.is_floating();
+        let active = !docked && floating;
         if active {
             detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
         }
@@ -2322,6 +2438,22 @@ impl Desktop {
             }
             self.show_palette_with_ime(ctx, actions, ime);
             self.show_palette_undo(ctx, actions);
+        }
+        if docked {
+            self.dock_detail();
+        }
+    }
+
+    /// The panel comes back from its window on the Devices tab
+    /// (MainWindow.DetailWindow.cs 91-103).
+    fn dock_detail(&mut self) {
+        let selected = self.workspace.as_ref().is_some_and(|workspace| {
+            workspace.arrangement.master_selected || workspace.selected_track().is_some()
+        });
+        self.editor_visible = false;
+        self.devices_detail_visible = false;
+        if selected {
+            self.show_devices_detail();
         }
     }
 

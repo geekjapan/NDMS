@@ -671,6 +671,8 @@ struct Desktop {
     downloads_visible: bool,
     editor_visible: bool,
     devices_detail_visible: bool,
+    /// The closed bottom panel comes back on the Clip or Pattern tab.
+    detail_reopens_clip: bool,
     clip_maximized: bool,
     focus_clip_toggle: bool,
     view: View,
@@ -909,6 +911,7 @@ impl Desktop {
             analysis_visible: false,
             editor_visible: false,
             devices_detail_visible: false,
+            detail_reopens_clip: false,
             clip_maximized: false,
             focus_clip_toggle: false,
             view: View::Arrangement,
@@ -1049,6 +1052,7 @@ impl Desktop {
         self.assistant.project_opened(&document);
         self.editor_visible = false;
         self.devices_detail_visible = false;
+        self.detail_reopens_clip = false;
         self.clip_maximized = false;
         self.focus_clip_toggle = false;
         self.view = View::Arrangement;
@@ -2977,14 +2981,28 @@ impl Desktop {
     }
 
     fn show_selection_detail(&mut self, detail: arrangement::SelectionDetail, ctx: &Context) {
-        let explicit = !matches!(detail, arrangement::SelectionDetail::Follow);
-        if !explicit && !self.settings.current.open_detail_on_select {
-            return;
-        }
         let Some(workspace) = &mut self.workspace else {
             return;
         };
-        let Some(selection) = workspace.arrangement.selection else {
+        let selection = workspace.arrangement.selection;
+        if selection.is_none() && !workspace.arrangement.master_selected {
+            return;
+        }
+        if matches!(detail, arrangement::SelectionDetail::Follow) {
+            // An open editor follows by itself. Every other panel shows the devices, and a
+            // closed one opens only with the setting (DetailDecision.cs 20-23).
+            if !self.editor_visible && !workspace.editor.is_floating() {
+                self.detail_reopens_clip = false;
+                if self.devices_detail_visible || self.settings.current.open_detail_on_select {
+                    self.show_devices_detail();
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
+        let Some(selection) = selection else {
+            self.show_devices_detail();
+            ctx.request_repaint();
             return;
         };
         if self.view == View::Arrangement
@@ -2998,30 +3016,28 @@ impl Desktop {
             self.editor_visible = true;
             self.devices_detail_visible = false;
         } else if selection.clip.is_some() {
-            if explicit {
-                workspace.editor.select_detail_tab(false);
-                let together = matches!(detail, arrangement::SelectionDetail::OpenSelectedMidi);
-                if together {
-                    self.settings.current.clip_panel.track_mode = false;
-                }
-                if !self.settings.current.clip_panel.track_mode {
-                    let additional = workspace
-                        .arrangement
-                        .additional_midi_selections(&workspace.session, &workspace.song);
-                    if let Some(id) = editor::Editor::palette_target(
-                        &workspace.session,
-                        &workspace.song,
-                        Some(selection),
-                    ) {
-                        workspace
-                            .editor
-                            .open_arrangement_clips((id, selection), additional);
-                    }
+            workspace.editor.select_detail_tab(false);
+            let together = matches!(detail, arrangement::SelectionDetail::OpenSelectedMidi);
+            if together {
+                self.settings.current.clip_panel.track_mode = false;
+            }
+            if !self.settings.current.clip_panel.track_mode {
+                let additional = workspace
+                    .arrangement
+                    .additional_midi_selections(&workspace.session, &workspace.song);
+                if let Some(id) = editor::Editor::palette_target(
+                    &workspace.session,
+                    &workspace.song,
+                    Some(selection),
+                ) {
+                    workspace
+                        .editor
+                        .open_arrangement_clips((id, selection), additional);
                 }
             }
             self.editor_visible = true;
             self.devices_detail_visible = false;
-        } else if explicit || !self.editor_visible && !workspace.editor.is_floating() {
+        } else {
             self.show_devices_detail();
         }
         ctx.request_repaint();
@@ -4611,12 +4627,21 @@ impl Desktop {
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.track_index(track).is_some()
                 {
+                    // A filled slot on the track that is already selected brings back its own
+                    // editor (DetailDecision.cs 34-50).
+                    let slot = self.view == View::Session
+                        && workspace.selected_track() == Some(track)
+                        && self
+                            .studio
+                            .selected_clip_slot(&workspace.session)
+                            .is_some_and(|(selected, _)| selected == track);
                     workspace.arrangement.select(track);
                     if self.view == View::Session && self.studio.follow_track(Some(track)) {
                         workspace.editor.cancel_gestures();
                         ctx.request_repaint();
                     }
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
+                    self.detail_reopens_clip |= slot;
                 }
             }
             Action::EditCustomScript(stamp, device) => {
@@ -4680,8 +4705,8 @@ impl Desktop {
                     workspace.arrangement.select_master();
                     if self.view == View::Session && self.studio.follow_track(None) {
                         workspace.editor.cancel_gestures();
-                        ctx.request_repaint();
                     }
+                    self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                     ctx.request_repaint();
                 }
             }

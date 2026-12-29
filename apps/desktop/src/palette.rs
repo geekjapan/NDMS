@@ -1107,7 +1107,7 @@ impl Desktop {
             let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
             return Some(RollClip::Session(track, scene));
         }
-        workspace.arrangement.selection.map(RollClip::Arrangement)
+        self.docked_clip().map(RollClip::Arrangement)
     }
 
     /// That clip, if it holds notes.

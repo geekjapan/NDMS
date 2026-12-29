@@ -417,3 +417,76 @@ fn master_header_selects_the_real_mixer_bus_without_editing_or_launching() {
     assert!(grid.app.show_mixer);
     assert_eq!(grid.session().stamp(), stamp);
 }
+
+impl Grid {
+    fn press_heading(&mut self, label: &str, line: f32) {
+        let tree = self.frame(vec![], Modifiers::NONE);
+        let bounds = control(&tree, label).1.bounds().unwrap();
+        let pos = egui::pos2(bounds.x0 as f32 + 8., bounds.y0 as f32 + line);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(
+            vec![Event::PointerMoved(pos), button(true)],
+            Modifiers::NONE,
+        );
+        self.frame(vec![button(false)], Modifiers::NONE);
+    }
+}
+
+/// SessionView.Grid.cs 328-342: the name of a track or group renames it, every other part of
+/// a heading and the whole heading of a Return or Master opens its devices.
+#[test]
+fn f1992_session_headings_open_the_devices_by_double_click() {
+    const NAME: f32 = 7.;
+    const KIND: f32 = 21.;
+    for (label, line) in [
+        ("Keys", KIND),
+        ("Family", KIND),
+        ("Echo", NAME),
+        ("Echo", KIND),
+        ("Master", NAME),
+        ("Master", KIND),
+    ] {
+        let mut grid = Grid::with_document(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "sceneCount":2,
+                    "session":{"scenes":[]},
+                    "tracks":[
+                        {"type":1, "name":"Keys"},
+                        {"type":3, "name":"Family"},
+                        {"type":2, "name":"Echo"}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let stamp = grid.session().stamp();
+        grid.press_heading(label, line);
+        assert!(
+            !grid.app.devices_detail_visible,
+            "{label}: one click selects"
+        );
+        grid.press_heading(label, line);
+        assert!(grid.app.devices_detail_visible, "{label} at {line}");
+        assert!(!grid.app.show_mixer, "{label} at {line}");
+        let workspace = grid.app.workspace.as_ref().unwrap();
+        if label == "Master" {
+            assert!(workspace.arrangement.master_selected);
+        } else {
+            let track = ["Keys", "Family", "Echo"]
+                .iter()
+                .position(|name| *name == label)
+                .unwrap();
+            assert_eq!(
+                workspace.selected_track(),
+                workspace.session.track_id(track),
+                "{label}"
+            );
+        }
+        assert_eq!(grid.session().stamp(), stamp);
+    }
+}

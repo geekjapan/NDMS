@@ -12,6 +12,7 @@ use super::*;
 mod clip_scope;
 mod controller_focus;
 mod controller_pages;
+mod detail_window;
 mod device_chain;
 mod grid;
 mod modular;
@@ -1089,6 +1090,8 @@ fn f0661_layout_moves_the_panel_live_in_the_detached_editor_and_persists_after_d
     ui.click(ROOT, "Apply");
     ui.control(clip_id(), "Dock clip editor", AccessAction::Click, None);
     ui.idle(ROOT);
+    // The panel docks on Devices (MainWindow.DetailWindow.cs 91-103).
+    ui.click(ROOT, "Clip");
     assert!(notes_x(&ui.root) > left_in_dock + 400.0);
 
     ui.click(ROOT, "Side panel");

@@ -267,7 +267,9 @@ impl Arrangement {
                         .horizontal(|ui| {
                             let master = ui.selectable_label(self.master_selected, "Master");
                             master.context_menu(|ui| self.track_height_presets(ui, None, language));
-                            let selected = master.clicked();
+                            let selected = master
+                                .clicked()
+                                .then(|| SelectionDetail::from_click(&master));
                             let (_, toggle) = ui.allocate_space(vec2(21., 20.));
                             self.lane_switch(ui, None, toggle, session, "Master");
                             if let Some(choice) = self.lanes.picker(ui, session, None, 80., target)
@@ -303,9 +305,9 @@ impl Arrangement {
                 },
             )
             .inner;
-        if selected {
+        if selected.is_some() {
             self.select_master();
-            output.selection_detail = Some(SelectionDetail::Follow);
+            output.selection_detail = selected;
         }
         if !self.master_lane_visible(session) && !mapping.active() {
             self.tempo_lane.drag = None;
