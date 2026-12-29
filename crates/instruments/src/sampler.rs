@@ -16,7 +16,9 @@ use crate::dsp::{
     expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot, wheel,
 };
 use crate::sampler_program::{LoopMode, Playback, Policy, Program};
-use crate::{InstrumentError, Parameter, Registration, normalized, optional, scope::SynthScope};
+use crate::{
+    InstrumentError, Parameter, Registration, VoiceEngine, normalized, optional, scope::SynthScope,
+};
 
 macro_rules! parameters {
     ($($field:ident: $default:expr, $units:literal;)*) => {
@@ -266,6 +268,7 @@ struct Voice {
     lfo_amp: f32,
     press_amp: f32,
     sustained: bool,
+    key_up: bool,
     trigger: bool,
     audition: bool,
     lfo_phase: f64,
@@ -322,6 +325,7 @@ pub struct Sampler {
     global: [f32; 3],
     mod_wheel: f32,
     pedal: bool,
+    drum_pad: bool,
 }
 
 struct Geometry {
@@ -580,6 +584,7 @@ impl Sampler {
             lfo_phase: 0.0,
             global: [0.0; 3],
             pedal: false,
+            drum_pad: false,
         })
     }
 }
@@ -752,7 +757,19 @@ impl Sampler {
         }
     }
 
+    pub(super) fn enable_pad(&mut self) {
+        self.drum_pad = true;
+    }
+
     fn note_off(&mut self, key: Key) {
+        if self.drum_pad && self.plays_one_shot() {
+            for voice in &mut self.voices {
+                if voice.key.pitch == key.pitch && voice.envelope.playing() {
+                    voice.key_up = true;
+                }
+            }
+            return;
+        }
         if self.voice_mode == 1 {
             let top = self.held.last() == Some(key);
             self.held.remove(key);
@@ -813,7 +830,7 @@ impl Params {
     }
 }
 
-impl crate::VoiceEngine for Sampler {
+impl VoiceEngine for Sampler {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(param) = PARAMETERS.get(index) else {
             return;
@@ -1121,6 +1138,7 @@ impl crate::VoiceEngine for Sampler {
         let env_active = self.params.envcutoff > 0.5;
         let pressure_cutoff = (f64::from(self.params.mpepressure) - 0.5) * 8.0;
         let slide_cutoff = (f64::from(self.params.mpeslide) - 0.5) * 8.0;
+        let one_shot = self.plays_one_shot();
         let looping_slice = self.program.sliced
             && self.program.policy == Policy::Gate
             && self.program.loop_mode != LoopMode::Off;
@@ -1128,6 +1146,9 @@ impl crate::VoiceEngine for Sampler {
         for (index, voice) in self.voices.iter_mut().enumerate() {
             if voice.envelope.stage == Stage::Off {
                 continue;
+            }
+            if voice.key_up && !one_shot && voice.envelope.playing() {
+                voice.release();
             }
             // Waveform clicks have no matching note-off to end a Gate loop.
             let looping_slice = looping_slice && !voice.audition;

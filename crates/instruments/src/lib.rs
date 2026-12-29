@@ -928,6 +928,17 @@ impl Instrument {
         self.device.as_ref()?.rhythm_effect_observer(voice, slot)
     }
 
+    /// Route pad key-ups to Sampler even while playback is in one-shot mode.
+    pub fn enable_sampler_pad(&mut self) {
+        if let Some(sampler) = self
+            .device
+            .as_deref_mut()
+            .and_then(VoiceEngine::sampler_mut)
+        {
+            sampler.enable_pad();
+        }
+    }
+
     /// Whether a drum pad can let this instrument finish after key-up.
     pub fn plays_one_shot(&self) -> bool {
         self.device

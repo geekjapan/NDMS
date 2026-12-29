@@ -579,3 +579,27 @@ fn keys_pedal_and_cc64_handoff_on_one_boundary_keeps_the_damper_open() {
         assert!(a == b);
     });
 }
+
+#[test]
+fn drum_sampler_remembers_a_held_back_key_up_until_loop_or_mono_takes_over() {
+    for (index, value) in [(7, 0.5), (17, 0.5)] {
+        let mut pad = sampler();
+        pad.enable_sampler_pad();
+        let mut normal = sampler();
+        let events = [note(0, 60, 127), note(256, 60, 0)];
+        let mut pcm = [[0.; 2]; 512];
+        no_allocations(|| {
+            pad.process(&mut pcm, &events);
+            assert_eq!(pad.active_voices(), Some(1));
+            normal.process(&mut pcm, &events);
+            assert_eq!(normal.active_voices(), Some(0));
+            pad.set_automated_parameter(index, value);
+            pad.process(&mut pcm, &[]);
+            assert_eq!(pad.active_voices(), Some(0));
+            pad.process(&mut pcm, &[note(0, 60, 127)]);
+            assert_eq!(pad.active_voices(), Some(1));
+            pad.process(&mut pcm, &[note(0, 60, 0)]);
+            assert_eq!(pad.active_voices(), Some(0));
+        });
+    }
+}
