@@ -633,22 +633,26 @@ impl Lane {
         let clock = &effects.clock;
         let beat = clock.tempo.frame_to_beat(start, clock.sample_rate);
         let context = clock.context(start, beat, (frames.len(), true), None, None);
+        let ramp = clock.host_span(effects.segment(id.node), start, frames.len());
         let latency = effects.latency(id);
         let State::Idle(mut job) =
             std::mem::replace(&mut self.states[offset], State::Pending { id, output })
         else {
             unreachable!("one job per slot")
         };
-        let Some(Insert::Leaf(effect)) = effects.tracks[track][slot].replace(Insert::OnWorker {
-            latency,
-            reset: false,
-        }) else {
+        let Some(Insert::Leaf(mut effect)) =
+            effects.tracks[track][slot].replace(Insert::OnWorker {
+                latency,
+                reset: false,
+            })
+        else {
             unreachable!()
         };
         let tail = &mut effects.tails[track][slot];
         if !matches!(tail, Tail::Untracked) && frames.iter().any(|f| *f != [0.0; 2]) {
             *tail = Tail::Fed;
         }
+        effect.set_ramp_frames(ramp);
         job.effect = Some(effect);
         job.frames = frames.len();
         job.audio[..frames.len()].copy_from_slice(frames);
@@ -749,26 +753,29 @@ mod tests {
         let mut taps = Vec::new();
         renderer.begin_device_output_callback(main.len());
         let began = renderer.begin_device_hybrid_callback();
-        renderer
-            .process_device_with_track_monitor(
-                &mut main,
-                Some(&mut cue),
-                |_, _, frames| taps.extend(frames.as_flattened().iter().map(|v| v.to_bits())),
-                |_| {},
-                Some(&mut |track, start, frames| {
-                    for (i, frame) in frames.iter_mut().enumerate() {
-                        let t = (start as usize + i) % 213;
-                        let signal = if track < 2 { level } else { 0.25 };
-                        *frame = if t < 129 {
-                            [signal, -signal * 0.5]
-                        } else {
-                            [0.0; 2]
-                        };
-                    }
-                    true
-                }),
-            )
-            .unwrap();
+        // The device converts its callback in shorter spans.
+        for (main, cue) in main.chunks_mut(128).zip(cue.chunks_mut(128)) {
+            renderer
+                .process_device_with_track_monitor(
+                    main,
+                    Some(cue),
+                    |_, _, frames| taps.extend(frames.as_flattened().iter().map(|v| v.to_bits())),
+                    |_| {},
+                    Some(&mut |track, start, frames| {
+                        for (i, frame) in frames.iter_mut().enumerate() {
+                            let t = (start as usize + i) % 213;
+                            let signal = if track < 2 { level } else { 0.25 };
+                            *frame = if t < 129 {
+                                [signal, -signal * 0.5]
+                            } else {
+                                [0.0; 2]
+                            };
+                        }
+                        true
+                    }),
+                )
+                .unwrap();
+        }
         if let Some(began) = began {
             renderer.finish_device_hybrid_callback(main.len(), began);
         }
@@ -806,6 +813,15 @@ mod tests {
         }
         assert_eq!(render(&mut parallel, 0.8), expected);
         for level in [0.0, 0.5, 0.1] {
+            // Makeup gain ramps once per callback, not once per span.
+            for renderer in [&mut serial, &mut parallel] {
+                for strip in &mut renderer.effects.tracks[..6] {
+                    let Some(Insert::Leaf(effect)) = &mut strip[0] else {
+                        unreachable!()
+                    };
+                    effect.set_parameter(4, 12.0 * level);
+                }
+            }
             assert_eq!(render(&mut parallel, level), render(&mut serial, level));
         }
         assert_eq!(observer.stats(true).anticipative_tracks, 0);

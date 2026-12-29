@@ -157,6 +157,7 @@ pub(super) struct Amp {
     power: [f64; 2],
     compensation: f32,
     output: Ramp,
+    ramp_frames: usize,
     mix: Ramp,
     quiet_frames: usize,
     feed_peak: f32,
@@ -184,6 +185,7 @@ impl Amp {
             power: [0.0; 2],
             compensation: 1.0,
             output: Default::default(),
+            ramp_frames: 0,
             mix: Default::default(),
             quiet_frames: 0,
             feed_peak: 0.0,
@@ -425,7 +427,12 @@ impl Processor for Amp {
         self.feed_peak = 0.0;
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         if silent && self.is_idle() {
             return;
@@ -443,9 +450,8 @@ impl Processor for Amp {
         let rms = (-1.0 / (0.3 * self.rate)).exp();
         let comp = (-1.0 / (0.05 * self.rate)).exp() as f32;
         self.os.set((p[13] * 3.0).round() as usize);
-        self.output
-            .begin(db_gain((p[6] - 5.0) / 5.0 * 12.0), frames.len());
-        self.mix.begin(p[7], frames.len());
+        self.output.begin(db_gain((p[6] - 5.0) / 5.0 * 12.0), ramp);
+        self.mix.begin(p[7], ramp);
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
         let mut input_peak = 0.0_f32;

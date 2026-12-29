@@ -429,7 +429,7 @@ impl DeviceEditor {
         ctx: &egui::Context,
         settings: &crate::settings::Preferences,
     ) {
-        use crate::settings::Shortcut::{GroupTracks, UngroupTracks};
+        use crate::settings::Shortcut::{GroupDevices, UngroupDevices};
         let Some(focus) = ctx.memory(|memory| memory.focused()) else {
             return;
         };
@@ -437,8 +437,8 @@ impl DeviceEditor {
             if !input.focused || input.events.contains(&egui::Event::WindowFocused(false)) {
                 return None;
             }
-            let ungroup = settings.consume(input, UngroupTracks);
-            (ungroup || settings.consume(input, GroupTracks)).then_some(ungroup)
+            let ungroup = settings.consume(input, UngroupDevices);
+            (ungroup || settings.consume(input, GroupDevices)).then_some(ungroup)
         });
         self.selection.group_shortcut =
             ungroup.map(|value| (ctx.cumulative_frame_nr(), focus, value));

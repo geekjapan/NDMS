@@ -244,6 +244,13 @@ impl ProjectSession {
         )
     }
 
+    /// Hold the tempo at the project BPM without editing its lane.
+    pub fn hold_tempo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(expected, std::iter::once(ManualTarget::Tempo), |_| {
+            Ok(expected)
+        })
+    }
+
     /// A manual control move takes over an existing curve until explicitly re-enabled.
     pub fn apply_manual(
         &mut self,
@@ -251,9 +258,9 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<Stamp, SessionError> {
         if self.preview_group.is_none()
-            && let Some(control) = crate::LiveMix::single(commands)
+            && let Some(controls) = crate::LiveMix::manual(commands)
         {
-            return self.apply_live_mix(expected, commands, control);
+            return self.apply_live_mix(expected, commands, &controls);
         }
         if let [Command::EditRhythm { track, edit }] = commands
             && let Some(device) = self.device_id(*track, DeviceKind::Instrument, 0)

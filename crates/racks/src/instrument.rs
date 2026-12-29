@@ -195,6 +195,7 @@ pub struct InstrumentRack {
     routed: Vec<MidiEvent>,
     played: Vec<MidiEvent>,
     part_frames: usize,
+    ramp_frames: usize,
     latent: usize,
     tail: u64,
     readback: Option<RackReadback>,
@@ -767,6 +768,7 @@ impl InstrumentRack {
             routed: Vec::with_capacity(routing_capacity),
             played: Vec::with_capacity(routing_capacity),
             part_frames: 0,
+            ramp_frames: 0,
             latent,
             readback: None,
             tail,
@@ -1063,6 +1065,12 @@ impl InstrumentRack {
         Some(&(if pre { &part.pre } else { &part.post })[..self.part_frames])
     }
 
+    /// Set where Nota would end the rack call that starts with the next `process`.
+    /// See [`ndms_effects::Processor::set_ramp_frames`].
+    pub fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     pub fn process(
         &mut self,
         output: &mut [Frame],
@@ -1149,8 +1157,10 @@ impl InstrumentRack {
         let mut remaining = events;
         let mut offset = 0;
         let frames = output.len();
+        let ramp = std::mem::take(&mut self.ramp_frames);
         for chunk in output.chunks_mut(cap) {
             let end = offset + chunk.len();
+            self.ramp_frames = ramp.saturating_sub(offset);
             self.timed_events.clear();
             let count = remaining.partition_point(|event| {
                 let frame = event.frame_offset as usize;
@@ -1210,6 +1220,7 @@ impl InstrumentRack {
         if output.is_empty() {
             return;
         }
+        let ramp_frames = std::mem::take(&mut self.ramp_frames);
         let spb = self.rate * 60.0 / context.bpm;
         let events = if let Some(drum) = &mut self.drum_time {
             drum.events(
@@ -1247,6 +1258,7 @@ impl InstrumentRack {
             context,
             timeline: timeline.expression,
             samples_per_beat: spb,
+            ramp_frames,
             readback: self.readback.as_ref(),
         };
         if let Some(pool) = pool.filter(|pool| {
@@ -1383,6 +1395,7 @@ struct BlockDsp<'audio, 'rack> {
     context: ProcessContext<'audio>,
     timeline: Option<&'rack MidiTimeline>,
     samples_per_beat: f64,
+    ramp_frames: usize,
     readback: Option<&'rack RackReadback>,
 }
 
@@ -1434,6 +1447,7 @@ impl Branch {
                 }
             }
             Some(Source::Drum(nested)) => {
+                nested.set_ramp_frames(dsp.ramp_frames);
                 nested.process_with_routes(
                     scratch,
                     (
@@ -1465,6 +1479,7 @@ impl Branch {
             return;
         }
         for (slot, effect) in self.effects.iter_mut().enumerate() {
+            effect.set_ramp_frames(dsp.ramp_frames);
             effect.process(
                 scratch,
                 ProcessContext {
