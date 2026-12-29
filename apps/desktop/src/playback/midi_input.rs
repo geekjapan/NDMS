@@ -597,10 +597,33 @@ mod tests {
         });
         assert!(frame(&mut app).contains("Keyboard 1 · Connected"));
 
+        app.playback.play_recording_test_clock();
+        app.playback.stop();
+        app.poll_performance_midi(&ctx, |_| panic!("transport stop keeps subscriptions"));
+        assert!(frame(&mut app).contains("Keyboard 1 · Connected"));
+
         keyboard.queue_poll_for_test(MidiInputPoll::Disconnected);
         app.poll_performance_midi(&ctx, |_| panic!("an existing connection should be polled"));
         let labels = frame(&mut app);
         assert!(labels.contains("Keyboard 1 · Waiting for connection"));
+
+        app.playback.release_output();
+        app.poll_performance_midi(&ctx, |_| panic!("output is stopped"));
+        assert!(frame(&mut app).contains("Keyboard 17 · Waiting for connection"));
+
+        app.settings.current.set_performance_midi_input(2, false);
+        app.playback
+            .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+        app.playback.snapshot = app.playback.output.as_ref().map(|output| output.snapshot());
+        opened.clear();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(Subscription::synthetic_for_test())
+        });
+        assert_eq!(opened, (1..=17).filter(|&id| id != 2).collect::<Vec<_>>());
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 1 · Connected"));
+        assert!(labels.contains("Keyboard 17 · Connected"));
     }
 
     #[test]
