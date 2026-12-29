@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Context, Ui};
 use ndms_analysis::{
-    AssetStatus, ONNX_ENABLED,
+    AssetStatus, Model, ONNX_ENABLED,
     lilt::{DECODER_NAMES, DecoderPair, MAX_DECODER_BYTES},
     runtime_pin,
 };
@@ -133,14 +133,21 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn show_transcription_setup(&mut self) {
+        self.show_model_setup(Model::BasicPitch);
+    }
+
+    /// Opens the models and asks for the download of one that is missing. Says whether it asks.
+    pub(in crate::analysis) fn show_model_setup(&mut self, model: Model) -> bool {
+        let package = super::package(model);
         self.show_model_manager();
-        if self.installation_available()
+        let asks = self.installation_available()
             && self.worker.is_none()
             && self.dialog.is_none()
-            && !self.models.installed.status.contains_key(&Package::Pitch)
-        {
-            self.models.pending = Some(Change::Download(Package::Pitch));
+            && !self.models.installed.status.contains_key(&package);
+        if asks {
+            self.models.pending = Some(Change::Download(package));
         }
+        asks
     }
 
     pub(in crate::analysis) fn show_models(

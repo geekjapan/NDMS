@@ -11,7 +11,7 @@ mod view;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::Context;
-use ndms_analysis::{AssetStatus, lilt::DecoderPair};
+use ndms_analysis::{AssetStatus, Model, lilt::DecoderPair};
 
 use super::{AnalysisPanel, Assets, Completed, Selection, Task};
 pub(super) use store::Inventory;
@@ -53,7 +53,19 @@ impl Change {
     }
 }
 
+fn package(model: Model) -> Package {
+    match model {
+        Model::BasicPitch => Package::Pitch,
+        Model::HtDemucs => Package::Stems,
+    }
+}
+
 impl Manager {
+    /// Whether the download of a model waits for the answer of the user.
+    pub(super) fn asks_for(&self, model: Model) -> bool {
+        self.visible && self.pending == Some(Change::Download(package(model)))
+    }
+
     pub(super) fn close(&mut self) {
         self.visible = false;
         self.pending = None;
