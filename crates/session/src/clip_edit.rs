@@ -21,6 +21,23 @@ use crate::{
 };
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
+    let source = match command {
+        Command::SetAudioClipTrim { clip, .. }
+        | Command::SetAudioClipWarp { clip, .. }
+        | Command::SetAudioClipWarpWindow { clip, .. } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            Some((pos, edit.clip(pos).clone()))
+        }
+        _ => None,
+    };
+    edit_clip(edit, command)?;
+    if let Some((pos, original)) = source {
+        end_moved_timing(&original, edit.clip_mut(pos)?);
+    }
+    Ok(())
+}
+
+fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
     match command {
         SetClipGain { clip, gain } => {
@@ -421,7 +438,6 @@ fn trim_audio(
 ) -> Result<(), SessionError> {
     let original = edit.clip(pos).clone();
     let clip = &original;
-    ensure_simple(clip, &["takeId"])?;
     // A kept clip is seen where its timing puts it, so refuse one that cannot be read.
     shape_beats(clip, length)?;
     let clock = edit.audio_clock()?;
@@ -552,7 +568,7 @@ fn set_loop(
     settings: Option<ClipLoop>,
 ) -> Result<(), SessionError> {
     if let Some(settings) = settings {
-        ensure_simple(clip, &["loopTiming", "retainedTiming", "takeId"])?;
+        ensure_simple(clip, &["loopTiming"])?;
         validate_span(settings.begin, settings.end - settings.begin)?;
         validate_number(
             settings.offset,
@@ -654,7 +670,6 @@ fn ensure_source_geometry_editable(clip: &Value, preserves_adsr: bool) -> Result
             "loop",
             "loopTiming",
             "retainedTiming",
-            "takeId",
             "volumeEnvelope",
             "panEnvelope",
         ],
@@ -1036,13 +1051,7 @@ fn set_adsr(clip: &mut Value, adsr: ClipAdsr) -> Result<(), SessionError> {
     Ok(())
 }
 
-const WARP_TIMING_FIELDS: &[&str] = &[
-    "loop",
-    "loopTiming",
-    "retainedTiming",
-    "takeId",
-    "warpSourceWindow",
-];
+const WARP_TIMING_FIELDS: &[&str] = &["loop", "loopTiming", "warpSourceWindow"];
 
 pub fn audio_warp_editable(clip: &Value) -> bool {
     WARP_TIMING_FIELDS
@@ -1067,7 +1076,6 @@ impl ClipLoop {
 }
 
 fn ensure_material_editable(clip: &Value) -> Result<(), SessionError> {
-    ensure_simple(clip, &["retainedTiming", "takeId"])?;
     if clip["loop"].is_null() {
         return ensure_simple(clip, &["loopTiming"]);
     }
@@ -1271,7 +1279,7 @@ pub(crate) fn select_take(
     if active.next().is_some() || clip["joinedEdges"].as_u64().unwrap_or(0) != 0 {
         return Err(SessionError::InvalidEdit("take has a comp already"));
     }
-    ensure_simple(clip, &["retainedTiming", "loop", "loopTiming"])?;
+    ensure_simple(clip, &["loop", "loopTiming"])?;
     let start = take_start(edit, take)?;
     let take = take.clone();
     let clip = object(
@@ -1283,6 +1291,8 @@ pub(crate) fn select_take(
         })?,
         "audio clip",
     )?;
+    // The take plays where it was recorded, on the project's clock.
+    clip.remove("retainedTiming");
     clip.insert("startBeat".into(), start);
     for (clip_key, take_key) in [
         ("takeId", "id"),

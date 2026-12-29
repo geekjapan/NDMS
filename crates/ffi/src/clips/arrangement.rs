@@ -552,7 +552,8 @@ fn move_placement(
         }
     })?;
     e.clip_clipboard.last_move_kept_device_automation = kept;
-    Ok(())
+    super::takes::leave_joins(e, a.track)?;
+    super::takes::leave_joins(e, dest)
 }
 
 pub(super) fn device_layout_matches(a: &Value, b: &Value) -> bool {

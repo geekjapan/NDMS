@@ -3768,7 +3768,7 @@ fn audio_trim(
 ) {
     if !source_editable(target.data) {
         ui.label(secondary(
-            "This clip has retained timing or a take reference.",
+            "This clip plays a part of an older warp or loop.",
         ));
     } else {
         ui.horizontal_wrapped(|ui| {

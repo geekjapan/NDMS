@@ -175,6 +175,18 @@ impl<'a> Candidate<'a> {
             ));
         }
         self.grouping_budget.get_or_insert_with(Default::default);
+        let moves_edges = commands.iter().any(|command| {
+            use Command::*;
+            matches!(
+                command,
+                MoveClip { .. }
+                    | MoveClipBlock { .. }
+                    | SetArrangementClipPlacement { .. }
+                    | SetAudioClipTrim { .. }
+                    | SetAudioClipWarp { .. }
+                    | SetAudioClipWarpWindow { .. }
+            )
+        });
         while let Some((command, remaining)) = commands.split_first() {
             if command.is_note_move() && remaining.first().is_some_and(Command::is_note_move) {
                 let count = commands
@@ -187,6 +199,9 @@ impl<'a> Candidate<'a> {
                 self.apply(command)?;
                 commands = remaining;
             }
+        }
+        if moves_edges {
+            takes::leave_joins(self);
         }
         Ok(())
     }

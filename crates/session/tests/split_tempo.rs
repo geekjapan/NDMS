@@ -6,7 +6,9 @@ use std::path::Path;
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, ProjectSession, SessionMedia};
+use ndms_session::{
+    ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, ProjectSession, SessionMedia, WarpMarker,
+};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -616,6 +618,79 @@ fn consolidating_part_of_a_kept_clip_keeps_the_timing_of_the_rest() {
         }
         assert_reproducible(&mut session, root.path(), &before, &sound);
     }
+}
+
+#[test]
+fn only_an_edit_of_what_a_kept_clip_plays_ends_its_timing() {
+    // retainedGeometryChanged (Track.h:142) names the region and the warp, not its mode or a loop.
+    let clip = with(warped(), retained(0.25, [1. / 6., 3.376_031_700_982_149_4]));
+    let edit = |command: &dyn Fn(ndms_session::ClipId, &Value) -> Command| {
+        let (root, mut session) = project(clip.clone(), &remapped());
+        let id = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let sound = render(session.document());
+        let command = command(id, &clips(&session)[0]);
+        session.apply(session.stamp(), &[command]).unwrap();
+        let kept = !clips(&session)[0]["retainedTiming"].is_null();
+        assert_reproducible(&mut session, root.path(), &before, &sound);
+        kept
+    };
+    assert!(edit(&|clip, _| Command::SetAudioClipWarpMode {
+        clip,
+        mode: ClipWarpMode::Tones,
+    }));
+    assert!(edit(&|clip, _| Command::SetClipLoop {
+        clip,
+        loop_region: Some(ClipLoop {
+            begin: 0.25,
+            end: 1.75,
+            offset: 0.5,
+            duration: Some(5.),
+        }),
+    }));
+    assert!(!edit(&|clip, _| Command::SetAudioClipWarp {
+        clip,
+        warp: None
+    }));
+    assert!(!edit(&|clip, saved| {
+        let mut markers: Vec<_> = saved["warpMarkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|marker| WarpMarker {
+                beat: marker["beat"].as_f64().unwrap(),
+                source_frame: marker["src"].as_f64().unwrap(),
+            })
+            .collect();
+        markers[1].source_frame += 100.;
+        Command::SetAudioClipWarp {
+            clip,
+            warp: Some(ClipWarp {
+                beats: saved["warpBeats"].as_f64().unwrap(),
+                markers,
+            }),
+        }
+    }));
+    let plain = with(
+        json!({"startBeat":0.25}),
+        retained(0.25, [1. / 6., 1. / 6. + 2.]),
+    );
+    let (root, mut session) = project(plain, &remapped());
+    let track = session.track_id(0).unwrap();
+    let command = Command::SetAudioClipTrim {
+        clip: session.clip_id(track, ClipKind::Audio, 0).unwrap(),
+        source_offset_frames: 1_000.,
+        length_frames: 40_000,
+    };
+    let (before, sound) = (
+        session.document().manifest().clone(),
+        render(session.document()),
+    );
+    session.apply(session.stamp(), &[command]).unwrap();
+    assert!(clips(&session)[0]["retainedTiming"].is_null());
+    assert_reproducible(&mut session, root.path(), &before, &sound);
 }
 
 #[test]

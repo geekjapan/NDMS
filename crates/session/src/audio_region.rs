@@ -8,15 +8,29 @@ use serde_json::Value;
 /// A tempo mapping leaves a clip on its own timing until the clip's geometry changes
 /// (retainedGeometryChanged, Track.h:142).
 pub fn end_moved_timing(original: &Value, edited: &mut Value) {
+    let number = |clip: &Value, key: &str| clip[key].as_f64().unwrap_or(0.);
+    let markers = |clip: &Value| -> Vec<_> {
+        let rows = clip["warpMarkers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        rows.iter()
+            .map(|marker| ["beat", "src"].map(|key| number(marker, key)))
+            .collect()
+    };
     let moved = [
         "startBeat",
         "sourceOffsetFrames",
         "lengthFrames",
+        "pitchSemitones",
+        "warpEnabled",
         "warpPlayStart",
         "warpPlayEnd",
+        "warpBeats",
     ]
     .iter()
-    .any(|&key| original[key].as_f64().unwrap_or(0.) != edited[key].as_f64().unwrap_or(0.));
+    .any(|key| number(original, key) != number(edited, key))
+        || original["sample"] != edited["sample"]
+        || markers(original) != markers(edited);
     if moved && let Some(fields) = edited.as_object_mut() {
         fields.remove("retainedTiming");
     }

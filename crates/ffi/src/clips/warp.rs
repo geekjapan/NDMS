@@ -29,13 +29,9 @@ impl ClipAddress {
         };
         engine.edit_manifest(|manifest| {
             let clip = self.content_mut(manifest)?;
-            let before = played_geometry(clip);
+            let before = clip.clone();
             edit(clip)?;
-            if played_geometry(clip) != before
-                && let Some(fields) = clip.as_object_mut()
-            {
-                fields.remove("retainedTiming");
-            }
+            ndms_session::end_moved_timing(&before, clip);
             if self.slot {
                 clip["startBeat"] = json!(0.0);
                 let width = field(clip, "warpBeats", 0.0);
@@ -54,29 +50,9 @@ impl ClipAddress {
                 }
             }
             Ok(())
-        })
+        })?;
+        super::takes::leave_joins(engine, self.track)
     }
-}
-
-/// What a clip plays and where. Kept timing ends as soon as an edit changes any of it
-/// (retainedGeometryChanged, Track.h:142).
-fn played_geometry(clip: &Value) -> (Value, [f64; 8], Vec<[f64; 2]>) {
-    let numbers = [
-        "startBeat",
-        "sourceOffsetFrames",
-        "lengthFrames",
-        "pitchSemitones",
-        "warpEnabled",
-        "warpPlayStart",
-        "warpPlayEnd",
-        "warpBeats",
-    ]
-    .map(|key| field(clip, key, 0.0));
-    let markers = items(&clip["warpMarkers"])
-        .iter()
-        .map(|marker| [field(marker, "src", 0.0), field(marker, "beat", 0.0)])
-        .collect();
-    (clip["sample"].clone(), numbers, markers)
 }
 
 /// The source region that the markers of an unwarped clip fit. The project never carries it.

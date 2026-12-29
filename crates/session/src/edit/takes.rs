@@ -200,6 +200,35 @@ fn joins(
     Ok(edges)
 }
 
+/// Edges that no longer meet lose the join they were saved with (settleTakeJoins,
+/// EngineTakes.cpp:137), so they fade even when a later edit brings them back together.
+pub(super) fn leave_joins(edit: &mut Candidate<'_>) {
+    let marked = |clip: &Value| clip["joinedEdges"].as_u64().unwrap_or(0) as u8 & 3;
+    for index in 0..edit.ids.0.len() {
+        let row = &edit.manifest["tracks"][index];
+        if items(&row[AUDIO.field()])
+            .iter()
+            .all(|clip| marked(clip) == 0)
+        {
+            continue;
+        }
+        // A clip whose file cannot be read plays nothing, so its marks stay as they were saved.
+        let Ok(joins) = edit
+            .audio_clock()
+            .and_then(|tempo| joins(&edit.document, &tempo, row))
+        else {
+            continue;
+        };
+        let clips = edit.manifest["tracks"][index][AUDIO.field()].as_array_mut();
+        for (clip, edges) in clips.into_iter().flatten().zip(joins) {
+            let kept = marked(clip) & edges.persistent;
+            if marked(clip) != kept {
+                set_edges(clip, kept);
+            }
+        }
+    }
+}
+
 fn set_edges(clip: &mut Value, mask: u8) {
     if mask != 0 || !clip["joinedEdges"].is_null() {
         clip["joinedEdges"] = json!(mask);

@@ -13,6 +13,8 @@ mod range_copy_tests;
 mod ranges;
 #[cfg(test)]
 mod record_over_tests;
+#[cfg(test)]
+mod take_edge_tests;
 mod takes;
 #[cfg(test)]
 pub(crate) mod tempo_table_tests;
