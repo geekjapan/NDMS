@@ -86,3 +86,56 @@ fn devices_that_cannot_sound_alone_do_not_offer_play() {
         assert!(!DevicePreview::supports(stage, code), "{stage:?} {code}");
     }
 }
+
+#[test]
+fn changing_selection_before_dispatch_cancels_the_queued_preview_even_with_the_same_name() {
+    use super::super::BrowserState;
+    let ctx = Context::default();
+    let mut browser = BrowserState::default();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let generation = session.stamp().generation;
+    browser.sync_preset_preview_generation(generation);
+    let mut select = |index: usize, manual: bool| {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut rows = rows::Rows::new(None);
+                for id in ["aurora/Warm Pad", "pentad/Warm Pad"] {
+                    let preset = factory_catalog().iter().find(|row| row.id == id).unwrap();
+                    rows.items
+                        .push((egui::Id::new(id), rows::Item::Factory(preset)));
+                }
+                let id = rows.items[index].0;
+                rows.selection = Some(id);
+                rows.manual = manual.then_some(id);
+                browser.select_preview_row(ui, rows, generation, false);
+            });
+        });
+    };
+    select(0, true);
+    select(1, false);
+    browser
+        .pump_with_audition(&ctx, &mut session, None, 0., |_, _| {
+            panic!("the previous row played after the selection moved");
+        })
+        .unwrap();
+    assert!(browser.audition.is_none());
+}
+
+#[test]
+fn pre_cancelled_plans_stop_before_resolving_sources() {
+    let cancelled = AtomicBool::new(true);
+    let missing = tempfile::tempdir().unwrap().path().join("missing.wav");
+    for preview in [
+        DevicePreview::builtin("Synth", DeviceKind::Instrument, 0).unwrap(),
+        DevicePreview::builtin("Scale", DeviceKind::Midi, 2).unwrap(),
+        DevicePreview::builtin("Utility", DeviceKind::Audio, 4).unwrap(),
+        DevicePreview::kit("Kit", "missing", true),
+    ] {
+        let plan = Plan::new(
+            preview,
+            Demo::Sample,
+            Some(SampleInput::new(missing.clone())),
+        );
+        assert!(matches!(plan.render(&cancelled), Err(error) if error == "Audition cancelled."));
+    }
+}
