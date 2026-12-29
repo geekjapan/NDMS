@@ -525,3 +525,33 @@ fn modular_view_can_detach_and_dock_without_leaving_the_selected_track() {
     graph.node("Wide");
     graph.node("Open Modular window");
 }
+
+#[test]
+fn midi_patch_repairs_a_missing_source_without_losing_the_other_cables() {
+    for replace in [false, true] {
+        let mut session = ProjectSession::new(project(json!([
+            {"type":1,"name":"Keys"},
+            {"type":1,"name":"Pads"},
+            {"type":1,"name":"Lead","instrument":{"kind":0,"name":"Voice"},"midiFromTracks":[99,1]}
+        ])));
+        let mut graph = Surface::new(&session);
+        graph.click(&session, "Voice · MIDI in");
+        graph.frame(&session, vec![]);
+        let edit = if replace {
+            graph.click(&session, "MIDI source · Missing MIDI source");
+            graph.frame(&session, vec![]);
+            graph.click(&session, "Keys")
+        } else {
+            graph.click(&session, "Disconnect Missing MIDI source")
+        };
+        session.apply(session.stamp(), &edit.commands).unwrap();
+        let routes =
+            |s: &ProjectSession| s.document().manifest()["tracks"][2]["midiFromTracks"].clone();
+        let expected = if replace { json!([0, 1]) } else { json!([1]) };
+        assert_eq!(routes(&session), expected);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(routes(&session), json!([99, 1]));
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(routes(&session), expected);
+    }
+}

@@ -22,7 +22,7 @@ pub(super) fn inspect(
     let Some(target) = strips.iter().find(|strip| strip.id == track) else {
         return;
     };
-    let Some(sources) = model::midi_sources(session, target) else {
+    let Some(sources) = model::midi_slots(session, target) else {
         ui.label(match language {
             Language::English => "Missing source. Review MIDI sources in the mixer.",
             Language::Japanese => "送信元がありません。ミキサーで MIDI 送信元を確認してください。",
@@ -35,15 +35,39 @@ pub(super) fn inspect(
             Language::Japanese => "別のトラックの MIDI 出力をここへドラッグします。",
         });
     }
-    for (slot, &source) in sources.iter().enumerate() {
-        let Some(from) = strips.iter().find(|strip| strip.id == source) else {
-            continue;
+    let missing = sources.iter().filter(|source| source.is_none()).count();
+    if missing > 1 {
+        let caption = match language {
+            Language::English => format!("Disconnect {missing} missing MIDI sources"),
+            Language::Japanese => format!("不明な MIDI 送信元 {missing} 件を切断"),
         };
-        ui.push_id(source, |ui| {
-            ui.strong(format!("{} → {}", from.name, target.name));
+        if ui.button(caption).clicked() {
+            input.commands.push(Command::SetTrackMidiSources {
+                track,
+                sources: sources.into_iter().flatten().collect(),
+            });
+            ui.close();
+        }
+        return;
+    }
+    for (slot, &source) in sources.iter().enumerate() {
+        // Resolve the broken slot first. All remaining IDs can then be saved intact.
+        if missing != 0 && source.is_some() {
+            continue;
+        }
+        let name = strips
+            .iter()
+            .find(|strip| Some(strip.id) == source)
+            .map(|strip| strip.name.as_str())
+            .unwrap_or(match language {
+                Language::English => "Missing MIDI source",
+                Language::Japanese => "不明な MIDI 送信元",
+            });
+        ui.push_id(slot, |ui| {
+            ui.strong(format!("{name} → {}", target.name));
             let caption = match language {
-                Language::English => format!("MIDI source · {}", from.name),
-                Language::Japanese => format!("MIDI 送信元 · {}", from.name),
+                Language::English => format!("MIDI source · {name}"),
+                Language::Japanese => format!("MIDI 送信元 · {name}"),
             };
             ui.collapsing(caption, |ui| {
                 egui::ScrollArea::vertical()
@@ -52,18 +76,18 @@ pub(super) fn inspect(
                         for choice in strips.iter().filter(|other| {
                             other.data["type"] == 1
                                 && other.id != track
-                                && (other.id == source || !sources.contains(&other.id))
+                                && (Some(other.id) == source || !sources.contains(&Some(other.id)))
                         }) {
                             if ui
-                                .selectable_label(choice.id == source, &choice.name)
+                                .selectable_label(Some(choice.id) == source, &choice.name)
                                 .clicked()
-                                && choice.id != source
+                                && Some(choice.id) != source
                             {
                                 let mut updated = sources.clone();
-                                updated[slot] = choice.id;
+                                updated[slot] = Some(choice.id);
                                 input.commands.push(Command::SetTrackMidiSources {
                                     track,
-                                    sources: updated,
+                                    sources: updated.into_iter().flatten().collect(),
                                 });
                                 ui.close();
                             }
@@ -71,15 +95,15 @@ pub(super) fn inspect(
                     });
             });
             let disconnect = match language {
-                Language::English => format!("Disconnect {}", from.name),
-                Language::Japanese => format!("{} を切断", from.name),
+                Language::English => format!("Disconnect {name}"),
+                Language::Japanese => format!("{name} を切断"),
             };
             if ui.button(disconnect).clicked() {
                 let mut updated = sources.clone();
                 updated.remove(slot);
                 input.commands.push(Command::SetTrackMidiSources {
                     track,
-                    sources: updated,
+                    sources: updated.into_iter().flatten().collect(),
                 });
                 ui.close();
             }

@@ -352,8 +352,8 @@ impl Graph {
             }
         }
         for (strip, to) in instruments {
-            if let Some(sources) = midi_sources(session, strip) {
-                for source in sources {
+            if let Some(sources) = midi_slots(session, strip) {
+                for source in sources.into_iter().flatten() {
                     if let Some(&node) = graph.midi_outputs.get(&source) {
                         graph.link((node, Midi), (to, Midi), true);
                     }
@@ -505,7 +505,9 @@ impl Graph {
                     return None;
                 }
                 let strip = strips.iter().find(|strip| strip.id == target)?;
-                let mut sources = midi_sources(session, strip)?;
+                let mut sources = midi_slots(session, strip)?
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()?;
                 if connect {
                     sources.push(track);
                 } else {
@@ -550,13 +552,23 @@ fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> +
     })
 }
 
-pub(super) fn midi_sources(session: &ProjectSession, strip: &Strip<'_>) -> Option<Vec<TrackId>> {
+// Keep each source slot, including missing tracks. Editing a different cable must
+// never silently drop a source we cannot encode as a TrackId.
+pub(super) fn midi_slots(
+    session: &ProjectSession,
+    strip: &Strip<'_>,
+) -> Option<Vec<Option<TrackId>>> {
     let node = strip.data;
+    let resolve = |index| {
+        let id = session.track_id(index)?;
+        (id != strip.id && session.document().manifest()["tracks"][index]["type"] == 1)
+            .then_some(id)
+    };
     if node["midiFromTracks"].is_null() {
         return Some(
             node["midiFrom"]
-                .as_i64()
-                .and_then(|index| track_for_index(session, index))
+                .as_u64()
+                .map(|index| resolve(index as usize))
                 .into_iter()
                 .collect(),
         );
@@ -564,6 +576,6 @@ pub(super) fn midi_sources(session: &ProjectSession, strip: &Strip<'_>) -> Optio
     node["midiFromTracks"]
         .as_array()?
         .iter()
-        .map(|source| track_for_index(session, source.as_i64()?))
+        .map(|source| Some(resolve(usize::try_from(source.as_u64()?).ok()?)))
         .collect()
 }
