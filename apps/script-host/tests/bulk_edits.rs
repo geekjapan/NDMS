@@ -385,3 +385,65 @@ fn argument_and_response_budgets_are_independent() {
     }
     assert!(!session.can_undo());
 }
+
+#[test]
+fn damaged_worker_replies_never_commit_a_prefix_of_the_batch() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Record a real sandboxed reply before simulating corruption on the pipe.
+    let dir = tempfile::tempdir().unwrap();
+    let writer = dir.path().join("reply");
+    let path = dir.path().join("response");
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_ndms-script-host"),
+        dir.path().join("worker"),
+    )
+    .unwrap();
+    fs::write(&writer, "#!/bin/sh\n./worker | /usr/bin/tee response\n").unwrap();
+    fs::set_permissions(&writer, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = ScriptHost::new(&writer).unwrap();
+    let (_, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let body = "nota.set_tempo({bpm:140}); nota.add_notes({...clip,notes:notes(1024)});";
+    let valid = stage(&host, &session, &cancel, "change", body).unwrap();
+    let reply = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &writer,
+        "#!/bin/sh\n/bin/cat >/dev/null\nexec /bin/cat response\n",
+    )
+    .unwrap();
+    for (case, damaged) in [
+        ("truncated", reply[..reply.len() / 2].to_string()),
+        ("trailing", format!("{reply}{reply}")),
+        ("access", reply.replace("\"change\"", "\"read\"")),
+        ("capacity", format!("{reply}{}", " ".repeat(512 * 1024))),
+        (
+            "duplicate",
+            reply.replacen("\"pitch\":60", "\"pitch\":64,\"pitch\":60", 1),
+        ),
+    ] {
+        fs::write(&path, damaged).unwrap();
+        let error = match stage(&host, &session, &cancel, "change", body) {
+            Ok(_) => panic!("accepted damaged reply: {case}"),
+            Err(error) => error,
+        };
+        match case {
+            "capacity" => assert!(matches!(error, ScriptError::Host(_))),
+            "access" | "duplicate" => assert!(matches!(error, ScriptError::Input(_))),
+            _ => assert!(matches!(error, ScriptError::Protocol(_))),
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+    host.commit(&mut session, valid, &cancel).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1024
+    );
+}
