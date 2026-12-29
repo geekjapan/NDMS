@@ -642,15 +642,50 @@ pub(crate) fn automation_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = (usize, String, f64, u16)> {
-    let twin = stage == DeviceKind::Instrument && super::instrument_control_kind(node) == Some(18);
+    let instrument = (stage == DeviceKind::Instrument)
+        .then(|| super::instrument_control_kind(node))
+        .flatten();
     automatable_controls(document, stage, node).map(move |p| {
-        let levels = if twin {
-            ndms_instruments::twin_authoring::twin_parameter_steps(p.index)
-        } else {
-            p.levels()
-        };
+        let levels = instrument
+            .and_then(|kind| instrument_levels(kind, p.index))
+            .unwrap_or_else(|| p.levels());
         (p.index, p.name.into_owned(), p.value, levels)
     })
+}
+
+/// How many levels a stepped control of a built-in instrument takes, 0 for a smooth one
+/// (Nota RhythmMachine.h:164, TwinParams.cpp:280-286).
+fn instrument_levels(kind: i32, index: usize) -> Option<u16> {
+    match kind {
+        12 => Some(match rhythm_control(index) {
+            Some("bank") => 4,
+            Some("bank_switch") => 2,
+            _ => 0,
+        }),
+        18 => Some(ndms_instruments::twin_authoring::twin_parameter_steps(
+            index,
+        )),
+        _ => None,
+    }
+}
+
+fn rhythm_control(index: usize) -> Option<&'static str> {
+    ndms_instruments::named_automation_parameter(12, index)
+}
+
+/// The name of a stepped control's level (Nota RhythmMachine.cpp:175-179,
+/// TwinParams.cpp:288-309).
+pub(crate) fn instrument_level_name(node: &Value, index: usize, level: u16) -> Option<String> {
+    match super::instrument_control_kind(node)? {
+        12 => match (rhythm_control(index)?, level) {
+            ("bank", 0..=3) => Some(char::from(b'A' + level as u8).to_string()),
+            ("bank_switch", 0) => Some("Step".into()),
+            ("bank_switch", 1) => Some("Pattern".into()),
+            _ => None,
+        },
+        18 => Some((level + 1).to_string()),
+        _ => None,
+    }
 }
 
 pub(super) fn automatable_controls(

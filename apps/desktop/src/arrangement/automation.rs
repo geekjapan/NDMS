@@ -343,7 +343,7 @@ impl Arrangement {
             }
         }
         let grid = self.edit_grid(song);
-        self.lanes.show(
+        let pressed = self.lanes.show(
             ui,
             session,
             Some(track),
@@ -353,6 +353,9 @@ impl Arrangement {
             self.playhead,
             &mut output.commands,
         );
+        if !self.was_playing && pressed.is_some() {
+            output.seek = pressed;
+        }
     }
 }
 
