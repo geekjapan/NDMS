@@ -57,6 +57,11 @@ impl Format {
     }
 }
 
+pub(crate) fn opens_disk_image(asset: &Asset) -> bool {
+    let inner = asset.inner.as_deref().and_then(Format::of);
+    [Format::outer(asset), inner].contains(&Some(Format::DiskImage))
+}
+
 pub(crate) fn unavailable_reason(asset: &Asset) -> Option<&'static str> {
     let mut formats = vec![Format::outer(asset)];
     if let Some(inner) = &asset.inner {

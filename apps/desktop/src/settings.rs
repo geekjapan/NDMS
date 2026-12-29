@@ -1434,6 +1434,20 @@ impl Language {
             "Audio analysis…" => "音声解析…",
             "Downloads…" => "ダウンロード…",
             "Downloads" => "ダウンロード",
+            "Open Downloads…" => "ダウンロードを開く…",
+            "Plug-ins, sample packs, themes and skills" => {
+                "プラグイン、サンプルパック、テーマ、スキル資料"
+            }
+            "Plug-ins you can install: {count}" => "導入できるプラグイン: {count} 件",
+            "Load the plug-in catalog in Downloads to count the plug-ins you can install." => {
+                "ダウンロードでプラグインのカタログを読み込むと、導入できる件数を表示します。"
+            }
+            "Apply or cancel these settings to use Downloads." => {
+                "ダウンロードを使うには、この設定を適用するかキャンセルしてください。"
+            }
+            "Installing accepts the disk image's license agreement and opens the image." => {
+                "導入すると、ディスクイメージの使用許諾に同意して展開します。"
+            }
             "Catalog" => "カタログ",
             "Installed" => "インストール済み",
             "Built-in skills" => "同梱スキル資料",
@@ -2871,6 +2885,7 @@ pub(crate) enum ConnectionPage {
     Gamepads,
     Remote,
     Mcp,
+    Downloads,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2909,6 +2924,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
         ],
     ),
     ("Plug-ins", &[Page::Plugins]),
+    ("Downloads", &[Page::Connection(ConnectionPage::Downloads)]),
     (
         "General",
         &[
@@ -2967,6 +2983,11 @@ impl Page {
             Self::Connection(ConnectionPage::Mcp) => {
                 ("AI control (MCP)", "Let an AI assistant work in NDMS", '⚡')
             }
+            Self::Connection(ConnectionPage::Downloads) => (
+                "Downloads",
+                "Plug-ins, sample packs, themes and skills",
+                '⬇',
+            ),
         }
     }
 
@@ -3220,6 +3241,7 @@ fn settings_page_button(
     label: &str,
     description: &str,
     icon: char,
+    badge: Option<&str>,
 ) -> egui::Response {
     use egui::AtomExt as _;
 
@@ -3233,7 +3255,11 @@ fn settings_page_button(
         ),
     )
     .wrap()
-    .min_size(egui::vec2(ui.available_width(), 24.0))
+    .min_size(egui::vec2(ui.available_width(), 24.0));
+    let button = match badge {
+        Some(badge) => button.right_text(egui::RichText::new(badge).small().weak()),
+        None => button,
+    }
     .atom_ui(ui);
     let response = &button.response;
     if let Some((_, rect)) = button.custom_rects().next() {
@@ -3285,6 +3311,8 @@ pub struct Settings {
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
+    /// Catalog plug-ins that this computer can install. The Downloads page shows it as a badge.
+    pub(crate) downloads_available: usize,
     midi_refreshed: Option<std::time::Instant>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
@@ -3760,6 +3788,24 @@ impl Settings {
         self.draft.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn change_draft_for_test(&mut self) {
+        let draft = self.draft.as_mut().unwrap();
+        draft.show_menu_bar = !draft.show_menu_bar;
+    }
+
+    /// Closes the window unless it holds changes that were not applied.
+    pub(crate) fn close_unchanged(&mut self, ctx: &Context) {
+        let saved = |preferences: &Preferences| serde_json::to_value(preferences).ok();
+        if self.draft.as_ref().is_some_and(|draft| {
+            saved(draft).is_some_and(|draft| Some(draft) == saved(&self.current))
+        }) {
+            self.draft = None;
+            self.appearance_editor.take_catalog();
+            self.render_appearance(ctx);
+        }
+    }
+
     pub(crate) fn showing_audio_tests(&self) -> bool {
         self.is_open()
             && matches!(
@@ -3993,9 +4039,27 @@ impl Settings {
                                     let selected = self.page == page;
                                     let label = tr(label);
                                     let description = tr(description);
+                                    let available = self.downloads_available;
+                                    let badge = (page == Page::Connection(ConnectionPage::Downloads)
+                                        && available > 0)
+                                        .then(|| available.to_string());
+                                    let counted = badge.as_ref().map(|count| {
+                                        let text = tr("Plug-ins you can install: {count}");
+                                        format!("{description}\n{}", text.replace("{count}", count))
+                                    });
+                                    let description = counted.as_deref().unwrap_or(description);
                                     let response = ui.add_enabled_ui(
                                         !self.shortcut_editor.editing(),
-                                        |ui| settings_page_button(ui, selected, label, description, icon),
+                                        |ui| {
+                                            settings_page_button(
+                                                ui,
+                                                selected,
+                                                label,
+                                                description,
+                                                icon,
+                                                badge.as_deref(),
+                                            )
+                                        },
                                     ).inner;
                                     if response.clicked() {
                                         self.page = page;
@@ -4321,8 +4385,11 @@ mod tests {
                     Some((pos.y0, node.label()?))
                 } else {
                     let value = node.value()?;
-                    matches!(value, "Devices" | "Remote control" | "Plug-ins" | "General")
-                        .then_some((pos.y0, value))
+                    matches!(
+                        value,
+                        "Devices" | "Remote control" | "Plug-ins" | "Downloads" | "General"
+                    )
+                    .then_some((pos.y0, value))
                 }
             })
             .collect::<Vec<_>>();
@@ -4344,6 +4411,9 @@ mod tests {
                 "AI control (MCP)",
                 "Plug-ins",
                 "Plug-ins",
+                // Nota.App/PreferencesWindow.cs:91-94 puts Downloads between these groups.
+                "Downloads",
+                "Downloads",
                 "General",
                 "Appearance",
                 "Layout",

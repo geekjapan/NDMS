@@ -75,6 +75,15 @@ impl Package {
         self.asset.as_ref().map(|asset| asset.sha256.as_str())
     }
 
+    /// Whether installing this plug-in opens a disk image and accepts its license agreement.
+    pub fn opens_disk_image(&self) -> bool {
+        self.key.kind == Kind::Plugin
+            && self
+                .asset
+                .as_ref()
+                .is_some_and(crate::payload::plugin::opens_disk_image)
+    }
+
     pub fn asset_location(&self) -> Option<&str> {
         self.asset.as_ref().map(|asset| asset.location.as_str())
     }
