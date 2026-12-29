@@ -313,12 +313,12 @@ impl Location {
     }
 
     pub fn label(&self) -> String {
-        let device = match self.kind {
-            Kind::Builtin(_) if self.child.is_some() => {
-                format!("Rack · {}", self.child.unwrap().label())
+        let device = match (self.kind, self.child) {
+            (Kind::Builtin(_), Some(path)) => format!("Rack · {}", path.label()),
+            (Kind::Builtin(kind), None) => {
+                name(self.stage, kind).unwrap_or_else(|| "Device".into())
             }
-            Kind::Builtin(kind) => name(self.stage, kind).unwrap_or_else(|| "Device".into()),
-            Kind::Hosted(plugin) => self
+            (Kind::Hosted(plugin), _) => self
                 .plugin_name
                 .clone()
                 .unwrap_or_else(|| plugin.to_string()),
@@ -326,7 +326,7 @@ impl Location {
         format!(
             "{} · {} {device} · {}",
             self.track.name,
-            self.slot + 1,
+            self.slot.saturating_add(1),
             self.parameter
         )
     }

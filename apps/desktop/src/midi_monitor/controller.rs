@@ -889,10 +889,13 @@ impl Controller {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let devices = session
-                .zip(selected)
-                .map(|(session, track)| device::choices(session, track))
-                .unwrap_or_default();
+            // A closed mixer picker should not decode the track's entire rack tree.
+            let devices = std::cell::LazyCell::new(|| {
+                session
+                    .zip(selected)
+                    .map(|(session, track)| device::choices(session, track))
+                    .unwrap_or_default()
+            });
             let label = match self.picker {
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
@@ -921,7 +924,7 @@ impl Controller {
                     if !devices.is_empty() {
                         ui.separator();
                     }
-                    for (target, label) in &devices {
+                    for (target, label) in devices.iter() {
                         ui.selectable_value(&mut self.picker, LearnPicker::Device(*target), label);
                     }
                 });

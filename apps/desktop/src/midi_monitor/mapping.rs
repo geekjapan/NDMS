@@ -309,7 +309,7 @@ enum Scope {
         id: Option<TrackId>,
     },
     Device {
-        location: device::Location,
+        location: Box<device::Location>,
         #[serde(skip)]
         target: Option<device::Target>,
         #[serde(skip)]
@@ -731,7 +731,7 @@ impl Preferences {
                             Some(location.parameter_name()),
                         ) {
                             *persistence = DevicePersistence::for_device(session, &current, target);
-                            *location = current;
+                            **location = current;
                         } else {
                             if saved.is_some() {
                                 location.invalidate(session);
@@ -846,7 +846,7 @@ impl Preferences {
                 (
                     Parameter::Device,
                     Scope::Device {
-                        location,
+                        location: Box::new(location),
                         target: Some(device),
                         persistence,
                         hosted_missing: false,

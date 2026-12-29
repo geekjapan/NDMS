@@ -22,8 +22,9 @@ pub(super) struct Path {
     layout: u64,
 }
 
-fn layout(chain: &Chain) -> u64 {
+fn layout(chain: &Chain, outer: Option<&Chain>) -> u64 {
     let identity = (
+        outer.map(|chain| layout(chain, None)),
         &chain.name,
         chain.trigger,
         chain.instrument.kind,
@@ -39,11 +40,11 @@ impl Path {
         let location = if self.trigger >= 0 {
             format!("Pad {}", self.trigger)
         } else {
-            format!("Chain {}", self.chain + 1)
+            format!("Chain {}", self.chain.saturating_add(1))
         };
-        let prefix = self
-            .outer
-            .map_or_else(String::new, |outer| format!("Chain {} · ", outer + 1));
+        let prefix = self.outer.map_or_else(String::new, |outer| {
+            format!("Chain {} · ", outer.saturating_add(1))
+        });
         let device = if self.stage == DeviceKind::Instrument {
             ndms_instruments::REGISTRATIONS
                 .iter()
@@ -52,7 +53,10 @@ impl Path {
         } else {
             name(self.stage, self.code).unwrap_or_else(|| "Effect".into())
         };
-        format!("{prefix}{location} · {} {device}", self.slot + 1)
+        format!(
+            "{prefix}{location} · {} {device}",
+            self.slot.saturating_add(1)
+        )
     }
 
     fn child(self, root: &RackState) -> Option<&Child> {
@@ -69,7 +73,7 @@ impl Path {
         };
         (chain.trigger == self.trigger
             && child.kind == self.code
-            && layout(chain) == self.layout
+            && layout(chain, self.outer.and_then(|index| root.chains.get(index))) == self.layout
             && child.plugin_id.is_empty()
             && child.payload.rack().is_none())
         .then_some(child)
@@ -159,7 +163,7 @@ pub(super) fn choices(
     });
     for (outer, rack) in std::iter::once((None, root)).chain(nested) {
         for (chain, row) in rack.chains.iter().enumerate() {
-            let layout = layout(row);
+            let layout = layout(row, outer.map(|index| &root.chains[index]));
             for (stage, children) in [
                 (DeviceKind::Midi, row.midi.as_slice()),
                 (
