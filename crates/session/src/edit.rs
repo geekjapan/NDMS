@@ -866,6 +866,7 @@ impl<'a> Candidate<'a> {
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
+            | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
             | SplitAudioClipInEditor { .. }
             | SplitAudioClipAtBeat { .. }

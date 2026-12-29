@@ -982,6 +982,11 @@ pub enum Command {
         source_offset_frames: f64,
         length_frames: u64,
     },
+    #[serde(skip)]
+    SplitMidiClipAtBeat {
+        clip: ClipId,
+        beat: f64,
+    },
     SplitAudioClip {
         clip: ClipId,
         split_frame: u64,

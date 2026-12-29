@@ -82,6 +82,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             set_source_region(clip, *source_offset_frames, *length_frames, geometry.frames)?;
         }
+        SplitMidiClipAtBeat { clip, beat } => split_midi(edit, *clip, *beat)?,
         SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame, None)?,
         SplitAudioClipInEditor {
             clip,
@@ -680,6 +681,35 @@ fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
     for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
         fields.remove(key);
     }
+    Ok(())
+}
+
+fn split_midi(edit: &mut Candidate<'_>, clip: ClipId, at: f64) -> Result<(), SessionError> {
+    let pos = position(edit, clip, ClipKind::Midi)?;
+    let source = edit.clip(pos);
+    let mut media =
+        crate::SessionMedia::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
+    let span = media
+        .arrangement_clip(source, ClipKind::Midi, f64::INFINITY)?
+        .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
+    if pos.session || !(at > span.start + 1e-6 && at < span.end - 1e-6) {
+        return Err(SessionError::InvalidEdit(
+            "split must be inside an arrangement clip",
+        ));
+    }
+    let (left, first) = media.arrangement_slice(source, &span, span.start, at, true)?;
+    let (right, rest) = media.arrangement_slice(source, &span, at, span.end, true)?;
+    // Each onset belongs to one half. Loops repeat the source in both halves,
+    // so only the original placement can retain its note identities.
+    let mut next = ClipIdentity::from_clip(&right);
+    if let (Some(first), Some(rest)) = (first, rest) {
+        let notes = &mut edit.ids.clip_mut(pos).notes;
+        next.notes = rest.into_iter().map(|i| notes[i]).collect();
+        *notes = first.into_iter().map(|i| notes[i]).collect();
+    }
+    let clips = list(&mut edit.manifest["tracks"][pos.track], "midiClips")?;
+    clips.splice(pos.index..=pos.index, [left, right]);
+    edit.ids.0[pos.track].midi.insert(pos.index + 1, next);
     Ok(())
 }
 
