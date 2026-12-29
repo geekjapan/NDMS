@@ -238,3 +238,55 @@ fn parallel_voices_and_rack_children_keep_independent_bend_values() {
     assert_eq!(expected, tap(&doc, 0, 4096, 256));
     compare_parallel(&doc);
 }
+
+#[test]
+fn bend_readback_follows_the_last_sample_until_suppression_or_cv_takes_over() {
+    let doc = ramp(5);
+    let mut rendered = Renderer::prepare(&doc, RATE).unwrap();
+    let mut pcm = [[0.; 2]; 1092];
+    rendered.process(&mut pcm);
+    assert_eq!(
+        rendered.instrument_automation_value(0, 144),
+        Some(0.5 + 67. / 256.)
+    );
+
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(true);
+    let suppressed = doc.with_manifest(manifest.clone()).unwrap();
+    let dry = song(5, json!([]), json!([note(69, 127, 0, 4500)]));
+    assert_eq!(tap(&suppressed, 0, 4096, 73), tap(&dry, 0, 4096, 73));
+
+    let track = &mut manifest["tracks"][0];
+    track["modulators"] = json!([{"id":0,"kind":4,"depth":0.2}]);
+    track["cvLinks"] = json!([{"source":0,"targetKind":1,"device":-1,"param":144}]);
+    let cv = tap(&doc.with_manifest(manifest.clone()).unwrap(), 0, 4096, 73);
+    assert_ne!(cv, tap(&dry, 0, 4096, 73));
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
+    let both = doc.with_manifest(manifest).unwrap();
+    assert_eq!(cv, tap(&both, 0, 4096, 73));
+    let mut rendered = Renderer::prepare(&both, RATE).unwrap();
+    rendered.process(&mut pcm);
+    assert_eq!(rendered.instrument_automation_value(0, 144), None);
+}
+
+#[test]
+fn removing_the_bend_lane_on_a_held_voice_restores_the_patch() {
+    let mut playing = Renderer::prepare(&ramp(5), RATE).unwrap();
+    let notes = json!([note(69, 127, 0, 4500)]);
+    let mut restored = Renderer::prepare(&song(5, json!([]), notes.clone()), RATE).unwrap();
+    let step = lane(
+        "bend",
+        &[(1024., 0.5, 0.), (1092., 0.765625, 0.), (1092., 0.5, 0.)],
+    );
+    let mut reference = Renderer::prepare(&song(5, json!([step]), notes), RATE).unwrap();
+    let mut expected = [[0.; 2]; 4096];
+    reference.process(&mut expected);
+    let mut actual = [[0.; 2]; 4096];
+    HEAP_OPS.set(Some(0));
+    playing.process(&mut actual[..1092]);
+    assert!(restored.continue_routing_from(&mut playing));
+    restored.continue_session_wires(&mut playing, true);
+    restored.process(&mut actual[1092..]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_eq!(actual, expected);
+}
