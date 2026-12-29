@@ -114,7 +114,7 @@ pub(super) struct Controller {
     rack_mappings: rack_learn::Mappings,
     song: song::Song,
     pages: pages::Store,
-    page_focus: Option<(ndms_session::DeviceId, String)>,
+    page_focus: Option<pages::Focus>,
     selected_track: Option<TrackId>,
     song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,

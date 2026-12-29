@@ -297,6 +297,11 @@ fn mcp_controller_uses_desktop_mapping_and_focus_without_hardware()
         json!({"portUid":"test:Synthetic"}),
     );
     assert_eq!(focus["section"], "instrument");
+    assert_eq!(focus["knobMode"], "Device");
+    assert_eq!(
+        (&focus["pageCount"], &focus["pageName"]),
+        (&json!(2), &json!("Main"))
+    );
     assert_eq!(focus["params"].as_array().unwrap().len(), 8);
     let previous = result(
         &mut app,

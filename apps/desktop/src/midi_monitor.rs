@@ -752,6 +752,33 @@ impl Monitor {
     }
 }
 
+/// Every control that the knobs could reach on the selected track's focused device.
+pub(crate) fn focused_knobs(
+    editor: &crate::devices_editor::DeviceEditor,
+    workspace: &crate::Workspace,
+) -> Vec<DeviceKnob> {
+    let Some(track) = workspace.selected_track() else {
+        return Vec::new();
+    };
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    let hosted = editor.hosted_midi_surface(&workspace.session);
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    let hosted = None;
+    editor.hardware_knobs(&workspace.session, track, hosted.as_ref())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl crate::Desktop {
     pub(crate) fn dispatch_hardware_controller_commands(
@@ -879,26 +906,8 @@ impl crate::Desktop {
                 .workspace
                 .as_ref()
                 .filter(|_| controller.surface_device_mode())
-                .and_then(|workspace| Some((workspace, workspace.selected_track()?)))
-                .map_or_else(Vec::new, |(workspace, track)| {
-                    #[cfg(any(
-                        target_os = "macos",
-                        all(
-                            any(windows, target_os = "linux"),
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )
-                    ))]
-                    let hosted = self.device_editor.hosted_midi_surface(&workspace.session);
-                    #[cfg(not(any(
-                        target_os = "macos",
-                        all(
-                            any(windows, target_os = "linux"),
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )
-                    )))]
-                    let hosted = None;
-                    self.device_editor
-                        .hardware_knobs(&workspace.session, track, hosted.as_ref())
+                .map_or_else(Vec::new, |workspace| {
+                    focused_knobs(&self.device_editor, workspace)
                 });
             let page = controller.device_knob_page(&knobs);
             let readback = self

@@ -4,12 +4,16 @@
 use ndms_remote::{ControllerFocus, KnobTarget};
 use ndms_session::{ProjectSession, TrackId};
 
-use super::{Controller, Monitor, profiles::Mode};
+use serde_json::{Value, json};
+
+use super::{Controller, DeviceKnob, Monitor, profiles::Mode};
 use crate::devices_editor::DeviceEditor;
 
 impl Controller {
     fn active_for_remote(&self) -> bool {
-        self.input_connected() && !self.listening_paused && self.profile.active.is_some()
+        (self.input_connected() || self.test.is_some())
+            && !self.listening_paused
+            && self.profile.active.is_some()
     }
 }
 
@@ -89,6 +93,58 @@ impl Monitor {
         };
         Some(ControllerFocus { controller, target })
     }
+
+    /// Add the knob mode, the page and its parameters to the device that MCP reports.
+    /// Without a port this is the first active controller with knobs.
+    pub(crate) fn describe_focus(
+        &self,
+        port: Option<&str>,
+        physical_shared: bool,
+        session: &ProjectSession,
+        knobs: &[DeviceKnob],
+        focus: &mut Value,
+    ) {
+        if focus.is_null() {
+            return;
+        }
+        let test = port.and_then(|port| port.strip_prefix("test:"));
+        let physical = [&self.controller, &self.companion]
+            .into_iter()
+            .filter(|_| physical_shared && test.is_none());
+        let simulated = self
+            .simulated
+            .iter()
+            .filter(|(name, _)| port.is_none() || test == Some(name.as_str()))
+            .map(|(_, controller)| controller);
+        let controller = physical
+            .chain(simulated)
+            .filter(|controller| controller.active_for_remote())
+            .find(|controller| port.is_some() || controller.profile.has_knobs());
+        let page = controller
+            .unwrap_or(&Controller::default())
+            .page_at(session, knobs);
+        focus["knobMode"] = controller
+            .map_or(Mode::Device.label(), |controller| {
+                controller.profile.mode_label(false)
+            })
+            .into();
+        focus["page"] = page.index.into();
+        focus["pageCount"] = page.count.into();
+        focus["pageName"] = page.name.into();
+        if !page.type_key.is_empty() {
+            focus["typeKey"] = page.type_key.into();
+        }
+        let knob = |index: usize| {
+            let knob = page.knobs.get(index);
+            let knob = knob.filter(|knob| !matches!(knob, DeviceKnob::Empty));
+            json!({
+                "knob": index + 1,
+                "name": knob.map(DeviceKnob::name),
+                "value": knob.and_then(DeviceKnob::normalized),
+            })
+        };
+        focus["params"] = (0..8).map(knob).collect();
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +153,78 @@ mod tests {
     use crate::midi_monitor::{hardware_for_test, poll_hardware_for_test};
     use ndms_session::DeviceKind;
     use serde_json::json;
+
+    #[test]
+    fn f1055_mcp_reports_the_mode_page_and_parameters_under_the_knobs() {
+        let manifest = json!({"formatVersion":39, "tracks":[
+            {"type":1, "name":"One", "instrument":{"kind":0}, "devices":[{"builtinKind":1}]}
+        ]});
+        let document = ndms_project::ProjectDocument::new();
+        let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let mut editor = DeviceEditor::default();
+        let mut monitor = Monitor::default();
+        let port = "X-Touch Mini";
+        let inject = |monitor: &mut Monitor, packet| {
+            let port = port.into();
+            let packets = vec![packet];
+            let action = ndms_mcp::ControllerAction::Inject { port, packets };
+            monitor.mcp(&action, &session, None).unwrap();
+        };
+        inject(&mut monitor, [0xba, 1, 0]);
+        let read = |monitor: &Monitor, editor: &mut DeviceEditor, step, port| {
+            let mut focus = editor.controller_focus(&session, Some(track), step);
+            let knobs = editor.hardware_knobs(&session, track, None);
+            monitor.describe_focus(port, false, &session, &knobs, &mut focus);
+            focus
+        };
+        let uid = Some("test:X-Touch Mini");
+        let first = read(&monitor, &mut editor, None, uid);
+        assert_eq!(first["typeKey"], "builtin:inst:synth");
+        assert_eq!(first["knobMode"], "Device");
+        assert_eq!(
+            (&first["page"], &first["pageCount"]),
+            (&json!(0), &json!(2))
+        );
+        assert_eq!(first["pageName"], "Main");
+
+        let knobs = editor.hardware_knobs(&session, track, None);
+        let controller = monitor.simulated.get_mut(port).unwrap();
+        controller.set_device_knobs(knobs);
+        controller.poll_edits(
+            &eframe::egui::Context::default(),
+            (Some(&session), Some(track)),
+            (true, false),
+            (None, None),
+            &mut |_, _, _, _| {},
+            None,
+        );
+        controller.step_knob_page(1);
+        let second = read(&monitor, &mut editor, None, None);
+        assert_eq!(
+            (&second["page"], &second["pageName"]),
+            (&json!(1), &json!("Osc"))
+        );
+        assert_ne!(first["params"], second["params"]);
+        assert!(second["params"][0]["value"].is_f64());
+
+        // The next device starts on its first page before the controller has polled again.
+        let next = read(&monitor, &mut editor, Some(1), uid);
+        assert_eq!(
+            (&next["section"], &next["page"]),
+            (&json!("audio"), &json!(0))
+        );
+        assert_eq!(next["typeKey"], "builtin:fx:compressor");
+        assert_eq!(next["params"][0]["name"], "Thresh");
+
+        let controller = monitor.simulated.get_mut(port).unwrap();
+        controller.profile.set_mode(Mode::Send(1));
+        assert_eq!(read(&monitor, &mut editor, None, uid)["knobMode"], "Send B");
+        assert_eq!(
+            read(&monitor, &mut editor, None, Some("test:Other"))["knobMode"],
+            "Device"
+        );
+    }
 
     #[test]
     fn remote_focus_requires_an_active_knob_input_and_falls_back_to_the_companion() {

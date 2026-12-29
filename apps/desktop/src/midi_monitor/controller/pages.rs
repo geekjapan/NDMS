@@ -27,6 +27,34 @@ pub(super) struct Layout {
     project: Layouts,
 }
 
+/// The device under the knobs. A plug-in has no type key and shows its parameters in order.
+#[derive(PartialEq)]
+pub(super) struct Focus {
+    device: DeviceId,
+    key: String,
+}
+
+impl Focus {
+    fn of(session: &ProjectSession, knobs: &[DeviceKnob]) -> Option<Self> {
+        let device = knobs.first()?.device()?;
+        let known = session.song_midi_device(device);
+        let key = known.and_then(|(_, kind, code)| type_key(kind, code));
+        Some(Self {
+            device,
+            key: key.unwrap_or_default(),
+        })
+    }
+}
+
+/// One page as a musician sees it.
+pub(in crate::midi_monitor) struct FocusedPage<'a> {
+    pub index: usize,
+    pub count: usize,
+    pub name: String,
+    pub knobs: Cow<'a, [DeviceKnob]>,
+    pub type_key: String,
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     pub layout: Arc<Layout>,
@@ -174,12 +202,7 @@ impl Controller {
         if !self.needs_device_knobs() {
             return;
         }
-        let device = self.device_knobs.first().and_then(DeviceKnob::device);
-        let focus = device.zip(session).map(|(device, session)| {
-            let known = session.song_midi_device(device);
-            let key = known.and_then(|(_, kind, code)| type_key(kind, code));
-            (device, key.unwrap_or_default())
-        });
+        let focus = session.and_then(|session| Focus::of(session, &self.device_knobs));
         let moved = self.page_focus != focus;
         self.page_focus = focus;
         if self.remote_pages.is_some() {
@@ -198,8 +221,40 @@ impl Controller {
     }
 
     fn focused_pages(&self, knobs: &[DeviceKnob]) -> Option<&Vec<Page>> {
-        let (device, key) = self.page_focus.as_ref()?;
-        (knobs.first()?.device()? == *device).then(|| self.pages.layout.get(key))?
+        let focus = self.page_focus.as_ref()?;
+        (knobs.first()?.device()? == focus.device).then(|| self.pages.layout.get(&focus.key))?
+    }
+
+    /// The page under the knobs, for a device that may have moved since the last poll.
+    pub(in crate::midi_monitor) fn page_at<'a>(
+        &self,
+        session: &ProjectSession,
+        knobs: &'a [DeviceKnob],
+    ) -> FocusedPage<'a> {
+        let focus = Focus::of(session, knobs);
+        let same = focus == self.page_focus;
+        let remote = self.remote_pages.as_deref().filter(|_| same);
+        let pages = focus
+            .as_ref()
+            .filter(|_| remote.is_none())
+            .and_then(|focus| self.pages.layout.get(&focus.key));
+        let count = remote.map_or_else(
+            || pages.map_or_else(|| knobs.len().div_ceil(8), Vec::len),
+            |layout| layout.pages.len(),
+        );
+        let index = if same && self.needs_device_knobs() {
+            self.profile.surface_page.min(count.saturating_sub(1))
+        } else {
+            0
+        };
+        let name = pages.and_then(|pages| pages.get(index)?.name.clone());
+        FocusedPage {
+            index,
+            count,
+            name: name.unwrap_or_default(),
+            knobs: resolve(&self.pages.layout, focus.as_ref(), index, knobs, remote),
+            type_key: focus.map(|focus| focus.key).unwrap_or_default(),
+        }
     }
 
     pub(in crate::midi_monitor) fn page_count(&self, knobs: &[DeviceKnob]) -> usize {
@@ -221,15 +276,15 @@ impl Controller {
 /// The eight knobs of a page. A slot keeps its hardware knob when its parameter is missing.
 pub(super) fn resolve<'a>(
     layout: &Layout,
-    focus: Option<&(DeviceId, String)>,
+    focus: Option<&Focus>,
     page: usize,
     knobs: &'a [DeviceKnob],
     remote: Option<&RemotePages>,
 ) -> Cow<'a, [DeviceKnob]> {
     let focused = knobs.first().and_then(DeviceKnob::device);
     let pages = focus
-        .filter(|(device, _)| remote.is_none() && focused == Some(*device))
-        .and_then(|(_, key)| Some((key, layout.get(key)?)));
+        .filter(|focus| remote.is_none() && focused == Some(focus.device))
+        .and_then(|focus| Some((&focus.key, layout.get(&focus.key)?)));
     let Some((key, pages)) = pages else {
         return knob_page(page, knobs, remote);
     };
