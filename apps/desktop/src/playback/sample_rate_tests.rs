@@ -61,9 +61,9 @@ fn isolated(fixtures: &[&str]) -> bool {
     false
 }
 
-/// A null device that takes the next 64 frames only after a pause. A plug-in process answers for
-/// each 64 frames, and has the pause to do so on a busy machine. The null device alone returns at
-/// once.
+/// A null device that takes the next 64 frames only after a pause, where the null device alone
+/// returns at once. A plug-in process answers for each 64 frames, and has the pause to do so on a
+/// busy machine.
 fn paced_device() -> String {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
     use std::io::Read;
@@ -107,6 +107,8 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
         return;
     }
     let config = std::env::current_dir().unwrap().join("alsa.conf");
+    // The null device alone plays several beats while this thread waits for its turn.
+    write_config(&config, &paced_device(), 2);
     let ctx = Context::default();
     let mut session = ProjectSession::new(ProjectDocument::new());
     let original = session.document().manifest().clone();
@@ -125,7 +127,7 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
             .then(|| tempo.frame_to_beat(snapshot.position, snapshot.sample_rate))
     };
     let reach = |playback: &Playback, target: f64| {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(20);
         while beat(playback).is_none_or(|beat| beat < target) {
             assert!(Instant::now() < until, "playback did not reach {target}");
             std::thread::yield_now();
@@ -156,7 +158,7 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
         assert!(beat(&playback).unwrap() < 4.0);
     }
     let name = playback.output.as_ref().unwrap().config().device_id.clone();
-    write_config(&config, NO_DEVICE, 2);
+    write_config(&config, NO_DEVICE, 3);
     assert!(Output::negotiate(&route(96_000).settings).is_err());
     assert!(playback.connect(&ctx, &session, route(96_000)).is_err());
     assert!(!playback.preparing);
