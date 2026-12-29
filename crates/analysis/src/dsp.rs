@@ -4,10 +4,11 @@
 
 use std::{
     f64::consts::{PI, TAU},
+    ops::Range,
     sync::OnceLock,
 };
 
-use ndms_media::Audio;
+use ndms_media::{Audio, WavReader};
 
 use crate::{AnalysisError, Cancellation, Job, Stage, zeros};
 
@@ -77,22 +78,122 @@ where
 {
     validate_audio(audio, job.cancellation)?;
     let ratio = f64::from(rate) / f64::from(audio.sample_rate);
-    let wanted = (audio.frames.len() as f64 * ratio).round_ties_even();
-    if wanted >= isize::MAX as f64 || audio.frames.len() > isize::MAX as usize {
+    let frames = converted_length(audio.frames.len(), ratio)?;
+    let mut result = zeros::<[f32; CHANNELS]>(frames)?;
+    resample(&audio.frames, 0, ratio, 0, &mut result, project, |i| {
+        job.report(Stage::PrepareAudio, i, frames)
+    })?;
+    job.report(Stage::PrepareAudio, frames, frames)?;
+    Ok(result)
+}
+
+fn converted_length(frames: usize, ratio: f64) -> Result<usize, AnalysisError> {
+    let wanted = (frames as f64 * ratio).round_ties_even();
+    if wanted >= isize::MAX as f64 || frames > isize::MAX as usize {
         return Err(AnalysisError::TooLarge);
     }
-    let frames = wanted as usize;
-    let mut result = zeros::<[f32; CHANNELS]>(frames)?;
-    job.report(Stage::PrepareAudio, 0, frames)?;
-    let cutoff = ratio.min(1.0) * 0.97;
-    let half = (CROSSINGS as f64 / cutoff).ceil() as isize;
-    let table = kernel();
-    for (i, result) in result.iter_mut().enumerate() {
-        if i > 0 && i % 8192 == 0 {
-            job.report(Stage::PrepareAudio, i, frames)?;
+    Ok(wanted as usize)
+}
+
+fn radius(ratio: f64) -> usize {
+    (CROSSINGS as f64 / (ratio.min(1.0) * 0.97)).ceil() as usize
+}
+
+pub(crate) struct ConvertedWav<'a> {
+    reader: &'a mut WavReader,
+    region: Range<usize>,
+    ratio: f64,
+    pub len: usize,
+}
+
+impl<'a> ConvertedWav<'a> {
+    pub fn new(
+        reader: &'a mut WavReader,
+        region: Range<usize>,
+        rate: u32,
+    ) -> Result<Self, AnalysisError> {
+        if region.is_empty()
+            || region.end > reader.len()
+            || !(8000..=192_000).contains(&reader.sample_rate())
+        {
+            return Err(AnalysisError::Audio(
+                "invalid source audio range or sample rate",
+            ));
         }
-        if rate == audio.sample_rate {
-            *result = project(audio.frames[i]);
+        let ratio = f64::from(rate) / f64::from(reader.sample_rate());
+        let len = converted_length(region.len(), ratio)?;
+        Ok(Self {
+            reader,
+            region,
+            ratio,
+            len,
+        })
+    }
+
+    pub fn read<const N: usize>(
+        &mut self,
+        range: Range<usize>,
+        project: impl Fn([f32; 2]) -> [f32; N],
+        cancel: &Cancellation,
+    ) -> Result<Vec<[f32; N]>, AnalysisError>
+    where
+        [f32; N]: Default,
+    {
+        cancel.check()?;
+        if range.is_empty() || range.end > self.len {
+            return Err(AnalysisError::Audio("invalid resampling range"));
+        }
+        // Each block uses the same absolute phase and both sides of the sinc kernel.
+        let pad = if self.ratio == 1.0 {
+            0
+        } else {
+            radius(self.ratio)
+        };
+        let center = |i: usize| (i as f64 / self.ratio).floor() as usize;
+        let base = center(range.start).saturating_sub(pad);
+        let end = (center(range.end - 1) + pad + 1).min(self.region.len());
+        let mut input = zeros(end - base)?;
+        let mut start = self.region.start + base;
+        for block in input.chunks_mut(8192) {
+            cancel.check()?;
+            if self.reader.read_frames(start, block).ok() != Some(block.len()) {
+                return Err(AnalysisError::Audio("cannot read the complete audio range"));
+            }
+            start += block.len();
+        }
+        let mut output = zeros(range.len())?;
+        resample(
+            &input,
+            base,
+            self.ratio,
+            range.start,
+            &mut output,
+            project,
+            |_| cancel.check(),
+        )?;
+        Ok(output)
+    }
+}
+
+fn resample<const CHANNELS: usize>(
+    input: &[[f32; 2]],
+    base: usize,
+    ratio: f64,
+    start: usize,
+    result: &mut [[f32; CHANNELS]],
+    project: impl Fn([f32; 2]) -> [f32; CHANNELS],
+    mut progress: impl FnMut(usize) -> Result<(), AnalysisError>,
+) -> Result<(), AnalysisError> {
+    let cutoff = ratio.min(1.0) * 0.97;
+    let half = radius(ratio) as isize;
+    let table = kernel();
+    for (j, result) in result.iter_mut().enumerate() {
+        let i = start + j;
+        if j % 8192 == 0 {
+            progress(i)?;
+        }
+        if ratio == 1.0 {
+            *result = project(input[i - base]);
             continue;
         }
         let position = i as f64 / ratio;
@@ -107,7 +208,7 @@ where
             }
             let weight = table[lower] + (index - lower as f64) * (table[lower + 1] - table[lower]);
             weight_sum += weight;
-            if let Some(&frame) = audio.frames.get(sample as usize) {
+            if let Some(&frame) = input.get((sample as usize).wrapping_sub(base)) {
                 for (value, input) in values.iter_mut().zip(project(frame)) {
                     *value += f64::from(input) * weight;
                 }
@@ -120,8 +221,7 @@ where
     if result.iter().flatten().any(|sample| !sample.is_finite()) {
         return Err(AnalysisError::Audio("audio exceeds the model sample range"));
     }
-    job.report(Stage::PrepareAudio, frames, frames)?;
-    Ok(result)
+    Ok(())
 }
 
 pub(crate) struct Fft {

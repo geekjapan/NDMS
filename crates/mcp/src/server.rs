@@ -6,7 +6,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -40,6 +40,25 @@ const DEADLINE: Duration = Duration::from_secs(3);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(120);
 const STANDARD_FINISH_DEADLINE: Duration = Duration::from_secs(7);
 const APPROVAL_DEADLINE: Duration = Duration::from_secs(90);
+const ANALYSIS_RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Default)]
+pub(crate) struct AnalysisStart(Arc<OnceLock<tokio::time::Instant>>);
+
+impl AnalysisStart {
+    pub(crate) fn approve(&self) -> bool {
+        self.0.set(tokio::time::Instant::now()).is_ok()
+    }
+
+    async fn deadline(&self, initial: Duration, grace: Duration) {
+        let limit = tokio::time::Instant::now() + initial;
+        tokio::time::sleep_until(limit).await;
+        if let Some(start) = self.0.get().filter(|start| **start <= limit) {
+            tokio::time::sleep_until(*start + ANALYSIS_RUN_LIMIT + grace).await;
+        }
+    }
+}
+
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const QUEUE_CAPACITY: usize = 8;
@@ -67,6 +86,7 @@ enum Recording {
 }
 
 struct Pending {
+    analysis: AnalysisStart,
     call: Call,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
@@ -75,6 +95,7 @@ struct Pending {
 
 #[derive(Clone)]
 struct HttpState {
+    analysis: AnalysisStart,
     addr: SocketAddr,
     publications: SharedPublications,
     catalogs: Arc<Mutex<LocalCatalogs>>,
@@ -86,6 +107,9 @@ struct HttpState {
 }
 
 impl McpServer {
+    /// Maximum number of owner-selected audio snapshots available for loading or preview.
+    pub const MAX_SAMPLE_REFERENCES: usize = 128;
+
     /// Starts an IPv4 loopback-only listener. Port zero requests an ephemeral port.
     pub fn start(port: u16) -> io::Result<Self> {
         Self::start_with_toolsets(port, Toolsets::default())
@@ -109,6 +133,7 @@ impl McpServer {
         let transport_allowed = Arc::new(AtomicBool::new(false));
         let catalogs = Arc::new(Mutex::new(LocalCatalogs::default()));
         let state = HttpState {
+            analysis: AnalysisStart::default(),
             addr,
             publications: publications.clone(),
             catalogs: catalogs.clone(),
@@ -310,7 +335,7 @@ impl McpServer {
                 "The required devices, instruments or Session toolset is disabled",
             ));
         }
-        if references.len() > 32 {
+        if references.len() > Self::MAX_SAMPLE_REFERENCES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Too many sample load references",
@@ -400,7 +425,7 @@ impl McpServer {
                 "Settings and library toolsets are required",
             ));
         }
-        if references.len() > 32 {
+        if references.len() > Self::MAX_SAMPLE_REFERENCES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Too many audition references",
@@ -1453,6 +1478,7 @@ impl McpServer {
                             continue;
                         }
                         let request = HostRequest {
+                            analysis: pending.analysis,
                             rpc_id: pending.call.id,
                             tool: tool.name,
                             action,
@@ -1627,7 +1653,7 @@ async fn serve(
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let state = state.clone();
+                let state = HttpState { analysis: AnalysisStart::default(), ..state.clone() };
                 tokio::spawn(async move {
                     let _slot = slot;
                     let handler = service_fn(|request| handle(request, state.clone()));
@@ -1637,7 +1663,11 @@ async fn serve(
                         .max_buf_size(16 * 1024)
                         .keep_alive(false);
                     let reply = http.serve_connection(TokioIo::new(&mut stream), handler);
-                    if let Ok(Ok(())) = timeout(CONNECTION_DEADLINE, reply).await {
+                    let replied = tokio::select! {
+                        result = reply => result.is_ok(),
+                        _ = state.analysis.deadline(CONNECTION_DEADLINE, STANDARD_FINISH_DEADLINE) => false,
+                    };
+                    if replied {
                         // Hyper closed the write half. Unread request bytes can reset the reply on close.
                         let mut rest = stream.take(MAX_BODY as u64 + 1);
                         let mut sink = tokio::io::sink();
@@ -1844,6 +1874,7 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
     if state
         .queue
         .try_send(Pending {
+            analysis: state.analysis.clone(),
             call,
             observed,
             claimed: claimed.clone(),
@@ -1878,11 +1909,12 @@ async fn wait_for_host(
     observed: Option<Stamp>,
     approval: bool,
 ) -> Value {
-    let deadline = tokio::time::sleep(if approval {
+    let limit = if approval {
         APPROVAL_DEADLINE
     } else {
         DEADLINE
-    });
+    };
+    let deadline = state.analysis.deadline(limit, Duration::ZERO);
     tokio::pin!(deadline);
     let mut check = tokio::time::interval(Duration::from_millis(100));
     loop {

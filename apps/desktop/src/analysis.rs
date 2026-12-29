@@ -66,6 +66,7 @@ enum Selection {
     Assets(PathBuf),
     Source(PathBuf),
     Candidates(Vec<PathBuf>),
+    McpSamples(Vec<PathBuf>),
     Destination(PathBuf),
 }
 
@@ -74,6 +75,7 @@ enum Task {
     Manage(models::Change),
     Verify,
     Analyze,
+    McpSamples,
     Convert,
     Clip(ClipAnalysis),
     Save,
@@ -87,6 +89,7 @@ impl Task {
     fn label(self) -> &'static str {
         match self {
             Self::Manage(action) => action.label(),
+            Self::McpSamples => "Preparing samples for review",
             Self::Verify => "Checking asset sizes and SHA-256",
             Self::Analyze | Self::Convert | Self::Clip(_) => "Analyzing audio",
             Self::Save => "Writing the new project",
@@ -98,6 +101,7 @@ enum Completed {
     Managed(Box<models::Inventory>),
     Assets(Assets),
     Analysis(Output),
+    McpSamples(Arc<[SampleProfile]>),
     McpAnalysis(Result<Box<ndms_session::AudioAnalysisEdit>, ndms_mcp::HostRequestError>),
     Clip(Box<AudioAnalysisEdit>),
     InvalidModelAssets(AnalysisError),
@@ -320,7 +324,11 @@ impl AnalysisPanel {
                 ui.label(file_label(source));
             }
         });
-        ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
+        if self.operation == Operation::Separation {
+            ui.label("WAV, FLAC or MP3, from 0.1 seconds to 10 minutes.");
+        } else {
+            ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
+        }
         if self.operation == Operation::Similarity {
             ui.horizontal(|ui| {
                 if ui.button("Choose candidate samples…").clicked() {
@@ -458,6 +466,7 @@ impl AnalysisPanel {
             Stage::PrepareAudio => "Preparing audio",
             Stage::Inference => "Running the model",
             Stage::Decode => "Preparing results",
+            Stage::Similarity if matches!(worker.task, Task::McpSamples) => worker.task.label(),
             Stage::Similarity => "Comparing samples",
         };
         (
@@ -580,6 +589,7 @@ impl AnalysisPanel {
                 self.saved = None;
                 self.error = None;
             }
+            Some(Selection::McpSamples(paths)) => self.prepare_mcp_samples(ctx, paths),
             Some(Selection::Candidates(candidates)) => {
                 if candidates.len() > MAX_CANDIDATES {
                     self.error = Some(format!("Choose at most {MAX_CANDIDATES} candidate files."));
@@ -681,6 +691,11 @@ impl AnalysisPanel {
         match result {
             Ok(Completed::Managed(installed)) => self.apply_models(*installed, task),
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
+            Ok(Completed::McpSamples(profiles)) => {
+                if !cancelled {
+                    self.latest_samples = Some(profiles);
+                }
+            }
             Ok(Completed::Analysis(_)) if cancelled => {
                 self.error = Some(AnalysisError::Cancelled.to_string());
             }
@@ -706,6 +721,7 @@ impl AnalysisPanel {
                 self.error = Some(error.to_string());
             }
             Ok(Completed::Saved(path)) => self.saved = Some(path),
+            Err(error) if matches!(task, Task::McpSamples) => self.sharing.error = Some(error),
             Err(error) => {
                 if self.mcp_analysis_running() {
                     self.mcp.completed = Some(Err(ndms_mcp::HostRequestError::Failed));

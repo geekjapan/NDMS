@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use ndms_analysis::{AnalysisError, Job, Model, Note, detect_harmony, detect_melody};
+use ndms_analysis::{AnalysisError, Job, Note, detect_harmony, detect_melody};
 use ndms_media::Audio;
 use ndms_session::{
     AudioAnalysisEdit, AudioClipAnalysis, SessionMedia, WarpMarker, warped_audio_length,
@@ -14,7 +14,7 @@ use ndms_transport::TempoMap;
 use crate::editor::warp;
 
 use super::{
-    jobs::{MAX_SECONDS, Output, run_model},
+    jobs::{MAX_SECONDS, run_pitch},
     mcp::{ClipError, midi_notes, open_clip_audio, read_clip_frames},
 };
 
@@ -34,10 +34,7 @@ pub(super) fn transcribe_clip(
     let input = MidiInput::read(&source, tempo, job)?;
     let notes = if let Some(folder) = folder {
         // A selected model must still pass verification at load time.
-        let Output::Midi(notes) = run_model(Model::BasicPitch, &input.audio, folder, job)? else {
-            unreachable!("Basic Pitch returns MIDI notes");
-        };
-        notes
+        run_pitch(&input.audio, folder, job)?
     } else {
         match mode {
             MidiMode::Melody => detect_melody(&input.audio, job)?,
