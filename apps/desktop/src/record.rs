@@ -957,6 +957,7 @@ impl Desktop {
         }
         self.poll_session_capture();
         self.poll_slot_recording();
+        let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
             capture.poll_rolling(&mut self.playback);
@@ -964,6 +965,7 @@ impl Desktop {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
             if capture.tick()
+                && !awaiting_slot_retry
                 && !(self
                     .recording
                     .retry

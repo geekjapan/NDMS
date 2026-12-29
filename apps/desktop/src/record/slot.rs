@@ -152,6 +152,12 @@ impl RemoteSlotTake<'_> {
 }
 
 impl RecordingState {
+    pub(super) fn awaiting_slot_retry(&self) -> bool {
+        self.active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.retry_boundary.is_some())
+    }
+
     pub(crate) fn can_retry_take(&self) -> bool {
         if self.joining_slot.is_some() || self.retry.is_some() {
             return false;
@@ -160,9 +166,7 @@ impl RecordingState {
             return matches!(&self.phase, Phase::Capturing(capture)
                 if !capture.stopping() && capture.arrangement_beat().is_some());
         }
-        self.active_slot
-            .as_ref()
-            .is_none_or(|slot| slot.retry_boundary.is_none())
+        !self.awaiting_slot_retry()
             && self.live_slot_takes().count()
                 == self.joined_slots.len() + usize::from(self.active_slot.is_some())
     }
@@ -198,6 +202,7 @@ impl RecordingState {
     }
 
     pub(super) fn live_slot_takes(&self) -> impl Iterator<Item = RemoteSlotTake<'_>> {
+        let awaiting = self.awaiting_slot_retry();
         let primary = match (&self.active_slot, &self.phase) {
             (Some(active), Phase::Capturing(capture)) => Some((active, capture.as_ref())),
             _ => None,
@@ -210,9 +215,9 @@ impl RecordingState {
                     .filter_map(|slot| Some((&slot.active, slot.capture()?))),
             )
             .filter(|(active, capture)| !active.cancelled && !capture.stopping())
-            .map(|(active, capture)| RemoteSlotTake {
+            .map(move |(active, capture)| RemoteSlotTake {
                 plan: active.plan,
-                pending: active.count_in_clock.is_some() || active.pending(capture),
+                pending: awaiting || active.count_in_clock.is_some() || active.pending(capture),
                 capture,
             })
     }
@@ -468,6 +473,7 @@ impl Desktop {
             (clock.playing && (clock.session_beat - beat).abs() <= 1e-4)
                 .then_some((session.stamp(), clock))
         });
+        let awaiting = self.recording.awaiting_slot_retry();
         let mut index = 0;
         while index < self.recording.joined_slots.len() {
             let slot = &mut self.recording.joined_slots[index];
@@ -486,7 +492,7 @@ impl Desktop {
                             capture.fail_slot("Playback changed before the Session take finished.");
                         }
                     }
-                    if capture.tick() {
+                    if capture.tick() && !awaiting {
                         let mut slot = self.recording.joined_slots.remove(index);
                         let JoinPhase::Capturing(mut capture) = slot.phase else {
                             unreachable!()
@@ -782,7 +788,7 @@ impl Desktop {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return;
         };
-        if capture.stopping() {
+        if capture.stopping() && active.retry_boundary.is_none() {
             return;
         }
         let pending = active.count_in_clock.is_some() && self.playback.slot_count_pending();
@@ -905,6 +911,8 @@ impl Desktop {
 
     fn stop_slot_inputs(&mut self, target: Option<TrackId>, suppress_landing: bool) {
         let matches_track = |track| target.is_none_or(|target| target == track);
+        // Only the primary owns the callback receipt, but it covers every input.
+        let awaiting = self.recording.awaiting_slot_retry();
         // Input may lead the transport. Use the same output snapshot for every lane,
         // even when Stop arrives between the callback and the next UI tick.
         if let Some(clock) = self.workspace.as_ref().and_then(|workspace| {
@@ -949,6 +957,7 @@ impl Desktop {
         for slot in &mut self.recording.joined_slots {
             if matches_track(slot.active.plan.track) {
                 slot.active.suppress_landing |= suppress_landing;
+                slot.active.cancelled |= awaiting;
                 if let JoinPhase::Capturing(capture) = &mut slot.phase {
                     slot.active.cancel_waiting(&mut self.playback, capture);
                     capture.request_stop();
@@ -1227,15 +1236,26 @@ mod tests {
 
     #[test]
     fn f0152_retry_restarts_all_live_slots_at_one_quantum_and_lands_only_the_new_take() {
-        retry_mixed_slots(false);
+        retry_mixed_slots(StopAt::Recording);
     }
 
     #[test]
     fn f0152_stop_while_retry_waits_for_the_quantum_discards_every_pending_lane() {
-        retry_mixed_slots(true);
+        retry_mixed_slots(StopAt::BeforeQuantum);
     }
 
-    fn retry_mixed_slots(stop_waiting: bool) {
+    #[test]
+    fn f0152_stop_after_the_quantum_without_a_receipt_cannot_land_half_a_retry() {
+        retry_mixed_slots(StopAt::BeforeReceipt);
+    }
+
+    enum StopAt {
+        BeforeQuantum,
+        BeforeReceipt,
+        Recording,
+    }
+
+    fn retry_mixed_slots(stop: StopAt) {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         let root = tempfile::tempdir().unwrap();
@@ -1266,7 +1286,7 @@ mod tests {
         });
         app.playback.connect_recording_test_clock(session);
         app.playback.play_recording_test_clock();
-        let until = Instant::now() + Duration::from_secs(4);
+        let until = Instant::now() + Duration::from_secs(10);
         while app
             .playback
             .slot_recording_clock(session)
@@ -1323,11 +1343,38 @@ mod tests {
                 .iter()
                 .all(|s| matches!(s.state, ndms_mcp::SessionSlotState::RecordPending))
         );
+        if matches!(stop, StopAt::BeforeQuantum) {
+            while app.recording.awaiting_slot_retry() {
+                assert!(Instant::now() < until);
+                app.playback.poll_recording_test_receipts();
+                app.recording_tick(&ctx);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                app.recording
+                    .slot_indicators()
+                    .all(|(_, _, pending)| pending)
+            );
+            app.stop_slot_capture(None);
+        } else if matches!(stop, StopAt::BeforeReceipt) {
+            // Advance the transport beyond the quantum but leave the receipt in the queue.
+            while app.recording.active_slot.as_ref().unwrap().frame < start {
+                assert!(Instant::now() < until);
+                app.recording_tick(&ctx);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(app.recording.awaiting_slot_retry());
+            assert!(
+                app.recording
+                    .slot_indicators()
+                    .all(|(_, _, pending)| pending)
+            );
+            app.stop_slot_capture(None);
+        }
         for (send, finalize) in retired {
             assert!(send.send(finalize.finish()).is_ok());
         }
-        if stop_waiting {
-            app.stop_slot_capture(None);
+        if !matches!(stop, StopAt::Recording) {
             while app.recording.capturing() {
                 assert!(Instant::now() < until);
                 app.playback.poll_recording_test_receipts();
