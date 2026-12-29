@@ -833,6 +833,12 @@ fn f1022_standalone_auto_rec_stays_visible_and_enabled_across_playback_restarts(
 
 #[test]
 fn f1022_count_in_cancel_releases_record_before_the_take_finishes() {
+    for stop in ["pause", "record", "stop"] {
+        cancel_count_in_with(stop);
+    }
+}
+
+fn cancel_count_in_with(stop: &str) {
     use egui::accesskit::Toggled;
     let tmp = tempfile::tempdir().unwrap();
     let document = ProjectDocument::new()
@@ -855,7 +861,14 @@ fn f1022_count_in_cancel_releases_record_before_the_take_finishes() {
     let pan =
         || Action::ControllerCommands(vec![ndms_session::Command::SetMasterPan { pan: 0.25 }]);
     ui.app.dispatch(pan(), &ui.ctx);
-    ui.app.dispatch(Action::PlayPause, &ui.ctx);
+    assert!(text_position(&recording, "Paused", Rect::EVERYTHING).is_none());
+    match stop {
+        "pause" => ui.app.dispatch(Action::PlayPause, &ui.ctx),
+        button => {
+            let label = if button == "record" { "Record" } else { "Stop" };
+            ui.click(bounds(node(&recording, label).1).center());
+        }
+    }
     let stopped = ui.frame(vec![]);
     assert_eq!(node(&stopped, "Record").1.toggled(), Some(Toggled::False));
     let deadline = Instant::now() + std::time::Duration::from_secs(2);

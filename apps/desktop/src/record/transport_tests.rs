@@ -377,3 +377,46 @@ fn f1022_silent_renderer_loop_records_up_to_the_displayed_stop_beat() {
         ])
     );
 }
+
+#[test]
+fn f1022_multiple_laps_keep_the_lead_in_and_the_last_complete_lap() {
+    let ctx = Context::default();
+    let mut app = looping(&ctx);
+    let old = manifest(&app).clone();
+    for (beat, pan) in [
+        (1., 0.125),
+        (5., 0.25),
+        (2., 0.5),
+        (4., 0.75),
+        (5., 0.875),
+        (2., -0.25),
+    ] {
+        app.playback.beat = beat;
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetMasterPan { pan }]),
+            &ctx,
+        );
+    }
+    app.playback.beat = 3.;
+    app.dispatch(Action::Stop, &ctx);
+    let written = manifest(&app).clone();
+    let points = written["master"]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    for (beat, value) in [
+        (1., 0.125),
+        (2., -0.25),
+        (3., -0.25),
+        (4., 0.75),
+        (5., 0.875),
+        (6., 0.875),
+    ] {
+        let at_beat = points.iter().rev().find(|p| p["beat"] == beat).unwrap();
+        assert_eq!(at_beat["value"], value, "beat {beat}: {points:?}");
+    }
+    assert_eq!(points.iter().filter(|p| p["beat"] == 6.0).count(), 1);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &old);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(manifest(&app), &written);
+}
