@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::devices_editor::parameters;
+use crate::devices_editor::{DeviceEditor, parameters, tests as editor};
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2};
 use ndms_project::ProjectDocument;
-use ndms_session::DeviceKind;
+use ndms_session::{Command, DeviceKind, ProjectSession};
 use serde_json::json;
 
 #[test]
@@ -31,4 +32,246 @@ fn pentad_lane_picker_names_and_steps_follow_the_patch() {
             "{name}"
         );
     }
+}
+
+struct Dock {
+    ctx: egui::Context,
+    editor: DeviceEditor,
+    session: ProjectSession,
+}
+
+impl Dock {
+    fn new() -> Self {
+        let mut dock=Self{
+            ctx:editor::test_context(), editor:DeviceEditor::default(),
+            session:ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+                "formatVersion":39,"tracks":[{"name":"Lab","type":1,"instrument":{"kind":14}}]
+            })).unwrap())
+        };
+        dock.press("Pentad");
+        dock
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
+        editor::frame_with_events_at_height(
+            &self.ctx,
+            &mut self.editor,
+            &self.session,
+            self.session.track_id(0).unwrap(),
+            events,
+            1500.,
+        )
+    }
+
+    fn position(&mut self, label: &str) -> Pos2 {
+        let (frame, commands) = self.frame(vec![]);
+        assert!(commands.is_empty());
+        editor::text_position(&frame.shapes, label)
+    }
+
+    fn click(&mut self, label: &str) -> Vec<Command> {
+        let pos = self.position(label);
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ])
+        .1
+    }
+
+    fn press(&mut self, label: &str) {
+        assert!(self.click(label).is_empty(), "{label}");
+    }
+
+    fn change(&mut self, label: &str, id: &str, target: f32) {
+        let edits = self.click(label);
+        let mut want = values(&self.session);
+        want[index(id)] = target;
+        assert_eq!(edits.len(), 1, "{label} {edits:?}");
+        self.session.apply(self.session.stamp(), &edits).unwrap();
+        assert_eq!(values(&self.session), want, "{label}");
+    }
+}
+
+fn values(session: &ProjectSession) -> Vec<f32> {
+    let doc = session.document();
+    ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+        .unwrap()
+}
+
+fn index(id: &str) -> usize {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 14)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|p| p.id == id)
+        .unwrap()
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn pentad_tabs_edit_the_docked_instrument_and_keep_the_other_tab_open() {
+    let mut dock = Dock::new();
+    dock.position("Oscillators");
+    dock.position("Mixer");
+    dock.position("±2 st");
+    dock.change("Lo freq", "oblofreq", 1.);
+    dock.change("Kbd", "obkbd", 0.);
+    dock.change("Mono", "voicemode", 1.);
+    dock.change("Legato", "glidemode", 1.);
+    dock.press("Filter");
+    dock.change("0", "keytrk", 0.);
+    dock.change("½", "keytrk", 0.5);
+    dock.press("Env");
+    dock.position("Filter envelope");
+    dock.position("Amplitude envelope");
+    dock.change("Release", "releaseon", 0.);
+    dock.press("Output");
+    dock.change("7 st", "bendrange", 6. / 11.);
+    dock.position("±7 st");
+    dock.change("Vel → filter", "velfilt", 0.5);
+    dock.press("Voices");
+    dock.position("Filter envelope");
+    dock.change("10", "polyphony", 0.5);
+    dock.change("Oldest", "alloc", 1.);
+    dock.change("×4", "oversample", 1.);
+    dock.change("Release switch", "releaseon", 1.);
+    dock.change("Bass comp", "lowcomp", 1.);
+    dock.press("Oscillators");
+    dock.change("16", "polyphony", 1.);
+    dock.change("5", "polyphony", 0.);
+    dock.press("Mixer");
+    dock.change("Pink", "noisecolor", 1.);
+    dock.change("×5", "unison", 1.);
+    let after = values(&dock.session);
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(values(&dock.session)[index("unison")], 0.);
+    dock.session.redo(dock.session.stamp()).unwrap();
+    assert_eq!(values(&dock.session), after);
+}
+
+fn strike(renderer: &mut ndms_engine::Renderer) -> Vec<[f32; 2]> {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    renderer
+        .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: LiveMidiKind::NoteOn {
+                pitch: 63,
+                velocity: 0.82,
+                note_id: 1,
+            },
+        })])
+        .unwrap();
+    let mut frames = vec![[0.; 2]; 4096];
+    for chunk in frames.chunks_mut(128) {
+        renderer.process_live_preview(chunk, None);
+    }
+    assert!(frames.iter().flatten().all(|v| v.is_finite()));
+    assert!(frames.iter().flatten().any(|v| v.abs() > 1e-4));
+    frames
+}
+
+fn render(session: &ProjectSession) -> Vec<[f32; 2]> {
+    strike(&mut ndms_engine::Renderer::prepare(session.document(), 48000).unwrap())
+}
+
+impl Dock {
+    fn type_value(&mut self, label: &str, input: &str, id: &str, expected: f32) {
+        self.press(label);
+        let (_, edits) = self.frame(vec![
+            Event::Text(input.into()),
+            Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(edits.len(), 1, "{id} {input} {edits:?}");
+        self.session.apply(self.session.stamp(), &edits).unwrap();
+        assert!(
+            (values(&self.session)[index(id)] - expected).abs() < 1e-6,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn pentad_poly_mod_and_wheel_destinations_change_audio_without_replacing_the_patch() {
+    let mut dock = Dock::new();
+    dock.press("Poly Mod");
+    dock.position("0 active routes per voice");
+    let dry = render(&dock.session);
+    dock.type_value("0.0", "6.5", "pmenv", 0.65);
+    assert_eq!(dry, render(&dock.session));
+    dock.change("Osc A freq", "pmfreqa", 1.);
+    let modulated = render(&dock.session);
+    assert_ne!(modulated, dry);
+    dock.type_value("0.0", "4", "pmoscb", 0.4);
+    dock.change("Osc A PW", "pmpwa", 1.);
+    dock.change("Filter cutoff", "pmfilter", 1.);
+    dock.position("6 active routes per voice");
+    dock.change("Freq A", "wmfreqa", 0.);
+    dock.change("Freq B", "wmfreqb", 0.);
+    dock.change("PW A", "wmpwa", 1.);
+    dock.change("PW B", "wmpwb", 1.);
+    dock.change("Wheel filter", "wmfilter", 1.);
+    dock.change("Square", "lfosquare", 1.);
+    dock.change("Sync", "lfosync", 1.);
+    dock.position("1/8.");
+    dock.type_value("0%", "70%", "modwheel", 0.7);
+    let unpitched = render(&dock.session);
+    dock.change("Freq B", "wmfreqb", 1.);
+    let pitched = render(&dock.session);
+    assert_ne!(unpitched, pitched);
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(render(&dock.session), unpitched);
+    dock.session.redo(dock.session.stamp()).unwrap();
+    assert_eq!(render(&dock.session), pitched);
+}
+
+#[test]
+fn pentad_vintage_seed_rerolls_are_undoable_and_survive_reopen() {
+    let mut dock = Dock::new();
+    let original = values(&dock.session);
+    let played = render(&dock.session);
+    let changes = dock.click("Re-roll");
+    assert_eq!(changes.len(), 1);
+    dock.session.apply(dock.session.stamp(), &changes).unwrap();
+    let current = values(&dock.session);
+    let mut want = original.clone();
+    want[index("seed")] = current[index("seed")];
+    assert_eq!(want, current);
+    assert_ne!(current, original);
+    let rerolled = render(&dock.session);
+    assert_ne!(played, rerolled);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pentad.nota");
+    ndms_storage::save_as(dock.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), current);
+    assert_eq!(render(&reopened), rerolled);
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(render(&dock.session), played);
+    dock.session.redo(dock.session.stamp()).unwrap();
+    assert_eq!(render(&dock.session), rerolled);
+    dock.press("Filter");
+    dock.press("Voices");
+    let changes = dock.click("Re-roll");
+    dock.session.apply(dock.session.stamp(), &changes).unwrap();
+    assert_ne!(render(&dock.session), rerolled);
 }

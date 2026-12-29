@@ -1815,6 +1815,18 @@ impl DeviceEditor {
                             bass::show(ui, card, chain, &params, commands, observed, Some(wheel))
                         }
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
+                        Some(pentad::KIND) => pentad::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            },
+                        ),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
                         Some(rhythm::KIND) => {
                             let live = rhythm::Live {
@@ -1879,7 +1891,7 @@ impl DeviceEditor {
                     }
                     if !matches!(
                         instrument_kind,
-                        Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
+                        Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND | pentad::KIND)
                     ) {
                         let stamp = chain.session.stamp();
                         envelope::show(
@@ -1951,6 +1963,7 @@ impl DeviceEditor {
                                 | aurora::KIND
                                 | flux::KIND
                                 | volt::KIND
+                                | pentad::KIND
                         )
                     );
                 if !has_parameter_controls {
