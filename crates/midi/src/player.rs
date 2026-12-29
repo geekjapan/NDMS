@@ -1306,6 +1306,48 @@ impl MidiPlayer {
         self.articulation.set_enabled(track, enabled);
     }
 
+    /// Compare the events a seek would restore here, using the two players' reserved
+    /// buffers. Note IDs include loop occurrences and distinguish simultaneous unisons.
+    pub fn same_arrangement_at(
+        &mut self,
+        timeline: &MidiTimeline,
+        next: &mut Self,
+        replacement: &MidiTimeline,
+        frame: u64,
+        phase: f64,
+    ) -> bool {
+        let chase =
+            |timeline: &MidiTimeline, events: &mut Vec<Scheduled>| -> Result<(), MidiError> {
+                let clock =
+                    Clock::anchored(&timeline.tempo, timeline.sample_rate, 0.0, phase, 0.0, None);
+                events.clear();
+                let mut sink = Sink::new(events, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
+                for track in &timeline.tracks {
+                    for lane in &track.controllers {
+                        lane.schedule_timeline(track.destination, &clock, true, &mut sink)?;
+                    }
+                    for clip in &track.arrangements {
+                        clip.schedule(
+                            track.destination,
+                            &clock,
+                            Placement::Arrangement,
+                            true,
+                            timeline.seed,
+                            &mut sink,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+        chase(timeline, &mut self.scratch).is_ok()
+            && chase(replacement, &mut next.scratch).is_ok()
+            && self
+                .scratch
+                .iter()
+                .map(|e| e.event)
+                .eq(next.scratch.iter().map(|e| e.event))
+    }
+
     /// Align a freshly initialized player with a running indexed Arrangement.
     /// The caller retains its current instrument and controller state.
     pub fn sync_arrangement(&mut self, frame: u64) {
