@@ -7,7 +7,7 @@ use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 use super::*;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
-use ndms_session::SongMidiTarget;
+use ndms_session::{SongMidiMapping, SongMidiTarget};
 
 const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
     (Target::Play, ProfileAction::Play, "Play"),
@@ -91,7 +91,7 @@ fn key(control: Control) -> String {
 pub(super) struct Song {
     changes: Vec<(Target, Change)>,
     pub(super) learn: bool,
-    learned: Vec<(SongMidiTarget, LaunchMapping, String)>,
+    learned: Vec<SongMidiMapping>,
     picker: Option<Target>,
     allow_transport: bool,
 }
@@ -101,7 +101,6 @@ impl Song {
         self.learned = session
             .into_iter()
             .flat_map(ProjectSession::song_midi_mappings)
-            .map(|(target, mapping, name)| (target, mapping, name.to_owned()))
             .collect();
         let changes = session
             .map(ProjectSession::controller_overrides)
@@ -174,6 +173,7 @@ impl Song {
         if enabled {
             apply(
                 SongMidiTarget::Mixer(target),
+                None,
                 MappingRange::default(),
                 signal,
                 was_pressed,
@@ -187,7 +187,7 @@ impl Song {
     pub(super) fn claims(&self, control: Control) -> bool {
         control
             .launch_source()
-            .is_some_and(|source| self.learned.iter().any(|(_, m, _)| m.source == source))
+            .is_some_and(|source| self.learned.iter().any(|m| m.mapping.source == source))
     }
 
     pub(super) fn dispatch(
@@ -197,14 +197,23 @@ impl Song {
         session: &ProjectSession,
         edits: &mut Edits,
     ) {
-        for (target, m, _) in &self.learned {
+        for row in &self.learned {
+            let m = row.mapping;
             if Some(m.source) == signal.control.launch_source() {
                 let range = MappingRange {
                     min: m.min,
                     max: m.max,
                     invert: m.invert,
                 };
-                apply(*target, range, signal, was_pressed, session, edits);
+                apply(
+                    row.target,
+                    row.parameter_id.as_deref(),
+                    range,
+                    signal,
+                    was_pressed,
+                    session,
+                    edits,
+                );
             }
         }
     }
@@ -212,6 +221,7 @@ impl Song {
 
 fn apply(
     target: SongMidiTarget,
+    parameter_id: Option<&str>,
     range: MappingRange,
     signal: Signal,
     was_pressed: bool,
@@ -237,7 +247,9 @@ fn apply(
             parameter,
             custom,
         } => {
-            let Some(target) = device::Target::from_song(session, device, parameter, custom) else {
+            let Some(target) =
+                device::Target::from_song(session, device, parameter, custom, parameter_id)
+            else {
                 return;
             };
             LearnTarget::Device(target)
@@ -293,7 +305,16 @@ impl Controller {
             self.pending = None;
             self.follow_selection = false;
         }
-        for (i, (target, binding, name)) in self.song.learned.iter().enumerate() {
+        for (
+            i,
+            SongMidiMapping {
+                target,
+                mapping: binding,
+                name,
+                ..
+            },
+        ) in self.song.learned.iter().enumerate()
+        {
             ui.push_id(("song-midi", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let title = match target {

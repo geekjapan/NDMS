@@ -55,7 +55,10 @@ fn range_edits_preserve_extensions_and_leave_scoped_controls_tools_and_transport
     let doc = save_as(session.document(), &temp.path().join("mapped.nota")).unwrap();
     session.mark_saved_as(doc.clone()).unwrap();
     let mut reopened = ProjectSession::new(doc);
-    let (address, control, name) = reopened.song_midi_mappings().next().unwrap();
+    let learned = reopened.song_midi_mappings().next().unwrap();
+    let control = learned.mapping;
+    let address = learned.target;
+    let name = learned.name.as_str();
     assert_eq!(
         (control.min, control.max, control.invert, name),
         (0.2, 0.9, true, "Parameter")
@@ -74,7 +77,10 @@ fn range_edits_preserve_extensions_and_leave_scoped_controls_tools_and_transport
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().midi_map_rows(), prior);
     session.redo(session.stamp()).unwrap();
-    assert_eq!(session.song_midi_mappings().next().unwrap().1, control);
+    assert_eq!(
+        session.song_midi_mappings().next().unwrap().mapping,
+        control
+    );
 }
 
 #[test]
@@ -110,11 +116,11 @@ fn audio_and_midi_mappings_follow_device_moves_and_are_removed_with_their_owner(
         .unwrap();
         assert_eq!(song.document().midi_map_rows()[4]["TrackIndex"], 1);
         assert_eq!(song.document().midi_map_rows()[4]["DeviceIndex"], 0);
-        assert_eq!(song.song_midi_mappings().last().unwrap().0, target);
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target);
         song.apply_manual(song.stamp(), &[Command::RemoveDevice { device }])
             .unwrap();
         assert_eq!(song.song_midi_mappings().count(), 1);
         song.undo(song.stamp()).unwrap();
-        assert_eq!(song.song_midi_mappings().last().unwrap().0, target);
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target);
     }
 }

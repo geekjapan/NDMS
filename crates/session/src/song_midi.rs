@@ -29,19 +29,27 @@ pub enum SongMidiTarget {
     },
 }
 
-// Nota uses the effect index for kind 0/2. An instrument has no effect slot.
+pub struct SongMidiMapping {
+    pub target: SongMidiTarget,
+    pub mapping: LaunchMapping,
+    pub name: String,
+    pub parameter_id: Option<String>,
+}
+
+// InstrumentCardEditing.LearnTarget uses PluginParam (-1) for the instrument.
+// The two effect chains use their own indices and distinct kinds.
 fn device_fields(kind: DeviceKind, slot: usize) -> (i64, i64) {
     match kind {
         DeviceKind::Audio => (0, slot as i64),
         DeviceKind::Midi => (2, slot as i64),
-        DeviceKind::Instrument => (0, -1),
+        DeviceKind::Instrument => (1, -1),
     }
 }
 
 pub(crate) fn device_position(row: &Value) -> Option<DevicePosition> {
     let track = row_index(row, "TrackIndex")?;
     let (kind, index) = match (row["Kind"].as_i64()?, row["DeviceIndex"].as_i64()?) {
-        (0, -1) if row.get("NdmsCustom").is_some() => (DeviceKind::Instrument, 0),
+        (1, -1) => (DeviceKind::Instrument, 0),
         (0, index) if index >= 0 => (DeviceKind::Audio, index as usize),
         (2, index) if index >= 0 => (DeviceKind::Midi, index as usize),
         _ => return None,
@@ -82,9 +90,7 @@ impl ProjectSession {
         Some((self.track_id(pos.track)?, pos.kind, code))
     }
 
-    pub fn song_midi_mappings(
-        &self,
-    ) -> impl Iterator<Item = (SongMidiTarget, LaunchMapping, &str)> + '_ {
+    pub fn song_midi_mappings(&self) -> impl Iterator<Item = SongMidiMapping> + '_ {
         self.document().midi_map_rows().iter().filter_map(|row| {
             if !global(row) {
                 return None;
@@ -94,11 +100,15 @@ impl ProjectSession {
                 return None;
             }
             let kind = row["Kind"].as_i64()?;
-            let target = if matches!(kind, 0 | 2) {
+            let target = if matches!(kind, 0..=2) {
                 let pos = device_position(row)?;
                 let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                 let node = device::node(self.document().manifest(), pos);
                 let code = builtin(node, pos.kind)?;
+                // The instrument mapping path currently supports Custom controls only.
+                if pos.kind == DeviceKind::Instrument && code != 20 {
+                    return None;
+                }
                 if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
                     return None;
                 }
@@ -122,11 +132,15 @@ impl ProjectSession {
                 }
                 SongMidiTarget::Mixer(target)
             };
-            Some((
+            Some(SongMidiMapping {
                 target,
                 mapping,
-                row["DisplayName"].as_str().unwrap_or_default(),
-            ))
+                name: row["DisplayName"].as_str().unwrap_or_default().to_owned(),
+                parameter_id: row["ParamId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+            })
         })
     }
 }
@@ -161,9 +175,7 @@ pub(crate) fn edit(
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
             let (kind, slot) = device_fields(pos.kind, pos.index);
-            if parameter > i32::MAX as usize
-                || (pos.kind == DeviceKind::Instrument && custom.is_none())
-            {
+            if parameter > i32::MAX as usize || (pos.kind == DeviceKind::Instrument && code != 20) {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
             }
             (
@@ -194,6 +206,10 @@ pub(crate) fn edit(
         "Channel":channel,"Number":number,"RangeMin":mapping.min,"RangeMax":mapping.max,"Invert":mapping.invert,"DisplayName":name});
     if let Some(binding) = custom {
         update["NdmsCustom"] = json!(binding);
+        if kind == 1 {
+            // CustomInstrument::pluginParamId is the authored parameter name.
+            update["ParamId"] = json!(name);
+        }
     }
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);

@@ -81,6 +81,42 @@ fn label(stage: DeviceKind) -> &'static str {
     }
 }
 
+pub(super) fn from_nota(
+    session: &ProjectSession,
+    host: Target,
+    parameter_id: Option<&str>,
+) -> Option<Target> {
+    let device = Device {
+        track: host.track,
+        id: host.id,
+        stage: host.stage,
+    };
+    let controls = Review::controller_parameters(session, device)?;
+    let slot = |index: usize| {
+        controls
+            .parameters
+            .iter()
+            .find(|p| usize::from(p.slot) == index)
+    };
+    let parameter = match (host.stage, parameter_id) {
+        (DeviceKind::Instrument, Some(id)) => controls
+            .parameters
+            .iter()
+            .find(|p| p.name == id)
+            .or_else(|| slot(id.strip_prefix("slot")?.parse().ok()?))?,
+        _ => slot(host.index)?,
+    };
+    Some(Target {
+        child: Some(ChildPath::Custom(Path {
+            stage: host.stage,
+            binding: controls.binding,
+            parameter: parameter.id,
+        })),
+        index: usize::from(parameter.slot),
+        ..host
+    })
+}
+
 pub(super) fn choices(
     session: &ProjectSession,
     host: Target,

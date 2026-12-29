@@ -89,6 +89,7 @@ impl Target {
         id: DeviceId,
         index: usize,
         custom: Option<ndms_session::CustomMidiParameter>,
+        parameter_id: Option<&str>,
     ) -> Option<Self> {
         let (track, stage, code) = session.song_midi_device(id)?;
         let mut target = Self {
@@ -105,14 +106,9 @@ impl Target {
                 target.child = Some(ChildPath::Custom(custom::Path::restore(stage, saved)))
             }
             (Some(_), None) => {
-                // A Nota file has the parameter slot only. Resolve it against the current
-                // reviewed controls. The desktop checks the local grant before dispatch.
-                let mut controls = Vec::new();
-                custom::choices(session, target, 0, &mut controls);
-                return controls
-                    .into_iter()
-                    .find(|(t, _)| t.index == index)
-                    .map(|(t, _)| t);
+                // Resolve a native Nota row without an NDMS program binding against
+                // the reviewed controls. Dispatch still requires the local grant.
+                return custom::from_nota(session, target, parameter_id);
             }
             (None, None) => {}
             (None, Some(_)) => return None,

@@ -408,6 +408,23 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
     }
     let dir = tempfile::tempdir().unwrap();
     let copy = ndms_storage::save_as(session.document(), &dir.path().join("Learn.nota")).unwrap();
+    let instrument = &copy.midi_map_rows()[1];
+    assert_eq!(instrument["Kind"], 1);
+    assert_eq!(instrument["ParamId"], "level");
+    assert_eq!(instrument["DeviceIndex"], -1);
+    let mut nota = copy.clone();
+    let native = &mut nota.edit_midi_map().unwrap()[1];
+    *native = json!({"Kind":1, "DeviceIndex":-1, "TrackIndex":0,
+                  "ParamIndex":3, "ParamId":"level", "Channel":1, "Number":16,
+                  "DisplayName":"Lead level", "SourceKind":0});
+    let original = ProjectSession::new(nota);
+    let expected = original
+        .device_id(original.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let result = poll(&mut controller(), &original, &[[0xb1, 16, 127]]);
+    assert!(
+        matches!(result.as_slice(),[Command::SetCustomDeviceParameter{device,..}] if *device==expected)
+    );
     let reopened = ProjectSession::new(copy);
     let track = reopened.track_id(0).unwrap();
     let mut c = controller();
