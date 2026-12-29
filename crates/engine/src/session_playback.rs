@@ -397,11 +397,21 @@ impl Renderer {
     }
 
     pub fn stop_slot(&mut self, track: usize) -> Result<u64, SceneError> {
+        self.stop_slot_with_transport(track, true)
+    }
+
+    pub fn stop_slot_with_transport(
+        &mut self,
+        track: usize,
+        playing: bool,
+    ) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
-        self.midi
-            .as_mut()
-            .ok_or(SceneError::Unavailable)?
-            .stop_slot(self.position, track)
+        let midi = self.midi.as_mut().ok_or(SceneError::Unavailable)?;
+        // As for a group stop, leave the clock unselected until the first launch.
+        if !playing && !midi.player.has_active_or_pending_slots() {
+            return Ok(self.position);
+        }
+        midi.stop_slot(self.position, track)
     }
 
     /// Stop only slots of this scene on the persisted global launch grid.

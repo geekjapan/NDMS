@@ -1524,7 +1524,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::CancelScene)
+        self.submit_session(stamp, SessionCommand::CancelScene(None))
     }
 
     /// Cancel only if this scene is still pending when the callback dispatches the request.
@@ -1533,14 +1533,7 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.request_session_playback(
-            stamp,
-            SessionPlayback::CancelSceneIfPending {
-                scene,
-                revision: None,
-            },
-            None,
-        )
+        self.submit_session(stamp, SessionCommand::CancelScene(Some(scene)))
     }
 
     pub fn return_to_arrangement(

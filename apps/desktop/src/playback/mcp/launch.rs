@@ -234,3 +234,39 @@ fn rolling_launch_keeps_arrangement_and_cancel_does_not_cut_the_active_slot() {
         }
     ));
 }
+
+#[test]
+fn idle_track_stop_cannot_turn_on_the_arrangement_at_the_next_launch() {
+    let (session, mut control, mut audio) = fixture();
+    let track = session.track_id(0).unwrap();
+    dispatch(
+        &mut control,
+        &mut audio,
+        &session,
+        SessionAction::StopSlot { track },
+    );
+    assert!(!control.play_after_group_launch(stamp(&session)));
+    dispatch(&mut control, &mut audio, &session, slot(&session, 0));
+    assert!(control.play_after_group_launch(stamp(&session)));
+    let mut frames = [[0.; 2]; 256];
+    audio.process(&mut frames);
+    assert!(frames.iter().flatten().all(|v| *v == 0.));
+}
+
+#[test]
+fn cancelling_a_row_also_withdraws_an_individually_queued_slot_in_that_row() {
+    let (session, mut control, mut audio) = fixture();
+    dispatch(&mut control, &mut audio, &session, slot(&session, 1));
+    for (scene, was_pending) in [(0, false), (1, true), (1, false)] {
+        assert_eq!(
+            dispatch(
+                &mut control,
+                &mut audio,
+                &session,
+                SessionAction::CancelScene { scene }
+            ),
+            SessionOutcome::Canceled { was_pending }
+        );
+    }
+    assert!(!control.play_after_group_launch(stamp(&session)));
+}
