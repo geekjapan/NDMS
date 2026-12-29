@@ -8,7 +8,7 @@ use ndms_project::PreparedAudio;
 use ndms_session::{ProjectSession, SampleInstrumentKind};
 
 use crate::{
-    analysis::{AnalysisPanel, SampleCandidate, detect_root},
+    analysis::{AnalysisPanel, SampleCandidate},
     browser::{BrowserState, SharedFile},
 };
 
@@ -68,7 +68,7 @@ impl Sample {
     fn detected_root(&self) -> Option<u8> {
         match self {
             Self::Decoded(sample) => sample.detected_root,
-            Self::File(file) => detect_root(file.name()),
+            Self::File(file) => ndms_instruments::detect_root(file.name()),
         }
     }
 
@@ -176,7 +176,7 @@ impl super::Grants {
                 continue;
             };
             if first {
-                ui.small("Share the current sample's duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.");
+                ui.small("Share the current sample's duration, format, sound boundaries and the root note in its name. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.");
                 first = false;
             }
             let name = row["name"].as_str().unwrap_or("Untitled");

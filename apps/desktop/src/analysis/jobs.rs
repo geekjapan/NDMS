@@ -481,7 +481,7 @@ fn sample_candidate(
         detected_root: path
             .file_name()
             .and_then(|file| file.to_str())
-            .and_then(super::sharing::detect_root),
+            .and_then(ndms_instruments::detect_root),
     })
 }
 

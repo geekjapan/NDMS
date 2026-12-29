@@ -447,7 +447,7 @@ impl McpServer {
         Ok(())
     }
 
-    /// The local owner's checkbox is available only for prepared audio outside a catalog grant.
+    /// The local owner's checkbox is available for the song's own samples outside a catalog grant.
     pub fn prepared_sample_sharing(
         &self,
         session: &ProjectSession,
@@ -460,7 +460,8 @@ impl McpServer {
             .prepared_sample_sharing(session, track)
     }
 
-    /// Authorize the current instrument and its exact prepared audio for this connection.
+    /// Authorize the current instrument and its exact audio for this connection.
+    /// This reads the file of a sample that is not in memory.
     pub fn share_prepared_sample(
         &mut self,
         session: &ProjectSession,
