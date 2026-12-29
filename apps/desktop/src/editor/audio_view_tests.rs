@@ -114,7 +114,7 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -665,17 +665,13 @@ fn visible_neighbor_adsr_controls_preview_both_waveforms_without_handles() {
     check_adsr_draft(false);
 }
 
-fn check_adsr_draft(pick_adsr: bool) {
-    let mut session = session(json!({
-        "sample": SAMPLE, "startBeat": 1, "lengthFrames": 96_000, "reversed": true,
-        "adsr": {"attack": 1, "sustain": 1}
-    }));
-    let assets = assets(vec![[0.8, -0.6]; 96_000]);
-    let initial = Song::read(&session, &assets);
-    let track = &initial.tracks[0];
-    let id = clip_id(&session, track, 0).unwrap();
+fn linked_canvas(
+    track: TrackId,
+    assets: Assets,
+    editor_height: f32,
+) -> impl FnMut(&ProjectSession, Vec<Event>) -> (FullOutput, Vec<Command>) {
     let selection = Some(Selection {
-        track: track.id,
+        track,
         clip: Some(0),
     });
     let ctx = Context::default();
@@ -687,8 +683,7 @@ fn check_adsr_draft(pick_adsr: bool) {
     arrangement.selection = selection;
     arrangement.pixels_per_beat = 80.0;
 
-    let editor_height = if pick_adsr { 420.0 } else { 750.0 };
-    let mut draw = |session: &ProjectSession, events| {
+    move |session: &ProjectSession, events| {
         let song = Song::read(session, &assets);
         let mut commands = Vec::new();
         let output = ctx.run(
@@ -727,7 +722,41 @@ fn check_adsr_draft(pick_adsr: bool) {
             },
         );
         (output, commands)
-    };
+    }
+}
+
+fn waveform_height(output: &FullOutput, color: Color32, share: f32, in_editor: bool) -> f32 {
+    let ink = color.gamma_multiply(140.0 / 255.0);
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) if (shape.clip_rect.top() >= 350.0) == in_editor => {
+                Some((shape.clip_rect, mesh))
+            }
+            _ => None,
+        })
+        .find_map(|(rect, mesh)| {
+            let x = rect.left() + share * rect.width();
+            mesh.vertices
+                .iter()
+                .filter(|vertex| vertex.color == ink && (vertex.pos.x - x).abs() <= 0.5)
+                .map(|vertex| (vertex.pos.y - rect.center().y).abs())
+                .max_by(f32::total_cmp)
+        })
+        .unwrap_or_else(|| panic!("missing waveform in_editor={in_editor}"))
+}
+
+fn check_adsr_draft(pick_adsr: bool) {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 1, "lengthFrames": 96_000, "reversed": true,
+        "adsr": {"attack": 1, "sustain": 1}
+    }));
+    let assets = assets(vec![[0.8, -0.6]; 96_000]);
+    let initial = Song::read(&session, &assets);
+    let track = &initial.tracks[0];
+    let id = clip_id(&session, track, 0).unwrap();
+    let mut draw = linked_canvas(track.id, assets, if pick_adsr { 420.0 } else { 750.0 });
     let (closed, _) = draw(&session, vec![]);
     let opening = if pick_adsr {
         let header = closed
@@ -808,32 +837,13 @@ fn check_adsr_draft(pick_adsr: bool) {
             "shown controls should not enable waveform handles"
         );
     }
-    let waveform_height = |output: &FullOutput, share: f32, in_editor| {
-        let ink = track_color(track.color).gamma_multiply(140.0 / 255.0);
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Mesh(mesh) if (shape.clip_rect.top() >= 350.0) == in_editor => {
-                    Some((shape.clip_rect, mesh))
-                }
-                _ => None,
-            })
-            .find_map(|(rect, mesh)| {
-                let x = rect.left() + share * rect.width();
-                mesh.vertices
-                    .iter()
-                    .filter(|vertex| vertex.color == ink && (vertex.pos.x - x).abs() <= 0.5)
-                    .map(|vertex| (vertex.pos.y - rect.center().y).abs())
-                    .max_by(f32::total_cmp)
-            })
-            .unwrap_or_else(|| panic!("missing waveform in_editor={in_editor}"))
-    };
     for (start, during, end, beat_share, expected_attack, expected_curve) in cases {
         let heights = |output: &FullOutput| {
-            [false, true].map(|pane| waveform_height(output, beat_share, pane))
+            [false, true]
+                .map(|pane| waveform_height(output, track_color(track.color), beat_share, pane))
         };
-        let full = [false, true].map(|pane| waveform_height(&open, 0.25, pane));
+        let full =
+            [false, true].map(|pane| waveform_height(&open, track_color(track.color), 0.25, pane));
         assert!(full.into_iter().all(|height| height > 5.0), "{full:?}");
         let normal = heights(&open);
         let stamp = session.stamp();
@@ -1067,7 +1077,7 @@ fn envelope_draw_and_line_are_staged_until_release_and_cancel_on_revision_change
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Path(path)
-                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(themed(AMBER))
                     && path.points.len() == 2 =>
             {
                 Some([path.points[0], path.points[1]])
@@ -1174,7 +1184,7 @@ fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
             Shape::LineSegment {
                 points: [a, b],
                 stroke,
-            } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+            } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1372,7 +1382,7 @@ fn wave_rect(output: &FullOutput) -> Rect {
         .iter()
         .find_map(|entry| match &entry.shape {
             Shape::Rect(shape)
-                if shape.fill == WELL
+                if shape.fill == color(WELL)
                     && shape.rect.width() > 400.0
                     && shape.rect.height() > 80.0 =>
             {
@@ -1443,7 +1453,7 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             let (preview, edits) = draw(vec![Event::PointerMoved(end)]);
             assert!(edits.is_empty());
             assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==INK)));
+                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==color(INK))));
             if cancel {
                 assert!(
                     draw(vec![envelope_key(Key::Escape, Modifiers::NONE)])
@@ -1599,7 +1609,7 @@ fn envelope_path(output: &FullOutput) -> &[Pos2] {
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Path(path)
-                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(themed(AMBER))
                     && path.points.len() >= 2 =>
             {
                 Some(path.points.as_slice())
@@ -1660,7 +1670,7 @@ fn envelope_menu_transforms_and_inserts_shapes_as_separate_undo_steps() {
     assert!(commands.is_empty());
     assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
     assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(SUBTLE)
+        &shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(themed(SUBTLE))
             && path.points.len() > 100
     )), "shape preview draws before inserting");
     assert_eq!(authored(&session), reversed);
@@ -2326,19 +2336,19 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.25), vec2(0., 1.), true));
         assert!(commands.is_empty());
-        assert!(has_line(&output, INK, 0.25));
-        assert!(has_line(&output, INK, 0.85));
+        assert!(has_line(&output, color(INK), 0.25));
+        assert!(has_line(&output, color(INK), 0.85));
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.4), vec2(-1., 0.), false));
         assert!(commands.is_empty());
-        assert!(has_line(&output, INK, 0.13));
+        assert!(has_line(&output, color(INK), 0.13));
         if warp {
-            assert!(has_line(&output, AMBER, 0.43));
+            assert!(has_line(&output, color(AMBER), 0.43));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
-        assert!(has_line(&output, SUBTLE, 0.0));
+        assert!(has_line(&output, color(SUBTLE), 0.0));
         let (output, _) = view.click(&session, 0, 4., &output, "Sample");
-        assert!(has_line(&output, INK, 0.13));
+        assert!(has_line(&output, color(INK), 0.13));
         let start = at(0.13);
         let end = at(0.43);
         view.draw(
@@ -2547,7 +2557,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
                 assert!((beat - expected).abs() < 1e-6, "{beat} vs {expected}");
                 assert!(seeking.shapes.iter().any(|shape| {
                     matches!(&shape.shape, Shape::LineSegment { points: [a,b], stroke }
-                        if stroke.color == SUBTLE && a.x == b.x && (a.x-ruler.x).abs() < 0.5
+                        if stroke.color == color(SUBTLE) && a.x == b.x && (a.x-ruler.x).abs() < 0.5
                         && a.y.min(b.y) <= rect.top()+1. && a.y.max(b.y) >= rect.bottom()-1.)
                 }));
                 let (_, edits) = view.draw(&session, index, beat, vec![button(ruler, false)]);
@@ -2591,7 +2601,7 @@ fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order()
                 )
             };
             let line = |output: &FullOutput, at: Pos2| {
-                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
+                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
             };
             assert!(line(&output, at(1.25)));
             let ruler = pos2(at(2.).x, rect.top() + 4.);
@@ -2625,7 +2635,7 @@ fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order()
             let x = rect.left() + rect.width() * 1.25 / 4.;
             assert!(line(&output, pos2(x, 0.)));
             assert!(output.shapes.iter().any(
-                |s| matches!(&s.shape,Shape::Circle(c) if c.fill==AMBER && (c.center.x-x).abs()<0.6)
+                |s| matches!(&s.shape,Shape::Circle(c) if c.fill==themed(AMBER) && (c.center.x-x).abs()<0.6)
             ));
             let point = rect.left_center().lerp(rect.right_center(), 0.5);
             let (_, commands) = view.draw(
@@ -2684,7 +2694,7 @@ fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phas
         );
         let (preview, commands) = view.draw(&session, 0, 8., vec![Event::PointerMoved(to)]);
         assert!(commands.is_empty());
-        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-to.x).abs()<0.5)));
+        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-to.x).abs()<0.5)));
         let mut events = vec![button(to, false)];
         if cancel {
             events.push(envelope_key(Key::Escape, Modifiers::NONE));
@@ -2764,11 +2774,10 @@ fn envelope_refits_after_reverse_until_the_user_zooms_manually() {
     let rect = wave_rect(&output);
     let point_at = |output: &FullOutput, x: f32| {
         assert!(
-            output
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill==AMBER &&
-            (c.center.x - rect.left() - x * rect.width()).abs() < 0.75)),
+            output.shapes.iter().any(
+                |s| matches!(&s.shape, Shape::Circle(c) if c.fill==themed(AMBER) &&
+            (c.center.x - rect.left() - x * rect.width()).abs() < 0.75)
+            ),
             "point missing at {x}"
         );
     };
@@ -2897,3 +2906,5 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(authored(&session), initial);
 }
+
+mod linked_edits;

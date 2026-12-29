@@ -831,12 +831,22 @@ impl McpServer {
             {
                 return None;
             }
-            let access = if routing.allow_output_edit || access == ScriptMidiAccess::Suspended {
+            // The script grant identifies one output only. Never pick a sibling implicitly.
+            let [port] = routing.selected_outputs.as_slice() else {
+                return None;
+            };
+            let access = if port.allow_edit || access == ScriptMidiAccess::Suspended {
                 access
             } else {
                 ScriptMidiAccess::List
             };
-            Some((routing.generation, routing.selected_output.clone()?, access))
+            let scoped = crate::SelectedMidiOutput {
+                project_uid: port.project_uid.clone(),
+                handle: port.handle,
+                name: String::new(),
+                allow_edit: false,
+            };
+            Some((routing.generation, scoped, access))
         });
         let mut state = self.catalogs.lock().expect("MCP catalog lock");
         if state.host.script_output != output {
@@ -884,6 +894,7 @@ impl McpServer {
             state.host.live_lease = Arc::default();
         }
         state.host.midi_effects = None;
+        state.host.instruments = None;
         state.diagnostics = view;
         Ok(())
     }
@@ -900,6 +911,27 @@ impl McpServer {
         let mut state = self.catalogs.lock().expect("MCP catalog lock");
         if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
             state.host.midi_effects = Some((stamp, Arc::new(read)));
+        }
+    }
+
+    /// Attach running instruments to this diagnostics publication. Publishing new diagnostics revokes them.
+    /// `playing` is the transport state the audio callback has applied. Readings stop at the next Play or Stop.
+    pub fn set_instrument_reader(
+        &mut self,
+        stamp: Stamp,
+        playing: bool,
+        read: impl Fn(&ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
+            state.host.instruments = Some(crate::host_request::InstrumentView {
+                stamp,
+                playing,
+                read: Arc::new(read),
+            });
         }
     }
 
@@ -1702,6 +1734,7 @@ impl Drop for McpServer {
             catalogs.audio_inputs = None;
             catalogs.diagnostics = None;
             catalogs.host.midi_effects = None;
+            catalogs.host.instruments = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;

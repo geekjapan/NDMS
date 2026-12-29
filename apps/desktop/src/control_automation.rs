@@ -120,10 +120,13 @@ impl Control<'_> {
         if let Some(action) = menu_inner(
             ui,
             response,
-            stamp,
-            resume.is_some(),
-            delete.is_some(),
-            !matches!(entry, Some(ValueEntry::Graph(_))),
+            Menu {
+                stamp,
+                control: Some(&self),
+                overridden: resume.is_some(),
+                automated: delete.is_some(),
+                resettable: !matches!(entry, Some(ValueEntry::Graph(_))),
+            },
             entry,
         ) {
             let request = match action {
@@ -204,16 +207,38 @@ pub(crate) fn menu(
     automated: bool,
     resettable: bool,
 ) -> Option<Choice> {
-    menu_inner(ui, response, stamp, overridden, automated, resettable, None)
+    menu_inner(
+        ui,
+        response,
+        Menu {
+            stamp,
+            control: None,
+            overridden,
+            automated,
+            resettable,
+        },
+        None,
+    )
+}
+
+struct Menu<'a> {
+    stamp: Stamp,
+    control: Option<&'a Control<'a>>,
+    overridden: bool,
+    automated: bool,
+    resettable: bool,
 }
 
 fn menu_inner(
     ui: &Ui,
     response: &Response,
-    stamp: Stamp,
-    overridden: bool,
-    automated: bool,
-    resettable: bool,
+    Menu {
+        stamp,
+        control,
+        overridden,
+        automated,
+        resettable,
+    }: Menu<'_>,
     entry: Option<ValueEntry<'_>>,
 ) -> Option<Choice> {
     let marker = response.rect.right_top() + vec2(-3.0, 3.0);
@@ -277,6 +302,9 @@ fn menu_inner(
                     .clicked()
             {
                 selected = Some(Choice::Delete);
+            }
+            if let Some(control) = control {
+                crate::midi_monitor::controller_menu(ui, control);
             }
             if selected.is_some() {
                 ui.close();

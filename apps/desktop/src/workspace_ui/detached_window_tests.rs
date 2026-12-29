@@ -12,6 +12,7 @@ use super::*;
 mod clip_scope;
 mod device_chain;
 mod modular;
+mod worn_paint;
 
 const ROOT: ViewportId = ViewportId::ROOT;
 
@@ -234,7 +235,7 @@ fn piano_cursor(output: &FullOutput) -> f32 {
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::LineSegment { points, stroke }
-                if stroke.color == AMBER && points[0].x == points[1].x =>
+                if stroke.color == color(AMBER) && points[0].x == points[1].x =>
             {
                 Some(points[0].x)
             }
@@ -1175,7 +1176,7 @@ fn piano_follow_line(output: &FullOutput) -> Option<(Rect, f32)> {
             points: [top, bottom],
             stroke,
         } = &entry.shape
-            && stroke.color == AMBER
+            && stroke.color == color(AMBER)
             && top.x == bottom.x
             && f64::from(top.y) >= roll.y0
             && (f64::from(bottom.y) - roll.y1).abs() < 0.1

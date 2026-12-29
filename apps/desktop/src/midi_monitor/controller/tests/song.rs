@@ -1329,3 +1329,5 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
             .is_empty()
     );
 }
+
+mod menu;

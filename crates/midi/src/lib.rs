@@ -193,6 +193,7 @@ struct Scheduled {
     sample: f64,
     event: MidiEvent,
     order: usize,
+    clip_control: bool,
     articulation: articulation::Event,
 }
 
@@ -226,6 +227,8 @@ impl Scheduled {
     fn key(self) -> (u64, u8, usize) {
         let priority = match (self.articulation, self.event.kind) {
             (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
+            // Nota dispatches the note queue before the clip expression queue at a tie.
+            _ if self.clip_control => 7,
             (_, event) => event.order_priority(),
         };
         (self.frame, priority, self.order)
@@ -340,6 +343,7 @@ struct Track {
     destination: Destination,
     kind: TrackKind,
     arrangements: Vec<clip::Clip>,
+    loop_resets: Vec<(f64, MidiEvent)>,
     slots: Vec<Slot>,
     no_stop: Vec<usize>,
     channels: u16,
@@ -418,6 +422,10 @@ impl MidiTimeline {
         let clock = clip::Clock::new(tempo, sample_rate);
         let mut arrangement = Vec::new();
         for (track_index, track) in timeline.tracks.iter().enumerate() {
+            track.schedule_loop_resets(
+                &clock,
+                &mut clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX),
+            )?;
             for (clip_index, clip) in track.arrangements.iter().enumerate() {
                 for (note_index, note) in clip.notes.iter().enumerate() {
                     timeline.arrangement_notes[note.id as usize] = Some(NoteIndex {

@@ -21,10 +21,18 @@ use controller::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller;
+
+pub(crate) fn controller_menu(
+    _ui: &mut eframe::egui::Ui,
+    _control: &crate::control_automation::Control<'_>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::controller_menu(_ui, _control);
+}
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ControllerInputScope, ScriptControllerSnapshot};
+pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1741,14 +1749,8 @@ fn f0140_controller_taps_follow_the_windows_own_tap_rule_until_a_take_lands() {
     assert_eq!(tap(&mut app), app.can_tap_tempo());
     assert!(app.recording.capturing());
 
-    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 20, 127]]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.recording.capturing() {
-        app.recording_tick(&ctx);
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
-    assert!(app.recording.busy());
+    app.recording.test_take_awaiting_review();
+    assert!(app.recording.busy() && !app.recording.capturing());
     assert!(app.can_tap_tempo());
     assert!(tap(&mut app));
     let session = &app.workspace.as_ref().unwrap().session;

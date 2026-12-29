@@ -433,7 +433,7 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     ));
     assert_eq!(
         ctx.style().visuals.widgets.active.bg_fill,
-        theme::AMBER_WELL
+        theme::color(theme::AMBER_WELL)
     );
     assert_eq!(accept(&mut app, "try_on_theme", trial)["wearing"], true);
     let temporary = appearance(&mut app);
@@ -455,7 +455,7 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 8);
     assert_eq!(
         ctx.style().visuals.widgets.active.bg_fill,
-        theme::AMBER_WELL
+        theme::color(theme::AMBER_WELL)
     );
 
     app.mcp.host.appearance.allow_render = true;

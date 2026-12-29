@@ -407,7 +407,7 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == MUTED && r.rect.size() == vec2(5., 7.) => {
+            Shape::Rect(r) if r.fill == themed(MUTED) && r.rect.size() == vec2(5., 7.) => {
                 Some(r.rect.center())
             }
             _ => None,

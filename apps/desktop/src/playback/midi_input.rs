@@ -404,6 +404,8 @@ fn performance_kind(
 
 impl Desktop {
     pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
+        self.settings
+            .poll_midi_inventory(ctx, self.mcp.host.needs_midi_inventory());
         self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
@@ -599,6 +601,29 @@ mod tests {
         let labels = frame(&mut app);
         assert!(labels.contains("Keyboard 17 · Connected"));
         assert!(labels.contains("Keyboard 1 · Not connected (16 MIDI input limit)"));
+
+        let mut inventory = app.settings.midi_inventory().unwrap().clone();
+        let unplugged = inventory.inputs.remove(1);
+        app.settings.set_midi_inventory(Ok(inventory.clone()));
+        opened.clear();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(Subscription::synthetic_for_test())
+        });
+        assert_eq!(opened, [1]);
+        let labels = frame(&mut app);
+        assert!(labels.contains("Unavailable MIDI input (2)"));
+        assert!(labels.contains("Keyboard 1 · Connected"));
+        assert!(app.settings.current.midi_input_limit_warning().is_none());
+        inventory.inputs.push(unplugged);
+        app.settings.set_midi_inventory(Ok(inventory));
+        opened.clear();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(Subscription::synthetic_for_test())
+        });
+        assert_eq!(opened, [2]);
+        assert!(frame(&mut app).contains("Keyboard 1 · Not connected (16 MIDI input limit)"));
 
         app.settings.current.set_performance_midi_input(2, false);
         opened.clear();

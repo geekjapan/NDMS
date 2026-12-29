@@ -94,6 +94,15 @@ fn owner<R: Send>(
     session: &mut ProjectSession,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_at(server, session, true, scenario)
+}
+
+fn owner_at<R: Send>(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
@@ -102,7 +111,7 @@ fn owner<R: Send>(
             server.poll_with_transport(
                 session,
                 TransportView {
-                    playing: true,
+                    playing,
                     position_beats: 2.5,
                 },
             );

@@ -257,6 +257,10 @@ impl InstrumentReadback {
         self.tracks.get(track)?.actions.as_ref()
     }
 
+    pub fn instrument_scope(&self, track: usize) -> Option<&ndms_instruments::InstrumentScope> {
+        self.tracks.get(track)?.synth_scope.as_ref()
+    }
+
     pub fn scope(&self, track: usize, output: &mut [f32]) -> usize {
         let Some(track) = self.tracks.get(track) else {
             return 0;

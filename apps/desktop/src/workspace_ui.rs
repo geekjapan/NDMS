@@ -684,7 +684,7 @@ impl Desktop {
                                 .map_or(tr("Untitled").into(), |path| path.to_string_lossy()),
                         );
                         if self.dirty() {
-                            ui.label(RichText::new(tr("Unsaved")).size(11.0).color(AMBER));
+                            ui.label(RichText::new(tr("Unsaved")).size(11.0).color(color(AMBER)));
                         }
                     }
                     if let Some(workspace) = &self.workspace
@@ -773,8 +773,11 @@ impl Desktop {
                     });
                 });
                 let rect = ui.max_rect();
-                ui.painter()
-                    .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0, color(LINE)),
+                );
             });
     }
 
@@ -1284,7 +1287,7 @@ impl Desktop {
                                     format!("{:.0} px/beat", workspace.arrangement.pixels_per_beat),
                                     10.0,
                                 )
-                                .color(MUTED),
+                                .color(color(MUTED)),
                             );
                             if ui
                                 .add_sized([28.0, 27.0], quiet_button("−"))
@@ -2562,8 +2565,11 @@ impl Desktop {
             ))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                ui.painter()
-                    .vline(rect.left() - 0.5, rect.y_range(), Stroke::new(1.0, LINE));
+                ui.painter().vline(
+                    rect.left() - 0.5,
+                    rect.y_range(),
+                    Stroke::new(1.0, color(LINE)),
+                );
                 ui.label(strong(tr("Inspector"), 16.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.inspector, Inspector::Selection, tr("Selection"));
@@ -2735,7 +2741,7 @@ impl Desktop {
                         if ui
                             .add_sized(
                                 [device_width, 20.0],
-                                Button::new(RichText::new(&end).size(11.0).color(MUTED))
+                                Button::new(RichText::new(&end).size(11.0).color(color(MUTED)))
                                     .frame(false)
                                     .truncate(),
                             )
@@ -2799,16 +2805,22 @@ impl Desktop {
                             if color != DANGER && self.show_audio_import_progress(ui, width) {
                                 return;
                             }
-                            let text =
-                                egui::Label::new(RichText::new(&status).size(11.0).color(color))
-                                    .truncate();
+                            let text = egui::Label::new(
+                                RichText::new(&status)
+                                    .size(11.0)
+                                    .color(crate::theme::color(color)),
+                            )
+                            .truncate();
                             ui.add_sized([width, 20.0], text).on_hover_text(&status);
                         });
                     }
                 });
                 let rect = ui.max_rect();
-                ui.painter()
-                    .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() + 0.5,
+                    Stroke::new(1.0, color(LINE)),
+                );
             });
     }
 
@@ -4113,7 +4125,11 @@ fn tap_tempo_button(
     if let Some(rect) = drawn.rect(dots_id) {
         let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);
         for dot in 0..4 {
-            let color = if dot < lit { AMBER } else { SUBTLE };
+            let color = if dot < lit {
+                color(AMBER)
+            } else {
+                role_color("BorderStrong", color(SUBTLE))
+            };
             ui.painter().circle_filled(
                 pos2(rect.left() + 2.0 + dot as f32 * 6.0, rect.center().y),
                 2.0,
@@ -4768,7 +4784,7 @@ mod ime_tests;
 #[cfg(test)]
 mod project_keyboard_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod gamepad_settings_tests;
 #[cfg(test)]
 mod piano_typing_tests;

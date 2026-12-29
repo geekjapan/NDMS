@@ -116,7 +116,11 @@ impl LoopRegion {
         if !rect.intersects(band) {
             return;
         }
-        let color = if self.enabled { AMBER } else { MUTED };
+        let color = if self.enabled {
+            themed(AMBER)
+        } else {
+            themed(MUTED)
+        };
         let alpha = if ruler { 0.26 } else { 0.10 };
         painter.rect_filled(rect.intersect(band), 0.0, color.linear_multiply(alpha));
         for (x, kind) in [(left, DragKind::Start), (right, DragKind::End)] {
@@ -143,7 +147,7 @@ impl LoopRegion {
             self.range_text(meter),
             self.end - self.start
         );
-        let label = painter.layout_no_wrap(text, numeric(11.0), INK);
+        let label = painter.layout_no_wrap(text, numeric(11.0), themed(INK));
         let x = (scale.x(self.end) + 10.0).clamp(
             rect.left() + 4.0,
             (rect.right() - label.size().x - 4.0).max(rect.left() + 4.0),
@@ -152,9 +156,9 @@ impl LoopRegion {
         painter.rect_filled(
             Rect::from_min_size(pos, label.size()).expand(3.0),
             2.0,
-            PANEL,
+            themed(PANEL),
         );
-        painter.galley(pos, label, INK);
+        painter.galley(pos, label, themed(INK));
     }
 
     pub(super) fn paint_lanes(self, painter: &Painter, rect: Rect, scale: Scale) {

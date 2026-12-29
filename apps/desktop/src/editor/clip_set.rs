@@ -366,7 +366,7 @@ impl<'a> ClipSet<'a> {
 
     pub(super) fn paint_references(&self, painter: &egui::Painter, grid: RollGeometry<'_>) {
         for &clip in self.references.iter().filter(|clip| !clip.hidden) {
-            let tone = mix(WELL, track_color(clip.target.track.color), 0.25);
+            let tone = mix(themed(WELL), track_color(clip.target.track.color), 0.25);
             for (offset, bounds) in self.arrangement_slices(clip, grid) {
                 for note in clip.notes {
                     if note.end > note.start
@@ -396,7 +396,7 @@ impl<'a> ClipSet<'a> {
             }
             for x in [a, b] {
                 if area.x_range().contains(x) {
-                    painter.vline(x, area.y_range(), Stroke::new(1., SUBTLE));
+                    painter.vline(x, area.y_range(), Stroke::new(1., themed(SUBTLE)));
                 }
             }
         };
@@ -907,7 +907,7 @@ impl Editor {
         if let Some(rect) = picker.rect(arrow) {
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![rect.left_top(), rect.center_bottom(), rect.right_top()],
-                MUTED,
+                themed(MUTED),
                 Stroke::NONE,
             ));
         }
@@ -1019,7 +1019,7 @@ impl Editor {
             pos2(grid.canvas.left(), first_y),
             pos2(grid.canvas.right(), grid.canvas.top()),
         );
-        ui.painter().rect_filled(bounds, 0.0, CONTROL);
+        ui.painter().rect_filled(bounds, 0.0, themed(CONTROL));
         let tracks = clips.strip_tracks().collect::<Vec<_>>();
         for (row, &track) in tracks.iter().take(STRIP_ROWS).enumerate() {
             let y = first_y + row as f32 * STRIP_HEIGHT;
@@ -1084,7 +1084,7 @@ impl Editor {
                         pos2(right, y + STRIP_HEIGHT - 1.0),
                     );
                     let tone = mix(
-                        CONTROL,
+                        themed(CONTROL),
                         track_color(track.color),
                         if visible { 0.45 } else { 0.15 },
                     );
@@ -1094,7 +1094,7 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         &clip.target.clip.title,
                         numeric(10.0),
-                        MUTED,
+                        themed(MUTED),
                     );
                 }
             }
@@ -1129,15 +1129,18 @@ impl Editor {
                                 if active {
                                     crate::theme::contrast_ink(tone)
                                 } else if clip.locked {
-                                    MUTED
+                                    themed(MUTED)
                                 } else {
-                                    INK
+                                    themed(INK)
                                 },
                             ))
                             .truncate()
                             .selected(active)
-                            .fill(if active { tone } else { PANEL })
-                            .stroke(Stroke::new(1.0, if active { INK } else { LINE })),
+                            .fill(if active { tone } else { themed(PANEL) })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active { themed(INK) } else { themed(LINE) },
+                            )),
                         )
                         .on_hover_text(format!(
                             "Edit {} / {}",
@@ -1205,14 +1208,14 @@ impl Editor {
                     ui.painter().rect_filled(
                         Rect::from_center_size(center, vec2(13., 14.)),
                         2.,
-                        WELL,
+                        themed(WELL),
                     );
                     ui.painter().text(
                         center,
                         Align2::CENTER_CENTER,
                         count.to_string(),
                         numeric(9.),
-                        INK,
+                        themed(INK),
                     );
                 }
             }
@@ -1869,7 +1872,7 @@ impl Editor {
                 if target.id == clips.active.target.id {
                     tone
                 } else {
-                    SUBTLE
+                    themed(SUBTLE)
                 },
             );
             painter.vline(left, grid.canvas.y_range(), stroke);
@@ -1900,9 +1903,9 @@ impl Editor {
             let tone = track_color(clip.target.track.color).gamma_multiply(0.8);
             let selected = !clip.locked && self.selected_notes.contains(&note.id);
             let tone = if selected {
-                AMBER
+                themed(AMBER)
             } else if tools::is_muted(note.data()) {
-                MUTED
+                themed(MUTED)
             } else if self.clip_panel.articulation_colours {
                 entry.map_or(tone, articulation::swatch)
             } else {
@@ -1912,7 +1915,7 @@ impl Editor {
                 shown.rect,
                 2.0,
                 if clip.locked {
-                    mix(WELL, tone, 0.45)
+                    mix(themed(WELL), tone, 0.45)
                 } else {
                     tone
                 },
@@ -1929,10 +1932,19 @@ impl Editor {
                     .or_else(|| previews.get(source.ids.get(note.index)?)),
             );
             if !clip.locked && art_id != 0 && entry.is_none() {
-                painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
+                painter.circle_filled(
+                    shown.rect.left_center() + vec2(5.0, 0.0),
+                    2.5,
+                    themed(DANGER),
+                );
             }
             if selected && self.note == Some(note.id) && self.selected_notes.len() > 1 {
-                painter.rect_stroke(shown.rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
+                painter.rect_stroke(
+                    shown.rect,
+                    2.0,
+                    Stroke::new(1.0, themed(INK)),
+                    StrokeKind::Inside,
+                );
             }
         }
         for clip in &clips.clips {

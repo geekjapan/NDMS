@@ -290,6 +290,34 @@ fn compressed_formats_and_stems_can_be_reimported_without_the_source() {
 }
 
 #[test]
+fn default_render_keeps_float_wav_and_the_exact_arrangement_until_tail_is_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, args, frames) in [
+        ("mix.wav", &[][..], 4800),
+        ("stems", &["--stems"][..], 4800),
+        ("tail.wav", &["--one-bar-tail"][..], 100_800),
+    ] {
+        let target = dir.path().join(name);
+        let report = success(ndms("render").arg(&target).args(args));
+        assert_eq!(report["frames"], frames);
+        assert_eq!(report["block_size"], 128);
+        assert_eq!(report["gain"], 1.0);
+        let file = if target.is_dir() {
+            let mut files = fs::read_dir(target).unwrap();
+            let stem = files.next().unwrap().unwrap().path();
+            assert!(files.next().is_none());
+            stem
+        } else {
+            target
+        };
+        let wav = ndms_media::WavReader::open(fs::File::open(file).unwrap()).unwrap();
+        assert_eq!(wav.sample_rate(), 48_000);
+        assert_eq!(wav.encoding(), ndms_media::WavEncoding::Float32);
+        assert_eq!(wav.len(), frames);
+    }
+}
+
+#[test]
 fn export_tail_and_raw_range_preserve_position_and_unsupported_options_publish_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let raw = dir.path().join("one.f32le");
