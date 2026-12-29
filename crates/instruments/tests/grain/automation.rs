@@ -66,6 +66,41 @@ fn every_control_changes_held_audio_in_its_active_stage() {
 }
 
 #[test]
+fn scan_waits_for_scan_mode_and_sustain_changes_wait_for_the_next_decay() {
+    let audio = sample();
+    let mut params = parameter_values(10, None).unwrap();
+    params[15..=17].copy_from_slice(&[0., 0., 0.5]);
+    for mode in [0.5, 1.] {
+        params[11] = mode;
+        let mut plain = prepare(&audio, &params);
+        let mut edited = prepare(&audio, &params);
+        let mut a = [[0.; 2]; 2048];
+        let mut b = a;
+        plain.process(&mut a, &[note_on(58)]);
+        edited.process(&mut b, &[note_on(58)]);
+        edited.set_automated_parameter(1, 0.75);
+        edited.set_automated_parameter(17, 0.1);
+        plain.process(&mut a, &[]);
+        edited.process(&mut b, &[]);
+        assert!(a == b);
+        assert!(a.iter().flatten().any(|x| x.abs() > 0.001));
+        assert_eq!(plain.sample_playheads(), edited.sample_playheads());
+        plain.set_automated_parameter(11, 0.);
+        edited.set_automated_parameter(11, 0.);
+        plain.process(&mut a, &[]);
+        edited.process(&mut b, &[]);
+        assert_ne!(plain.sample_playheads(), edited.sample_playheads());
+        for device in [&mut plain, &mut edited] {
+            device.reset();
+            device.set_automated_parameter(11, mode);
+        }
+        plain.process(&mut a, &[note_on(58)]);
+        edited.process(&mut b, &[note_on(58)]);
+        assert!(a.iter().zip(b).any(|(x, y)| (x[0] - y[0]).abs() > 0.001));
+    }
+}
+
+#[test]
 fn moving_and_resizing_a_cloud_keeps_existing_grains_and_the_dry_cursor() {
     let audio = sample();
     let mut params = parameter_values(10, None).unwrap();

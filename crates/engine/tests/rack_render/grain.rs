@@ -40,8 +40,17 @@ fn song(route: Route, parameter: usize, lane: Option<&[(u32, f32)]>) -> ProjectD
     let mut params = ndms_instruments::parameter_values(10, None).unwrap();
     params[18] = 0.;
     params[22] = 0.47;
+    song_with_patch(route, &params, parameter, lane)
+}
+
+fn song_with_patch(
+    route: Route,
+    params: &[f32],
+    parameter: usize,
+    lane: Option<&[(u32, f32)]>,
+) -> ProjectDocument {
     let initial = params[parameter];
-    let state: Vec<u8> = params.into_iter().flat_map(f32::to_le_bytes).collect();
+    let state: Vec<u8> = params.iter().flat_map(|p| p.to_le_bytes()).collect();
     let grain = Child {
         kind: 10,
         payload: Payload::Bytes(state.clone()),
@@ -76,12 +85,7 @@ fn song(route: Route, parameter: usize, lane: Option<&[(u32, f32)]>) -> ProjectD
         .map(|points| {
             let id = match route {
                 Route::Macro | Route::Nested => "macro1",
-                _ => match parameter {
-                    0 => "position",
-                    18 => "release",
-                    19 => "volume",
-                    _ => unreachable!(),
-                },
+                _ => ndms_instruments::named_automation_parameter(10, parameter).unwrap(),
             };
             let points: Vec<_> = points
                 .iter()
@@ -108,6 +112,52 @@ fn song(route: Route, parameter: usize, lane: Option<&[(u32, f32)]>) -> ProjectD
         "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[note(60,127,0,5400)]}]}]
     }))
     .unwrap()
+}
+
+#[test]
+fn all_grain_lanes_reach_the_same_held_voice_through_each_route() {
+    // Binary fractions stay exact through both reversed macro ranges.
+    let mut patch = [0.25; 23];
+    patch[11..=13].copy_from_slice(&[0., 0., 0.875]);
+    patch[17] = 0.5;
+    patch[19] = 0.75;
+    patch[20] = 0.5;
+    patch[22] = 0.5;
+    let mut direct = Vec::new();
+    for route in ROUTES {
+        let plain = tap(&song_with_patch(route, &patch, 0, None), 0, 6000, 113);
+        for (index, &initial) in patch.iter().enumerate() {
+            let at = match index {
+                15 => 128,
+                16 | 17 => 512,
+                18 => 5480,
+                _ => 1280,
+            };
+            let value = if initial >= 0.75 { 0.125 } else { 0.75 };
+            let step = [(0, initial), (at, initial), (at, value)];
+            let doc = song_with_patch(route, &patch, index, Some(&step));
+            let edited = tap(&doc, 0, 6000, 73);
+            let name = ndms_instruments::named_automation_parameter(10, index).unwrap();
+            let mut delta = edited.iter().zip(&plain).map(|(a, b)| (a[0] - b[0]).abs());
+            assert!(
+                delta.by_ref().take(at as usize).all(|d| d < 1e-6),
+                "early {route:?} {name}"
+            );
+            assert!(delta.any(|d| d > 1e-5), "unchanged {route:?} {name}");
+            if matches!(route, Route::Direct) {
+                direct.push(edited);
+            } else {
+                assert!(
+                    edited
+                        .iter()
+                        .flatten()
+                        .zip(direct[index].iter().flatten())
+                        .all(|(a, b)| (a - b).abs() < 2e-6),
+                    "different from direct {route:?} {name}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
