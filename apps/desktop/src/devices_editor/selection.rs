@@ -1143,7 +1143,7 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Result<Command, &
     }
     if selected.iter().any(|card| {
         card.stage == DeviceKind::Midi
-            && !kind(*card).is_some_and(|kind| super::midi_kind(kind).is_some())
+            && kind(*card).is_none_or(|kind| super::midi_kind(kind).is_none())
     }) {
         return Err("A MIDI Effect Rack holds built-in MIDI effects only.");
     }

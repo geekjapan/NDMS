@@ -112,7 +112,7 @@ fn blocks(ui: &mut Ui, lines: &[&str], depth: usize) -> Option<String> {
                 at = end;
             }
         } else if is_table(lines, at) {
-            let end = run(lines, at + 2, |line| has_pipe(line));
+            let end = run(lines, at + 2, has_pipe);
             let rows = std::iter::once(line).chain(lines[at + 2..end].iter().copied());
             target = show_table(ui, rows, cells(line).count()).or(target);
             at = end;

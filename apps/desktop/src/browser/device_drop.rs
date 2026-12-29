@@ -280,7 +280,7 @@ impl Target {
         }
     }
 
-    pub(crate) fn from_browser(self) -> bool {
+    pub(crate) fn is_browser(self) -> bool {
         !matches!(
             self,
             Self::AddTrack(_)

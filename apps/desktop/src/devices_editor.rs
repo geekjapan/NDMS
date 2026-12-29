@@ -2736,8 +2736,12 @@ fn instrument_picker(
             (rack(*kind), !plain, name.clone())
         });
         let first_rack = devices.iter().position(|(kind, _)| rack(*kind));
-        let height = ui.ctx().screen_rect().height() * 0.8;
-        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        // A menu starts at 400 points, which would hide the last rows in a taller window.
+        let height = ui.ctx().content_rect().height() * 0.8;
+        let list = ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height);
+        list.show(ui, |ui| {
             for (index, (kind, name)) in devices.into_iter().enumerate() {
                 if first_rack == Some(index) {
                     ui.separator();

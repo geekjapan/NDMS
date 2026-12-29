@@ -1863,7 +1863,7 @@ impl Desktop {
         if !self.edit_device_commands(ctx, Some(plan.stamp), &plan.commands, true) {
             return;
         }
-        let from_browser = plan.target.from_browser();
+        let from_browser = plan.target.is_browser();
         if from_browser && let Some(key) = palette::browser_usage(&plan.commands) {
             self.palette_usage.record(key, false);
         }
