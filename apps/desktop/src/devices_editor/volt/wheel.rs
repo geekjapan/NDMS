@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Context, Id, Ui, ViewportId};
 use ndms_engine::LiveMidiEvent;
+use ndms_instruments::PitchWheel;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
@@ -29,10 +30,16 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+enum Destination {
+    Track(Target),
+    Rack(PitchWheel),
+}
+
+#[derive(Clone)]
 struct Request {
     stamp: Stamp,
-    target: Target,
+    destination: Destination,
     frame: u64,
     value: u16,
 }
@@ -50,6 +57,7 @@ pub(in crate::devices_editor) fn show(
     device: DeviceId,
     range: f64,
     pitch: Pitch,
+    rack: Option<&PitchWheel>,
 ) -> egui::Response {
     let (inline, resting) = match pitch {
         Pitch::Volt { inline } => (inline, CENTER),
@@ -57,18 +65,28 @@ pub(in crate::devices_editor) fn show(
     };
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
+    let target = Target {
+        generation: stamp.generation,
+        track,
+        device,
+    };
+    // Rack slots have no track device ID. Without a live per-chain control
+    // they must not fall back to sending MIDI to the whole track.
+    let enabled = rack.is_some() || target.index(session).is_some();
     let active = ui
         .data(|data| data.get_temp::<(Stamp, u16)>(key))
         .filter(|(started, _)| *started == stamp);
     let mut value = active.map_or(resting, |(_, value)| value);
     ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
     let response = ui
-        .add(
+        .add_enabled(
+            enabled,
             egui::Slider::new(&mut value, 0..=16_383)
                 .vertical()
                 .show_value(false),
         )
-        .on_hover_text("Pitch bend · Returns to center");
+        .on_hover_text("Pitch bend · Returns to center")
+        .on_disabled_hover_text("Pitch follows rack MIDI");
     let focused = ui.input(|input| input.focused && !input.key_pressed(egui::Key::Escape));
     let has_focus = response.has_focus();
     let pointer_down = response.is_pointer_button_down_on();
@@ -95,14 +113,12 @@ pub(in crate::devices_editor) fn show(
             pointer || keyboard,
         )
     });
-    if focused && held && (started || active.is_some()) {
+    if response.enabled() && focused && held && (started || active.is_some()) {
         let request = Request {
             stamp,
-            target: Target {
-                generation: stamp.generation,
-                track,
-                device,
-            },
+            destination: rack
+                .cloned()
+                .map_or(Destination::Track(target), Destination::Rack),
             frame: ui.ctx().cumulative_frame_nr_for(ViewportId::ROOT),
             value,
         };
@@ -133,6 +149,15 @@ pub(in crate::devices_editor) fn show(
 #[derive(Default)]
 pub(crate) struct VoltBendPreview {
     held: Option<(Target, u16, GraphStamp)>,
+    rack: Option<HeldWheel>,
+}
+
+struct HeldWheel(PitchWheel);
+
+impl Drop for HeldWheel {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 impl VoltBendPreview {
@@ -151,6 +176,7 @@ impl VoltBendPreview {
         });
         let (Some(control), Some(session)) = (control.as_mut(), session) else {
             self.held = None;
+            self.rack = None;
             return;
         };
         let stamp = session.stamp();
@@ -158,14 +184,32 @@ impl VoltBendPreview {
             generation: stamp.generation,
             revision: stamp.revision,
         };
-        let next = request.filter(|request| {
-            available
-                && request.stamp == stamp
-                && request.frame == ctx.cumulative_frame_nr_for(ViewportId::ROOT)
-                && request.target.index(session).is_some()
-        });
+        let next = request
+            .filter(|request| {
+                available
+                    && request.stamp == stamp
+                    && request.frame == ctx.cumulative_frame_nr_for(ViewportId::ROOT)
+            })
+            .map(|request| (request.destination, request.value));
+        let (track_request, rack_request) = match next {
+            Some((Destination::Track(target), value)) if target.index(session).is_some() => {
+                (Some((target, value)), None)
+            }
+            Some((Destination::Rack(wheel), value)) if control.requested_stamp() == graph => {
+                (None, Some((wheel, value)))
+            }
+            _ => (None, None),
+        };
+        if let Some((wheel, value)) = rack_request {
+            wheel.set(value);
+            if self.rack.as_ref().is_none_or(|held| held.0 != wheel) {
+                self.rack = Some(HeldWheel(wheel));
+            }
+        } else {
+            self.rack = None;
+        }
         if let Some((target, _, _)) = self.held
-            && next.is_none_or(|request| request.target != target)
+            && track_request.is_none_or(|(next, _)| next != target)
         {
             if let Some(track) = target.index(session)
                 && !send(control, graph, track, CENTER, ctx)
@@ -174,12 +218,12 @@ impl VoltBendPreview {
             }
             self.held = None;
         }
-        if let Some(request) = next
-            && self.held != Some((request.target, request.value, graph))
-            && let Some(track) = request.target.index(session)
-            && send(control, graph, track, request.value, ctx)
+        if let Some((target, value)) = track_request
+            && self.held != Some((target, value, graph))
+            && let Some(track) = target.index(session)
+            && send(control, graph, track, value, ctx)
         {
-            self.held = Some((request.target, request.value, graph));
+            self.held = Some((target, value, graph));
         }
     }
 }
@@ -258,6 +302,7 @@ mod tests {
                             device,
                             2.0,
                             Pitch::Volt { inline: false },
+                            None,
                         )
                         .rect;
                     });

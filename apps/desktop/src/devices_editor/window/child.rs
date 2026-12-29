@@ -377,6 +377,7 @@ impl Page {
                     let live = volt::Live {
                         scope: &scope[..n],
                         spectrum: None,
+                        pitch_wheel: rack.and_then(|(rack, i)| rack.pitch_wheel(i)),
                     };
                     volt::show(ui, card, chain, params, &mut edits, live, self.view);
                 }
@@ -384,7 +385,8 @@ impl Page {
                     let mut scope = [0.0; 6];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
                     let stamp = chain.session.stamp();
-                    bass::show(ui, card, chain, params, &mut edits, &scope[..n]);
+                    let wheel = rack.and_then(|(rack, i)| rack.pitch_wheel(i));
+                    bass::show(ui, card, chain, params, &mut edits, &scope[..n], wheel);
                     envelope::show(ui, card, stamp, params, &mut edits, &scope[..n]);
                     filter_graph::show(ui, card, stamp, params, &mut edits, None);
                 }

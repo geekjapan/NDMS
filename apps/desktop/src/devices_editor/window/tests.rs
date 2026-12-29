@@ -2809,6 +2809,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
     let parent = super::find_card(&session, track, &tracks[0], device).unwrap();
     let ctx = crate::devices_editor::tests::test_context();
     ctx.set_embed_viewports(true);
+    ctx.enable_accesskit();
     let mut editor = DeviceEditor::default();
     let stamp = session.stamp();
     let graph = ndms_realtime::GraphStamp {
@@ -2817,6 +2818,14 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
     };
     let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
     editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let meters = editor
+        .device_meters
+        .as_ref()
+        .unwrap()
+        .rack(&session, track, ndms_engine::RackAddress::Instrument)
+        .unwrap()
+        .clone();
+    let mut preview = crate::devices_editor::VoltBendPreview::default();
     let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
     control.play();
     for _ in 0..12 {
@@ -2845,7 +2854,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             },
         );
         let mut draw = |events| {
-            ctx.run(
+            let out = ctx.run(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2855,16 +2864,22 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
                     ..Default::default()
                 },
                 |ctx| {
+                    let mut actions = Vec::new();
                     editor.show_window(
                         ctx,
                         &session,
                         Language::English,
                         false,
-                        &mut Vec::new(),
+                        &mut actions,
                         |_, _| {},
-                    )
+                    );
+                    assert!(actions.is_empty());
+                    preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
-            )
+            );
+            audio.process(&mut [[0.0; 2]; 128]);
+            assert_eq!(control.delivered_controller(0, 128), None);
+            out
         };
         draw(vec![]);
         draw(vec![]);
@@ -2876,6 +2891,38 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             text_position(&out.shapes, "Mod wheel");
             text_position(&out.shapes, "±2 st");
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some("Pitch bend") && !node.is_disabled())
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .expect("rack pitch wheel");
+            let pos = egui::pos2(
+                ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                bounds.y0 as f32 + 9.0,
+            );
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            let pitch = || {
+                let mut values = [0.; 6];
+                assert_eq!(meters.instrument_scope(chain, &mut values), 6);
+                values[4]
+            };
+            draw(vec![Event::PointerMoved(pos), button(true)]);
+            assert!(pitch() > 0.6);
+            draw(vec![]);
+            assert!(pitch() > 0.6);
+            draw(vec![button(false)]);
+            assert_eq!(pitch(), 0.5);
+            assert_eq!(session.stamp(), stamp);
         } else {
             let at = text_position(&out.shapes, "Env");
             let click = |pressed| Event::PointerButton {

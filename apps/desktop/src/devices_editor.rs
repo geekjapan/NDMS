@@ -1793,11 +1793,12 @@ impl DeviceEditor {
                             let live = volt::Live {
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: None,
                             };
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
                         Some(bass::KIND) => {
-                            bass::show(ui, card, chain, &params, commands, observed)
+                            bass::show(ui, card, chain, &params, commands, observed, None)
                         }
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
