@@ -750,11 +750,10 @@ pub extern "C" fn nota_track_instrument_kind(handle: *const NotaEngine, track: i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_instrument_supports_mpe(handle: *const NotaEngine, track: i32) -> i32 {
-    with_device(handle, track, -1, 0, |row| {
-        i32::from(matches!(
-            row["kind"].as_i64(),
-            Some(0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
-        ))
+    access(handle, 0, 0, |engine| {
+        i32::from(engine.track_index(track).is_some_and(|index| {
+            ndms_session::rack_layout::instrument_supports_mpe(engine.document(), index)
+        }))
     })
 }
 

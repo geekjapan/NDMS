@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use ndms_session::{DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    DeviceKind, ProjectSession, Stamp, TrackId, rack_layout::instrument_supports_mpe,
+};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 
@@ -104,7 +106,7 @@ impl Catalog {
                 let pads = drum_pads(session, id, &source["instrument"], kind);
                 let mut row = json!({"id":id,"name":name,"kind":kind,"color":"#5470A2","dev":device,
                     "grp":group.map_or(json!(0), |group| json!(group)),"pads":pads});
-                if kind == "inst" && instrument_supports_mpe(&source["instrument"]) {
+                if kind == "inst" && instrument_supports_mpe(session.document(), index) {
                     row["mpe"] = json!(true);
                 }
                 let mut slots = vec![(0, 0.0, 0.0); scenes];
@@ -352,14 +354,6 @@ fn group_members(
         }
     }
     groups
-}
-
-fn instrument_supports_mpe(instrument: &Value) -> bool {
-    // Same built-in support as the Rust engine's Nota ABI.
-    matches!(
-        instrument["kind"].as_i64(),
-        Some(0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
-    )
 }
 
 fn drum_pads(session: &ProjectSession, track: TrackId, instrument: &Value, kind: &str) -> Value {
