@@ -364,7 +364,22 @@ impl MosaicReadback {
     }
 
     pub(super) fn sample(&self, file: usize) -> Option<&Audio> {
-        Some(self.files[file].as_ref()?.audio.as_ref())
+        Some(self.shared(file)?.as_ref())
+    }
+
+    pub(super) fn shared(&self, file: usize) -> Option<&Arc<Audio>> {
+        Some(&self.files.get(file)?.as_ref()?.audio)
+    }
+
+    /// The file that holds this decoded sample. An edit seldom moves one.
+    pub(super) fn find(&self, sample: &Arc<Audio>, expected: usize) -> Option<usize> {
+        let holds = |&file: &usize| {
+            self.shared(file)
+                .is_some_and(|other| Arc::ptr_eq(other, sample))
+        };
+        Some(expected)
+            .filter(holds)
+            .or_else(|| (0..self.files.len()).find(holds))
     }
 }
 

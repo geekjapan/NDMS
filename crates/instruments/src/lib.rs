@@ -226,6 +226,9 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn mosaic_mut(&mut self) -> Option<&mut mosaic::Mosaic> {
+        None
+    }
     fn rhythm(&self) -> Option<&rhythm::Rhythm> {
         None
     }
@@ -733,8 +736,24 @@ impl Instrument {
         }
     }
 
-    /// Preserve a Sampler's voice cursors when replacing its prepared program.
+    /// Preserve the voices of a Sampler or Mosaic when replacing its prepared program.
     pub fn continue_sampler_from(&mut self, previous: &mut Self) -> bool {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            if let Some(actions) = &mut previous.actions {
+                actions.drain(|action| old.apply_action(action));
+            }
+            let continued = next.continue_from(old);
+            if continued {
+                std::mem::swap(&mut self.pedals, &mut previous.pedals);
+            }
+            return continued;
+        }
         let (Some(next), Some(old)) = (
             self.device
                 .as_deref_mut()
@@ -792,6 +811,15 @@ impl Instrument {
                 .and_then(VoiceEngine::rhythm_mut),
         ) {
             next.exchange_insert_readback(old);
+        }
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::mosaic_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::mosaic_mut),
+        ) {
+            old.release_orphans_to(next);
         }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
