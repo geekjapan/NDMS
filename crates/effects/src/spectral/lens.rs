@@ -876,6 +876,18 @@ impl Processor for Lens {
         self.capture.is_some()
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(previous) = crate::swap_meter(self, previous, |effect| &mut effect.capture) else {
+            return false;
+        };
+        if let Some(capture) = &previous.capture {
+            for (slot, value) in capture.view.config.iter().zip(previous.params) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.capture.get_or_insert_with(|| {
             let writer = WaveWriter::new([RING; 4]);

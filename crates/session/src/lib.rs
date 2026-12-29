@@ -84,7 +84,9 @@ mod session_slots;
 pub use ndms_clip::warp_play_window;
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
 mod strata;
-pub use strata::{STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo};
+pub use strata::{
+    STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo, StrataTarget,
+};
 mod studio;
 mod track_authoring;
 pub use track_authoring::TrackSnapshot;

@@ -198,6 +198,8 @@ impl PresetPatterns {
     }
 }
 
+pub const KIND: i32 = REGISTRATION.kind;
+
 /// A native TWN1 program with byte-preserving edits to its known fields.
 pub struct TwinProgram {
     bytes: Vec<u8>,

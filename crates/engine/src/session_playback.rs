@@ -808,6 +808,16 @@ impl Renderer {
 
         self.continue_session_tempo_from(previous);
         self.effects.continue_all_strata(&mut previous.effects);
+        for (next, old) in self.tracks.iter_mut().zip(&mut previous.tracks) {
+            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
+                && let (Some(next), Some(old)) = (
+                    next.instrument.rack_mut(None),
+                    old.instrument.rack_mut(None),
+                )
+            {
+                next.continue_strata_from(old);
+            }
+        }
         true
     }
 
