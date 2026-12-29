@@ -187,6 +187,7 @@ function notice(message) {
 }
 
 function clearSnapshots() {
+  showControllerFocus(null);
   model.transport = null;
   model.mix = null;
   model.scene = null;
@@ -244,6 +245,7 @@ function retry() {
 }
 
 function sessionLost() {
+  showControllerFocus(null);
   clearPresses(false);
   finishGestures(false);
   finishCc(false);
@@ -426,6 +428,9 @@ function receive(message) {
     case 'tp':
       model.transport = message;
       break;
+    case 'foc':
+      showControllerFocus(message);
+      return;
     case 'lit':
       model.lit = new Set(Array.isArray(message.n) ? message.n : []);
       break;
@@ -486,6 +491,22 @@ function receive(message) {
       return;
   }
   refresh();
+}
+
+function showControllerFocus(focus) {
+  const line = byId('controller-focus');
+  let text = '';
+  if (focus?.on && focus.mode === 'device') {
+    text = focus.id > 0 ? `${focus.tn} · ${focus.dev || 'no device'}` : 'No track';
+    if (focus.dev && focus.pn > 1) text += ` · ${focus.pg + 1} / ${focus.pn}`;
+  } else if (focus?.on && Array.isArray(focus.bank)) {
+    const mode = focus.mode === 'send' ? `Send ${String.fromCharCode(65 + (focus.send ?? 0))}` :
+      focus.mode === 'pan' ? 'Pan' : 'Volume';
+    text = `${mode} · tracks ${focus.bank[0]}–${focus.bank[1]}`;
+  }
+  line.hidden = !text;
+  line.textContent = text ? `Knobs: ${text}` : '';
+  line.title = text ? `${focus.ctl}: ${text}` : '';
 }
 
 function button(label, action) {

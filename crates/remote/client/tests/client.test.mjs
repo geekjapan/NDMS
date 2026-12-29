@@ -177,6 +177,19 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('123.0 BPM').waitFor();
     assert.equal(new URL(page.url()).hash, '');
 
+    const focus = page.locator('#controller-focus');
+    const knobs = { on: true, ctl: 'Synthetic', mode: 'device', id: 8, tn: 'Drums', dev: 'Filter', pg: 1, pn: 3 };
+    publish(peer, 'foc', knobs);
+    await focus.getByText('Knobs: Drums · Filter · 2 / 3').waitFor();
+    assert.equal(await focus.getAttribute('title'), 'Synthetic: Drums · Filter · 2 / 3');
+    assert.equal(await page.locator('#tracks').inputValue(), '5');
+    publish(peer, 'foc', { ...knobs, dev: null });
+    await focus.getByText('Knobs: Drums · no device').waitFor();
+    publish(peer, 'foc', { on: true, mode: 'send', send: 1, bank: [9, 16] });
+    await focus.getByText('Knobs: Send B · tracks 9–16').waitFor();
+    publish(peer, 'foc', { on: false });
+    await focus.waitFor({ state: 'hidden' });
+
     const note = page.locator('[data-pitch]').first();
     const pointer = (target, type, pointerId) => target.dispatchEvent(type, {
       pointerId, pointerType: 'touch', button: 0, buttons: type === 'pointerdown' ? 1 : 0, bubbles: true,
@@ -1021,8 +1034,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await grid.count(), 16);
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
+    publish(peer, 'foc', knobs);
+    await focus.waitFor();
     peer.close();
     await page.getByText('Connection lost.', { exact: false }).waitFor();
+    assert.equal(await focus.isVisible(), false);
     assert.equal(await page.locator('#workspace').isVisible(), true);
     assert.equal(await page.locator('#workspace').getAttribute('aria-busy'), 'true');
     assert.equal(await page.locator('#tracks').isEnabled(), false);

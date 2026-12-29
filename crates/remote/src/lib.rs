@@ -5,6 +5,7 @@
 
 mod articulations;
 mod controls;
+mod focus;
 mod listener_policy;
 mod local_address;
 mod network;
@@ -31,6 +32,7 @@ pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
     DisplayReadback, TrackControls,
 };
+pub use focus::{ControllerFocus, KnobTarget};
 pub use listener_policy::PrivateNetwork;
 pub use local_address::{
     ApprovedBinding, LocalAddress, LocalAddressKind, LocalBinding, LocalInterfaces,
@@ -207,6 +209,7 @@ struct Core {
     session_previews: Option<previews::Previews>,
     track_colors: Option<(Stamp, BTreeMap<TrackId, String>)>,
     controls: controls::Catalog,
+    focus: Option<(Stamp, ControllerFocus)>,
     articulations: articulations::State,
     selected_track: Option<TrackId>,
     capabilities: HostCapabilities,
@@ -319,6 +322,7 @@ impl RemoteHub {
                 session_previews: None,
                 track_colors: None,
                 controls: controls::Catalog::default(),
+                focus: None,
                 articulations: articulations::State::default(),
                 selected_track: None,
                 capabilities: HostCapabilities::default(),
@@ -579,6 +583,13 @@ impl RemoteHub {
     /// Sync the desktop's current selection for phones using "follow".
     pub fn set_selected_track(&self, track: Option<TrackId>) {
         lock(&self.core).selected_track = track;
+    }
+
+    pub fn set_controller_focus(&self, stamp: Stamp, focus: Option<ControllerFocus>) {
+        let mut core = lock(&self.core);
+        if core.generation <= stamp.generation {
+            core.focus = focus.map(|focus| (stamp, focus));
+        }
     }
 
     /// Supply peaks for the next mixer snapshot of this exact session revision.
