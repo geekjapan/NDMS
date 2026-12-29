@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use ndms_project::ProjectDocument;
-use ndms_session::Stamp;
 use serde_json::Value;
 
 use super::Playback;
@@ -33,18 +32,6 @@ pub(crate) struct ArrangementRolling {
     retake_frame: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
-}
-
-fn graph_stamp(
-    Stamp {
-        generation,
-        revision,
-    }: Stamp,
-) -> ndms_realtime::GraphStamp {
-    ndms_realtime::GraphStamp {
-        generation,
-        revision,
-    }
 }
 
 impl SlotCountIn {
@@ -304,11 +291,20 @@ impl Playback {
         plan: &ArrangementRolling,
         edited: Option<ndms_realtime::GraphStamp>,
     ) -> Option<bool> {
-        let snapshot = match edited {
-            Some(edited) => self.take_clock(plan.stamp.revision, edited),
-            None => self.arrangement_count_in_snapshot(plan.stamp),
-        }?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, edited)?;
         self.playing.then_some(snapshot.playing)
+    }
+
+    /// The callback state while it plays a graph of the take that started on `first`.
+    fn arrangement_take_snapshot(
+        &mut self,
+        first: ndms_realtime::GraphStamp,
+        edited: Option<ndms_realtime::GraphStamp>,
+    ) -> Option<ndms_realtime::Snapshot> {
+        match edited {
+            Some(edited) => self.take_clock(first.revision, edited),
+            None => self.arrangement_count_in_snapshot(first),
+        }
     }
 
     /// Carry the running take through every graph published from now on, starting from the graph
@@ -501,10 +497,10 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
-        take: Stamp,
+        edited: Option<ndms_realtime::GraphStamp>,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, edited)?;
         if pending {
             return Some(false);
         }

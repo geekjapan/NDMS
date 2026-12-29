@@ -2747,6 +2747,10 @@ impl AudioEndpoint {
                     graph.take_tracks.as_ref(),
                     graph.take_source,
                 );
+                if !takes_tempo && let Some(tracks) = &graph.take_tracks {
+                    self.count_in
+                        .carry(current.render_stamp, graph.render_stamp, tracks);
+                }
             }
             graph
                 .renderer

@@ -2144,7 +2144,7 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.origin.stamp) {
+        match playback.arrangement_count_in_playing(plan, self.tempo.graph) {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {

@@ -791,3 +791,60 @@ fn recorded_automation_lands_without_the_controls_that_were_deleted() {
         left[1]
     );
 }
+
+/// Press Record while playback is stopped, with one bar of count-in.
+fn start_counted_in(app: &mut Desktop, ctx: &Context, beat: f64) {
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    app.playback.seek(beat);
+    app.recording.settings.count_in_bars = 1;
+    app.recording_action(RecordingAction::Start, ctx);
+    assert!(
+        capture(app).count_in_waiting(),
+        "{:?}",
+        app.recording.message
+    );
+}
+
+#[test]
+fn edits_and_history_during_the_count_in_leave_the_take_unchanged() {
+    // Nota ea4778c2 edits during the count-in as at any other time (MainWindow.Commands.cs:54).
+    let ctx = Context::default();
+    let run = |edited: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = slots_project(tmp.path(), json!({"bpm":240}));
+        let mut app = open(project, &ctx, tmp.path());
+        start_counted_in(&mut app, &ctx, 2.0);
+        if edited {
+            let (source, keys) = (name(&app, "Source"), name(&app, "Keys"));
+            let gain = Command::SetVolume {
+                track: name(&app, "Other"),
+                value: 0.5,
+            };
+            edit(&mut app, &ctx, vec![gain]);
+            let order = |track| Command::MoveTrack { track, index: 3 };
+            edit(&mut app, &ctx, vec![order(source)]);
+            edit(&mut app, &ctx, vec![order(keys)]);
+            history(&mut app, &ctx, ProjectSession::undo);
+            assert_eq!(names(&app), ["Take", "Keys", "Other", "Source"]);
+            until(&mut app, &ctx, "the edited graph", |app| {
+                app.playback.recording_test_snapshot().stamp.revision
+                    == session(app).stamp().revision
+            });
+            assert!(capture(&app).count_in_waiting(), "the count-in was over");
+        }
+        play_to(&mut app, &ctx, 3.0);
+        launch(&mut app, &ctx, "Keys");
+        play_to(&mut app, &ctx, 6.0);
+        land(&mut app, &ctx);
+        let (start, end) = slot_clip(&app, "Keys");
+        assert!(start >= 3.0 && end >= 6.0, "{start}..{end}");
+        assert_eq!(clip(&app, "Take")["startBeat"], 2.0);
+        recorded(&app)
+    };
+    let expected = run(false);
+    let actual = run(true);
+    // Both begin on the downbeat.
+    assert_eq!(actual.0, expected.0);
+    assert_same_samples(&actual, &expected);
+}

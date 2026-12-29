@@ -491,3 +491,141 @@ fn a_playing_slot_and_its_queued_launch_follow_a_moved_track() {
     assert_eq!(moved, None, "the first different frame");
     assert_eq!(launches(take.events()), expected_launches);
 }
+
+/// A take that waits for a count-in of `LEAD` frames, with its internal bus and Session pass.
+fn counted_in(renderer: Renderer, source: usize) -> Take {
+    let (mut control, audio) = connect(renderer, FIRST);
+    let bus = control
+        .start_bus_capture(FIRST, NodeId::Track(source), 1 << 16)
+        .unwrap();
+    // The click counts its own frames, so a gap or a repeat in the count-in shows.
+    let mut clicked = 0_u32;
+    let mix = move |main: &mut [[f32; 2]], _: Option<&mut [[f32; 2]]>| {
+        for frame in main {
+            clicked += 1;
+            *frame = [clicked as f32 / 4096.; 2];
+        }
+    };
+    let pass = control
+        .arm_arrangement_take(FIRST, START, LEAD, Box::new(mix), true)
+        .unwrap()
+        .unwrap();
+    Take {
+        control,
+        audio,
+        bus,
+        pass,
+    }
+}
+
+// The count-in ends inside the fifth block.
+const LEAD: u64 = 4 * BLOCK as u64 + 31;
+
+#[test]
+fn an_edit_during_the_count_in_changes_neither_the_lead_nor_the_take() {
+    // Nota ea4778c2 counts in on the transport, and an edit only replaces the graph
+    // (EngineLifecycle.cpp:462).
+    let material = material("lead");
+    let gains = [0.5, 1.0];
+    let play = |take: &mut Take, blocks: usize| -> Vec<[f32; 2]> {
+        let mut heard = vec![[0.; 2]; blocks * BLOCK];
+        for block in heard.chunks_mut(BLOCK) {
+            assert_eq!(memory_operations(|| take.audio.process(block)), (0, 0));
+        }
+        heard
+    };
+    let mut plain = counted_in(material.gains(&gains), 1);
+    let lead = play(&mut plain, 12);
+    let expected = plain.recorded();
+    assert_eq!(expected.len() as u64, 12 * BLOCK as u64 - LEAD);
+
+    // An edit before the first callback, during the lead, just before the downbeat, and after it.
+    for edits in [&[0][..], &[2], &[4], &[5], &[1, 3, 6]] {
+        let mut take = counted_in(material.gains(&gains), 1);
+        let mut heard = vec![];
+        let mut revisions = 0;
+        for block in 0..12 {
+            if edits.contains(&block) {
+                revisions += 1;
+                let (from, to, gains) = if revisions % 2 == 1 {
+                    (["a", "b"], ["b", "a"], [1.0, 0.5])
+                } else {
+                    (["b", "a"], ["a", "b"], [0.5, 1.0])
+                };
+                let next = revision(revisions);
+                take.control.carry_take(next, TrackMap::new(&from, &to));
+                take.control.publish(next, material.gains(&gains)).unwrap();
+            }
+            heard.extend(play(&mut take, 1));
+        }
+        assert_eq!(heard, lead, "{edits:?}");
+        assert_eq!(take.bus.fault(), None, "{edits:?}");
+        assert_eq!(take.recorded(), expected, "{edits:?}");
+        let started = take
+            .events()
+            .into_iter()
+            .find_map(|event| match event.kind {
+                SessionEventKind::PassStarted { request, clock } => {
+                    Some((event.stamp, request, clock.frame))
+                }
+                _ => None,
+            });
+        assert_eq!(started, Some((FIRST, take.pass.id(), START)), "{edits:?}");
+        assert_eq!(
+            take.control.snapshot().session_recording_position,
+            Some((take.pass.id(), START + expected.len() as u64))
+        );
+    }
+}
+
+#[test]
+fn a_count_in_that_ends_with_its_block_survives_an_edit_before_the_first_sample() {
+    let material = material("downbeat");
+    let run = |edited: bool| {
+        let (mut control, audio) = connect(material.gains(&[1.0]), FIRST);
+        let bus = control
+            .start_bus_capture(FIRST, NodeId::Track(0), 1 << 16)
+            .unwrap();
+        let pass = control
+            .arm_arrangement_take(FIRST, START, BLOCK as u64, Box::new(|_, _| {}), true)
+            .unwrap()
+            .unwrap();
+        let mut take = Take {
+            control,
+            audio,
+            bus,
+            pass,
+        };
+        take.run(1);
+        assert_eq!(take.bus.available_frames(), 0);
+        if edited {
+            take.control
+                .carry_take(revision(1), TrackMap::new(&["a"], &["new", "a"]));
+            take.control
+                .publish(revision(1), material.gains(&[0.5, 1.0]))
+                .unwrap();
+        }
+        take.run(4);
+        assert!(take.events().iter().any(|event| matches!(
+            event.kind,
+            SessionEventKind::PassStarted { request, .. } if request == take.pass.id()
+        )));
+        take.recorded()
+    };
+    let expected = run(false);
+    assert_eq!(expected.len(), 4 * BLOCK);
+    assert_eq!(run(true), expected);
+}
+
+#[test]
+fn a_graph_without_a_track_map_still_ends_a_count_in() {
+    let material = material("uncarried");
+    let mut take = counted_in(material.gains(&[0.5, 1.0]), 1);
+    take.run(2);
+    take.control
+        .publish(revision(1), material.gains(&[0.5, 1.0]))
+        .unwrap();
+    take.run(8);
+    assert!(!take.control.snapshot().playing);
+    assert!(take.recorded().is_empty());
+}
