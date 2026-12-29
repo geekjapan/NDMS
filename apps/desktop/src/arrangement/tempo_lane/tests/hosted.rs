@@ -475,3 +475,57 @@ fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
 
 #[cfg(target_os = "linux")]
 mod vst;
+
+#[test]
+fn f1016_master_focus_replaces_tempo_and_respects_hidden_lanes() {
+    let mut panel = Panel::with_manifest(|manifest| {
+        manifest["master"]["automation"] =
+            json!([{"target":6,"points":[{"beat":0.,"value":120.}]}]);
+        manifest["master"]["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"builtinKind":4}));
+    });
+    let focus = crate::devices_editor::HostedFocus {
+        track: ndms_session::TrackId::MASTER,
+        stamp: panel.ui.session().stamp(),
+        device: panel.ui.session().master_audio_device_id(0).unwrap(),
+        plugin: PLUGIN,
+        parameter: 95,
+        name: "Mix".into(),
+        normalized: 0.25,
+    };
+    panel.find("Master tempo automation lane");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(
+        ws.arrangement
+            .follow_hosted_control(&ws.session, focus.clone())
+    );
+    panel.find("Master automation · Mix");
+    panel.find("Channel automation · Volume");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(ws.arrangement.follow_automation_control(
+        &ws.session,
+        &ws.song,
+        ndms_session::AutomationTarget::MasterDevice { index: 1, param: 0 }
+    ));
+    panel.find("Master automation · Gain");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.set_automation_mode(false);
+    assert!(
+        !ws.arrangement
+            .follow_hosted_control(&ws.session, focus.clone())
+    );
+    assert!(ws.arrangement.reveal_hosted_control(&ws.session, focus));
+    assert!(ws.arrangement.master_selected);
+    assert!(!ws.session.can_undo());
+    let at = panel.find("Master automation · Mix");
+    panel.double_click(at);
+    let edited = panel.ui.session().document().manifest();
+    assert_eq!(edited["master"]["automation"][0]["target"], 6);
+    assert_eq!(
+        edited["master"]["automation"][1]["pluginParamId"],
+        "vst2-p95"
+    );
+    assert!(edited["tracks"][0]["automation"].is_null());
+}

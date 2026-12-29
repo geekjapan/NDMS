@@ -304,21 +304,29 @@ fn parameter_cell(
         let writable = hosted::writable(parameter);
         let mut focus = None;
         let automation = automation.and_then(|(session, device)| {
-            let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+            let (slot, _) = crate::devices_editor::parameter_device(
+                session,
+                device.track,
+                device.id,
+                device.plugin,
+            )?;
             if !writable
                 || !reading.value.is_finite()
                 || device.generation != session.stamp().generation
             {
                 return None;
             }
-            let (lane, resume) =
-                control_automation::lane_status(session, Some(device.track), |lane| {
+            let (lane, resume) = control_automation::lane_status(
+                session,
+                (device.track != ndms_session::TrackId::MASTER).then_some(device.track),
+                |lane| {
                     control_automation::named_slot(lane, slot.map_or(-1, |slot| slot as i64))
                         && lane["pluginParamId"]
                             .as_str()
                             .and_then(|id| device.plugin.automation_parameter_number(id))
                             == Some(parameter.id)
-                })?;
+                },
+            )?;
             let address = HostedFocus {
                 stamp: session.stamp(),
                 track: device.track,
@@ -344,7 +352,7 @@ fn parameter_cell(
                 );
                 change = knob.or(numeric.map(|value| value as f32));
                 if let Some((lane, resume, address)) = automation {
-                    let track = Some(address.track);
+                    let track = address.owner();
                     let stamp = address.stamp;
                     let resettable = parameter.default.is_finite()
                         && (parameter.min..=parameter.max).contains(&parameter.default);

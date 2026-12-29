@@ -52,6 +52,17 @@ impl Screen {
                     app.dispatch_frame_actions(ctx, actions);
                     app.tick_project_save(ctx);
                     let session = &app.workspace.as_ref().unwrap().session;
+                    if app.workspace.as_ref().unwrap().arrangement.master_selected {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.device_editor.show_master_chain(
+                                ui,
+                                session,
+                                Default::default(),
+                                &mut vec![],
+                            );
+                        });
+                        return;
+                    }
                     let track = session.track_id(1).unwrap();
                     let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
                     let (_, value) = session.hosted_device(track, id, self.plugin).unwrap();
@@ -229,4 +240,92 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     screen.wait("Plug-in unavailable. Saved state is retained.");
     assert!(!screen.app.device_editor.has_plugin_editor());
     assert_eq!(state(&screen).as_deref(), Some(preset.as_bytes()));
+}
+
+#[test]
+#[ignore = "requires private Xvfb, the sibling scanner and host, and a self-built VST3"]
+fn f1016_vst3_master_card_reports_the_parameter_and_saves_its_state() {
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_FIXTURE").unwrap());
+    let binary = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let descriptor = ndms_plugins::scan_binary(
+        &worker("ndms-plugin-scan").unwrap(),
+        &binary,
+        WORKER_TIMEOUT,
+    )
+    .unwrap()
+    .remove(0);
+    let plugin = descriptor.id;
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39, "tracks":[{"type":0,"name":"Unrelated"}],
+        "master":{"devices":[{"builtinKind":-1,"pluginId":plugin,"pluginName":"Fixture gain"}],
+            "automation":[{"target":3,"deviceIndex":0,"pluginParamId":"0","points":[{"beat":1,"value":0.9}]}]}
+    })).unwrap(),&ctx);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.arrangement.select_master();
+    let before = ws.session.document().manifest().clone();
+    let device = ws.session.master_audio_device_id(0).unwrap();
+    let binaries = &mut app.device_editor.plugins.binaries;
+    binaries.generation = Some(ws.session.stamp().generation);
+    binaries.approved.insert(plugin, (descriptor, binary));
+    let mut screen = Screen { app, ctx, plugin };
+    screen.input("Fixture gain", None);
+    screen.input("Load plug-in parameters", None);
+    screen.wait("50 %");
+    screen.input("Linear gain", Some(0.25));
+    screen.wait("25 %");
+    let focus = screen.app.device_editor.take_hosted_focus().unwrap();
+    assert_eq!(focus.track, TrackId::MASTER);
+    assert_eq!((focus.device, focus.parameter), (device, 0));
+    assert_eq!(focus.normalized, 0.25);
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    assert!(
+        screen
+            .app
+            .device_editor
+            .hosted_midi_surface(session)
+            .is_none()
+    );
+    assert_eq!(session.document().manifest(), &before);
+    screen.input("Save plug-in settings", None);
+    screen.wait("Load plug-in parameters");
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    let after = session.document().manifest().clone();
+    assert!(after["master"]["devices"][0]["state"].is_string());
+    assert_eq!(session.overridden_automation(None).collect::<Vec<_>>(), [0]);
+    screen.app.dispatch(Action::Undo, &screen.ctx);
+    assert_eq!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    screen.app.dispatch(Action::Redo, &screen.ctx);
+    assert_eq!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &after
+    );
+    screen.input("Load plug-in parameters", None);
+    screen.wait("25 %");
+    screen.input("Close without saving", None);
+    screen.wait("Load plug-in parameters");
 }

@@ -578,9 +578,12 @@ impl Row {
 
     fn hosted<'a>(&'a self, owner: &'a Owner<'_>) -> Option<(&'a HostedFocus, i64)> {
         let focus = self.hosted.as_ref()?.resolve(owner)?;
-        let (slot, _) = owner
-            .session
-            .hosted_device(owner.id()?, focus.device, focus.plugin)?;
+        let (slot, _) = crate::devices_editor::parameter_device(
+            owner.session,
+            owner.id().unwrap_or(TrackId::MASTER),
+            focus.device,
+            focus.plugin,
+        )?;
         Some((focus, slot.map_or(-1, |slot| slot as i64)))
     }
 
@@ -683,14 +686,18 @@ impl ArrangementLanes {
 
     pub(crate) fn follow_hosted(&mut self, session: &ProjectSession, focus: HostedFocus) -> bool {
         if session.stamp() != focus.stamp
-            || session
-                .hosted_device(focus.track, focus.device, focus.plugin)
-                .is_none()
+            || crate::devices_editor::parameter_device(
+                session,
+                focus.track,
+                focus.device,
+                focus.plugin,
+            )
+            .is_none()
         {
             return false;
         }
         self.sync(session);
-        let row = self.rows.entry(Some(focus.track)).or_default();
+        let row = self.rows.entry(focus.owner()).or_default();
         let target = AutomationTarget::HostedDevice {
             device: focus.device,
             plugin: focus.plugin,

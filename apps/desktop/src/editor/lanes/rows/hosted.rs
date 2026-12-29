@@ -45,7 +45,12 @@ impl ArrangementLanes {
         use std::collections::HashSet;
         self.card = None;
         let device = surface.device;
-        let Some((slot, _)) = session.hosted_device(device.track, device.id, device.plugin) else {
+        let Some((slot, _)) = crate::devices_editor::parameter_device(
+            session,
+            device.track,
+            device.id,
+            device.plugin,
+        ) else {
             return;
         };
         if device.generation != session.stamp().generation
@@ -97,7 +102,7 @@ impl ArrangementLanes {
 impl Owner<'_> {
     pub(super) fn card_at(&self, slot: i64) -> Option<&Card> {
         self.card
-            .filter(|card| Some(card.track) == self.id() && card.slot == slot)
+            .filter(|card| card.track == self.id().unwrap_or(TrackId::MASTER) && card.slot == slot)
     }
 
     pub(super) fn grant(&self, slot: i64) -> Option<&crate::playback::HostedAutomation> {

@@ -290,6 +290,16 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                any(windows, target_os = "linux"),
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
+                        if self.selected == Some(card.id) {
+                            self.plugins.show_master_parameters(ui, session, card);
+                        }
                     });
                 }
             });
