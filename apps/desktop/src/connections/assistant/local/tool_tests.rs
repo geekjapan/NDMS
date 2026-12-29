@@ -67,8 +67,17 @@ impl Fixture {
         self.panel.tool = Some(Box::new(run.proposal(None, name, arguments).unwrap()));
     }
 
+    fn poll_tool(&mut self, recording: bool) -> bool {
+        self.panel.poll_tool(
+            &mut self.session,
+            (&self.scripts, self.scripts_visible),
+            recording,
+            Default::default(),
+        )
+    }
+
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
-        self.ctx.run(
+        self.ctx.clone().run(
             egui::RawInput {
                 events,
                 ..Default::default()
@@ -82,12 +91,7 @@ impl Fixture {
                         Some((&self.scripts, self.scripts_visible)),
                     ) {
                         assert!(matches!(action, AssistantAction::PollTool));
-                        self.panel.poll_tool(
-                            &mut self.session,
-                            &self.scripts,
-                            false,
-                            Default::default(),
-                        );
+                        self.poll_tool(false);
                     }
                 });
             },

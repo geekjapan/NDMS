@@ -259,7 +259,11 @@ impl Offer {
         track: Option<TrackId>,
         device: Option<Device>,
         scripts: Option<&ScriptPanel>,
+        script_context: Option<&str>,
     ) -> Result<(), &'static str> {
+        if self.script_context.as_deref() != script_context {
+            return Err("The focused script changed. Send a fresh request.");
+        }
         if Instant::now() >= self.expires {
             return Err("Tool request expired. Send a fresh request.");
         }
@@ -590,16 +594,13 @@ impl AssistantPanel {
         script_context: Option<&str>,
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
-        if call.run.offer.script_context.as_deref() != script_context {
-            self.stop_tool("The focused script changed. Send a fresh request.");
-            return None;
-        }
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
         if let Err(reason) = call.run.offer.current(
             session,
             track,
             self.draft.device.filter(|_| track.is_some()),
             scripts,
+            script_context,
         ) {
             self.stop_tool(reason);
             return None;
@@ -735,7 +736,7 @@ impl AssistantPanel {
     pub(crate) fn poll_tool(
         &mut self,
         session: &mut ProjectSession,
-        scripts: &ScriptPanel,
+        (scripts, visible): (&ScriptPanel, bool),
         recording: bool,
         transport: ScriptTransport,
     ) -> bool {
@@ -746,12 +747,18 @@ impl AssistantPanel {
             self.stop_tool("Stopped");
             return false;
         }
+        let script_context = if visible {
+            scripts.assistant_script_context(session)
+        } else {
+            None
+        };
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
         if let Err(reason) = call.run.offer.current(
             Some(session),
             track,
             self.draft.device.filter(|_| track.is_some()),
             Some(scripts),
+            script_context.as_deref(),
         ) {
             self.stop_tool(reason);
             return false;

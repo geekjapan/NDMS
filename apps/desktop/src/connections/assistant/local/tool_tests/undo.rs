@@ -176,12 +176,7 @@ fn stopping_does_not_roll_back_approved_steps_or_join_the_next_request() {
                     }
                     "recording" => {
                         f.click("Apply as one edit");
-                        assert!(!f.panel.poll_tool(
-                            &mut f.session,
-                            &f.scripts,
-                            true,
-                            Default::default()
-                        ));
+                        assert!(!f.poll_tool(true));
                     }
                     "interrupt" => f.panel.cancel_turn(),
                     _ => unreachable!(),
@@ -233,10 +228,7 @@ fn intervening_edits_and_song_changes_retire_approved_but_uncommitted_work() {
             "replace" => f.session.replace(song().session.document().clone()),
             _ => unreachable!(),
         }
-        assert!(
-            !f.panel
-                .poll_tool(&mut f.session, &f.scripts, false, Default::default())
-        );
+        assert!(!f.poll_tool(false));
         let view = f.frame(vec![]);
         assert!(control(&view, "Continue with result").is_none());
         assert_no_request(&listener);
@@ -339,4 +331,43 @@ fn approved_user_tool_joins_the_request_and_reports_an_empty_success_as_ok() {
     assert!(!f.session.can_undo());
     f.session.redo(f.session.stamp()).unwrap();
     assert_eq!(f.tempo(), 139.);
+}
+
+#[test]
+fn a_changed_patch_or_device_at_dispatch_retires_the_approved_call() {
+    const PATCH: &str = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "meta":{"name":"Private original"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
+    for event in ["proposal", "close", "device"] {
+        let mut f = song();
+        let id =
+            crate::scripting::assistant_fixture::open_patch(&mut f.scripts, &mut f.session, PATCH);
+        f.scripts_visible = true;
+        f.click("Target device");
+        f.click("Audio 1 · Utility");
+        let (listener, stream, first) = f.start("Set tempo");
+        let prompt = first["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("JSON tool patch") && prompt.contains(&id));
+        assert!(!first.to_string().contains("Private original"));
+        f.preview_tempo(stream, 141);
+        f.click("Apply as one edit");
+        let before = f.session.stamp();
+        match event {
+            "proposal" => {
+                let patch = PATCH.replace("Private original", "Private draft");
+                f.scripts
+                    .stage_mcp_patch(&f.session, Some(&id), &patch, "")
+                    .unwrap();
+                assert!(f.scripts.has_mcp_draft(&id));
+            }
+            "close" => f.scripts_visible = false,
+            "device" => f.panel.draft.device = None,
+            _ => unreachable!(),
+        }
+        assert!(!f.poll_tool(false), "{event}");
+        assert_eq!(f.session.stamp(), before);
+        assert_eq!(f.tempo(), 120.);
+        let view = f.frame(vec![]);
+        assert!(control(&view, "Continue with result").is_none());
+        assert_no_request(&listener);
+    }
 }
