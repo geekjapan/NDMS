@@ -24,6 +24,7 @@ mod mcp;
     )
 ))]
 pub(crate) mod plugin;
+mod project_plugins;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 
@@ -86,11 +87,13 @@ impl Category {
 enum View {
     #[default]
     Catalog,
+    ProjectPlugins,
     Installed,
     BuiltInSkills,
 }
 
 pub(crate) struct Downloads {
+    project_plugins: project_plugins::Panel,
     store: Option<Store>,
     initializing: bool,
     view: View,
@@ -121,6 +124,7 @@ struct Worker {
 }
 
 enum Outcome {
+    Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
     Installed(Vec<Installed>, &'static str),
     Review(Plan),
@@ -170,6 +174,7 @@ impl Preview {
 impl Downloads {
     pub(crate) fn new(state_root: Option<&Path>) -> Self {
         Self {
+            project_plugins: project_plugins::Panel::default(),
             store: state_root.map(|root| Store::new(root.join("catalog"))),
             initializing: true,
             view: if state_root.is_some() {
@@ -212,8 +217,18 @@ impl Downloads {
         )
     }
 
-    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) -> bool {
+    fn show(
+        &mut self,
+        ctx: &Context,
+        open: &mut bool,
+        language: Language,
+        project: Option<(
+            &ndms_session::ProjectSession,
+            &crate::devices_editor::DeviceEditor,
+        )>,
+    ) -> bool {
         self.poll();
+        self.check_project_review(project.map(|(session, _)| session.stamp()), *open);
         if std::mem::take(&mut self.initializing) && self.store.is_some() {
             self.refresh(ctx);
         }
@@ -259,6 +274,9 @@ impl Downloads {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.view, View::Catalog, language.text("Catalog"));
+                    if project.is_some() {
+                        ui.selectable_value(&mut self.view, View::ProjectPlugins, "Project VST3");
+                    }
                     ui.selectable_value(
                         &mut self.view,
                         View::Installed,
@@ -277,7 +295,11 @@ impl Downloads {
                     self.show_bundled_skills(ui, language);
                 } else if let Some(store) = self.store.clone() {
                     ui.add_enabled_ui(self.active.is_none(), |ui| {
-                        if self.view == View::Catalog {
+                        if self.view == View::ProjectPlugins
+                            && let Some((session, editor)) = project
+                        {
+                            self.show_project_plugins(ui, ctx, store, session, editor);
+                        } else if self.view == View::Catalog {
                             let public_kind = self
                                 .catalog
                                 .as_ref()
@@ -876,6 +898,7 @@ impl Downloads {
         };
         self.active = None;
         match result {
+            Ok(Outcome::Plugin(ready)) => self.project_plugins.ready = Some(ready),
             Ok(Outcome::Catalog(catalog, incompatible)) => {
                 self.clear_mcp();
                 self.incompatible_themes = incompatible;
@@ -1024,6 +1047,9 @@ fn show_package(ui: &mut Ui, package: &Package) {
             package.author, package.license
         ));
     }
+    if !package.vst3_names.is_empty() {
+        ui.label(format!("Provides VST3: {}", package.detail));
+    }
     if !package.publisher_source.is_empty() {
         ui.label(format!("Source: {}", package.publisher_source));
     }
@@ -1096,7 +1122,7 @@ mod tests {
     fn click_catalog(downloads: &mut Downloads, labels: &[&str]) -> egui::FullOutput {
         let mut open = true;
         click_labels(labels, |ctx| {
-            downloads.show(ctx, &mut open, Language::English);
+            downloads.show(ctx, &mut open, Language::English, None);
         })
     }
 

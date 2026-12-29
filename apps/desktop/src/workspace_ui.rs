@@ -379,11 +379,7 @@ impl Desktop {
             actions.push(Action::Transition(Transition::Open(path)));
         }
         if self.modal.is_none() && !self.operation_modal_active() {
-            if self.downloads.show(
-                ctx,
-                &mut self.downloads_visible,
-                self.settings.preview().ui_language(),
-            ) {
+            if self.show_downloads(ctx) {
                 self.downloads_visible = false;
                 self.analysis_visible = true;
                 self.analysis.show_model_manager();
