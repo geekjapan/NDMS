@@ -353,22 +353,6 @@ impl Playback {
         (snapshot.playing && plan.clock.host_time().is_some()).then_some(true)
     }
 
-    pub(crate) fn start_arrangement_bus(&mut self, frame: u64, beat: f64) {
-        let output = self
-            .output
-            .as_mut()
-            .expect("the prepared bus has an output");
-        output.control().seek(frame);
-        output.control().play();
-        self.external_midi.playing(true);
-        self.transport_changed();
-        self.arrangement_bus_recording = true;
-        self.playing = true;
-        self.beat = beat;
-        self.arrangement_play_anchor = beat;
-        self.error = None;
-    }
-
     pub(crate) fn arrangement_callback_playing(&mut self) -> bool {
         self.output.as_mut().is_some_and(|output| {
             let snapshot = output.control().snapshot();

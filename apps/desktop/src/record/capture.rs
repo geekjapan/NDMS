@@ -2923,8 +2923,8 @@ mod tests {
         app.recording.settings.count_in_bars = 4;
         let session = &app.workspace.as_ref().unwrap().session;
         app.playback.connect_recording_test_clock(session);
-        app.playback.start_arrangement_bus(12_000, 0.5);
-        app.playback.finish_arrangement_rolling();
+        app.playback.seek(0.5);
+        app.playback.play_recording_test_clock();
 
         let until = Instant::now() + Duration::from_secs(2);
         let before = loop {

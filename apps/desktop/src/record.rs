@@ -771,15 +771,16 @@ impl Desktop {
             capture
         } else {
             let bars = self.recording.settings.count_in_bars;
-            // Even a zero-bar lead-in anchors MIDI and audio to the first Session sample.
-            let count_in = (bars != 0 || follow_session)
+            let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+            // A zero-bar lead-in still starts all inputs on the first rendered sample.
+            let count_in = (bars != 0 || follow_session || source.is_some())
                 .then(|| {
                     self.playback
                         .plan_arrangement_count_in(&workspace.session, beat, bars)
                 })
                 .transpose()?;
             let monitor_rate = self.playback.record_monitor_rate();
-            let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?
+            let bus = source
                 .map(|source| {
                     self.playback
                         .prepare_arrangement_bus(&workspace.session, source)
@@ -801,8 +802,6 @@ impl Desktop {
             self.start_monitored_arrangement(&mut capture, monitor, mixed, |capture, playback| {
                 if capture.owns_count_in_transport() {
                     capture.arm_stopped(playback, follow_session)?;
-                } else if let Some((frame, beat)) = capture.arrangement_bus_start() {
-                    playback.start_arrangement_bus(frame, beat);
                 }
                 Ok(())
             })?;
