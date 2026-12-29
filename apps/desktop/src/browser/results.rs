@@ -67,6 +67,15 @@ pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
         .accesskit_node_builder(response.id, |node| node.set_description(description));
 }
 
+pub(super) fn reserve_status(ui: &mut Ui) -> Ui {
+    let size = vec2(
+        ui.available_width(),
+        ui.text_style_height(&egui::TextStyle::Body),
+    );
+    let (_, rect) = ui.allocate_space(size);
+    ui.new_child(egui::UiBuilder::new().max_rect(rect))
+}
+
 pub(super) fn status(ui: &mut Ui, count: usize, unit: &str, plural: &str, prefix: &str) {
     let unit = if count == 1 { unit } else { plural };
     ui.label(theme::secondary(format!("{prefix}{count} {unit}")));

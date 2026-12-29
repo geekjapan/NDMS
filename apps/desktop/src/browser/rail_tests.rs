@@ -161,6 +161,60 @@ fn f1734_rail_icons_show_keyboard_tooltips_and_activate_tabs() {
 }
 
 #[test]
+fn f1767_presets_count_only_visible_branches_and_restore_expansion_after_search() {
+    let mut rail = Rail::new(project());
+    rail.app.browser.preferences.presets = serde_json::from_value(json!([
+        {"name":"Shared instrument","family":"Instrument","kind":0,"params":[]},
+        {"name":"Shared","family":"Audio","kind":4,"params":[]},
+        {"name":"Another","family":"Audio","kind":4,"params":[]},
+    ]))
+    .unwrap();
+    let check = |rail: &Rail, n: usize| {
+        assert!(
+            rail.nodes.iter().any(|(_, node)| {
+                node.value() == Some(n.to_string().as_str())
+                    && node.description() == Some("Matching presets")
+            }),
+            "Expected {n} visible preset rows"
+        );
+        assert!(rail.node(&format!("{n} presets")).is_some());
+    };
+    rail.draw(vec![]);
+    rail.click("Presets");
+    check(&rail, 7);
+    rail.click("Utility");
+    check(&rail, 5);
+    let category = rail
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Audio Effects") && node.toggled().is_none())
+        .unwrap()
+        .0;
+    rail.activate_id(category, accesskit::Action::Click);
+    check(&rail, 4);
+    rail.activate("Search presets", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("Shared".into())]);
+    check(&rail, 6);
+    assert!(rail.node("Another").is_none());
+    rail.click("History");
+    rail.click("Presets");
+    check(&rail, 6);
+    rail.activate("Search presets", accesskit::Action::Focus);
+    let mut all = key(Key::A);
+    if let Event::Key { modifiers, .. } = &mut all {
+        *modifiers = Modifiers::COMMAND;
+    }
+    rail.draw(vec![all, key(Key::Backspace)]);
+    check(&rail, 4);
+    assert!(rail.node("Utility").is_none());
+    rail.activate_id(category, accesskit::Action::Click);
+    check(&rail, 5);
+    assert!(rail.node("Shared").is_none());
+    rail.click("Utility");
+    check(&rail, 7);
+}
+
+#[test]
 fn f1734_saved_tree_filters_branches_and_removes_the_selected_device_preset() {
     let mut rail = Rail::new(project());
     let state = tempfile::tempdir().unwrap();

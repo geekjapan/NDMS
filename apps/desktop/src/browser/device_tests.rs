@@ -1465,6 +1465,7 @@ fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
 #[test]
 fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let path = root.join("Fixture.notadevice");
@@ -1527,7 +1528,26 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     draw(pointer(search, egui::PointerButton::Primary, true));
     draw(pointer(search, egui::PointerButton::Primary, false));
     let (mut output, _) = draw(vec![Event::Text("Saved".into())]);
-    assert!(text_position(&output, "Patch (1)").is_some());
+    for expected in ["0", "1"] {
+        let header = text_position(&output, "Patch (1)").unwrap();
+        for pressed in [true, false] {
+            (output, _) = draw(pointer(header, egui::PointerButton::Primary, pressed));
+        }
+        assert!(
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.value() == Some(expected)
+                        && node.description() == Some("Matching devices and presets")
+                }),
+            "Expected {expected} visible patches"
+        );
+    }
     let row = text_position(&output, "Saved Fixture").unwrap();
     output
         .shapes

@@ -1511,18 +1511,19 @@ impl BrowserState {
             );
         }
         results::count(ui, count_rect, entries.len(), "Matching files and folders");
-        let count = entries
-            .iter()
-            .filter(|row| row.file.is_some() || row.other.is_some())
-            .count();
+        let files = entries.iter().filter(|row| row.file.is_some()).count();
         let prefix = if self.scans.is_empty() {
             ""
         } else {
             "Scanning folders…  "
         };
-        results::status(ui, count, "file", "files", prefix);
+        if mode == Mode::Tree && !self.index.filtered() && entries.len() != files {
+            results::status(ui, entries.len(), "item", "items", prefix);
+        } else {
+            results::status(ui, files, "file", "files", prefix);
+        }
         if mode == Mode::Tree
-            && count == 0
+            && files == 0
             && !entries.is_empty()
             && self.files.roots.is_empty()
             && self.files.location.is_none()
@@ -4212,6 +4213,14 @@ mod tests {
             .as_ref()
             .unwrap()
             .nodes;
+        assert!(nodes.iter().any(|(_, node)| {
+            node.value() == Some("3") && node.description() == Some("Matching files and folders")
+        }));
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("2 files"))
+        );
         for (name, size) in [("Audio.WAV", "1.5 KiB"), ("Phrase.mid", "32 B")] {
             assert!(
                 nodes.iter().any(|(_, node)| {

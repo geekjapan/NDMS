@@ -854,12 +854,7 @@ impl State {
             saved_rows.sort_by_key(|entry| !options.favorites.contains(&entry.key()));
         }
 
-        let status_rect = ui
-            .allocate_space(egui::vec2(
-                ui.available_width(),
-                ui.text_style_height(&egui::TextStyle::Body),
-            ))
-            .1;
+        let mut status = results::reserve_status(ui);
         let destination = if target.blocked {
             Err("Device editing is unavailable during the current operation.")
         } else {
@@ -906,6 +901,7 @@ impl State {
         let mut builtin = 0;
         let mut plugins = 0;
         let mut preset_rows = 0;
+        let mut patches = 0;
         let mut list = egui::ScrollArea::vertical();
         if empty.is_some() {
             list = list.vertical_scroll_offset(0.0);
@@ -1144,6 +1140,7 @@ impl State {
                     .id_salt((title, "saved-custom-devices"))
                     .default_open(true)
                     .show_unindented(ui, |ui| {
+                        patches = saved_rows.len();
                         for entry in &saved_rows {
                             let key = entry.key();
                             ui.push_id(&key, |ui| {
@@ -1255,14 +1252,13 @@ impl State {
         results::count(
             ui,
             count_rect,
-            builtin + plugins + preset_rows + saved_rows.len(),
+            builtin + plugins + preset_rows + patches,
             "Matching devices and presets",
         );
         let plugin_label = if plugins == 1 { "plug-in" } else { "plug-ins" };
-        ui.new_child(egui::UiBuilder::new().max_rect(status_rect))
-            .label(theme::secondary(format!(
-                "{builtin} built-in · {plugins} {plugin_label}"
-            )));
+        status.label(theme::secondary(format!(
+            "{builtin} built-in · {plugins} {plugin_label}"
+        )));
         if !options.category_chips {
             for page in &mut self.pages {
                 page.category = None;
