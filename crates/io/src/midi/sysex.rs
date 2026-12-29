@@ -2,28 +2,23 @@
 // Identity Reply fields follow Nota's ProfileMatcher.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-//! Short MIDI 1.0 SysEx messages as Universal MIDI Packets.
+//! MIDI 1.0 SysEx messages as Universal MIDI Packets.
 
 use super::MidiEvent;
 use crate::IoError;
 
 pub(super) fn payload(message: &[u8]) -> Result<&[u8], IoError> {
     match message {
-        [0xf0, payload @ .., 0xf7]
-            if payload.len() <= 62 && payload.iter().all(|&byte| byte < 0x80) =>
-        {
-            Ok(payload)
-        }
+        [0xf0, payload @ .., 0xf7] if payload.iter().all(|&byte| byte < 0x80) => Ok(payload),
         _ => Err(IoError::InvalidMidiEvent),
     }
 }
 
-/// The message as two-word packets, and the number of words in use.
-pub(super) fn packets(message: &[u8]) -> Result<([u32; 22], usize), IoError> {
+/// The message as two-word packets.
+pub(super) fn packets(message: &[u8]) -> Result<impl Iterator<Item = [u32; 2]>, IoError> {
     let payload = payload(message)?;
-    let mut words = [0; 22];
     let count = payload.len().max(1).div_ceil(6);
-    for index in 0..count {
+    Ok((0..count).map(move |index| {
         let start = index * 6;
         let bytes = &payload[start..(start + 6).min(payload.len())];
         let status = match (index == 0, index + 1 == count) {
@@ -36,10 +31,9 @@ pub(super) fn packets(message: &[u8]) -> Result<([u32; 22], usize), IoError> {
         packet[0] = 0x30;
         packet[1] = status << 4 | bytes.len() as u8;
         packet[2..2 + bytes.len()].copy_from_slice(bytes);
-        words[index * 2] = u32::from_be_bytes(packet[..4].try_into().unwrap());
-        words[index * 2 + 1] = u32::from_be_bytes(packet[4..].try_into().unwrap());
-    }
-    Ok((words, count * 2))
+        let word = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|byte| packet[at + byte]));
+        [word(0), word(4)]
+    }))
 }
 
 /// What a device says about itself in a Universal Identity Reply.
@@ -130,10 +124,19 @@ mod tests {
 
     #[test]
     fn f1055_sysex_encodes_complete_and_segmented_messages() {
-        let (words, count) = packets(&[0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]).unwrap();
-        assert_eq!(&words[..count], &[0x3005_0000, 0x6614_0000]);
-        let (words, count) = packets(&[0xf0, 1, 2, 3, 4, 5, 6, 7, 0xf7]).unwrap();
-        assert_eq!(&words[..count], &[0x3016_0102, 0x0304_0506, 0x3031_0700, 0]);
+        let words = |message: &[u8]| packets(message).unwrap().flatten().collect::<Vec<_>>();
+        let short = words(&[0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]);
+        assert_eq!(short, [0x3005_0000, 0x6614_0000]);
+        let cut = words(&[0xf0, 1, 2, 3, 4, 5, 6, 7, 0xf7]);
+        assert_eq!(cut, [0x3016_0102, 0x0304_0506, 0x3031_0700, 0]);
+        // A display message of a surface is longer than one packet list entry on macOS.
+        let mut long = vec![0x55; 700];
+        long[0] = 0xf0;
+        long[699] = 0xf7;
+        let sent = words(&long);
+        assert_eq!(sent.len(), 2 * 698_usize.div_ceil(6));
+        assert_eq!((sent[0] >> 16, sent[2] >> 16), (0x3016, 0x3026));
+        assert_eq!(sent[sent.len() - 2] >> 16, 0x3032);
         assert!(packets(&[0xf0, 0xff, 0xf7]).is_err());
         assert!(packets(&[0xf0, 1]).is_err());
     }
@@ -141,12 +144,8 @@ mod tests {
     #[test]
     fn f1055_identity_reader_skips_other_messages_and_recovers_from_a_cut_one() {
         let events = |message: &[u8]| {
-            let (words, count) = packets(message).unwrap();
-            let packet = |words: &[u32]| MidiEvent::new(1, words).unwrap();
-            words[..count]
-                .chunks_exact(2)
-                .map(packet)
-                .collect::<Vec<_>>()
+            let packet = |words: [u32; 2]| MidiEvent::new(1, &words).unwrap();
+            packets(message).unwrap().map(packet).collect::<Vec<_>>()
         };
         let mut reader = MidiIdentityReader::default();
         let long = [&[0xf0][..], &[1; 40], &[0xf7]].concat();
