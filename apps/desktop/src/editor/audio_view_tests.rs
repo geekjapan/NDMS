@@ -1136,6 +1136,59 @@ fn envelope_draw_and_line_are_staged_until_release_and_cancel_on_revision_change
     );
 }
 
+/// AudioClipEditorView.cs:1397 and 1943. The chip counts in the arrangement's bars.
+#[test]
+fn a_click_picks_a_warp_marker_and_shows_where_it_plays() {
+    let session = session(json!({
+        "sample":SAMPLE, "startBeat":4, "lengthFrames":9600,
+        "warpEnabled":1, "warpMode":5, "warpBeats":4,
+        "warpMarkers":[{"src":0,"beat":0},{"src":3000,"beat":1.25},{"src":9600,"beat":4}]
+    }));
+    let assets = assets(vec![[0.1, 0.2]; 9600]);
+    let song = Song::read(&session, &assets);
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let mut editor = Editor::default();
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            let selection = Selection {
+                track: song.tracks[0].id,
+                clip: Some(0),
+            };
+            editor.show(ui, &session, &song, &assets, Some(selection), 0.0)
+        })
+    };
+    let chip = |output: &FullOutput| {
+        output.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(text) => {
+                let text = text.galley.text();
+                (text.split('.').count() == 3).then(|| text.to_owned())
+            }
+            _ => None,
+        })
+    };
+    let (output, _) = draw(vec![]);
+    assert_eq!(chip(&output), None);
+    let marks = warp_marks(&output, MUTED);
+    let [first, middle, last] = marks[..] else {
+        panic!("{marks:?}")
+    };
+    let empty = first.lerp(middle, 0.5);
+    for (at, position, picked) in [
+        (middle, Some("2.2.2"), 1),
+        (last, Some("3.1.1"), 1),
+        (empty, None, 0),
+    ] {
+        let (_, edits) = draw(vec![Event::PointerMoved(at), button(at, true)]);
+        assert!(edits.is_empty());
+        // The mark keeps its colour after the pointer has left it.
+        let (output, edits) = draw(vec![button(at, false), Event::PointerMoved(empty)]);
+        assert!(edits.is_empty());
+        assert_eq!(chip(&output).as_deref(), position);
+        assert_eq!(warp_marks(&output, AMBER).len(), picked);
+    }
+}
+
 #[test]
 fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
     let session = session(json!({

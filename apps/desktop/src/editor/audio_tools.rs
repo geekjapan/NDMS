@@ -59,6 +59,8 @@ pub(super) struct AudioTools {
     held: Option<Gesture>,
     scrub: Option<(Stamp, f64)>,
     trim: Option<(Stamp, trim::Edge)>,
+    /// The warp marker that a click picked. Its position shows beside it.
+    pub(super) marker: Option<(ClipId, usize)>,
     revision: u64,
     preview: Option<((ClipId, Stamp), Command)>,
 }
