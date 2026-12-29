@@ -2,6 +2,7 @@
 
 mod workgroup;
 
+use crate::audio_with_silent::client_frames;
 use crate::workgroup::ScheduledUnit;
 use workgroup::Group;
 
@@ -353,6 +354,7 @@ fn set_buffer_frames(device: u32, frames: u32) -> Result<(), IoError> {
 
 pub(crate) struct Device {
     id: u32,
+    nominal_rate: u32,
     requested_buffer: Option<u32>,
     buffer_change: Option<BufferChange>,
 }
@@ -393,9 +395,11 @@ impl Device {
         let channels = channels(device, kAudioObjectPropertyScopeOutput)
             .ok_or(IoError::UnknownSetting("output channel count"))?;
         settings.validate_channels(channels)?;
-        let sample_rate = sample_rate(device).ok_or(IoError::UnknownSetting("sample rate"))?;
+        // Request the client format on the output AudioUnit. Keep the device's
+        // nominal clock for invalidation and scheduling without changing it globally.
+        let nominal_rate = sample_rate(device).ok_or(IoError::UnknownSetting("sample rate"))?;
+        let sample_rate = settings.sample_rate.unwrap_or(nominal_rate);
         let buffer_frames = buffer_frames(device);
-        verify_setting("sample rate", settings.sample_rate, Some(sample_rate))?;
         let buffer_change = match settings.buffer_frames {
             Some(requested) if change_buffer && Some(requested) != buffer_frames => {
                 Some(BufferChange::prepare(device, buffer_frames, requested)?)
@@ -410,6 +414,7 @@ impl Device {
         Ok((
             Self {
                 id: device,
+                nominal_rate,
                 requested_buffer: settings.buffer_frames,
                 buffer_change,
             },
@@ -420,11 +425,11 @@ impl Device {
                 channels,
                 pair: settings.pair,
                 cue_pair: settings.cue_pair,
-                buffer_frames: prepared_frames,
-                latency_frames: latency_frames(
-                    device,
-                    kAudioObjectPropertyScopeOutput,
-                    buffer_frames,
+                buffer_frames: client_frames(prepared_frames, nominal_rate, sample_rate),
+                latency_frames: client_frames(
+                    latency_frames(device, kAudioObjectPropertyScopeOutput, prepared_frames),
+                    nominal_rate,
+                    sample_rate,
                 ),
                 sample_format: "f32".into(),
             },
@@ -435,11 +440,7 @@ impl Device {
         if !is_alive(self.id) || id(self.id).as_ref() != Some(&config.device_id) {
             return Err(IoError::AudioDeviceUnavailable(config.device_id.clone()));
         }
-        verify_setting(
-            "sample rate",
-            Some(config.sample_rate),
-            sample_rate(self.id),
-        )?;
+        verify_setting("sample rate", Some(self.nominal_rate), sample_rate(self.id))?;
         verify_setting(
             "output channel count",
             Some(u32::from(config.channels)),
@@ -496,7 +497,7 @@ impl Device {
                 monitor,
             })),
             device: self.id,
-            expected_rate: config.sample_rate,
+            expected_rate: self.nominal_rate,
             expected_channels: config.channels,
             expected_frames: None,
         };
@@ -554,13 +555,15 @@ impl Device {
         if actual.sample_rate != format.mSampleRate || actual.channels != format.mChannelsPerFrame {
             return Err(IoError::UnsupportedOutputConfig);
         }
-        config.buffer_frames = buffer_frames(self.id);
-        config.latency_frames = latency_frames(
-            self.id,
-            kAudioObjectPropertyScopeOutput,
-            config.buffer_frames,
+        let hardware_frames = buffer_frames(self.id);
+        verify_setting("buffer frames", self.requested_buffer, hardware_frames)?;
+        config.buffer_frames =
+            client_frames(hardware_frames, self.nominal_rate, config.sample_rate);
+        config.latency_frames = client_frames(
+            latency_frames(self.id, kAudioObjectPropertyScopeOutput, hardware_frames),
+            self.nominal_rate,
+            config.sample_rate,
         );
-        verify_setting("buffer frames", self.requested_buffer, config.buffer_frames)?;
         if stream.problem().is_some() {
             return Err(IoError::AudioDeviceUnavailable(config.device_id));
         }
@@ -570,9 +573,9 @@ impl Device {
                 unit.start()
                     .map_err(|error| backend_error("start output", error))
             },
-            || Group::acquire(self.id, config.buffer_frames, config.sample_rate),
+            || Group::acquire(self.id, hardware_frames, self.nominal_rate),
         )?;
-        stream.expected_frames = config.buffer_frames;
+        stream.expected_frames = hardware_frames;
         Ok((stream, config))
     }
 }

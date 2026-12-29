@@ -8,6 +8,25 @@ use super::core_audio as native;
 use super::cpal_audio as native;
 pub(crate) use native::enumerate;
 
+// HAL buffer and latency properties use hardware frames. The render graph and
+// latency display use frames at the negotiated AudioUnit client rate.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn client_frames(frames: Option<u32>, hardware: u32, client: u32) -> Option<u32> {
+    let hardware = u64::from(hardware);
+    let scaled = u64::from(frames?) * u64::from(client) + hardware / 2;
+    u32::try_from(scaled.checked_div(hardware)?).ok()
+}
+
+#[test]
+fn f2056_coreaudio_client_clock_preserves_buffer_and_latency_durations() {
+    assert_eq!(client_frames(Some(128), 48_000, 96_000), Some(256));
+    assert_eq!(client_frames(Some(160), 48_000, 44_100), Some(147));
+    assert_eq!(client_frames(Some(128), 44_100, 48_000), Some(139));
+    assert_eq!(client_frames(None, 48_000, 44_100), None);
+    assert_eq!(client_frames(Some(128), 0, 48_000), None);
+    assert_eq!(client_frames(Some(u32::MAX), 1, 96_000), None);
+}
+
 pub(crate) enum Device {
     Native(Box<native::Device>),
     #[cfg(target_os = "linux")]
@@ -100,7 +119,7 @@ pub(super) fn playback(
         return result;
     }
     if (settings.sample_rate.is_some() || settings.buffer_frames.is_some())
-        && result.as_ref().is_err_and(|error| unavailable(error))
+        && result.as_ref().is_err_and(unavailable)
     {
         let mut defaults = settings.clone();
         defaults.sample_rate = None;
