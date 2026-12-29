@@ -676,7 +676,7 @@ pub(crate) fn replace_automation(
     let owner = automation_owner_mut(&mut edit.manifest, address.track)?;
     owner["automation"][index]["points"] = Value::Array(rows);
     if let Some(from) = from {
-        builtin::keep_unwarped_starts(&mut edit.manifest, &from)?;
+        builtin::keep_audio_times(edit, &from)?;
     }
     Ok(())
 }

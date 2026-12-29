@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{automation_owner, automation_owner_mut, validate_point};
-use crate::edit::{Candidate, list, validate_position};
+use crate::edit::{Candidate, list, set_number, validate_number, validate_position};
 use crate::identity::items;
 use crate::{AutomationPoint, AutomationTarget, DeviceKind, SessionError, TrackId, device};
 
@@ -402,17 +402,23 @@ pub(crate) fn apply(
         }
     }?;
     if let Some(from) = from {
-        keep_unwarped_starts(&mut edit.manifest, &from)?;
+        keep_audio_times(edit, &from)?;
     }
     Ok(())
 }
 
-pub(super) fn keep_unwarped_starts(
-    manifest: &mut Value,
+pub(super) fn keep_audio_times(
+    edit: &mut Candidate<'_>,
     from: &TempoMap,
 ) -> Result<(), SessionError> {
+    let manifest = &mut edit.manifest;
     let to = TempoMap::from_manifest(manifest)?;
-    if *from == to {
+    // While manual tempo leads, lane edits must validate but cannot move the audio.
+    if *from == to
+        || edit
+            .automation_overrides
+            .is_some_and(|held| held.contains(&super::overrides::ManualTarget::Tempo))
+    {
         return Ok(());
     }
     for track in manifest
@@ -421,21 +427,40 @@ pub(super) fn keep_unwarped_starts(
         .into_iter()
         .flatten()
     {
-        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for clip in clips {
+        for clip in track
+            .get_mut("audioClips")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             let warped = clip["warpEnabled"]
                 .as_bool()
                 .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
-            let Some(beat) = clip["startBeat"].as_f64() else {
+            let seconds = if !clip["retainedTiming"].is_null() {
+                clip["retainedTiming"]["startSeconds"]
+                    .as_f64()
+                    .ok_or(SessionError::MalformedField("startSeconds"))?
+            } else if !warped && let Some(beat) = clip["startBeat"].as_f64() {
+                from.seconds_at(beat)
+            } else {
                 continue;
             };
-            if !warped && clip["retainedTiming"].is_null() {
-                let new_beat = to.beat_at_seconds(from.seconds_at(beat));
-                validate_position(new_beat)?;
-                clip["startBeat"] = json!(new_beat);
-            }
+            let beat = to.beat_at_seconds(seconds);
+            validate_number(beat, 0., 1e8, "invalid audio position after tempo edit")?;
+            set_number(clip, "startBeat", beat, 0.)?;
+        }
+        for take in track
+            .get_mut("takes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(beat) = take["originBeat"].as_f64() else {
+                continue;
+            };
+            let updated = to.beat_at_seconds(from.seconds_at(beat));
+            validate_number(updated, -1e8, 1e8, "invalid take position after tempo edit")?;
+            set_number(take, "originBeat", updated, 0.)?;
         }
     }
     Ok(())

@@ -435,3 +435,45 @@ fn lane_limit_rejects_overflow_without_losing_redo() {
         assert_eq!(read[8191]["value"], 1.);
     });
 }
+
+#[test]
+fn tempo_edits_keep_take_and_retained_audio_times_until_manual_takeover() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    let clock = json!({"originalStartBeat":8.0,"flatBpm":120.0,"startSeconds":4.0,"endSeconds":5.0,"tempoPoints":[]});
+    manifest["tracks"] = json!([{"type":0,
+        "audioClips":[{"startBeat":8.0,"lengthFrames":48000,"retainedTiming":clock},
+            {"startBeat":10.0,"lengthFrames":48000,"takeId":1}],
+        "takes":[{"id":1,"group":1,"originBeat":10.0,"lengthFrames":48000,"sourceOffsetFrames":20}]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    let before = session.document().manifest().clone();
+    owner(&mut server, &mut session, |client| {
+        result(&write_tempo(
+            client,
+            &json!([{"beat":0,"value":60,"curve":0}]),
+        ));
+    });
+    let tracks = session.document().manifest()["tracks"].clone();
+    assert_eq!(tracks[0]["audioClips"][0]["startBeat"], 4.);
+    assert_eq!(tracks[0]["audioClips"][0]["retainedTiming"], clock);
+    assert_eq!(tracks[0]["audioClips"][1]["startBeat"], 5.);
+    assert_eq!(tracks[0]["takes"][0]["originBeat"], 5.);
+    assert_eq!(tracks[0]["takes"][0]["sourceOffsetFrames"], 20);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        result(&client.tool("set_tempo", json!({"bpm":90}), None));
+        result(&write_tempo(
+            client,
+            &json!([{"beat":0,"value":180,"curve":0}]),
+        ));
+        let lanes = result(&client.tool("list_automation", json!({"trackId":0}), None));
+        assert_eq!(lanes[0]["overridden"], true);
+    });
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 90.);
+    assert_eq!(session.document().manifest()["tracks"], tracks);
+}
