@@ -974,7 +974,7 @@ impl Desktop {
     fn waits_for_recording(&mut self) -> bool {
         let busy = self.recording.busy();
         if busy {
-            self.status(FINISH_RECORDING);
+            self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
         }
         busy
     }
@@ -3220,7 +3220,7 @@ impl Desktop {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
-            self.status(FINISH_RECORDING);
+            self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
             return;
         }
         match action {

@@ -546,7 +546,8 @@ impl Desktop {
     fn palette_edit_waits_for_recording(&mut self) -> bool {
         let busy = self.recording.busy();
         if busy && let Some(palette) = &mut self.palette {
-            palette.device_notice = Some(crate::FINISH_RECORDING.into());
+            let language = self.settings.current.ui_language();
+            palette.device_notice = Some(language.text(crate::FINISH_RECORDING).into());
         }
         busy
     }

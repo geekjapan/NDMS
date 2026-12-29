@@ -157,6 +157,18 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
     assert_eq!(project(&app), before);
     app.toggle_palette(&ctx);
 
+    // The reason is in the interface language in the status line and in the list.
+    app.settings.current.language = crate::settings::Language::Japanese;
+    let japanese = "録音を終了してから、プロジェクトや再生位置を変更してください。";
+    for query in [">edit.undo", ">edit.delete"] {
+        choose(&mut app, query);
+        assert_eq!(notice(&app), japanese, "{query}");
+    }
+    choose(&mut app, "+compressor");
+    assert_eq!(reason(&app).as_deref(), Some(japanese));
+    assert_eq!(project(&app), before);
+    app.toggle_palette(&ctx);
+
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
     wait(&mut app, &ctx, |app| !app.recording.capturing());
 }
