@@ -43,10 +43,7 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
                     "6 dB/oct",
                 ],
             );
-            if !layout.is_dynamic() {
-                // Dynamic EQ currently publishes analyzer data at its fixed speed.
-                menu(ui, panel, speed, "Speed", &["Slow", "Medium", "Fast"]);
-            }
+            menu(ui, panel, speed, "Speed", &["Slow", "Medium", "Fast"]);
             toggle(ui, panel, peak, "Peak");
             toggle(ui, panel, freeze, "Freeze");
             toggle(ui, panel, collision, "Sidechain collision");
