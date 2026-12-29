@@ -11,7 +11,10 @@ use serde_json::Value;
 
 use crate::{
     devices_editor::HostedFocus,
-    theme::{AMBER, DANGER, MUTED, color as themed},
+    theme::{
+        AMBER, MUTED, color as themed,
+        menu::{self, Glyph},
+    },
 };
 
 const REQUEST: &str = "control-automation-request";
@@ -363,20 +366,16 @@ fn items(
     resettable: bool,
 ) -> Option<Choice> {
     let mut selected = None;
-    if ui.button("Show automation").clicked() {
+    if menu::item(ui, Glyph::Automation, "Show automation", true, "") {
         selected = Some(Choice::Show);
     }
-    if overridden && ui.button("Re-enable automation").clicked() {
+    if overridden && menu::item(ui, Glyph::Cycle, "Re-enable automation", true, "") {
         selected = Some(Choice::Resume);
     }
     if resettable && ui.button("Reset to default").clicked() {
         selected = Some(Choice::Reset);
     }
-    if automated
-        && ui
-            .button(egui::RichText::new("Delete automation").color(themed(DANGER)))
-            .clicked()
-    {
+    if automated && menu::danger(ui, "Delete automation", true) {
         selected = Some(Choice::Delete);
     }
     if let Some(control) = control {

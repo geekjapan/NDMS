@@ -576,7 +576,12 @@ impl HistoryBrowser {
                         && self.selected.len() == 1
                         && self.selected.contains(&row)
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if browsing && can_switch && !head && (entered || response.double_clicked()) {
+                    if browsing
+                        && can_switch
+                        && !head
+                        && self.can_open(version)
+                        && (entered || response.double_clicked())
+                    {
                         picked = Some((row, Pick::Switch));
                     }
                     let response = response.on_hover_ui(|ui| {
@@ -692,7 +697,15 @@ impl HistoryBrowser {
         let head = self.index.head.as_ref() == Some(&version.id);
         let tr = |label: &'static str| language.text(label);
         let kind = if head { "Current version" } else { "Version" };
-        menu::header(ui, &self.title(item.version, language), None, tr(kind));
+        // HistoryView.cs:382-385.
+        let saved = summary::long_time(&version.created_at, chrono::Local::now());
+        menu::header(
+            ui,
+            version.label.as_deref().unwrap_or(&saved),
+            None,
+            tr(kind),
+        );
+        let can_open = self.can_open(version);
 
         let mut pick = None;
         let mut offer = |ui: &mut Ui, icon, label: &str, enabled, choice| {
@@ -701,14 +714,15 @@ impl HistoryBrowser {
             }
         };
         let switch = tr("Switch to this version…");
-        offer(ui, Glyph::Arrow, switch, can_switch && !head, Pick::Switch);
-        offer(ui, Glyph::Duplicate, tr("Open copy…"), true, Pick::Copy);
+        let can_switch = can_switch && !head && can_open;
+        offer(ui, Glyph::Arrow, switch, can_switch, Pick::Switch);
+        offer(ui, Glyph::Duplicate, tr("Open copy…"), can_open, Pick::Copy);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         offer(
             ui,
             Glyph::Folder,
             copy_folder_label(language),
-            true,
+            can_open,
             Pick::CopyToFolder,
         );
         ui.separator();

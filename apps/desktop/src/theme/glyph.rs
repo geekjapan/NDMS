@@ -7,6 +7,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Arrow,
+    Automation,
     Back,
     Bypass,
     ChainLink,
@@ -72,6 +73,11 @@ impl Pen<'_> {
     fn ring(&self, center: (f32, f32), radius: f32) {
         self.painter
             .circle_stroke(self.at(center), radius * self.side, self.stroke);
+    }
+
+    fn dot(&self, center: (f32, f32), radius: f32) {
+        self.painter
+            .circle_filled(self.at(center), radius * self.side, self.ink);
     }
 
     /// One link of a chain along the falling diagonal, with round ends centred on `from` and `to`.
@@ -140,6 +146,16 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             pen.ring((0.24, 0.28), 0.13);
             pen.line(&[(-0.16, 0.16), (0.22, -0.42)]);
             pen.line(&[(0.16, 0.16), (-0.22, -0.42)]);
+        }
+        Glyph::Automation => {
+            pen.line(&[
+                (-0.375, 0.23),
+                (-0.125, 0.23),
+                (0.104, -0.1875),
+                (0.375, -0.1875),
+            ]);
+            pen.dot((-0.125, 0.23), 0.079);
+            pen.dot((0.104, -0.1875), 0.079);
         }
         Glyph::Cycle => {
             // Three quarters of a circle, ending at the top.
