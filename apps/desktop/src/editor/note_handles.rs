@@ -99,9 +99,7 @@ impl Handle {
         let free = ui.input(|input| input.modifiers.alt);
         let delta = clip_set::snap_delta(editor, clips, time, movement, free);
         let selected = editor.selected_roll_notes(clips, Some(self.note));
-        let step = editor
-            .edit_grid(clips.active.target)
-            .step(clips.origin + time);
+        let step = editor.edit_grid(clips.active.target).step();
         let min_length = if editor.grid_settings.snap && !free {
             step
         } else {

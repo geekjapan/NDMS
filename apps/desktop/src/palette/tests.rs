@@ -177,8 +177,9 @@ fn f0268_grid_palette_finds_all_ids_and_aliases_and_uses_the_live_binding() {
             meter: &ndms_transport::MeterMap::default(),
             settings: prefs.arrangement_grid,
             zoom: 32.,
+            bar: 4.,
         };
-        assert!((grid.step(0.) - step).abs() < 1e-9, "{query}");
+        assert!((grid.step() - step).abs() < 1e-9, "{query}");
         assert_eq!(grid.settings.snap, snap, "{query}");
         assert_eq!(prefs.clip_grid, initial_clip);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);

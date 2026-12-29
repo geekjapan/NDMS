@@ -17,8 +17,9 @@ fn step(settings: GridSettings) -> f64 {
         meter: &ndms_transport::MeterMap::default(),
         settings,
         zoom: 32.,
+        bar: 4.,
     }
-    .step(0.)
+    .step()
 }
 
 #[test]
@@ -106,6 +107,56 @@ fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
         press(&mut ui, host, Key::F7, Modifiers::NONE);
         assert_eq!(snap(&ui), (true, true));
     }
+}
+
+#[test]
+fn f0268_the_arrangement_grid_label_follows_the_meter_at_the_playhead() {
+    let mut ui = DesktopWindows::new();
+    let ctx = ui.ctx.clone();
+    ui.app.edit(&ctx, |session| {
+        session.apply(
+            session.stamp(),
+            &[
+                Command::SetMeterMarker {
+                    from_bar: Some(0),
+                    bar: 0,
+                    numerator: 2,
+                    denominator: 4,
+                },
+                Command::SetMeterMarker {
+                    from_bar: None,
+                    bar: 4,
+                    numerator: 1,
+                    denominator: 4,
+                },
+            ],
+        )
+    });
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 8.;
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+    // A 2/4 bar is 16 px, a 1/4 bar 8 px. The view itself stays at the start.
+    for (beat, medium, wide) in [(0., "1 bar", "2 bars"), (8., "2 bars", "4 bars")] {
+        ui.app.playback.beat = beat;
+        ui.idle(ROOT);
+        ui.idle(ROOT);
+        let medium = format!("Auto · {medium}");
+        assert!(
+            ui.inspect(ROOT, |out| text_is_painted(out, &medium)),
+            "{beat}"
+        );
+        press(&mut ui, ROOT, Key::Num2, Modifiers::COMMAND);
+        assert_eq!(
+            ui.app.notice.as_ref().unwrap().message,
+            format!("Arrangement grid · Auto · {wide}")
+        );
+        press(&mut ui, ROOT, Key::Num1, Modifiers::COMMAND);
+    }
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
 
 fn click_text(ui: &mut DesktopWindows, host: ViewportId, label: &str) {

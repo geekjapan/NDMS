@@ -4893,6 +4893,7 @@ mod tests {
                 meter: &meter,
                 settings,
                 zoom: 32.0,
+                bar: 4.0,
             }
             .snap(beat)
         };

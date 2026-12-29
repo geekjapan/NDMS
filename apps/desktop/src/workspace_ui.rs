@@ -191,18 +191,9 @@ impl Desktop {
         if let Some(scale) = workspace.editor.grid_scale.filter(|_| clip_active) {
             return Some((GridTarget::Clip, scale));
         }
-        let arrangement = &workspace.arrangement;
         Some((
             GridTarget::Arrangement,
-            GridScale {
-                zoom: arrangement.pixels_per_beat,
-                bar: workspace
-                    .song
-                    .meter
-                    .at_beat(arrangement.first_beat)
-                    .marker
-                    .beats_per_bar(),
-            },
+            workspace.arrangement.edit_grid(&workspace.song).scale(),
         ))
     }
 
