@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Typed controls for Nota's Crush, Auto Shift and Shifter cards at ea4778c2.
+// Typed controls for Nota's effect cards at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Pos2, Sense, Shape, Stroke, Ui};
@@ -37,6 +37,14 @@ impl Panel<'_> {
 
     fn quantity(&self, index: usize) -> Quantity {
         let kind = kind(self.card).unwrap();
+        if kind == 1 {
+            return match index {
+                0 => Quantity::Native("dB", 1),
+                1 => Quantity::Native("ratio", 2),
+                13 | 14 => Quantity::Native("Hz", 0),
+                _ => Quantity::Native("", 2),
+            };
+        }
         if kind == 8 && index == 16 && self.value(18) >= 0.5 {
             return Quantity::Choices(&crate::devices_editor::parameters::units::WOW_SYNC_NAMES);
         }

@@ -105,13 +105,14 @@ impl Cut {
 }
 
 pub(in super::super) fn edit_cuts(
+    ui: &Ui,
     panel: &mut Panel<'_>,
     plot: &Plot,
     rect: Rect,
     cuts: [Cut; 2],
 ) -> [(f64, f64); 2] {
     let mut values = cuts.each_ref().map(|cut| panel.value(cut.param));
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let start = f64::from((g.start.x - rect.left()) / rect.width());
         let [low, high] = std::array::from_fn(|i| (start - fraction(cuts[i].hz(values[i]))).abs());
         let selected = usize::from(high < low);

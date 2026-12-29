@@ -100,7 +100,7 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>) {
     let window = fitting_window(&WINDOWS, (pre + if frozen { 2.0 } else { rt }) * 1.15);
     let x = |sec: f64| egui::lerp(rect.x_range(), (sec / window).clamp(0.0, 1.0) as f32);
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 72.0).clamp(0.0, 1.0));
-    if let Some(g) = plot.gesture.filter(|_| !frozen) {
+    if let Some(g) = plot.drag(ui).filter(|_| !frozen) {
         let dist = |sec, db| (g.start.x - x(sec)).abs() + (g.start.y - y(db)).abs() * 0.5;
         let sec = f64::from((g.at.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * window;
         if dist(pre, 0.0) <= dist(pre + rt, -60.0) {
@@ -224,6 +224,12 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>) {
             "8 kHz"
         });
     });
+    let decay = egui::pos2(x(pre + rt), y(-60.));
+    let hit = ui.input(|i| i.pointer.interact_pos()).map(|p| {
+        let dist = |at: egui::Pos2| (p.x - at.x).abs() + (p.y - at.y).abs() * 0.5;
+        usize::from(dist(pre_at) <= dist(decay))
+    });
+    panel.graph_fields(ui, &plot, [(DECAY, decay), (PRE, pre_at)], hit);
 }
 
 #[derive(Clone, Default)]
@@ -280,6 +286,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
     let [low, high] = graph::edit_cuts(
+        ui,
         panel,
         &plot,
         rect,
@@ -373,6 +380,11 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.weak("Tail spectrum");
         }
     });
+    let fields = [(5, point(low.1)), (6, point(high.1))];
+    let hit = ui
+        .input(|i| i.pointer.interact_pos())
+        .map(|p| usize::from((p.x - fields[1].1.x).abs() < (p.x - fields[0].1.x).abs()));
+    panel.graph_fields(ui, &plot, fields, hit);
 }
 
 #[cfg(test)]

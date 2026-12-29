@@ -12,6 +12,7 @@ pub(in crate::devices_editor) const WOW_SYNC_NAMES: [&str; 6] =
     ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"];
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Quantity {
+    Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
@@ -24,6 +25,13 @@ impl Quantity {
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
+            (2, 0) => Log(0.2, 12., "s", 2),
+            (2, 2) => Linear(0., 200., "ms", 1),
+            (2, 5) | (26, 1) => Log(20., 1000., "Hz", 0),
+            (2, 6) => Log(1000., 20000., "Hz", 0),
+            (3, 16) => Log(20., 2000., "Hz", 0),
+            (3, 17) => Log(200., 20000., "Hz", 0),
+            (26, 2) => Log(2000., 20000., "Hz", 0),
             (7, 0) => Log(30., 18_000., "Hz", 0),
             (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
             (7, 5) => Linear(-100., 100., "%", 0),
@@ -82,8 +90,14 @@ impl Quantity {
     }
 
     pub(in crate::devices_editor) fn format(self, raw: f64) -> String {
-        let raw = raw.clamp(0., 1.);
+        let raw = if matches!(self, Self::Native(..)) {
+            raw
+        } else {
+            raw.clamp(0., 1.)
+        };
         let (value, unit, places) = match self {
+            Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
+            Self::Native(u, p) => (raw, u, p),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
@@ -114,7 +128,10 @@ impl Quantity {
 
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
-            Self::Linear(_, _, u, _) | Self::Log(_, _, u, _) | Self::Square(_, u) => u,
+            Self::Native(u, _)
+            | Self::Linear(_, _, u, _)
+            | Self::Log(_, _, u, _)
+            | Self::Square(_, u) => u,
             Self::SignedHz => "Hz",
             Self::Sixteenths { .. } => {
                 return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
@@ -134,6 +151,7 @@ impl Quantity {
             .replace('¢', "ct");
         let value = parse_parameter_quantity(&text, &unit.to_ascii_lowercase())?;
         let raw = match self {
+            Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),
             Self::Linear(lo, hi, _, _) => (value - lo) / (hi - lo),
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),

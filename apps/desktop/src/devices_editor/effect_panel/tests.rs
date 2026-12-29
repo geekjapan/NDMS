@@ -1019,3 +1019,40 @@ fn f2014_modulation_pads_edit_only_the_displayed_parameters() {
         &[("1 kHz", 11, 20f64.log(360.)), ("2.75 oct", 12, 0.75)],
     );
 }
+
+#[test]
+fn f2014_filter_edges_and_decay_handles_take_typed_frequencies_and_times() {
+    type_graph(
+        2,
+        None,
+        |r| r.right_bottom() - egui::vec2(16., 18.),
+        &[("2 s", 0, 10f64.log(60.)), ("85 ms", 2, 0.425)],
+    );
+    type_graph(
+        2,
+        Some("Tone · Mod"),
+        |r| r.left_center() + egui::vec2(10., 0.),
+        &[
+            ("200 Hz", 5, 10f64.log(50.)),
+            ("7.5 kHz", 6, 7.5_f64.log(20.)),
+        ],
+    );
+    type_graph(
+        3,
+        Some("Filter"),
+        |r| r.left_center() + egui::vec2(10., 0.),
+        &[("200 Hz", 16, 0.5), ("2k", 17, 0.5)],
+    );
+    type_graph(
+        1,
+        None,
+        |r| r.center(),
+        &[("-21 dB", 0, -21.), ("6:1", 1, 6.)],
+    );
+    type_graph(
+        1,
+        Some("Sidechain"),
+        |r| r.left_center() + egui::vec2(10., 0.),
+        &[("250 Hz", 13, 250.), ("1.5", 18, 1.5), ("4k", 14, 4000.)],
+    );
+}
