@@ -374,7 +374,12 @@ impl Svf {
 
 // KitDsp.Room. Process one comb or all-pass at a time on the offline source buffer.
 fn space(frames: &mut [Frame], send: f64, size: f64, decay: f64, damp: f64) {
-    let mut hp = Biquad::high_pass(150.0, 0.7071);
+    #[expect(
+        clippy::approx_constant,
+        reason = "Keep the exact Q from GrainSources.Space"
+    )]
+    const ROOM_HPF_Q: f64 = 0.7071;
+    let mut hp = Biquad::high_pass(150.0, ROOM_HPF_Q);
     let input: Vec<_> = frames
         .iter()
         .map(|[l, r]| hp.tick((l + r) * 0.5) * send)
