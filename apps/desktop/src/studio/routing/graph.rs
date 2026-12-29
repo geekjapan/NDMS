@@ -480,11 +480,14 @@ impl Editor {
                         Some(Cable::new(wire, from, anchor(wire.to, false)?))
                     })
                     .collect();
-                let cables =
-                    self.cables
-                        .sense(ui, canvas, transform.scaling, (graph, &drawn), |point| {
-                            positioned.values().any(|(_, rect)| rect.contains(point))
-                        });
+                let cables = self.cables.sense(
+                    ui,
+                    canvas,
+                    transform.scaling,
+                    (graph, &drawn),
+                    |point| positioned.values().any(|(_, rect)| rect.contains(point)),
+                    cards.shortcuts,
+                );
                 for cable in &drawn {
                     let wire = cable.wire;
                     let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {

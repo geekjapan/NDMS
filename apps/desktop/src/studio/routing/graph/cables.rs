@@ -9,6 +9,7 @@ use ndms_session::ProjectSession;
 
 use super::model::{Graph, Port, Wire};
 use super::{Language, Strip, StudioInput};
+use crate::settings::{Preferences, Shortcut};
 
 const REACH: f32 = 14.0;
 const SEGMENTS: usize = 40;
@@ -75,7 +76,7 @@ pub(super) fn curve(from: Pos2, to: Pos2, stroke: Stroke) -> CubicBezierShape {
     )
 }
 
-/// The clicked cable. It keeps the keyboard focus, so Delete acts on it and on nothing else.
+/// The clicked cable. It keeps the keyboard focus, so the delete key acts on it and on nothing else.
 #[derive(Default)]
 pub(super) struct Selection {
     selected: Option<Key>,
@@ -99,6 +100,7 @@ impl Selection {
         scale: f32,
         (graph, cables): (&Graph, &[Cable<'a>]),
         covered: impl Fn(Pos2) -> bool,
+        keys: Option<&Preferences>,
     ) -> Shown<'a> {
         let find = |key: Option<Key>| {
             cables
@@ -158,7 +160,9 @@ impl Selection {
             delete: selected.is_some()
                 && !clicked
                 && ui.is_enabled()
-                && crate::arrangement::delete_pressed(ui),
+                && keys.is_some_and(|keys| {
+                    ui.input_mut(|input| keys.consume(input, Shortcut::EditDelete))
+                }),
             response,
         }
     }

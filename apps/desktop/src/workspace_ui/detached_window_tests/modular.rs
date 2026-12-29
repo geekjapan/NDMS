@@ -745,35 +745,41 @@ fn f0317_delete_on_a_clicked_cable_keeps_the_selected_clip() {
         session.document().manifest()["tracks"].clone()
     };
     let before = tracks(&ui);
-    let check = |ui: &mut DesktopWindows, id: ViewportId, scale: egui::emath::TSTransform| {
-        ui.idle(id);
-        let (from, to) = ui.inspect(id, |out| {
-            (
-                center(out, "Source · Output · Main out"),
-                center(out, "Bus · Input · Audio in"),
-            )
-        });
-        let at = scale * from.lerp(to, 0.5);
-        for events in [
-            vec![Event::PointerMoved(at)],
-            vec![primary(at, true)],
-            vec![primary(at, false)],
-        ] {
-            ui.frame(raw(id, true, events));
-        }
-        ui.idle(id);
-        ui.inspect(id, |out| {
-            control(out, "Disconnect");
-        });
-        assert_eq!(tracks(ui), before);
-        ui.shortcut(id, Key::Delete, Modifiers::NONE);
-        let mut expected = before.clone();
-        expected[0]["mainOutput"] = serde_json::json!(-1);
-        assert_eq!(tracks(ui), expected, "{id:?}");
-        ui.shortcut(id, Key::Z, Modifiers::COMMAND);
-        assert_eq!(tracks(ui), before, "{id:?}");
-    };
-    check(&mut ui, ROOT, egui::emath::TSTransform::IDENTITY);
+    let check =
+        |ui: &mut DesktopWindows, id: ViewportId, scale: egui::emath::TSTransform, key: Key| {
+            ui.idle(id);
+            let (from, to) = ui.inspect(id, |out| {
+                (
+                    center(out, "Source · Output · Main out"),
+                    center(out, "Bus · Input · Audio in"),
+                )
+            });
+            let at = scale * from.lerp(to, 0.5);
+            for events in [
+                vec![Event::PointerMoved(at)],
+                vec![primary(at, true)],
+                vec![primary(at, false)],
+            ] {
+                ui.frame(raw(id, true, events));
+            }
+            ui.idle(id);
+            ui.inspect(id, |out| {
+                control(out, "Disconnect");
+            });
+            assert_eq!(tracks(ui), before);
+            if key != Key::Delete {
+                ui.shortcut(id, Key::Delete, Modifiers::NONE);
+                assert_eq!(tracks(ui), before, "{id:?}");
+            }
+            ui.shortcut(id, key, Modifiers::NONE);
+            let mut expected = before.clone();
+            expected[0]["mainOutput"] = serde_json::json!(-1);
+            assert_eq!(tracks(ui), expected, "{id:?} {key:?}");
+            ui.shortcut(id, Key::Z, Modifiers::COMMAND);
+            assert_eq!(tracks(ui), before, "{id:?}");
+        };
+    let plain = egui::emath::TSTransform::IDENTITY;
+    check(&mut ui, ROOT, plain, Key::Delete);
     ui.click(ROOT, "Fit");
     ui.idle(ROOT);
     let layers: Vec<_> = ui.ctx.memory(|m| m.layer_ids().collect());
@@ -782,7 +788,7 @@ fn f0317_delete_on_a_clicked_cable_keeps_the_selected_clip() {
         .filter_map(|id| ui.ctx.layer_transform_to_global(id))
         .find(|t| t.scaling != 1.)
         .expect("the fitted canvas scales its layer");
-    check(&mut ui, ROOT, fitted);
+    check(&mut ui, ROOT, fitted, Key::Delete);
     ui.click(ROOT, "Fit");
     ui.click(ROOT, "Open Modular window");
     let modular = ui
@@ -793,7 +799,14 @@ fn f0317_delete_on_a_clicked_cable_keeps_the_selected_clip() {
             (out.builder.title.as_deref() == Some("Modular · NDMS")).then_some(*id)
         })
         .unwrap();
-    check(&mut ui, modular, egui::emath::TSTransform::IDENTITY);
+    check(&mut ui, modular, plain, Key::Delete);
+    // Nota reads the edit.delete binding here (ModularView.cs 2192).
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts":{"edit.delete":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts":{"edit.delete":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)},
+    }))
+    .unwrap();
+    check(&mut ui, modular, plain, Key::F6);
 }
 
 fn primary(pos: egui::Pos2, pressed: bool) -> Event {

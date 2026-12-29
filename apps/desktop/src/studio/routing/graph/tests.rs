@@ -177,7 +177,7 @@ fn frame(
                     Language::English,
                     crate::studio::ModularCards {
                         headers: None,
-                        shortcuts: None,
+                        shortcuts: Some(&Default::default()),
                         activity: None,
                         editor: devices,
                         editable,
