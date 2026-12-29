@@ -1183,10 +1183,6 @@ fn edit_name(
                     .add_enabled(value != original, egui::Button::new("Apply name"))
                     .clicked();
         });
-        eprintln!(
-            "DEBUG {label} {original:?} {value:?} commit {commit} rename {rename} focus {:?}",
-            ui.memory(|m| m.focused())
-        );
         if commit && value != original {
             ui.data_mut(|data| data.remove::<((u64, u64), String)>(key));
             return Some(value);
