@@ -376,6 +376,70 @@ fn dynamic_eq_preserves_legacy_and_extended_analyzer_reads() {
     assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
 }
 
+/// DynamicEq.cpp:176-186.
+#[test]
+fn a_dynamic_eq_reset_clears_the_peaks_and_the_spectrum_but_no_band() {
+    let make = || {
+        fx(
+            13,
+            &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+            None,
+        )
+    };
+    let (mut effect, mut reference) = (make(), make());
+    let observer = effect.enable_observation().unwrap();
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    render(&mut reference, 50, 440.0, 0.9, 0);
+    let mut before = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut before), 1056);
+    assert!(
+        before[19] > -1.5 && before[20] > -40.0,
+        "{:?}",
+        &before[19..21]
+    );
+    let peak = |scope: &[f32]| scope[32..288].iter().copied().fold(-150.0, f32::max);
+    assert!(peak(&before) > -3.0);
+
+    let action = ndms_effects::DeviceAction {
+        id: 0,
+        index: 0,
+        value: 0.0,
+    };
+    assert!(ndms_effects::accepts_builtin_action(13, action));
+    assert!(effect.device_action(0, 0, 0.0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    let mut after = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(&after[19..21], &[-120.0; 2]);
+    assert_eq!(&after[..16], &before[..16]);
+    assert_eq!(
+        render(&mut effect, 1, 440.0, 0.0, 50 * 256),
+        render(&mut reference, 1, 440.0, 0.0, 50 * 256)
+    );
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(after[19], -120.0);
+}
+
+/// AutoShift.cpp:80-105 and 779-782.
+#[test]
+fn learn_reports_the_key_that_it_sets_once_it_has_heard_enough() {
+    for (source, writes) in [(0.0, Some(0.5)), (0.5, None), (1.0, None)] {
+        let mut effect = fx(10, &[(8, source), (17, 1.0)], None);
+        assert!(effect.device_action(1, 1, 0.0));
+        render(&mut effect, 20, 440.0, 0.3, 0);
+        assert_eq!(effect.learned_key(), None);
+        render(&mut effect, 180, 440.0, 0.3, 20 * 256);
+        let key = effect.learned_key().unwrap();
+        let written: Vec<_> = key.parameters(source).collect();
+        assert_eq!(written[0], (0, 9.0 / 11.0));
+        assert!(written[1] == (1, 0.25) || written[1] == (1, 0.5));
+        assert_eq!(written[2], (17, 0.0));
+        assert_eq!(written.get(3).copied(), writes.map(|value| (8, value)));
+        assert!(effect.device_action(1, 0, 0.0));
+        assert_eq!(effect.learned_key(), None);
+    }
+}
+
 #[test]
 fn equalizer_spectrum_reads_external_key_without_changing_program_audio() {
     let mut plain = fx(0, &[], None);

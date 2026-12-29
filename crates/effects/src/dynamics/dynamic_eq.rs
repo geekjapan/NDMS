@@ -754,6 +754,16 @@ impl Processor for DynamicEq {
         self.gate.observe(silent && crate::quiet_audio(frames));
     }
 
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.clear();
+        }
+        true
+    }
+
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Deferred)
     }

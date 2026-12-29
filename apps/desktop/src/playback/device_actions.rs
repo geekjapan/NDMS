@@ -79,6 +79,10 @@ impl Pending {
                 result: BuiltinDeviceOutcome::LevelMeasurement(measurement),
             } => Ok(DeviceActionReadback::Level { live, measurement }),
             SessionOutcome::DeviceAction {
+                live,
+                result: BuiltinDeviceOutcome::LearnedKey(key),
+            } => Ok(DeviceActionReadback::LearnedKey { live, key }),
+            SessionOutcome::DeviceAction {
                 result: BuiltinDeviceOutcome::Unmeasured,
                 ..
             } => Err(HostRequestError::NoLevelMeasurement),
@@ -279,7 +283,7 @@ impl Playback {
             }
             DeviceActionTarget::MatchLevel { track, slot } => BuiltinDeviceAction::MeasureLevel {
                 effect: EffectId {
-                    node: NodeId::Track(track),
+                    node: track.map_or(NodeId::Master, NodeId::Track),
                     slot: Some(slot),
                 },
             },

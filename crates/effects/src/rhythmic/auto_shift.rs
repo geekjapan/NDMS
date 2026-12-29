@@ -606,6 +606,16 @@ impl KeyAnalysis {
         }
     }
 
+    fn learned(&self) -> Option<crate::LearnedKey> {
+        (self.learning && self.total >= 0.4).then(|| {
+            let (key, scale, _) = self.best_key();
+            crate::LearnedKey {
+                key: key as u8,
+                scale: scale as u8,
+            }
+        })
+    }
+
     fn best_key(&self) -> (usize, usize, f64) {
         let mut best = (0, 1, -2.0);
         for (index, profile) in [&MAJOR, &MINOR].into_iter().enumerate() {
@@ -1030,6 +1040,10 @@ impl Processor for AutoShift {
         );
     }
 
+    fn learned_key(&self) -> Option<crate::LearnedKey> {
+        self.detector.key.learned()
+    }
+
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Truncated(1196))
     }
@@ -1225,17 +1239,14 @@ impl Processor for AutoShift {
                 }
             }
             (1, 2) => key.learning = false,
-            (1, 0) => {
-                if key.learning && key.total >= 0.4 {
-                    let (best, scale, _) = key.best_key();
-                    self.params[0] = best as f32 / 11.0;
-                    self.params[1] = scale as f32 * 0.25;
-                    self.params[17] = 0.0;
-                    if self.params[8] < 0.25 {
-                        self.params[8] = 0.5;
+            (1, _) => {
+                let learned = key.learned();
+                key.learning = false;
+                if let Some(learned) = learned {
+                    for (index, value) in learned.parameters(self.params[8]) {
+                        self.params[index] = value;
                     }
                 }
-                key.learning = false;
             }
             _ => return false,
         }

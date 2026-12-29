@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
-    accepts_live_action, builtin_actions,
+    LearnedKey, LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
+    accepts_live_action, builtin_actions, commits_learned_key,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -346,6 +346,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
+    fn learned_key(&self) -> Option<LearnedKey> {
         None
     }
 
@@ -872,6 +876,11 @@ impl Effect {
 
     pub fn utility_gain_match(&self) -> Option<UtilityGain> {
         self.processor.as_deref()?.utility_gain_match()
+    }
+
+    /// The key that Learn would set now. None unless it has heard enough.
+    pub fn learned_key(&self) -> Option<LearnedKey> {
+        self.processor.as_deref()?.learned_key()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
