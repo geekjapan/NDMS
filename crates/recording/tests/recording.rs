@@ -915,6 +915,43 @@ fn recovery_retains_streamed_gaps_across_multiple_reopens() {
 }
 
 #[test]
+fn interrupted_stereo_frame_does_not_leak_into_a_recovered_gap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio.push(AudioRoute {
+        track: 1,
+        channels: 1,
+        source: Source::Internal,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.125, -0.25]; 2]), 2);
+    assert_eq!(stream.audio[0].push(7, 2, &[[0.875; 2]]), 1);
+    assert_eq!(stream.audio[1].push(7, 0, &[[0.5; 2]; 4]), 4);
+    let directory = recorder.directory().to_owned();
+    let take = recorder.finish(4).unwrap();
+    let stereo = &take.takes()[0].audio[0].path;
+    // Model an exit after only the left sample reached disk. The second
+    // lane still establishes the full length of the interrupted take.
+    std::fs::remove_file(directory.join("stop.json")).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(stereo)
+        .unwrap()
+        .set_len(44 + 2 * 8 + 4)
+        .unwrap();
+    std::fs::write(stereo.with_extension("gaps"), [0_u8; 7]).unwrap();
+    for _ in 0..2 {
+        let restored = recover(&directory).unwrap();
+        let take = &restored.takes()[0];
+        assert_eq!(take.audio[0].missing_frames, 2);
+        assert_eq!(take.audio[1].missing_frames, 0);
+        let frames = Audio::read(&take.audio[0].path).unwrap().frames;
+        assert_eq!(frames[..2], [[0.125, -0.25]; 2]);
+        assert_eq!(frames[2..], [[0.; 2]; 2]);
+    }
+}
+
+#[test]
 fn legacy_raw_journal_remains_recoverable() {
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(
