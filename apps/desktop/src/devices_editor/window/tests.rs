@@ -2953,6 +2953,71 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
 }
 
 #[test]
+fn f1257_nested_consort_filters_and_mixer_edit_only_the_open_pad() {
+    let project = child_project_with_pad(
+        ndms_racks::Child {
+            kind: 15,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let mut test = DesktopTest::with_project(project);
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    for label in [
+        "Instrument Rack",
+        "Percussion",
+        "Drum Rack: Dedicated device editor",
+        "Chain",
+        "Consort: Dedicated device editor",
+    ] {
+        test.open_control(label);
+    }
+    let before = test.session().rack_state(rack).unwrap();
+    let mut expected = ndms_instruments::parameter_values(15, None).unwrap();
+    for (label, param) in [
+        ("Mixer drive", Some(38)),
+        ("Filters", None),
+        ("Bass comp", Some(45)),
+    ] {
+        test.until_visible(label);
+        let edits = test.click_text(label);
+        assert_eq!(edits.len(), usize::from(param.is_some()), "{label}");
+        test.dispatch(edits);
+        if let Some(index) = param {
+            expected[index] = 1.;
+        }
+    }
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    assert_eq!(after.chains[2], before.chains[2]);
+    let drum = after.chains[1].instrument.payload.rack().unwrap();
+    let selected = &drum.chains[0].instrument;
+    assert_eq!(selected.kind, 15);
+    assert_eq!(
+        ndms_instruments::parameter_values(15, selected.payload.bytes()).unwrap(),
+        expected
+    );
+    test.dispatch(vec![Action::Undo, Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.dispatch(vec![Action::Redo, Action::Redo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), after);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("consort-pad.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(id).unwrap(), after);
+}
+
+#[test]
 fn saved_bass_pad_opens_its_panel_and_edits_only_the_nested_instrument() {
     let project = child_project_with_pad(
         ndms_racks::Child {
