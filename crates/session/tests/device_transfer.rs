@@ -1357,3 +1357,72 @@ fn f0463_replacing_an_instrument_counts_the_listeners_of_its_parts() {
         assert!(listener["devices"][1]["sidechainPart"].is_null());
     }
 }
+
+// DeviceChainView.Move.cs 83 to 91: a track shows one XL device, so the one that arrives later
+// opens in L. Tools do not go through the panel, and leave the sizes alone.
+#[test]
+fn f0463_a_device_that_joins_an_xl_one_opens_in_the_large_view() {
+    let view = |kind: u32| {
+        let parameters = ndms_effects::builtin_parameters(kind).unwrap();
+        parameters.iter().rposition(|p| p.name == "View").unwrap()
+    };
+    let device = |kind: u32, size: f64| {
+        let parameters = ndms_effects::builtin_parameters(kind).unwrap();
+        let mut values: Vec<_> = parameters.iter().map(|p| f64::from(p.default)).collect();
+        values[view(kind)] = size;
+        json!({"builtinKind":kind,"params":values})
+    };
+    let (large, small, xl) = (0.0, 1.0, 2.0);
+    for (moving, there, card, tool) in [
+        ([xl, xl], small, [xl, large], [xl, xl]),
+        ([xl, small], xl, [large, small], [xl, small]),
+        ([small, xl], xl, [small, large], [small, xl]),
+        ([large, small], xl, [large, small], [large, small]),
+    ] {
+        for copy in [false, true] {
+            for panel in [true, false] {
+                let mut session = fixture(
+                    json!([
+                        {"type":0,"devices":[device(0, moving[0]),device(7, moving[1])]},
+                        {"type":0,"devices":[device(0, there)]}
+                    ]),
+                    json!({}),
+                );
+                let before = session.document().manifest().clone();
+                let [from, to] = [0, 1].map(|index| session.track_id(index).unwrap());
+                let commands = [0, 1].map(|slot| {
+                    let device = session.device_id(from, DeviceKind::Audio, slot).unwrap();
+                    let (track, index) = (to, slot + 1);
+                    if panel {
+                        Command::TransferDeviceCard {
+                            device,
+                            track,
+                            index,
+                            copy,
+                        }
+                    } else {
+                        Command::MoveDeviceToTrack {
+                            device,
+                            track,
+                            index,
+                            copy,
+                        }
+                    }
+                });
+                session.apply(session.stamp(), &commands).unwrap();
+                let tracks = &session.document().manifest()["tracks"];
+                let sizes = [(0, 0), (1, 0), (2, 7)].map(|(slot, kind)| {
+                    let row = &tracks[1]["devices"][slot];
+                    row["params"][view(kind)].as_f64().unwrap()
+                });
+                let arrived = if panel { card } else { tool };
+                assert_eq!(sizes, [there, arrived[0], arrived[1]], "{copy} {panel}");
+                if copy {
+                    assert_eq!(tracks[0], before["tracks"][0]);
+                }
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &before);
+            }
+        }
+    }
+}

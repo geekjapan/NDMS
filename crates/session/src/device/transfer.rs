@@ -317,12 +317,21 @@ fn transfer_links(
             "device destination is out of bounds",
         ));
     }
+    // The panel shows one XL device on a track, so the one that arrives goes back to L.
+    let joins_xl = policy == Policy::Card
+        && kind == DeviceKind::Audio
+        && items(&target["devices"])
+            .iter()
+            .any(|effect| xl_view(effect).is_some());
     let old_track = bus_mut(&mut edit.manifest, owner);
     let effect = &old_track[field(kind)][slot];
     if policy == Policy::Strict && defaults(kind, code(effect, kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
     let mut effect = transfer_row(effect, policy);
+    if joins_xl && let Some(index) = xl_view(&effect) {
+        effect["params"][index] = json!(0.0);
+    }
     if kind == DeviceKind::Midi && has_cc_destination(&effect) {
         if [&effect["ccDestChain"], &effect["ccDestSlot"]]
             .iter()
@@ -741,6 +750,17 @@ impl ProjectSession {
             to: end(to)?,
         })
     }
+}
+
+/// The parameter that shows this device in XL.
+fn xl_view(effect: &Value) -> Option<usize> {
+    let kind = u32::try_from(code(effect, DeviceKind::Audio).ok()?).ok()?;
+    let parameters = ndms_effects::builtin_parameters(kind)?;
+    let index = parameters
+        .iter()
+        .rposition(|parameter| parameter.name == "View")?;
+    let size = effect["params"][index].as_f64()?.round_ties_even();
+    (parameters[index].maximum == 2.0 && size == 2.0).then_some(index)
 }
 
 fn has_cc_destination(row: &Value) -> bool {
