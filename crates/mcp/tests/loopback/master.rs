@@ -311,3 +311,57 @@ fn f2256_master_rack_edits_keep_chain_keys_mappings_and_child_parameters_togethe
     assert_eq!(master["nestedSidechains"][0]["source"], 0);
     assert_eq!(session.sidechain_routes().len(), 1);
 }
+
+#[test]
+fn f2211_master_accepts_every_published_builtin_and_reports_its_parameters() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let kinds = call("list_device_kinds", json!({}));
+        let kinds = kinds.as_array().unwrap();
+        assert_eq!(kinds.len(), 30);
+        let device = json!({"track":0,"chain":"audio","index":0});
+        let slot = json!({"trackId":0,"deviceIndex":0});
+        for (item, kind) in kinds.iter().zip((0..=30).filter(|&kind| kind != 28)) {
+            assert_eq!(item["kind"], kind);
+            assert_eq!(call("add_device", json!({"trackId":0,"kind":kind})), 0);
+            let list = call("list_devices", json!({"trackId":0}));
+            assert_eq!(list[0]["builtinKind"], kind);
+            let desc = call("describe_device", json!({"device":device}));
+            assert_eq!(desc["identity"]["kind"], kind);
+            let read = || call("get_device_state", json!({"device":device,"raw":true}));
+            let state = read();
+            let parameters = state["parameters"].as_array().unwrap();
+            assert_eq!(desc["parameterCount"], parameters.len());
+            assert_eq!(desc["parameters"], state["parameters"]);
+            let route = call("get_device_sidechain", slot.clone());
+            assert_eq!(
+                route["accepts"],
+                ndms_effects::builtin_accepts_sidechain(kind as u32).unwrap()
+            );
+            assert_eq!(route["tapPre"], matches!(kind, 26 | 29), "kind {kind}");
+            if kind == 5 {
+                assert!(parameters.is_empty());
+                let rack = call("get_effect_rack", slot.clone());
+                assert_eq!(rack["modeName"], "parallel");
+                let chains = rack["chains"].as_array().unwrap().len();
+                assert_eq!(call("add_effect_rack_chain", slot.clone()), chains);
+            } else {
+                let first = &parameters[0];
+                let value = if first["value"] == first["min"] {
+                    &first["max"]
+                } else {
+                    &first["min"]
+                };
+                call(
+                    "set_device_params",
+                    json!({"device":device,"raw":[{"index":0,"value":value}]}),
+                );
+                assert_eq!(read()["parameters"][0]["value"], *value, "kind {kind}");
+            }
+            call("remove_device", slot.clone());
+        }
+        assert_eq!(call("list_devices", json!({"trackId":0})), json!([]));
+    });
+}
