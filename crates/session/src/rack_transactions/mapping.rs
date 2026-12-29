@@ -96,7 +96,7 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
                     parameter,
                     min,
                     max,
-                    curve: RackMappingCurve::Linear as i32,
+                    curve: new_mapping_curve(rack, macro_index),
                 });
                 true
             };
@@ -133,6 +133,22 @@ pub(super) fn apply(rack: &mut RackState, edit: &RackEdit) -> Result<bool, Sessi
         rack.apply_macro(macro_index, value)?;
     }
     Ok(changed)
+}
+
+fn new_mapping_curve(rack: &RackState, macro_index: usize) -> i32 {
+    if matches!(rack.kind, RackKind::Instrument | RackKind::Drum) {
+        let mut curves = rack
+            .mappings
+            .iter()
+            .filter(|entry| entry.macro_index == macro_index as i32)
+            .map(|entry| entry.curve);
+        if let Some(first @ 1..=3) = curves.next()
+            && curves.all(|curve| curve == first)
+        {
+            return first;
+        }
+    }
+    RackMappingCurve::Linear as i32
 }
 
 impl RackMappingTarget {

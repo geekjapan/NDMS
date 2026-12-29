@@ -4642,3 +4642,52 @@ fn instrument_transfer_reports_replacement_and_track_removal_over_mcp() {
     assert_eq!(session.document().manifest(), &before);
     assert_eq!(session.device_id(source, kind, 0), Some(instrument));
 }
+
+#[test]
+fn instrument_macro_inherits_only_a_uniform_curve_on_new_destinations() {
+    use ndms_racks::{Chain, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![Chain::default(), Chain::default()];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state}}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, mut args: Value| {
+            args["trackId"] = json!(track);
+            result(&client.tool(name, args, None))
+        };
+        let add = |knob, chain, parameter, max| {
+            call(
+                "add_macro_mapping",
+                json!({"macro":knob,"chain":chain,"deviceIndex":-2,
+                "paramIndex":parameter,"rangeMax":max}),
+            )
+        };
+        let mappings = || call("list_macro_mappings", json!({}));
+        assert_eq!(add(0, 0, 0, 1.), 0);
+        assert_eq!(mappings()[0]["curve"], "lin");
+        assert_eq!(call("set_macro_curve", json!({"macro":0,"curve":"exp"})), 1);
+        call("set_macro", json!({"macro":0,"value":0.5}));
+        assert_eq!(add(0, 0, 1, 0.5), 1);
+        assert_eq!(mappings()[1]["curve"], "exp");
+        assert_eq!(call("get_rack", json!({}))["chains"][0]["pan"], 0.125);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(mappings().as_array().unwrap().len(), 1);
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(mappings()[1]["curve"], "exp");
+        assert_eq!(add(1, 1, 0, 0.75), 2);
+        assert_eq!(call("set_macro_curve", json!({"macro":1,"curve":"log"})), 1);
+        assert_eq!(add(0, 1, 0, 1.), 2);
+        assert_eq!(mappings()[2]["curve"], "log");
+        assert_eq!(mappings()[2]["rangeMax"], 0.75);
+        assert_eq!(call("get_macros", json!({}))[0]["curve"], "mixed");
+        assert_eq!(add(0, 1, 1, 1.), 3);
+        assert_eq!(mappings()[3]["curve"], "lin");
+    });
+}
