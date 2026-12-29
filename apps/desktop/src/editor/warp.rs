@@ -19,7 +19,7 @@ use super::{
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, MUTED, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
 };
 use serde_json::Value;
 
