@@ -1057,6 +1057,12 @@ impl BrowserState {
         true
     }
 
+    /// Show Audio Effects with the keyboard in its search.
+    pub(crate) fn find_audio_effect(&mut self) {
+        self.select_tab(Tab::AudioEffects);
+        self.devices.focus_search = true;
+    }
+
     pub(crate) fn set_modular_context(&mut self, in_modular: bool) {
         if self.in_modular != in_modular {
             self.in_modular = in_modular;
@@ -2518,16 +2524,7 @@ impl BrowserState {
                     .id_salt("browser-path"),
             );
             if std::mem::take(&mut self.files.focus_path) {
-                response.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(text.chars().count()),
-                        )));
-                    state.store(ui.ctx(), response.id);
-                }
+                results::focus_all(ui, &response, text);
             } else if response.lost_focus() {
                 if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     let edited = text.clone();
@@ -4025,6 +4022,19 @@ fn file_location_menu(
     false
 }
 
+/// Bytes in NotaNum.cs:84-90, with a plain space.
+pub(crate) fn format_size(bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let size = bytes as f64;
+    if size < K * K {
+        format!("{} KB", (size / K).round_ties_even().max(1.0))
+    } else if size < K * K * K {
+        format!("{:.1} MB", size / (K * K))
+    } else {
+        format!("{:.2} GB", size / (K * K * K))
+    }
+}
+
 /// FileSize in BrowserView.cs:981-989.
 fn file_size(tr: &Translation, bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -4555,6 +4565,54 @@ mod tests {
                 }
             },
         )
+    }
+
+    /// Nota's DeviceChainView.cs:427-459 and BrowserView.cs:426-432 at ea4778c2.
+    #[test]
+    fn f0463_the_key_after_the_last_device_opens_the_effect_search() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type":0,"devices":[{"builtinKind":4}]}]);
+        let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        let mut workspace = crate::Workspace::new(document, &ctx, false);
+        let track = workspace.session.track_id(0).unwrap();
+        workspace.arrangement.select(track);
+        desktop.workspace = Some(workspace);
+        desktop.devices_detail_visible = true;
+        desktop.browser.devices.query = "filter".into();
+        desktop_frame(&ctx, &mut desktop, vec![]);
+        let output = desktop_frame(&ctx, &mut desktop, vec![]);
+        let add = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Add an audio effect"))
+            .expect("the key after the last device")
+            .0;
+        assert!(!desktop.browser_visible);
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target: add,
+            data: None,
+        };
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::AccessKitActionRequest(click)],
+        );
+        for _ in 0..3 {
+            desktop_frame(&ctx, &mut desktop, vec![]);
+        }
+        assert!(desktop.browser_visible);
+        assert_eq!(desktop.browser.tab, Tab::AudioEffects);
+        // The old search is selected, so typing replaces it.
+        desktop_frame(&ctx, &mut desktop, vec![egui::Event::Text("comp".into())]);
+        assert_eq!(desktop.browser.devices.query, "comp");
     }
 
     fn label_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {

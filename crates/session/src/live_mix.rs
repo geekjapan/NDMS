@@ -17,6 +17,9 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiveMix {
     Mute(TrackId),
+    Armed(TrackId),
+    Cue(TrackId),
+    CueVolume,
     Send(TrackId, u8),
     Volume(TrackId),
     Pan(TrackId),
@@ -84,13 +87,18 @@ impl LiveMix {
         if let [Command::SetSend { track, bus, .. }] = *commands {
             return Some(vec![Self::Send(track, bus)]);
         }
-        let mutes = commands.iter().map(|command| match *command {
+        let switches = commands.iter().map(|command| match *command {
             Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
                 Some(Self::Mute(track))
             }
+            Command::SetArmed { track, .. } => Some(Self::Armed(track)),
+            Command::SetCue { track, .. } => Some(Self::Cue(track)),
+            Command::SetCueVolume { .. } => Some(Self::CueVolume),
             _ => None,
         });
-        mutes.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
+        switches
+            .collect::<Option<Vec<_>>>()
+            .filter(|v| !v.is_empty())
     }
 
     fn listener(command: &Command) -> Option<Self> {
@@ -129,6 +137,9 @@ impl LiveMix {
     fn fields(self) -> &'static [&'static str] {
         match self {
             Self::Mute(_) => &["mute", "solo", "muteBeforeSolo"],
+            Self::Armed(_) => &["armed"],
+            Self::Cue(_) => &["cue"],
+            Self::CueVolume => &["cueVolume"],
             Self::Volume(_) => &["volume"],
             Self::Pan(_) => &["pan"],
             Self::Name(_) => &["name"],
@@ -144,13 +155,17 @@ impl LiveMix {
     fn owner(self, snapshot: &Snapshot) -> Result<Option<usize>, SessionError> {
         let track = match self {
             Self::Mute(track)
+            | Self::Armed(track)
+            | Self::Cue(track)
             | Self::Send(track, _)
             | Self::Volume(track)
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track)
             | Self::Device(track, ..) => track,
-            Self::Tempo | Self::Meter | Self::Loop | Self::MasterVolume => return Ok(None),
+            Self::Tempo | Self::Meter | Self::Loop | Self::MasterVolume | Self::CueVolume => {
+                return Ok(None);
+            }
         };
         snapshot
             .ids
@@ -163,7 +178,7 @@ impl LiveMix {
         let manifest = snapshot.document.manifest();
         Ok(match self.owner(snapshot)? {
             Some(index) => &manifest["tracks"][index],
-            None => &manifest["transport"],
+            None => &manifest[self.section()],
         })
     }
 
@@ -220,6 +235,14 @@ impl LiveMix {
                 },
             },
         })
+    }
+
+    /// The project section of a control no track owns.
+    fn section(self) -> &'static str {
+        match self {
+            Self::CueVolume => "mixer",
+            _ => "transport",
+        }
     }
 
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {
@@ -500,7 +523,7 @@ impl Snapshot {
             }
             let target = match index {
                 Some(i) => &mut manifest["tracks"][i],
-                None => &mut manifest["transport"],
+                None => &mut manifest[control.section()],
             };
             match (control, index) {
                 (LiveMix::Send(_, bus), Some(index)) => {
@@ -513,6 +536,9 @@ impl Snapshot {
                     }
                 }
                 _ => {
+                    if control == LiveMix::CueVolume && target.is_null() {
+                        *target = json!({});
+                    }
                     let target = crate::edit::object(target, "live control owner")?;
                     for &key in control.fields() {
                         if let Some(value) = row.get(key) {

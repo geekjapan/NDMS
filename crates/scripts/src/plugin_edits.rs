@@ -202,7 +202,7 @@ impl Action {
                 let track = next_track().ok_or("track creation exceeds its limit")?;
                 project.add_track(track, TrackKind::Instrument, &entry.name, None);
                 arrangement.add_track(track, TrackKind::Instrument);
-                set_instrument_view(project, project.tracks.len() - 1, false)?;
+                set_instrument_view(project, project.tracks.len() - 1, false);
                 Destination::NewTrack(track)
             }
             Target::Instrument(track) => {
@@ -212,7 +212,7 @@ impl Action {
                     .position(|row| row.id == track && row.kind == "instrument")
                     .ok_or("plug-in replacement requires an instrument track")?;
                 let replaces_existing = project.tracks[index].instrument_kind != -2;
-                set_instrument_view(project, index, replaces_existing)?;
+                set_instrument_view(project, index, replaces_existing);
                 Destination::Instrument(track)
             }
         };
@@ -223,15 +223,11 @@ impl Action {
     }
 }
 
-fn set_instrument_view(
-    project: &mut ProjectView,
-    index: usize,
-    replaces_existing: bool,
-) -> Result<(), &'static str> {
+fn set_instrument_view(project: &mut ProjectView, index: usize, replaces_existing: bool) {
     let track = project.tracks[index].id;
     project
         .sidechains
-        .set_hosted_instrument(track, replaces_existing)?;
+        .set_hosted_instrument(track, replaces_existing);
     if replaces_existing {
         project.automation.remove_instrument_lanes(track);
     }
@@ -243,7 +239,6 @@ fn set_instrument_view(
     row.editable_instrument = false;
     row.groupable_instrument = false;
     row.parameter_instrument = None;
-    Ok(())
 }
 
 enum Destination {

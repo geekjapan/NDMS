@@ -230,45 +230,50 @@ fn hosted_replacement_frees_rack_child_sidechains_for_following_edits() {
 }
 
 #[test]
-fn hosted_replacement_rejects_existing_part_listeners_during_script_execution() {
+fn hosted_replacement_leaves_part_listeners_without_a_part() {
     let (host, session) = fixture();
     let source = r#"
         tool({can:"change",run({trackId}) {
-            nota.set_tempo({bpm:144});
-            try { nota.set_track_instrument_plugin({trackId,catalogIndex:72}); } catch {}
+            const before = nota.list_sidechain_sources().routesFree;
+            nota.set_track_instrument_plugin({trackId,catalogIndex:72});
+            return [before,nota.list_sidechain_sources().routesFree];
         }});
     "#;
     let cancel = Cancellation::default();
-    for (listener, reason) in [
+    for (listener, key) in [
         (
             json!({"type":1,"instrument":{"kind":11,"sidechainSource":0,"sidechainPart":0}}),
-            "instrument is a Flux sidechain part source",
+            "/instrument",
         ),
         (
             json!({"type":0,"devices":[{"builtinKind":1,"sidechainSource":0,"sidechainPart":0}]}),
-            "instrument is an effect sidechain part source",
+            "/devices/0",
         ),
     ] {
         let mut manifest = session.document().manifest().clone();
-        manifest["tracks"].as_array_mut().unwrap().push(listener);
-        let session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+        let tracks = manifest["tracks"].as_array_mut().unwrap();
+        let row = tracks.len();
+        tracks.push(listener);
+        let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
         let before = session.document().manifest().clone();
-        let stamp = session.stamp();
-        let detail = refused(source, |source| {
-            let shared = Some(snapshot(true));
-            stage(
-                &host,
-                &session,
-                source,
-                shared,
-                Arc::new(AtomicBool::new(true)),
-                &cancel,
-            )
-        });
-        assert!(detail.contains(reason), "{detail}");
+        let staged = stage(
+            &host,
+            &session,
+            source,
+            Some(snapshot(true)),
+            Arc::new(AtomicBool::new(true)),
+            &cancel,
+        )
+        .unwrap();
+        let result = host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(result.result, json!([15, 16]));
+        // The part went with its instrument, and the key reads silence
+        // (EngineRouting.cpp:73-83, RenderSessionAndMonitor.cpp:452-470).
+        let key = session.document().manifest()["tracks"][row].pointer(key);
+        assert_eq!(key.unwrap()["sidechainSource"], 0);
+        assert_eq!(key.unwrap()["sidechainPart"], -2);
+        session.undo(result.stamp).unwrap();
         assert_eq!(session.document().manifest(), &before);
-        assert_eq!(session.stamp(), stamp);
-        assert!(!session.can_undo());
     }
 }
 

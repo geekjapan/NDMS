@@ -91,7 +91,7 @@ pub(crate) struct Placement {
     pub(crate) track_headers: TrackHeadersSide,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Sizes {
     pub(super) browser: Option<f32>,
@@ -104,6 +104,24 @@ pub(crate) struct Sizes {
     pub(super) assistant_shown: bool,
     pub(crate) scripts_shown: bool,
     pub(super) right_dock: Option<f32>,
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self {
+            browser: None,
+            mixer: None,
+            // Nota opens without its mixer until it was shown once (Settings.cs:143).
+            mixer_hidden: true,
+            mixer_floating: false,
+            clip: None,
+            devices_xl: None,
+            scripts_split: None,
+            assistant_shown: false,
+            scripts_shown: false,
+            right_dock: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
