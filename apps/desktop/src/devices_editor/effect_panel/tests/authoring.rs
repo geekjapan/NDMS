@@ -189,3 +189,55 @@ fn auto_filter_wave_sync_division_retrigger_and_stereo_use_the_lfo() {
     ui.verify_audio_edit(|ui| ui.click("LFO on", 16, 0.));
     ui.click("Free", 19, 0.);
 }
+
+#[test]
+fn forge_stage_controls_bind_to_each_algorithm_drive_feedback_and_shape() {
+    let mut ui = Editor::new(17);
+    for stage in 0..3 {
+        ui.tab(&format!("Stage {}", stage + 1));
+        let base = 11 + stage * 5;
+        if stage != 0 {
+            ui.click(&format!("S{} on", stage + 1), base + 4, 1.);
+        }
+        for (label, raw) in [
+            ("Tape", 0.4),
+            ("Diode", 0.2),
+            ("Fuzz", 0.6),
+            ("Fold", 1.),
+            ("Digital", 0.8),
+            ("Tube", 0.),
+        ] {
+            ui.click(label, base, raw);
+        }
+        ui.apply(ui.set_value("Drive %", 67.), base + 1, 0.67);
+        ui.apply(ui.set_value("Feedback %", 18.), base + 3, 0.18);
+        ui.apply(ui.set_value("Trim dB", 3.), base + 2, 0.625);
+        ui.apply(ui.set_value("Bias %", -50.), 27 + stage * 3, 0.25);
+        ui.apply(ui.set_value("Tone dB", -6.), 28 + stage * 3, 0.25);
+        ui.apply(ui.set_value("Width %", 150.), 29 + stage * 3, 0.75);
+        ui.verify_audio_edit(|ui| ui.click(&format!("S{} on", stage + 1), base + 4, 0.));
+    }
+}
+#[test]
+fn forge_route_and_lfo_keep_the_selected_stage_across_edits() {
+    let mut ui = Editor::new(17);
+    ui.tab("Stage 2");
+    ui.click("S2 on", 20, 1.);
+    for (label, raw) in [
+        ("Parallel", 1. / 3.),
+        ("M/S", 2. / 3.),
+        ("Multiband", 1.),
+        ("Serial", 0.),
+    ] {
+        ui.verify_audio_edit(|ui| ui.click(label, 6, raw));
+        editor::text_position(&ui.frame(vec![]).0.shapes, "Shape · Stage 2");
+    }
+    ui.apply(ui.set_value("LFO → Drive %", 50.), 7, 0.5);
+    ui.apply(ui.set_value("Env → Tone %", 25.), 8, 0.25);
+    ui.click("1/64", 9, 1.);
+    ui.verify_audio_edit(|ui| ui.click("Free", 10, 0.));
+    ui.apply(ui.set_value("Rate Hz", 1.), 9, 0.5);
+    ui.click("Sync", 10, 1.);
+    ui.verify_audio_edit(|ui| ui.click("Fold", 16, 1.));
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Aliasing risk · Digital / Fold");
+}
