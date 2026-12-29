@@ -1101,3 +1101,29 @@ fn f2356_stopped_apply_cannot_reuse_a_review_after_revocation() {
     );
     assert!(!editor.approved(stage, 0));
 }
+
+#[test]
+fn f2356_missing_source_and_waiting_for_first_playback_have_distinct_recovery_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Program.nota");
+    let (_, source) = project(&root);
+    let mut editor = Editor::open(&root);
+    editor.click("Custom Audio Effect");
+    let saved = dir.path().join("kept.js");
+    std::fs::rename(root.join(&source), &saved).unwrap();
+    editor.click("Inspect saved source");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes,"Saved DSP source unavailable. Restore the original program from a backup, then inspect again.").next().is_some());
+    assert!(text_positions(&shapes, "Clear DSP fault").next().is_none());
+    std::fs::rename(saved, root.join(source)).unwrap();
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    let shapes = editor.frame(vec![]);
+    assert!(
+        text_positions(&shapes, "Approved. Waiting for the first playback block.")
+            .next()
+            .is_some()
+    );
+    assert!(text_positions(&shapes, "Clear DSP fault").next().is_none());
+    assert!(!editor.session().is_dirty());
+}

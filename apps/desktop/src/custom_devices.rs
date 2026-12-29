@@ -2,7 +2,9 @@
 
 mod bundle;
 mod controller;
+mod diagnostics;
 pub(crate) use bundle::SOURCE_LIMIT;
+pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
 pub(crate) mod library;
 mod package;
@@ -721,6 +723,10 @@ impl Approvals {
                 needed: contains_custom(document),
                 ..Plan::default()
             };
+            // Offline copies explicitly discard the wall clock. The desktop
+            // test harness drives synthetic callbacks without a hardware clock.
+            #[cfg(not(test))]
+            plan.programs.enable_realtime_deadlines();
             for (instance, row, review, program, samples, telemetry, predecessor) in grants {
                 let Some(stored) = review.stored_at(document, row) else {
                     if predecessor.is_some() {

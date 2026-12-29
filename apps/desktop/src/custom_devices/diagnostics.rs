@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::CustomTelemetry;
+
+pub(crate) struct FaultStatus {
+    pub(crate) message: String,
+    pub(crate) can_clear: bool,
+}
+
+pub(crate) fn fault_status(telemetry: &CustomTelemetry) -> Option<FaultStatus> {
+    let (code, beat, instruction) = telemetry.fault();
+    describe(code, beat, instruction, telemetry.overrun_ms())
+}
+
+fn describe(code: i32, beat: f64, instruction: i32, overrun_ms: f32) -> Option<FaultStatus> {
+    let mut message = match code {
+        0 => return None,
+        1 => format!("Non-finite DSP output at beat {beat:.2}."),
+        2 => format!(
+            "Audio dropout at beat {beat:.2}. DSP exceeded the block duration by {overrun_ms:.1} ms."
+        ),
+        3 => "Program approval was revoked. Inspect the source before approving it again.".into(),
+        4 => "Approved. Waiting for the first playback block.".into(),
+        5 => format!("DSP processing budget exceeded at beat {beat:.2}."),
+        _ => format!("DSP processing halted at beat {beat:.2}."),
+    };
+    if instruction >= 0 {
+        message.push_str(&format!(" Instruction {instruction}."));
+    }
+    Some(FaultStatus {
+        message,
+        can_clear: matches!(code, 1 | 2 | 5 | 6),
+    })
+}
+
+#[test]
+fn f2356_dsp_status_gives_the_reason_position_and_correct_recovery_action() {
+    assert!(describe(0, 0.0, -1, 0.0).is_none());
+    let dropout = describe(2, 4.5, -1, 1.48).unwrap();
+    assert!(dropout.can_clear);
+    assert!(dropout.message.contains("dropout at beat 4.50"));
+    assert!(dropout.message.contains("1.5 ms"));
+    let exhausted = describe(5, 7.25, 9, 0.0).unwrap();
+    assert!(exhausted.can_clear);
+    assert!(exhausted.message.contains("budget exceeded at beat 7.25"));
+    assert!(exhausted.message.contains("Instruction 9"));
+    assert!(!exhausted.message.contains(" ms"));
+    for state in [3, 4] {
+        assert!(!describe(state, 0.0, -1, 0.0).unwrap().can_clear);
+    }
+}

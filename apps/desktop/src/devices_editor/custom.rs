@@ -395,9 +395,15 @@ impl Inspector {
                 )));
             }
         });
-        ui.label(theme::secondary(
-            "Custom DSP needs approval. You can remember approval for this exact source and samples.",
-        ));
+        if !saved {
+            ui.label(theme::secondary(
+                "No program is loaded. Choose Write source to create one.",
+            ));
+        } else if selection.telemetry.is_none() {
+            ui.label(theme::secondary(
+                "Custom DSP needs approval. You can remember approval for this exact source and samples.",
+            ));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(saved, egui::Button::new("Inspect saved source"))
@@ -720,24 +726,13 @@ impl Inspector {
             ui.label(theme::secondary("Approval remembered on this computer"));
         }
         if let Some(telemetry) = &selection.telemetry {
-            let (fault, beat, instruction) = telemetry.fault();
             ui.label(theme::secondary(format!(
                 "Approved · DSP load {:.1}%",
                 telemetry.load() * 100.0
             )));
-            if fault != 0 {
-                let reason = match fault {
-                    1 => "Non-finite DSP output",
-                    3 => "Program approval was revoked",
-                    _ => "DSP processing halted",
-                };
-                let message = if instruction >= 0 {
-                    format!("{reason} at beat {beat:.2}, instruction {instruction}")
-                } else {
-                    format!("{reason} at beat {beat:.2}")
-                };
-                ui.label(RichText::new(message).color(WARNING));
-                if ui.button("Clear DSP fault").clicked() {
+            if let Some(status) = crate::custom_devices::fault_status(telemetry) {
+                ui.label(RichText::new(status.message).color(WARNING));
+                if status.can_clear && ui.button("Clear DSP fault").clicked() {
                     self.request = Some(Action::ClearFault {
                         stamp,
                         device: device.into(),

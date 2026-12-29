@@ -576,7 +576,7 @@ impl CustomDevice {
             0.0
         };
         let dropout = (self.realtime_deadlines && measured && seconds >= budget)
-            .then(|| ((seconds - budget) * 1000.0) as f32);
+            .then_some(((seconds - budget) * 1000.0) as f32);
         if dropout.is_some() {
             self.cancel_fade();
             if let Some(runtime) = &mut self.runtime {
