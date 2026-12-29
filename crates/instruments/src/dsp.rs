@@ -61,6 +61,12 @@ impl<const N: usize> Held<N> {
     pub fn keys(&self) -> &[Key] {
         &self.keys[..self.count]
     }
+
+    pub fn restore_last_position(&mut self, index: usize) {
+        if index < self.count {
+            self.keys[index..self.count].rotate_right(1);
+        }
+    }
 }
 
 pub fn voice_slot<T>(voices: &[T], envelope: impl Fn(&T) -> Envelope) -> usize {

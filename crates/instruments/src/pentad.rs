@@ -175,6 +175,7 @@ pub(crate) struct Pentad {
     mode: usize,
     voices: [Voice; 16],
     held: Held<128>,
+    released: Option<(Key, usize)>,
     presses: [u16; 128],
     pedal: Sustain,
     order: u64,
@@ -290,6 +291,7 @@ impl Pentad {
             mode: steps(p(VoiceMode), 2.0),
             voices: array::from_fn(|index| Voice::new(index, default_seed, &control)),
             held: Held::default(),
+            released: None,
             presses: [0; 128],
             pedal: Sustain::default(),
             order: 0,
@@ -331,6 +333,7 @@ impl Pentad {
                 voice.pending = None;
             }
             self.held = Held::default();
+            self.released = None;
             self.mode = mode;
         }
         let polyphony = [5, 10, 16][steps(self.parameter(Polyphony), 2.)];
@@ -674,6 +677,7 @@ impl Pentad {
         let seed = self.control.seed;
         self.voices = array::from_fn(|index| Voice::new(index, seed, &self.control));
         self.held = Held::default();
+        self.released = None;
         self.presses.fill(0);
         self.pedal = Sustain::default();
         self.order = 0;
@@ -791,6 +795,7 @@ impl VoiceEngine for Pentad {
             channel: event.channel,
         };
         let midi_pitch = |pitch: u8| pitch.min(127);
+        let released = self.released.take();
         match event.kind {
             MidiEventKind::NoteOn {
                 note_id,
@@ -802,18 +807,30 @@ impl VoiceEngine for Pentad {
                 let count = &mut self.presses[usize::from(pitch)];
                 *count = count.saturating_sub(1);
                 if *count == 0 && !self.pedal.defer(key(note_id, pitch)) {
+                    self.released = self
+                        .held
+                        .keys()
+                        .iter()
+                        .position(|held| held.pitch == pitch)
+                        .map(|index| (key(note_id, pitch), index));
                     self.note_off(pitch);
                 }
             }
             MidiEventKind::NoteOn {
+                note_id,
                 pitch,
                 velocity: attack_velocity,
-                ..
             } => {
                 let pitch = midi_pitch(pitch);
                 let count = &mut self.presses[usize::from(pitch)];
                 *count = count.saturating_add(1);
                 self.note_on(pitch, attack_velocity);
+                // The live router balances a retrigger with a release at the same sample.
+                if let Some((owner, index)) = released
+                    && owner == key(note_id, pitch)
+                {
+                    self.held.restore_last_position(index);
+                }
             }
             MidiEventKind::ControlChange {
                 controller: 1,
@@ -855,6 +872,7 @@ impl VoiceEngine for Pentad {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.released = None;
         self.sync_controls();
         self.transport.frames += output.len() as u64;
         self.mix_peak *= (-(output.len() as f64) / (0.3 * self.sample_rate)).exp() as f32;
