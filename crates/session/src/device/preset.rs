@@ -786,11 +786,7 @@ pub(super) fn apply(
     if kind == DeviceKind::Instrument {
         apply_instrument(edit, location.track()?, patch)?;
     } else {
-        for (index, value) in patch.values.iter().enumerate() {
-            if let Some(value) = value {
-                set_parameter(edit, location, index, f64::from(*value))?;
-            }
-        }
+        set_controls(edit, location, patch)?;
         // A preset without band text clears it.
         if effect::is_kept(kind, builtin) {
             effect::apply(edit, location, &patch.effect_state)?;
@@ -907,6 +903,22 @@ fn apply_instrument(
         if let Some(mosaic) = &patch.mosaic {
             let id = edit.ids.0[track].id;
             mosaic.apply(edit, id)?;
+        }
+    } else {
+        // A Sampler preset without a program keeps the one on the track.
+        set_controls(edit, pos.into(), patch)?;
+    }
+    Ok(())
+}
+
+fn set_controls(
+    edit: &mut Candidate<'_>,
+    location: Location,
+    patch: &PresetPatch,
+) -> Result<(), SessionError> {
+    for (index, value) in patch.values.iter().enumerate() {
+        if let Some(value) = value {
+            set_parameter(edit, location, index, f64::from(*value))?;
         }
     }
     Ok(())
