@@ -3,6 +3,7 @@
 use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
+pub(crate) mod card_learn;
 pub(crate) mod cue_learn;
 pub(crate) mod ports;
 pub(crate) mod tool_learn;
@@ -418,6 +419,7 @@ impl Monitor {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             self.controller.sync_project(_session);
+            self.controller.prepare_midi_cards(_ctx, _session);
             hosted::prepare_card(_ctx, self.controller.card_controls(_session));
             rack_learn::prepare(
                 _ctx,

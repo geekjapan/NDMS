@@ -61,6 +61,34 @@ impl ChildPath {
 }
 
 impl Target {
+    pub fn for_midi(
+        session: &ProjectSession,
+        track: TrackId,
+        id: DeviceId,
+        index: usize,
+    ) -> Option<Self> {
+        let node = &tracks(session).get(session.track_index(track)?)?["midiEffects"];
+        let (_, node) = node
+            .as_array()?
+            .iter()
+            .enumerate()
+            .find(|(slot, _)| session.device_id(track, DeviceKind::Midi, *slot) == Some(id))?;
+        let target = Self {
+            track,
+            stage: DeviceKind::Midi,
+            id,
+            kind: kind(DeviceKind::Midi, node)?,
+            child: None,
+            index,
+        };
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    pub fn midi_parameter(self) -> Option<(DeviceId, usize)> {
+        (self.stage == DeviceKind::Midi && self.child.is_none()).then_some((self.id, self.index))
+    }
+
     pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
         let device = address.device;
         if session.stamp().generation != device.generation {

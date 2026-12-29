@@ -76,6 +76,9 @@ pub(super) fn show(
     };
     let index = view_index(kind);
     let mini = modular_small.unwrap_or(values[index] >= 0.5);
+    if !mini && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value) {
+        return;
+    }
     let live = live.filter(|_| !card.value["bypassed"].as_bool().unwrap_or(false));
     let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
     let count = live.map_or(0, |observer| observer.scope(&mut scope));

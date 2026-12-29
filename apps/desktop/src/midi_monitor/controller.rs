@@ -19,7 +19,8 @@ use super::mapping::{
 };
 use super::profiles::{Catalog, Editor, Overrides, ProfileAction, ProfileFiles, Runtime, Wizard};
 use super::{
-    GamepadActivity, gamepad, hosted, minilab, rack_learn, session_launch, surface, tool_learn,
+    GamepadActivity, card_learn, gamepad, hosted, minilab, rack_learn, session_launch, surface,
+    tool_learn,
 };
 use crate::midi_inputs::Subscription;
 use crate::theme::*;
@@ -54,6 +55,12 @@ pub(super) struct RemotePages {
     pub pages: Vec<Vec<usize>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum LearnOrigin {
+    Local,
+    Remote,
+}
+
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) preferences: Preferences,
@@ -75,7 +82,7 @@ pub(super) struct Controller {
     pub(super) profile_actions_enabled: bool,
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
-    pub(super) learn_armed: bool,
+    pub(super) learn_armed: Option<LearnOrigin>,
     pub(super) script_learn: Option<ScriptLearn>,
     pub(super) profile_revision: u64,
     pub(super) connection_revision: u64,
@@ -455,11 +462,53 @@ impl Controller {
         self.script_learn = None;
     }
 
-    pub(super) fn arm(&mut self, armed: bool) {
+    pub(super) fn arm(&mut self, armed: Option<LearnOrigin>) {
         self.learn_armed = armed;
-        if !armed {
+        if armed.is_none() {
             self.pending = None;
             self.learn_error = None;
+        }
+    }
+
+    pub(super) fn prepare_midi_cards(&self, ctx: &Context, session: Option<&ProjectSession>) {
+        let state = session
+            .filter(|_| self.learn_input_available() && !self.profile_learning())
+            .map(|session| card_learn::State {
+                stamp: session.stamp(),
+                connection: self.connection_revision,
+                armed: self.learn_armed.is_some(),
+                pending: match &self.pending {
+                    Some(LearnTarget::Device(target)) => target.midi_parameter(),
+                    _ => None,
+                },
+                error: self.learn_error,
+            });
+        card_learn::prepare(ctx, state);
+    }
+
+    fn handle_midi_card(&mut self, ctx: &Context, session: Option<&ProjectSession>, enabled: bool) {
+        let Some((state, intent)) = card_learn::take(ctx) else {
+            return;
+        };
+        let Some(session) = session.filter(|s| s.stamp() == state.stamp) else {
+            return;
+        };
+        if state.connection != self.connection_revision || state.armed != self.learn_armed.is_some()
+        {
+            return;
+        }
+        if state.armed && matches!(intent, card_learn::Intent::Toggle) {
+            self.arm(None);
+        } else if enabled && !self.profile_learning() && self.learn_input_available() {
+            match intent {
+                card_learn::Intent::Toggle => self.arm(Some(LearnOrigin::Local)),
+                card_learn::Intent::Pick(track, device, index) if state.armed => {
+                    if let Some(target) = device::Target::for_midi(session, track, device, index) {
+                        self.learn_target(LearnTarget::Device(target));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -869,7 +918,7 @@ impl Controller {
         selected: Option<TrackId>,
     ) {
         ui.label(strong(
-            if self.learn_armed || self.script_learn_available() {
+            if self.learn_armed.is_some() || self.script_learn_available() {
                 "MIDI Learn armed"
             } else {
                 "MIDI Learn"
@@ -987,7 +1036,7 @@ impl Controller {
                 self.learn_input_available(),
                 egui::Checkbox::new(&mut self.learn_rack, "Learn rack mute and solo"),
             );
-            if !(self.learn_rack || self.learn_armed)
+            if !(self.learn_rack || self.learn_armed.is_some())
                 && matches!(self.pending, Some(LearnTarget::Rack(_)))
             {
                 self.pending = None;
@@ -1147,7 +1196,7 @@ impl Controller {
     }
 
     pub(super) fn rack_learn_mode(&self) -> Option<rack_learn::Mode> {
-        if (self.learn_rack || self.learn_armed) && self.learn_input_available() {
+        if (self.learn_rack || self.learn_armed.is_some()) && self.learn_input_available() {
             return Some(rack_learn::Mode::Shared);
         }
         self.script_learn
@@ -1229,7 +1278,7 @@ impl Controller {
         self.recent_feedback = SentFeedback::default();
         self.minilab_pair = false;
         self.minilab_movement = None;
-        self.arm(false);
+        self.arm(None);
         self.listening_paused = false;
         self.activity.clear();
         self.held.clear();
@@ -1298,7 +1347,7 @@ impl Controller {
         let changed_project = stamp.map(generation) != self.project_stamp.map(generation);
         if changed_project {
             self.script_learn = None;
-            self.arm(false);
+            self.arm(None);
             self.learn_session = false;
             self.learn_rack = false;
             self.rack_mapping_edit = None;
@@ -1405,6 +1454,14 @@ impl Controller {
             |(recording, budget, peer)| (Some(recording), budget, peer),
         );
         self.sync_project(session);
+        if !self.companion_input {
+            self.handle_midi_card(ctx, session, enabled);
+        }
+        if self.learn_armed == Some(LearnOrigin::Local)
+            && (!enabled || self.profile_learning() || !self.learn_input_available())
+        {
+            self.arm(None);
+        }
         let launch_input = launch_input.filter(|_| !self.companion_input);
         let tool_pick = launch_input.and_then(|_| tool_learn::take_pick(ctx));
         self.drop_stale_tool_learn(ctx);
@@ -1461,7 +1518,8 @@ impl Controller {
             }
             match rack_pick {
                 Some((pick, rack_learn::Mode::Shared))
-                    if (self.learn_rack || self.learn_armed) && self.learn_input_available() =>
+                    if (self.learn_rack || self.learn_armed.is_some())
+                        && self.learn_input_available() =>
                 {
                     self.learn_target(LearnTarget::Rack(pick));
                 }

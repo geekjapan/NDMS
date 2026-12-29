@@ -799,7 +799,7 @@ impl Bar<'_> {
                 }
             }
             MidiLearn => {
-                if ui.button(tr("MIDI Learn")).clicked() {
+                if crate::midi_monitor::card_learn::button(ui, tr("MIDI Learn"), true) {
                     self.app
                         .browser
                         .reveal_manual_tab("ui:browser.tab.midi-map");
