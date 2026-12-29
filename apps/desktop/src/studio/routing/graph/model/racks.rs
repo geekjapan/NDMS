@@ -386,6 +386,35 @@ impl Row {
     }
 }
 
+/// The node a key leaves: the track's output, or the listened part before or after its effects.
+/// Follows Nota ModularGlobalGraph.cs 417-425.
+pub(super) fn key_source(
+    session: &ProjectSession,
+    source: TrackId,
+    part: Option<usize>,
+    tap_pre: bool,
+    shown: impl Fn(&NodeId) -> bool,
+) -> NodeId {
+    let output = NodeId::Output(source);
+    let Some(part) = part else { return output };
+    let Some(id) = session.device_id(source, DeviceKind::Instrument, 0) else {
+        return output;
+    };
+    let host = RackHost::Device(id);
+    let part = if tap_pre {
+        [
+            NodeId::Rack(host, Some(part), RackPart::Output),
+            NodeId::Rack(host, None, RackPart::Instrument(part)),
+        ]
+    } else {
+        [NodeId::Rack(host, None, RackPart::End(part)); 2]
+    };
+    part.into_iter()
+        .chain([NodeId::Device(id)])
+        .find(shown)
+        .unwrap_or(output)
+}
+
 pub(super) fn detectors(
     graph: &mut Graph,
     session: &ProjectSession,
@@ -441,23 +470,10 @@ pub(super) fn detectors(
             let Some(&target) = nodes.get(&to) else {
                 continue;
             };
-            let mut from = NodeId::Output(source);
-            if let Some(part) = route.part {
-                let Some(id) = session.device_id(source, DeviceKind::Instrument, 0) else {
-                    continue;
-                };
-                let host = RackHost::Device(id);
-                let nested = NodeId::Rack(host, Some(part), RackPart::Output);
-                from = if !route.tap_pre {
-                    NodeId::Rack(host, None, RackPart::End(part))
-                } else if nodes.contains_key(&nested) {
-                    nested
-                } else {
-                    NodeId::Rack(host, None, RackPart::Instrument(part))
-                };
-                let Some(&position) = nodes.get(&from) else {
-                    continue;
-                };
+            let from = key_source(session, source, route.part, route.tap_pre, |id| {
+                nodes.contains_key(id)
+            });
+            if let Some(&position) = nodes.get(&from) {
                 let outputs = &mut graph.nodes[position].outputs;
                 if !outputs.contains(&Jack::Sidechain) {
                     outputs.push(Jack::Sidechain);

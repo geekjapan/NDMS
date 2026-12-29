@@ -413,3 +413,33 @@ fn f0317_the_mode_of_a_cv_route_is_chosen_with_the_pointer() {
     );
     assert!(!graph.shows("Remove CV"));
 }
+
+// The cable of a part leaves the part (ModularGlobalGraph.cs 417-425).
+#[test]
+fn f0317_the_key_of_one_part_leaves_that_part() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for name in ["Low", "High"] {
+        rack.chains.push(Chain {
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    let (doc, path) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1, "name":"Layers", "instrument":{"kind":3, "name":"Split", "state":path}},
+        {"type":0, "name":"Bus", "devices":[
+            {"name":"Compressor", "builtinKind":1, "sidechainSource":0, "sidechainPart":1,
+             "sidechainTapPre":false}
+        ]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let (from, to) = ("High · Out · Sidechain out", "Compressor · Sidechain in");
+    let mut graph = Surface::open(&session, from, to);
+    let commands = graph.click(&session, "Disconnect").commands;
+    let changed = edited(&mut session, &commands, "/tracks/1/devices/0");
+    assert_eq!(changed["sidechainSource"], -1);
+    assert_eq!(changed["sidechainPart"], -1);
+}

@@ -237,12 +237,7 @@ impl Graph {
                     let next = NodeId::Device(id);
                     let listens = keys::instrument_listens(&strip.data["instrument"]);
                     if listens {
-                        sidechains.push((
-                            next,
-                            strip.data["instrument"]["sidechainSource"]
-                                .as_i64()
-                                .and_then(|i| track_for_index(session, i)),
-                        ));
+                        sidechains.push((next, &strip.data["instrument"]));
                     }
                     graph.nodes.push(Node {
                         id: next,
@@ -313,12 +308,7 @@ impl Graph {
                 graph.link((audio, Audio), (next, Audio), false);
                 first_audio_input.get_or_insert(next);
                 if has_key {
-                    sidechains.push((
-                        next,
-                        device["sidechainSource"]
-                            .as_i64()
-                            .and_then(|i| track_for_index(session, i)),
-                    ));
+                    sidechains.push((next, device));
                 }
                 audio = racks.insert(&mut graph, device, &mut column);
             }
@@ -443,10 +433,27 @@ impl Graph {
                 }
             }
         }
-        for (to, source) in sidechains {
-            if let Some(source) = source {
-                graph.link((NodeId::Output(source), Sidechain), (to, Sidechain), true);
+        for (to, row) in sidechains {
+            let Some(source) = row["sidechainSource"]
+                .as_i64()
+                .and_then(|i| track_for_index(session, i))
+            else {
+                continue;
+            };
+            let part = row["sidechainPart"]
+                .as_u64()
+                .and_then(|part| usize::try_from(part).ok())
+                .filter(|_| global);
+            let pre = row["sidechainTapPre"] == true;
+            let from = racks::key_source(session, source, part, pre, |id| {
+                graph.nodes.iter().any(|node| node.id == *id)
+            });
+            if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == from)
+                && !node.outputs.contains(&Sidechain)
+            {
+                node.outputs.push(Sidechain);
             }
+            graph.link((from, Sidechain), (to, Sidechain), true);
         }
         if global {
             racks::detectors(&mut graph, session, strips, master);
