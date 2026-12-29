@@ -192,18 +192,34 @@ mod tests {
 
     #[test]
     fn f1769_stream_interpolates_the_tail_and_reports_short_reads() {
-        let len = 17_280_000;
+        use std::io::{Seek, SeekFrom, Write};
+        let len = 17_280_000_u64;
+        let mut header = Vec::new();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![],
+        }
+        .write_wav_to(&mut header, 1)
+        .unwrap();
+        let bytes = len as u32 * 4;
+        header[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
+        header[40..44].copy_from_slice(&bytes.to_le_bytes());
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(44 + u64::from(bytes) - 8))
+            .unwrap();
+        file.write_all(&0.25_f32.to_le_bytes()).unwrap();
+        file.write_all(&0.75_f32.to_le_bytes()).unwrap();
         for fail in [false, true] {
+            let mut reader = ndms_media::WavReader::open(file.reopen().unwrap()).unwrap();
+            let mut head = vec![[0.; 2]; 64];
+            assert_eq!(reader.read_frames(0, &mut head).unwrap(), 64);
             let (mut control, mut mix) = super::super::connect();
-            let stream = PreviewStream::new(Arc::new(vec![[0.5; 2]; 64]), len, move |at, n| {
-                if fail {
-                    return Some(Vec::new());
-                }
-                Some(
-                    (at..at + n as u64)
-                        .map(|i| if i == len - 1 { [0.75; 2] } else { [0.25; 2] })
-                        .collect(),
-                )
+            let stream = PreviewStream::new(Arc::new(head), len, move |at, n| {
+                let mut pcm = vec![[0.; 2]; n - usize::from(fail)];
+                let count = reader.read_frames(at as usize, &mut pcm).ok()?;
+                pcm.truncate(count);
+                Some(pcm)
             })
             .unwrap();
             let player = control
