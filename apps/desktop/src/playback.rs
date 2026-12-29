@@ -4010,10 +4010,9 @@ impl Playback {
                 .is_none_or(|snapshot| snapshot.stamp == stamp(session))
     }
 
+    /// EngineAutomationWrite.cpp 187-189 holds for every target, also while Session plays.
     pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
         self.write_clock_running(session)
-            && (self.snapshot.as_ref())
-                .is_none_or(|snapshot| !self.session_transport_active(snapshot))
     }
 
     fn write_clock_running(&self, session: &ProjectSession) -> bool {

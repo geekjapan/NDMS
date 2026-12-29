@@ -249,6 +249,33 @@ fn f0075_a_recorded_bpm_drag_is_heard_and_written_while_session_or_arrangement_p
     }
 }
 
+/// The condition of EngineAutomationWrite.cpp 187-189 holds for every target.
+#[test]
+fn f0075_a_controller_writes_its_lane_while_a_session_slot_plays() {
+    let mut rig = Rig::slot(json!({}));
+    rig.app.dispatch(Action::ToggleTempoRecording, &rig.ctx);
+    let track = rig.app.workspace.as_ref().unwrap().session.track_id(0);
+    let command = ndms_session::Command::SetVolume {
+        track: track.unwrap(),
+        value: 0.25,
+    };
+    let from = rig.frame();
+    assert!(from.session_slots_active, "{from:?}");
+    let moved = Action::ControllerCommands(vec![command]);
+    rig.app.dispatch(moved, &rig.ctx);
+    rig.until("a later beat", |at| {
+        at.session_beat > from.session_beat + 0.1
+    });
+    rig.app.dispatch(Action::Stop, &rig.ctx);
+    let session = &rig.app.workspace.as_ref().unwrap().session;
+    let lanes = &session.document().manifest()["tracks"][0]["automation"];
+    let points = crate::song::array(&lanes[0]["points"]);
+    assert_eq!(lanes[0]["target"].as_i64().unwrap_or(0), 0, "{lanes}");
+    let last = points.last().expect("a written lane");
+    assert_eq!(last["value"], 0.25);
+    assert!(last["beat"].as_f64().unwrap() > from.session_beat);
+}
+
 /// Two tracks that do not follow the beat: a chord that is held, and the echoes of a short note.
 fn ringing_song() -> Value {
     let notes = |length: f64| {
