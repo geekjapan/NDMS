@@ -43,20 +43,20 @@ impl DeviceEditor {
             DeviceKind::Instrument => ("instrument", "builtin:inst:", json!(-1)),
             DeviceKind::Audio => ("audio", "builtin:fx:", json!(card.slot)),
         };
-        let (device, type_key) = if let Some(rack) = rack_kind(card) {
+        let type_key = if let Some(rack) = rack_kind(card) {
             let kind = match rack {
                 ndms_racks::RackKind::Audio => "audio",
                 ndms_racks::RackKind::Instrument => "inst",
                 ndms_racks::RackKind::Midi => "midi",
                 ndms_racks::RackKind::Drum => "drum",
             };
-            (card_name(card), format!("rack:{kind}"))
+            format!("rack:{kind}")
         } else if let Some(kind) = builtin_kind(card.stage, card.value)
             && let Some(slug) = registered_slug(card.stage, kind)
         {
-            (card_name(card), format!("{prefix}{slug}"))
+            format!("{prefix}{slug}")
         } else {
-            ("Device".into(), format!("{prefix}unknown"))
+            format!("{prefix}unknown")
         };
         let native = (card.stage == DeviceKind::Instrument).then(|| {
             ndms_instruments::read_parameter_values(session.document(), card.value)
@@ -76,7 +76,7 @@ impl DeviceEditor {
             .collect::<Vec<_>>();
         json!({
             "track": track, "section": section, "index": index,
-            "rackChain": null, "rackSlot": null, "device": device, "typeKey": type_key,
+            "rackChain": null, "rackSlot": null, "device": card_name(card), "typeKey": type_key,
             "knobMode": "Device", "page": 0, "pageCount": usize::from(!params.is_empty()),
             "pageName": if params.is_empty() { "" } else { "Main" }, "params": knobs,
         })

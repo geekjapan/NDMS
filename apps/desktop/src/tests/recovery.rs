@@ -821,6 +821,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
             Some(path.join("state")),
             Default::default(),
         );
+        app.show_mixer = true;
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         let start = Instant::now();
         app.dispatch(
@@ -871,6 +872,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
     eprintln!("desktop autosave after {} ms", fs::read_to_string(ready)?);
     let state = root.path().join("state");
     let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.show_mixer = true;
     desktop_frame(&ctx, &mut app, Default::default());
     let dialog = desktop_frame(&ctx, &mut app, Default::default());
     assert!(paints_text(&dialog, "Recover an unsaved project"));
@@ -917,6 +919,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
         Some(state),
         Default::default(),
     );
+    rebooted.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut rebooted, Default::default());
     assert!(!paints_text(&frame, "Recover an unsaved project"));
     assert!(rebooted.recovery_offer.is_none());
@@ -1106,6 +1109,7 @@ fn f0096_startup_and_new_open_a_clean_starter_that_saves_and_undoes()
     assert_starter(&app);
 
     let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    app.show_mixer = true;
     let opened = desktop_frame(&ctx, &mut app, Default::default());
     assert_gain(&opened, 0.5);
     assert_eq!(app.workspace.as_ref().unwrap().song.tracks.len(), 1);
@@ -1186,6 +1190,7 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
     let copy = root.path().join("Copy.nota");
     let ctx = desktop_context();
     let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    app.show_mixer = true;
 
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     assert_gain(&frame, 0.5);
@@ -1225,6 +1230,7 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
 
     let ctx = desktop_context();
     let mut reopened = Desktop::initialize(&ctx, vec![], Some(copy), None, Default::default());
+    reopened.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut reopened, Default::default());
     assert_gain(&frame, 0.25);
     assert!(!reopened.dirty());
@@ -1249,6 +1255,7 @@ fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error
         None,
         Default::default(),
     );
+    app.show_mixer = true;
     let welcome = desktop_frame(&ctx, &mut app, Default::default());
     assert!(paints_text(&welcome, "Recent projects"));
     assert!(paints_text(&welcome, "Other"));
@@ -1431,6 +1438,7 @@ fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
     let source = project_at(root.path())?;
     let ctx = desktop_context();
     let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+    app.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     let edited = desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
     let position = desktop_frame(
@@ -1637,6 +1645,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
         Some(state.clone()),
         Default::default(),
     );
+    app.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
     app.autosave_at = Some(Instant::now());
@@ -1646,6 +1655,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     let ctx = desktop_context();
     let mut startup =
         Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    startup.show_mixer = true;
     desktop_frame(&ctx, &mut startup, Default::default());
     let dialog = desktop_frame(&ctx, &mut startup, Default::default());
     assert!(paints_text(&dialog, "Recover an unsaved project"));
@@ -1674,6 +1684,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     let ctx = desktop_context();
     let mut reopened =
         Desktop::initialize(&ctx, vec![], Some(source), Some(state), Default::default());
+    reopened.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut reopened, Default::default());
     assert!(reopened.recovery_offer.is_none());
     assert!(!paints_text(&frame, "Recover an unsaved project"));

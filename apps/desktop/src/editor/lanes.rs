@@ -16,7 +16,7 @@ mod bend;
 pub(super) mod controller;
 mod expression;
 mod mpe;
-mod range_move;
+pub(super) mod range_move;
 pub(super) mod rows;
 mod segment;
 use controller::gesture::Scope;

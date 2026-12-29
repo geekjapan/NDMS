@@ -17,6 +17,9 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiveMix {
     Mute(TrackId),
+    Armed(TrackId),
+    Cue(TrackId),
+    CueVolume,
     Send(TrackId, u8),
     Volume(TrackId),
     Pan(TrackId),
@@ -65,6 +68,9 @@ impl LiveMix {
             Command::SetLoop { .. } => Some(Self::Loop),
             Command::SetSessionLaunchQuant { .. } => Some(Self::LaunchQuant),
             Command::SetInputMonitor { track, .. } => Some(Self::Monitor(track)),
+            Command::SetArmed { track, .. } => Some(Self::Armed(track)),
+            Command::SetCue { track, .. } => Some(Self::Cue(track)),
+            Command::SetCueVolume { .. } => Some(Self::CueVolume),
             _ => None,
         });
         switches
@@ -91,6 +97,9 @@ impl LiveMix {
     fn fields(self) -> &'static [&'static str] {
         match self {
             Self::Mute(_) => &["mute", "solo", "muteBeforeSolo"],
+            Self::Armed(_) => &["armed"],
+            Self::Cue(_) => &["cue"],
+            Self::CueVolume => &["cueVolume"],
             Self::Volume(_) => &["volume"],
             Self::Pan(_) => &["pan"],
             Self::Name(_) => &["name"],
@@ -108,15 +117,20 @@ impl LiveMix {
     fn owner(self, snapshot: &Snapshot) -> Result<Option<usize>, SessionError> {
         let track = match self {
             Self::Mute(track)
+            | Self::Armed(track)
+            | Self::Cue(track)
             | Self::Send(track, _)
             | Self::Volume(track)
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track)
             | Self::Monitor(track) => track,
-            Self::Tempo | Self::Meter | Self::Loop | Self::Metronome | Self::LaunchQuant => {
-                return Ok(None);
-            }
+            Self::Tempo
+            | Self::Meter
+            | Self::Loop
+            | Self::Metronome
+            | Self::LaunchQuant
+            | Self::CueVolume => return Ok(None),
         };
         snapshot
             .ids
@@ -137,6 +151,7 @@ impl LiveMix {
     fn section(self) -> &'static str {
         match self {
             Self::LaunchQuant => "session",
+            Self::CueVolume => "mixer",
             _ => "transport",
         }
     }
