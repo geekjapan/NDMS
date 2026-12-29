@@ -258,7 +258,8 @@ fn legacy_layout_reset_and_limits() {
         let legacy = json!({"builtinKind": kind, "params": [0.37, 0.21]});
         assert!(Effect::prepare(&legacy, 48_000, BLOCK).is_ok());
         let unresolved = json!({"builtinKind": kind, "state": "legacy-state.bin"});
-        assert!(Effect::prepare_with_state(&unresolved, Some(&[1]), 48_000, BLOCK).is_err());
+        // These effects read no state. Nota drops it without a check (Device.h:92-93).
+        assert!(Effect::prepare_with_state(&unresolved, Some(&[1]), 48_000, BLOCK).is_ok());
     }
 }
 

@@ -159,13 +159,6 @@ impl DeviceState<'_> {
         supplied.copy_from_slice(self.params);
         Ok(defaults)
     }
-
-    pub fn reject_bytes(&self) -> Result<(), EffectError> {
-        if self.bytes.is_some_and(|bytes| !bytes.is_empty()) {
-            return Err(EffectError::Unsupported("binary device state".into()));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Error)]
@@ -437,6 +430,19 @@ pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
 
+/// Whether a built-in effect takes anything from its saved state. Nota drops the state of every
+/// other effect without a check (Device.h:92-93 at ea4778c2). A project may still hold one.
+pub fn builtin_reads_state(kind: u32) -> bool {
+    builtin_id(kind).is_some_and(reads_state)
+}
+
+fn reads_state(id: &str) -> bool {
+    matches!(
+        id,
+        "eq" | "dynamic-eq" | "strata" | "chamber" | "effect-rack" | "custom"
+    )
+}
+
 /// Whether a built-in insert accepts this raw control with its saved parameters.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
     authored_builtin_parameters(device).is_some_and(|(kind, params)| {
@@ -448,7 +454,6 @@ pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
-        || !device["state"].is_null()
         || device
             .get("bypassed")
             .is_some_and(|flag| !flag.is_boolean())
@@ -665,7 +670,10 @@ impl Effect {
                 "sample rate above 384 kHz exceeds prepared buffer limits".into(),
             ));
         }
-        if let Some(reference) = device.get("state").filter(|state| !state.is_null()) {
+        let bytes = bytes.filter(|_| reads_state(id));
+        if reads_state(id)
+            && let Some(reference) = device.get("state").filter(|state| !state.is_null())
+        {
             if reference.as_str().is_none_or(str::is_empty) {
                 return Err(EffectError::Invalid(
                     "state must be a nonempty file reference".into(),

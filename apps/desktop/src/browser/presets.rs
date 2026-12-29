@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use super::{
     BrowserTarget,
+    device_drop::WholeDevice,
     library::{Preferences, normalize},
     results,
 };
@@ -72,12 +73,24 @@ pub(super) struct Preset {
     identity: Arc<()>,
     #[serde(default, skip_serializing_if = "unnumbered")]
     file_id: std::cell::Cell<u64>,
+    /// The name of the preset's file. It stays when the preset gets another name.
+    #[serde(default, skip_serializing_if = "unnamed")]
+    file: std::cell::RefCell<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trash_position: Option<usize>,
     name: String,
     family: Family,
     kind: i64,
     params: Vec<f64>,
+    /// Controls that the preset leaves as they are, by index. `params` holds their defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<usize>,
+    /// A script, a sample or a plug-in of the preset is missing. Assistants are not offered it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+    /// The version of the plug-in list that this preset was last compared with.
+    #[serde(skip)]
+    compared: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,16 +457,24 @@ fn unnumbered(id: &std::cell::Cell<u64>) -> bool {
     id.get() == 0
 }
 
+fn unnamed(file: &std::cell::RefCell<Option<String>>) -> bool {
+    file.borrow().is_none()
+}
+
 impl Preset {
     fn new(name: String, family: Family, kind: i32) -> Self {
         Self {
             identity: Arc::new(()),
             file_id: Default::default(),
+            file: Default::default(),
             trash_position: None,
             name,
             family,
             kind: i64::from(kind),
             params: Vec::new(),
+            kept: Vec::new(),
+            partial: false,
+            compared: 0,
             aurora: None,
             twin: None,
             grain: None,
@@ -468,6 +489,7 @@ impl Preset {
 
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.plugin.is_some()
+            || !self.kept.is_empty()
             || self.rack.is_some()
             || self.aurora.is_some()
             || self.twin.is_some()
@@ -492,6 +514,9 @@ impl Preset {
     /// Presets that carry samples, tables, patterns, source, text or device state. The owner shares
     /// these separately.
     fn mcp_data(&self) -> Option<ndms_mcp::UserPreset> {
+        if self.partial {
+            return None;
+        }
         let name = self.name.clone();
         let extra = !self.params.is_empty()
             || self.aurora.is_some()
@@ -518,7 +543,7 @@ impl Preset {
                 name,
                 self.family.kind(),
                 id,
-                plugin.bytes.clone(),
+                plugin.bytes()?.clone(),
             );
         }
         if let Some(rack) = &self.rack {
@@ -531,11 +556,28 @@ impl Preset {
         let data = match self.family {
             Family::Instrument => matches!(self.kind, 5 | 10 | 18) || self.mosaic.is_some(),
             Family::Sampler => self.mcp_publication().is_none(),
-            Family::Audio => self.effect_state.is_some(),
-            Family::Midi => false,
+            Family::Audio => self.effect_state.is_some() || !self.kept.is_empty(),
+            Family::Midi => !self.kept.is_empty(),
         };
         data.then_some(())?;
         ndms_mcp::UserPreset::with_data(name, self.load_patch()?)
+    }
+
+    fn find_missing_parts(&mut self) {
+        let kind = self.family.kind();
+        let builtin = i32::try_from(self.kind).unwrap_or(-1);
+        self.partial = self
+            .custom
+            .as_ref()
+            .is_some_and(|custom| !custom.0.is_complete())
+            || self.plugin.as_ref().is_some_and(PortablePlugin::is_waiting)
+            || self
+                .mosaic
+                .as_ref()
+                .is_some_and(|mosaic| !mosaic.0.is_complete())
+            || self.rack.as_ref().is_some_and(|rack| {
+                rack.0.macro_values().is_none() && !rack.0.is_complete(kind, builtin)
+            });
     }
 
     pub(super) fn mcp_complete(&self) -> Option<ndms_mcp::UserPreset> {
@@ -600,33 +642,28 @@ impl Preset {
     }
 
     /// Rack and Custom presets replace the whole device, not only its controls.
-    fn device_command(&self, target: PresetTarget) -> Option<Command> {
+    fn whole_device(&self) -> Option<WholeDevice> {
+        let kind = self.family.kind();
         if let Some(PortableCustom(preset)) = &self.custom {
-            return Some(Command::ApplyCustomPreset {
-                target,
-                kind: self.family.kind(),
-                preset: preset.clone(),
-            });
+            let preset = preset.clone();
+            return Some(WholeDevice::Custom { kind, preset });
         }
-        self.rack_command(target)
+        self.rack_kind()?;
+        Some(WholeDevice::Rack {
+            kind,
+            builtin: i32::try_from(self.kind).ok()?,
+            preset: self.rack.as_ref()?.0.clone(),
+        })
     }
 
-    fn rack_command(&self, target: PresetTarget) -> Option<Command> {
-        let preset = self.rack.as_ref()?.0.clone();
-        self.rack_kind()?;
-        Some(Command::ApplyRackPreset {
-            target,
-            kind: self.family.kind(),
-            builtin_kind: i32::try_from(self.kind).ok()?,
-            preset,
-        })
+    fn device_command(&self, target: PresetTarget) -> Option<Command> {
+        Some(self.whole_device()?.command(target))
     }
 
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
         if self.plugin.is_some() || self.rack.is_some() || self.custom.is_some() {
             return None;
         }
-        preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
         if let Some(sampler) = &self.sampler {
             if self.family != Family::Sampler
@@ -656,9 +693,22 @@ impl Preset {
                 .copy_from_slice(&self.params);
             let mut patch = PresetPatch::from_values(DeviceKind::Instrument, builtin, &values)?;
             patch.values[self.params.len()..].fill(None);
-            return Some(patch);
+            return self.keep_controls(patch);
         }
-        let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
+        if (self.family, builtin) == (Family::Instrument, preset::EXTERNAL_MIDI) {
+            // The device has no controls of its own.
+            let bare = self.params.is_empty()
+                && self.kept.is_empty()
+                && self.grain.is_none()
+                && self.twin.is_none()
+                && self.aurora.is_none()
+                && self.effect_state.is_none()
+                && self.mosaic.is_none();
+            bare.then_some(())?;
+            return PresetPatch::from_file(DeviceKind::Instrument, builtin, &BTreeMap::new(), &[]);
+        }
+        let patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
+        let mut patch = self.keep_controls(patch)?;
         if let Some(grain) = &self.grain {
             if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
                 return None;
@@ -686,6 +736,13 @@ impl Preset {
         Some(patch)
     }
 
+    fn keep_controls(&self, mut patch: PresetPatch) -> Option<PresetPatch> {
+        for &index in &self.kept {
+            *patch.values.get_mut(index)? = None;
+        }
+        Some(patch)
+    }
+
     pub(super) fn audition_patch(&self) -> Option<PresetPatch> {
         let kind = self.family.kind();
         let builtin = i32::try_from(self.kind).ok()?;
@@ -707,6 +764,7 @@ impl Preset {
         self.params
             .iter()
             .enumerate()
+            .filter(|(index, _)| !self.kept.contains(index))
             .map(|(index, &value)| Command::SetDeviceParameter {
                 device,
                 index,
@@ -737,6 +795,12 @@ impl Device<'_> {
     }
 
     fn capture(&self, session: &ProjectSession, name: String) -> Result<Preset, String> {
+        let mut preset = self.capture_parts(session, name)?;
+        preset.find_missing_parts();
+        Ok(preset)
+    }
+
+    fn capture_parts(&self, session: &ProjectSession, name: String) -> Result<Preset, String> {
         if self.rack_label().is_some() {
             if !preset::valid_preset_name(&name) {
                 return Err("Invalid preset name.".into());
@@ -908,9 +972,18 @@ pub(super) enum StorageAction {
     Trash(Arc<()>),
     SystemTrash(Arc<()>),
     Restore(Arc<()>),
+    /// Save a preset under the name of another one, which moves to Preset Trash.
+    Replace {
+        identity: Arc<()>,
+        preset: Box<Preset>,
+    },
 }
 
 enum PresetDialog {
+    ConfirmReplace {
+        identity: Arc<()>,
+        preset: Box<Preset>,
+    },
     ConfirmTrash {
         identity: Arc<()>,
         name: String,
@@ -926,6 +999,7 @@ enum PresetDialog {
 
 #[derive(Default)]
 pub(super) struct PresetState {
+    known_plugins: plugin::KnownPlugins,
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,
@@ -1125,6 +1199,8 @@ impl PresetState {
                 if !browser.blocked && row.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(source) = preset.plugin_source(browser) {
                         source.start(&row, session.stamp());
+                    } else if let Some(device) = preset.whole_device() {
+                        super::device_drop::Source::Whole(device).start(&row, session.stamp());
                     } else if let Some(patch) = preset.load_patch() {
                         super::device_drop::Source::User(patch, preset.name.clone())
                             .start(&row, session.stamp());
@@ -1266,6 +1342,12 @@ impl PresetState {
                         };
                         let placement = match preset.family {
                             Family::Instrument => Some((create, PresetTarget::NewTrack)),
+                            Family::Audio if browser.master_selected => {
+                                preset.rack.is_some().then_some((
+                                    "Add rack to Master",
+                                    PresetTarget::Append(ndms_session::TrackId::MASTER),
+                                ))
+                            }
                             Family::Audio => track.map(|track| (add, PresetTarget::Append(track))),
                             Family::Midi => track
                                 .filter(|track| {
@@ -1363,7 +1445,12 @@ impl PresetState {
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
-        if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceRack { .. })) {
+        if !available
+            && !matches!(
+                self.dialog,
+                Some(PresetDialog::ReplaceRack { .. } | PresetDialog::ConfirmReplace { .. })
+            )
+        {
             self.dialog = None;
             return;
         }
@@ -1398,6 +1485,34 @@ impl PresetState {
                 if confirm {
                     if let Some(PresetDialog::ReplaceRack { preview, .. }) = self.dialog.take() {
                         self.confirmed_replacement = Some(preview);
+                    }
+                } else if cancel || modal.should_close() {
+                    self.dialog = None;
+                }
+            }
+            Some(PresetDialog::ConfirmReplace { preset, .. }) => {
+                let modal = egui::Modal::new("confirm-preset-replacement".into()).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading("Replace the saved preset?");
+                    ui.label(&preset.name);
+                    ui.label("A preset with this name exists. It moves to Preset Trash, and you can restore it from there.");
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel = ui.button("Cancel");
+                        let confirm = ui.button("Replace preset");
+                        (
+                            project_focus(ui, cancel).clicked(),
+                            project_focus(ui, confirm).clicked(),
+                        )
+                    })
+                    .inner
+                });
+                let (cancel, confirm) = modal.inner;
+                if confirm {
+                    if let Some(PresetDialog::ConfirmReplace { identity, preset }) =
+                        self.dialog.take()
+                    {
+                        self.storage_action = Some(StorageAction::Replace { identity, preset });
+                        self.name.clear();
                     }
                 } else if cancel || modal.should_close() {
                     self.dialog = None;
@@ -1504,11 +1619,22 @@ impl PresetState {
                 .find(|current| current.id == device)
                 .ok_or("The selected device is no longer available.")?;
             let preset = device.capture(session, name)?;
-            self.active = Some(presets.len());
-            self.reveal = self.active;
-            presets.push(preset);
-            self.name.clear();
-            saved = true;
+            // Nota has one file for each name and overwrites it (PresetService.cs:261-270).
+            if let Some(same) = presets
+                .iter()
+                .rfind(|other| files::same_name(&other.name, &preset.name))
+            {
+                self.dialog = Some(PresetDialog::ConfirmReplace {
+                    identity: same.identity.clone(),
+                    preset: Box::new(preset),
+                });
+            } else {
+                self.active = Some(presets.len());
+                self.reveal = self.active;
+                presets.push(preset);
+                self.name.clear();
+                saved = true;
+            }
         }
         if let Some(preview) = self.confirmed_replacement.take() {
             let stamp = preview.stamp();
@@ -1565,9 +1691,10 @@ impl StorageAction {
         preferences: &mut Preferences,
         path: &Path,
     ) -> Result<String, String> {
-        let (restore, identity) = match self {
-            Self::Trash(identity) | Self::SystemTrash(identity) => (false, identity),
-            Self::Restore(identity) => (true, identity),
+        let (restore, identity, replacement) = match self {
+            Self::Trash(identity) | Self::SystemTrash(identity) => (false, identity, None),
+            Self::Restore(identity) => (true, identity, None),
+            Self::Replace { identity, preset } => (false, identity, Some(preset)),
             _ => unreachable!("reveal action cannot move a preset"),
         };
         let source = if restore {
@@ -1579,6 +1706,15 @@ impl StorageAction {
         if unnumbered(&source[index].file_id) {
             preferences.save(path)?;
         }
+        let aside = if let Some(replacement) = &replacement {
+            let settings = preferences.revealable_path(path)?;
+            let root = settings.parent().expect("settings directory");
+            let previous = &preferences.presets[index];
+            files::set_aside(root, preferences, previous, &replacement.name)
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let (source, destination) = if restore {
             (&mut preferences.preset_trash, &mut preferences.presets)
         } else {
@@ -1586,6 +1722,9 @@ impl StorageAction {
         };
         let mut moved = source.remove(index);
         let original = moved.clone();
+        if aside.is_some() {
+            moved.file.replace(aside);
+        }
         let old_position = moved.trash_position;
         let (insertion, new_name) = if restore {
             let insertion = old_position.map_or(destination.len(), |position| {
@@ -1640,6 +1779,20 @@ impl StorageAction {
         };
         let moved = &mut destination[insertion];
         moved.identity = Arc::new(());
+        if let Some(replacement) = replacement {
+            let previous = moved.identity.clone();
+            preferences.presets.insert(index, *replacement);
+            if let Err(error) = preferences.save(path) {
+                preferences.presets.remove(index);
+                return Err(
+                    match Self::Restore(previous).move_preset(preferences, path) {
+                        Ok(_) => error,
+                        Err(_) => format!("{error} The previous preset is in Preset Trash."),
+                    },
+                );
+            }
+            return Ok("Preset replaced. The previous one is in Preset Trash.".into());
+        }
         Ok(if moved.name != original.name {
             format!("Saved preset restored as “{}”.", moved.name)
         } else if restore {
@@ -2326,3 +2479,9 @@ mod twin_tests;
 
 #[cfg(test)]
 mod state_tests;
+
+#[cfg(test)]
+mod nota_tests;
+
+#[cfg(test)]
+mod save_tests;

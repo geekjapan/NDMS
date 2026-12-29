@@ -112,7 +112,7 @@ pub use device::{
     preset, pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
-    read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
+    NotaPlugin, read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
