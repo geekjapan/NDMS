@@ -34,6 +34,7 @@ mod reverb;
 mod shifter;
 pub(super) mod shutter;
 mod space;
+mod spectral;
 mod strata;
 #[cfg(test)]
 pub(super) mod tests;
@@ -177,6 +178,8 @@ pub(super) fn show(
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {
                     auto_filter::show_at_height(ui, &mut panel, Some(*height));
+                } else if let (22, Some(View::Xl(height))) = (kind, view.as_ref()) {
+                    lens::show_at_height(ui, &mut panel, *height);
                 } else if let Some(draw) = compact::layout(kind).filter(|_| compact) {
                     ui.push_id("compact", |ui| {
                         ui.set_max_width(ui.available_width().min(260.0));

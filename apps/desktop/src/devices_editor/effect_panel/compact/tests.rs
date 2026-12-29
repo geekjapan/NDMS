@@ -52,6 +52,9 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (24, 10, "Center Hz", 1, 500.0, 0.5),
         (25, 11, "Width %", 8, 163.0, 0.815),
         (20, 45, "Attack ms", 9, 125.0, 0.5),
+        (22, 42, "Floor dB", 10, -60., 0.75),
+        (26, 15, "Formant st", 4, 6.0, 0.75),
+        (29, 38, "Dry/wet %", 37, 37.0, 0.37),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();

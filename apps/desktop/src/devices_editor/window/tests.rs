@@ -3447,3 +3447,73 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
     finish(&mut test, true);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
 }
+
+#[test]
+fn f1547_rack_vocoder_keeps_its_internal_carrier_across_size_changes() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    for kind in [RackKind::Audio, RackKind::Instrument] {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            name: "Test voice".into(),
+            instrument: if kind == RackKind::Instrument {
+                Child {
+                    kind: 0,
+                    ..Default::default()
+                }
+            } else {
+                Child::default()
+            },
+            effects: vec![Child {
+                kind: 26,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (doc, state) = project()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut data = doc.manifest().clone();
+        if kind == RackKind::Audio {
+            data["tracks"][0]["devices"][0]["state"] = json!(state);
+        } else {
+            data["tracks"].as_array_mut().unwrap().push(json!({
+                "type":1, "name":"Keys", "instrument":{"kind":3,"state":state}
+            }));
+        }
+        let mut test = DesktopTest::with_project(doc.with_manifest(data).unwrap());
+        test.app.settings.current.language = Language::English;
+        let id = if kind == RackKind::Audio {
+            test.open_control("Audio Effect Rack");
+            test.rack
+        } else {
+            let track = test.session().track_id(2).unwrap();
+            test.dispatch(vec![Action::SelectTrack(track)]);
+            test.open_control("Instrument Rack");
+            test.session()
+                .device_id(track, DeviceKind::Instrument, 0)
+                .unwrap()
+        };
+        test.open_control("Test voice");
+        test.open_control("Vocoder: Dedicated device editor");
+        let (tree, _) = test.until_visible("Dock device editor");
+        assert!(control(&tree, "Carrier track").is_none());
+        let before = test.session().rack_state(id).unwrap();
+        for (button, carrier, view) in [("Noise", 0.5, 0.), ("S", 0.5, 1.), ("Saw", 0., 1.)] {
+            let edits = test.click_text(button);
+            assert_eq!(edits.len(), 1, "{kind:?} {button}");
+            test.dispatch(edits);
+            test.until_visible("Dock device editor");
+            let state = test.session().rack_state(id).unwrap();
+            let params = &state.chains[0].effects[0].params;
+            assert_eq!(params[8], carrier);
+            assert_eq!(params.get(15).copied().unwrap_or_default(), view);
+        }
+        test.dispatch(vec![Action::Undo, Action::Undo, Action::Undo]);
+        assert_eq!(test.session().rack_state(id).unwrap(), before);
+        test.dispatch(vec![Action::Redo]);
+        assert_eq!(
+            test.session().rack_state(id).unwrap().chains[0].effects[0].params[8],
+            0.5
+        );
+    }
+}

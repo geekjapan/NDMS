@@ -36,6 +36,9 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         23..=25 => modulation::small,
         16 => eq3::small,
         20 => chamber::small,
+        22 => super::lens::small,
+        26 => super::vocoder::small,
+        29 => super::fusion::small,
         _ => return None,
     })
 }
@@ -91,6 +94,7 @@ pub(super) enum Scale {
     LowOff(f64, f64),
     HighOff(f64, f64),
     Square(f64),
+    FusionLevel,
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -102,6 +106,7 @@ impl Scale {
             Self::Square(max) => max * raw * raw,
             Self::ReverbOut if raw <= 0.0005 => -100.,
             Self::ReverbOut => 20. * (raw * 2.).log10(),
+            Self::FusionLevel => raw * 72. - 60.,
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
             Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
@@ -113,6 +118,7 @@ impl Scale {
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
+            Self::FusionLevel => (value + 60.) / 72.,
             Self::Square(max) => (value / max).sqrt(),
             Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
             Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
@@ -206,6 +212,7 @@ impl Controls {
         let info = &panel.info[index];
         let min = scale.display(info.minimum.into());
         let max = scale.display(info.maximum.into());
+        let (min, max) = (min.min(max), min.max(max));
         let original = scale.display(raw);
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         let scope = Scope::new(ui, panel.card.id, panel.stamp);
@@ -219,14 +226,23 @@ impl Controls {
                     };
                     if off { "off".into() } else { format!("{v:.0}") }
                 });
-            } else if matches!(scale, Scale::ChamberDry | Scale::ReverbOut) {
-                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
-                    if db <= -99.0 {
-                        "−∞".into()
-                    } else {
-                        format!("{db:.1}")
-                    }
-                });
+            } else if matches!(
+                scale,
+                Scale::ChamberDry | Scale::ReverbOut | Scale::FusionLevel
+            ) {
+                let floor = if matches!(scale, Scale::FusionLevel) {
+                    -60. + 0.001 * 72.
+                } else {
+                    -99.
+                };
+                ui.style_mut().number_formatter =
+                    egui::style::NumberFormatter::new(move |db, _| {
+                        if db <= floor {
+                            "−∞".into()
+                        } else {
+                            format!("{db:.1}")
+                        }
+                    });
             }
             let (commit, response, touch) = mixer::number_response_with_unit(
                 ui,
