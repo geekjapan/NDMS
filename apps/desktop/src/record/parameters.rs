@@ -166,6 +166,10 @@ pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget
 }
 
 pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    // A recorded gesture is heard through its pass instead.
+    if !released && !graph_recording(ctx, stamp) {
+        crate::devices_editor::audition(ctx, stamp, command.clone());
+    }
     ctx.data_mut(|data| {
         let id = Id::new(TOUCHES);
         let mut touches = data
@@ -351,20 +355,8 @@ impl ParameterRecording {
             .chain(&self.pointer)
             .filter(|pass| pass.stamp == stamp)
             .filter_map(|pass| {
-                let (device, param) = match pass.target {
-                    AutomationTarget::Device { device, param } => (device, param),
-                    AutomationTarget::MasterDevice { index, param } => {
-                        (session.master_audio_device_id(index)?, param)
-                    }
-                    _ => return None,
-                };
-                Some((
-                    ndms_engine::EffectTarget::Insert(crate::devices_editor::insert_id(
-                        session, device,
-                    )?),
-                    u32::try_from(param).ok()?,
-                    pass.samples.last()?.value as f32,
-                ))
+                let (target, index) = crate::devices_editor::lane_target(session, pass.target)?;
+                Some((target, index, pass.samples.last()?.value as f32))
             })
             .collect()
     }

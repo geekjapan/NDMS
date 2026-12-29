@@ -227,7 +227,13 @@ impl<'a> RackEditor<'a> {
 
     /// Where a held rack control is heard before its edit is saved.
     fn held(&self, control: RackControl) -> Audition {
-        Audition::rack_control(self.session, self.track, self.address, control)
+        let audition = Audition::rack_control(self.session, self.track, self.address, control);
+        // Nota records no gesture of a rack inside a rack (MacroPanel.cs:160).
+        if control == RackControl::Macro && self.outer_chain.is_none() {
+            audition.with_macro_lanes(self.rack)
+        } else {
+            audition
+        }
     }
 
     pub(super) fn clipboard_context(

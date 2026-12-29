@@ -294,9 +294,16 @@ pub(super) fn record_touch(
     }
 }
 
-/// A graph held on a rack child. On a track, the same drag is heard when it is saved.
+/// A graph that is heard while held. On a track, only its release reaches the recorder.
 pub(super) fn child_touch(ui: &Ui, card: Card<'_>, chain: Chain<'_>, index: usize, value: f64) {
-    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id) {
+        let command = Command::SetDeviceParameter {
+            device: card.id,
+            index,
+            value,
+        };
+        super::audition(ui.ctx(), chain.session.stamp(), command);
+    } else {
         record_touch(ui, card, chain, index, Some((value, false)));
     }
 }

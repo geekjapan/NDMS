@@ -16,6 +16,7 @@ mod audition;
 mod grain;
 mod held;
 mod keys;
+mod recorded;
 mod sampler;
 mod utility;
 

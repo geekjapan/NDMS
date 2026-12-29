@@ -238,15 +238,16 @@ pub(super) struct BarResponse {
     pub(super) axis: Rect,
     pub(super) values: [f32; 2],
     pub(super) committed: Option<[f32; 2]>,
-    held: bool,
+    /// Whether the pointer moves a handle, and whether it let go in this frame.
+    touch: Option<bool>,
 }
 
 impl BarResponse {
     /// Let playback hear a point while the pointer holds it.
     pub(super) fn hold(&self, audition: Audition, index: usize) {
-        if self.held {
+        if let Some(released) = self.touch {
             let value = f64::from(self.values[0]);
-            audition.number_touch(&self.response.ctx, index, value, false);
+            audition.number_touch(&self.response.ctx, index, value, released);
         }
     }
 }
@@ -314,7 +315,7 @@ pub(super) fn bar(
     };
     let mut values = original;
     let mut committed = None;
-    let mut held = false;
+    let mut touch = None;
     if let Some(mut drag) = drag
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -322,9 +323,10 @@ pub(super) fn bar(
         values = drag.values;
         if response.dragged_by(egui::PointerButton::Primary) {
             drag.frame = frame;
-            held = true;
+            touch = Some(false);
             ui.data_mut(|data| data.insert_temp(key, drag));
         } else if response.drag_stopped_by(egui::PointerButton::Primary) {
+            touch = Some(true);
             committed = (values != original).then_some(values);
         }
     } else if !canceled
@@ -393,7 +395,7 @@ pub(super) fn bar(
         axis,
         values,
         committed,
-        held,
+        touch,
     }
 }
 
