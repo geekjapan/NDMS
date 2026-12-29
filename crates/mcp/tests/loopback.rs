@@ -1358,10 +1358,13 @@ fn playback_controls_require_owner_opt_in_and_drive_transport() {
             let state = result(&client.tool("get_transport", json!({}), None));
             assert_eq!(state["playing"], true);
             assert_eq!(state["positionBeats"], 2.5);
+            // TransportTools.cs:46 seeks to Math.Max(0, beat).
             assert_eq!(
                 client.tool("seek", json!({"beat":-1}), None)["result"]["isError"],
-                true
+                false
             );
+            let state = result(&client.tool("get_transport", json!({}), None));
+            assert_eq!(state["positionBeats"], 0.0);
             result(&client.tool("stop", json!({}), None));
             assert_eq!(
                 result(&client.tool("get_transport", json!({}), None))["playing"],

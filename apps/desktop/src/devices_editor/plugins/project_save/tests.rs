@@ -640,10 +640,7 @@ fn project_save_keeps_the_window_and_a_missing_view_falls_back_to_parameters() {
         .events
         .send(HostEvent::Window { open: false })
         .unwrap();
-    fixture
-        .events
-        .send(HostEvent::EditorUnavailable("missing view".into()))
-        .unwrap();
+    fixture.events.send(HostEvent::EditorUnavailable).unwrap();
 
     // The worker queued its close before the window opened again. Neither response needs a visible
     // card.

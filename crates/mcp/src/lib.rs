@@ -26,9 +26,9 @@ mod sample_load;
 pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
-    GeneratedMultisamplePreset, MAX_SCRIPT_MULTISAMPLE_SOURCES, MultisampleRequest,
-    MultisampleSource, MultisampleWork, PreparedMultisample, ScriptMultisampleCatalog,
-    generated_preset_reference,
+    GeneratedMultisamplePreset, MAX_MULTISAMPLE_SOURCES, MAX_SCRIPT_MULTISAMPLE_SOURCES,
+    MultisampleRequest, MultisampleSource, MultisampleWork, PreparedMultisample,
+    ScriptMultisampleCatalog, generated_preset_reference,
 };
 mod factory_kit;
 pub use factory_kit::{FactoryKitLoad, FactoryKitRequest, PreparedFactoryKitLoad};
@@ -41,7 +41,7 @@ pub use mosaic_packs::{
 };
 mod scene_capture;
 mod script_tools;
-pub use script_tools::{ApprovedUserToolSource, ScriptDraft};
+pub use script_tools::{ApprovedUserToolSource, PendingUserTool, ScriptDraft, UserToolDraft};
 mod server;
 mod theme_preview;
 pub use theme_preview::{ThemePreview, ThemePreviewSurface};
@@ -67,8 +67,8 @@ pub use local_catalog::{
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
-    MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, prepare_desktop_mosaic_preset,
-    prepare_local_mosaic_import, prepare_script_mosaic_import,
+    MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, SfzSamples,
+    prepare_desktop_mosaic_preset, prepare_local_mosaic_import, prepare_script_mosaic_import,
 };
 pub use plugin_tools::{
     ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions, ScriptPluginState,

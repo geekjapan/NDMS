@@ -227,7 +227,9 @@ pub fn select_binary(format: BinaryFormat, path: &Path) -> Result<PathBuf, Plugi
         BinaryFormat::Au => {
             cfg!(target_os = "macos") && metadata.is_dir() && extension == Some("component")
         }
-        BinaryFormat::Vst3 => metadata.is_dir() && extension == Some("vst3"),
+        BinaryFormat::Vst3 => {
+            (metadata.is_dir() || cfg!(windows) && metadata.is_file()) && extension == Some("vst3")
+        }
         BinaryFormat::Vst2 => {
             (metadata.is_file() && matches!(extension, Some("dylib" | "so" | "dll")))
                 || (cfg!(target_os = "macos") && metadata.is_dir() && extension == Some("vst"))

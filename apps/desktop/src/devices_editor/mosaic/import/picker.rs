@@ -3,15 +3,17 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 
-use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz};
+use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz, sfz_text};
 use ndms_instruments::soundfont::{
-    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
+    Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
 };
-use ndms_media::WavReader;
+use ndms_mcp::SfzSamples;
 use ndms_project::PreparedAudio;
+use ndms_session::MosaicSample;
 
 use super::*;
 
@@ -96,7 +98,7 @@ impl Picker {
 
     pub fn add_dependencies(&self, ui: &mut Ui) -> Option<Vec<PathBuf>> {
         let source = self.paths.iter().find(|p| extension(p, "sfz"))?;
-        if !ui.button("Add WAV samples or includes…").clicked() {
+        if !ui.button("Add samples or includes…").clicked() {
             return None;
         }
         let mut paths = self.paths.clone();
@@ -264,25 +266,29 @@ impl Picker {
     fn stage(
         &self,
         mut program: String,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
         parameters: Vec<(&'static str, f32)>,
         skipped: usize,
+        missing: &[String],
     ) -> Result<Prepared, String> {
-        if let Some(end) = program
-            .find("\nreport ")
-            .and_then(|start| program[start + 1..].find('\n').map(|n| start + 1 + n))
-        {
-            let label = self
-                .label()
-                .replace('%', "%25")
-                .replace(' ', "%20")
-                .replace('\n', "%0A")
-                .replace('\r', "%0D")
-                .replace('\t', "%09");
-            program.insert_str(end, &format!(" catalog={} label={label}", self.id));
-        }
+        ndms_instruments::soundfont::label_mosaic_import(
+            &mut program,
+            Some(self.id),
+            &self.label(),
+        );
         let layout = MosaicLayout::read(&program).map_err(|e| e.to_string())?;
         let mut summary = format!("Ready · {} zones · {skipped} skipped", layout.zones.len());
+        if !missing.is_empty() {
+            const SHOWN: usize = 8;
+            write!(
+                summary,
+                "\nMissing · {} · {}{}",
+                missing.len(),
+                missing[..missing.len().min(SHOWN)].join(", "),
+                if missing.len() > SHOWN { ", …" } else { "" }
+            )
+            .unwrap();
+        }
         if let Some(info) = layout.import
             && !info.ignored.is_empty()
         {
@@ -338,9 +344,8 @@ pub(super) fn prepare(
         if paths.len() != 1 {
             return Err("Select one SoundFont at a time.".into());
         }
-        let bytes = read_file(file, MAX_SF2_INPUT_BYTES)?;
-        check()?;
-        let presets = soundfont_presets(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let presets = soundfont_presets(&file).map_err(|e| e.to_string())?;
         let current = match choice {
             Choice::Default => 0,
             Choice::Preset(index) => presets
@@ -356,9 +361,9 @@ pub(super) fn prepare(
         let index = presets[current].index;
         let picker = Picker::new(paths, Menu::SoundFont { presets, current });
         update(Update::Picker(picker.clone()));
-        update(Update::Read(1, bytes.len() as u64));
+        update(Update::Read(1, length));
         check()?;
-        let import = prepare_mosaic_soundfont(&bytes, name, Sf2PresetSelector::Index(index))
+        let import = prepare_mosaic_soundfont(&file, name, Sf2PresetSelector::Index(index))
             .map_err(|e| e.to_string())?;
         let mut samples = Vec::new();
         for audio in import.samples {
@@ -370,6 +375,7 @@ pub(super) fn prepare(
             samples,
             import.parameter_overrides,
             import.report.missing,
+            &[],
         );
     }
     let (controllers, scope) = match choice {
@@ -395,9 +401,14 @@ pub(super) fn prepare(
     }
     let mut opened = BTreeSet::new();
     let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut dependency = |name: &str, update: &mut dyn FnMut(Update)| -> Result<File, String> {
+    let mut absent = Vec::new();
+    // Nota counts what it cannot find and imports the rest (SfzImporter.cs 180).
+    let mut dependency = |name: &str,
+                          absent: &mut Vec<String>,
+                          update: &mut dyn FnMut(Update)|
+     -> Result<Option<File>, String> {
         check()?;
-        let path = dependencies
+        let found = dependencies
             .get(name)
             .copied()
             .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
@@ -405,40 +416,51 @@ pub(super) fn prepare(
             .or_else(|| {
                 let path = Path::new(name);
                 (scope == Scope::Library
-                    && ["inc", "sfz", "wav"].iter().any(|ext| extension(path, ext))
+                    && ["inc", "sfz", "wav", "flac", "mp3"]
+                        .iter()
+                        .any(|ext| extension(path, ext))
                     && path
                         .components()
                         .all(|c| matches!(c, std::path::Component::Normal(_))))
                 .then(|| root.join(path))
             })
-            .ok_or_else(|| format!("Select the referenced file · {name}"))?;
-        let file = open(&path).map_err(|e| format!("{name} · {e}"))?;
+            .and_then(|path| Some((open(&path).ok()?, path)));
+        let Some((file, path)) = found else {
+            absent.push(name.to_owned());
+            return Ok(None);
+        };
         if opened.insert(path) {
             bytes = bytes.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
             update(Update::Read(opened.len() + 1, bytes));
         }
-        Ok(file)
+        Ok(Some(file))
     };
     let mut remaining = 4 * 1024 * 1024;
     let mut read_text = |file| -> Result<String, String> {
         let data = read_file(file, remaining)?;
         remaining -= data.len();
-        let text = String::from_utf8(data).map_err(|_| "SFZ source must use UTF-8 text.")?;
-        Ok(text.trim_start_matches('\u{feff}').to_owned())
+        Ok(sfz_text(&data))
     };
     let text = read_text(file)?;
     update(Update::Read(1, text.len() as u64));
     let mut error = None;
+    let mut includes = BTreeMap::new();
     let import = convert_sfz(
         name,
         &text,
         &controllers,
-        |path| match dependency(path, &mut update).and_then(&mut read_text) {
-            Ok(text) => Some(text),
-            Err(e) => {
+        |path| {
+            let body = match dependency(path, &mut absent, &mut update) {
+                Ok(Some(file)) => read_text(file).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let body = body.unwrap_or_else(|e| {
                 error = Some(e);
                 None
-            }
+            });
+            includes.insert(path.to_owned(), body.clone());
+            body
         },
         |name| Some(name.to_owned()),
     )
@@ -447,10 +469,9 @@ pub(super) fn prepare(
         cc_state,
         cc_labels,
         cc_ranges,
-        missing,
-        generators,
         ..
     } = import.summary;
+    let selected = controllers;
     let controllers = cc_ranges
         .into_iter()
         .filter(|(_, ranges)| ranges.len() > 1)
@@ -477,43 +498,51 @@ pub(super) fn prepare(
         return Err(e);
     }
     update(Update::Remaining(import.sample_paths.len()));
-    let mut samples = Vec::new();
-    let mut frames = 16 * 1024 * 1024;
-    let mut wav_bytes = 128 * 1024 * 1024u64;
-    for path in import.sample_paths {
-        if !extension(Path::new(&path), "wav") {
-            return Err("SFZ needs WAV samples.".into());
-        }
-        let file = dependency(&path, &mut update)?;
-        wav_bytes = wav_bytes
-            .checked_sub(file.metadata().map_err(|e| e.to_string())?.len())
-            .ok_or("SFZ exceeds the WAV size limit.")?;
-        let mut wav = WavReader::open(file).map_err(|e| e.to_string())?;
-        frames =
-            usize::checked_sub(frames, wav.len()).ok_or("SFZ exceeds the decoded frame limit.")?;
-        if wav.is_empty() {
-            return Err("Empty SFZ sample.".into());
-        }
-        let mut audio = ndms_media::Audio {
-            sample_rate: wav.sample_rate(),
-            frames: vec![[0.; 2]; wav.len()],
-        };
-        if wav
-            .read_frames(0, &mut audio.frames)
-            .map_err(|e| e.to_string())?
-            != wav.len()
-        {
-            return Err("Incomplete SFZ sample.".into());
-        }
-        samples.push(
-            PreparedAudio::stage(Arc::new(audio), wav.channels()).map_err(|e| e.to_string())?,
-        );
+    let mut samples = SfzSamples::default();
+    let import = convert_sfz(
+        name,
+        &text,
+        &selected,
+        |path| includes.get(path).cloned().flatten(),
+        |path| {
+            if error.is_some() {
+                return None;
+            }
+            let added = match dependency(path, &mut absent, &mut update) {
+                Ok(Some(file)) => samples
+                    .add(file, &cancelled)
+                    .map_err(str::to_owned)
+                    .inspect(|&readable| {
+                        if !readable {
+                            absent.push(path.to_owned());
+                        }
+                    }),
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            };
+            added
+                .unwrap_or_else(|e| {
+                    error = Some(e);
+                    false
+                })
+                .then(|| path.to_owned())
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(e) = error {
+        return Err(e);
     }
     check()?;
+    if import.summary.imported == 0
+        && let Some(name) = absent.first()
+    {
+        return Err(format!("Select the referenced file · {name}"));
+    }
     picker.stage(
         import.program,
-        samples,
+        samples.into_files(),
         import.parameter_overrides,
-        missing + generators,
+        import.summary.missing + import.summary.generators,
+        &absent,
     )
 }

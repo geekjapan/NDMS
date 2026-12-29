@@ -50,6 +50,22 @@ fn change(command: &Command) -> Option<(AutomationTarget, f64)> {
             },
             value,
         ),
+        // RackCard.Macros.cs:87-91 writes a turned macro. The other rack controls only learn MIDI.
+        Command::EditRack {
+            rack: device,
+            edit:
+                crate::RackEdit::SetMacro {
+                    index,
+                    value: Some(value),
+                    name: None,
+                },
+        } => (
+            Device {
+                device,
+                param: index,
+            },
+            value,
+        ),
         _ => return None,
     })
 }
@@ -140,6 +156,13 @@ enum CheckpointTarget {
     },
     Device {
         track: usize,
+        kind: DeviceKind,
+        index: usize,
+        parameter: usize,
+    },
+    RackMacro {
+        /// None is the Master.
+        track: Option<usize>,
         kind: DeviceKind,
         index: usize,
         parameter: usize,
@@ -258,6 +281,18 @@ impl CheckpointTarget {
                 track: row(*track)?,
                 bank: *bank,
             },
+            Command::EditRack {
+                rack,
+                edit: crate::RackEdit::SetMacro { index, .. },
+            } => {
+                let location = device::Location::resolve(&snapshot.ids, *rack).ok()?;
+                Self::RackMacro {
+                    track: location.track().ok().map(|pos| pos.track),
+                    kind: location.kind(),
+                    index: location.index(),
+                    parameter: *index,
+                }
+            }
             Command::EditRhythm { track, .. } => {
                 let AutomationTarget::Device { param, .. } = target else {
                     return None;
@@ -365,6 +400,22 @@ impl CheckpointTarget {
                 device: session.device_id_at_track_index(track, kind, index)?,
                 index: parameter,
                 value,
+            },
+            Self::RackMacro {
+                track,
+                kind,
+                index,
+                parameter,
+            } => Command::EditRack {
+                rack: match track {
+                    Some(track) => session.device_id_at_track_index(track, kind, index)?,
+                    None => session.master_audio_device_id(index)?,
+                },
+                edit: crate::RackEdit::SetMacro {
+                    index: parameter,
+                    value: Some(value),
+                    name: None,
+                },
             },
             Self::Custom {
                 track,
@@ -603,7 +654,15 @@ impl Snapshot {
             let location = device::Location::resolve(&self.ids, device).ok()?;
             let node = location.node(self.document.manifest());
             let code = device::code(node, location.kind()).ok()?;
+            let turns_macro = matches!(command, Command::EditRack { .. });
             match location.kind() {
+                _ if turns_macro != device::is_rack(location.kind(), code) => return None,
+                _ if turns_macro => {
+                    device::automation_range(location.kind(), code, param).ok()?;
+                    if let device::Location::Master(index) = location {
+                        return Some((AutomationTarget::MasterDevice { index, param }, value));
+                    }
+                }
                 DeviceKind::Audio => {
                     let parameter =
                         ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?.get(param)?;

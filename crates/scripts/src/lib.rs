@@ -16,6 +16,7 @@ pub use host_tools::{HostContinuation, HostReview, HostStep, MAX_HOST_REQUESTS};
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
+mod links;
 pub use library_directory::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 mod listeners;
 mod midi_rack;
@@ -58,7 +59,7 @@ pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
-    SharedUserToolSource,
+    SharedUserToolDraft, SharedUserToolSource,
 };
 mod live;
 pub use live::MAX_SHARED_LIVE_SNAPSHOT_BYTES;
@@ -840,6 +841,7 @@ impl ScriptHost {
         }
         rack_grouping::capture_master(session, &mut master_devices, &mut rack_budget);
         let sidechains = sidechains::Sidechains::capture(session, &ids);
+        let links = links::Links::capture(session, &ids);
         let arrangement = Arrangement::capture(
             session.document(),
             views
@@ -884,6 +886,7 @@ impl ScriptHost {
                     tracks: views,
                     midi_roles,
                     sidechains,
+                    links,
                     transport,
                     session_selection: None,
                     tempo_automated: session.tempo_automated(),
@@ -1613,7 +1616,7 @@ impl ScriptHost {
                 project.sidechains.device_edit(track_id, action);
                 commands.push(edit.command(&ids)?);
             } else if let Some((transfer, _)) = edit
-                .stage_device_move(&mut project, &mut arrangement, false)
+                .stage_device_move(&mut project, &mut arrangement)
                 .map_err(ScriptError::Input)?
             {
                 commands.push(transfer.command(&ids)?);

@@ -17,14 +17,41 @@ pub(super) struct Preference {
     pub(super) sample_rate: Option<u32>,
     pub(super) buffer_frames: Option<u32>,
     pub(super) exclusive: bool,
+    /// The device that opened in exclusive mode, also when the request is the system default.
+    pub(super) exclusive_device: Option<String>,
     pub(super) asio: Option<Driver>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Driver {
     pub(super) id: String,
+    /// Registration name. It finds the driver after an update changes its class ID.
+    #[serde(default)]
+    pub(super) name: String,
     pub(super) input_pair: u16,
     pub(super) output_pair: u16,
+}
+
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
+impl Driver {
+    pub(super) fn device_id(&self) -> String {
+        format!("asio:{}", self.id)
+    }
+
+    pub(super) fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+
+    pub(super) fn main(&self) -> ChannelPair {
+        ChannelPair {
+            left: self.output_pair,
+            right: self.output_pair + 1,
+        }
+    }
 }
 
 impl Preference {
@@ -34,11 +61,12 @@ impl Preference {
             sample_rate: route.settings.sample_rate,
             buffer_frames: route.settings.buffer_frames,
             exclusive: route.mode.is_exclusive(),
+            exclusive_device: None,
             asio: None,
         }
     }
 
-    fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
         let mut saved: Self = storage
             .and_then(|storage| eframe::get_value(storage, OUTPUT_KEY))
             .unwrap_or_default();
@@ -48,6 +76,8 @@ impl Preference {
         if !status_audio::BUFFER_SIZES.contains(&saved.buffer_frames) {
             saved.buffer_frames = None;
         }
+        // An empty ID would open whichever driver is listed first.
+        saved.asio = saved.asio.filter(|driver| !driver.id.is_empty());
         if let Some(driver) = &mut saved.asio {
             driver.input_pair = driver.input_pair.min(1023);
             driver.output_pair = driver.output_pair.min(1023);
@@ -289,7 +319,9 @@ impl Devices {
                             channel(ui, "Left", &mut draft.pair.left, channels);
                             channel(ui, "Right", &mut draft.pair.right, channels);
                         });
-                        if let Some(cue) = &mut draft.cue_pair {
+                        if let Some(cue) = &mut draft.cue_pair
+                            && !output_routing::too_narrow_for_cue(channels)
+                        {
                             ui.horizontal(|ui| {
                                 channel(ui, "Cue left", &mut cue.left, channels);
                                 channel(ui, "Cue right", &mut cue.right, channels);
@@ -407,6 +439,7 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playback::asio::startup_tests::host::script;
 
     #[derive(Default)]
     struct Memory(BTreeMap<String, String>);
@@ -421,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn f2056_device_request_survives_fallback_but_does_not_grant_reconnect() {
+    fn f2056_device_request_survives_fallback_and_play_reopens_it() {
         let mut store = Memory::default();
         let request = OutputRoute {
             settings: OutputSettings {
@@ -448,15 +481,20 @@ mod tests {
         assert!(reopened.output.is_none() && reopened.mapped_output.is_none());
         let session = ProjectSession::new(ProjectDocument::new());
         let tempo = session.playback_tempo().unwrap();
-        assert!(
-            reopened
-                .play(&Context::default(), &session, &tempo, 0.0)
-                .unwrap_err()
-                .contains("exclusive")
-        );
+        // This test once expected Play to refuse until the user connects again. Nota opens its
+        // saved request itself (AudioSessionManager.cpp lines 66 to 111, MiniaudioDriver.cpp
+        // lines 100 to 107), so Play now opens the exclusive device and, below, the driver.
+        script(|script| *script = Default::default());
+        reopened
+            .play(&Context::default(), &session, &tempo, 0.0)
+            .unwrap();
+        script(|script| assert_eq!(script.exclusive_opened, [request.settings]));
+        assert!(reopened.connecting_output() && reopened.mapped_output.is_none());
+        reopened.disconnect_output();
 
         original.preferred.asio = Some(Driver {
             id: "mock".into(),
+            name: "Mock".into(),
             input_pair: 4,
             output_pair: 2,
         });
@@ -480,13 +518,26 @@ mod tests {
             ChannelPair { left: 6, right: 7 }
         );
         assert_eq!(reopened.route.settings.sample_rate, Some(88_200));
-        assert!(
-            reopened
-                .play(&Context::default(), &session, &tempo, 0.0)
-                .unwrap_err()
-                .contains("ASIO")
-        );
         assert!(reopened.output.is_none() && reopened.mapped_output.is_none());
+
+        script(|script| {
+            *script = Default::default();
+            script.installed = vec![ndms_io::AsioDriver {
+                id: "mock".into(),
+                key: "Mock".into(),
+                name: "Mock ASIO".into(),
+            }];
+        });
+        let request = OutputSettings {
+            sample_rate: Some(88_200),
+            cue_pair: Some(ChannelPair::default()),
+            ..reopened.route.settings.clone()
+        };
+        reopened
+            .play(&Context::default(), &session, &tempo, 0.0)
+            .unwrap();
+        script(|script| assert_eq!(script.opened, [("mock".to_owned(), 4, request)]));
+        assert!(reopened.connecting_output() && reopened.mapped_output.is_none());
     }
 
     #[test]

@@ -551,10 +551,11 @@ fn unidentified_plugins_leave_audio_and_later_automation_in_place() {
     let expected = compare_paths(&doc.with_manifest(clean).unwrap(), input.len());
     assert!(expected[64][0] < 0.0);
     assert_eq!(output, expected);
+    // Nota names the track, not a manifest path (ProjectService.cs 258, 489 and 695).
     for location in [
-        "master.devices[0]",
-        "tracks[0].devices[0]",
-        "tracks[1].instrument",
+        "Master: plug-in effect 1",
+        "Track 1: plug-in effect 1",
+        "Track 2: plug-in instrument",
     ] {
         assert!(
             doc.warnings().iter().any(|message| {
@@ -1408,6 +1409,69 @@ fn auto_shift_in_a_master_rack_prefers_its_midi_track_scale_to_an_earlier_track(
     assert!(followed != render(0.25, 0.));
 }
 
+#[test]
+fn rack_previews_override_only_the_addressed_child_and_restore_automation() {
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav"}],
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "automation":[{"target":2,"deviceIndex":0,"chain":0,"slot":1,"paramIndex":8,
+                    "points":[{"beat":0,"value":1}]}]
+            }]
+        }),
+        &[("level.wav", &[[0.25, -0.125]; 4096])],
+    );
+    let utility = ndms_racks::Child {
+        kind: 4,
+        ..Default::default()
+    };
+    write_rack(
+        &dir,
+        vec![
+            utility.clone(),
+            utility.clone(),
+            ndms_racks::Child {
+                bypassed: true,
+                ..utility
+            },
+        ],
+    );
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let controls: Vec<_> = engine
+        .effect_parameter_previews()
+        .enumerate()
+        .filter(|(_, (_, param, _))| *param == 8)
+        .collect();
+    assert_eq!(controls.len(), 2);
+    assert_ne!(controls[0].1.0, controls[1].1.0);
+    let mut block = [[0.; 2]; 128];
+    for _ in 0..4 {
+        engine.process(&mut block);
+    }
+    let baseline = block[127];
+    assert!(baseline[0] > 0.1 && baseline[1] > 0.05);
+    HEAP_OPS.set(Some(0));
+    engine.set_effect_parameter_preview(controls[1].0, Some(0.));
+    engine.process(&mut block);
+    let active = block[127];
+    engine.set_effect_parameter_preview(controls[1].0, None);
+    engine.process(&mut block);
+    let restored = block[127];
+    engine.set_effect_parameter_preview(controls[0].0, Some(1.));
+    engine.set_effect_parameter_preview(controls[1].0, Some(0.));
+    engine.process(&mut block);
+    let both = block[127];
+    engine.clear_effect_parameter_previews();
+    engine.process(&mut block);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_eq!(active, [baseline[0], -baseline[1]]);
+    assert_eq!(restored, baseline);
+    assert_eq!(both, baseline);
+    assert_eq!(block[127], baseline);
+}
+
 fn shutter_map() -> Value {
     let mut params: Vec<_> = ndms_effects::builtin_parameters(19)
         .unwrap()
@@ -1578,38 +1642,77 @@ fn shutter_output_reads_audio_and_instrument_rack_children() {
     }
 }
 
+/// EngineModulationApply.cpp 23-45 and 91-116 reads the last published output for each link,
+/// so feedback settles over control segments. RenderRoutingPlan.cpp 112-207 leaves missing
+/// ends inert. Neither stops the song.
 #[test]
-fn shutter_output_rejects_invalid_targets_and_feedback_during_prepare() {
+fn shutter_output_feedback_reads_the_previous_segment_and_missing_ends_are_inert() {
     let link = |src, from, dst, to| {
         json!({
             "sourceKind":1,"sourceDevice":src,"sourceParam":from,"device":dst,"param":to
         })
     };
     let doc = ProjectDocument::new();
-    let prepare = |links: Vec<Value>| {
+    let prepare_with = |shutter: Value, links: Vec<Value>| {
         let input = doc
             .with_manifest(json!({"formatVersion":39,"tracks":[{
-                "devices":[shutter_map(),{"builtinKind":4},shutter_map()],"cvLinks":links
+                "devices":[shutter,{"builtinKind":4},shutter],"cvLinks":links
             }]}))
             .unwrap();
-        Renderer::prepare(&input, RATE)
+        Renderer::prepare(&input, RATE).unwrap()
     };
+    let prepare = |links| prepare_with(shutter_map(), links);
+    let read = |engine: &Renderer, slot, param| {
+        let node = ndms_engine::NodeId::Track(0);
+        engine.cv_audio_parameter(
+            ndms_engine::EffectId {
+                node,
+                slot: Some(slot),
+            },
+            None,
+            param,
+        )
+    };
+    let mut block = [[0.0; 2]; 64];
+    // At full depth the output is the smoothed pattern itself.
+    let mut full = shutter_map();
+    full["params"][18] = json!(1.0);
+    let mut pattern = prepare_with(full, vec![link(0, 27, 1, 0)]);
+    let pattern: Vec<_> = std::iter::repeat_with(|| {
+        pattern.process(&mut block);
+        read(&pattern, 0, 27).unwrap()
+    })
+    .take(6)
+    .collect();
+    let mut direct = prepare(vec![link(0, 27, 0, 18)]);
+    // Starting from its minimum, the gain passes the normalized value through.
+    let mut gain = link(0, 27, 1, 0);
+    gain["base"] = json!(ndms_effects::builtin_parameters(4).unwrap()[0].minimum);
+    let mut around = prepare(vec![gain, link(1, 0, 2, 18), link(2, 27, 0, 18)]);
+    let mut depth = 1.0;
+    for value in pattern {
+        direct.process(&mut block);
+        around.process(&mut block);
+        for (engine, slot) in [(&direct, 0), (&around, 2), (&around, 0)] {
+            let actual = read(engine, slot, 18).unwrap();
+            assert!((actual - depth).abs() < 1e-6, "{actual} != {depth}");
+        }
+        depth = 1.0 - depth * (1.0 - value);
+    }
     for links in [
-        vec![link(0, 27, 0, 18)],
-        vec![link(0, 27, 1, 0), link(1, 0, 2, 59), link(2, 27, 0, 17)],
-        vec![link(0, 27, 1, 0), link(1, 0, 0, 27)],
-        vec![link(1, 0, 0, 27)],
         vec![link(0, 61, 1, 0)],
         vec![link(3, 27, 1, 0)],
+        vec![link(0, 27, 1, 99)],
     ] {
-        assert!(prepare(links).is_err());
+        let mut engine = prepare(links);
+        engine.process(&mut block);
+        assert_eq!(engine.cv_parameter_observers().count(), 0);
     }
     prepare(vec![
         link(0, 27, 0, 0),
         link(0, 27, 2, 18),
         link(2, 27, 0, 25),
-    ])
-    .unwrap();
+    ]);
 }
 
 #[test]

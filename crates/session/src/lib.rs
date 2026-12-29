@@ -57,8 +57,8 @@ pub use mosaic_authoring::{
     factory_mosaic_presets,
 };
 pub use mosaic_authoring::{
-    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSampleMarker, MosaicZoneEdit,
-    PreparedMosaicProgram,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSample, MosaicSampleMarker,
+    MosaicZoneEdit, PreparedMosaicProgram,
 };
 mod note_journal;
 mod prepared_sample;
@@ -75,6 +75,7 @@ pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, 
 mod recording;
 pub use recording::performance::RecordedPass;
 mod routing;
+mod script_drafts;
 pub use routing::validate_audio as validate_audio_routes;
 mod section_edit;
 pub use section_edit::SessionMedia;
@@ -107,14 +108,13 @@ pub use device::rhythm::{
     ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
-    DeviceTransferResult, automation_targets_instrument_slot, effect_uses_sidechain, preset,
-    pristine_instrument, replace_instrument_row,
+    CutLinks, DeviceTransferResult, LinkEnd, ModulationLink, automation_targets_instrument_slot,
+    preset, pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
     read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
-pub use ndms_effects::builtin_parameter_mappable_with as arp_cc_parameter_mappable;
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
@@ -125,12 +125,14 @@ pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
+pub use script_drafts::{ScriptDraft, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
 };
 pub use studio::{
-    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
+    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
+    CvRouteSource,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -301,6 +303,7 @@ pub struct ProjectSession {
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
+    device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
 }
 
@@ -420,6 +423,7 @@ pub struct EditPreview {
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
     kept_device_automation: bool,
+    device_transfer: Option<Box<DeviceTransferResult>>,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
     local_audio_backing: Option<Arc<StagedAudioBacking>>,
@@ -485,6 +489,11 @@ impl PreparedSampleAssignment {
 }
 
 impl EditPreview {
+    /// The id a track has in this preview and keeps when the preview is committed.
+    pub fn track_id(&self, index: usize) -> Option<TrackId> {
+        Some(self.snapshot.ids.0.get(index)?.id)
+    }
+
     pub fn rhythm_voice_fx(
         &self,
         track: TrackId,
@@ -582,6 +591,7 @@ impl ProjectSession {
             manual_automation: Default::default(),
             last_controller_edit: None,
             kept_device_automation_at: None,
+            device_transfer_at: None,
             velocity_wheel: None,
         }
     }
@@ -840,12 +850,16 @@ impl ProjectSession {
         &self,
         device: DeviceId,
     ) -> Result<Option<ndms_plugins::PluginId>, SessionError> {
+        let manifest = self.document().manifest();
+        if let Some(index) = self.current.ids.master_audio_device_index(device) {
+            return hosted::id(&manifest["master"]["devices"][index]);
+        }
         let pos = self
             .current
             .ids
             .device_position(device)
             .ok_or(SessionError::UnknownDevice(device))?;
-        hosted::id(device::node(self.document().manifest(), pos))
+        hosted::id(device::node(manifest, pos))
     }
 
     /// Stable IDs in the current clip's note order. A removed clip has no view.
@@ -1233,6 +1247,9 @@ impl ProjectSession {
         self.prune_manual_automation();
         self.stamp.revision = revision;
         self.kept_device_automation_at = preview.kept_device_automation.then_some(self.stamp);
+        self.device_transfer_at = preview
+            .device_transfer
+            .map(|transfer| (self.stamp, *transfer));
         Ok(self.stamp)
     }
 
@@ -1595,6 +1612,7 @@ impl Snapshot {
         let mut prepared_samples = Vec::new();
         let mut automation_resumes = std::collections::HashSet::new();
         let mut kept_device_automation = false;
+        let mut device_transfer = None;
         let snapshot = if empty {
             self.clone()
         } else {
@@ -1604,6 +1622,7 @@ impl Snapshot {
             prepared_samples = std::mem::take(&mut candidate.prepared_samples);
             automation_resumes = std::mem::take(&mut candidate.automation_resumes);
             kept_device_automation = candidate.kept_device_automation;
+            device_transfer = candidate.device_transfer.map(Box::new);
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -1628,6 +1647,7 @@ impl Snapshot {
             piano_folds: HashMap::new(),
             record_history: true,
             kept_device_automation,
+            device_transfer,
             automation_resumes,
             prepared_samples,
             local_audio_backing: None,

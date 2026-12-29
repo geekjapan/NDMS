@@ -115,6 +115,68 @@ fn call(app: &mut Desktop, ctx: &Context, tool: &str, args: Value) -> Value {
 }
 
 #[test]
+fn f2228_an_audio_only_song_reports_its_session_while_it_plays() {
+    // SessionPlayer.h keeps an idle player on every track, so EngineSession.cpp can always read it.
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"tracks":[{"type":0}],
+            "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":4}
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, directory.path(), "core,session", doc);
+    app.mcp.host.session = true;
+    connect(&mut app, &ctx);
+    app.playback.play_recording_test_clock();
+    until(&mut app, &ctx, |app| app.playback.beat > 0.0);
+    let view = app
+        .playback
+        .session_view(&app.workspace.as_ref().unwrap().session)
+        .unwrap();
+    assert!(view.active_slots.is_empty() && view.position_beats > 0.0);
+    let reply = call(&mut app, &ctx, "get_session", json!({}));
+    let session = result(&reply);
+    assert_eq!(session["playing"], json!([]), "{session}");
+}
+
+#[test]
+fn f2228_capture_scene_inserts_an_empty_row_when_the_playing_song_has_nothing_to_launch() {
+    // EngineSessionScenes.cpp:260-300 inserts the row and copies the playing clips, if any.
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"tracks":[{"type":0}],
+            "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":4},
+            "session":{"scenes":[{"index":1,"name":"Drop"}]}
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, directory.path(), "core,session", doc);
+    app.mcp.host.allow_recorder = true;
+    connect(&mut app, &ctx);
+    app.playback.play_recording_test_clock();
+    until(&mut app, &ctx, |app| app.playback.beat > 0.0);
+    let reply = transport_tests::reviewed_args(
+        &mut app,
+        &ctx,
+        ("capture_scene", json!({"at":1})),
+        |app| transport_tests::choose(app, &ctx, "Capture scene"),
+        |app| tick(app, &ctx),
+    );
+    result(&reply);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["sceneCount"], 3);
+    assert_eq!(manifest["session"]["scenes"][0]["index"], 2);
+    assert!(app.playback.playing);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest()["sceneCount"], 2);
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn f2228_http_and_local_launch_share_a_connected_clock_and_queue() {
     let directory = tempfile::tempdir().unwrap();
     let ctx = Context::default();

@@ -159,6 +159,8 @@ pub struct Snapshot {
     pub session_event_loss: u64,
     /// Pass request and rendered frame with transport wraps accumulated.
     pub session_recording_position: Option<(SessionRequestId, u64)>,
+    /// Frames removed from `position` by song loop wraps since this output opened.
+    pub looped_frames: u64,
     pub hosted_insert_count: u64,
     pub hosted_unavailable: u64,
     pub hosted_underruns: u64,
@@ -419,6 +421,7 @@ impl Graph {
             },
             session_event_loss: 0,
             session_recording_position: None,
+            looped_frames: 0,
             hosted_insert_count,
             hosted_unavailable,
             hosted_underruns,
@@ -461,7 +464,7 @@ impl Snapshot {
             .then_some(self.sample_rate as u32)
     }
 
-    fn words(self) -> [u64; 19] {
+    fn words(self) -> [u64; 20] {
         let (request, recorded_frame) = self
             .session_recording_position
             .map_or((0, 0), |(request, frame)| (request.0, frame));
@@ -502,10 +505,11 @@ impl Snapshot {
                 | (u64::from(self.master_controls[1].to_bits()) << 32),
             request,
             recorded_frame,
+            self.looped_frames,
         ]
     }
 
-    fn update_from_words(&mut self, words: [u64; 19]) {
+    fn update_from_words(&mut self, words: [u64; 20]) {
         let [
             generation,
             revision,
@@ -526,12 +530,14 @@ impl Snapshot {
             master_controls,
             request,
             recorded_frame,
+            looped_frames,
         ] = words;
         self.stamp = GraphStamp {
             generation,
             revision,
         };
         self.position = position;
+        self.looped_frames = looped_frames;
         self.session_recording_position =
             (request != 0).then_some((SessionRequestId(request), recorded_frame));
         self.peak = [f32::from_bits(left as u32), f32::from_bits(right as u32)];
@@ -706,7 +712,7 @@ impl Intent {
 struct Shared {
     workgroup: ndms_engine::workgroup::DeviceWorkgroup,
     intent: Mailbox<9>,
-    snapshot: Mailbox<19>,
+    snapshot: Mailbox<20>,
     scene_clock: Mailbox<5>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
@@ -959,7 +965,7 @@ impl Control {
     pub fn preview_effect_parameters(
         &mut self,
         stamp: GraphStamp,
-        values: &[(ndms_engine::EffectId, u32, f32)],
+        values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
         if stamp != self.intent.stamp
@@ -3140,6 +3146,7 @@ impl AudioEndpoint {
         }
         let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
+        snapshot.looped_frames = self.session.looped_frames;
         self.shared.snapshot.write(snapshot.words());
         if let Some(change) = graph.renderer.take_scene_clock_change() {
             self.scene_clock.add(graph.stamp.generation, change);

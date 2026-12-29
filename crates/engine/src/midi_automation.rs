@@ -20,15 +20,61 @@ pub(crate) enum Sampling {
 #[derive(Default)]
 pub(crate) struct MidiAutomation {
     lanes: Vec<Lane>,
+    cv: std::collections::BTreeMap<usize, [f32; 2]>,
     pub(crate) rack_bounds: RackMidiBounds,
 }
+
+/// Chain, slot and parameter of a rack's MIDI child.
+type ChildParameter = (usize, usize, usize);
 
 /// Macro values are normalized. MIDI child lanes use the device's own units.
 /// Resolve both in the same write order as playback, including reversed ranges.
 #[derive(Default)]
-pub(crate) struct RackMidiBounds(std::collections::BTreeMap<(usize, usize, usize), [f32; 2]>);
+pub(crate) struct RackMidiBounds(std::collections::BTreeMap<ChildParameter, [f32; 2]>);
+
+/// The MIDI child that one mapping of a macro moves, and how far.
+fn mapped_child(
+    rack: &RackState,
+    mapping: &ndms_racks::MacroMapping,
+    range: [f32; 2],
+) -> Option<Result<(ChildParameter, [f32; 2]), ()>> {
+    let slot = usize::try_from(-1000 - i64::from(mapping.device)).ok()?;
+    let (chain, param) = (mapping.chain as usize, mapping.parameter as usize);
+    let child = rack.chains.get(chain)?.midi.get(slot)?;
+    let kind = MidiEffectKind::ALL.get(child.kind as usize)?;
+    let Some(spec) = kind.cv_parameter(param) else {
+        return Some(Err(()));
+    };
+    let [a, b] = range.map(|v| mapping.value(v).clamp(spec.min, spec.max));
+    Some(Ok(((chain, slot, param), [a.min(b), a.max(b)])))
+}
 
 impl RackMidiBounds {
+    /// CV is written after any lane, so a control that has both can take either range.
+    pub(crate) fn widen(
+        &mut self,
+        rack: &RackState,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        range: [f32; 2],
+    ) {
+        let mut widen = |key, [lo, hi]: [f32; 2]| {
+            let known = self.0.entry(key).or_insert([lo, hi]);
+            *known = [known[0].min(lo), known[1].max(hi)];
+        };
+        if let Some((chain, slot)) = child {
+            widen((chain, slot, parameter), range);
+            return;
+        }
+        for mapping in &rack.mappings {
+            if mapping.macro_index == parameter as i32
+                && let Some(Ok((key, range))) = mapped_child(rack, mapping, range)
+            {
+                widen(key, range);
+            }
+        }
+    }
+
     pub(crate) fn insert(
         &mut self,
         rack: &RackState,
@@ -43,31 +89,21 @@ impl RackMidiBounds {
             return Ok(());
         }
         for mapping in &rack.mappings {
-            if mapping.macro_index != parameter as i32 || mapping.device > -1000 {
+            if mapping.macro_index != parameter as i32 {
                 continue;
             }
-            let chain = mapping.chain as usize;
-            let slot = (-1000 - i64::from(mapping.device)) as usize;
-            let param = mapping.parameter as usize;
-            let Some(kind) = rack
-                .chains
-                .get(chain)
-                .and_then(|branch| branch.midi.get(slot))
-                .and_then(|device| MidiEffectKind::ALL.get(device.kind as usize))
-            else {
-                continue;
-            };
-            let Some(spec) = kind
-                .param(param)
-                .filter(|_| kind.automation_parameter_playable(param))
-            else {
-                return Err(RenderError::Unsupported {
-                    location: location.into(),
-                    feature: "MIDI rack macro automation parameter".into(),
-                });
-            };
-            let [a, b] = range.map(|v| mapping.value(v).clamp(spec.min, spec.max));
-            self.0.insert((chain, slot, param), [a.min(b), a.max(b)]);
+            match mapped_child(rack, mapping, range) {
+                Some(Ok((key, range))) => {
+                    self.0.insert(key, range);
+                }
+                Some(Err(())) => {
+                    return Err(RenderError::Unsupported {
+                        location: location.into(),
+                        feature: "MIDI rack macro automation parameter".into(),
+                    });
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -238,7 +274,15 @@ impl MidiAutomation {
         Ok(())
     }
 
+    pub(crate) fn reserve_cv(&mut self, parameter: usize, range: [f32; 2]) {
+        self.cv.insert(parameter, range);
+    }
+
+    /// CV replaces a lane on the same parameter.
     pub(crate) fn bounds(&self, parameter: usize) -> Option<[f32; 2]> {
+        if let Some(&range) = self.cv.get(&parameter) {
+            return Some(range);
+        }
         let lane = self
             .lanes
             .iter()

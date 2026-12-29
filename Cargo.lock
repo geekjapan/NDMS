@@ -3412,6 +3412,7 @@ dependencies = [
  "ndms-effects",
  "ndms-engine",
  "ndms-export",
+ "ndms-import",
  "ndms-instruments",
  "ndms-media",
  "ndms-midi-effects",
@@ -3582,6 +3583,13 @@ dependencies = [
  "subtle",
  "tokio",
  "tungstenite",
+]
+
+[[package]]
+name = "ndms-run"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

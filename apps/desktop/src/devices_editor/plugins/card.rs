@@ -401,6 +401,9 @@ fn parameter_cell(
                 );
                 let numeric = dragged.or(typed.map(|value| (value, true)));
                 change = knob.or(numeric.map(|(value, released)| (value as f32, released)));
+                if let Some(address) = address {
+                    crate::midi_monitor::marks::hosted(ui, &knob_response, address);
+                }
                 if let Some((lane, resume, address)) = automation {
                     let track = address.owner();
                     let stamp = address.stamp;

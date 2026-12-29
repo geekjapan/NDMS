@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::gamepad_learn::{Input, pad};
 use super::*;
 use egui::accesskit::{Action, ActionRequest};
-use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
+use ndms_session::{ControllerOverride as Change, ControllerTarget as Target, LaunchSource};
 use serde_json::json;
 
 fn song() -> ProjectSession {
@@ -209,7 +210,7 @@ fn song_pins_never_grant_transport_or_output_and_buttons_latch() {
         &mut c,
         &session,
         &ctx,
-        Some("Allow pinned transport buttons this session"),
+        Some("Allow this song’s transport buttons this session"),
     );
     poll(&mut c, &session, &[[0xb0, 106, 0], [0xb0, 106, 127]]);
     assert!(matches!(
@@ -222,6 +223,259 @@ fn song_pins_never_grant_transport_or_output_and_buttons_latch() {
         .unwrap();
     poll(&mut c, &other, &[[0xb0, 106, 127]]);
     assert!(c.profile_action.is_none() && c.feedback.is_none());
+}
+
+fn pressed(
+    controller: &mut Controller,
+    session: &ProjectSession,
+    packets: &[[u8; 3]],
+) -> Option<ProfileAction> {
+    assert!(poll(controller, session, packets).is_empty());
+    controller.profile_action.take().map(|(action, _)| action)
+}
+
+fn allow_transport(controller: &mut Controller, session: &ProjectSession) {
+    let ctx = context();
+    for label in [
+        "Song controller assignments",
+        "Allow this song’s transport buttons this session",
+    ] {
+        frame(controller, session, &ctx, Some(label));
+    }
+}
+
+#[test]
+fn f1037_play_stop_and_record_learn_a_note_or_cc_of_their_own() {
+    for in_song in [false, true] {
+        let mut session = song();
+        let mut c = controller();
+        poll(&mut c, &session, &[]);
+        if in_song {
+            frame(
+                &mut c,
+                &session,
+                &context(),
+                Some("Save MIDI Learn in song"),
+            );
+        }
+        for (button, down, action) in [
+            (Transport::Play, [0x99, 36, 100], ProfileAction::Play),
+            (Transport::Stop, [0x99, 37, 100], ProfileAction::Stop),
+            (Transport::Record, [0xb5, 20, 127], ProfileAction::Record),
+        ] {
+            let up = [down[0], down[1], 0];
+            c.learn_target(LearnTarget::Transport(button));
+            let edits = poll(&mut c, &session, &[down, up, down]);
+            assert_eq!(edits.len(), usize::from(in_song));
+            if in_song {
+                assert!(c.profile_action.is_none());
+                session.apply_manual(session.stamp(), &edits).unwrap();
+            } else {
+                // Only the press after the learned one plays.
+                assert!(matches!(c.profile_action.take(), Some((a, _)) if a == action));
+            }
+            assert_eq!(pressed(&mut c, &session, &[up]), None);
+            assert_eq!(pressed(&mut c, &session, &[down]), Some(action));
+            assert_eq!(pressed(&mut c, &session, &[down]), None);
+            assert_eq!(pressed(&mut c, &session, &[up]), None);
+        }
+        assert_eq!(c.preferences.bindings.len(), if in_song { 0 } else { 3 });
+
+        // An open take keeps Stop and Record and refuses Play.
+        for (packet, expected) in [
+            ([0x99, 36, 100], None),
+            ([0x99, 37, 100], Some(ProfileAction::Stop)),
+            ([0xb5, 20, 127], Some(ProfileAction::Record)),
+        ] {
+            c.queue_timed_for_test(&session, [(midi_host_time(), packet)], true);
+            let selected = session.track_id(0);
+            let edits = c.poll(
+                &Context::default(),
+                Some(&session),
+                selected,
+                false,
+                &mut |_, _, _, _| {},
+            );
+            assert!(edits.is_empty());
+            assert_eq!(c.profile_action.take().map(|(action, _)| action), expected);
+        }
+    }
+}
+
+#[test]
+fn f1037_a_song_file_presses_transport_only_after_consent_and_keeps_its_inversion() {
+    let mut session = song();
+    let stop = ndms_session::SongMidiTarget::Mixer(Target::Stop);
+    let mapping = |invert| Command::SetSongMidiMapping {
+        target: stop,
+        mapping: Some(LaunchMapping {
+            invert,
+            ..LaunchMapping::new(LaunchSource::Note {
+                channel: 9,
+                number: 37,
+            })
+        }),
+        name: "Stop".into(),
+    };
+    session
+        .apply_manual(session.stamp(), &[mapping(false)])
+        .unwrap();
+    let (down, up) = ([0x99, 37, 100], [0x89, 37, 0]);
+    let mut c = controller();
+    assert_eq!(pressed(&mut c, &session, &[down, up]), None);
+    allow_transport(&mut c, &session);
+    assert_eq!(
+        pressed(&mut c, &session, &[down]),
+        Some(ProfileAction::Stop)
+    );
+    session
+        .apply_manual(session.stamp(), &[mapping(true)])
+        .unwrap();
+    assert_eq!(pressed(&mut c, &session, &[up]), Some(ProfileAction::Stop));
+    assert_eq!(pressed(&mut c, &session, &[down]), None);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(pressed(&mut c, &session, &[up, down]), None);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        pressed(&mut c, &session, &[up, down]),
+        Some(ProfileAction::Stop)
+    );
+    let mut other = song();
+    other
+        .apply_manual(other.stamp(), &[mapping(false)])
+        .unwrap();
+    assert_eq!(pressed(&mut c, &other, &[up, down]), None);
+}
+
+#[test]
+fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
+    const TRIGGER: usize = ndms_io::gamepad::STICK_AXES;
+    let mut session = song();
+    let track = session.track_id(3).unwrap();
+    let mut c = controller();
+    let mut input = Input::new();
+    let hand = |buttons: &[usize], trigger| {
+        let mut axes = [0.0; ndms_io::gamepad::AXES];
+        axes[TRIGGER] = trigger;
+        [pad(1, buttons, axes)]
+    };
+    let volume = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][3]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
+    c.learn_target(LearnTarget::Fixed(track, Parameter::Gain));
+    c.preferences
+        .bind_gamepad(
+            gamepad::PadControl::Axis(TRIGGER as u8),
+            LearnTarget::Fixed(track, Parameter::Gain),
+            &session,
+            None,
+        )
+        .unwrap();
+    c.pending = None;
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    for (target, moved) in [
+        (LearnTarget::Fixed(track, Parameter::Mute), hand(&[2], 0.0)),
+        (LearnTarget::Transport(Transport::Stop), hand(&[1], 0.0)),
+    ] {
+        c.learn_target(target);
+        input.drive(&mut c, &mut session, 16, &moved);
+        assert!(c.pending.is_none() && c.profile_action.is_none());
+        input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
+    }
+    assert_eq!(session.song_midi_mappings().count(), 2);
+    assert_eq!(c.preferences.bindings.len(), 1);
+    input.drive(&mut c, &mut session, 16, &hand(&[1], 0.0));
+    assert!(matches!(
+        c.profile_action.take(),
+        Some((ProfileAction::Stop, _))
+    ));
+    input.drive(&mut c, &mut session, 16, &hand(&[], 1.0));
+    assert_eq!(volume(&session), 1.5);
+
+    // A song mapping takes the place of this computer's mapping to the same control.
+    let gain = c
+        .song
+        .learn(
+            &session,
+            LaunchSource::Cc {
+                channel: 0,
+                number: 31,
+            },
+            LearnTarget::Fixed(track, Parameter::Gain),
+        )
+        .unwrap();
+    session.apply_manual(session.stamp(), &[gain]).unwrap();
+    input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
+    assert_eq!(volume(&session), 1.5);
+
+    let dir = tempfile::tempdir().unwrap();
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("pads.nota")).unwrap();
+    let document = ndms_project::ProjectDocument::open(saved.root()).unwrap();
+    let mut reopened = ProjectSession::new(document);
+    let mut fresh = controller();
+    let mut input = Input::new();
+    let muted = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][3]["mute"] == json!(true)
+    };
+    input.drive(&mut fresh, &mut reopened, 16, &hand(&[], 0.0));
+    input.drive(&mut fresh, &mut reopened, 16, &hand(&[1, 2], 0.0));
+    assert!(muted(&reopened) && fresh.profile_action.is_none());
+    input.drive(&mut fresh, &mut reopened, 16, &hand(&[], 0.0));
+    input.drive(&mut fresh, &mut reopened, 16, &hand(&[2], 0.0));
+    assert!(!muted(&reopened));
+    allow_transport(&mut fresh, &reopened);
+    input.sample(16, &hand(&[1, 2], 0.0));
+    // A take refuses edits while Stop still acts on it.
+    input.apply(&mut fresh, &mut reopened, (false, true));
+    assert!(!muted(&reopened));
+    assert!(matches!(
+        fresh.profile_action.take(),
+        Some((ProfileAction::Stop, _))
+    ));
+}
+
+#[test]
+fn pinned_transport_ends_a_take_that_refuses_every_other_command() {
+    let mut session = song();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[pin(Target::Stop, 105), pin(Target::Play, 106)],
+        )
+        .unwrap();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Song controller assignments"));
+    frame(
+        &mut c,
+        &session,
+        &ctx,
+        Some("Allow this song’s transport buttons this session"),
+    );
+    // An open take closes editing. Only commands that act on the take remain.
+    let mut during_take = |packet: [u8; 3]| {
+        c.queue_timed_for_test(&session, [(midi_host_time(), packet)], true);
+        let edits = c.poll(
+            &ctx,
+            Some(&session),
+            session.track_id(0),
+            false,
+            &mut |_, _, _, _| {},
+        );
+        assert!(edits.is_empty());
+        c.profile_action.take().map(|(action, _)| action)
+    };
+    assert_eq!(during_take([0xb0, 106, 127]), None);
+    assert_eq!(during_take([0xb0, 105, 127]), Some(ProfileAction::Stop));
 }
 
 #[test]
@@ -401,7 +655,7 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
             17,
             targets.iter().find(|(target, _)| {
                 target
-                    .midi_parameter()
+                    .card_parameter()
                     .is_some_and(|(id, _)| id == built_in)
             }),
         ),
@@ -445,6 +699,50 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
     assert!(
         matches!(result.as_slice(),[Command::SetDeviceParameter{device,..}] if *device==expected)
     );
+}
+
+#[test]
+fn a_built_in_instrument_control_is_saved_in_the_song_by_its_nota_id() {
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Keys","instrument":{"kind":16}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let (target, name) = device::choices(&session, track).swap_remove(1);
+    assert_eq!(name, "1 Keys · hard");
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    c.learn_target(LearnTarget::Device(target));
+    let commands = poll(&mut c, &session, &[[0xb1, 16, 1]]);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let row = session.document().midi_map_rows()[0].clone();
+    assert_eq!(row["Kind"], 1);
+    assert_eq!(row["DeviceIndex"], -1);
+    assert_eq!(row["ParamIndex"], 1);
+    assert_eq!(row["ParamId"], "hard");
+
+    // The ID wins over a stale position, and an unknown ID binds nothing.
+    for (id, expected) in [("hard", Some(1)), ("no-such-control", None)] {
+        let mut song = session.document().clone();
+        song.edit_midi_map().unwrap()[0] = json!({"Kind":1, "DeviceIndex":-1, "TrackIndex":0,
+            "ParamIndex":3, "ParamId":id, "Channel":1, "Number":16,
+            "DisplayName":"Lead", "SourceKind":0});
+        let song = ProjectSession::new(song);
+        let edits = poll(&mut controller(), &song, &[[0xb1, 16, 127]]);
+        let index = edits.first().map(|edit| match edit {
+            Command::SetDeviceParameter { index, .. } => *index,
+            _ => panic!("{edit:?}"),
+        });
+        assert_eq!(index, expected, "{id}");
+    }
 }
 
 #[test]
@@ -503,6 +801,7 @@ fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_in
         present: true,
         fail_at: None,
         packets: Vec::new(),
+        copy: None,
     })));
     assert!(monitor.mcp(&set("none"), &session, Some(&uid)).is_err());
     let FeedbackOutput::Synthetic(ref output) = monitor.controller.feedback.take().unwrap().output
@@ -751,7 +1050,7 @@ fn shared_cc_in_a_saved_song_is_one_hardware_edit_then_relearn_moves_only_one_ta
     let bind = |p: &ProjectSession, track, parameter, number| {
         super::super::song::bind(
             p,
-            cc(number),
+            cc(number).launch_source().unwrap(),
             LearnTarget::Fixed(p.track_id(track).unwrap(), parameter),
         )
         .unwrap()
@@ -933,9 +1232,14 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
             )
             .unwrap();
     }
-    let move_pan =
-        super::super::song::bind(&project, cc(31), LearnTarget::Fixed(track, Parameter::Pan))
-            .unwrap();
+    let move_pan = c
+        .song
+        .learn(
+            &project,
+            cc(31).launch_source().unwrap(),
+            LearnTarget::Fixed(track, Parameter::Pan),
+        )
+        .unwrap();
     project.apply_manual(project.stamp(), &[move_pan]).unwrap();
     let old = |c: &mut Controller, p: &ProjectSession| poll(c, p, &[[0xb0, 30, 127]]);
     assert_eq!(
@@ -956,6 +1260,20 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
 }
 
 impl crate::midi_monitor::Monitor {
+    pub(crate) fn queue_controller_for_test(
+        &mut self,
+        session: &ProjectSession,
+        packets: &[[u8; 3]],
+    ) {
+        let now = midi_host_time();
+        self.controller.preferences.source = Some(Port {
+            id: 1,
+            name: "Synthetic pads".into(),
+        });
+        self.controller
+            .queue_timed_for_test(session, packets.iter().map(|&p| (now, p)), true);
+    }
+
     pub(crate) fn learn_phone_for_test(&mut self, session: &ProjectSession, target: &str) {
         let c = &mut self.controller;
         assert!(!c.input_connected());
@@ -968,6 +1286,7 @@ impl crate::midi_monitor::Monitor {
             "Gain" => LearnPicker::Mixer(Parameter::Gain),
             "Pan" => LearnPicker::Mixer(Parameter::Pan),
             "Master" => LearnPicker::Master,
+            "Stop" => LearnPicker::Transport(Transport::Stop),
             _ => panic!("unexpected test target"),
         };
         draw(c, session, &ctx, Some("Learn"));
@@ -977,7 +1296,6 @@ impl crate::midi_monitor::Monitor {
 
 #[test]
 fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch() {
-    use ndms_session::LaunchSource;
     let mut session = song();
     let track = session.track_id(0).unwrap();
     let mut monitor = crate::midi_monitor::Monitor::default();
@@ -1048,6 +1366,12 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
             .phone_controls(&session, false, true)
             .pending
             .is_none()
+    );
+    monitor.learn_phone_for_test(&session, "Stop");
+    assert!(
+        monitor
+            .phone_commands(&session, movement(), true, Some(u64::MAX), false)
+            .is_empty()
     );
 }
 

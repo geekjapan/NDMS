@@ -285,6 +285,12 @@ impl Desktop {
     }
 
     pub(super) fn finish_shutdown(&mut self) {
+        // Closing the Scripts panel drops its drafts, so the snapshot has to hold them first.
+        if !self.exit_approved
+            && let Some(workspace) = &mut self.workspace
+        {
+            let _ = self.scripts.keep_drafts(&mut workspace.session);
+        }
         self.stop_work();
         if !self.exit_approved
             && self.recovery_offer.is_none()

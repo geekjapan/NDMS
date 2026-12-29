@@ -12,7 +12,7 @@ mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 pub(crate) use clip_keys::{default_key, shown_key};
-mod connections;
+pub(crate) mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
@@ -923,9 +923,13 @@ impl Language {
             "Rust port of Nota." => "Nota の Rust 移植版です。",
             "Founder and main author" => "創設者・主な作者",
             "Contributors, in alphabetical order" => "貢献者（アルファベット順）",
-            "Cargo dependency notices in the NDMS source tree" => {
-                "NDMS ソースツリー内の Cargo 依存関係の告知"
+            "Libraries, fonts and documents distributed with NDMS. Select one to read its copyright and license." => {
+                "NDMS に含まれるライブラリ、フォント、資料の一覧です。選ぶと著作権表示と許諾文を読めます。"
             }
+            "Filter by name or license" => "名前または許諾で絞り込む",
+            "No libraries match." => "一致するライブラリはありません。",
+            "Back to the library list" => "ライブラリの一覧に戻る",
+            "Source repository" => "ソースのリポジトリ",
             "Unreleased" => "未リリース",
             "New" => "新着",
             "Original Nota © 2026 Nota DAW Team and contributors." => {
@@ -974,6 +978,16 @@ impl Language {
             "Narrow grid" => "グリッドを細かく",
             "Widen grid" => "グリッドを粗く",
             "Triplets" => "三連符",
+            "Dotted" => "付点",
+            "Snap" => "スナップ",
+            "Snap is off" => "スナップは無効です",
+            "Snap resolution is finer than the visible grid" => {
+                "スナップの間隔は、表示中のグリッドより細かくなっています"
+            }
+            "Grid resolution and snap" => "グリッドの間隔とスナップ",
+            "Enable Warp to snap samples." => {
+                "サンプルをスナップするには、ワープを有効にしてください。"
+            }
             "Snap to grid" => "グリッドにスナップ",
             "Adaptive grid" => "自動グリッド",
             "Toggle sections" => "セクション表示切替",
@@ -1222,6 +1236,31 @@ impl Language {
             }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
+            "No track" => "トラックなし",
+            "No device" => "デバイスなし",
+            "Show device" => "デバイスを表示",
+            "Device" => "デバイス",
+            "Volume" => "音量",
+            "Edit controller pages…" => "コントローラーのページを編集…",
+            "Controller pages" => "コントローラーのページ",
+            "Pages apply to every device of this type, in every project." => {
+                "ページはこの種類のすべてのデバイスに、すべてのプロジェクトで適用されます。"
+            }
+            "The pages in this project could not be read, so they cannot be changed." => {
+                "このプロジェクトのページを読み込めないため、変更できません。"
+            }
+            "Page" => "ページ",
+            "Page name" => "ページ名",
+            "Add page" => "ページを追加",
+            "Remove page" => "ページを削除",
+            "Move page up" => "ページを上へ",
+            "Move page down" => "ページを下へ",
+            "Reset pages" => "ページを初期状態に戻す",
+            "Knob" => "つまみ",
+            "Empty" => "なし",
+            "Click to change what the controller knobs move." => {
+                "クリックしてコントローラーのつまみの対象を変更します。"
+            }
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
             "No editable notes outside the active scale." => {
                 "有効なスケールの外に編集可能なノートがありません。"
@@ -1230,6 +1269,9 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            crate::FINISH_RECORDING => {
+                "録音を終了してから、プロジェクトや再生位置を変更してください。"
+            }
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
             }
@@ -1694,6 +1736,23 @@ impl Language {
             "Audio analysis…" => "音声解析…",
             "Downloads…" => "ダウンロード…",
             "Downloads" => "ダウンロード",
+            "Open Downloads…" => "ダウンロードを開く…",
+            "Plug-ins, sample packs, themes and skills" => {
+                "プラグイン、サンプルパック、テーマ、スキル資料"
+            }
+            "Plug-ins you can install: {count}" => "導入できるプラグイン: {count} 件",
+            "Load the plug-in catalog in Downloads to count the plug-ins you can install." => {
+                "ダウンロードでプラグインのカタログを読み込むと、導入できる件数を表示します。"
+            }
+            "Apply or cancel these settings to use Downloads." => {
+                "ダウンロードを使うには、この設定を適用するかキャンセルしてください。"
+            }
+            "Installing accepts the disk image's license agreement and opens the image." => {
+                "導入すると、ディスクイメージの使用許諾に同意して展開します。"
+            }
+            "Items outside the plug-in that were not installed ({count}): {names}" => {
+                "導入しなかったプラグイン以外の項目（{count} 件）: {names}"
+            }
             "Catalog" => "カタログ",
             "Installed" => "インストール済み",
             "Built-in skills" => "同梱スキル資料",
@@ -1884,7 +1943,6 @@ impl Language {
             "Project version history" => "プロジェクトの版履歴",
             "Options" => "オプション",
             "Choose…" => "選択…",
-            "Snap" => "スナップ",
             "Playhead beat" => "再生位置の拍",
             "Hide mixer" => "ミキサーを隠す",
             "Slot settings" => "スロットの設定",
@@ -3031,9 +3089,6 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                        | GridTriplets
-                        | GridSnap
-                        | GridAdaptive
                 ) && matches!(event, Event::Key { repeat: true, .. }))
             {
                 found.get_or_insert(*key);
@@ -3041,6 +3096,43 @@ impl Preferences {
             !matches
         });
         found
+    }
+
+    /// Grid keys as Nota runs them while they are held. The main window repeats the key its menu
+    /// carries and runs any other key once per press. A floating window repeats every key.
+    pub(crate) fn consume_grid(
+        &self,
+        input: &mut InputState,
+        command: Shortcut,
+        floating: bool,
+    ) -> bool {
+        let bindings = self.bindings(command);
+        let menu_key = bindings
+            .into_iter()
+            .flatten()
+            .next()
+            .filter(|binding| fits_menu(*binding));
+        let mut runs = false;
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let Some(binding) = bindings.into_iter().flatten().find(|binding| {
+                *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+            }) else {
+                return true;
+            };
+            runs |= !repeat || floating || menu_key == Some(binding);
+            false
+        });
+        runs
     }
 
     pub(crate) fn consume_browser(&self, input: &mut InputState, command: Shortcut) -> bool {
@@ -3062,6 +3154,19 @@ impl Preferences {
         }
         None
     }
+}
+
+/// A chord or a bare F1–F12, the keys a menu item can show.
+fn fits_menu(binding: KeyboardShortcut) -> bool {
+    use Key::{F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12};
+    let modifiers = binding.modifiers;
+    modifiers.command
+        || modifiers.ctrl
+        || modifiers.alt
+        || matches!(
+            binding.logical_key,
+            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12
+        )
 }
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -3192,6 +3297,7 @@ pub(crate) enum ConnectionPage {
     Gamepads,
     Remote,
     Mcp,
+    Downloads,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3230,6 +3336,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
         ],
     ),
     ("Plug-ins", &[Page::Plugins]),
+    ("Downloads", &[Page::Connection(ConnectionPage::Downloads)]),
     (
         "General",
         &[
@@ -3288,6 +3395,11 @@ impl Page {
             Self::Connection(ConnectionPage::Mcp) => {
                 ("AI control (MCP)", "Let an AI assistant work in NDMS", '⚡')
             }
+            Self::Connection(ConnectionPage::Downloads) => (
+                "Downloads",
+                "Plug-ins, sample packs, themes and skills",
+                '⬇',
+            ),
         }
     }
 
@@ -3541,6 +3653,7 @@ fn settings_page_button(
     label: &str,
     description: &str,
     icon: char,
+    badge: Option<&str>,
 ) -> egui::Response {
     use egui::AtomExt as _;
 
@@ -3554,7 +3667,11 @@ fn settings_page_button(
         ),
     )
     .wrap()
-    .min_size(egui::vec2(ui.available_width(), 24.0))
+    .min_size(egui::vec2(ui.available_width(), 24.0));
+    let button = match badge {
+        Some(badge) => button.right_text(egui::RichText::new(badge).small().weak()),
+        None => button,
+    }
     .atom_ui(ui);
     let response = &button.response;
     if let Some((_, rect)) = button.custom_rects().next() {
@@ -3606,6 +3723,8 @@ pub struct Settings {
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
+    /// Catalog plug-ins that this computer can install. The Downloads page shows it as a badge.
+    pub(crate) downloads_available: usize,
     midi_refreshed: Option<std::time::Instant>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
@@ -4081,6 +4200,24 @@ impl Settings {
         self.draft.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn change_draft_for_test(&mut self) {
+        let draft = self.draft.as_mut().unwrap();
+        draft.show_menu_bar = !draft.show_menu_bar;
+    }
+
+    /// Closes the window unless it holds changes that were not applied.
+    pub(crate) fn close_unchanged(&mut self, ctx: &Context) {
+        let saved = |preferences: &Preferences| serde_json::to_value(preferences).ok();
+        if self.draft.as_ref().is_some_and(|draft| {
+            saved(draft).is_some_and(|draft| Some(draft) == saved(&self.current))
+        }) {
+            self.draft = None;
+            self.appearance_editor.take_catalog();
+            self.render_appearance(ctx);
+        }
+    }
+
     pub(crate) fn showing_audio_tests(&self) -> bool {
         self.is_open()
             && matches!(
@@ -4314,9 +4451,27 @@ impl Settings {
                                     let selected = self.page == page;
                                     let label = tr(label);
                                     let description = tr(description);
+                                    let available = self.downloads_available;
+                                    let badge = (page == Page::Connection(ConnectionPage::Downloads)
+                                        && available > 0)
+                                        .then(|| available.to_string());
+                                    let counted = badge.as_ref().map(|count| {
+                                        let text = tr("Plug-ins you can install: {count}");
+                                        format!("{description}\n{}", text.replace("{count}", count))
+                                    });
+                                    let description = counted.as_deref().unwrap_or(description);
                                     let response = ui.add_enabled_ui(
                                         !self.shortcut_editor.editing(),
-                                        |ui| settings_page_button(ui, selected, label, description, icon),
+                                        |ui| {
+                                            settings_page_button(
+                                                ui,
+                                                selected,
+                                                label,
+                                                description,
+                                                icon,
+                                                badge.as_deref(),
+                                            )
+                                        },
                                     ).inner;
                                     if response.clicked() {
                                         self.page = page;
@@ -4642,8 +4797,11 @@ mod tests {
                     Some((pos.y0, node.label()?))
                 } else {
                     let value = node.value()?;
-                    matches!(value, "Devices" | "Remote control" | "Plug-ins" | "General")
-                        .then_some((pos.y0, value))
+                    matches!(
+                        value,
+                        "Devices" | "Remote control" | "Plug-ins" | "Downloads" | "General"
+                    )
+                    .then_some((pos.y0, value))
                 }
             })
             .collect::<Vec<_>>();
@@ -4665,6 +4823,9 @@ mod tests {
                 "AI control (MCP)",
                 "Plug-ins",
                 "Plug-ins",
+                // Nota.App/PreferencesWindow.cs:91-94 puts Downloads between these groups.
+                "Downloads",
+                "Downloads",
                 "General",
                 "Appearance",
                 "Layout",
@@ -5329,6 +5490,7 @@ mod tests {
                 meter: &meter,
                 settings,
                 zoom: 32.0,
+                bar: 4.0,
             }
             .snap(beat)
         };
