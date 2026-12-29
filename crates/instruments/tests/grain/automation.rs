@@ -130,3 +130,28 @@ fn seek_clears_the_cloud_and_reset_repeats_the_edited_patch() {
     });
     assert!(frames == expected);
 }
+
+#[test]
+fn cutoff_and_resonance_follow_the_native_five_millisecond_sweep() {
+    let mut params = parameter_values(10, None).unwrap();
+    params[22] = 0.;
+    let mut device = prepare(&sample(), &params);
+    device.process(&mut [[0.; 2]; 1024], &[note_on(58)]);
+    device.set_automated_parameter(13, 0.15);
+    device.set_automated_parameter(14, 0.9);
+    let mut frames = [[0.; 2]; 512];
+    for block in frames.chunks_mut(37) {
+        device.process(block, &[]);
+    }
+    // GrainSynth.cpp at ea4778c2, 32 kHz stereo saws at root 55, rendered at 48 kHz.
+    for (index, expected) in [
+        (0, [-0.03365458, 0.06927957]),
+        (47, [0.09849661, -0.03638263]),
+        (239, [0.07725062, 0.02755832]),
+        (511, [-0.00196158, 0.07311167]),
+    ] {
+        for (sample, value) in frames[index].iter().zip(expected) {
+            assert!((sample - value).abs() < 3e-6, "frame {index}");
+        }
+    }
+}
