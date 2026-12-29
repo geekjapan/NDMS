@@ -16,6 +16,7 @@ use stft::{Algorithm, Controls, Stft};
 
 const ALGORITHM: usize = 4;
 const RESOLUTION: usize = 5;
+const MAX_WINDOW: usize = 16_384;
 
 const DEFAULTS: [f32; 39] = [
     0.5,
@@ -137,6 +138,7 @@ pub(super) fn prepare(
         transport_rate: spec.sample_rate,
         bank,
         algorithm,
+        inputs: stft::Inputs::new(rate),
         alignment: vec![Aligned::default(); latency],
         sample: 0,
         detect: std::array::from_fn(|_| Onset::new(rate)),
@@ -455,6 +457,7 @@ struct Fusion {
     transport_rate: f64,
     bank: Morph,
     algorithm: Algorithm,
+    inputs: stft::Inputs,
     alignment: Vec<Aligned>,
     sample: u64,
     detect: [Onset; 2],
@@ -503,6 +506,7 @@ impl Fusion {
     }
 
     fn reset_dsp(&mut self) {
+        self.inputs.reset(self.sample);
         match &mut self.bank {
             Morph::Shape(bank) => bank.reset(),
             Morph::Stft(stft) => stft.reset(self.sample),
@@ -659,6 +663,7 @@ impl Processor for Fusion {
             controls.morph = m * present;
             controls.direction = direction;
             controls.beat_pos = context.beat + index as f64 / samples_per_beat;
+            self.inputs.push(self.sample, split);
             let output = match &mut self.bank {
                 Morph::Shape(bank) => bank.process(
                     split[0],
@@ -674,7 +679,7 @@ impl Processor for Fusion {
                 ),
                 Morph::Stft(stft) => {
                     let [[ul, ur], [vl, vr]] =
-                        stft.process(split[0], split[1], &controls, self.contour.as_deref());
+                        stft.process(&self.inputs, &controls, self.contour.as_deref());
                     [[ul, vl], [ur, vr]]
                 }
             };

@@ -551,14 +551,14 @@ impl Path {
 
     fn transform(&mut self, input: &[Frame], bins: &mut Spectrum) {
         let size = self.window.len();
-        let start = self.sample.wrapping_sub(size as u64) as usize;
+        let start = (self.sample as usize % input.len() + input.len() - size) % input.len();
         for (channel, bins) in bins.iter_mut().enumerate() {
-            for (i, (time, &window)) in self.time_scratch[..size]
+            for ((time, &window), frame) in self.time_scratch[..size]
                 .iter_mut()
                 .zip(&self.window)
-                .enumerate()
+                .zip(input[start..].iter().chain(input))
             {
-                *time = input[start.wrapping_add(i) & (size - 1)][channel] * window;
+                *time = frame[channel] * window;
             }
             self.fft.forward(&self.time_scratch[..size], bins);
         }
@@ -596,11 +596,53 @@ impl Path {
     }
 }
 
+/// Continuous input for both window sizes and the rolling Mosaic grain history.
+pub(super) struct Inputs {
+    rings: [Vec<Frame>; 2],
+    sample: u64,
+}
+
+impl Inputs {
+    pub(super) fn new(rate: f64) -> Self {
+        let capacity = time::mosaic_history(rate) + (rate * 0.25).round() as usize + 1024;
+        Self {
+            rings: std::array::from_fn(|_| vec![[0.0; 2]; capacity]),
+            sample: 0,
+        }
+    }
+
+    pub(super) fn reset(&mut self, sample: u64) {
+        // Mosaic invalidates older grains by generation. Only STFT can read
+        // before this point, and never further back than its largest window.
+        let end = sample as usize % self.rings[0].len();
+        for ring in &mut self.rings {
+            let (head, tail) = ring.split_at_mut(end);
+            head.iter_mut()
+                .rev()
+                .chain(tail.iter_mut().rev())
+                .take(super::MAX_WINDOW)
+                .for_each(|frame| *frame = [0.0; 2]);
+        }
+    }
+
+    pub(super) fn push(&mut self, sample: u64, [a, b]: [Frame; 2]) {
+        self.sample = sample;
+        let slot = sample as usize % self.rings[0].len();
+        self.rings[0][slot] = a;
+        self.rings[1][slot] = b;
+    }
+
+    pub(super) fn read(&self, delay: usize) -> [Frame; 2] {
+        let len = self.rings[0].len();
+        let slot = (self.sample as usize + len - delay) % len;
+        self.rings.each_ref().map(|ring| ring[slot])
+    }
+}
+
 pub(super) struct Stft {
     path: Path,
     analysed: [Analysis; 2],
     pending_clear: Option<Controls>,
-    inputs: [Vec<Frame>; 2],
     output: [Vec<Frame>; 2],
     braid: Option<(time::Braid, Vec<Frame>)>,
     mosaic: Option<(time::Mosaic, ShapeBank)>,
@@ -613,7 +655,6 @@ impl Stft {
             path: Path::new(rate, size),
             analysed: std::array::from_fn(|_| Analysis::new(size / 2)),
             pending_clear: None,
-            inputs: std::array::from_fn(|_| vec![[0.0; 2]; size]),
             output: std::array::from_fn(|_| vec![[0.0; 2]; 2 * size]),
             braid: (algorithm == Algorithm::Braid)
                 .then(|| (time::Braid::new(rate), vec![[0.0; 2]; size])),
@@ -639,7 +680,7 @@ impl Stft {
         for frame in &mut self.analysed {
             frame.reset();
         }
-        for ring in self.inputs.iter_mut().chain(&mut self.output) {
+        for ring in &mut self.output {
             ring.fill([0.0; 2]);
         }
         if let Some((braid, ring)) = &mut self.braid {
@@ -665,23 +706,17 @@ impl Stft {
 
     pub(super) fn process(
         &mut self,
-        a: Frame,
-        b: Frame,
+        inputs: &Inputs,
         ctl: &Controls,
         contour: Option<&Contour>,
     ) -> [Frame; 2] {
         self.finish_clear_hop();
         let sample = self.path.sample as usize;
-        let input_slot = sample & (self.inputs[0].len() - 1);
         let output_slot = sample & (self.output[0].len() - 1);
-        let [delayed_a, delayed_b] = self.inputs.each_ref().map(|ring| ring[input_slot]);
-        self.inputs[0][input_slot] = a;
-        self.inputs[1][input_slot] = b;
         if let Some((braid, ring)) = &mut self.braid {
+            let [a, b] = inputs.read(0);
+            let input_slot = sample & (ring.len() - 1);
             ring[input_slot] = braid.process(a, b, ctl.detail);
-        }
-        if let Some((mosaic, _)) = &mut self.mosaic {
-            mosaic.push(a, b);
         }
         let ready = self
             .output
@@ -705,7 +740,7 @@ impl Stft {
                     .stage_clear_noise(1..self.path.clear_noise_missing, self.path.sample);
                 self.path.clear_noise_missing = 0;
             }
-            for (frame, input) in self.analysed.iter_mut().zip(&self.inputs) {
+            for (frame, input) in self.analysed.iter_mut().zip(&inputs.rings) {
                 self.path.record_hop(frame, input, ctl);
             }
             if let Some((_, ring)) = &self.braid {
@@ -720,7 +755,7 @@ impl Stft {
                     resonate.observe(contour);
                 }
             } else if let Some((mosaic, _)) = &mut self.mosaic {
-                mosaic.record_hop(a, b);
+                mosaic.record_hop(inputs.sample, a, b);
                 if let Some(contour) = contour {
                     mosaic.observe(contour);
                 }
@@ -745,10 +780,11 @@ impl Stft {
             }
         }
         if let Some(resonate) = &mut self.resonate {
+            let [delayed_a, delayed_b] = inputs.read(self.path.window.len());
             resonate.process(delayed_a, delayed_b, ctl)
         } else if let Some((mosaic, shape)) = &mut self.mosaic {
             let [a, b] = &self.analysed;
-            let shaped = mosaic.process(ctl, a, b, delayed_a, delayed_b);
+            let shaped = mosaic.process(ctl, a, b, inputs);
             shape.mosaic_formants(shaped, ctl.formant_on, ctl.formant_semitones)
         } else {
             ready
@@ -783,13 +819,16 @@ mod tests {
     fn clear_noise_uses_the_hop_sample_after_unaligned_reset() {
         let controls = clear_test_controls();
         let mut stft = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let mut inputs = Inputs::new(48_000.0);
         let hop = stft.path.hop as u64;
         for reset in [0, hop * 3 - 1, hop * 5 + 13] {
             stft.reset(reset);
+            inputs.reset(reset);
             let first_hop = (reset / hop + 1) * hop;
             for hop_sample in [first_hop, first_hop + hop] {
                 while stft.path.sample < hop_sample {
-                    stft.process([0.25, -0.125], [-0.5, 0.0625], &controls, None);
+                    inputs.push(stft.path.sample, [[0.25, -0.125], [-0.5, 0.0625]]);
+                    stft.process(&inputs, &controls, None);
                 }
                 for (direction, spectrum) in stft.path.phase_memory.iter().enumerate() {
                     for (ch, channel) in spectrum.iter().enumerate() {
@@ -811,11 +850,13 @@ mod tests {
         let mut controls = clear_test_controls();
         let mut deferred = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
         let mut eager = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let mut inputs = Inputs::new(48_000.0);
         let hop = deferred.path.hop as u64;
         let mut peak = 0.0_f32;
         for reset in [0, hop * 3 - 1, hop * 5 + 13] {
             deferred.reset(reset);
             eager.reset(reset);
+            inputs.reset(reset);
             let end = ((reset / hop) + 7) * hop;
             for sample in reset..end {
                 if sample.is_multiple_of(hop) {
@@ -831,8 +872,9 @@ mod tests {
                     ((sample * 5 % 27) as f32 - 13.0) / 32.0,
                     ((sample * 17 % 33) as f32 - 16.0) / 32.0,
                 ];
-                let actual = deferred.process(a, b, &controls, None);
-                let expected = eager.process(a, b, &controls, None);
+                inputs.push(sample, [a, b]);
+                let actual = deferred.process(&inputs, &controls, None);
+                let expected = eager.process(&inputs, &controls, None);
                 eager.finish_clear_hop();
                 assert_eq!(
                     actual.map(|pair| pair.map(f32::to_bits)),
