@@ -72,6 +72,12 @@ impl McpDraft {
     }
 }
 
+#[derive(PartialEq)]
+enum CopyOrigin {
+    Library,
+    Import,
+}
+
 pub(super) struct Draft {
     asset: ScriptAsset,
     mcp_review: Option<McpReview>,
@@ -80,7 +86,7 @@ pub(super) struct Draft {
     confirming_removal: bool,
     error_line: Option<usize>,
     library_twin: Option<(library::Entry, ImportedTool)>,
-    copied_from_library: bool,
+    copy_origin: Option<CopyOrigin>,
     updating_project_from_library: bool,
 }
 
@@ -127,7 +133,7 @@ impl Draft {
             confirming_removal: false,
             error_line: None,
             library_twin: None,
-            copied_from_library: false,
+            copy_origin: None,
             updating_project_from_library: false,
         }
     }
@@ -163,7 +169,7 @@ impl Draft {
             confirming_removal: false,
             error_line: None,
             library_twin: None,
-            copied_from_library: false,
+            copy_origin: None,
             updating_project_from_library: false,
         })
     }
@@ -175,6 +181,7 @@ impl Draft {
     ) -> Self {
         let items = entries(session.document());
         let mut draft = Self::new();
+        draft.copy_origin = Some(CopyOrigin::Import);
         let asset = &mut draft.asset;
         asset.kind = match tool.kind() {
             BundleScriptKind::JavaScript => ScriptAssetKind::Script,
@@ -215,6 +222,10 @@ impl Draft {
         draft
     }
 
+    fn is_new_source(&self) -> bool {
+        self.original.is_none() && self.copy_origin.is_none() && self.mcp_review.is_none()
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -225,6 +236,7 @@ impl Draft {
     ) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
+        let new_source = self.is_new_source();
         if let Some(review) = &mut self.mcp_review {
             ui.label(format!(
                 "{} draft · {}",
@@ -341,6 +353,13 @@ impl Draft {
             {
                 intent = Some(Intent::SaveDraft);
             }
+            if new_source && library_available && session.document().root().is_absolute() && asset.enabled
+                && ui.add(theme::quiet_button("Save and remember on this PC"))
+                    .on_hover_text("Save your new script to the project. Approve these bytes and store a local copy for review. No MCP sharing.")
+                    .clicked()
+            {
+                intent = Some(Intent::SaveAndRemember(Box::new(asset.clone())));
+            }
             if ui.add(theme::quiet_button("Cancel")).clicked() {
                 intent = Some(Intent::DiscardDraft);
             }
@@ -371,7 +390,9 @@ impl Draft {
     fn show_sharing(&self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
         ui.horizontal_wrapped(|ui| {
             if library_available {
-                let (label, action) = if self.library_twin.is_some() || self.copied_from_library {
+                let (label, action) = if self.library_twin.is_some()
+                    || self.copy_origin == Some(CopyOrigin::Library)
+                {
                     ("Save copy to library", Intent::SaveLibraryCopy)
                 } else {
                     ("Save to library", Intent::SaveLibrary)
@@ -928,6 +949,36 @@ impl ScriptPanel {
         self.draft = Some(draft);
     }
 
+    pub(super) fn save_new_source(
+        &mut self,
+        session: &mut ProjectSession,
+        expected: &ScriptAsset,
+    ) -> Result<(), String> {
+        if !self.library.available()
+            || !session.document().root().is_absolute()
+            || !expected.enabled
+            || !self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.is_new_source() && draft.asset == *expected)
+        {
+            return Err("Review the saved source before approving it.".into());
+        }
+        self.author(Intent::SaveDraft, session)?;
+        let index = entries(session.document())
+            .iter()
+            .position(|item| item["id"] == expected.id)
+            .ok_or("Saved script is no longer in this project.")?;
+        let review = super::Review::load(session, index, &self.script_calls)?;
+        if review.bundle.source() != expected.source {
+            return Err("Saved bytes changed. Review the source again.".into());
+        }
+        self.close_review();
+        self.review = Some(review);
+        self.authoring_notice = Some("New script saved. Checking approval…");
+        Ok(())
+    }
+
     pub(super) fn author(
         &mut self,
         intent: Intent,
@@ -960,7 +1011,10 @@ impl ScriptPanel {
                 let tool = ImportedTool::open(&path).map_err(|error| error.to_string())?;
                 if self.library.available() {
                     self.library.refresh()?;
-                    let draft = Draft::imported(session, &tool, Some(&self.library));
+                    let mut draft = Draft::imported(session, &tool, Some(&self.library));
+                    if self.remembered.reserved_library_id(&draft.asset.id) {
+                        draft.asset.id = new_script_id();
+                    }
                     self.library.write(&draft.asset, None)?;
                     self.library.refresh()?;
                     self.authoring_notice =
@@ -979,7 +1033,13 @@ impl ScriptPanel {
                 }
                 let tool = self.library.recheck(&entry)?;
                 let mut draft = Draft::imported(session, &tool, None);
-                draft.copied_from_library = true;
+                draft.copy_origin = Some(CopyOrigin::Library);
+                if self
+                    .remembered
+                    .reserved_project_id(session, &draft.asset.id)
+                {
+                    draft.asset.id = new_script_id();
+                }
                 if draft.asset.id.eq_ignore_ascii_case(tool.id()) {
                     draft.library_twin = Some((entry, tool));
                 }
@@ -1063,6 +1123,7 @@ impl ScriptPanel {
                     && original.verify_session(session).is_err()
                 {
                     Self::withdraw_kept(&mut self.kept, &mut self.script_calls, original);
+                    self.project_trust.revoke(original);
                 }
                 if let Some(review) = &mut self.review
                     && review.verify(session).is_err()

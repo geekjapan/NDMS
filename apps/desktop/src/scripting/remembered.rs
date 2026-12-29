@@ -112,6 +112,15 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn reserved_library_id(&self, id: &str) -> bool {
+        self.records.contains_key(&format!("library/{id}"))
+    }
+
+    pub(super) fn reserved_project_id(&self, session: &ProjectSession, id: &str) -> bool {
+        project_key(session, &id.replace('-', ""))
+            .is_some_and(|key| self.records.contains_key(&key))
+    }
+
     pub(super) fn available(&self, session: &ProjectSession, bundle: &BundleScript) -> bool {
         self.directory.is_some() && key(session, bundle).is_some()
     }

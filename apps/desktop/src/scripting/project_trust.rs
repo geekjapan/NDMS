@@ -352,10 +352,10 @@ impl ScriptPanel {
         else {
             return;
         };
-        let result = staged.and_then(|staged| {
-            bundle.verify_session(session)?;
-            grant.host.finish_inspection(staged, cancel)
-        });
+        let result = bundle
+            .verify_session(session)
+            .and(staged)
+            .and_then(|staged| grant.host.finish_inspection(staged, cancel));
         match result {
             Ok(inspection) => {
                 let inspection = Arc::new(inspection);
@@ -365,6 +365,15 @@ impl ScriptPanel {
                     review.inspection = Some(inspection.clone());
                 }
                 grant.inspection = Inspection::Ready(inspection);
+            }
+            // Plain scripts can call nota at top level. Inspection exposes no project API.
+            Err(ScriptError::Rejected(_))
+                if !cancel.is_cancelled()
+                    && bundle.kind() == BundleScriptKind::JavaScript
+                    && grant.host.is_approved(bundle.fingerprint()) =>
+            {
+                self.authoring_notice =
+                    Some("No callable declaration found. Review the script to run it manually.");
             }
             Err(error) => {
                 self.project_trust.revoke(bundle);

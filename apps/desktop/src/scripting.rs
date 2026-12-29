@@ -177,6 +177,7 @@ enum Intent {
     DiscardMcpDraft,
     DiscardDraft,
     SaveDraft,
+    SaveAndRemember(Box<ndms_session::ScriptAsset>),
     RemoveDraft,
     Review(usize),
     ReviewLibrary(library::Entry),
@@ -1539,6 +1540,16 @@ impl ScriptPanel {
         }
     }
 
+    fn close_review(&mut self) {
+        if let Some(review) = &mut self.review
+            && self.project_trust.approval(&review.bundle).is_some()
+        {
+            review.approval = None;
+        }
+        self.revoke_review();
+        self.review = None;
+    }
+
     fn revoke_approval(&mut self) {
         if let Some(review) = &self.review {
             self.project_trust.revoke(&review.bundle);
@@ -2648,13 +2659,7 @@ impl ScriptPanel {
                         "Stop the current run or event watch before reviewing a script.".into(),
                     );
                 }
-                if let Some(review) = &mut self.review
-                    && self.project_trust.approval(&review.bundle).is_some()
-                {
-                    review.approval = None;
-                }
-                self.revoke_review();
-                self.review = None;
+                self.close_review();
                 let mut review = match intent {
                     Intent::Review(index) => {
                         self.project_trust.recheck(session, index);
@@ -2820,15 +2825,18 @@ impl ScriptPanel {
                 }
                 self.review.as_mut().expect("verified review").publication = Some(publication);
             }
-            Intent::Approve | Intent::ApproveAndRemember => {
+            Intent::Approve | Intent::ApproveAndRemember | Intent::SaveAndRemember(_) => {
+                let remember = !matches!(intent, Intent::Approve);
+                if let Intent::SaveAndRemember(asset) = intent {
+                    self.save_new_source(session, &asset)?;
+                }
                 self.begin_approval(session, ctx, || {
                     let host =
                         ScriptHost::new(&installed_worker()?).map_err(|error| error.to_string())?;
                     host.verify_sandbox().map_err(|error| error.to_string())?;
                     Ok(host)
                 })?;
-                self.pending_approval.as_mut().unwrap().remember =
-                    matches!(intent, Intent::ApproveAndRemember);
+                self.pending_approval.as_mut().unwrap().remember = remember;
             }
             Intent::RunKeptPalette {
                 tool,
@@ -3135,6 +3143,7 @@ impl ScriptPanel {
                             std::slice::from_ref(&bundle),
                         )?;
                         self.project_trust.grant(bundle, host.clone(), true);
+                        self.authoring_notice = Some("Approval saved on this PC.");
                     } else {
                         host.approve(review.bundle.fingerprint());
                     }

@@ -275,3 +275,73 @@ fn f2352_source_changed_during_reinspection_keeps_the_project_unchanged() {
     assert!(view.send(&mut session, Intent::Run).is_err());
     assert!(!session.can_undo());
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2352_plain_script_can_read_the_project_only_when_run_by_the_user() {
+    let (root, _, mut session) = fixture(b"log(nota.get_transport().bpm);");
+    let state = root.path().canonicalize().unwrap().join("state");
+    let mut view = View::new(&state);
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    assert!(view.panel.feedback.is_none());
+    assert!(view.panel.palette_tools(&session).is_empty());
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, "Run script");
+    view.settle(&mut session);
+    let log = &view
+        .panel
+        .feedback
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outcome
+        .log;
+    assert_eq!(log, &["120"]);
+    assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2352_reimported_library_bytes_never_inherit_a_missing_items_approval() {
+    let (root, _, mut session) = fixture(PROJECT.as_bytes());
+    let state = root.path().canonicalize().unwrap().join("state");
+    let input = root.path().join("synthetic.notatool");
+    let id = "11111111-0000-4000-8000-000000000003";
+    fs::write(
+        &input,
+        json!({
+            "format":"nota.tool","formatVersion":1,"id":id,"kind":"script","name":"Import",
+            "version":1,"source":TOOL
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    view.send(&mut session, Intent::Import(input.clone()))
+        .unwrap();
+    view.click(&mut session, "Review library tool");
+    assert!(view.send(&mut session, Intent::Run).is_err());
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    fs::rename(
+        state.join("scripting/library"),
+        state.join("previous-library"),
+    )
+    .unwrap();
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    view.send(&mut session, Intent::Import(input)).unwrap();
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    assert!(view.panel.palette_tools(&session).is_empty());
+    view.click(&mut session, "Open script library");
+    view.click(&mut session, "Review library tool");
+    assert!(view.send(&mut session, Intent::Run).is_err());
+    assert!(!session.can_undo());
+}
