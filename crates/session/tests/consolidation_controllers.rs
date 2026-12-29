@@ -403,3 +403,70 @@ fn prepared_consolidation_round_trips_tempo_curves_and_playback() {
         }
     }
 }
+
+#[test]
+fn recorded_poly_pressure_and_program_changes_follow_their_clip_and_channel() {
+    let mut first = performance();
+    first["events"] = json!([
+        {"beat":0.25,"channel":2,"program":5},
+        {"beat":1,"channel":2,"program":6},
+        {"beat":1.75,"channel":2,"pitch":60,"pressure":39,"extension":"kept"},
+        {"beat":3,"channel":2,"pitch":60,"pressure":0},
+        {"beat":3.5,"channel":2,"program":7}
+    ]);
+    let mut session = fixture(json!([first, {
+        "startBeat":3.25,"lengthBeats":0.5,"notes":[],
+        "events":[{"beat":0.25,"channel":3,"program":4}]
+    }]));
+    consolidate(&mut session, 3., 5.);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_eq!(
+        left["events"],
+        json!([{"beat":0.25,"channel":2,"program":5}])
+    );
+    assert_eq!(
+        right["events"],
+        json!([
+            {"beat":0.,"channel":2,"pitch":60,"pressure":0},
+            {"beat":0.5,"channel":2,"program":7}
+        ])
+    );
+    assert_eq!(
+        merged["events"],
+        json!([
+            {"beat":0.,"channel":2,"program":6},
+            {"beat":0.5,"channel":3,"program":4},
+            {"beat":0.75,"channel":2,"pitch":60,"pressure":39,"extension":"kept"}
+        ])
+    );
+    assert_lane(merged, 64, &[0., 2.], &[0.625, 0.], &[]);
+}
+
+#[test]
+fn a_loop_expands_discrete_events_with_notes_and_keeps_the_unedited_pattern() {
+    let mut source = with_envelopes();
+    source["loop"] = json!({"begin":1,"end":2,"offset":-0.75});
+    source["events"] = json!([
+        {"beat":1.5,"channel":3,"program":8},
+        {"beat":1.625,"channel":3,"pitch":60,"pressure":97}
+    ]);
+    let mut session = fixture(json!([source]));
+    consolidate(&mut session, 2.25, 5.5);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    for piece in [left, right] {
+        assert_eq!(piece["events"], source["events"]);
+    }
+    let events = merged["events"].as_array().unwrap();
+    assert_eq!(events.len(), 8);
+    for (i, pair) in events.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0], json!({"beat":i as f64,"channel":3,"program":8}));
+        assert_eq!(
+            pair[1],
+            json!({"beat":i as f64 + 0.125,"channel":3,"pitch":60,"pressure":97})
+        );
+    }
+}
