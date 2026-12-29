@@ -206,3 +206,145 @@ fn replacing_hosted_or_custom_instruments_preserves_original_data_on_undo() {
         assert!(!session(&app).can_undo());
     }
 }
+
+fn select_card(app: &mut Desktop, ctx: &Context, label: &str) {
+    app.show_devices_detail();
+    frame(app, ctx, vec![]);
+    click(app, ctx, label);
+    open(app, ctx);
+}
+
+#[test]
+fn alt_enter_replaces_hosted_and_custom_cards_and_undo_restores_saved_bytes() {
+    let bytes = [0x77, 0x00, 0xff, 0x1f];
+    for (field, old, label, query) in [
+        (
+            "devices",
+            json!({"builtinKind":-1,"pluginId":PluginId::Vst2(92),"pluginName":"Fixture FX","bypassed":true}),
+            "Fixture FX",
+            "+compressor",
+        ),
+        (
+            "devices",
+            json!({"builtinKind":28,"bypassed":true,"params":[0.56]}),
+            "Custom Audio Effect",
+            "+compressor",
+        ),
+        (
+            "midiEffects",
+            json!({"kind":7,"bypassed":true,"params":[0.49]}),
+            "Custom MIDI Effect",
+            "+chord",
+        ),
+    ] {
+        let ctx = Context::default();
+        let (doc, state) = ProjectDocument::new().with_plugin_state(&bytes).unwrap();
+        let mut card = old;
+        card["state"] = json!(state);
+        let document = doc
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"FX",field:[card]}
+            ]}))
+            .unwrap();
+        let mut app = desktop(&ctx);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let before = session(&app).document().manifest().clone();
+        select_card(&mut app, &ctx, label);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        node(&nodes, &format!("→ FX · after {label}"));
+        review(&mut app, &ctx, Modifiers::ALT);
+        click(&mut app, &ctx, "Replace");
+        let after = session(&app).document().manifest().clone();
+        let chain = after["tracks"][0][field].as_array().unwrap();
+        assert_eq!(chain.len(), 1);
+        let key = if field == "devices" {
+            "builtinKind"
+        } else {
+            "kind"
+        };
+        assert_eq!(chain[0][key], 1);
+        assert!(chain[0]["state"].is_null());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("restored.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        assert_eq!(
+            ProjectDocument::open(&path).unwrap().manifest()["tracks"],
+            before["tracks"]
+        );
+        assert_eq!(std::fs::read(path.join(state)).unwrap(), bytes);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+    }
+}
+
+#[test]
+fn alt_enter_replaces_only_the_selected_rack_and_restores_midi_learn() {
+    use ndms_session::{Command, LaunchMapping, LaunchSource, RackEdit};
+    for (stage, name, query) in [
+        (DeviceKind::Audio, "Audio Effect Rack", "+compressor"),
+        (DeviceKind::Midi, "MIDI Effect Rack", "+chord"),
+    ] {
+        let ctx = Context::default();
+        let mut app = project(
+            &ctx,
+            json!({"type":1,"name":"Bus","devices":[{"builtinKind":5},{"builtinKind":4}],
+            "midiEffects":[{"kind":6},{"kind":4}]}),
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let mut setup = Vec::new();
+        for (kind, number) in [(DeviceKind::Audio, 24), (DeviceKind::Midi, 31)] {
+            let rack = session(&app).device_id(track, kind, 0).unwrap();
+            for edit in [
+                RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+                RackEdit::SetChainMidiMapping {
+                    chain: 0,
+                    solo: false,
+                    mapping: Some(LaunchMapping::new(LaunchSource::Cc { channel: 1, number })),
+                },
+            ] {
+                setup.push(Command::EditRack { rack, edit });
+            }
+        }
+        app.dispatch(Action::Commands(setup), &ctx);
+        let rack = session(&app).device_id(track, stage, 0).unwrap();
+        let neighbor = session(&app).device_id(track, stage, 1).unwrap();
+        let before = session(&app).document().manifest().clone();
+        let routes = session(&app).document().midi_map_rows().to_vec();
+        assert_eq!(routes.len(), 2);
+        select_card(&mut app, &ctx, name);
+        frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        review(&mut app, &ctx, Modifiers::ALT);
+        frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert_eq!(session(&app).document().midi_map_rows(), routes);
+        review(&mut app, &ctx, Modifiers::ALT);
+        click(&mut app, &ctx, "Replace");
+        assert_eq!(session(&app).device_id(track, stage, 1), Some(neighbor));
+        assert_ne!(session(&app).device_id(track, stage, 0), Some(rack));
+        let after = session(&app).document().manifest().clone();
+        let surviving = if stage == DeviceKind::Audio {
+            &routes[1]
+        } else {
+            &routes[0]
+        };
+        assert_eq!(
+            session(&app).document().midi_map_rows(),
+            std::slice::from_ref(surviving)
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).device_id(track, stage, 0), Some(rack));
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert_eq!(session(&app).document().midi_map_rows(), routes);
+        assert_eq!(reopened(&app).midi_map_rows(), routes);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+        assert_eq!(
+            session(&app).document().midi_map_rows(),
+            std::slice::from_ref(surviving)
+        );
+    }
+}

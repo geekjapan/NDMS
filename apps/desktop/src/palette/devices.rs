@@ -371,22 +371,21 @@ impl Target {
         if stage == DeviceKind::Midi && !midi_track {
             return Err("MIDI effects require an instrument track.");
         }
-        let anchor =
-            self.anchor
-                .map(|device| {
-                    STAGES
-                        .into_iter()
-                        .find_map(|kind| {
-                            stage_values(node, kind).iter().enumerate().find_map(
-                                |(index, value)| {
-                                    (session.device_id(track, kind, index) == Some(device))
-                                        .then_some((device, kind, index, value))
-                                },
-                            )
-                        })
-                        .ok_or("The original device was removed.")
-                })
-                .transpose()?;
+        let anchor = self
+            .anchor
+            .map(|device| {
+                STAGES
+                    .into_iter()
+                    .find_map(|kind| {
+                        (0..stage_values(node, kind).len())
+                            .find(|&index| {
+                                session.device_id_at_track_index(row, kind, index) == Some(device)
+                            })
+                            .map(|index| (device, kind, index))
+                    })
+                    .ok_or("The original device was removed.")
+            })
+            .transpose()?;
         let values = stage_values(node, stage);
         if instrument {
             return match node["instrument"]["kind"].as_i64() {
@@ -436,27 +435,18 @@ impl Target {
             };
         }
         match anchor {
-            Some((device, kind, index, value)) if kind == stage && mode.replace => {
-                if value["pluginId"].is_string()
-                    || value["builtinKind"] == -1
-                    || matches!(
-                        (kind, value["builtinKind"].as_i64(), value["kind"].as_i64()),
-                        (DeviceKind::Audio, Some(5 | 28), _) | (DeviceKind::Midi, _, Some(6 | 7))
-                    )
-                {
-                    return Err("This device cannot be replaced from the palette.");
-                }
+            Some((device, kind, index)) if kind == stage && mode.replace => {
                 Ok(Destination::Replace {
                     track,
                     index,
                     device,
                 })
             }
-            Some((_, kind, index, _)) if kind == stage => Ok(Destination::Insert {
+            Some((_, kind, index)) if kind == stage => Ok(Destination::Insert {
                 track,
                 index: index + 1,
             }),
-            Some((_, DeviceKind::Instrument, _, _)) if stage == DeviceKind::Audio => {
+            Some((_, DeviceKind::Instrument, _)) if stage == DeviceKind::Audio => {
                 Ok(Destination::Insert { track, index: 0 })
             }
             _ => Ok(Destination::Insert {
@@ -512,7 +502,24 @@ pub(super) enum Destination {
 impl Destination {
     pub(super) fn confirmation(self, entry: &Entry, workspace: &Workspace) -> Option<String> {
         let (track, index) = match self {
-            Self::Replace { track, index, .. } if entry.stage == DeviceKind::Instrument => {
+            Self::Replace { track, index, .. } => {
+                let session = &workspace.session;
+                let row = session.track_index(track).expect("resolved track");
+                let value =
+                    &stage_values(&session.document().manifest()["tracks"][row], entry.stage)
+                        [index];
+                let kind = crate::devices_editor::builtin_kind(entry.stage, value);
+                if !matches!(
+                    (entry.stage, kind),
+                    (DeviceKind::Instrument, _)
+                        | (DeviceKind::Audio, Some(-1 | 5 | 28))
+                        | (DeviceKind::Midi, Some(6 | 7))
+                ) && value["pluginId"].is_null()
+                    && value["state"].is_null()
+                    && !matches!(entry.source, Source::Plugin(..))
+                {
+                    return None;
+                }
                 (track, index)
             }
             Self::Apply { track } | Self::ReplaceInstrument { track } => {
