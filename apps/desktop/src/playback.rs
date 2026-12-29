@@ -920,10 +920,9 @@ impl HostedPlan {
         let needs_approval = |slot, device: &serde_json::Value| {
             device["bypassed"] != true
                 && !device["pluginId"].is_null()
-                && !self
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.track == Some(track) && binding.slot == slot)
+                && !self.inserts.iter().any(|binding| {
+                    binding.track == Some(track) && binding.slot == slot && binding.rack.is_none()
+                })
         };
         if needs_approval(None, &row["instrument"])
             || crate::song::array(&row["devices"])
@@ -933,16 +932,15 @@ impl HostedPlan {
         {
             return Err("Approve active hosted plug-ins before freezing this track.");
         }
-        crate::freeze::validate_racks(document, track, |rack, chain, slot, plugin| {
+        crate::freeze::validate_racks(document, track, |rack, address, plugin| {
             self.inserts.iter().any(|binding| {
                 binding.track == Some(track)
-                    && binding.slot == Some(rack)
+                    && binding.slot == rack
                     && binding.id == plugin
-                    && binding.rack.as_ref().is_some_and(|leaf| {
-                        leaf.address.drum.is_none()
-                            && leaf.address.chain == chain
-                            && leaf.address.slot == Some(slot)
-                    })
+                    && binding
+                        .rack
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.address == address)
             })
         })?;
         if self.custom.has_unapproved_track_device(track, row) {

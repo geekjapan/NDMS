@@ -604,3 +604,13 @@ fn f0372_project_switch_waits_for_freeze_cancellation() {
     assert_ne!(ui.workspace().session.stamp().generation, stamp.generation);
     assert!(!ui.workspace().session.can_undo());
 }
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "rack_capture_tests.rs"]
+mod rack_capture_tests;

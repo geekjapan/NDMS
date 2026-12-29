@@ -13,7 +13,8 @@ use ndms_export::{ExportError, freeze_track_with_progress};
 use ndms_project::{LEGACY_FREEZE_REVISION, MAX_STATE_BYTES, PreparedAudio, ProjectDocument};
 use ndms_racks::{RackKind, RackState};
 use ndms_session::{
-    Command, CommandSnapshot, EditPreview, ProjectSession, Stamp, TrackId, live_freeze,
+    Command, CommandSnapshot, EditPreview, ProjectSession, RackHostedAddress, Stamp, TrackId,
+    live_freeze,
 };
 use ndms_transport::TempoMap;
 use serde_json::Value;
@@ -439,7 +440,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
 pub(super) fn validate_racks(
     doc: &ProjectDocument,
     track: usize,
-    approved: impl Fn(usize, usize, usize, ndms_plugins::PluginId) -> bool,
+    approved: impl Fn(Option<usize>, RackHostedAddress, ndms_plugins::PluginId) -> bool,
 ) -> Result<(), &'static str> {
     let row = &doc.manifest()["tracks"][track];
     let instrument = &row["instrument"];
@@ -472,8 +473,8 @@ pub(super) fn validate_racks(
             _ => ndms_racks::read_state(doc, kind, reference),
         }
         .map_err(|_| "A track rack could not be read for freeze.")?;
-        if rack_has_unavailable_device(&state, &|chain, slot, id| {
-            rack.is_some_and(|rack| approved(rack, chain, slot, id))
+        if rack_has_unavailable_device(&state, None, &|address, id| {
+            kind != RackKind::Midi && approved(rack, address, id)
         }) {
             return Err("A rack contains an active device unavailable for freeze.");
         }
@@ -483,28 +484,34 @@ pub(super) fn validate_racks(
 
 fn rack_has_unavailable_device(
     rack: &RackState,
-    approved: &dyn Fn(usize, usize, ndms_plugins::PluginId) -> bool,
+    drum: Option<usize>,
+    approved: &impl Fn(RackHostedAddress, ndms_plugins::PluginId) -> bool,
 ) -> bool {
-    rack.chains.iter().enumerate().any(|(index, chain)| {
+    rack.chains.iter().enumerate().any(|(chain_index, chain)| {
+        let authorized = |child: &ndms_racks::Child, slot| {
+            let address = RackHostedAddress {
+                drum,
+                chain: chain_index,
+                slot,
+            };
+            child.is_hosted_effect()
+                && child
+                    .plugin_id
+                    .parse()
+                    .is_ok_and(|id| approved(address, id))
+        };
         let instrument = &chain.instrument;
         (!instrument.bypassed
-            && (!instrument.plugin_id.is_empty()
-                || matches!(instrument.kind, 19 | 20)
-                || instrument
-                    .payload
-                    .rack()
-                    .is_some_and(|child| rack_has_unavailable_device(child, &|_, _, _| false))))
+            && (matches!(instrument.kind, 19 | 20)
+                || (!instrument.plugin_id.is_empty() && !authorized(instrument, None))
+                || instrument.payload.rack().is_some_and(|child| {
+                    drum.is_some()
+                        || rack_has_unavailable_device(child, Some(chain_index), approved)
+                })))
             || chain.effects.iter().enumerate().any(|(slot, effect)| {
-                if effect.bypassed {
-                    return false;
-                }
-                if effect.kind == -1 {
-                    return !effect
-                        .plugin_id
-                        .parse()
-                        .is_ok_and(|id| approved(index, slot, id));
-                }
-                effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty()
+                !effect.bypassed
+                    && (effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty())
+                    && !authorized(effect, Some(slot))
             })
             || chain.midi.iter().any(|effect| {
                 !effect.bypassed
