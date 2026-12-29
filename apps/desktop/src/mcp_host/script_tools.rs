@@ -134,6 +134,66 @@ mod tests {
     }
 
     #[test]
+    fn f2331_clients_never_see_drafts_from_the_project_or_from_local_scripts() {
+        const SAVED: &str = "0d9a1c1e-7b1f-4e0f-9f43-6c5a4b8f2a10";
+        const LOCAL: &str = "61be3228-b042-48c9-9238-e539a2f34e13";
+        let patch = |name: &str| {
+            json!({
+                "format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":name},
+                "blocks":[{"id":"run","type":"event.run"}],"wires":[]
+            })
+            .to_string()
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[],
+                "scripting":{"items":[{
+                    "id":SAVED, "file":format!("scripting/{SAVED}.json"), "kind":"toolPatch",
+                    "name":"Owner's script",
+                    "draft":{"source":patch("Saved draft"),"by":"Script","request":"Saved request"}
+                }]}
+            }))
+            .unwrap();
+        let mut app = http_tests::start(&ctx, fixture.path(), "scripting", document);
+        app.mcp.host.script_drafts = true;
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.scripts
+            .stage_script_draft(
+                session,
+                ndms_scripts::ToolDraft {
+                    id: LOCAL.into(),
+                    new: true,
+                    request: "Local request".into(),
+                    content: ndms_scripts::DraftContent::ToolPatch(patch("Local draft")),
+                },
+            )
+            .unwrap();
+        for id in [SAVED, LOCAL] {
+            assert!(app.scripts.has_mcp_draft(id), "{id}");
+        }
+        assert!(!http_tests::publishes(&mut app, "read_user_tool"));
+
+        let mut call = |name, args| http_tests::call(&mut app, &ctx, name, args, |_| {});
+        let sent = http_tests::result(&call("draft_tool_patch", json!({"patch":patch("Sent")})));
+        let listed = call("list_user_tools", json!({}));
+        let rows = http_tests::result(&listed);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], sent);
+        let read = http_tests::result(&call("read_user_tool", json!({"id":sent})));
+        assert_eq!(read["draftSource"], patch("Sent"));
+        for args in [json!({"id":SAVED}), json!({"id":LOCAL}), json!({})] {
+            let refused = call("read_user_tool", args.clone());
+            assert_eq!(refused["result"]["isError"], true, "{args}");
+            for private in ["Saved", "Local", "Owner"] {
+                assert!(!refused.to_string().contains(private), "{args}: {private}");
+                assert!(!listed.to_string().contains(private), "{private}");
+            }
+        }
+    }
+
+    #[test]
     fn script_tools_mcp_dsp_proposal_checks_target_and_stays_inert() {
         let document = ProjectDocument::new()
             .with_manifest(json!({

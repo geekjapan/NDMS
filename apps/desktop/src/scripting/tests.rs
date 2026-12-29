@@ -1096,9 +1096,9 @@ fn palette_refuses_run_without_current_review_approval_and_inspection() {
     assert!(!session.can_undo());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn source_share_requires_explicit_scripts_panel_run() {
     let source = br#"tool({ name: "Source probe", can: "read", run() {
         return nota.read_user_tool?.() ?? "hidden";
@@ -1138,9 +1138,9 @@ fn source_share_requires_explicit_scripts_panel_run() {
     assert_eq!(run(Intent::Run).unwrap().unwrap().outcome.result, "hidden");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
     let source = r#"
         if (typeof nota.list_user_tools === "function" && typeof nota.read_user_tool === "function") {
@@ -1187,6 +1187,13 @@ fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
         .unwrap();
     panel
         .stage_mcp_javascript(&session, Some(own_id), draft, "draft request")
+        .unwrap();
+    let sibling = ScriptHost::new(&installed_worker().unwrap())
+        .unwrap()
+        .check_javascript("// sibling draft".into(), &Cancellation::default())
+        .unwrap();
+    panel
+        .stage_mcp_javascript(&session, Some(other_id), sibling, "sibling request")
         .unwrap();
 
     let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
@@ -2211,9 +2218,9 @@ fn local_draft_survives_disabled_mcp_server_stop_and_unrelated_edits() {
     assert!(app.scripts.has_mcp_draft(&id));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
     let (_dir, _, mut session) = fixture(br#"
         tool({name:"Draft proposal", can:"change", params:{scenario:text("new")}, run({scenario:action}) {

@@ -768,7 +768,7 @@ impl ScriptPanel {
         Ok(draft.asset.id)
     }
 
-    pub(super) fn stage_script_draft(
+    pub(crate) fn stage_script_draft(
         &mut self,
         session: &ProjectSession,
         draft: ndms_scripts::ToolDraft,
