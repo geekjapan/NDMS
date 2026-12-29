@@ -417,7 +417,7 @@ fn f2138_catalog_discarded_download_cannot_reach_reopened_settings() {
 #[test]
 #[ignore = "fetches only the published public index over HTTPS"]
 fn f2138_public_translation_index_metadata() {
-    let Ok(Reply::Index(offers)) = Request::Refresh.read(fetch) else {
+    let Ok(Reply::Index(offers, _)) = Request::Refresh.read(fetch) else {
         panic!("could not fetch and validate the public translation index");
     };
     assert!(
@@ -430,7 +430,7 @@ fn f2138_public_translation_index_metadata() {
 #[test]
 #[ignore = "fetches the public index and up to eight published translation packs in memory"]
 fn f2138_public_translations_load_and_round_trip() {
-    let Ok(Reply::Index(offers)) = Request::Refresh.read(fetch) else {
+    let Ok(Reply::Index(offers, _)) = Request::Refresh.read(fetch) else {
         panic!("could not read the public language index")
     };
     assert!(!offers.is_empty());

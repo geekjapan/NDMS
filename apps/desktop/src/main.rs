@@ -749,6 +749,7 @@ impl Desktop {
         }
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
+        app.settings.load_language_index(storage);
         app.playback.set_streaming(app.settings.current.stream_wav);
         app.playback.set_lookahead(app.settings.current.lookahead);
         app
@@ -5641,7 +5642,11 @@ impl eframe::App for Desktop {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
-            if self.playback.save_custom_approvals(storage) || saved_profile || changed_preferences
+            let saved_language_index = self.settings.save_language_index(storage);
+            if self.playback.save_custom_approvals(storage)
+                || saved_profile
+                || changed_preferences
+                || saved_language_index
             {
                 storage.flush();
             }
@@ -5719,6 +5724,7 @@ impl eframe::App for Desktop {
             eframe::set_value(storage, "recent", &recent);
         }
         eframe::set_value(storage, "preferences", &self.settings.current);
+        self.settings.save_language_index(storage);
         eframe::set_value(
             storage,
             "loop_record_replace",

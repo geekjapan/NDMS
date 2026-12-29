@@ -17,6 +17,7 @@ use std::{
 const BASE: &str = "https://raw.githubusercontent.com/nota-daw/nota-translations";
 const INDEX: &str = "published/index.json";
 const MAX_INDEX_BYTES: u64 = 512 * 1024;
+const CACHE: &str = "translation-index";
 const TIMEOUT: Duration = Duration::from_secs(12);
 const UNREACHABLE: &str = "Could not reach the public translation catalog.";
 const INVALID_INDEX: &str = "The public translation catalog is invalid.";
@@ -189,7 +190,7 @@ enum Request {
 }
 
 enum Reply {
-    Index(Vec<Offer>),
+    Index(Vec<Offer>, String),
     Download(Offer, Pack),
 }
 
@@ -199,7 +200,14 @@ impl Request {
         get: impl FnOnce(&str, u64) -> Result<Vec<u8>, &'static str>,
     ) -> Result<Reply, &'static str> {
         match self {
-            Self::Refresh => parse_index(&get(INDEX, MAX_INDEX_BYTES)?).map(Reply::Index),
+            Self::Refresh => {
+                let bytes = get(INDEX, MAX_INDEX_BYTES)?;
+                let offers = parse_index(&bytes)?;
+                Ok(Reply::Index(
+                    offers,
+                    String::from_utf8(bytes).map_err(|_| INVALID_INDEX)?,
+                ))
+            }
             Self::Download(offer) => {
                 if !offer.valid() {
                     return Err(INVALID_DOWNLOAD);
@@ -278,9 +286,38 @@ struct Active {
     job: Job,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedIndex {
+    checked: i64,
+    json: String,
+}
+
+impl crate::settings::Settings {
+    pub(crate) fn load_language_index(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let Some(cache) = storage.and_then(|s| eframe::get_value::<CachedIndex>(s, CACHE)) else {
+            return;
+        };
+        let Ok(offers) = parse_index(cache.json.as_bytes()) else {
+            return;
+        };
+        let age = chrono::Utc::now().timestamp().saturating_sub(cache.checked);
+        self.translation_catalog.list_checked = (0..86400).contains(&age);
+        self.translation_catalog.offers = Some(offers);
+    }
+
+    pub(crate) fn save_language_index(&mut self, storage: &mut dyn eframe::Storage) -> bool {
+        let Some(cache) = self.translation_catalog.pending_cache.take() else {
+            return false;
+        };
+        eframe::set_value(storage, CACHE, &cache);
+        true
+    }
+}
+
 #[derive(Default)]
 pub(in crate::settings) struct Catalog {
     offers: Option<Vec<Offer>>,
+    pending_cache: Option<CachedIndex>,
     startup_checked: bool,
     list_checked: bool,
     pub(super) preferences_changed: bool,
@@ -335,8 +372,8 @@ impl Catalog {
     }
 
     pub(in crate::settings) fn discard(&mut self) {
-        if let Some(active) = &mut self.active
-            && active.job.saved().is_none()
+        if self.editing_locked()
+            && let Some(active) = &mut self.active
         {
             active.job = Job::Discarded;
         }
@@ -400,6 +437,12 @@ impl Catalog {
                 self.check_list(ctx);
             }
         } else if code.len() <= 12 && valid_code(code) && !matches!(code.as_str(), "en" | "ja") {
+            if self.list_checked
+                && let Some(offer) = self.offer(code).cloned()
+            {
+                self.download(ctx, offer, Destination::Saved);
+                return;
+            }
             self.request(
                 ctx,
                 Request::Refresh,
@@ -442,7 +485,11 @@ impl Catalog {
             return;
         }
         match result {
-            Ok(Reply::Index(offers)) => {
+            Ok(Reply::Index(offers, json)) => {
+                self.pending_cache = Some(CachedIndex {
+                    checked: chrono::Utc::now().timestamp(),
+                    json,
+                });
                 self.offers = Some(offers);
                 if let Job::Locate(code, destination) = job {
                     match self.offer(&code).cloned() {

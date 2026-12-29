@@ -338,3 +338,108 @@ fn f2138_failed_startup_preserves_the_missing_choice_and_accepts_a_manual_retry(
         assert_eq!(app.settings.current.translation().text("File"), "Fichier");
     }
 }
+
+#[test]
+fn f2138_cached_catalog_restores_offline_without_disclosing_or_installing_the_choice() {
+    let mut storage = profile(false);
+    let (ctx, mut app, calls) = launch(&storage);
+    app.settings.open();
+    app.settings.page = Page::Language;
+    let view = settled(&ctx, &mut app);
+    click(&ctx, &mut app.settings, "Show available languages", &view);
+    settle(&ctx, &mut app.settings);
+    assert_eq!(*calls.lock().unwrap(), [INDEX]);
+    eframe::App::save(&mut app, &mut storage);
+    assert!(!storage.0["preferences"].contains("languages/fr.json"));
+    let (ctx, mut restored, calls) = launch(&storage);
+    restored.settings.open();
+    restored.settings.page = Page::Language;
+    let view = settled(&ctx, &mut restored);
+    assert!(find("Français (fr) · 87%", &view).is_some());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        restored.settings.current.translations.missing_code(),
+        Some("fr")
+    );
+    let mut prefs = Preferences::load(Some(&storage));
+    prefs.automatic_update_checks = true;
+    eframe::set_value(&mut storage, "preferences", &prefs);
+    let (ctx, mut restored, calls) = launch(&storage);
+    let view = settled(&ctx, &mut restored);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [format!("{COMMIT}/languages/fr.json")]
+    );
+    assert!(find("Francais is ready. Restart", &view).is_some());
+}
+
+#[test]
+fn f2138_opening_settings_during_automatic_catalog_check_keeps_the_pending_list() {
+    let mut storage = profile(true);
+    let mut prefs = Preferences::load(Some(&storage));
+    let mut pack = Pack::parse(FRENCH.as_bytes()).unwrap();
+    Arc::make_mut(&mut pack.0).repository = Some(RepositoryVersion {
+        commit: COMMIT.into(),
+        version: 1,
+        sha256: HASH.into(),
+    });
+    prefs.translations.installed.insert("fr".into(), pack);
+    eframe::set_value(&mut storage, "preferences", &prefs);
+    let (ctx, mut app, _) = launch(&storage);
+    let (resume, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    app.settings.translation_catalog.test_fetch = Some(Arc::new(move |path, _| {
+        assert_eq!(path, INDEX);
+        finish
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(index(vec![entry(2, FRENCH.as_bytes())]))
+    }));
+    draw(&ctx, &mut app, None);
+    app.settings.open();
+    app.settings.page = Page::Language;
+    resume.send(()).unwrap();
+    let view = settled(&ctx, &mut app);
+    assert!(find("Update translation · Français (fr)", &view).is_some());
+}
+
+#[test]
+fn f2138_cache_expiry_refreshes_once_and_a_broken_cache_cannot_change_preferences() {
+    let mut storage = profile(true);
+    let cache = CachedIndex {
+        checked: chrono::Utc::now().timestamp() - 86401,
+        json: String::from_utf8(index(vec![entry(1, FRENCH.as_bytes())])).unwrap(),
+    };
+    eframe::set_value(&mut storage, CACHE, &cache);
+    let (ctx, mut app, calls) = launch(&storage);
+    let requests = calls.clone();
+    app.settings.translation_catalog.test_fetch = Some(Arc::new(move |path, _| {
+        requests.lock().unwrap().push(path.to_owned());
+        Err(UNREACHABLE)
+    }));
+    settled(&ctx, &mut app);
+    app.settings.open();
+    app.settings.page = Page::Language;
+    let view = settled(&ctx, &mut app);
+    assert_eq!(*calls.lock().unwrap(), [INDEX]);
+    assert!(find("Français (fr) · 87%", &view).is_some());
+    assert!(find(UNREACHABLE, &view).is_some());
+    assert_eq!(app.settings.current.translations.missing_code(), Some("fr"));
+    let invalid = CachedIndex {
+        checked: chrono::Utc::now().timestamp(),
+        json: cache.json.replace("languages/fr.json", "../fr.json"),
+    };
+    eframe::set_value(&mut storage, CACHE, &invalid);
+    let (ctx, mut app, calls) = launch(&storage);
+    settled(&ctx, &mut app);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [INDEX.to_owned(), format!("{COMMIT}/languages/fr.json")]
+    );
+    assert_eq!(
+        app.settings.current.saved_translation().text("File"),
+        "Fichier"
+    );
+}
