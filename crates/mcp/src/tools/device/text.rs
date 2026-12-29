@@ -6,7 +6,10 @@ use std::io::Read;
 
 use ndms_effects::{Effect, builtin_is_supported};
 use ndms_project::ProjectDocument;
+use ndms_session::ProjectSession;
 use serde_json::{Value, json};
+
+use super::Resolved;
 
 pub(super) fn parse(text: &Value) -> Result<Vec<i32>, String> {
     if text.is_null() {
@@ -24,8 +27,25 @@ pub(super) fn parse(text: &Value) -> Result<Vec<i32>, String> {
         .collect()
 }
 
-pub(super) fn read(view: &mut Value, node: &Value, document: &ProjectDocument, ids: &[i32]) {
-    let effect = authored_effect(node, document);
+pub(super) fn read(
+    view: &mut Value,
+    device: &Resolved<'_>,
+    document: &ProjectDocument,
+    session: &ProjectSession,
+    ids: &[i32],
+) {
+    let mut effect = authored_effect(device.node, document);
+    if device.kind == 10
+        && device.node["params"][9]
+            .as_f64()
+            .is_some_and(|v| v as f32 >= 0.5)
+        && let Some(effect) = &mut effect
+        && let Some(scale) = session
+            .auto_shift_scale_source(device.id)
+            .and_then(|s| s.scale)
+    {
+        scale.copy_to(|index, value| effect.set_parameter(index as u32, value));
+    }
     let text = |id| {
         effect
             .as_ref()

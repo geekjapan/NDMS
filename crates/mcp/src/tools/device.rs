@@ -287,7 +287,7 @@ impl Resolved<'_> {
             .transpose()?;
         let mut view = state(self.identity(), None, live);
         if self.address.chain == DeviceKind::Audio {
-            text::read(&mut view, self.node, document, text_ids);
+            text::read(&mut view, self, document, session, text_ids);
         }
         if let Some(parameters) = &parameters {
             if self.has_eq3_profile() {
