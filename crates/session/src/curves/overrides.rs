@@ -21,6 +21,7 @@ pub(crate) enum ManualTarget {
     MasterPan,
     Parameter(DeviceId, usize),
     Custom(DeviceId, u32),
+    RackCustom(DeviceId, crate::RackCustomParameter),
     HostedParameter(DeviceId, crate::PluginId, u32),
     RackHostedParameter {
         rack: DeviceId,
@@ -33,6 +34,9 @@ pub(crate) enum ManualTarget {
 
 impl ManualTarget {
     pub(super) fn from_command(command: &Command) -> Option<Self> {
+        if let Some((rack, control, _)) = command.custom_rack_parameter() {
+            return Some(Self::RackCustom(rack, control));
+        }
         match *command {
             Command::SetVolume { track, .. } => Some(Self::Volume(track)),
             Command::SetPan { track, .. } => Some(Self::Pan(track)),
@@ -96,6 +100,14 @@ impl ManualTarget {
                 return locate_lane(manifest, track, |lane| {
                     leaf.active_automation_parameter(lane, plugin) == Some(parameter)
                 });
+            }
+            Self::RackCustom(rack, control) => {
+                let address =
+                    super::LaneAddress::rack_custom(document, manifest, ids, rack, control).ok()?;
+                let owner = automation_owner(manifest, address.track);
+                let lane = address.matching(owner).ok()??;
+                return (!items(&owner["automation"][lane]["points"]).is_empty())
+                    .then_some((address.track, lane));
             }
             Self::Custom(device, id) => {
                 let pos = ids.device_position(device)?;
@@ -190,11 +202,12 @@ impl crate::edit::Candidate<'_> {
                             return false;
                         }
                         let lane = &lanes[lane_index];
-                        matches!(target, ManualTarget::Custom(..))
-                            || AutomationLaneKey::editable(owner, lane)
-                                && AutomationLaneKey::builtin(owner, lane).is_some_and(|key| {
-                                    key.owner_range(owner, track.is_none()).is_ok()
-                                })
+                        matches!(
+                            target,
+                            ManualTarget::Custom(..) | ManualTarget::RackCustom(..)
+                        ) || AutomationLaneKey::editable(owner, lane)
+                            && AutomationLaneKey::builtin(owner, lane)
+                                .is_some_and(|key| key.owner_range(owner, track.is_none()).is_ok())
                     }),
             );
     }

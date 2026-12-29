@@ -15,7 +15,69 @@ use crate::{
     AutomationPoint, AutomationTarget, ClipId, ClipKind, DeviceKind, SessionError, TrackId, device,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RackCustomParameter {
+    pub outer_chain: Option<usize>,
+    pub chain: usize,
+    pub slot: usize,
+    pub parameter: u8,
+}
+
+impl RackCustomParameter {
+    pub fn command(self, rack: crate::DeviceId, normalized: f32) -> crate::Command {
+        let edit = crate::RackEdit::SetCustomParameter {
+            chain: self.chain,
+            slot: self.slot,
+            parameter: self.parameter,
+            normalized,
+        };
+        match self.outer_chain {
+            Some(outer_chain) => crate::Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            },
+            None => crate::Command::EditRack { rack, edit },
+        }
+    }
+}
+
+impl crate::Command {
+    pub fn custom_rack_parameter(&self) -> Option<(crate::DeviceId, RackCustomParameter, f32)> {
+        let (rack, outer_chain, edit) = match self {
+            Self::EditRack { rack, edit } => (*rack, None, edit),
+            Self::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            } => (*rack, Some(*outer_chain), edit),
+            _ => return None,
+        };
+        let crate::RackEdit::SetCustomParameter {
+            chain,
+            slot,
+            parameter,
+            normalized,
+        } = *edit
+        else {
+            return None;
+        };
+        Some((
+            rack,
+            RackCustomParameter {
+                outer_chain,
+                chain,
+                slot,
+                parameter,
+            },
+            normalized,
+        ))
+    }
+}
+
 struct LaneAddress {
+    child: Option<(usize, usize)>,
     track: Option<usize>,
     kind: i64,
     device: i64,
@@ -125,6 +187,9 @@ impl LaneAddress {
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (track, 3, index as i64, -1, (0.0, 1.0))
             }
+            RackCustom { rack, control } => {
+                return Self::rack_custom(&edit.document, &edit.manifest, &edit.ids, rack, control);
+            }
             Device { device, param } => {
                 let pos = device::position(edit, device)?;
                 let node = device::get(edit, pos);
@@ -158,6 +223,7 @@ impl LaneAddress {
             }
         };
         Ok(Self {
+            child: None,
             track,
             kind,
             device,
@@ -165,6 +231,63 @@ impl LaneAddress {
             parameter_id,
             range,
             custom_before: None,
+        })
+    }
+
+    fn rack_custom(
+        document: &ndms_project::ProjectDocument,
+        manifest: &Value,
+        ids: &crate::identity::Identities,
+        rack: crate::DeviceId,
+        control: RackCustomParameter,
+    ) -> Result<Self, SessionError> {
+        let missing = SessionError::InvalidEdit("custom rack effect no longer available");
+        let (track, host, root) = if let Some(pos) = ids.device_position(rack) {
+            let row = device::node(manifest, pos);
+            (
+                Some(pos.track),
+                crate::rack_edit::host(pos)?,
+                crate::rack_edit::read_at(document, row, pos)?,
+            )
+        } else {
+            let index = ids
+                .master_audio_device_index(rack)
+                .ok_or(SessionError::UnknownDevice(rack))?;
+            let row = &manifest["master"]["devices"][index];
+            if row["builtinKind"] != 5 || !row["pluginId"].is_null() {
+                return Err(missing);
+            }
+            (
+                None,
+                index as i32,
+                ndms_racks::read_state(
+                    document,
+                    ndms_racks::RackKind::Audio,
+                    row["state"].as_str(),
+                )?,
+            )
+        };
+        let child = crate::RackHostedAddress {
+            drum: control.outer_chain,
+            chain: control.chain,
+            slot: Some(control.slot),
+        }
+        .child(&root)
+        .ok_or(missing)?;
+        let controls = CustomControls::rack(document, manifest, child)?;
+        let before = controls.rack_value(child, control.parameter)?;
+        let host = control
+            .outer_chain
+            .map_or(host, |outer| ndms_racks::grouping::DRUM_BASE - outer as i32);
+        Ok(Self {
+            track,
+            kind: 2,
+            device: host.into(),
+            param: control.parameter.into(),
+            child: Some((control.chain, control.slot)),
+            parameter_id: None,
+            range: (0., 1.),
+            custom_before: Some(f64::from(before)),
         })
     }
 
@@ -211,6 +334,7 @@ impl LaneAddress {
             ),
         };
         Ok(Self {
+            child: None,
             track,
             kind,
             device,
@@ -227,13 +351,16 @@ impl LaneAddress {
             .enumerate()
             .filter(|(_, lane)| {
                 lane.is_object()
-                    && lane["chain"].is_null()
+                    && match self.child {
+                        Some((chain, slot)) => lane["chain"] == chain && lane["slot"] == slot,
+                        None => lane["chain"].is_null(),
+                    }
                     && lane["target"].as_i64().unwrap_or(0) == self.kind
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
                     && if let Some(id) = &self.parameter_id {
                         id.matches(lane)
                     } else {
-                        lane["slot"].is_null()
+                        (self.child.is_some() || lane["slot"].is_null())
                             && lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
                     }
             });
@@ -256,6 +383,10 @@ impl LaneAddress {
 
     fn new_row(&self) -> Value {
         let mut row = json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]});
+        if let Some((chain, slot)) = self.child {
+            row["chain"] = json!(chain);
+            row["slot"] = json!(slot);
+        }
         if let Some(id) = &self.parameter_id {
             row["pluginParamId"] = match id {
                 ParameterId::Builtin(id) => json!(id),
@@ -325,7 +456,7 @@ pub(crate) fn automation(
     }
     let address = LaneAddress::read(edit, target)?;
     // Numeric instrument placeholders can be retained or cleared, but have no audio target.
-    if address.kind == 2 && address.device == -1 && value.is_some() {
+    if address.kind == 2 && address.device == -1 && address.child.is_none() && value.is_some() {
         return Err(SessionError::InvalidEdit(
             "instrument parameter cannot be automated",
         ));
@@ -421,6 +552,7 @@ pub(crate) fn add_automation(
     let address = LaneAddress::read(edit, target)?;
     let node = automation_owner(&edit.manifest, address.track);
     if address.kind == 2
+        && address.child.is_none()
         && address.device >= 0
         && node["devices"][address.device as usize]["builtinKind"]
             .as_u64()

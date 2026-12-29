@@ -96,6 +96,7 @@ pub use command::{
     ExpressionDimension, HostedEffect, NoteLiltEdit, RecordInput, SessionNote, TrackKind,
     TrackOutput, WarpMarker,
 };
+pub use curves::RackCustomParameter;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,

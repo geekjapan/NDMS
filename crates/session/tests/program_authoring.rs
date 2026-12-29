@@ -953,3 +953,123 @@ fn f2356_rack_source_keeps_sibling_state_and_rejects_stale_or_conflicting_edits(
     );
     assert_eq!(conflict.rack_state(rack).unwrap(), before);
 }
+
+#[test]
+fn f2372_custom_rack_take_isolated_from_sibling_and_parent_survives_reopen() {
+    use ndms_session::{
+        AutomationBreakpoint, AutomationPoint, AutomationTarget, RackCustomParameter,
+    };
+    let (mut session, rack) = rack_project();
+    let track = session.track_id(0).unwrap();
+    let control = RackCustomParameter {
+        outer_chain: None,
+        chain: 0,
+        slot: 1,
+        parameter: 0,
+    };
+    let target = AutomationTarget::RackCustom { rack, control };
+    let change = |v| control.command(rack, v);
+    let sibling = AutomationTarget::RackCustom {
+        rack,
+        control: RackCustomParameter { slot: 0, ..control },
+    };
+    let point = |target| Command::SetAutomationPoint {
+        target,
+        beat: 0.,
+        point: Some(AutomationPoint {
+            value: 0.375,
+            curve: 0.,
+        }),
+    };
+    apply(
+        &mut session,
+        &[point(sibling), Command::AddAutomationLane { target }],
+    );
+    let old = session.document().manifest().clone();
+    assert_eq!(
+        session.recordable_parameter(&change(0.75)),
+        Some((target, 0.75))
+    );
+    session
+        .check_parameter_recording_start(target, 0.5, false)
+        .unwrap();
+    let writes = vec![(
+        change(0.75),
+        vec![
+            AutomationBreakpoint {
+                beat: 0.5,
+                value: 0.25,
+                curve: 0.,
+            },
+            AutomationBreakpoint {
+                beat: 1.,
+                value: 0.75,
+                curve: 0.,
+            },
+        ],
+    )];
+    let checkpoint = session
+        .command_snapshot()
+        .checkpoint_parameters(&[(0, writes.clone())].into())
+        .unwrap();
+    let recovery = checkpoint
+        .prepare(&session, session.stamp(), 0)
+        .unwrap()
+        .unwrap();
+    session
+        .apply_recorded_parameters(session.stamp(), &writes)
+        .unwrap();
+    let recorded = session.document().manifest().clone();
+    let lanes = &recorded["tracks"][0]["automation"];
+    assert_eq!(
+        lanes,
+        &recovery.document().manifest()["tracks"][0]["automation"]
+    );
+    assert_eq!(lanes[0], old["tracks"][0]["automation"][0]);
+    for (key, v) in [
+        ("chain", 0),
+        ("slot", 1),
+        ("deviceIndex", 0),
+        ("target", 2),
+        ("paramIndex", 0),
+    ] {
+        assert_eq!(lanes[1][key], v);
+    }
+    assert_eq!(lanes[1]["points"][0]["value"], 1.);
+    assert_eq!(
+        lanes[1]["points"].as_array().unwrap().last().unwrap()["value"],
+        0.75
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &old);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &recorded);
+    session
+        .apply_manual(session.stamp(), &[change(0.125)])
+        .unwrap();
+    let active = session.playback_document().unwrap();
+    let playing = &active.manifest()["tracks"][0]["automation"];
+    assert_eq!(playing[0], lanes[0]);
+    assert_eq!(playing[1]["points"], json!([]));
+    apply(
+        &mut session,
+        &[Command::ReenableBuiltinAutomation {
+            track: Some(track),
+            index: Some(1),
+        }],
+    );
+    assert!(!session.has_automation_overrides());
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("custom.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert_eq!(
+        reopened.document().manifest()["tracks"][0]["automation"],
+        *lanes
+    );
+    assert_eq!(rack_state(&reopened, rack, 1).values()[0].1, 0.125);
+    assert_eq!(rack_state(&reopened, rack, 0).values()[0].1, 1.);
+}

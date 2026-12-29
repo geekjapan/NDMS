@@ -129,6 +129,12 @@ enum CheckpointTarget {
         index: usize,
         parameter_id: u32,
     },
+    RackCustom {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        control: crate::RackCustomParameter,
+    },
     RhythmBank {
         track: usize,
         bank: u8,
@@ -234,6 +240,15 @@ impl CheckpointTarget {
                 AutomationTarget::Pan { track } => Self::Pan { track: row(track)? },
                 AutomationTarget::MasterVolume => Self::MasterVolume,
                 AutomationTarget::MasterPan => Self::MasterPan,
+                AutomationTarget::RackCustom { rack, control } => {
+                    let pos = snapshot.ids.device_position(rack)?;
+                    Self::RackCustom {
+                        track: pos.track,
+                        kind: pos.kind,
+                        index: pos.index,
+                        control,
+                    }
+                }
                 AutomationTarget::Device { device, param } => {
                     let position = snapshot.ids.device_position(device)?;
                     Self::Device {
@@ -280,6 +295,15 @@ impl CheckpointTarget {
                 parameter_id,
                 normalized: value as f32,
             },
+            Self::RackCustom {
+                track,
+                kind,
+                index,
+                control,
+            } => control.command(
+                session.device_id_at_track_index(track, kind, index)?,
+                value as f32,
+            ),
             Self::RhythmBank { track, bank } => Command::EditRhythm {
                 track: session.track_id(track)?,
                 edit: crate::RhythmEdit::SelectBank { bank },
@@ -390,6 +414,17 @@ impl CommandSnapshot {
 
 impl Snapshot {
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
+        if let Some((rack, control, value)) = command.custom_rack_parameter() {
+            LaneAddress::rack_custom(
+                &self.document,
+                self.document.manifest(),
+                &self.ids,
+                rack,
+                control,
+            )
+            .ok()?;
+            return Some((AutomationTarget::RackCustom { rack, control }, value.into()));
+        }
         let (target, value) = match command {
             Command::SetCustomDeviceParameter {
                 device,
@@ -528,7 +563,11 @@ fn record(
             .as_f64()
             .unwrap_or(1.0),
         MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
-        Device { .. } if let Some(value) = address.as_ref().and_then(|a| a.custom_before) => value,
+        Device { .. } | RackCustom { .. }
+            if let Some(value) = address.as_ref().and_then(|a| a.custom_before) =>
+        {
+            value
+        }
         Device { device, param } => {
             let position = device::position(edit, device)?;
             device::parameter_before_recording(edit, position, param)?

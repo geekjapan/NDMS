@@ -378,6 +378,11 @@ pub enum AutomationTarget {
         index: usize,
         param: usize,
     },
+    #[serde(skip)]
+    RackCustom {
+        rack: DeviceId,
+        control: crate::RackCustomParameter,
+    },
     HostedEffect {
         effect: HostedEffect,
         plugin: crate::PluginId,
