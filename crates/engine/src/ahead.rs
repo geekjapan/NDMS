@@ -379,7 +379,7 @@ impl Ahead {
             scratch: MidiScratch::default(),
             tempo: tempo.clone(),
             rate,
-            costs: vec![None; tracks.len()],
+            costs: tracks.iter().map(|_| Cost::default()).collect(),
             clips: tracks.into_iter().map(|(_, clips)| clips).collect(),
             pcm: Vec::new(),
             source: Vec::new(),
@@ -900,6 +900,32 @@ impl AheadObserver {
     }
 }
 
+/// What a frame of one track costs the worker, in nanoseconds.
+#[derive(Default)]
+struct Cost(Option<f64>);
+
+impl Cost {
+    /// A slower chunk counts at once, and faster ones bring the cost down slowly.
+    fn learn(&mut self, spent: Duration, frames: usize) {
+        let cost = spent.as_nanos() as f64 / frames as f64;
+        let known = self.0.get_or_insert(cost);
+        *known = cost.max(*known + (cost - *known) / 8.0);
+    }
+
+    /// Whether a chunk takes at most half of the time that remains. The machine can
+    /// hold up a single chunk, so every refusal takes back a part of the cost.
+    fn fits(&mut self, frames: usize, left: u64, period: u64) -> bool {
+        let Some(cost) = &mut self.0 else {
+            return period / 8 < left;
+        };
+        let fits = *cost * frames as f64 * 2.0 < left as f64;
+        if !fits {
+            *cost -= *cost / 16.0;
+        }
+        fits
+    }
+}
+
 struct Worker {
     tracks: Vec<TrackSource>,
     effects: Effects,
@@ -909,7 +935,7 @@ struct Worker {
     tempo: TempoMap,
     rate: f64,
     /// Nanoseconds per frame of each slot.
-    costs: Vec<Option<f64>>,
+    costs: Vec<Cost>,
     clips: Vec<Option<Vec<Clip>>>,
     pcm: Vec<Frame>,
     source: Vec<Frame>,
@@ -938,7 +964,7 @@ impl Worker {
     }
 
     /// The slot whose output runs out first, among those there is time for.
-    fn next(&self, shared: &Shared) -> Option<(usize, u64)> {
+    fn next(&mut self, shared: &Shared) -> Option<(usize, u64)> {
         if shared.hold.load(Relaxed) {
             return None;
         }
@@ -964,14 +990,13 @@ impl Worker {
                 self.watch(slot);
                 continue;
             }
-            // HybridBufferController.cpp:575-582 hands a late track back. Leave a chunk
-            // alone unless it takes at most half of the time that remains.
+            // HybridBufferController.cpp:575-582 hands a late track back.
             let blocks = ahead / slot.callback.load(Relaxed) as u64;
             let blocks = blocks.saturating_sub(burst - 1);
             let left = due.saturating_add(blocks * period).saturating_sub(now);
-            let frames = slot.chunk(filled) as f64;
-            let cost = self.costs[index].map_or(period as f64 / 16.0, |cost| cost * frames);
-            if cost * 2.0 < left as f64 && next.is_none_or(|(_, first)| filled < first) {
+            if next.is_none_or(|(_, first)| filled < first)
+                && self.costs[index].fits(slot.chunk(filled), left, period)
+            {
                 next = Some((index, filled));
             }
         }
@@ -1031,9 +1056,7 @@ impl Worker {
             );
             slot.ring.write(filled, &self.pcm[..frames]);
             slot.filled.store(filled + frames as u64, Release);
-            let cost = began.elapsed().as_nanos() as f64 / frames as f64;
-            let known = self.costs[index].get_or_insert(cost);
-            *known = cost.max(*known + (cost - *known) / 8.0);
+            self.costs[index].learn(began.elapsed(), frames);
         }
         slot.action.store(action, Relaxed);
         slot.state.store(PARKED, Release);

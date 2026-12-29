@@ -350,6 +350,24 @@ fn callbacks_that_come_in_bursts_leave_their_pauses_to_the_worker() {
 }
 
 #[test]
+fn one_chunk_that_the_machine_held_up_does_not_keep_a_track_live() {
+    let us = Duration::from_micros;
+    let (left, period) = (1_300_000, 1_333_333);
+    let mut cost = Cost::default();
+    assert!(cost.fits(256, left, period));
+    assert!(!cost.fits(256, period / 8, period));
+    cost.learn(us(200), 256);
+    assert!(cost.fits(256, left, period));
+    // The thread lost its core for 30 ms.
+    cost.learn(us(30_000), 256);
+    let refusals = (0..).take_while(|_| !cost.fits(256, left, period)).count();
+    assert!((8..100).contains(&refusals), "{refusals}");
+    // A track that is always too slow is refused again after each attempt.
+    cost.learn(us(5_000), 256);
+    assert!(!cost.fits(256, left, period));
+}
+
+#[test]
 fn a_strip_the_worker_still_renders_is_silent_and_nothing_waits_for_it() {
     // HybridBufferController.cpp:391-399 and RenderGraphExecutor.cpp:722-731.
     let doc = song(|_| {});
