@@ -219,6 +219,7 @@ preferences.gamepads	Gamepads
 preferences.general	General
 preferences.graphics	Graphics
 preferences.graphics_subtitle	How NDMS draws its windows
+preferences.graphics.method_vulkan	Vulkan (experimental)
 preferences.inputs	Inputs
 preferences.inputs_subtitle	Choose and name recording inputs
 preferences.interface_scale	Interface scale

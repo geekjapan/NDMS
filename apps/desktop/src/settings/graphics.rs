@@ -846,10 +846,10 @@ impl Graphics {
                 (Rendering::Metal, "Metal"),
                 (Rendering::Egl, "EGL"),
                 (Rendering::Glx, "GLX"),
-                (Rendering::Vulkan, "Vulkan"),
+                (Rendering::Vulkan, "Vulkan (experimental)"),
             ] {
                 if has(method) {
-                    ui.radio_value(&mut options.rendering, method, label);
+                    ui.radio_value(&mut options.rendering, method, tr(label));
                 }
             }
             if cfg!(windows) {
@@ -871,23 +871,8 @@ impl Graphics {
             if adapters.is_none() {
                 ui.small(tr("Checking graphics adapters…"));
             }
-            if cfg!(windows) && adapters.is_some_and(|a| a.can_choose_card) {
-                ui.separator();
-                ui.strong(tr("Graphics card"));
-                ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
-                    ui.radio_value(&mut options.card, Card::Automatic, tr("Automatic"));
-                    ui.radio_value(&mut options.card, Card::PowerSaving, tr("Power saving"));
-                    ui.radio_value(
-                        &mut options.card,
-                        Card::HighPerformance,
-                        tr("High performance"),
-                    );
-                });
-                if !options.rendering.allows_card() {
-                    ui.small(tr(
-                        "Graphics card selection requires Automatic, ANGLE or Direct3D 12.",
-                    ));
-                }
+            if cfg!(windows) {
+                card_choice(ui, options, language);
             }
         });
         ui.separator();
@@ -912,20 +897,8 @@ impl Graphics {
                     Presentation::Immediate,
                     tr("Immediate"),
                 );
-                if cfg!(windows)
-                    && options.rendering != Rendering::Wgl
-                    && (options.rendering != Rendering::Automatic || has(Rendering::Direct3D))
-                {
-                    ui.radio_value(
-                        &mut options.presentation,
-                        Presentation::LowLatency,
-                        tr("Low latency"),
-                    );
-                    ui.radio_value(
-                        &mut options.presentation,
-                        Presentation::Compatibility,
-                        tr("Compatibility"),
-                    );
+                if cfg!(windows) {
+                    windows_presentation(ui, options, language);
                 }
             },
         );
@@ -934,6 +907,42 @@ impl Graphics {
         ));
         ui.separator();
         ui.checkbox(show_fps, tr("Show desktop frame rate"));
+    }
+}
+
+/// Windows always offers the card, whatever it finds (PreferencesWindow.Graphics.cs 77-91).
+fn card_choice(ui: &mut egui::Ui, options: &mut Options, language: Language) {
+    let tr = |text: &'static str| language.text(text);
+    ui.separator();
+    ui.strong(tr("Graphics card"));
+    ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
+        ui.radio_value(&mut options.card, Card::Automatic, tr("Automatic"));
+        ui.radio_value(&mut options.card, Card::PowerSaving, tr("Power saving"));
+        ui.radio_value(
+            &mut options.card,
+            Card::HighPerformance,
+            tr("High performance"),
+        );
+    });
+    if !options.rendering.allows_card() {
+        ui.small(tr(
+            "Graphics card selection requires Automatic, ANGLE or Direct3D 12.",
+        ));
+    }
+}
+
+/// Windows offers both for every rendering method (PreferencesWindow.Graphics.cs 93-109).
+fn windows_presentation(ui: &mut egui::Ui, options: &mut Options, language: Language) {
+    let tr = |text: &'static str| language.text(text);
+    let presentation = &mut options.presentation;
+    ui.radio_value(presentation, Presentation::LowLatency, tr("Low latency"));
+    ui.radio_value(
+        presentation,
+        Presentation::Compatibility,
+        tr("Compatibility"),
+    );
+    if options.rendering == Rendering::Wgl {
+        ui.small(tr("With OpenGL, both use vertical sync."));
     }
 }
 
@@ -1167,12 +1176,11 @@ mod tests {
         assert!(!settings_nodes(&without_adapters).any(|(_, node)| {
             matches!(
                 node.label(),
-                Some("EGL" | "GLX" | "Vulkan" | "Metal" | "Graphics card")
-            )
+                Some("EGL" | "GLX" | "Metal" | "Graphics card")
+            ) || node.label().is_some_and(|label| label.contains("Vulkan"))
         }));
         settings.graphics.adapters = Probe::Ready(adapters::Adapters {
             methods: vec![Rendering::Egl, Rendering::Glx, Rendering::Vulkan],
-            ..Default::default()
         });
         let view = settings_frame(&ctx, &mut settings, vec![]);
         assert!(settings_nodes(&view).any(|(_, node)| node.label() == Some("GLX")));
@@ -1181,7 +1189,8 @@ mod tests {
         assert!(!root.path().join("graphics.json").exists());
         settings.open_graphics();
         let view = settings_frame(&ctx, &mut settings, vec![]);
-        let view = settings_click(&ctx, &mut settings, &view, "Vulkan");
+        // en.json 6550 and PreferencesWindow.Graphics.cs 182
+        let view = settings_click(&ctx, &mut settings, &view, "Vulkan (experimental)");
         settings_click(&ctx, &mut settings, &view, "Apply and restart");
         assert_eq!(
             settings.take_settings_restart(),
@@ -1193,6 +1202,45 @@ mod tests {
             native(&settings.graphics.startup).renderer,
             eframe::Renderer::Glow
         );
+    }
+
+    #[test]
+    fn f2119_windows_offers_the_card_and_both_presentations_for_every_method() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        for rendering in [
+            Rendering::Automatic,
+            Rendering::Angle,
+            Rendering::Direct3D,
+            Rendering::Vulkan,
+            Rendering::Wgl,
+        ] {
+            let mut options = Options {
+                rendering,
+                card: Card::PowerSaving,
+                presentation: Presentation::LowLatency,
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    card_choice(ui, &mut options, Language::English);
+                    windows_presentation(ui, &mut options, Language::English);
+                });
+            });
+            let find = |label: &str| {
+                let (_, node) = settings_nodes(&output)
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("{rendering:?}: {label}"));
+                (node.is_disabled(), node.toggled())
+            };
+            let on = Some(egui::accesskit::Toggled::True);
+            let off = Some(egui::accesskit::Toggled::False);
+            let card_off = matches!(rendering, Rendering::Vulkan | Rendering::Wgl);
+            assert_eq!(find("Power saving"), (card_off, on), "{rendering:?}");
+            assert_eq!(find("High performance"), (card_off, off), "{rendering:?}");
+            assert_eq!(find("Low latency"), (false, on), "{rendering:?}");
+            assert_eq!(find("Compatibility"), (false, off), "{rendering:?}");
+        }
     }
 
     #[test]

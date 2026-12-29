@@ -78,7 +78,6 @@ impl Drop for Probe {
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Adapters {
     pub methods: Vec<Rendering>,
-    pub can_choose_card: bool,
 }
 
 impl Adapters {
@@ -102,7 +101,6 @@ impl Adapters {
             backends,
             ..Default::default()
         });
-        let (mut integrated, mut discrete) = (false, false);
         for adapter in instance.enumerate_adapters(backends) {
             let info = adapter.get_info();
             let method = match info.backend {
@@ -110,18 +108,13 @@ impl Adapters {
                 wgpu::Backend::Vulkan => Rendering::Vulkan,
                 wgpu::Backend::Metal => Rendering::Metal,
                 wgpu::Backend::Dx12 if info.device_type == wgpu::DeviceType::Cpu => continue,
-                wgpu::Backend::Dx12 => {
-                    integrated |= info.device_type == wgpu::DeviceType::IntegratedGpu;
-                    discrete |= info.device_type == wgpu::DeviceType::DiscreteGpu;
-                    Rendering::Direct3D
-                }
+                wgpu::Backend::Dx12 => Rendering::Direct3D,
                 _ => continue,
             };
             if !available.methods.contains(&method) {
                 available.methods.push(method);
             }
         }
-        available.can_choose_card = integrated && discrete;
         available
     }
 }

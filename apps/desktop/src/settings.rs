@@ -1304,6 +1304,8 @@ impl Language {
             "Renderer details unavailable" => "描画器の詳細を取得できません",
             "Rendering" => "描画方式",
             "Checking graphics adapters…" => "描画アダプターを確認中…",
+            "Vulkan (experimental)" => "Vulkan（試験的）",
+            "With OpenGL, both use vertical sync." => "OpenGL では、どちらも垂直同期になります。",
             "Graphics card" => "グラフィックスカード",
             "Power saving" => "省電力",
             "High performance" => "高パフォーマンス",
