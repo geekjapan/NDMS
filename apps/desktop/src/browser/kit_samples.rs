@@ -56,10 +56,11 @@ static FOLDERS: LazyLock<Vec<Folder>> = LazyLock::new(|| {
             let entries = kit
                 .pads
                 .iter()
-                .map(|pad| {
+                .enumerate()
+                .map(|(index, pad)| {
                     Entry::new(
                         path.join(format!("{}.wav", pad.name)),
-                        format!("{ROOT} · {}", kit.name),
+                        format!("{ROOT} · {} · {:02}", kit.name, index + 1),
                     )
                 })
                 .collect();
@@ -72,6 +73,19 @@ pub(super) fn is_folder(path: &Path) -> bool {
     path == Path::new(ROOT) || folder(path).is_some()
 }
 
+pub(super) fn published_folder(path: &Path) -> Option<&'static Path> {
+    if path == Path::new(ROOT) {
+        let library = KitLibrary::active()?;
+        return library
+            .kits()
+            .iter()
+            .any(|files| files.is_ready())
+            .then(|| library.root());
+    }
+    let files = folder(path)?.kit.files()?;
+    files.is_ready().then(|| files.directory())
+}
+
 fn folder(path: &Path) -> Option<&'static Folder> {
     FOLDERS.iter().find(|folder| folder.path == path)
 }
@@ -82,7 +96,24 @@ pub(crate) struct Sound {
     pad: usize,
 }
 
+impl PartialEq for Sound {
+    fn eq(&self, other: &Self) -> bool {
+        self.kit.id == other.kit.id && self.pad == other.pad
+    }
+}
+
 impl Sound {
+    pub(super) fn demo_name(self) -> String {
+        match self.file_name() {
+            Some(name) => format!("{} · {name}", self.kit.name),
+            None => format!("{} · {}.wav", self.kit.name, self.name()),
+        }
+    }
+
+    pub(super) fn file_name(self) -> Option<&'static str> {
+        self.path()?.file_name()?.to_str()
+    }
+
     pub(crate) fn find(path: &Path) -> Option<Self> {
         let folder = folder(path.parent()?)?;
         let pad = folder.entries.iter().position(|entry| entry.path == path)?;

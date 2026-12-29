@@ -1705,7 +1705,11 @@ impl BrowserState {
                         }
                         let title = row.file.map_or_else(
                             || folders::label(&self.preferences, row.path),
-                            |entry| entry.name.as_str(),
+                            |entry| {
+                                kit_sound
+                                    .and_then(kit_samples::Sound::file_name)
+                                    .unwrap_or(&entry.name)
+                            },
                         );
                         let source =
                             row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
@@ -1829,7 +1833,9 @@ impl BrowserState {
                                 folder_action = Some(action);
                                 ui.close();
                             }
+                            let kit_folder = kit_samples::is_folder(row.path);
                             if row.file.is_none()
+                                && !kit_folder
                                 && !self.preferences.roots.iter().any(|root| root == row.path)
                                 && ui.button("Show in file manager").clicked()
                             {
@@ -1846,7 +1852,8 @@ impl BrowserState {
                             file_location_menu(
                                 ui,
                                 row.path,
-                                row.file.is_some() && Some(row.path) != project_file,
+                                kit_folder
+                                    || (row.file.is_some() && Some(row.path) != project_file),
                                 &mut reveal_file,
                             );
                         });
@@ -1876,7 +1883,8 @@ impl BrowserState {
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
-                            response.on_hover_text(row.path.display().to_string());
+                            response
+                                .on_hover_text(file_path.unwrap_or(row.path).display().to_string());
                         }
                     });
                 });
@@ -2016,13 +2024,17 @@ impl BrowserState {
         self.sample_player.select(selection, auto);
     }
 
+    fn can_preview_effect_sample(&self, path: &Path) -> bool {
+        kit_samples::Sound::find(path).is_some()
+            || (supported(path) && self.in_approved_folder(path))
+    }
+
     fn select_sample(&mut self, selected: Option<PathBuf>) {
         if self.selected != selected {
             self.tag_input.clear();
             self.stop_audition();
             if let Some(path) = &selected
-                && supported(path)
-                && self.in_approved_folder(path)
+                && self.can_preview_effect_sample(path)
             {
                 self.preset_preview.sample = Some(path.clone());
             }
@@ -2293,20 +2305,20 @@ impl BrowserState {
         start_beat: f64,
         path: PathBuf,
     ) {
+        let display_path = kit_samples::Sound::find(&path)
+            .and_then(kit_samples::Sound::path)
+            .unwrap_or(&path);
         ui.add(
             egui::Label::new(theme::strong(
-                path.file_name().unwrap_or_default().to_string_lossy(),
+                display_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
                 13.0,
             ))
             .truncate(),
         )
-        .on_hover_text(
-            kit_samples::Sound::find(&path)
-                .and_then(kit_samples::Sound::path)
-                .unwrap_or(&path)
-                .display()
-                .to_string(),
-        );
+        .on_hover_text(display_path.display().to_string());
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
@@ -2489,20 +2501,23 @@ impl BrowserState {
             .current
             .as_ref()
             .and_then(|item| item.as_ref().ok());
-        let playing = self.audition.is_some();
-        let preferences = &mut self.preferences.preset_preview;
+        let active = self
+            .audition
+            .as_ref()
+            .filter(|task| task.generation == generation && current == Some(&task.plan));
+        let playing = active.is_some();
+        let displayed = current
+            .and_then(|plan| active.or_else(|| self.preset_preview.cached(plan, generation)));
+        if let Some(plan) = current {
+            plan.show_info(ui, displayed);
+        }
         let mut source_changed = false;
         let sample_name = current
             .filter(|plan| plan.preview.effect_kind().is_some())
             .and(self.preset_preview.sample.as_ref())
-            .filter(|path| {
-                self.preferences
-                    .roots
-                    .iter()
-                    .chain(&self.pack_roots)
-                    .any(|root| path.starts_with(root))
-            })
+            .filter(|path| self.can_preview_effect_sample(path))
             .map(|path| audition::SampleInput::new(path.clone()).name());
+        let preferences = &mut self.preferences.preset_preview;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.spacing_mut().button_padding.x = 4.;
@@ -2534,7 +2549,7 @@ impl BrowserState {
             );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
-                self.audition.as_ref().and_then(Audition::voice),
+                active.and_then(Audition::voice),
                 Some(&mut preferences.spectrum),
             );
             if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
@@ -2575,10 +2590,7 @@ impl BrowserState {
             ui.label(theme::secondary(*reason));
         }
         if let Some(plan) = current
-            && let Some(audition) = self
-                .audition
-                .as_ref()
-                .or_else(|| self.preset_preview.cached(plan, generation))
+            && let Some(audition) = displayed
         {
             ui.add_enabled_ui(!blocked, |ui| {
                 if let Some(fraction) = audition.graph(ui, preferences.spectrum) {
@@ -2624,7 +2636,7 @@ impl BrowserState {
                     self.preset_preview
                         .sample
                         .as_ref()
-                        .filter(|path| self.in_approved_folder(path))
+                        .filter(|path| self.can_preview_effect_sample(path))
                         .map(|path| audition::SampleInput::new(path.clone()))
                 } else {
                     None
@@ -2641,6 +2653,8 @@ impl BrowserState {
         self.preset_preview.next = next;
         self.preset_preview.cancel_unrelated();
         if changed {
+            self.requests
+                .retain(|request| !matches!(request, Request::DeviceAudition(..)));
             if let Some(ready) = self.audition.take().and_then(|task| task.replay()) {
                 self.preset_preview.remember(ready);
             }
@@ -2893,7 +2907,7 @@ impl BrowserState {
                 Request::DeviceAudition(requested, plan, fraction) if requested == generation => {
                     self.stop_sample_player();
                     self.audition = None;
-                    let message = format!("Previewing {}", plan.preview.name);
+                    let message = format!("Previewing {}", plan.preview.title());
                     self.preset_preview
                         .play(ctx, plan, generation)
                         .map(|mut audition| {
@@ -2995,7 +3009,9 @@ impl BrowserState {
                 }
                 Request::Folder(action) => self.folder_action(ctx, action),
                 Request::RevealFile(path) => {
-                    if let Some(file) =
+                    if let Some(folder) = kit_samples::published_folder(&path) {
+                        crate::file_reveal::reveal_folder(folder)
+                    } else if let Some(file) =
                         kit_samples::Sound::find(&path).and_then(kit_samples::Sound::path)
                     {
                         crate::file_reveal::reveal(file)
@@ -3463,7 +3479,7 @@ const FILE_METADATA_WIDTH: f32 = 98.0;
 
 fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Path> {
     if kit_samples::is_folder(path) {
-        return None;
+        return kit_samples::published_folder(path);
     }
     match kit {
         Some(sound) => sound.path(),

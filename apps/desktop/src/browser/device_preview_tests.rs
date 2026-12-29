@@ -496,3 +496,60 @@ fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_
     assert!(desktop.browser.audition.is_some());
     assert!(session.track_id(0).is_none());
 }
+
+#[test]
+fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
+    let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    key_click(&ctx, &mut desktop, "Instruments");
+    search_devices(&ctx, &mut desktop, "Warm Pad");
+    let output = desktop_draw(&ctx, &mut desktop, vec![]);
+    let mut buttons: Vec<_> = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .filter(|(_, node)| {
+            node.label() == Some("Preview Warm Pad")
+                && node.supports_action(accesskit::Action::Click)
+        })
+        .map(|(id, node)| (node.bounds().unwrap().y0, id))
+        .collect();
+    buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(buttons.len() >= 2);
+    let mut audition = |target, device| {
+        desktop_draw(
+            &ctx,
+            &mut desktop,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            })],
+        );
+        let title = format!("{device} · Warm Pad");
+        desktop_draw(&ctx, &mut desktop, vec![]);
+        let pending = desktop_draw(&ctx, &mut desktop, vec![]);
+        assert!(text_position(&pending, &title).is_some());
+        assert!(
+            text_position(&pending, "pad chord").is_some()
+                || text_position(&pending, "pad chord · 2.00 s").is_some()
+        );
+        let pcm = prepared_audio(&ctx, &mut desktop);
+        desktop_draw(&ctx, &mut desktop, vec![]);
+        let output = desktop_draw(&ctx, &mut desktop, vec![]);
+        assert!(text_position(&output, &title).is_some(), "missing {title}");
+        assert!(text_position(&output, "pad chord · 2.00 s").is_some());
+        pcm
+    };
+    let first = audition(buttons[0].1, "Aurora");
+    let second = audition(buttons[1].1, "Pentad");
+    assert!(first != second);
+    assert!(first == audition(buttons[0].1, "Aurora"));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo() && session.track_id(0).is_none());
+}
