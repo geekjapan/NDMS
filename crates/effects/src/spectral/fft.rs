@@ -2,13 +2,16 @@
 // Packed spectrum layout adapted from Nota's RealFft and ComplexOps at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::Bin;
+use num_complex::Complex32 as Bin;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
 
-pub(super) enum RealFft {
+/// Real FFT for the convolution and analyzer paths. Accelerate runs it on macOS and RustFFT
+/// elsewhere. RustFFT already uses AVX and NEON, so NDMS does not add Nota's PFFFT there:
+/// a 16384-point transform takes about 2% of one Lens refresh. Bin zero holds DC in its real part and Nyquist in its imaginary part.
+pub(crate) enum RealFft {
     #[cfg(target_os = "macos")]
-    Accelerate(crate::spectral::accelerate::AccelerateFft),
+    Accelerate(super::accelerate::AccelerateFft),
     Portable {
         forward: Arc<dyn Fft<f32>>,
         inverse: Arc<dyn Fft<f32>>,
@@ -18,12 +21,15 @@ pub(super) enum RealFft {
 }
 
 impl RealFft {
-    pub fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         #[cfg(target_os = "macos")]
-        if let Some(plan) = crate::spectral::accelerate::AccelerateFft::new(size, false) {
+        if let Some(plan) = super::accelerate::AccelerateFft::new(size, false) {
             return Self::Accelerate(plan);
         }
+        Self::portable(size)
+    }
 
+    pub(crate) fn portable(size: usize) -> Self {
         let mut planner = FftPlanner::new();
         let forward = planner.plan_fft_forward(size);
         let inverse = planner.plan_fft_inverse(size);
@@ -38,7 +44,7 @@ impl RealFft {
         }
     }
 
-    pub fn forward(&mut self, time: &[f32], bins: &mut [Bin]) {
+    pub(crate) fn forward(&mut self, time: &[f32], bins: &mut [Bin]) {
         match self {
             #[cfg(target_os = "macos")]
             Self::Accelerate(fft) => fft.forward(time, bins),
@@ -58,7 +64,7 @@ impl RealFft {
         }
     }
 
-    pub fn inverse(&mut self, bins: &[Bin], time: &mut [f32]) {
+    pub(crate) fn inverse(&mut self, bins: &[Bin], time: &mut [f32]) {
         match self {
             #[cfg(target_os = "macos")]
             Self::Accelerate(fft) => fft.inverse(bins, time),
@@ -84,11 +90,40 @@ impl RealFft {
     }
 }
 
-pub(super) fn accumulate(sum: &mut [Bin], input: &[Bin], kernel: &[Bin]) {
-    // Packed real spectra store independent DC and Nyquist values in bin zero.
-    sum[0].re += input[0].re * kernel[0].re;
-    sum[0].im += input[0].im * kernel[0].im;
-    for ((acc, x), h) in sum[1..].iter_mut().zip(&input[1..]).zip(&kernel[1..]) {
-        *acc += x * h;
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accelerate_matches_rustfft_at_every_analyzer_size() {
+        for size in [512, 2048, 4096, 8192, 16_384] {
+            let mut seed = 42_u32;
+            let samples: Vec<_> = (0..size)
+                .map(|index| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (f64::from(seed) / f64::from(u32::MAX) - 0.5) * 0.08;
+                    let phase = std::f64::consts::TAU * index as f64 / 48_000.0;
+                    let nyquist = if index % 2 == 0 { 0.125 } else { -0.125 };
+                    (0.375
+                        + nyquist
+                        + 0.42 * (437.35 * phase).sin()
+                        + 0.17 * (7213.4 * phase).cos()
+                        + noise) as f32
+                })
+                .collect();
+            let mut accelerate = RealFft::new(size);
+            assert!(matches!(accelerate, RealFft::Accelerate(_)));
+            let mut actual = vec![Bin::default(); size / 2];
+            let mut expected = actual.clone();
+            accelerate.forward(&samples, &mut actual);
+            RealFft::portable(size).forward(&samples, &mut expected);
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                let tolerance = 5e-4 + 2e-6 * expected.norm();
+                assert!(
+                    (actual - expected).norm() <= tolerance,
+                    "FFT {size}, bin {index}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
     }
 }

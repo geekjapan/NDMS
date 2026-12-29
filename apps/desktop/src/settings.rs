@@ -12,7 +12,7 @@ mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 pub(crate) use clip_keys::{default_key, shown_key};
-mod connections;
+pub(crate) mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
@@ -923,9 +923,13 @@ impl Language {
             "Rust port of Nota." => "Nota の Rust 移植版です。",
             "Founder and main author" => "創設者・主な作者",
             "Contributors, in alphabetical order" => "貢献者（アルファベット順）",
-            "Cargo dependency notices in the NDMS source tree" => {
-                "NDMS ソースツリー内の Cargo 依存関係の告知"
+            "Libraries, fonts and documents distributed with NDMS. Select one to read its copyright and license." => {
+                "NDMS に含まれるライブラリ、フォント、資料の一覧です。選ぶと著作権表示と許諾文を読めます。"
             }
+            "Filter by name or license" => "名前または許諾で絞り込む",
+            "No libraries match." => "一致するライブラリはありません。",
+            "Back to the library list" => "ライブラリの一覧に戻る",
+            "Source repository" => "ソースのリポジトリ",
             "Unreleased" => "未リリース",
             "New" => "新着",
             "Original Nota © 2026 Nota DAW Team and contributors." => {

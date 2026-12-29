@@ -18,7 +18,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_notices, is_release_version, release_version, sha256, source
+from inventory import check_register, collect, collect_notices, is_release_version, release_version, sha256, source
 from native import command, glibc_symbols, inspect, text, version
 from source_build import ARCHIVE, compile_source, inventory_source, prepare_source, verify_build
 
@@ -128,9 +128,11 @@ def stage_package(triple, binaries, stage, *, source_build=None):
             notice_repo, cargo_options = inventory_source(ROOT, build, extracted)
             third_party = collect(notice_repo, triple, resources, **cargo_options)
             bundled_notices = collect_notices(notice_repo, resources)
+            check_register(notice_repo, triple, resources, third_party, bundled_notices)
     else:
         third_party = collect(ROOT, triple, resources)
         bundled_notices = collect_notices(ROOT, resources)
+        check_register(ROOT, triple, resources, third_party, bundled_notices)
     if kind == "linux":
         for name, relative in launch_assets.items():
             data = archived[relative] if build is not None else (ROOT / relative).read_bytes()

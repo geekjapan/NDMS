@@ -4,7 +4,7 @@ use std::sync::Weak;
 
 use ndms_scripts::{
     BundleScriptKind, ScriptError, ScriptRun, SharedCustomDeviceSource, SharedUserToolDeclaration,
-    SharedUserToolSource, ToolDeclaration,
+    SharedUserToolDraft, SharedUserToolSource, ToolDeclaration,
 };
 use ndms_session::ProjectSession;
 use serde_json::json;
@@ -46,14 +46,17 @@ pub(super) fn attach(
     run: ScriptRun,
     session: &ProjectSession,
     review: &Review,
-    has_draft: bool,
+    draft: Option<(&str, &str)>,
     device: Option<(SharedCustomDeviceSource, Weak<()>)>,
 ) -> Result<ScriptRun, ScriptError> {
     let tool = selection(session, review).map(|(id, declaration)| SharedUserToolSource {
         id: id.to_owned(),
         name: review.bundle.name().to_owned(),
         patch: review.bundle.kind() == BundleScriptKind::ToolPatch,
-        has_draft,
+        draft: draft.map(|(source, request)| SharedUserToolDraft {
+            source: source.to_owned(),
+            request: request.to_owned(),
+        }),
         source: review.bundle.source().to_owned(),
         declaration: declaration.map(|declaration| SharedUserToolDeclaration {
             slug: declaration.mcp_name()["user_".len()..].to_owned(),

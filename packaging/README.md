@@ -327,6 +327,14 @@ Geist の Regular・Medium と Geist Mono の Regular・SemiBold は、[固定�
 
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
 
+「Help」の「About NDMS」から開く「Third-party notices」は、[登録簿](third-party-notices.json) をデスクトップに埋め込んで表示する。登録簿は `inventory.py` が配布物の `notices.json` と同じ収集処理で作り、6 対象それぞれの依存、フォント、スキル資料、Signalsmith、Rust 標準ライブラリの告知を含む。画面には実行中の OS と CPU の分だけが出る。`Cargo.lock` の依存や告知を変えたら、次のコマンドで作り直す。
+
+```sh
+python3 tools/package/inventory.py --register
+```
+
+登録簿が `Cargo.lock` に追いついていない場合はデスクトップの試験が、対象ごとの収集結果と異なる場合は `package.py` が失敗する。Rust 標準ライブラリの告知は [NOTICE.txt](rust-library/NOTICE.txt) に置く。リリースのビルドに使う Rust の版を変えたら、ツールチェーンの `share/doc/rust/COPYRIGHT-library.html` と見比べて更新する。
+
 クレートの宣言から許諾文を補う場合は `cargo-notices/declared/index.json` に対象を限定する。名前、版、ロックのチェックサム、宣言と許諾文のハッシュを照合する。`declared_license_source` には Cargo の著者名も記録する。`--all-targets` の `declared_license_only` は、上流の独立した告知がないものだけを数える。著者名から著作権者や年は推定しない。
 
 | 依存と Cargo の著者名 | 照合した一次配布物と同梱物 |
