@@ -124,18 +124,18 @@ fn controller_curve_survives_the_next_snapshot() {
     let cancel = Cancellation::default();
     let read = r#"
         const curve = nota.get_clip_controllers(clip)[0];
-        return [curve.ctl,curve.points.length,curve.points[1023]];
+        return [curve.ctl,curve.points.length,curve.points[4095]];
     "#;
     let body = format!(
         r#"
-        const points = Array.from({{length:1024}},(_,i)=>({{beat:i/8,value:i%2}}));
+        const points = Array.from({{length:4096}},(_,i)=>({{beat:i/8,value:i%2}}));
         nota.set_clip_controller({{...clip,ctl:'mod',points}});
         {read}
     "#
     );
     let run = stage(&host, &session, &cancel, "change", &body).unwrap();
     let output = host.commit(&mut session, run, &cancel).unwrap();
-    assert_eq!(output.result, json!([1,1024,{"beat":127.875,"value":1}]));
+    assert_eq!(output.result, json!([1,4096,{"beat":511.875,"value":1}]));
     let run = stage(&host, &session, &cancel, "read", read).unwrap();
     assert_eq!(
         host.commit(&mut session, run, &cancel).unwrap().result,
@@ -233,6 +233,36 @@ fn script_catalog_limits_allow_a_full_clip_but_keep_lane_and_selection_limits() 
         output.result,
         json!([4096, 4096, 4096, 4096, 4096, 256, 256, 256, 256])
     );
+}
+
+#[test]
+fn consolidate_accepts_a_full_track_selection() {
+    let (host, mut session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["midiClips"][0]["lengthBeats"] = json!(1);
+    tracks.resize(256, json!({"type":1,"midiClips":[]}));
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let cancel = Cancellation::default();
+    let run = stage(
+        &host,
+        &session,
+        &cancel,
+        "change",
+        r#"
+        const trackIds = nota.get_overview().tracks.map(t => t.id);
+        const args = {trackIds,startBeat:0,endBeat:4};
+        const placed = nota.consolidate_clips(args);
+        return [trackIds.length,JSON.stringify(args).length,placed.length];
+    "#,
+    )
+    .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
+    assert_eq!(output.result[0], 256);
+    assert!(output.result[1].as_u64().unwrap() > 512);
+    assert_eq!(output.result[2], 1);
+    let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["lengthBeats"], 4.);
 }
 
 #[test]
