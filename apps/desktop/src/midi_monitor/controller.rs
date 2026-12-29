@@ -127,7 +127,7 @@ pub(super) struct Controller {
     mapping_edit: Option<(Stamp, Command)>,
     received: u64,
     last: Option<MidiEvent>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     surface_retrying: bool,
     serial: u8,
     channel: u8,
@@ -903,38 +903,7 @@ impl Controller {
     ) {
         self.sync_project(session);
         self.refresh_feedback_destination(devices);
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            if port(ui, "Input", &mut self.preferences.source, &devices.inputs) {
-                self.disconnect();
-                self.error = None;
-            }
-            let available = available(&self.preferences.source, &devices.inputs);
-            if self.input.is_some() {
-                if self.listening_paused && ui.button("Resume monitoring").clicked() {
-                    self.listening_paused = false;
-                    self.remember_profile();
-                    self.sync_surface_claim();
-                }
-                if ui.add(quiet_button("Disconnect input")).clicked() {
-                    self.disconnect();
-                }
-            } else if ui
-                .add_enabled(available, quiet_button("Connect MIDI input"))
-                .clicked()
-                && let Some(port) = &self.preferences.source
-            {
-                match Subscription::open(port.id) {
-                    Ok(input) => {
-                        self.connect_input(input);
-                        self.sync_surface_claim();
-                        self.advance_cutoff();
-                        self.error = None;
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-        });
+        self.show_input(ui, devices);
         if let Some(last) = self.last {
             let words = last
                 .words()
@@ -954,51 +923,7 @@ impl Controller {
         if !self.companion_input {
             self.session_mapping_ui(ui, session);
         }
-        ui.horizontal(|ui| {
-            if port(
-                ui,
-                "Output",
-                &mut self.preferences.destination,
-                &devices.outputs,
-            ) {
-                self.stop_feedback();
-                self.error = None;
-            }
-            let available = available(&self.preferences.destination, &devices.outputs);
-            if self.feedback.is_some() {
-                if ui.add(quiet_button("Disable feedback")).clicked() {
-                    self.stop_feedback();
-                }
-            } else if ui
-                .add_enabled(
-                    available && self.input.is_some(),
-                    quiet_button("Enable feedback"),
-                )
-                .clicked()
-                && let Some(port) = &self.preferences.destination
-            {
-                match MidiOutput::open(port.id) {
-                    Ok(output) => {
-                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-        });
-        if self.feedback.is_some() {
-            ui.label(secondary(
-                "Feedback sends mapped MIDI values to the selected output.",
-            ));
-        }
-        if self.input.is_some()
-            && let Some(profile) = &self.profile.active
-            && !profile.setup.is_empty()
-        {
-            ui.label(secondary(format!(
-                "Feedback also sends the setup messages of {}.",
-                profile.name
-            )));
-        }
+        self.show_feedback(ui, devices);
         ui.horizontal(|ui| {
             ui.add(
                 egui::DragValue::new(&mut self.channel)
@@ -1045,6 +970,107 @@ impl Controller {
                 self.serial
             )));
         }
+        self.show_errors(ui, devices);
+    }
+
+    /// The connection without the packets, the mapping and the test message, for Settings.
+    pub(super) fn show_connection(
+        &mut self,
+        ui: &mut Ui,
+        devices: &MidiInventory,
+        session: Option<&ProjectSession>,
+    ) {
+        self.sync_project(session);
+        self.refresh_feedback_destination(devices);
+        self.show_input(ui, devices);
+        self.show_feedback(ui, devices);
+        self.show_errors(ui, devices);
+    }
+
+    fn show_input(&mut self, ui: &mut Ui, devices: &MidiInventory) {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if port(ui, "Input", &mut self.preferences.source, &devices.inputs) {
+                self.disconnect();
+                self.error = None;
+            }
+            let available = available(&self.preferences.source, &devices.inputs);
+            if self.input.is_some() {
+                if self.listening_paused && ui.button("Resume monitoring").clicked() {
+                    self.listening_paused = false;
+                    self.remember_profile();
+                    self.sync_surface_claim();
+                }
+                if ui.add(quiet_button("Disconnect input")).clicked() {
+                    self.disconnect();
+                }
+            } else if ui
+                .add_enabled(available, quiet_button("Connect MIDI input"))
+                .clicked()
+                && let Some(port) = &self.preferences.source
+            {
+                match Subscription::open(port.id) {
+                    Ok(input) => {
+                        self.connect_input(input);
+                        self.sync_surface_claim();
+                        self.advance_cutoff();
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+    }
+
+    fn show_feedback(&mut self, ui: &mut Ui, devices: &MidiInventory) {
+        ui.horizontal(|ui| {
+            if port(
+                ui,
+                "Output",
+                &mut self.preferences.destination,
+                &devices.outputs,
+            ) {
+                self.stop_feedback();
+                self.error = None;
+            }
+            let available = available(&self.preferences.destination, &devices.outputs);
+            if self.feedback.is_some() {
+                if ui.add(quiet_button("Disable feedback")).clicked() {
+                    self.stop_feedback();
+                }
+            } else if ui
+                .add_enabled(
+                    available && self.input.is_some(),
+                    quiet_button("Enable feedback"),
+                )
+                .clicked()
+                && let Some(port) = &self.preferences.destination
+            {
+                match MidiOutput::open(port.id) {
+                    Ok(output) => {
+                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if self.feedback.is_some() {
+            ui.label(secondary(
+                "Feedback sends mapped MIDI values to the selected output.",
+            ));
+        }
+        if self.input.is_some()
+            && let Some(profile) = &self.profile.active
+            && !profile.setup.is_empty()
+        {
+            ui.label(secondary(format!(
+                "Feedback also sends the setup messages of {}.",
+                profile.name
+            )));
+        }
+    }
+
+    fn show_errors(&self, ui: &mut Ui, devices: &MidiInventory) {
         if let Some(error) = &devices.error {
             ui.label(RichText::new(error).size(12.0).color(DANGER));
         }

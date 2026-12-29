@@ -104,7 +104,7 @@ fn f1984_the_assistant_page_sets_the_model_and_still_asks_before_another_compute
 #[test]
 fn f2085_the_library_page_lists_the_folders_on_the_start_screen() {
     let mut pages = Pages::new(|_| {});
-    assert!(pages.app.workspace.is_none());
+    assert!(pages.app.show_welcome);
     pages.open(Page::Library);
     let output = pages.frame(vec![]);
     let tree = output.platform_output.accesskit_update.unwrap();
@@ -123,7 +123,9 @@ fn f2085_the_library_page_lists_the_folders_on_the_start_screen() {
         })
         .collect::<Vec<_>>();
     places.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let order: Vec<_> = places.iter().map(|(_, text)| text.as_str()).collect();
+    let mut order: Vec<_> = places.iter().map(|(_, text)| text.as_str()).collect();
+    // A heading and the region under it carry the same name.
+    order.dedup();
     assert_eq!(
         order,
         [
@@ -131,5 +133,58 @@ fn f2085_the_library_page_lists_the_folders_on_the_start_screen() {
             "Content folders",
             "Record a version on save"
         ]
+    );
+}
+
+/// PreferencesWindow.cs 732 and PreferencesWindow.Controllers.cs 24-141.
+#[test]
+fn f1984_the_midi_page_offers_the_controller_and_connects_it_only_when_asked() {
+    let mut pages = Pages::new(|_| {});
+    let port = |id, name: &str| ndms_io::MidiPortInfo {
+        id,
+        name: name.into(),
+    };
+    pages.app.midi_monitor = crate::midi_monitor::Monitor::load(None, Some(pages.root.path()));
+    pages
+        .app
+        .settings
+        .set_midi_inventory(Ok(ndms_io::MidiInventory {
+            backend: None,
+            inputs: vec![port(7, "Synthetic surface")],
+            outputs: vec![port(8, "Synthetic lights")],
+            error: None,
+        }));
+    pages.open(Page::Midi);
+    let output = pages.frame(vec![]);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let place = |text: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+            .unwrap_or_else(|| panic!("no {text}"))
+            .1
+            .bounds()
+            .unwrap()
+            .y0
+    };
+    let order = [
+        "Performance MIDI inputs",
+        "Controllers",
+        "Connect MIDI input",
+        "Enable feedback",
+        "Reload profiles",
+        "Open profiles folder",
+        "Enable MPE input",
+    ]
+    .map(place);
+    assert!(order.windows(2).all(|pair| pair[0] <= pair[1]), "{order:?}");
+    for _ in 0..3 {
+        pages.frame(vec![]);
+    }
+    assert!(!pages.shows("Disconnect input"));
+    assert!(!pages.shows("Disable feedback"));
+    assert!(
+        !pages.shows("Send test CC"),
+        "the test tools stay in the device window"
     );
 }

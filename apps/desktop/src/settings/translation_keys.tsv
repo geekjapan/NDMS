@@ -395,6 +395,7 @@ preferences.audio_engine_subtitle	Audio playback from disk or memory
 preferences.command_palette	Command palette
 preferences.content_folders	Content folders
 preferences.content_folders_and_version_history	Content folders and version history
+preferences.controllers.title	Controllers
 preferences.custom	custom
 preferences.default	default
 preferences.default_instrument_none	None (empty)

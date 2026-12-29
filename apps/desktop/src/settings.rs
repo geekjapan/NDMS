@@ -2301,6 +2301,7 @@ impl Language {
             }
             "Choose and name recording inputs" => "録音入力の選択と名前の設定",
             "MIDI input ports and per-note expression" => "MIDI 入力ポートとノートごとの表現",
+            "Controllers" => "コントローラー",
             "Play notes or drive mapped controls" => "ノートの演奏や割り当てた操作",
             "Plug-in folders, scanning and visibility" => "プラグインのフォルダー、スキャン、表示",
             "Phones and tablets on this network" => {
@@ -3357,6 +3358,8 @@ pub(crate) enum ConnectionPage {
     Downloads,
     /// The sample folders and the projects folder, on the Library page.
     Folders,
+    /// The MIDI controller and its profile, on the MIDI page.
+    Controllers,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3442,7 +3445,9 @@ impl Page {
             Self::Connection(ConnectionPage::Inputs) => {
                 ("Inputs", "Choose and name recording inputs", '◎')
             }
-            Self::Midi => ("MIDI", "MIDI input ports and per-note expression", '♫'),
+            Self::Midi | Self::Connection(ConnectionPage::Controllers) => {
+                ("MIDI", "MIDI input ports and per-note expression", '♫')
+            }
             Self::Connection(ConnectionPage::Gamepads) => {
                 ("Gamepads", "Play notes or drive mapped controls", '🎮')
             }
@@ -3888,7 +3893,6 @@ fn midi_input_choices(
 ) -> bool {
     let language = draft.ui_language();
     let tr = |s| language.text(s);
-    ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
     ui.small(tr("Connect audio output to play armed instrument tracks."));
     ui.small(tr("Connection status shows live playback."));
@@ -4694,6 +4698,18 @@ impl Settings {
                                     &mut draft.show_graphics_fps,
                                 );
                             } else {
+                                // PreferencesWindow.cs 732: inputs, controllers, then MPE.
+                                if self.page == Page::Midi {
+                                    refresh_midi = midi_input_choices(
+                                        ui,
+                                        draft,
+                                        &self.performance_midi_connections,
+                                    );
+                                    ui.separator();
+                                    ui.strong(tr("Controllers"));
+                                    connection_panel(ConnectionPage::Controllers, ui, draft);
+                                    ui.separator();
+                                }
                                 self.page.show(
                                     ui,
                                     draft,
@@ -4709,13 +4725,6 @@ impl Settings {
                                         &translation,
                                         self.plugin_scan_root.as_deref(),
                                         &mut self.storage_error,
-                                    );
-                                }
-                                if self.page == Page::Midi {
-                                    refresh_midi = midi_input_choices(
-                                        ui,
-                                        draft,
-                                        &self.performance_midi_connections,
                                     );
                                 }
                             }

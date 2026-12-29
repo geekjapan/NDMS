@@ -3588,6 +3588,17 @@ impl Desktop {
                     actions,
                 ),
                 ConnectionPage::Folders => self.browser.show_library_folders(ui),
+                ConnectionPage::Controllers => {
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    if let Some(inventory) = draft.midi_devices().cloned() {
+                        self.midi_monitor.show_settings(
+                            ui,
+                            &inventory,
+                            self.workspace.as_ref().map(|workspace| &workspace.session),
+                            self.recording.capturing(),
+                        );
+                    }
+                }
                 ConnectionPage::Assistant => self.assistant.show_model_settings(
                     ui,
                     self.recording.capturing(),

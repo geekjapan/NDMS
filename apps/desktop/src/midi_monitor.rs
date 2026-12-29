@@ -233,43 +233,7 @@ impl Monitor {
             .show(ui, primary_inventory.as_ref(), session, selected);
         self.refresh_controller_profile(&primary_inventory.as_ref().inputs);
         ui.collapsing("Controller profiles", |ui| {
-            let mut picked = None;
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose profile JSON files…").clicked() {
-                    picked = crate::chooser::FileDialog::new()
-                        .set_title("Choose controller profile files")
-                        .add_filter("Controller profiles", &["json"])
-                        .pick_files();
-                }
-                if (self.profile_folder.is_some() || self.profile_files.count() > 0)
-                    && ui.button("Reload profiles").clicked()
-                {
-                    self.reload_local_profiles();
-                }
-                if self.profile_files.count() > 0 {
-                    if ui.button("Clear selected files").clicked() {
-                        picked = Some(Vec::new());
-                    }
-                    ui.label(format!("{} selected", self.profile_files.count()));
-                }
-            });
-            if let Some(paths) = picked {
-                self.select_profile_files(paths);
-            }
-            if let Some(folder) = &self.profile_folder {
-                ui.label(format!("User profiles folder: {}", folder.display()));
-            }
-            if self.controller.input_connected() {
-                self.controller.show_profile(ui, &self.profiles);
-                self.show_profile_editor(ui, capture_active, |port| {
-                    ndms_io::inventory().is_ok_and(|inventory| {
-                        controller::unique_profile_port(port, &inventory.inputs)
-                    })
-                });
-            }
-            for warning in &self.profiles.warnings {
-                ui.label(warning);
-            }
+            self.show_profiles(ui, capture_active);
         });
         self.controller.refresh_minilab_pair(inventory);
         self.show_minilab_companion(ui, inventory, session, selected);
@@ -280,6 +244,73 @@ impl Monitor {
                 controller.rematch_profile(&self.profiles);
                 controller.mapping_ui(ui, session, selected);
             });
+        }
+    }
+
+    /// The controllers on the MIDI page of Settings (PreferencesWindow.Controllers.cs 24-141).
+    /// NDMS drives one controller, and only after the user connects it.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn show_settings(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        inventory: &ndms_io::MidiInventory,
+        session: Option<&ProjectSession>,
+        capture_active: bool,
+    ) {
+        let reserved = self.companion.refresh_feedback_destination(inventory);
+        let primary_inventory = inventory_without_output(inventory, reserved);
+        self.controller
+            .show_connection(ui, primary_inventory.as_ref(), session);
+        self.refresh_controller_profile(&primary_inventory.as_ref().inputs);
+        self.show_profiles(ui, capture_active);
+        self.controller.refresh_minilab_pair(inventory);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn show_profiles(&mut self, ui: &mut eframe::egui::Ui, capture_active: bool) {
+        let mut picked = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Choose profile JSON files…").clicked() {
+                picked = crate::chooser::FileDialog::new()
+                    .set_title("Choose controller profile files")
+                    .add_filter("Controller profiles", &["json"])
+                    .pick_files();
+            }
+            if (self.profile_folder.is_some() || self.profile_files.count() > 0)
+                && ui.button("Reload profiles").clicked()
+            {
+                self.reload_local_profiles();
+            }
+            if let Some(folder) = &self.profile_folder
+                && ui.button("Open profiles folder").clicked()
+            {
+                self.controller.error = std::fs::create_dir_all(folder)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| crate::file_reveal::reveal_folder(folder))
+                    .err();
+            }
+            if self.profile_files.count() > 0 {
+                if ui.button("Clear selected files").clicked() {
+                    picked = Some(Vec::new());
+                }
+                ui.label(format!("{} selected", self.profile_files.count()));
+            }
+        });
+        if let Some(paths) = picked {
+            self.select_profile_files(paths);
+        }
+        if let Some(folder) = &self.profile_folder {
+            ui.label(format!("User profiles folder: {}", folder.display()));
+        }
+        if self.controller.input_connected() {
+            self.controller.show_profile(ui, &self.profiles);
+            self.show_profile_editor(ui, capture_active, |port| {
+                ndms_io::inventory()
+                    .is_ok_and(|inventory| controller::unique_profile_port(port, &inventory.inputs))
+            });
+        }
+        for warning in &self.profiles.warnings {
+            ui.label(warning);
         }
     }
 
