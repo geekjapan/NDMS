@@ -1079,6 +1079,25 @@ impl ProjectSession {
         device: DeviceId,
         gain: ndms_effects::UtilityGain,
     ) -> Result<Stamp, SessionError> {
+        self.edit_master_utility_gain(expected, device, gain.db(), true)
+    }
+
+    /// Return Gain to 0 dB. Unlike a gain match, this needs no measurement and works while bypassed.
+    pub fn reset_master_utility_gain(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+    ) -> Result<Stamp, SessionError> {
+        self.edit_master_utility_gain(expected, device, 0.0, false)
+    }
+
+    fn edit_master_utility_gain(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        gain: f32,
+        measured: bool,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let slot = self
             .current
@@ -1089,25 +1108,28 @@ impl ProjectSession {
             expected,
             |edit| {
                 let node = &mut edit.manifest["master"]["devices"][slot];
-                if code(node, DeviceKind::Audio)? != 4 || node["bypassed"] == true {
+                if code(node, DeviceKind::Audio)? != 4 {
+                    return Err(SessionError::InvalidEdit("expected a Master Utility"));
+                }
+                if measured && node["bypassed"] == true {
                     return Err(SessionError::InvalidEdit(
                         "expected an enabled Master Utility",
                     ));
                 }
-                if node["params"][0].as_f64().unwrap_or_default() as f32 == gain.db() {
+                if node["params"][0].as_f64().unwrap_or_default() as f32 == gain {
                     return Ok(());
                 }
                 let params = list(node, "params")?;
                 if let Some(first) = params.first_mut() {
-                    *first = json!(gain.db());
+                    *first = json!(gain);
                 } else {
-                    params.push(json!(gain.db()));
+                    params.push(json!(gain));
                 }
                 ndms_racks::links::CvTarget::Audio(slot).set_base(
                     &mut edit.manifest,
                     LinkOwner::Master,
                     0,
-                    gain.db(),
+                    gain,
                 );
                 Ok(())
             },
