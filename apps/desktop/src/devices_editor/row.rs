@@ -315,6 +315,7 @@ impl DeviceEditor {
         if row.stacked {
             self.add_key(ui, vec2(ui.available_width(), HEADER));
         } else {
+            self.sends(ui, row.height, chain, commands);
             self.add_key(ui, vec2(ADD, row.height));
             self.tools(ui, chain, row, commands);
         }

@@ -1266,6 +1266,23 @@ pub(crate) fn number_response_with_unit(
     .inner
 }
 
+/// Draws the sends of a device row. Tab goes round their amounts alone.
+pub(crate) fn send_amounts<R>(ui: &mut Ui, stamp: Stamp, add: impl FnOnce(&mut Ui) -> R) -> R {
+    numeric::apart(ui, stamp, add)
+}
+
+/// The amount of a send as the mixer types and shows it.
+pub(crate) fn send_amount(
+    ui: &mut Ui,
+    value: f64,
+    name: &str,
+    stamp: Stamp,
+) -> (Option<f64>, egui::Response) {
+    let scale = numeric::Scale::Send;
+    let (edit, field, _) = mixer_number(ui, value, 0.0..=2.0, scale, name, stamp);
+    (edit, field)
+}
+
 fn mixer_number(
     ui: &mut Ui,
     original: f64,

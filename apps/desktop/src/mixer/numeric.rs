@@ -183,6 +183,34 @@ pub(super) fn begin(ui: &Ui, stamp: Stamp) {
     }
 }
 
+type Fields = Vec<(Id, egui::LayerId)>;
+type NextField = Option<(Stamp, Id)>;
+
+/// Draws value fields that Tab goes round on their own, apart from the fields of the mixer.
+pub(super) fn apart<R>(ui: &mut Ui, stamp: Stamp, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let own = ui.id().with(FIELDS);
+    let exchange = |ui: &Ui| {
+        ui.data_mut(|data| {
+            let (fields, next) = (Id::new(FIELDS), Id::new(NEXT_FIELD));
+            let current = (
+                data.remove_temp::<Fields>(fields).unwrap_or_default(),
+                data.remove_temp::<NextField>(next).flatten(),
+            );
+            let (mine, after) = data
+                .remove_temp::<(Fields, NextField)>(own)
+                .unwrap_or_default();
+            data.insert_temp(fields, mine);
+            data.insert_temp(next, after);
+            data.insert_temp(own, current);
+        });
+    };
+    exchange(ui);
+    begin(ui, stamp);
+    let result = add(ui);
+    exchange(ui);
+    result
+}
+
 pub(super) fn select_all(ui: &Ui, id: Id, initial: &str) -> bool {
     let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
         return false;

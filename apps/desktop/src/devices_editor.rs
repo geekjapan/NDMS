@@ -67,6 +67,7 @@ mod replacement_tests;
 mod rhythm;
 mod row;
 mod sampler;
+mod sends;
 pub(crate) use sampler::FileDrop as SamplerFileDrop;
 mod selection;
 pub(crate) mod sidechain;
