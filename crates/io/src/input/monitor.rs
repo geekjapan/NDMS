@@ -207,6 +207,60 @@ mod tests {
     use ndms_realtime::GraphStamp;
 
     #[test]
+    fn f0859_cross_rate_monitor_preserves_phase_and_filters_above_output_nyquist() {
+        use std::f64::consts::TAU;
+        for rate in [44_100, 96_000] {
+            let (mut writer, port) = input_port(
+                InputConfig {
+                    device_id: "test".into(),
+                    device_name: "fixture".into(),
+                    sample_rate: rate,
+                    channels: 2,
+                    buffer_frames: None,
+                    latency_frames: None,
+                },
+                &[true; 2],
+            )
+            .unwrap();
+            let route = HardwareMonitorRoute {
+                track_id: 1,
+                first_channel: 0,
+                width: 2,
+            };
+            let (_input, mut outputs) = port.device().start_monitors(1, &[route], 48_000).unwrap();
+            let signal: Vec<_> = (0..rate / 10)
+                .map(|frame| {
+                    let t = TAU * f64::from(frame) / f64::from(rate);
+                    [
+                        (1500.0 * t).sin() as f32,
+                        if rate > 48_000 {
+                            (36_000.0 * t).cos() as f32
+                        } else {
+                            0.0
+                        },
+                    ]
+                })
+                .collect();
+            let mut output = vec![[0.0; 2]; 4801];
+            let mut n = 0;
+            // The FIR must retain history and sub-sample phase across non-integral block ratios.
+            for (i, block) in signal.chunks(257).enumerate() {
+                writer.push((i * 257) as i64, 1, block.as_flattened());
+                n += outputs[0].sink.mix(1, &mut output[n..], 1.0);
+            }
+            assert_eq!(n, 4800);
+            for (i, &[pass, stop]) in output[..n].iter().enumerate().skip(48) {
+                let t = i as f64 / 48_000.0 - (TAPS / 2) as f64 / f64::from(rate);
+                assert!(
+                    (f64::from(pass) - (TAU * 1500.0 * t).sin()).abs() < 0.002,
+                    "{rate} Hz, frame {i}: {pass}"
+                );
+                assert!(stop.abs() < 0.002, "{rate} Hz, frame {i}: {stop}");
+            }
+        }
+    }
+
+    #[test]
     fn f0859_two_monitors_run_when_stopped_and_playing_and_resume_clips_on_revoke() {
         let root = tempfile::tempdir().unwrap();
         ndms_media::Audio {
