@@ -8,12 +8,13 @@ fn summarize(label: &str, times: &mut [u128], budget: u128) {
     times.sort_unstable();
     let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
     println!(
-        "{label} n={} ns p50={} p95={} p99={} max={} late={}",
+        "{label} n={} ns p50={} p95={} p99={} max={} mean={} late={}",
         times.len(),
         percentile(50),
         percentile(95),
         percentile(99),
         times.last().unwrap(),
+        times.iter().sum::<u128>() / times.len() as u128,
         times.iter().filter(|&&ns| ns > budget).count()
     );
 }
@@ -129,11 +130,9 @@ fn chamber_callback_latency() {
                 observer.read_scope(&mut scope);
                 assert_eq!(scope[18], 1.0);
             }
-            summarize(
-                if resize { "resize" } else { "install" },
-                &mut install,
-                budget,
-            );
+            let change = if resize { "resize" } else { "install" };
+            println!("{change} by_phase_ns={install:?}");
+            summarize(change, &mut install, budget);
             summarize(
                 if resize { "resize_morph" } else { "morph" },
                 &mut morph,
