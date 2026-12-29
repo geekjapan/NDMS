@@ -254,7 +254,8 @@ impl Editor {
                     Some(Err(error)) => {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("Waveform unavailable").color(theme::WARNING),
+                                egui::RichText::new("Waveform unavailable")
+                                    .color(theme::role("Warning")),
                             )
                             .truncate(),
                         )

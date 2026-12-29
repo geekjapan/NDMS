@@ -106,7 +106,15 @@ pub(super) fn show(
     response.widget_info(|| {
         egui::WidgetInfo::slider(response.enabled(), visual, "Grain read position")
     });
-    paint(ui, frame, plot, visual as f32, display, hover_drop);
+    let dragging = pointer_position.is_some() && !committed;
+    paint(
+        ui,
+        frame,
+        plot,
+        (visual as f32, dragging),
+        display,
+        hover_drop,
+    );
     instrument_control(ui, &response, card, chain, control.index);
     if pointer_position.is_some() {
         record_touch(ui, card, chain, control.index, Some((visual, committed)));
@@ -122,7 +130,14 @@ pub(super) fn show(
     (edit, drop)
 }
 
-fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, hover_drop: bool) {
+fn paint(
+    ui: &Ui,
+    frame: Rect,
+    plot: Rect,
+    (position, dragging): (f32, bool),
+    display: Display<'_>,
+    hover_drop: bool,
+) {
     let painter = ui.painter();
     // GrainWaveViz.cs:26-187.
     painter.rect(
@@ -186,9 +201,10 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         }
     }
     if display.band.is_some() {
+        let ink = role(if dragging { "AccentBright" } else { "Accent" });
         painter.extend(Shape::dashed_line(
             &[egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.3, role("Accent")),
+            Stroke::new(1.3, ink),
             3.0,
             3.0,
         ));

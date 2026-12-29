@@ -215,10 +215,10 @@ fn grain_position_drag_survives_save_and_undo_and_rejects_stale_release() {
         vec![Event::PointerMoved(to)],
     );
     assert!(commands.is_empty());
-    // GrainWaveViz.cs:28.
+    // GrainWaveViz.cs:29.
     assert!(preview.shapes.iter().any(
         |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
-        if stroke.color == theme::role("Accent") && (points[0].x - to.x).abs() < 0.2)
+        if stroke.color == theme::role("AccentBright") && (points[0].x - to.x).abs() < 0.2)
     ));
     let (_, edits) = screen(&ctx, &mut editor, &session, width, vec![pointer(to, false)]);
     assert!(
