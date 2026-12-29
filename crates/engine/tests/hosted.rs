@@ -594,6 +594,24 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
         assert_eq!(renderer.render(192, partition).unwrap().frames[..], main);
     }
 
+    // The Macro is 1 and holds from frame 0. Its cable takes the place of the level's lane.
+    let mut wired = project.manifest().clone();
+    wired["tracks"][0]["modulators"] = json!([{"id":1,"kind":4,"depth":1.0}]);
+    wired["tracks"][0]["cvLinks"] =
+        json!([{"source":1,"targetKind":1,"device":-1,"param":0,"base":0.5,"depth":0.25}]);
+    let wired = project.with_manifest(wired).unwrap();
+    for partition in [11, 64, 128] {
+        let mut renderer = offline(&wired).unwrap();
+        let mut tap = [[0.0; 2]; 192];
+        for tap in tap.chunks_mut(partition) {
+            let mut main = vec![[0.0; 2]; tap.len()];
+            renderer.process_track_tap(&mut main, 0, tap).unwrap();
+        }
+        assert_eq!(tap[..77], [[0.0; 2]; 77]);
+        assert_eq!(tap[77..133], [[0.75; 2]; 56]);
+        assert_eq!(tap[133..], [[0.0; 2]; 59]);
+    }
+
     let (mut control, endpoint) = start_binary_playback_for_callback(
         PlaybackConfig {
             worker,
@@ -606,7 +624,12 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
         BLOCK_FRAMES,
     )
     .unwrap();
-    assert!(matches!(event(&mut control), PluginEvent::Ready(info) if info.instrument));
+    let PluginEvent::Ready(info) = event(&mut control) else {
+        panic!("the instrument did not start");
+    };
+    assert!(info.instrument);
+    let defaults: Vec<_> = info.parameters.iter().map(|p| p.default).collect();
+    assert_eq!(control.starting_values(), defaults);
     let control = Arc::new(Mutex::new(control));
     let insert = PreparedHostedInsert::new_instrument(0, endpoint, control).unwrap();
     let mut renderer = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();

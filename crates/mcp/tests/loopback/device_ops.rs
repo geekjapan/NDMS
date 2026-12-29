@@ -164,6 +164,12 @@ fn f2211_master_true_stereo_chamber_keeps_approved_text_through_undo_and_redo() 
     loads_chamber_impulse(4, true);
 }
 
+#[test]
+fn loads_the_stored_channels_of_a_multichannel_chamber_impulse() {
+    loads_chamber_impulse(3, false);
+    loads_chamber_impulse(6, false);
+}
+
 fn loads_chamber_impulse(channels: u16, master: bool) {
     use std::sync::Arc;
 
@@ -216,7 +222,7 @@ fn loads_chamber_impulse(channels: u16, master: bool) {
     server.poll(&mut session);
     let mut frames = vec![[0.0; 2]; 96];
     frames[12] = [1.0, 0.5];
-    let right = (channels == 4).then(|| {
+    let right = (channels >= 4).then(|| {
         let mut frames = vec![[0.0; 2]; 96];
         frames[12] = [-0.25, -0.75];
         Arc::new(ndms_media::Audio {
@@ -287,7 +293,16 @@ fn loads_chamber_impulse(channels: u16, master: bool) {
     ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
     assert_eq!(
         u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
-        u32::from(channels)
+        match channels {
+            0..=2 => u32::from(channels),
+            3 => 2,
+            _ => 4,
+        }
+    );
+    // A decoded multichannel source is stored as it was cut. Others lose their lead here.
+    assert_eq!(
+        u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+        if matches!(channels, 3 | 6) { 96 } else { 92 }
     );
     if channels == 4 {
         let text_args =

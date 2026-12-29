@@ -613,3 +613,169 @@ fn mosaic_imports_and_relinks_a_soundfont_over_128_mib() {
     let copied = layout.copy_soundfont_samples(&large, File::open(&large).unwrap(), || false);
     assert_eq!(copied.unwrap().len(), 1);
 }
+
+/// Import on a worker, install on Track 1 and return the report.
+fn install_sfz(
+    session: &mut ProjectSession,
+    source: &Path,
+    open: impl FnMut(&str) -> std::io::Result<Option<File>>,
+) -> Value {
+    let options = MosaicImportOptions::Sfz(String::new());
+    let (preset, report) =
+        prepare_script_mosaic_import(&options, File::open(source).unwrap(), open, || false)
+            .unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset,
+            }],
+        )
+        .unwrap();
+    report
+}
+
+#[test]
+fn sfz_import_plays_flac_and_mp3_and_counts_what_it_cannot_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let sfz = root.join("Mixed.sfz");
+    let wav = fs::read(write_sfz(root, &sfz)).unwrap();
+    let flac = include_bytes!("../../../import/tests/fixtures/impulses.flac");
+    let mp3 = include_bytes!("../../../import/tests/fixtures/impulses.mp3");
+    fs::write(root.join("a.flac"), flac).unwrap();
+    fs::write(root.join("b.mp3"), mp3).unwrap();
+    fs::write(root.join("cut.wav"), &wav[..wav.len() / 2]).unwrap();
+    fs::write(root.join("broken.wav"), b"not audio").unwrap();
+    fs::write(
+        &sfz,
+        b"#include \"absent.inc\"\n<region> sample=lost.wav key=59\n\
+         <region> sample=a.flac key=61\n<region> sample=broken.wav key=62\n\
+         <region> sample=b.mp3 key=63\n<region> sample=lost.wav key=64\n\
+         <region> sample=cut.wav key=60\n// Gr\xf6\xdfe",
+    )
+    .unwrap();
+    let mut asked = Vec::new();
+    let mut session = fixture_session();
+    let report = install_sfz(&mut session, &sfz, |name| {
+        asked.push(name.to_owned());
+        let path = root.join(name);
+        path.is_file().then(|| File::open(path)).transpose()
+    });
+    // SfzImporter.cs 180 adds one for each region whose file is not there.
+    assert_eq!(
+        report,
+        json!({"summary":"Imported 3 zones; 3 missing", "imported":3, "groups":1, "samples":3,
+            "regions":6, "includes":1, "missing":3, "missingIncludes":1, "ignoredFamilies":0,
+            "controllers":[]})
+    );
+    assert_eq!(
+        asked,
+        [
+            "absent.inc",
+            "lost.wav",
+            "a.flac",
+            "broken.wav",
+            "b.mp3",
+            "cut.wav"
+        ]
+    );
+    let track = session.track_id(0).unwrap();
+    let zones = session.mosaic_zone_layout(track).unwrap();
+    assert_eq!(
+        zones.iter().map(|z| (z.file, z.root)).collect::<Vec<_>>(),
+        [(0, 61), (1, 63), (2, 60)]
+    );
+    assert_plays(&session);
+
+    let samples = &session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"];
+    let frames: Vec<_> = samples
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let path = Path::new(row["sample"].as_str().unwrap());
+            Audio::read(path).unwrap().frames.len()
+        })
+        .collect();
+    // The cut file keeps its whole mono float frames, as in AudioImport.cpp 147-192.
+    assert_eq!([frames[0], frames[2]], [5000, (wav.len() / 2 - 44) / 4]);
+}
+
+#[test]
+fn device_state_counts_an_imported_sample_that_no_longer_reads() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let sfz = root.join("Pair.sfz");
+    for name in ["a.wav", "b.wav"] {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 131_072],
+        }
+        .write_wav_with_channels(&root.join(name), 2)
+        .unwrap();
+    }
+    fs::write(
+        &sfz,
+        "<region> sample=a.wav key=60\n<region> sample=b.wav key=61",
+    )
+    .unwrap();
+    let mut session = fixture_session();
+    install_sfz(&mut session, &sfz, |name| {
+        File::open(root.join(name)).map(Some)
+    });
+    let track = session.track_id(0).unwrap();
+    let samples = &session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"];
+    let second = Path::new(samples[1]["sample"].as_str().unwrap()).to_owned();
+    let mut server = McpServer::start(0).unwrap();
+    for (missing, megabytes) in [(0, 2.0), (1, 1.0)] {
+        if missing == 1 {
+            fs::write(&second, "not audio").unwrap();
+        }
+        owner(&mut server, &mut session, |client| {
+            let device = json!({"track":track,"chain":"instrument"});
+            let state = client.tool("get_device_state", json!({ "device": device }), None);
+            let readouts = &result(&state)["readouts"];
+            assert_eq!(readouts["files"], 2);
+            assert_eq!(readouts["missingFiles"], missing);
+            assert_eq!(readouts["ramMb"], megabytes);
+        });
+    }
+}
+
+#[test]
+fn sfz_import_streams_more_than_128_mib_and_16_mi_frames() {
+    const FRAMES: usize = 17_000_000;
+    let folder = tempfile::tempdir().unwrap();
+    let sfz = folder.path().join("Large.sfz");
+    let path = folder.path().join("large.wav");
+    let head = Audio {
+        sample_rate: 48_000,
+        frames: (0..4800)
+            .map(|i| [((i % 96) as f32 - 48.0) * 0.005; 2])
+            .collect(),
+    };
+    let mut file = File::create(&path).unwrap();
+    Audio::write_wav_header(&mut file, 48_000, FRAMES, 2).unwrap();
+    head.write_wav_pcm(&mut file, 2).unwrap();
+    // The rest stays a hole, so the source takes no room on the disk.
+    file.set_len(44 + FRAMES as u64 * 8).unwrap();
+    assert!(file.metadata().unwrap().len() > 128 * 1024 * 1024);
+    fs::write(&sfz, "<region> sample=large.wav key=60").unwrap();
+    let mut session = fixture_session();
+    let report = install_sfz(&mut session, &sfz, |name| {
+        File::open(folder.path().join(name)).map(Some)
+    });
+    assert_eq!(report["summary"], "Imported 1 zone");
+    let document = session.document();
+    let slot = &document.manifest()["tracks"][0]["instrument"]["mosaicSamples"][0]["sample"];
+    let staged = Path::new(slot.as_str().unwrap());
+    assert_eq!(fs::metadata(staged).unwrap().len(), 44 + FRAMES as u64 * 8);
+    // Neither the decoded audio nor an open file stays with the edit.
+    assert!(document.resident_sample(staged).is_none());
+    assert!(document.streamed_sample(staged).is_none());
+    assert_plays(&session);
+}

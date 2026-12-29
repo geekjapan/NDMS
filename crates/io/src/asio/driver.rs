@@ -7,15 +7,10 @@ mod windows;
 
 use std::time::Instant;
 
+pub use crate::AsioDriver as DriverInfo;
 pub use session::DriverConfig;
 use session::{FAILED, RATE, Render};
 use windows::{Control, ROUTE};
-
-#[derive(Debug, Clone)]
-pub struct DriverInfo {
-    pub id: String,
-    pub name: String,
-}
 
 pub(crate) fn enumerate() -> Result<Vec<DriverInfo>, String> {
     windows::enumerate()

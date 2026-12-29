@@ -33,6 +33,7 @@ mod tests;
 
 pub(super) const KIND: i32 = 12;
 const STEPS: usize = 16;
+const PERCENT: Quantity = Quantity::Linear(0., 100., "%", 0);
 const BANK_NAMES: [&str; 4] = ["A", "B", "C", "D"];
 const VOICES: [&str; 8] = [
     "Kick",
@@ -593,10 +594,10 @@ fn voice_sample<'a>(
     card: Card<'a>,
     voice: u8,
 ) -> Option<VoiceSample<'a>> {
-    super::array(&card.value["voiceSamples"])
-        .iter()
-        .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
-        .find_map(|row| {
+    let rows = super::array(&card.value["voiceSamples"]);
+    ndms_instruments::rhythm_voice_row(rows, voice.into())
+        .map(|row| &rows[row])
+        .and_then(|row| {
             let path = row["sample"].as_str().filter(|path| !path.is_empty())?;
             let name = row["name"]
                 .as_str()
@@ -710,7 +711,7 @@ fn sound(
                 region,
                 wave.as_deref(),
                 [5, 13].map(|first| live.scope.get(first + usize::from(voice)).copied()),
-                (card, chain, voice),
+                (chain, voice),
                 lookup,
                 edit,
             ) {
@@ -724,9 +725,9 @@ fn sound(
     graph.header_response.on_hover_text(if region && !sample {
         "Click the waveform or drop audio to replace the missing sample"
     } else if sample {
-        "Drag to edit start and end · ⌥-click to type · Double-click to replace · Drop audio to load"
+        "Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load"
     } else {
-        "Drag across for decay, up for tune · Shift for fine · ⌥-click to type"
+        "Drag across for decay, up for tune · Shift for fine · Alt-click to type"
     });
     ui.collapsing("Voice controls", |ui| {
         let mut controls = VOICE_CONTROLS;
@@ -769,7 +770,7 @@ fn sound_graph(
     sample: bool,
     waveform: Option<&source::Sample>,
     [flash, position]: [Option<f32>; 2],
-    (card, chain, voice): (Card<'_>, Chain<'_>, u8),
+    (chain, voice): (Chain<'_>, u8),
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) -> Option<Response> {
@@ -801,9 +802,11 @@ fn sound_graph(
         .filter(|g| g.stamp == stamp && g.frame + 1 >= frame);
     if input.cancelled || (sample && waveform.is_none()) {
         gesture = None;
-    } else if let Some((origin, _)) = input.press.filter(|(_, modifiers)| {
-        !modifiers.alt && (response.is_pointer_button_down_on() || response.clicked())
-    }) {
+    } else if let Some((origin, _)) = input
+        .press
+        .filter(|(_, modifiers)| !modifiers.alt)
+        .filter(|_| response.is_pointer_button_down_on() || response.clicked())
+    {
         let x = pointer_x(origin.x);
         gesture = Some(GraphGesture {
             origin,
@@ -815,10 +818,8 @@ fn sound_graph(
         });
     }
     if let Some(mut gesture) = gesture {
-        if let Some(at) = input
-            .at
-            .filter(|_| !sample || response.dragged() || response.drag_stopped())
-        {
+        // The second press of a double-click only loads a file.
+        if let Some(at) = input.at.filter(|_| !sample || !response.double_clicked()) {
             if sample {
                 let x = pointer_x(at.x);
                 let stop = end(gesture.values).max(0.01);
@@ -933,25 +934,64 @@ fn sound_graph(
         let lit = flash.is_some_and(|flash| flash > 0.3);
         contour(painter, rect, usize::from(voice), values, punch, lit);
     }
-    entry(
+    if !sample {
+        let half = egui::vec2(0.5 * rect.width(), 0.);
+        super::parameters::cv_control_region(ui, &response, a, rect.with_max_x(rect.center().x));
+        super::parameters::cv_control_region(ui, &response, b, rect.translate(half));
+    }
+
+    // RhythmInstrumentCard.cs:423-435 and 451-458: the lines and the contour also take typed values.
+    let owner = chain
+        .session
+        .device_id(chain.track, DeviceKind::Instrument, 0)?;
+    let shown = if sample {
+        [("Start", values[0]), ("End", end(values))]
+    } else {
+        [("Decay", values[0]), ("Tune", values[1])]
+    };
+    let hit = if !sample {
+        Some(0)
+    } else {
+        input.at.filter(|_| waveform.is_some()).map(|at| {
+            let x = pointer_x(at.x);
+            usize::from((x - shown[0].1).abs() > (x - shown[1].1).abs())
+        })
+    };
+    let fields = shown.map(|(label, value)| Field {
+        label,
+        center: egui::pos2(
+            rect.left() + rect.width() * if sample { value } else { 0.5 },
+            rect.center().y,
+        ),
+        initial: PERCENT.format(f64::from(value)),
+    });
+    graph_entry::show_with_menu(
         ui,
         &response,
+        (owner, stamp),
         rect,
-        (card, chain),
-        sample,
-        [(a, x), (b, y)],
-        {
-            let hit = waveform.is_some() || !sample;
-            let first = response
-                .interact_pointer_pos()
-                .or_else(|| response.hover_pos())
-                .is_none_or(|at| {
-                    let at = pointer_x(at.x);
-                    (at - values[0]).abs() <= (at - end(values)).abs()
-                });
-            hit.then_some(usize::from(sample && !first))
+        &fields,
+        Menu::Typed(hit),
+        |handle, change| {
+            let Edit::Type(text) = change else {
+                return false;
+            };
+            let Some(typed) = PERCENT.parse(text).map(|value| value as f32) else {
+                return false;
+            };
+            let edits = match (sample, handle) {
+                (true, 0) => {
+                    let stop = end(values);
+                    let start = typed.min(stop - 0.01).max(0.0);
+                    vec![(a, start), (b, stop - start)]
+                }
+                (true, _) => vec![(b, (typed - values[0]).clamp(0.01, 1.0))],
+                (false, 0) => vec![(a, typed)],
+                (false, _) => vec![(b, typed)],
+            };
+            edit(RhythmEdit::SetParameters { values: edits });
+            true
         },
-        edit,
     );
     Some(response)
 }
@@ -1060,93 +1100,6 @@ fn contour(
         egui::Align2::RIGHT_BOTTOM,
         times,
         theme::MUTED,
-    );
-}
-
-/// Typed values on the graph. RhythmInstrumentCard.cs ValueEntry.
-fn entry(
-    ui: &mut Ui,
-    response: &Response,
-    rect: Rect,
-    (card, chain): (Card<'_>, Chain<'_>),
-    sample: bool,
-    axes: [(usize, f64); 2],
-    hit: Option<usize>,
-    edit: &mut impl FnMut(RhythmEdit),
-) {
-    const PERCENT: Quantity = Quantity::Linear(0., 100., "%", 0);
-    let owner = (card.id, chain.session.stamp());
-    let [(first, start), (second, length)] = axes;
-    let end = (start + length).min(1.);
-    let mut set = |values: Vec<(usize, f64)>| {
-        let values: Vec<_> = values
-            .into_iter()
-            .map(|(index, value)| (index, value as f32))
-            .filter(|&(index, value)| {
-                axes.iter()
-                    .all(|&(axis, old)| axis != index || value != old as f32)
-            })
-            .collect();
-        let changed = !values.is_empty();
-        if changed {
-            edit(RhythmEdit::SetParameters { values });
-        }
-        changed
-    };
-    let default = |index: usize| {
-        ndms_instruments::REGISTRATIONS
-            .iter()
-            .find(|entry| entry.kind == KIND)
-            .map_or(0., |entry| f64::from(entry.parameters[index].default))
-    };
-    if sample {
-        let field = |label, value: f64| Field {
-            label,
-            center: rect.lerp_inside(egui::vec2(value as f32, 0.5)),
-            initial: PERCENT.format(value),
-        };
-        let fields = [field("Start", start), field("End", end)];
-        graph_entry::show(ui, response, owner, rect, &fields, hit, |handle, change| {
-            let value = match change {
-                Edit::Reset => {
-                    return set(vec![(first, default(first)), (second, default(second))]);
-                }
-                Edit::Type(text) => PERCENT.parse(text),
-            };
-            let Some(value) = value else { return false };
-            if handle == 0 {
-                let end = end.max(0.01);
-                let start = value.clamp(0., end - 0.01);
-                set(vec![(first, start), (second, end - start)])
-            } else {
-                set(vec![(second, (value - start).clamp(0.01, 1.))])
-            }
-        });
-        return;
-    }
-    let half = egui::vec2(0.5 * rect.width(), 0.);
-    super::parameters::cv_control_region(ui, response, first, rect.with_max_x(rect.center().x));
-    super::parameters::cv_control_region(ui, response, second, rect.translate(half));
-    let field = |label, value| Field {
-        label,
-        center: rect.center_top() + egui::vec2(0., 14.),
-        initial: PERCENT.format(value),
-    };
-    let fields = [field("Decay", start), field("Tune", length)];
-    let menu = Menu::Pad(card, chain, first);
-    graph_entry::show_with_menu(
-        ui,
-        response,
-        owner,
-        rect,
-        &fields,
-        menu,
-        |handle, change| match change {
-            Edit::Reset => set(vec![(first, default(first)), (second, default(second))]),
-            Edit::Type(text) => PERCENT
-                .parse(text)
-                .is_some_and(|value| set(vec![(axes[handle].0, value)])),
-        },
     );
 }
 

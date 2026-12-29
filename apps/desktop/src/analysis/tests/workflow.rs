@@ -325,6 +325,45 @@ fn model_manager_lists_the_pinned_packages_without_installing_or_loading_them() 
     assert!(ui.panel.assets.is_none());
 }
 
+// Nota PreferencesWindow.Models.cs, line 105.
+#[test]
+fn a_model_source_opens_only_when_pressed_and_its_card_is_translated() {
+    let mut ui = Panel::new();
+    ui.frame(None);
+    let frame = ui.frame(None);
+    ui.click(&frame, "AI models");
+    let frame = ui.frame(None);
+    assert!(frame.platform_output.commands.is_empty());
+    let pressed = ui.click(&frame, "Source");
+    let opened: Vec<_> = pressed
+        .platform_output
+        .commands
+        .iter()
+        .chain(&ui.frame(None).platform_output.commands)
+        .cloned()
+        .collect();
+    assert_eq!(
+        opened,
+        [egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab(
+            "https://github.com/spotify/basic-pitch"
+        ))]
+    );
+
+    let mut open = true;
+    let japanese = ui.ctx.clone().run(egui::RawInput::default(), |ctx| {
+        ui.panel
+            .show(ctx, &mut open, crate::settings::Language::Japanese);
+    });
+    for label in [
+        "配布元",
+        "MIDI に変換",
+        "Basic Pitch をインストール…",
+        "モデルをダウンロードするか、ローカルフォルダーからインストールします。NDMS はインストールの前にファイルサイズと SHA-256 を確認します。解析はこのコンピューターで行います。",
+    ] {
+        node(&japanese, label);
+    }
+}
+
 #[test]
 fn incomplete_models_show_status_and_cannot_start_analysis() {
     let mut ui = Panel::new();

@@ -6,6 +6,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
+use ndms_project::ProjectDocument;
 use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
@@ -138,9 +139,9 @@ pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
 
 pub(crate) fn header(
     ui: &mut Ui,
+    document: &ProjectDocument,
     track: TrackId,
-    device: DeviceId,
-    node: &Value,
+    (device, stage, node): (DeviceId, DeviceKind, &Value),
     mini: bool,
 ) -> bool {
     if !mini {
@@ -167,7 +168,7 @@ pub(crate) fn header(
         .max_height(260.0)
         .show(ui, |ui| {
             for (index, name, ..) in
-                crate::devices_editor::learnable_effect_parameters(DeviceKind::Midi, node)
+                crate::devices_editor::learnable_parameters(document, stage, node)
             {
                 let picked = pending == Some((device, index));
                 ui.horizontal_wrapped(|ui| {

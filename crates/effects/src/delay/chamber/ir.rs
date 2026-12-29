@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use super::{cubic, flush, one_pole};
+use super::{cubic, flush, one_pole, source_envelope};
 use crate::EffectError;
 
 const RATE: f64 = 48_000.0;
@@ -300,7 +300,48 @@ fn invalid_state(reason: &str) -> EffectError {
     EffectError::Invalid(format!("Chamber IR state: {reason}"))
 }
 
+/// Store a user IR from a source that has no other channels. Leading silence and anything after
+/// 20 seconds are cut here.
 pub fn encode_user<const N: usize>(
+    name: &str,
+    frames: &[[f32; N]],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, EffectError> {
+    let samples = || {
+        frames
+            .iter()
+            .flat_map(|frame| frame.iter().take(usize::from(channels)))
+    };
+    if samples().any(|sample| !sample.is_finite()) {
+        return Err(invalid_state("non-finite sample"));
+    }
+    let peak = samples().map(|sample| sample.abs()).fold(0.0, f32::max);
+    if peak <= 1e-9 {
+        return Err(invalid_state("silent impulse response"));
+    }
+    let start = frames
+        .iter()
+        .position(|frame| {
+            frame
+                .iter()
+                .take(usize::from(channels))
+                .any(|sample| sample.abs() > peak * 1e-3)
+        })
+        .expect("a non-silent impulse response has a threshold crossing")
+        .saturating_sub(8);
+    let frames = &frames[start..];
+    let length = frames.len().min(max_user_frames(sample_rate));
+    encode_cut(name, &frames[..length], sample_rate, channels)
+}
+
+fn max_user_frames(sample_rate: u32) -> usize {
+    (u64::from(sample_rate) * 20) as usize
+}
+
+/// Store a user IR as it is. Use this when the decoder already cut the source, because channels
+/// that are not stored also decide where the response starts.
+pub fn encode_cut<const N: usize>(
     name: &str,
     frames: &[[f32; N]],
     sample_rate: u32,
@@ -313,30 +354,17 @@ pub fn encode_user<const N: usize>(
     {
         return Err(invalid_state("invalid sample rate, channel count, or name"));
     }
-    let frames_iter = || {
-        frames
-            .iter()
-            .flat_map(|frame| &frame[..usize::from(channels)])
-    };
-    if frames_iter().any(|sample| !sample.is_finite()) {
+    if frames
+        .iter()
+        .flat_map(|frame| &frame[..usize::from(channels)])
+        .any(|sample| !sample.is_finite())
+    {
         return Err(invalid_state("non-finite sample"));
     }
-    let peak = frames_iter().map(|sample| sample.abs()).fold(0.0, f32::max);
-    if peak <= 1e-9 {
-        return Err(invalid_state("silent impulse response"));
-    }
-    let start = frames
-        .iter()
-        .position(|frame| {
-            frame[..usize::from(channels)]
-                .iter()
-                .any(|sample| sample.abs() > peak * 1e-3)
-        })
-        .expect("a non-silent impulse response has a threshold crossing")
-        .saturating_sub(8);
-    let frames = &frames[start..];
-    let length = frames.len().min((u64::from(sample_rate) * 20) as usize);
-    if length < 8 || length.saturating_mul(usize::from(channels)) > 32_000_000 {
+    let length = frames.len();
+    if !(8..=max_user_frames(sample_rate)).contains(&length)
+        || length.saturating_mul(usize::from(channels)) > 32_000_000
+    {
         return Err(invalid_state(
             "impulse response length outside supported range",
         ));
@@ -348,7 +376,7 @@ pub fn encode_user<const N: usize>(
     bytes.extend(u32::from(channels).to_le_bytes());
     bytes.extend((length as u32).to_le_bytes());
     bytes.extend(
-        frames[..length]
+        frames
             .iter()
             .flat_map(|frame| &frame[..usize::from(channels)])
             .flat_map(|sample| sample.to_le_bytes()),
@@ -413,45 +441,74 @@ fn stored(bytes: Option<&[u8]>) -> Result<Option<StoredIr<'_>>, EffectError> {
     }))
 }
 
-/// Rack editors have the stored state but no live effect observer. Read the
-/// source envelope on the control thread without materializing the full IR.
+/// The IR shown while no graph observes the device. Read it off the UI thread
+/// when the source is not yet decoded.
+#[derive(Clone)]
 pub struct ChamberIrPreview {
     pub name: String,
     pub seconds: f64,
     pub sample_rate: f64,
     pub channels: usize,
-    pub peaks: [f32; 256],
+    pub peaks: [f32; Self::COLUMNS],
 }
 
 impl ChamberIrPreview {
+    /// Columns of ChamberIrView.
+    pub const COLUMNS: usize = 320;
+
     pub fn builtin(index: usize) -> Option<(&'static str, &'static str, f32)> {
         SPECS.get(index).map(|s| (s.name, s.category, s.length))
+    }
+
+    /// Synthesizes the factory IR on first use.
+    pub fn from_builtin(index: usize) -> Option<Self> {
+        let name = SPECS.get(index)?.name;
+        let source = builtin(index);
+        let frames = source.channels[0].len();
+        Some(Self::new(
+            name.to_owned(),
+            source.rate,
+            [source.channels.len(), frames],
+            |channel, frame| source.channels[channel][frame].abs(),
+        ))
     }
 
     pub fn from_state(state: &[u8]) -> Result<Option<Self>, EffectError> {
         let Some(ir) = stored(Some(state))? else {
             return Ok(None);
         };
-        let mut peaks = [0f32; 256];
-        let mut max = 1e-9_f32;
-        for (i, frame) in ir.pcm.chunks_exact(ir.count * 4).enumerate() {
-            let bin = i * peaks.len() / ir.frames;
-            for bytes in frame.chunks_exact(4) {
-                let amplitude = f32::from_le_bytes(bytes.try_into().unwrap()).abs();
-                if !amplitude.is_finite() {
-                    return Err(invalid_state("non-finite sample"));
-                }
-                peaks[bin] = peaks[bin].max(amplitude);
-                max = max.max(amplitude);
-            }
+        let sample = |bytes: &[u8]| f32::from_le_bytes(bytes.try_into().unwrap());
+        if ir.pcm.chunks_exact(4).any(|b| !sample(b).is_finite()) {
+            return Err(invalid_state("non-finite sample"));
         }
-        Ok(Some(Self {
-            name: String::from_utf8_lossy(ir.name).into_owned(),
-            seconds: ir.frames as f64 / ir.rate,
-            sample_rate: ir.rate,
-            channels: ir.count,
-            peaks: peaks.map(|peak| peak / max),
-        }))
+        Ok(Some(Self::new(
+            String::from_utf8_lossy(ir.name).into_owned(),
+            ir.rate,
+            [ir.count, ir.frames],
+            |channel, frame| sample(&ir.pcm[(frame * ir.count + channel) * 4..][..4]).abs(),
+        )))
+    }
+
+    fn new(
+        name: String,
+        sample_rate: f64,
+        [channels, frames]: [usize; 2],
+        level: impl Fn(usize, usize) -> f32,
+    ) -> Self {
+        let mut peaks = [0.0; Self::COLUMNS];
+        let mut right = [0.0; Self::COLUMNS];
+        source_envelope(&mut peaks, 0, [channels, frames], &level);
+        source_envelope(&mut right, 1, [channels, frames], &level);
+        for (left, right) in peaks.iter_mut().zip(right) {
+            *left = left.max(right);
+        }
+        Self {
+            name,
+            seconds: frames as f64 / sample_rate,
+            sample_rate,
+            channels,
+            peaks,
+        }
     }
 }
 
