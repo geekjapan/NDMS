@@ -37,17 +37,10 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
 
 impl Capture {
     /// Whether the take can continue through a project tempo edit. Punch and loop lengths are
-    /// fixed in samples when a take starts, and a scene's own tempo overrides the project's.
+    /// fixed in samples when a take starts.
     pub(in crate::record) fn takes_tempo(&self, project: &ProjectSession) -> bool {
         let Some(session) = &self.session else {
             return false;
-        };
-        let Ok(tempo) = project.playback_tempo() else {
-            return false;
-        };
-        let playing = match self.tempo.edits.first() {
-            Some(edit) => edit.previous,
-            None => (!tempo.has_tempo_lane()).then(|| tempo.bpm_at(0.0)),
         };
         !self.stopping()
             && self.report.problem.is_none()
@@ -56,7 +49,6 @@ impl Capture {
             && session.wraps.is_empty()
             && self.linear()
             && project.document().manifest()["transport"]["loopOn"] != true
-            && playing.is_none_or(|bpm| session.clock.last().is_none_or(|clock| clock.bpm == bpm))
     }
 
     fn starting(&self) -> bool {

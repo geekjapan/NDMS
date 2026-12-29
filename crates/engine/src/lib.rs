@@ -2257,6 +2257,9 @@ impl Renderer {
         } else {
             TempoLead::Project
         };
+        if let Some(midi) = &mut self.midi {
+            midi.player.hold_tempo(held);
+        }
     }
 
     /// Say that this graph's Tempo lane takes over from a tempo that was held until now.

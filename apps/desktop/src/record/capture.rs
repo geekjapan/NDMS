@@ -1650,24 +1650,26 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::Tempo(mut tempo) => {
-                tempo.frame = tempo.frame.wrapping_add(shift);
-                if (!exclusive || tempo.frame >= self.span.start)
-                    && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
-                    && self.span.punch_out.is_none_or(|end| tempo.frame < end)
+            SessionEventKind::Tempo(tempo) => {
+                let frame = tempo.frame.wrapping_add(shift);
+                if (!exclusive || frame >= self.span.start)
+                    && self.stop.is_none_or(|(stop, _)| frame < stop)
+                    && self.span.punch_out.is_none_or(|end| frame < end)
                 {
-                    if session.sink.tempo(
-                        session.stamp.generation,
-                        tempo.frame,
-                        tempo.beat(),
-                        tempo.bpm(),
-                        false,
-                    ) {
-                        session.clock.push(SessionTempoAnchor {
-                            frame: tempo.frame,
-                            beat: tempo.beat(),
-                            bpm: tempo.bpm(),
-                        });
+                    // The step goes to the Tempo lane, which plays the take on one unbroken clock.
+                    // The playhead of a fixed tempo jumps instead (Transport.h 47-59).
+                    let beat = SessionTempoAnchor::anchored_beat(&session.clock, frame, self.rate)
+                        .or_else(|| {
+                            let project = self.parameter_tempo.as_ref()?;
+                            Some(project.frame_to_beat(frame, self.rate))
+                        })
+                        .unwrap_or_else(|| tempo.beat());
+                    let bpm = tempo.bpm();
+                    if session
+                        .sink
+                        .tempo(session.stamp.generation, frame, beat, bpm, false)
+                    {
+                        session.clock.push(SessionTempoAnchor { frame, beat, bpm });
                     } else {
                         session.invalidate();
                         if exclusive {
@@ -2759,7 +2761,9 @@ mod tests {
             control.queue_scene(graph_stamp, 0).unwrap();
             audio.process(&mut vec![[0.; 2]; 72_000]);
             assert_eq!(control.snapshot().position, 96_000);
-            assert!((control.snapshot().session_beat - 3.).abs() < 1e-8);
+            // Transport.h 47-59: two seconds at the scene's 60 BPM. The lane written below plays the
+            // opening second at 120 BPM.
+            assert!((control.snapshot().session_beat - 2.).abs() < 1e-8);
             while let Some(event) = control.poll_session_event() {
                 capture.session_event(event);
             }
@@ -5624,6 +5628,9 @@ mod tests {
                 capture.session_event(event);
             }
             assert_eq!(capture.span.start, 16_000);
+            // The scene's 90 BPM puts sample 16,000 on beat 0.5 (Transport.h 47-59), which is a
+            // launch boundary. Play on, so that the first scene is heard in the pass.
+            audio.process(&mut vec![[0.; 2]; 4_000]);
             control.queue_scene(stamp, 1).unwrap();
             audio.process(&mut vec![[0.; 2]; 24_000]);
             assert_eq!(control.snapshot().session_bpm, 100.);
@@ -5658,7 +5665,7 @@ mod tests {
                 let [take] = pass.takes() else {
                     panic!("one complete pass")
                 };
-                assert_eq!((take.start_frame, take.frame_count), (16_000, 24_000));
+                assert_eq!((take.start_frame, take.frame_count), (16_000, 28_000));
             }
             let (saved, opening) = recovered
                 .commit_with_opening_tempo(
@@ -5676,7 +5683,7 @@ mod tests {
             for track in tracks {
                 let clips = track["midiClips"].as_array().unwrap();
                 assert_eq!(clips.len(), 2);
-                assert_eq!(clips[0]["startBeat"], 0.625);
+                assert_eq!(clips[0]["startBeat"], 0.5);
                 assert_eq!(clips[1]["startBeat"], 1.);
                 assert_eq!(clips[1]["notes"][0]["pitch"], 64);
             }

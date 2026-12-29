@@ -242,6 +242,7 @@ pub struct MidiPlayer {
     sample_phase: f64,
     anchor_beat: f64,
     scene_bpm: Option<f64>,
+    tempo_held: bool,
     scene_meter: Option<SessionMeter>,
     pending_scene: Option<Launch>,
     pending_scene_clock: Option<SceneBoundary>,
@@ -288,6 +289,7 @@ impl MidiPlayer {
             sample_phase: 0.0,
             anchor_beat: 0.0,
             scene_bpm: None,
+            tempo_held: false,
             scene_meter: None,
             pending_scene: None,
             pending_scene_clock: None,
@@ -354,11 +356,7 @@ impl MidiPlayer {
             self.set_arrangement_position(frame, phase);
         }
         self.indexed_seam = None;
-        let beat = self.beat();
-        if (beat - before).abs() > SAME_BEAT {
-            self.shift_session_clock(beat - before);
-            self.requantize_launches(beat, beat - before);
-        }
+        self.follow_playhead(before);
         true
     }
 
@@ -620,8 +618,14 @@ impl MidiPlayer {
         self.articulation
             .adopt_prepared_storage(&mut replacement.articulation);
         self.quant = next.quant;
+        self.tempo_held = replacement.tempo_held;
         self.timeline_identity = next.identity;
         true
+    }
+
+    /// Say that a manual tempo leads over the Tempo lane, so that a scene's tempo keeps the beat.
+    pub fn hold_tempo(&mut self, held: bool) {
+        self.tempo_held = held;
     }
 
     pub fn sample_phase(&self) -> f64 {
@@ -1389,6 +1393,16 @@ impl MidiPlayer {
 
     /// Move everything that already plays along with the playhead's beat.
     fn shift_session_clock(&mut self, delta: f64) {
+        self.shift_slots(delta);
+        if let Some(active) = &mut self.active_scene {
+            active.beat += delta;
+        }
+        if let Some(follow) = &mut self.scene_follow {
+            follow.beat += delta;
+        }
+    }
+
+    fn shift_slots(&mut self, delta: f64) {
         for source in &mut self.sources {
             if let Source::Slot {
                 start,
@@ -1404,12 +1418,6 @@ impl MidiPlayer {
         }
         for repeat in self.repeats.iter_mut().flatten() {
             repeat.beat += delta;
-        }
-        if let Some(active) = &mut self.active_scene {
-            active.beat += delta;
-        }
-        if let Some(follow) = &mut self.scene_follow {
-            follow.beat += delta;
         }
         self.arrangement_seam = true;
     }
@@ -1613,7 +1621,7 @@ impl MidiPlayer {
             self.scratch.clear();
             self.changes.clear();
             let frame_offset = (self.position - start) as u32;
-            let beat = self.beat();
+            let mut beat = self.beat();
             if let Some(reset) = self.reset.take() {
                 for (index, track) in timeline.tracks.iter().enumerate() {
                     if matches!(reset, Reset::Return)
@@ -1661,7 +1669,13 @@ impl MidiPlayer {
                     .is_some_and(|follow| self.is_due(follow.beat - self.quant))
             {
                 let follow = self.scene_follow.take().unwrap();
-                self.schedule_scene(timeline, follow.scene, follow.beat, follow.beat, None)?;
+                // A faster tempo can carry the playhead past the follow. The row waits for a boundary.
+                let (from, boundary) = if self.clock().frame(follow.beat, 0.0) < self.position {
+                    (beat, self.launch_beat(beat, self.quant))
+                } else {
+                    (follow.beat, follow.beat)
+                };
+                self.schedule_scene(timeline, follow.scene, from, boundary, None)?;
             }
             if let Some(launch) = self.pending_scene.filter(|launch| self.is_due(launch.beat)) {
                 self.launch_revision = self.launch_revision.wrapping_add(1);
@@ -1673,15 +1687,14 @@ impl MidiPlayer {
                 self.scene_follow = origin.follow(timeline, launch.beat);
             }
 
+            let mut started = None;
             if self.pending_scene.is_none()
                 && let Some(clock) = self
                     .pending_scene_clock
                     .filter(|clock| self.is_due(clock.launch.beat))
             {
                 self.pending_scene_clock = None;
-                if clock.apply_clock {
-                    self.apply_scene_clock(timeline, clock.launch.scene);
-                }
+                started = clock.apply_clock.then_some(clock.launch.scene);
             }
 
             for (index, track) in timeline.tracks.iter().enumerate() {
@@ -1771,6 +1784,23 @@ impl MidiPlayer {
                             frame_offset,
                         );
                     }
+                }
+            }
+
+            // EngineSessionScenes.cpp 368-387 sets the tempo once the row has started.
+            if let Some(scene) = started {
+                let left = self.position;
+                if self.apply_scene_clock(timeline, scene) {
+                    for (index, track) in timeline.tracks.iter().enumerate() {
+                        if matches!(self.sources[index], Source::Arrangement) {
+                            flush(track, left, &mut self.scratch)?;
+                            self.chase[index] = true;
+                        }
+                    }
+                    self.articulation
+                        .end_pass(|track| matches!(self.sources[track], Source::Arrangement));
+                    self.arrangement_seam = false;
+                    beat = self.beat();
                 }
             }
 
@@ -1956,7 +1986,9 @@ impl MidiPlayer {
         Ok(())
     }
 
-    fn apply_scene_clock(&mut self, timeline: &MidiTimeline, index: usize) {
+    /// Set the scene's meter and tempo, and return whether the playhead's beat moved. Like a tempo
+    /// edit, a scene's tempo keeps the playhead's sample, or its beat over a held Tempo lane.
+    fn apply_scene_clock(&mut self, timeline: &MidiTimeline, index: usize) -> bool {
         let scene = timeline.scenes[index];
         if scene.bpm.is_some() || scene.meter.is_some() {
             self.scene_clock_change = Some(SceneClockChange {
@@ -1968,14 +2000,34 @@ impl MidiPlayer {
         if let Some(meter) = scene.meter {
             self.scene_meter = Some(meter);
         }
-        if let Some(bpm) = scene
+        let Some(bpm) = scene
             .bpm
             .filter(|&bpm| !timeline.tempo_lane && self.scene_bpm != Some(bpm))
-        {
-            self.anchor_beat = self.beat();
+        else {
+            return false;
+        };
+        let before = self.beat();
+        self.scene_bpm = Some(bpm);
+        if self.tempo_held {
+            self.anchor_beat = before;
             self.anchor_sample = self.position as f64 + self.sample_phase;
-            self.scene_bpm = Some(bpm);
+            return false;
         }
+        self.anchor_beat = 0.0;
+        self.anchor_sample = 0.0;
+        self.follow_playhead(before)
+    }
+
+    /// Carry the playing slots and waiting launches to the beat that a new tempo gives the playhead.
+    /// A scene follow stays on the transport beat that it was given (EngineSessionScenes.cpp 423).
+    fn follow_playhead(&mut self, before: f64) -> bool {
+        let beat = self.beat();
+        let moved = (beat - before).abs() > SAME_BEAT;
+        if moved {
+            self.shift_slots(beat - before);
+            self.requantize_launches(beat, beat - before);
+        }
+        moved
     }
 
     fn record_slot_change(

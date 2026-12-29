@@ -3114,7 +3114,8 @@ fn session_clock_capture_reports_applied_tempos_and_initial_snapshot_without_all
     };
     assert_eq!(change.stamp, FIRST);
     assert_eq!(tempo.frame, 480);
-    assert!((tempo.beat() - 0.02).abs() < 1e-9);
+    // Transport.h 47-59: sample 480 at the scene's 90 BPM.
+    assert!((tempo.beat() - 0.015).abs() < 1e-9);
     assert_eq!(tempo.bpm(), 90.);
     assert!(matches!(control.poll_session_event().unwrap().kind,
         SessionEventKind::Transition(t) if t.frame == 480 && t.started && t.scene == 1));
@@ -3126,7 +3127,7 @@ fn session_clock_capture_reports_applied_tempos_and_initial_snapshot_without_all
         control.poll_session_event().unwrap().kind,
         SessionEventKind::PassStarted { request, clock }
             if request == pass.id() && clock.frame == 960 && clock.bpm() == 90.
-                && (clock.beat() - 0.035).abs() < 1e-9
+                && (clock.beat() - 0.03).abs() < 1e-9
     ));
     assert!(matches!(control.poll_session_event().unwrap().kind,
         SessionEventKind::Transition(t) if t.frame == 960 && t.started && t.scene == 1));

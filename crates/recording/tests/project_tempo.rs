@@ -251,7 +251,13 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
     ]}]);
     let end = START + 48_000 + 38_400;
     // The lane falls from 120 to 90 over 32 beats. A take can also open on a held 120.
-    for manual in [None, Some(120.)] {
+    // A second edit moves the tempo that the first one holds.
+    for (manual, again) in [
+        (None, false),
+        (None, true),
+        (Some(120.), false),
+        (Some(120.), true),
+    ] {
         let mut session = project(lane.clone());
         if manual.is_some() {
             retempo(&mut session, 100.);
@@ -268,9 +274,23 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
             held: true,
         };
         let opening = (start, clock.bpm_at(start));
-        let takes = take(root.path(), manual, opening, &[change], end);
-        retempo(&mut session, 150.);
-        assert_eq!(session.manual_tempo_bpm(), Some(150.));
+        let mut changes = vec![change];
+        let mut release = beat + 19_200. * 150. / (60. * f64::from(RATE));
+        if again {
+            let next = beat + 0.5;
+            changes.push(ProjectTempo {
+                frame: START + 48_000 + 9_600,
+                beat: next,
+                bpm: 100.,
+                previous: Some(150.),
+                held: true,
+            });
+            release = next + 9_600. * 100. / (60. * f64::from(RATE));
+        }
+        let takes = take(root.path(), manual, opening, &changes, end);
+        let bpm = changes.last().unwrap().bpm;
+        retempo(&mut session, bpm);
+        assert_eq!(session.manual_tempo_bpm(), Some(bpm));
         for take in takes {
             let document = placed(&take, &session);
             let manifest = document.manifest();
@@ -281,7 +301,6 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
             );
             let clip = &manifest["tracks"][1]["midiClips"][0];
             assert_close(number(&clip["startBeat"]), start);
-            let release = beat + (38_400. - 19_200.) * 150. / (60. * f64::from(RATE));
             let on = clock.frame_to_beat(START + 24_000, RATE);
             assert_close(number(&clip["notes"][0]["start"]), on - start);
             assert_close(number(&clip["notes"][0]["length"]), release - on);
@@ -338,6 +357,78 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
         let slot = &manifest["tracks"][2]["midiClips"][0];
         assert_close(number(&slot["startBeat"]), 4.);
         assert_close(number(&slot["lengthBeats"]), 6.5);
+    }
+}
+
+#[test]
+fn an_edit_after_a_scene_tempo_returns_the_take_to_the_project_tempo() {
+    let config = |midi| RecordingConfig {
+        generation: GENERATION,
+        sample_rate: RATE,
+        start_frame: START,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+        audio: Vec::new(),
+        midi,
+        session_slots: true,
+        audio_queue_frames: 0,
+        event_queue_capacity: 64,
+    };
+    for snapshot in [true, false] {
+        for moved in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let route = MidiRoute {
+                track: 1,
+                mode: MidiMode::Overdub,
+            };
+            let (mut stream, recorder) =
+                open_with_manual_tempo(root.path(), config(vec![route]), None).unwrap();
+            if snapshot {
+                assert!(stream.session.tempo(GENERATION, START, 4., 120., true));
+            }
+            // One second at 120 BPM, one at the scene's 60 BPM, then the project at 150 BPM.
+            let (scene, edit) = (START + 48_000, START + 96_000);
+            assert!(stream.session.tempo(GENERATION, scene, 6., 60., false));
+            assert!(stream.session.project_tempo(
+                GENERATION,
+                ProjectTempo {
+                    frame: edit,
+                    beat: if moved { 10. } else { 8. },
+                    bpm: 150.,
+                    previous: Some(120.),
+                    held: false,
+                }
+            ));
+            for (frame, on) in [(scene, true), (edit, false), (edit + 19_200, true)] {
+                assert_eq!(stream.midi.push(GENERATION, frame, &[note(on)]), 1);
+            }
+            let finished = recorder.finish(edit + 38_400).unwrap();
+            let mut session = project(json!([]));
+            retempo(&mut session, 150.);
+            if !moved {
+                // The kept sample is on beat 10 at 150 BPM: reference Transport.h 47-59.
+                assert!(matches!(
+                    finished.commit(&session, session.stamp(), &root.path().join("bad.nota")),
+                    Err(ndms_recording::RecordingError::Data(_))
+                ));
+                continue;
+            }
+            for take in [&finished, &recover(finished.directory()).unwrap()] {
+                let document = placed(take, &session);
+                let manifest = document.manifest();
+                assert_eq!(manifest["transport"]["bpm"], 150.);
+                assert!(manifest["master"]["automation"][0].is_null());
+                let clip = &manifest["tracks"][1]["midiClips"][0];
+                let start = number(&clip["startBeat"]);
+                let notes = clip["notes"].as_array().unwrap();
+                assert_eq!(notes.len(), 2);
+                assert_close(start + number(&notes[0]["start"]), 6.);
+                assert_close(number(&notes[0]["length"]), 4.);
+                assert_close(start + number(&notes[1]["start"]), 11.);
+            }
+        }
     }
 }
 

@@ -848,11 +848,14 @@ pub struct SessionTempoAnchor {
 impl SessionTempoAnchor {
     /// Map a frame using the most recent anchor in ascending frame order.
     pub fn beat_at_frame(anchors: &[Self], frame: u64, rate: u32, fallback: &TempoMap) -> f64 {
+        Self::anchored_beat(anchors, frame, rate)
+            .unwrap_or_else(|| fallback.frame_to_beat(frame, rate))
+    }
+
+    /// The beat of a frame that an anchor precedes.
+    pub fn anchored_beat(anchors: &[Self], frame: u64, rate: u32) -> Option<f64> {
         let index = anchors.partition_point(|anchor| anchor.frame <= frame);
-        match anchors[..index].last() {
-            Some(anchor) => anchor.beat_at(frame, rate),
-            None => fallback.frame_to_beat(frame, rate),
-        }
+        Some(anchors[..index].last()?.beat_at(frame, rate))
     }
 
     fn beat_at(self, frame: u64, rate: u32) -> f64 {
@@ -1024,6 +1027,15 @@ impl Timeline {
         let mut opening = None;
         let lane = self.map.has_tempo_lane();
         let mut last_edit = None;
+        // The fixed project tempo that played until the first edit.
+        let before = (events.iter())
+            .find_map(|event| match event {
+                Event::ProjectTempo(change) => Some(change.previous),
+                _ => None,
+            })
+            .flatten();
+        // The latest clock that a project tempo set. Scene steps after it continue its beats.
+        let mut project = None;
         for event in events {
             let (frame, beat, bpm, initial, edit) = match *event {
                 Event::Tempo { .. } if lane && last_edit.is_none() => continue,
@@ -1038,22 +1050,21 @@ impl Timeline {
                 }
                 _ => continue,
             };
-            if let Some(change) = edit {
-                last_edit = Some(change);
-                if let Some(bpm) = change.previous.filter(|_| self.anchors.is_empty()) {
-                    // No callback reported the clock of the opening frame.
-                    let frame = start.min(frame);
-                    self.anchors.push(SessionTempoAnchor {
-                        frame,
-                        beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
-                        bpm,
-                    });
-                }
+            last_edit = edit.or(last_edit);
+            if let Some(bpm) = before.filter(|_| self.anchors.is_empty() && !initial) {
+                // No callback reported the clock of the opening frame.
+                let frame = start.min(frame);
+                self.anchors.push(SessionTempoAnchor {
+                    frame,
+                    beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
+                    bpm,
+                });
+                project = self.anchors.last().copied();
             }
             let anchor = SessionTempoAnchor { frame, beat, bpm };
             let moved = edit.is_some_and(|edit| !edit.held)
-                && (self.anchors.last())
-                    .is_some_and(|last| frame > last.frame && last.keeps_time(anchor, self.rate));
+                && (self.anchors.last()).is_some_and(|last| frame > last.frame)
+                && project.is_some_and(|clock| clock.keeps_time(anchor, self.rate));
             let inconsistency = match self.anchors.last() {
                 Some(_) if moved => None,
                 Some(_) if initial => Some("unexpected Session clock snapshot"),
@@ -1082,6 +1093,9 @@ impl Timeline {
             }
             if initial || frame < start {
                 opening = Some(bpm);
+            }
+            if initial || edit.is_some() {
+                project = Some(anchor);
             }
             if let Some(previous) = self.anchors.last_mut() {
                 if frame == previous.frame && beat == previous.beat {
