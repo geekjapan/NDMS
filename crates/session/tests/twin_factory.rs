@@ -284,3 +284,79 @@ fn user_twin_bank_is_params_free_validated_and_recalled_in_a_single_undo() {
     assert_eq!(snapshot(&reopened), expected);
     assert_eq!(mirror(&reopened), mirror(&donor));
 }
+
+#[test]
+fn twin_factory_inventory_loads_all_tones_without_injecting_performance_data() {
+    use std::collections::BTreeSet;
+    let tones = factory_catalog()
+        .iter()
+        .filter(|row| row.kind == DeviceKind::Instrument && row.builtin_kind == TWIN)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tones.iter().map(|r| &r.id).collect::<BTreeSet<_>>().len(),
+        117
+    );
+    assert_eq!(
+        tones
+            .iter()
+            .map(|r| &r.category)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        11
+    );
+    let mut arps = 0;
+    for tone in tones {
+        let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":TWIN},"midiClips":[{
+                "startBeat":0,"lengthBeats":1,"notes":[{"pitch":52,"start":0,"length":0.5,"velocity":0.65}]
+            }]}]
+        })).unwrap());
+        let track = session.track_id(0).unwrap();
+        let patch = tone.patch(true).unwrap();
+        assert_eq!(patch.values[control("view")], None);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch,
+                    tag: None,
+                }],
+            )
+            .unwrap();
+        let first = session.twin_pattern(track, 0).unwrap();
+        assert!(
+            first.steps.iter().all(|step| step.notes.is_empty()),
+            "{}",
+            tone.id
+        );
+        assert!(
+            session
+                .twin_motion_lanes(track, 0)
+                .unwrap()
+                .iter()
+                .all(|lane| lane.target.is_none()),
+            "{}",
+            tone.id
+        );
+        if tone.category == "Sequences" {
+            let values = session.twin_parameters(track).unwrap();
+            assert_eq!(
+                values[control("seq.on")],
+                values[control("seq.kind")],
+                "{}",
+                tone.id
+            );
+            arps += usize::from(values[control("seq.kind")] >= 0.5);
+            assert!(
+                audition(&session)
+                    .iter()
+                    .flatten()
+                    .any(|sample| sample.abs() > 1e-6),
+                "{}",
+                tone.id
+            );
+        }
+    }
+    assert_eq!(arps, 6);
+}
