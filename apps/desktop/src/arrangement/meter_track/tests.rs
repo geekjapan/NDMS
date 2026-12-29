@@ -517,3 +517,26 @@ fn f0061_right_click_on_a_marker_button_uses_the_bar_under_the_pointer() {
     assert_eq!(control(&editor, "Bar").1.numeric_value(), Some(3.));
     assert!(paints_text(&editor, "Delete marker", SCREEN));
 }
+
+/// ProjectService.cs 855-860: a warning, the base signature and free signature fields.
+#[test]
+fn f0061_unreadable_markers_warn_and_leave_the_base_signature_editable() {
+    let mut ui = unmarked(3, 4);
+    let saved = json!([{"bar": 2, "numerator": 5, "denominator": 4}]);
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = saved.clone();
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+
+    let shown = ui.frame(vec![]);
+    assert_eq!(
+        ui.workspace().song.warnings,
+        ["The project's time-signature markers could not be loaded."]
+    );
+    assert_eq!(signature(&shown), (3., 4., true));
+    assert_eq!(ui.workspace().song.meter.beat_at_bar(3), 9.);
+    let lane = bounds(control(&shown, "Time signature lane").1);
+    assert!(!paints_text(&shown, "3/4", lane));
+    assert_eq!(transport(&ui)["meterMarkers"], saved);
+}

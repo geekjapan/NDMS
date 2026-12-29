@@ -433,6 +433,26 @@ fn click_and_grid_patterns_use_the_same_meter_markers() {
     });
 }
 
+/// Nota drops a marker list it cannot load and keeps the base signature
+/// (ProjectService.cs 855-860, MeterMap.h build).
+#[test]
+fn unreadable_meter_markers_fall_back_to_the_base_signature() {
+    for markers in [
+        json!([{"bar":2,"numerator":3,"denominator":4}]),
+        json!([{"bar":0,"numerator":3,"denominator":4},{"bar":0,"numerator":5,"denominator":4}]),
+        json!([{"bar":0,"numerator":0,"denominator":4}]),
+        json!([{"bar":0,"numerator":"3","denominator":4}]),
+        json!({"bar":0}),
+    ] {
+        let manifest = json!({"transport": {"bpm": 120, "metronomeOn": true,
+            "timeSigNumerator": 7, "timeSigDenominator": 8, "meterMarkers": markers}});
+        let transport = Transport::from_manifest(&manifest, 48_000).unwrap();
+        let marker = transport.meter().at_beat(40.0).marker;
+        assert_eq!((marker.numerator, marker.denominator), (7, 8), "{markers}");
+        assert_eq!(transport.meter().beat_at_bar(2), 7.0, "{markers}");
+    }
+}
+
 #[test]
 fn tap_tempo_ignores_bounce_and_recovers_after_tempo_change() {
     let mut tap = TapTempo::default();

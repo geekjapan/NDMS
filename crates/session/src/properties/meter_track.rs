@@ -13,7 +13,7 @@ pub(super) fn set(
     numerator: u32,
     denominator: u32,
 ) -> Result<(), SessionError> {
-    let map = MeterMap::from_manifest(manifest)?;
+    let map = super::editable_meter(manifest)?;
     let stored = |bar| {
         manifest["transport"]["meterMarkers"]
             .as_array()
@@ -67,7 +67,7 @@ pub(super) fn set(
     marker["denominator"] = json!(denominator);
     let destination = markers.partition_point(|row| row_bar(row) < bar);
     markers.insert(destination, marker);
-    MeterMap::from_manifest(manifest)?;
+    MeterMap::stored(manifest)?;
     Ok(())
 }
 
@@ -77,14 +77,14 @@ pub(super) fn delete(manifest: &mut Value, bar: u32) -> Result<(), SessionError>
             "cannot delete the first meter marker",
         ));
     }
-    MeterMap::from_manifest(manifest)?;
+    super::editable_meter(manifest)?;
     let markers = manifest
         .get_mut("transport")
         .and_then(|transport| transport.get_mut("meterMarkers"))
         .and_then(Value::as_array_mut)
         .ok_or(SessionError::InvalidEdit("missing meter marker"))?;
     markers.remove(index(markers, bar)?);
-    MeterMap::from_manifest(manifest)?;
+    MeterMap::stored(manifest)?;
     Ok(())
 }
 

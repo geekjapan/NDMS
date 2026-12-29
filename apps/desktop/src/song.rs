@@ -159,6 +159,7 @@ impl Song {
             warnings.push(format!("Tempo map: {error}"));
             TempoMap::constant(120.0).expect("120 BPM is valid")
         });
+        warnings.extend(MeterMap::load_warning(data));
         let meter = MeterMap::from_manifest(data).unwrap_or_else(|error| {
             warnings.push(format!("Meter map: {error}"));
             MeterMap::default()

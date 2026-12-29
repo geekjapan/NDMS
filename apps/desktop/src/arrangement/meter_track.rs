@@ -183,11 +183,10 @@ impl MeterTrack {
         }
 
         // Without stored markers the map still holds the base signature as one region.
-        let markers = &session.document().manifest()["transport"]["meterMarkers"];
-        let stored = if crate::song::array(markers).is_empty() {
-            &[]
-        } else {
+        let stored = if meter.has_markers() {
             meter.regions()
+        } else {
+            &[]
         };
         let language = self.language;
         let tr = |text| language.text(text);

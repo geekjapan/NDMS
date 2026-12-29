@@ -74,7 +74,6 @@ pub(super) fn has_supported_listener(inspection: &ScriptInspection) -> bool {
 struct Playback {
     playing: bool,
     meter: Option<MeterMap>,
-    meter_lane: bool,
     step: Option<(u32, u32)>,
     tempo: Option<TempoMap>,
     bpm: Option<f64>,
@@ -95,9 +94,6 @@ impl Playback {
                 .then(|| MeterMap::from_manifest(manifest))
                 .transpose()
                 .map_err(|e| e.to_string())?,
-            meter_lane: manifest["transport"]["meterMarkers"]
-                .as_array()
-                .is_some_and(|markers| !markers.is_empty()),
             tempo: wants("tempo")
                 .then(|| session.playback_tempo())
                 .transpose()
@@ -133,7 +129,7 @@ impl Playback {
         }
         if playing && let Some(meter) = &self.meter {
             let scene_meter = session_clock
-                .filter(|_| !self.meter_lane)
+                .filter(|_| !meter.has_markers())
                 .and_then(|clock| clock.session_meter);
             let (bar, beat) = if let Some(meter) = scene_meter {
                 // Match the Session metronome's phase at beat zero.

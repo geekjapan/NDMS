@@ -97,13 +97,10 @@ pub(super) fn renderer(
     }
     let manifest = doc.manifest();
     let transport = &manifest["transport"];
-    let meter_lane = transport["meterMarkers"]
-        .as_array()
-        .is_some_and(|markers| !markers.is_empty());
     let metronome = setting(transport, "metronomeOn", false)?
         .then(|| {
             MeterMap::from_manifest(manifest)
-                .map(|meter| Box::new(Metronome::new(meter, sample_rate, meter_lane)))
+                .map(|meter| Box::new(Metronome::new(meter, sample_rate)))
         })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;

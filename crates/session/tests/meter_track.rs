@@ -283,3 +283,50 @@ fn marker_edits_with_unknown_fields_save_and_reopen() {
         source.manifest()
     );
 }
+
+#[test]
+fn unreadable_markers_survive_other_edits_and_refuse_their_own() {
+    let markers = json!([{"bar": 2, "numerator": 3, "denominator": 4, "extension": "retain"}]);
+    let root = tempfile::tempdir().unwrap();
+    let source =
+        ndms_storage::save_as(&document(markers.clone()), &root.path().join("a.nota")).unwrap();
+    let mut session = ProjectSession::new(source);
+    let stamp = session.stamp();
+    for command in [
+        set(None, 0, 3, 4),
+        set(None, 4, 3, 4),
+        set(Some(2), 2, 5, 4),
+        Command::DeleteMeterMarker { bar: 2 },
+        Command::SetClickPattern {
+            bar: 0,
+            count: 4,
+            accents: 18,
+        },
+        Command::SetGridAccents {
+            bar: 0,
+            count: 4,
+            accents: 1,
+        },
+    ] {
+        let error = session.apply(stamp, &[command]).unwrap_err();
+        assert!(error.to_string().contains("could not be loaded"), "{error}");
+        assert_eq!(session.stamp(), stamp);
+    }
+    session
+        .apply(
+            stamp,
+            &[Command::SetTimeSignature {
+                numerator: 5,
+                denominator: 4,
+            }],
+        )
+        .unwrap();
+    let copy = root.path().join("b.nota");
+    ndms_storage::save_as(session.document(), &copy).unwrap();
+    let reopened = ProjectDocument::open(&copy).unwrap();
+    let transport = &reopened.manifest()["transport"];
+    assert_eq!(transport["meterMarkers"], markers);
+    assert_eq!(transport["timeSigNumerator"], 5);
+    let meter = MeterMap::from_manifest(reopened.manifest()).unwrap();
+    assert_eq!(meter.beat_at_bar(3), 15.0);
+}

@@ -106,11 +106,12 @@ pub struct GridLine {
 #[derive(Clone, Debug)]
 pub struct MeterMap {
     regions: Vec<MeterRegion>,
+    has_markers: bool,
 }
 
 impl Default for MeterMap {
     fn default() -> Self {
-        Self::new(&[MeterMarker::new(0, 4, 4)]).unwrap()
+        Self::from_manifest(&Value::Null).expect("4/4 is a valid meter")
     }
 }
 
@@ -157,38 +158,61 @@ impl MeterMap {
                 start_pulse,
             });
         }
-        Ok(Self { regions })
+        Ok(Self {
+            regions,
+            has_markers: true,
+        })
     }
 
+    /// The map a loaded project plays with: its stored markers, or the base signature
+    /// when it has none or Nota could not load them (ProjectService.cs 855-860).
     pub fn from_manifest(manifest: &Value) -> Result<Self, TimeError> {
-        let transport = &manifest["transport"];
-        if !transport["meterMarkers"].is_null() {
-            let markers = transport["meterMarkers"]
-                .as_array()
-                .ok_or(TimeError::Meter)?;
-            if !markers.is_empty() {
-                let markers = markers
-                    .iter()
-                    .map(|marker| {
-                        Ok(MeterMarker {
-                            bar: read_unsigned(&marker["bar"], 0)?,
-                            numerator: read_unsigned(&marker["numerator"], 0)?,
-                            denominator: read_unsigned(&marker["denominator"], 0)?,
-                            click_count: read_unsigned(&marker["clickCount"], 0)?,
-                            click_accents: read_unsigned(&marker["clickAccents"], 0)?,
-                            grid_count: read_unsigned(&marker["gridCount"], 0)?,
-                            grid_accents: read_unsigned(&marker["gridAccents"], 0)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, TimeError>>()?;
-                return Self::new(&markers);
-            }
+        if let Ok(Some(map)) = Self::stored(manifest) {
+            return Ok(map);
         }
-        Self::new(&[MeterMarker::new(
-            0,
-            read_unsigned(&transport["timeSigNumerator"], 4)?,
-            read_unsigned(&transport["timeSigDenominator"], 4)?,
-        )])
+        Ok(Self {
+            has_markers: false,
+            ..Self::new(&[MeterMarker::base(manifest)])?
+        })
+    }
+
+    /// Nota's load warning for a marker list that [`Self::from_manifest`] skips.
+    pub fn load_warning(manifest: &Value) -> Option<String> {
+        Self::stored(manifest)
+            .is_err()
+            .then(|| "The project's time-signature markers could not be loaded.".into())
+    }
+
+    /// The markers saved in the project, or an error when the list is unreadable.
+    pub fn stored(manifest: &Value) -> Result<Option<Self>, TimeError> {
+        let markers = &manifest["transport"]["meterMarkers"];
+        if markers.is_null() {
+            return Ok(None);
+        }
+        let markers = markers.as_array().ok_or(TimeError::Meter)?;
+        if markers.is_empty() {
+            return Ok(None);
+        }
+        let markers = markers
+            .iter()
+            .map(|marker| {
+                Ok(MeterMarker {
+                    bar: read_unsigned(&marker["bar"], 0)?,
+                    numerator: read_unsigned(&marker["numerator"], 0)?,
+                    denominator: read_unsigned(&marker["denominator"], 0)?,
+                    click_count: read_unsigned(&marker["clickCount"], 0)?,
+                    click_accents: read_unsigned(&marker["clickAccents"], 0)?,
+                    grid_count: read_unsigned(&marker["gridCount"], 0)?,
+                    grid_accents: read_unsigned(&marker["gridAccents"], 0)?,
+                })
+            })
+            .collect::<Result<Vec<_>, TimeError>>()?;
+        Self::new(&markers).map(Some)
+    }
+
+    /// False when the only region is the base signature.
+    pub fn has_markers(&self) -> bool {
+        self.has_markers
     }
 
     pub fn regions(&self) -> &[MeterRegion] {

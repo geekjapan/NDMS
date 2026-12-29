@@ -29,10 +29,7 @@ impl Clock {
             snapshot.stamp.generation == stamp.generation
                 && snapshot.stamp.revision == stamp.revision
         });
-        let meter_locked = !crate::song::array(
-            &workspace.session.document().manifest()["transport"]["meterMarkers"],
-        )
-        .is_empty();
+        let meter_locked = song.meter.has_markers();
         let scene_meter = session
             .filter(|_| !meter_locked)
             .and_then(|snapshot| snapshot.session_meter)
