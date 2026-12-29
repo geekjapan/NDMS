@@ -145,7 +145,7 @@ impl Readback {
             *reset = current;
         }
         if let Some(cursor) = self.wave.read_aligned(samples) {
-            analyzer.analyze(&samples[0], cursor, false, 1.0);
+            analyzer.analyze(&samples[0], cursor, false, 1.0, std::time::Instant::now());
         }
         output[7] = f32::from(u8::from(analyzer.valid()));
         let length = (output.len() - HEADER).min(POINTS);

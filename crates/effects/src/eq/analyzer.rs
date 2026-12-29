@@ -171,8 +171,14 @@ impl Analyzer {
         self.valid = false;
     }
 
-    pub(crate) fn analyze(&mut self, samples: &[f32], cursor: usize, peak_hold: bool, speed: f64) {
-        let now = Instant::now();
+    pub(crate) fn analyze(
+        &mut self,
+        samples: &[f32],
+        cursor: usize,
+        peak_hold: bool,
+        speed: f64,
+        now: Instant,
+    ) {
         let elapsed = self
             .time
             .map_or(0.0, |before| now.duration_since(before).as_secs_f64());
@@ -291,10 +297,13 @@ impl EqSpectrum {
         speed: f64,
     ) -> [bool; 2] {
         if !freeze && let Some(cursor) = wave.read_aligned(&mut self.bins) {
+            // Match compares these curves. A separate clock read per FFT can put
+            // just one of the signals over the refresh or stall threshold.
+            let now = Instant::now();
             let enabled = [mode != 2, mode == 1, has_key];
             for (index, (curve, signal)) in self.curves.iter_mut().zip(&self.bins).enumerate() {
                 if enabled[index] {
-                    curve.analyze(signal, cursor, peak && index == mode, speed);
+                    curve.analyze(signal, cursor, peak && index == mode, speed, now);
                 } else {
                     curve.reset();
                 }
@@ -330,10 +339,35 @@ impl EqSpectrum {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn matching_spectra_share_the_same_refresh_and_decay_clock() {
+        let rate = 48_000.0;
+        let size = fft_size(rate);
+        let mut wave = crate::observation::WaveWriter::new([size; 3]);
+        wave.begin();
+        for i in 0..size {
+            let sample = if i == size / 2 { 0.25 } else { 0.0 };
+            wave.push(0, sample);
+            wave.push(1, sample);
+            wave.push(2, sample * 2.0);
+        }
+        wave.end();
+        let mut spectrum = EqSpectrum::new(rate);
+        let valid = spectrum.update(&wave.readback(), 1, false, false, true, 1.0);
+        assert_eq!(valid, [true, true]);
+        let [input, output, key] = &spectrum.curves;
+        assert_eq!(input.time, output.time);
+        assert_eq!(input.time, key.time);
+        for (&source, &target) in input.curve().iter().zip(key.curve()) {
+            assert!((target - source - 6.0206).abs() < 0.001);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn accelerate_matches_portable_eq_spectrum_at_both_sizes() {
         for rate in [48_000.0, 96_000.0] {
@@ -374,8 +408,9 @@ mod tests {
                 );
             }
 
-            analyzer.analyze(&samples, size, true, 1.0);
-            portable.analyze(&samples, size, true, 1.0);
+            let now = Instant::now();
+            analyzer.analyze(&samples, size, true, 1.0, now);
+            portable.analyze(&samples, size, true, 1.0, now);
             assert!(analyzer.valid() && portable.valid());
             assert!((analyzer.power[0] - portable.power[0]).abs() < 2e-6 * portable.power[0]);
             for (index, (&actual, &expected)) in
