@@ -2482,6 +2482,7 @@ impl Language {
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
             "Legato" => "レガート",
+            "Select next scene on launch" => "起動時に次のシーンを選ぶ",
             "Start at the position of the clip that was playing on this track." => {
                 "このトラックで再生中だったクリップの位置から始めます。"
             }

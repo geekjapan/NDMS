@@ -55,6 +55,8 @@ const RETURN_WIDTH: f32 = 26.0;
 const MONITOR_WIDTH: f32 = 36.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
+/// A fixed record length counts four beats to the bar in every meter, like the original.
+const RECORD_METER: slot_length::Meter = slot_length::Meter(4);
 /// A cell is this tall where the view has room for its rows (SessionView.cs CellH).
 const CELL_HEIGHT: f32 = 58.0;
 /// The headers' height, and the least a row shrinks to.
@@ -79,6 +81,7 @@ struct Scene {
     name: String,
     color: Option<i64>,
     tempo: Option<f64>,
+    signature: Option<(usize, usize)>,
 }
 
 struct TrackColumn {
@@ -465,10 +468,11 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (session, held, clipboard): (
+        (session, held, clipboard, select_next): (
             &ProjectSession,
             &mut Option<HeldSlot>,
             &mut Option<SlotClipboard>,
+            &mut bool,
         ),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
@@ -597,29 +601,22 @@ impl SessionGrid {
                     ui.add_enabled_ui(!runtime.session_recording, |ui| {
                         egui::ComboBox::from_id_salt("session-take-length")
                             .selected_text(if self.record_length > 0.0 {
+                                let length = RECORD_METER.label(self.record_length, language);
                                 match language {
-                                    Language::English => {
-                                        format!("Record · {} beats", self.record_length)
-                                    }
-                                    Language::Japanese => {
-                                        format!("録音 · {} 拍", self.record_length)
-                                    }
+                                    Language::English => format!("Record · {length}"),
+                                    Language::Japanese => format!("録音 · {length}"),
                                 }
                             } else {
                                 tr("Record · open").into()
                             })
                             .show_ui(ui, |ui| {
-                                for beats in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
-                                    let label = if beats == 0.0 {
-                                        match language {
-                                            Language::English => "Open".into(),
-                                            Language::Japanese => "長さ未指定".into(),
-                                        }
+                                // Off, then whole bars (SessionView.Toolbar.cs:17, 252-253).
+                                for bars in [0., 1., 2., 4., 8.] {
+                                    let beats = bars * f64::from(RECORD_METER.0);
+                                    let label = if bars == 0. {
+                                        tr("Off").to_owned()
                                     } else {
-                                        match language {
-                                            Language::English => format!("{beats} beats"),
-                                            Language::Japanese => format!("{beats} 拍"),
-                                        }
+                                        RECORD_METER.label(beats, language)
                                     };
                                     if ui
                                         .selectable_label(beats == self.record_length, label)
@@ -786,6 +783,9 @@ impl SessionGrid {
                     })
                     .inner
                 };
+                if matches!(selected, Some(Target::Scene(_))) {
+                    ui.checkbox(select_next, tr("Select next scene on launch"));
+                }
                 match selected {
                     Some(Target::Scene(scene)) => {
                         let current = self.scenes.get(&scene).and_then(|scene| scene.color);
@@ -1165,6 +1165,8 @@ impl SessionGrid {
         });
     }
 
+    /// A group's row: only its launch box plays or stops the group, the rest selects the cell
+    /// (SessionView.Grid.cs:803-841). Returns the launch box and the body.
     fn show_group_slot(
         &self,
         ui: &mut Ui,
@@ -1172,7 +1174,11 @@ impl SessionGrid {
         scene: usize,
         controls: &mut GridControls<'_>,
         width: f32,
-    ) -> Response {
+    ) -> (Response, Response) {
+        let target = Target::Slot {
+            track: track.id,
+            scene,
+        };
         let members = self.members(track);
         let live = controls.launch.and_then(|runtime| runtime.slots.as_ref());
         let mut filled = 0;
@@ -1191,10 +1197,10 @@ impl SessionGrid {
             queued |= cell == LaunchState::Queued;
             active |= cell == LaunchState::Active;
             colors.push(match cell {
-                LaunchState::Queued => AMBER,
-                LaunchState::Active => GREEN,
-                LaunchState::Ready if has_clip => MUTED,
-                LaunchState::Ready => theme::LINE,
+                LaunchState::Queued => theme::color(AMBER),
+                LaunchState::Active => theme::color(GREEN),
+                LaunchState::Ready if has_clip => theme::track_color(member.effective_color),
+                LaunchState::Ready => theme::color(theme::LINE),
             });
         }
         let (state, suffix) = if queued {
@@ -1205,13 +1211,10 @@ impl SessionGrid {
             (LaunchState::Ready, "")
         };
         let summary = format!("{filled} of {}", members.len());
-        let action = if filled == 0 && !queued {
-            "Stop"
-        } else {
-            "Launch"
-        };
+        let stops = filled == 0 && !queued;
         let tooltip = format!(
-            "{action} {} in scene {} ({summary}{suffix})",
+            "{} {} in scene {} ({summary}{suffix})",
+            if stops { "Stop" } else { "Launch" },
             track.name,
             scene + 1
         );
@@ -1222,8 +1225,8 @@ impl SessionGrid {
                     .is_some_and(|runtime| self.can_play_group(track, runtime));
         let (response, learning) = launch_button(
             ui,
-            [width, controls.row],
-            format!("{summary}{suffix}"),
+            [EDIT_WIDTH, controls.row],
+            if stops { "■" } else { "▶" }.into(),
             state,
             can_play || queued,
             &tooltip,
@@ -1236,30 +1239,51 @@ impl SessionGrid {
                 &track.name,
             ),
         );
-        if learning {
-            return response;
-        }
-        if !colors.is_empty() {
-            let width = (response.rect.width() - 12.0) / colors.len() as f32;
-            for (index, color) in colors.into_iter().enumerate() {
-                let start = egui::pos2(
-                    response.rect.left() + 6.0 + index as f32 * width,
-                    response.rect.bottom() - 5.0,
-                );
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(start, egui::vec2(width * 0.85, 2.0)),
-                    0.0,
-                    color,
-                );
+        let place = format!("{} · Scene {}", track.name, scene + 1);
+        let body = controls.cell_body(
+            ui,
+            target,
+            width - EDIT_WIDTH - EDIT_GAP,
+            &format!("{place} · {summary}"),
+        );
+        if ui.is_rect_visible(body.rect) {
+            paint_lines(
+                ui,
+                body.rect
+                    .shrink2(egui::vec2(7., by_height(controls.row, 2., 4.))),
+                [(&*summary, theme::readable(10.), theme::color(MUTED), 0.)],
+            );
+            let mut bar = Rect::from_min_size(
+                body.rect.left_bottom() + egui::vec2(7., -10.),
+                egui::vec2(body.rect.width() - 14., 3.),
+            );
+            for color in colors.into_iter().rev() {
+                if bar.top() <= body.rect.top() + by_height(controls.row, 16., 24.) {
+                    break;
+                }
+                ui.painter().rect_filled(bar, 1., color);
+                bar = bar.translate(egui::vec2(0., -6.));
             }
         }
+        if learning {
+            return (response, body);
+        }
+        if body.clicked() {
+            controls.pick(target);
+        }
         let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
-        if queued {
-            response.context_menu(|ui| {
-                if ui.button("Cancel launch").clicked() {
+        for cell in [&response, &body] {
+            cell.context_menu(|ui| {
+                if queued && ui.button("Cancel launch").clicked() {
                     cancel = true;
                     ui.close();
                 }
+                let across = (
+                    Glyph::Arrow,
+                    "Copy to Arrangement",
+                    Shortcut::EditCopyAcross,
+                );
+                controls.cell_item(ui, target, across);
             });
         }
         let action = if cancel {
@@ -1277,15 +1301,11 @@ impl SessionGrid {
                 }
             }
         } else {
-            return response;
+            return (response, body);
         };
-        controls.input.select_track = Some(track.id);
-        controls.input.selection = Some(Target::Slot {
-            track: track.id,
-            scene,
-        });
+        controls.pick(target);
         controls.input.playback = Some(action);
-        response
+        (response, body)
     }
 
     /// The selected clip's content above its settings (SessionView.Inspector.cs:651-701).
@@ -1327,6 +1347,36 @@ impl SessionGrid {
         launch.scene_error.is_none() && (launch.audio_slots || !self.audio_scenes.contains(&scene))
     }
 
+    fn scene_title(&self, scene: usize) -> String {
+        self.scenes.get(&scene).map_or_else(
+            || format!("Scene {}", scene + 1),
+            |scene| scene.name.clone(),
+        )
+    }
+
+    /// What a scene is doing, then the tempo and time signature it sets.
+    fn scene_detail(&self, scene: usize, launch: Option<&StudioLaunch>) -> String {
+        let state = match scene_state(scene, launch) {
+            LaunchState::Queued => Some(
+                launch
+                    .and_then(queue_time)
+                    .map_or_else(|| "Queued".to_owned(), |seconds| format!("{seconds:.1}s")),
+            ),
+            LaunchState::Active => Some("Active".to_owned()),
+            LaunchState::Ready => None,
+        };
+        let detail = self.scenes.get(&scene);
+        let tempo = detail
+            .and_then(|scene| scene.tempo)
+            .map(|tempo| ((tempo * 100.).round() / 100.).to_string());
+        let signature = detail
+            .and_then(|scene| scene.signature)
+            .map(|(beats, unit)| format!("{beats}/{unit}"));
+        let parts: Vec<_> = [state, tempo, signature].into_iter().flatten().collect();
+        parts.join(" · ")
+    }
+
+    /// The scene's launch box. The rest of its row selects it (SessionView.Grid.cs:941-951).
     fn show_scene(
         &self,
         ui: &mut Ui,
@@ -1337,65 +1387,56 @@ impl SessionGrid {
         input: &mut StudioInput,
     ) -> Response {
         let launch = runtime.launch.as_ref().ok();
-        let detail = self.scenes.get(&scene);
-        let title = detail.map_or_else(
-            || format!("Scene {}", scene + 1),
-            |scene| scene.name.clone(),
-        );
-        let state = state(
-            scene,
-            launch.and_then(|runtime| runtime.pending_scene),
-            launch.and_then(|runtime| runtime.active_scene),
-        );
+        let title = self.scene_title(scene);
+        let state = scene_state(scene, launch);
         let has_unsupported_audio =
             self.audio_scenes.contains(&scene) && launch.is_some_and(|launch| !launch.audio_slots);
         let scene_error = launch.and_then(|launch| launch.scene_error.as_deref());
         let can_launch = runtime.opens_output()
             || launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
-        let timing = detail
-            .and_then(|scene| scene.tempo)
-            .map(|tempo| format!(" · {tempo:.1} BPM"))
-            .unwrap_or_default();
-        let status = match state {
-            LaunchState::Queued => launch
-                .and_then(queue_time)
-                .map_or_else(|| " · Queued".into(), |seconds| format!(" · {seconds:.1}s")),
-            LaunchState::Active => " · Active".into(),
-            LaunchState::Ready => timing,
-        };
-        let is_cancel = state == LaunchState::Queued;
-        let action = if is_cancel { "Cancel launch" } else { "Launch" };
-        let tooltip = if has_unsupported_audio && !is_cancel {
+        let queued = state == LaunchState::Queued;
+        let tooltip = if queued {
+            format!("Launch {title}{QUEUED_HINT}")
+        } else if has_unsupported_audio {
             "The current audio graph cannot launch this scene's audio clips.".to_owned()
-        } else if let Some(error) = scene_error.filter(|_| !is_cancel) {
+        } else if let Some(error) = scene_error {
             error.to_owned()
         } else if launch.is_none() && !can_launch {
             "Start playback and wait for the Session audio graph.".to_owned()
         } else {
-            format!("{action} {title}")
+            format!("Launch {title}")
         };
         let (response, learning) = launch_button(
             ui,
-            [SCENE_WIDTH - EDIT_WIDTH - EDIT_GAP, row],
-            format!("{title}{status}"),
+            [EDIT_WIDTH, row],
+            "▶".into(),
             state,
-            can_launch || is_cancel,
+            can_launch || queued,
             &tooltip,
             (stamp, ndms_session::LaunchTarget::Scene(scene), &title),
         );
-        if let Some(color) = detail.and_then(|scene| scene.color) {
-            mark_color(ui, &response, color as usize);
-        }
         if !learning && response.clicked() {
             input.selection = Some(Target::Scene(scene));
-            input.playback = Some(if is_cancel {
-                StudioPlayback::CancelScene(scene)
+            input.playback = if !queued {
+                Some(StudioPlayback::LaunchScene(scene))
             } else {
-                StudioPlayback::LaunchScene(scene)
-            });
+                ui.input(|input| input.modifiers.alt)
+                    .then_some(StudioPlayback::CancelScene(scene))
+            };
         }
         response
     }
+}
+
+/// A plain click keeps a queued launch (SessionView.cs:476-477).
+const QUEUED_HINT: &str = " (Queued · Alt-click to cancel)";
+
+fn scene_state(scene: usize, launch: Option<&StudioLaunch>) -> LaunchState {
+    state(
+        scene,
+        launch.and_then(|runtime| runtime.pending_scene),
+        launch.and_then(|runtime| runtime.active_scene),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1450,6 +1491,7 @@ impl GridControls<'_> {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
             let launch = grid.show_scene(ui, scene, self.row, self.stamp, self.runtime, self.input);
+            let body = self.scene_body(ui, grid, scene);
             let edit = ui
                 .push_id((self.stamp.revision, scene), |ui| {
                     edit_button(ui, self.row, format!("Edit scene {}", scene + 1))
@@ -1459,7 +1501,7 @@ impl GridControls<'_> {
             self.drag_cell(
                 ui,
                 GridDrag::Scene(scene),
-                Some(&edit),
+                Some(if body.drag_started() { &body } else { &edit }),
                 launch.rect.union(edit.rect),
             );
             if edit.clicked() {
@@ -1467,6 +1509,7 @@ impl GridControls<'_> {
             }
             let mut menu = |ui: &mut Ui| self.scene_menu(ui, grid, scene);
             edit.context_menu(&mut menu);
+            body.context_menu(&mut menu);
             if launch.enabled() {
                 launch.context_menu(menu);
             } else {
@@ -1477,8 +1520,81 @@ impl GridControls<'_> {
                 )
                 .context_menu(menu);
             }
-            self.cell_focus(ui, target, &launch, None, Some(&edit));
+            self.cell_focus(ui, target, &launch, Some(&body), Some(&edit));
         });
+    }
+
+    /// The part of a scene's or group's cell that selects it.
+    fn cell_body(&mut self, ui: &mut Ui, target: Target, width: f32, label: &str) -> Response {
+        let selected = self.selected == Some(target);
+        let id = match target {
+            Target::Scene(scene) => (None, scene),
+            Target::Slot { track, scene } => (Some(track), scene),
+            Target::Settings => (None, usize::MAX),
+        };
+        let response = ui
+            .push_id((self.stamp.revision, id, "body"), |ui| {
+                ui.add_sized(
+                    [width.max(1.), self.row],
+                    Button::selectable(selected, "").sense(egui::Sense::click_and_drag()),
+                )
+            })
+            .inner;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                response.enabled(),
+                selected,
+                label,
+            )
+        });
+        response.on_hover_text(label)
+    }
+
+    fn scene_body(&mut self, ui: &mut Ui, grid: &SessionGrid, scene: usize) -> Response {
+        let target = Target::Scene(scene);
+        let title = grid.scene_title(scene);
+        let place = format!("Scene {}", scene + 1);
+        let label = if title == place {
+            place
+        } else {
+            format!("{title} · {place}")
+        };
+        let width = SCENE_WIDTH - 2. * (EDIT_WIDTH + EDIT_GAP);
+        let body = self.cell_body(ui, target, width, &label);
+        let detail = grid.scene_detail(scene, self.launch);
+        ui.ctx()
+            .accesskit_node_builder(body.id, |node| node.set_description(&*detail));
+        let ink = ui
+            .style()
+            .interact_selectable(&body, self.selected == Some(target))
+            .text_color();
+        paint_lines(
+            ui,
+            body.rect
+                .shrink2(egui::vec2(7., by_height(self.row, 3., 9.))),
+            [
+                (&*title, theme::readable(11.), ink, 0.),
+                (
+                    &*detail,
+                    theme::numeric(9.),
+                    theme::color(MUTED),
+                    by_height(self.row, 14., 18.),
+                ),
+            ],
+        );
+        if let Some(color) = grid.scenes.get(&scene).and_then(|scene| scene.color) {
+            mark_color(ui, &body, color as usize);
+        }
+        if body.clicked() {
+            self.pick(target);
+        }
+        if body.double_clicked() && !self.runtime.session_recording {
+            self.input
+                .window_actions
+                .push(crate::Action::SessionEdit(self.stamp, Shortcut::Rename));
+        }
+        body
     }
 
     fn slot(
@@ -1500,8 +1616,8 @@ impl GridControls<'_> {
                 scene,
             };
             if track.kind == TrackKind::Group {
-                let launch = grid.show_group_slot(ui, track, scene, self, width);
-                self.cell_focus(ui, target, &launch, None, None);
+                let (launch, body) = grid.show_group_slot(ui, track, scene, self, width);
+                self.cell_focus(ui, target, &launch, Some(&body), None);
                 return;
             }
             let editable = track.kind.editable();
@@ -2419,7 +2535,7 @@ fn lane_cell(ui: &mut Ui, size: [f32; 2], contents: impl FnOnce(&mut Ui)) {
     contents(&mut cell);
 }
 
-fn ancestors(session: &ProjectSession, tracks: &[Value], child: usize) -> Vec<TrackId> {
+pub(super) fn ancestors(session: &ProjectSession, tracks: &[Value], child: usize) -> Vec<TrackId> {
     let mut ancestors = Vec::new();
     let mut parent = index(&tracks[child]["groupId"]);
     while let Some(group) = parent {
@@ -2445,6 +2561,9 @@ impl Scene {
                 .map_or_else(|| format!("Scene {}", scene + 1), str::to_owned),
             color: value["color"].as_i64().filter(|&color| color >= 0),
             tempo: value["tempo"].as_f64().filter(|tempo| *tempo > 0.0),
+            signature: index(&value["sigNum"])
+                .zip(index(&value["sigDen"]))
+                .filter(|&(beats, unit)| beats > 0 && unit > 0),
         }
     }
 }
@@ -2533,7 +2652,7 @@ fn show_slot(
         live.and_then(|slots| slot_at(&slots.pending, track.id)),
         live.and_then(|slots| slot_at(&slots.active, track.id)),
     );
-    let is_cancel = slot_state == LaunchState::Queued;
+    let queued = slot_state == LaunchState::Queued;
     let (title, reason) = match slot {
         Some(slot) => {
             let reason = (slot.audio && launch.is_some_and(|runtime| !runtime.audio_slots))
@@ -2552,25 +2671,25 @@ fn show_slot(
     };
     let can_launch = live.is_some() || slot.is_some() && runtime.opens_output();
     let held_mode = slot.is_some_and(|slot| slot.held);
-    let tooltip = if is_cancel {
-        format!("Cancel {title} on {} in scene {}", track.name, scene + 1)
+    let place = format!("{} in scene {}", track.name, scene + 1);
+    let mut tooltip = if queued && slot.is_some() {
+        format!("Launch {title} on {place}")
     } else if held_mode && can_launch {
-        format!("Hold {title} on {} in scene {}", track.name, scene + 1)
+        format!("Hold {title} on {place}")
     } else if let Some(reason) = reason {
         reason.to_owned()
     } else if launch.is_none() && !can_launch {
-        format!(
-            "{title} on {} in scene {} · Start playback and wait for the Session audio graph.",
-            track.name,
-            scene + 1
-        )
+        format!("{title} on {place} · Start playback and wait for the Session audio graph.")
     } else if !can_launch {
         "Individual clip launching is unavailable on the current playback graph.".to_owned()
     } else if slot.is_some() {
-        format!("Launch {title} on {} in scene {}", track.name, scene + 1)
+        format!("Launch {title} on {place}")
     } else {
-        format!("Queue a stop on {} in scene {}", track.name, scene + 1)
+        format!("Queue a stop on {place}")
     };
+    if queued {
+        tooltip.push_str(QUEUED_HINT);
+    }
     let suffix = match slot_state {
         LaunchState::Queued => " · Queued",
         LaunchState::Active => " · Active",
@@ -2588,17 +2707,12 @@ fn show_slot(
         ui,
         size,
         if slot.is_some() && track.kind.editable() {
-            match slot_state {
-                LaunchState::Queued => "×",
-                LaunchState::Active if played.is_some() => "",
-                LaunchState::Active | LaunchState::Ready => "▶",
-            }
-            .into()
+            if played.is_some() { "" } else { "▶" }.into()
         } else {
             format!("{title}{suffix}")
         },
         slot_state,
-        can_launch && (reason.is_none() || is_cancel),
+        can_launch && (reason.is_none() || queued),
         &tooltip,
         (
             stamp,
@@ -2615,9 +2729,8 @@ fn show_slot(
     if learning {
         return response;
     }
-    if held_mode && can_launch && !is_cancel {
-        if !is_cancel
-            && held.is_none()
+    if held_mode && can_launch && !queued {
+        if held.is_none()
             && let Some(source) = press_source(ui, &response)
         {
             *held = Some(HeldSlot {
@@ -2643,17 +2756,18 @@ fn show_slot(
             track: track.id,
             scene,
         });
-        input.playback = Some(if is_cancel {
-            StudioPlayback::CancelSlot {
+        input.playback = if !queued {
+            Some(StudioPlayback::LaunchSlot {
                 track: track.id,
                 scene,
-            }
+            })
         } else {
-            StudioPlayback::LaunchSlot {
-                track: track.id,
-                scene,
-            }
-        });
+            ui.input(|input| input.modifiers.alt)
+                .then_some(StudioPlayback::CancelSlot {
+                    track: track.id,
+                    scene,
+                })
+        };
     }
     response
 }
@@ -2683,6 +2797,22 @@ fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
     })
 }
 
+/// Lines of text cut to `bounds`, each at its own distance from the top.
+fn paint_lines<const N: usize>(
+    ui: &Ui,
+    bounds: Rect,
+    lines: [(&str, egui::FontId, egui::Color32, f32); N],
+) {
+    let painter = ui
+        .painter()
+        .with_clip_rect(bounds.intersect(ui.clip_rect()));
+    for (text, font, ink, y) in lines {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width().max(0.));
+        painter.galley(bounds.min + egui::vec2(0., y), painter.layout_job(job), ink);
+    }
+}
+
 fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response {
     let header = ui
         .add_sized([width.max(1.), 28.], Button::new("").truncate())
@@ -2694,15 +2824,14 @@ fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response
         .accesskit_node_builder(header.id, |node| node.set_description(detail));
     let bounds = header.rect.shrink2(egui::vec2(4., 1.));
     if bounds.is_positive() && ui.is_rect_visible(bounds) {
-        let painter = ui.painter().with_clip_rect(bounds);
-        for (text, font, ink, y) in [
-            (title, theme::display(11.), theme::color(theme::INK), 0.),
-            (detail, theme::readable(9.), theme::color(MUTED), 12.),
-        ] {
-            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width());
-            painter.galley(bounds.min + egui::vec2(0., y), painter.layout_job(job), ink);
-        }
+        paint_lines(
+            ui,
+            bounds,
+            [
+                (title, theme::display(11.), theme::color(theme::INK), 0.),
+                (detail, theme::readable(9.), theme::color(MUTED), 12.),
+            ],
+        );
     }
     header
 }
