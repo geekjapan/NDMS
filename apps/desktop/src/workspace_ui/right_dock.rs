@@ -562,6 +562,17 @@ impl Desktop {
                 } else {
                     false
                 };
+                if assistant {
+                    self.assistant.set_manual_language(&translation);
+                }
+                if assistant && let Some(anchor) = self.assistant.manual_anchor() {
+                    let key = anchor_key(ui.ctx(), &self.settings.current, anchor);
+                    self.assistant.set_manual_key(key);
+                    let step = footer(ui, &mut assistant_rect, |ui| {
+                        self.assistant.show_manual_step(ui)
+                    });
+                    actions.extend(step.map(Action::Assistant));
+                }
                 let close_assistant = assistant
                     && pane(
                         ui,
@@ -573,14 +584,6 @@ impl Desktop {
                             if let Some(ws) = workspace.filter(|_| !self.recording.busy()) {
                                 selected_tool = self.scripts.assistant_tools(ui, &ws.session);
                             }
-                            self.assistant.set_manual_language(&translation);
-                            self.assistant.set_manual_key(
-                                self.assistant
-                                    .manual_anchor()
-                                    .map_or_else(String::new, |a| {
-                                        anchor_key(ui.ctx(), &self.settings.current, a)
-                                    }),
-                            );
                             if let Some(action) = self.assistant.show(
                                 ui,
                                 workspace.map(|workspace| &workspace.session),
@@ -692,6 +695,28 @@ fn pane(
             .show(&mut pane, contents);
     }
     false
+}
+
+/// Takes a strip off the bottom of a pane, as tall as its contents but at most half of the pane.
+fn footer<R>(ui: &mut Ui, pane: &mut Rect, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = egui::Id::new("assistant-footer");
+    let known = ui.data(|data| data.get_temp::<f32>(id));
+    let height = known.unwrap_or(f32::INFINITY).min(pane.height() * 0.5);
+    let rect = pane.with_min_y(pane.bottom() - height);
+    pane.max.y = rect.top();
+    let mut strip = ui.new_child(
+        egui::UiBuilder::new()
+            .id(id)
+            .max_rect(rect.shrink2(egui::vec2(10.0, 0.0))),
+    );
+    let output = egui::ScrollArea::vertical()
+        .min_scrolled_height(0.0)
+        .show(&mut strip, contents);
+    if known != Some(output.content_size.y) {
+        ui.data_mut(|data| data.insert_temp(id, output.content_size.y));
+        ui.ctx().request_repaint();
+    }
+    output.inner
 }
 
 fn surrender_pane_focus(ctx: &Context, pane: &str) {

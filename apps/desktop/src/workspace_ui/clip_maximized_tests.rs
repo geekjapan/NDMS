@@ -448,6 +448,49 @@ fn f2024_docked_outlines_stay_above_the_panel_contents() {
 }
 
 #[test]
+fn f2024_step_card_stays_in_view_when_the_editor_shortens_the_assistant() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 760.);
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    let tree = h.frame(vec![]);
+    let search = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.placeholder() == Some("Search manual"))
+        .unwrap()
+        .0;
+    h.frame(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target: search,
+            data: None,
+        },
+    )]);
+    h.frame(vec![Event::Text("write a few notes".into())]);
+    let tree = h.frame(vec![]);
+    let tree = h.click(&tree, "Search");
+    h.click(&tree, "Show me");
+    for step in ["Step 1 of 3", "Step 2 of 3", "Step 3 of 3"] {
+        h.frame(vec![]);
+        let tree = h.frame(vec![]);
+        let pane = Rect::from_min_max(
+            bounds(&tree, "Close Assistant").left_bottom(),
+            bounds(&tree, "Open clips").right_top(),
+        );
+        for label in [step, "Done"] {
+            let rect = bounds(&tree, label);
+            assert!(
+                rect.top() >= pane.top() && rect.bottom() <= pane.bottom(),
+                "{label} at {rect:?} is outside {pane:?}"
+            );
+        }
+        if step != "Step 3 of 3" {
+            h.click(&tree, "Next");
+        }
+    }
+}
+
+#[test]
 fn f2008_assistant_stays_beside_the_filled_editor_and_guides_restore_what_they_need() {
     let mut h = Harness::new();
     h.size = vec2(1500., 1000.);

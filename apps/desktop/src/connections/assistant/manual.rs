@@ -92,7 +92,9 @@ impl Reader {
                 let next = (step + 1 < count).then(|| ui.button("Next"));
                 let done = ui.button("Done");
                 if std::mem::take(&mut self.entered) {
-                    next.as_ref().unwrap_or(&done).request_focus();
+                    let button = next.as_ref().unwrap_or(&done);
+                    button.request_focus();
+                    button.scroll_to_me(None);
                 }
                 let next = next.is_some_and(|next| next.clicked());
                 if done.clicked() {
@@ -202,6 +204,12 @@ impl AssistantPanel {
         self.manual_guidance = guidance;
     }
 
+    /// Shows the current step. It stays out of the scrolling part of the pane.
+    pub(crate) fn show_manual_step(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
+        self.manual_reader
+            .show_walk(ui, self.manual_guidance, &self.manual_key)
+    }
+
     pub(super) fn show_ask(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
         ui.label(theme::secondary("Search the manual included with NDMS."));
         let submit = ui
@@ -231,9 +239,6 @@ impl AssistantPanel {
         }
 
         let reader = &mut self.manual_reader;
-        if let Some(action) = reader.show_walk(ui, self.manual_guidance, &self.manual_key) {
-            return Some(action);
-        }
         if let Some(topic) = reader.topic {
             let back = if reader.back.is_empty() {
                 "Back to results"
