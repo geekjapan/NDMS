@@ -11,6 +11,7 @@ use rfd as chooser;
 mod connections;
 mod control_automation;
 mod custom_devices;
+mod daily_log;
 mod devices_editor;
 mod downloads;
 mod edit_grid;
@@ -97,10 +98,11 @@ fn main() -> eframe::Result {
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
         || std::env::var("NOTA_SAFE_GRAPHICS")
             .is_ok_and(|value| !value.is_empty() && value.trim() != "0");
+    daily_log::start(graphics_root.as_deref());
     let mut graphics = graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
     graphics.resume_fallback();
     let restart = Rc::new(RefCell::new(None));
-    graphics.launch(|graphics, app_started| {
+    let run = graphics.launch(|graphics, app_started| {
         graphics.prepare_attempt()?;
         let mut options = eframe::NativeOptions {
             persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
@@ -125,6 +127,7 @@ fn main() -> eframe::Result {
                 driver,
             )?;
             desktop.restart = restart.clone();
+            daily_log::info(format_args!("App started · v{}", env!("CARGO_PKG_VERSION")));
             Ok::<_, std::io::Error>(desktop)
         };
         if let Some(method) = native_method {
@@ -152,10 +155,15 @@ fn main() -> eframe::Result {
                 }),
             )
         }
-    })?;
+    });
+    if run.is_err() {
+        daily_log::error("The window could not open");
+    }
+    run?;
     if let Some(exit) = restart.take()
         && let Err(error) = exit.finish(cli_safe_graphics)
     {
+        daily_log::error("Could not update or restart NDMS");
         eprintln!("Could not update or restart NDMS: {error}");
     }
     Ok(())
@@ -1015,7 +1023,9 @@ impl Desktop {
         busy
     }
 
+    /// `task` is a fixed text, because it also goes into the log.
     fn error(&mut self, task: &str, error: impl std::fmt::Display) {
+        daily_log::error(task);
         self.notice = Some(Notice {
             message: format!("{task}. {error}"),
             error: true,
@@ -1265,6 +1275,10 @@ impl Desktop {
                 working_copy,
                 history,
             }) => {
+                daily_log::info(format_args!(
+                    "Opened project · {} warning(s)",
+                    document.warnings().len()
+                ));
                 self.replace(document, ctx);
                 {
                     let workspace = self.workspace.as_mut().expect("replaced workspace");
@@ -1918,6 +1932,10 @@ impl Desktop {
                     self.assistant
                         .project_saved(before, workspace.session.document());
                 }
+                daily_log::info(format_args!(
+                    "Saved project · {} warning(s)",
+                    workspace.session.document().warnings().len()
+                ));
                 let title = files::title(&path);
                 let mut message = format!("Saved {title}");
                 for warning in workspace.session.document().warnings() {
@@ -1951,12 +1969,16 @@ impl Desktop {
             }
             Err(error) => {
                 self.error(
-                    &format!(
-                        "Copy saved at {}. Could not switch the editing session to it",
+                    "Could not switch the editing session to the saved copy",
+                    &error,
+                );
+                self.notice = Some(Notice {
+                    message: format!(
+                        "Copy saved at {}. Could not switch the editing session to it. {error}",
                         path.display()
                     ),
-                    error,
-                );
+                    error: true,
+                });
                 false
             }
         }
@@ -2703,6 +2725,7 @@ impl Desktop {
         let mut server = match started {
             Ok(server) => server,
             Err(error) => {
+                daily_log::error(format_args!("MCP server: {}", error.kind()));
                 let message =
                     connections::port_in_use(port, &error).unwrap_or_else(|| error.to_string());
                 self.mcp.error = Some(message.clone());
@@ -2716,6 +2739,9 @@ impl Desktop {
         server.enable_transport_commands(self.mcp.allow_transport);
         self.mcp.error = None;
         self.mcp.server = Some(server);
+        daily_log::info(format_args!(
+            "MCP server listening on port {bound} (loopback)"
+        ));
         self.tick_mcp(ctx);
         if self.mcp.server.is_none() {
             return Err(self.mcp.error.clone().unwrap_or_default());

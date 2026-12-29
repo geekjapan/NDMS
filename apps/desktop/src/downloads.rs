@@ -1116,7 +1116,12 @@ impl Downloads {
                 self.typed.clear();
             }
             Ok(Outcome::Preview(preview)) => self.preview = Some(preview),
-            Err(error) => self.notice = Some(Err(error)),
+            Err(error) => {
+                if error != Error::Cancelled.to_string() {
+                    crate::daily_log::error("Downloads · the last task failed");
+                }
+                self.notice = Some(Err(error));
+            }
         }
     }
 }

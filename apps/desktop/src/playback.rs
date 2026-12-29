@@ -2377,6 +2377,12 @@ impl Playback {
         }
         self.transport_changed();
         self.dropouts = Default::default();
+        if let Some(output) = &self.output {
+            crate::daily_log::info(format_args!(
+                "Engine started · {:.0}\u{2009}Hz",
+                output.sample_rate()
+            ));
+        }
         self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
