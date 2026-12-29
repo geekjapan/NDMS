@@ -83,6 +83,11 @@ impl Editor {
         tools: &[Arc<CallableTool>],
     ) -> bool {
         let mut bounds = Rect::NOTHING;
+        let wired_paths: std::collections::HashSet<_> = graph
+            .wires()
+            .iter()
+            .filter_map(|wire| wire["to"].as_str()?.strip_suffix(".path"))
+            .collect();
         let cards: Vec<_> = graph
             .blocks()
             .iter()
@@ -91,7 +96,10 @@ impl Editor {
                 let id = b["id"].as_str().expect("checked block ID");
                 let kind = b["type"].as_str().expect("checked block type");
                 let at = graph.position(id, i);
-                let ports = Ports::new(kind, tools);
+                let mut ports = Ports::new(kind, tools);
+                if kind == "value.get" && wired_paths.contains(id) {
+                    ports.inputs.push(("path", WireKind::Value));
+                }
                 bounds = bounds.union(Rect::from_min_size(at, ports.size()));
                 (id, kind, at, ports)
             })

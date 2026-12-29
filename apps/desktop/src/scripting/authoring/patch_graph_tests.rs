@@ -1415,3 +1415,49 @@ fn f2344_overview_navigation_is_transient_and_input_click_edits_the_box() {
     app.click("Undo patch edit");
     assert!(app.sees("missing operation input"));
 }
+
+#[test]
+fn f2344_searches_nota_titles_and_keeps_existing_get_field_paths() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    app.click("Add block");
+    app.type_into("Find a block", "Get field");
+    app.click("Add block");
+    assert_eq!(app.patch()["blocks"][1]["type"], "value.get");
+    let nodes = app
+        .frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, n)| matches!(n.label(), Some("Input path" | "block2.path input")))
+    );
+    app.click("Set path");
+    app.type_into("Text", "tracks.0.id");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["path"], "tracks.0.id");
+    let mut old = app.patch();
+    old["blocks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"key","type":"value.text","params":{"value":"name"}}));
+    old["wires"] = json!([{"from":"key.out","to":"block2.path"}]);
+    app.click("Cancel");
+    let source = old.to_string();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &source, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("block2.path input");
+    assert!(app.control("Set path").1.is_disabled());
+    app.click("Show as script");
+    assert!(app.sees("run(args)"));
+    app.click("Save to project");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+}

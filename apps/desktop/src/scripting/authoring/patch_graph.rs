@@ -34,6 +34,31 @@ static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     kinds
 });
 
+// Names that differ from the searchable type suffix in Nota's tool palette.
+fn palette_title(kind: &str) -> &str {
+    match kind {
+        "event.run" => "On run",
+        "event.transportStart" => "On transport start",
+        "event.transportStop" => "On transport stop",
+        "event.bar" => "On bar start",
+        "event.beat" => "On beat",
+        "event.section" => "On section start",
+        "event.tempo" => "On tempo change",
+        "event.macro" => "On macro change",
+        "event.param" => "On parameter change",
+        "event.midiNote" => "On note in",
+        "event.midiCc" => "On CC in",
+        "event.selection" => "On selection change",
+        "event.clipLaunch" => "On clip launch",
+        "event.sceneLaunch" => "On scene launch",
+        "value.yesNo" => "Yes or no",
+        "value.param" => "Tool parameter",
+        "value.get" => "Get field",
+        "list.get" => "Item",
+        _ => kind,
+    }
+}
+
 const USER_TOOL_PORTS: ToolPatchPorts = ToolPatchPorts {
     event_input: true,
     event_outputs: &["done"],
@@ -46,7 +71,12 @@ fn block_ports<'a>(
     kind: &str,
     tools: &'a [Arc<CallableTool>],
 ) -> Option<(ToolPatchPorts, Vec<&'a str>)> {
-    if let Some(schema) = tool_patch_ports(kind) {
+    if let Some(mut schema) = tool_patch_ports(kind) {
+        // Nota authors a literal path. The compiler still reads older wired paths.
+        if kind == "value.get" {
+            schema.value_inputs = &["from"];
+            schema.inline_fields = &["path"];
+        }
         return Some((schema, schema.value_inputs.to_vec()));
     }
     let params = user_tool_declaration(kind, tools)?
@@ -504,7 +534,12 @@ impl Editor {
                 .iter()
                 .chain(&users)
                 .filter(|kind| {
-                    query.is_empty() || kind.to_lowercase().replace('_', "").contains(&query)
+                    query.is_empty()
+                        || kind.to_lowercase().replace('_', "").contains(&query)
+                        || palette_title(kind)
+                            .to_lowercase()
+                            .replace(' ', "")
+                            .contains(&query)
                 })
                 .collect();
             if !matches.contains(&&self.palette) {
@@ -516,12 +551,13 @@ impl Editor {
                 .selected_text(if matches.is_empty() {
                     "No matches"
                 } else {
-                    &self.palette
+                    palette_title(&self.palette)
                 })
                 .show_ui(ui, |ui| {
                     for kind in &matches {
                         if ui
-                            .selectable_label(&self.palette == *kind, kind.as_str())
+                            .selectable_label(&self.palette == *kind, palette_title(kind))
+                            .on_hover_text(kind.as_str())
                             .clicked()
                         {
                             self.palette.clone_from(kind);
