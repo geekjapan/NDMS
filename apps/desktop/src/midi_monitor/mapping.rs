@@ -197,7 +197,7 @@ impl Parameter {
         }
     }
 
-    pub(super) fn is_button(self) -> bool {
+    fn is_button(self) -> bool {
         matches!(self, Self::Mute | Self::Solo | Self::Cue)
     }
 
@@ -1018,11 +1018,13 @@ impl Preferences {
             });
         let local = bindings.filter_map(move |binding| {
             let target = binding.destination(session, selected, hosted)?;
-            if learned
-                .into_iter()
-                .flatten()
-                .any(|(t, _)| target.matches(t))
-            {
+            let overridden = song.is_some_and(|routes| {
+                routes.iter().any(|(input, assignments)| {
+                    (*input == control || !matches!(binding.scope, Scope::Selected))
+                        && assignments.iter().any(|(t, _)| target.matches(t))
+                })
+            });
+            if overridden {
                 return None;
             }
             Some((target, binding.range))
@@ -1384,7 +1386,7 @@ pub(super) struct Edits {
     surface_volume: Vec<SurfaceVolume>,
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
-    cue_level: Option<(f64, f64)>,
+    pub cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,

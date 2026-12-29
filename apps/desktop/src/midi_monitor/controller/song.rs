@@ -91,10 +91,21 @@ fn track_free(target: Target) -> bool {
 }
 
 fn same_pin(a: &Change, b: &Change) -> bool {
-    matches!((a,b),(
-        Change::Pin{profile:a,control:x,..},
-        Change::Pin{profile:b,control:y,..}
-    ) if a==b && x==y)
+    match (a, b) {
+        (
+            Change::Pin {
+                profile: a,
+                control: x,
+                ..
+            },
+            Change::Pin {
+                profile: b,
+                control: y,
+                ..
+            },
+        ) => a == b && x == y,
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -188,6 +199,11 @@ impl Song {
                 routes.push((target, range));
             }
         }
+        self.using_defaults = session.is_some_and(|s| {
+            s.document()
+                .controller_overrides()
+                .is_none_or(|file| file["global"] != true)
+        });
         let mut changes = session
             .map(ProjectSession::controller_overrides)
             .unwrap_or_default();
@@ -197,6 +213,7 @@ impl Song {
             self.submitted = None;
             self.inherited.clone_from(&self.defaults);
         } else if let Some((target, change)) = self.submitted.take()
+            && !self.using_defaults
             && changes
                 .iter()
                 .find(|(t, _)| *t == target)
@@ -205,11 +222,6 @@ impl Song {
         {
             self.remember(target, change);
         }
-        self.using_defaults = session.is_some_and(|s| {
-            s.document()
-                .controller_overrides()
-                .is_none_or(|file| file["global"] != true)
-        });
         if self.using_defaults {
             for (target, change) in &self.inherited {
                 if !changes.iter().any(|(_, c)| same_pin(c, change)) {
@@ -308,31 +320,32 @@ impl Song {
             _ => {}
         }
         if !enabled
-            || matches!(input.address,Address::Plain(Control{kind:Kind::Note,..}) if !input.pressed)
+            || matches!(input.address, Address::Plain(Control {kind: Kind::Note, ..}) if !input.pressed)
         {
             return None;
         }
-        let value = if target == Target::CueLevel {
-            input.position(mapping::cue_level(session))
-        } else {
-            let (key, current) = position(target, session)?;
-            let pending = match key {
-                Key::Send(track, bus) => {
-                    let level = edits
-                        .sends
-                        .entry((track, bus))
-                        .or_insert((current, current));
-                    level.1 = profile.knob_position(input, key, level.1)?;
-                    return None;
-                }
-                Key::Track(_, param) if param.is_button() => None,
-                Key::Track(t, param) => edits.tracks.get(&(t, param)).copied(),
-                Key::Master => edits.master,
-                _ => None,
-            };
-            if matches!(key,Key::Track(_,p) if p.is_button()) {
-                0.0
-            } else {
+        let value = match target {
+            Target::CueLevel => input.position(
+                edits
+                    .cue_level
+                    .map_or_else(|| mapping::cue_level(session), |v| v.1),
+            ),
+            Target::Mute(_) | Target::Solo(_) | Target::Cue(_) => 0.0,
+            _ => {
+                let (key, current) = position(target, session)?;
+                let pending = match key {
+                    Key::Send(track, bus) => {
+                        let level = edits
+                            .sends
+                            .entry((track, bus))
+                            .or_insert((current, current));
+                        level.1 = profile.knob_position(input, key, level.1)?;
+                        return None;
+                    }
+                    Key::Track(track, param) => edits.tracks.get(&(track, param)).copied(),
+                    Key::Master => edits.master,
+                    _ => return None,
+                };
                 profile.knob_position(input, key, pending.map_or(current, |p| p.1))?
             }
         };
@@ -438,6 +451,9 @@ impl Controller {
             self.pending = None;
             self.follow_selection = false;
         }
+        if !self.song.learned.is_empty() && !self.preferences.bindings.is_empty() {
+            ui.label("Song mappings take priority over local mappings to the same fixed control.");
+        }
         for (
             i,
             SongMidiMapping {
@@ -484,7 +500,7 @@ impl Controller {
                     );
                     ui.checkbox(&mut m.invert, "Invert");
                     let remove = ui
-                        .add(quiet_button("Remove"))
+                        .add(quiet_button("Remove from song"))
                         .on_hover_text(format!("Remove song mapping to {title}"))
                         .clicked();
                     if m != *binding || remove {

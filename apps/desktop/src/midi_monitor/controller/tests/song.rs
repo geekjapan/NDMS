@@ -247,7 +247,7 @@ fn learn_into_song_with_range_removal_and_history_without_local_preferences() {
         matches!(commands.as_slice(),[Command::SetVolume{track,value}] if *track==first && *value==0.0)
     );
     assert!(c.profile_action.is_none() && c.feedback.is_none());
-    let edits = frame(&mut c, &session, &context(), Some("Remove"));
+    let edits = frame(&mut c, &session, &context(), Some("Remove from song"));
     session.apply_manual(session.stamp(), &edits).unwrap();
     assert!(poll(&mut c, &session, &[[0xb0, 21, 0], [0xb0, 21, 127]]).is_empty());
     assert!(matches!(
@@ -935,7 +935,7 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
     project.undo(project.stamp()).unwrap();
     assert_eq!(old(&mut c, &project).len(), 2);
     project.redo(project.stamp()).unwrap();
-    let remove = frame(&mut c, &project, &context(), Some("Remove"));
+    let remove = frame(&mut c, &project, &context(), Some("Remove from song"));
     project.apply_manual(project.stamp(), &remove).unwrap();
     assert_eq!(old(&mut c, &project).len(), 2);
     assert_eq!(c.preferences.bindings.len(), 2);
