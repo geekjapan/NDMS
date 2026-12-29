@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::path::Path;
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
+use ndms_session::ProjectSession;
+use serde_json::json;
+
+fn fixture() -> (ScriptHost, ProjectSession) {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1, "instrument":{"kind":6},
+        "midiClips":[{"startBeat":0,"lengthBeats":1024,"notes":[]}],
+        "sessionSlots":[{"scene":0,"lengthBeats":1024,"notes":[]}]
+    }]);
+    (
+        host,
+        ProjectSession::new(document.with_manifest(manifest).unwrap()),
+    )
+}
+
+fn stage(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    can: &str,
+    body: &str,
+) -> Result<StagedRun, ScriptError> {
+    let source = format!(
+        r#"
+        tool({{can:'{can}',run(){{
+            const trackId = nota.get_overview().tracks[0].id;
+            const clip = {{trackId,clipIndex:0}}, slot = {{trackId,scene:0}};
+            const notes = n => Array.from({{length:n}}, (_,i) =>
+                ({{pitch:60,start:i/8,length:0.125,velocity:0.5}}));
+            {body}
+        }}}})
+    "#
+    );
+    host.approve(Fingerprint::of(&source).unwrap());
+    host.execute(
+        host.prepare(session, &source, json!({}))?,
+        &Cancellation::default(),
+    )
+}
+
+#[test]
+fn append_sixteen_notes_in_one_call() {
+    let (host, mut session) = fixture();
+    let run = stage(
+        &host,
+        &session,
+        "change",
+        r#"
+        const args = {...clip,notes:notes(16)};
+        nota.add_notes(args);
+        return [JSON.stringify(args).length, nota.get_clip_notes(clip).length];
+    "#,
+    )
+    .unwrap();
+    let output = host
+        .commit(&mut session, run, &Cancellation::default())
+        .unwrap();
+    assert!(output.result[0].as_u64().unwrap() > 512);
+    assert_eq!(output.result[1], 16);
+    let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["notes"][15]["start"], 1.875);
+}
+
+#[test]
+fn clip_and_slot_replacements_read_back_in_the_same_and_next_worker() {
+    let (host, mut session) = fixture();
+    let before = session.document().manifest().clone();
+    let read = r#"
+        const a = nota.get_clip_notes(clip), b = nota.get_session_notes(slot);
+        return [a.length, a[2047].start, b.length, b[1023].start];
+    "#;
+    let body = format!(
+        r#"
+        nota.set_clip_notes({{...clip,notes:notes(2048)}});
+        nota.set_session_notes({{...slot,notes:nota.get_clip_notes(clip).slice(0,1024)}});
+        {read}
+    "#
+    );
+    let cancel = Cancellation::default();
+    let run = stage(&host, &session, "destroy", &body).unwrap();
+    assert_eq!(
+        run.destructive_operations(),
+        ["set_clip_notes", "set_session_notes"]
+    );
+    assert_eq!(session.document().manifest(), &before);
+    let output = host
+        .commit_with_destroy_confirmation(&mut session, run, &cancel)
+        .unwrap();
+    assert_eq!(output.result, json!([2048, 255.875, 1024, 127.875]));
+    let after = session.document().manifest().clone();
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let run = stage(&host, &session, "read", read).unwrap();
+    assert_eq!(
+        host.commit(&mut session, run, &cancel).unwrap().result,
+        output.result
+    );
+}
+
+#[test]
+fn controller_curve_survives_the_next_snapshot() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let read = r#"
+        const curve = nota.get_clip_controllers(clip)[0];
+        return [curve.ctl,curve.points.length,curve.points[1023]];
+    "#;
+    let body = format!(
+        r#"
+        const points = Array.from({{length:1024}},(_,i)=>({{beat:i/8,value:i%2}}));
+        nota.set_clip_controller({{...clip,ctl:'mod',points}});
+        {read}
+    "#
+    );
+    let run = stage(&host, &session, "change", &body).unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
+    assert_eq!(output.result, json!([1,1024,{"beat":127.875,"value":1}]));
+    let run = stage(&host, &session, "read", read).unwrap();
+    assert_eq!(
+        host.commit(&mut session, run, &cancel).unwrap().result,
+        output.result
+    );
+}
+
+#[test]
+fn full_automation_lane_keeps_curve_and_sort_order() {
+    let (host, mut session) = fixture();
+    let run = stage(
+        &host,
+        &session,
+        "change",
+        r#"
+        const laneIndex = nota.add_automation_lane({trackId,target:'pan'});
+        const points = Array.from({length:256},(_,i)=>({beat:255-i,value:0.5,curve:0.25}));
+        nota.set_automation_points({trackId,laneIndex,points});
+        return nota.get_automation_points({trackId,laneIndex});
+    "#,
+    )
+    .unwrap();
+    let output = host
+        .commit(&mut session, run, &Cancellation::default())
+        .unwrap();
+    assert_eq!(output.result.as_array().unwrap().len(), 256);
+    assert_eq!(
+        output.result[255],
+        json!({"beat":255,"value":0.5,"curve":0.25})
+    );
+    let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+    assert_eq!(lane["points"][255]["beat"], 255.);
+}
+
+#[test]
+fn sections_keep_multibyte_names() {
+    let (host, mut session) = fixture();
+    let run = stage(&host, &session, "change", r#"
+        const sections = Array.from({length:256},(_,i)=>({startBeat:i,lengthBeats:1,name:'区間'+i}));
+        nota.set_sections({sections});
+        return nota.list_sections()[255].name;
+    "#).unwrap();
+    let output = host
+        .commit(&mut session, run, &Cancellation::default())
+        .unwrap();
+    assert_eq!(output.result, "区間255");
+    assert_eq!(
+        session.document().manifest()["sections"][255]["name"],
+        "区間255"
+    );
+}
+
+#[test]
+fn raw_device_parameter_batch_matches_readback() {
+    let (host, mut session) = fixture();
+    let run = stage(
+        &host,
+        &session,
+        "change",
+        r#"
+        const device = {track:trackId,chain:'instrument'};
+        const raw = Array.from({length:24},(_,index)=>({index,value:0.5}));
+        nota.set_device_params({device,raw});
+        return nota.get_device_state({device,raw:true}).parameters.slice(0,24).map(p=>p.value);
+    "#,
+    )
+    .unwrap();
+    let output = host
+        .commit(&mut session, run, &Cancellation::default())
+        .unwrap();
+    assert_eq!(output.result, json!(vec![0.5; 24]));
+}
