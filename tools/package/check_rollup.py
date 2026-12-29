@@ -242,6 +242,7 @@ def distribution_evidence(report, target):
         raise ValueError("distribution receipt differs from check_distribution.py's inventory")
     return {"manifest": digest_key(report["manifest_sha256"]), "status": report["status"],
             "unresolved": report["unresolved"],
+            "local_check": report.get("local_check"),
             "notice_inventory": report.get("notice_inventory"),
             "checkout_commit": checkout["checkout_commit"],
             "cargo_lock_sha256": digest_key(checkout["cargo_lock_sha256"])}
@@ -320,6 +321,21 @@ def elf_executable(path, arch):
     return False
 
 
+def check_nix_notices(output, inventory, expected):
+    dependencies = sorted((dep["name"], dep["version"], sorted(dep["notices"]))
+                          for dep in inventory["cargo_normal_and_build_dependencies"])
+    reconciled = sorted((dep["name"], dep["version"], sorted(dep["notices_sha256"]))
+                        for dep in expected["cargo"])
+    bundled = ["LICENSE", "AUTHORS"]
+    for key in ("vendored_native_notices", "bundled_skill_notices", "bundled_font_notices"):
+        bundled.extend(inventory.get(key, []))
+    if not reconciled or dependencies != reconciled or sorted(bundled) != sorted(expected["other_sha256"]):
+        raise ValueError("Nix notice list differs from the reconciled distribution")
+    for group in [expected["other_sha256"], *(dep["notices_sha256"] for dep in expected["cargo"])]:
+        for name, digest in group.items():
+            local_file(output, f"share/ndms/{name}", digest)
+
+
 def nix_evidence(device, distribution, target, version):
     launch = device["checks"]["nix_launch"]
     if "nix_output" not in launch:
@@ -350,6 +366,9 @@ def nix_evidence(device, distribution, target, version):
             return "nix_notice_metadata_missing"
         if inventory["target"] != target or inventory["cargo_lock_sha256"] != distribution["cargo_lock_sha256"]:
             raise ValueError("Nix notices inventory differs from the reconciled target and Cargo.lock")
+        if not distribution["notice_inventory"] or "cargo_normal_and_build_dependencies" not in inventory:
+            return "nix_notice_metadata_missing"
+        check_nix_notices(output, inventory, distribution["notice_inventory"])
         hashes = capture["executables_sha256"]
         names = set(file_names("linux"))
         if hashes.keys() - names:
@@ -405,6 +424,10 @@ def evaluate(reports, version):
             raise ValueError(f"{target}: manifest or artifact checksums conflict")
         gaps = [f"missing_{category}_receipt" for category in ("artifact", "distribution", "project", "device")
                 if category not in evidence]
+        local = evidence.get("distribution", {}).get("local_check")
+        if local is not None and (not isinstance(local, dict) or local.get("status") != "PASS"
+                                  or local.get("issues") != []):
+            gaps.append("local_payload_check_failed")
         for category in ("distribution", "project"):
             item = evidence.get(category, {})
             if "signed_receipt" not in item:

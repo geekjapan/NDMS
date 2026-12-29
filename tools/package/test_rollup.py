@@ -89,7 +89,20 @@ class EvidenceRollupTest(unittest.TestCase):
             lock = b"synthetic Cargo.lock"
             lock_hash = hashlib.sha256(lock).hexdigest()
             (resources / "Cargo.lock").write_bytes(lock)
-            (resources / "notices.json").write_text(json.dumps({"target": target, "cargo_lock_sha256": lock_hash}))
+            notice = "notices/fixture-1.0.0/LICENSE"
+            (resources / notice).parent.mkdir(parents=True)
+            for filename in ("LICENSE", "AUTHORS", notice, "notices/OFL.txt"):
+                (resources / filename).write_text(f"synthetic {filename}")
+            dependency = {"name": "fixture", "version": "1.0.0"}
+            (resources / "notices.json").write_text(json.dumps({
+                "target": target, "cargo_lock_sha256": lock_hash,
+                "cargo_normal_and_build_dependencies": [{**dependency, "notices": [notice]}],
+                "bundled_font_notices": ["notices/OFL.txt"],
+            }))
+            distribution["notice_inventory"] = {
+                "cargo": [{**dependency, "notices_sha256": {notice: sha256(resources / notice)}}],
+                "other_sha256": {name: sha256(resources / name) for name in ("LICENSE", "AUTHORS", "notices/OFL.txt")},
+            }
             distribution["source_checkout"]["cargo_lock_sha256"] = lock_hash
             self.capture_nix(device, output, distribution)
         else:
@@ -159,10 +172,8 @@ class EvidenceRollupTest(unittest.TestCase):
                            "sha256": hashlib.sha256(runtime).hexdigest()}
         reports["artifact"].update(appimage_runtime=runtime_receipt, sha256=sha256(artifact))
         reports["device"]["artifact_sha256"] = sha256(artifact)
-        inventory = {"cargo": [{"name": "fixture", "version": "1.0.0", "origin": {"source": "registry+fixture"},
-                                "review_status": "REQUIRED", "notices_sha256": {"LICENSE": "a" * 64}}],
-                     "other_sha256": {}}
-        reports["distribution"]["notice_inventory"] = inventory
+        inventory = reports["distribution"]["notice_inventory"]
+        inventory["cargo"][0].update(origin={"source": "registry+fixture"}, review_status="REQUIRED")
         result = self.run_rollup(self.arguments(artifact, reports), 2)["targets"][target]
         embedded_digest = hashlib.sha256(embedded).hexdigest()
         self.assertEqual(result["artifact"]["appimage_runtime"],
@@ -269,6 +280,40 @@ class EvidenceRollupTest(unittest.TestCase):
             self.capture_nix(device, output, reports["distribution"])
             self.assertIn("not an ELF program for aarch64: ndms-plugin-host",
                           self.run_rollup(self.arguments(artifact, reports), 1))
+
+    def test_nix_notices_must_match_reconciled_package(self):
+        target = "x86_64-unknown-linux-gnu"
+        artifact, reports = self.build_receipts(target)
+        launch = reports["device"]["checks"]["nix_launch"]
+        output = artifact.with_name(launch["nix_output"])
+        resources = output / "share/ndms"
+        args = self.arguments(artifact, reports)
+        for name in ("LICENSE", "AUTHORS", "notices/fixture-1.0.0/LICENSE", "notices/OFL.txt"):
+            with self.subTest(name=name):
+                path = resources / name
+                original = path.read_bytes()
+                path.unlink()
+                result = self.run_rollup(args, 2)["targets"][target]
+                self.assertIn(f"nix_output_file_missing:{path.relative_to(artifact.parent)}", result["gaps"])
+                path.write_bytes(b"substituted")
+                self.assertIn("checksum mismatch", self.run_rollup(args, 1))
+                path.write_bytes(original)
+        index = resources / "notices.json"
+        metadata = json.loads(index.read_bytes())
+        for key in ("bundled_font_notices", "cargo_normal_and_build_dependencies"):
+            index.write_text(json.dumps({**metadata, key: []}))
+            self.assertIn("Nix notice", self.run_rollup(args, 1))
+        index.write_text(json.dumps(metadata))
+        del reports["distribution"]["notice_inventory"]
+        result = self.run_rollup(self.arguments(artifact, reports), 2)["targets"][target]
+        self.assertIn("nix_notice_metadata_missing", result["gaps"])
+
+    def test_failed_local_payload_check_cannot_complete_target(self):
+        target = "x86_64-pc-windows-msvc"
+        artifact, reports = self.build_receipts(target)
+        reports["distribution"]["local_check"] = {"status": "FAIL", "issues": ["cargo_notices_missing"]}
+        result = self.run_rollup(self.arguments(artifact, reports), 2)["targets"][target]
+        self.assertIn("local_payload_check_failed", result["gaps"])
 
     def test_legacy_nix_export_does_not_verify_a_launch(self):
         target = "x86_64-unknown-linux-gnu"
