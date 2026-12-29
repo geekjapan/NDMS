@@ -109,3 +109,69 @@ fn held_operator_filter_and_envelope_follow_nota_without_restarting() {
         );
     }
 }
+
+fn fm_patch(algorithm: u32) -> Vec<u8> {
+    let mut p: Vec<_> = include_bytes!("../src/operator/reference/operator0.bin")
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    p[0] = algorithm as f32 / 10.;
+    p[1] = 0.15;
+    for op in 0..4 {
+        let base = 2 + op * 8;
+        let i = op as f32;
+        p[base] = (i + 1.) / 15.;
+        p[base + 1] = 0.1 + i * 0.2;
+        p[base + 2] = 0.65 + i * 0.1;
+        p[base + 3] = i / 3.;
+        p[base + 4] = 0.15 * i;
+        p[base + 6] = 0.5;
+        p[48 + op * 3..51 + op * 3].copy_from_slice(&[0.2, 0.9, (op % 2) as f32]);
+        p[60 + op] = 0.3125 + i * 0.125;
+    }
+    p[34..37].copy_from_slice(&[(algorithm % 3) as f32 * 0.5, 0.67, 0.41]);
+    p[38..48].copy_from_slice(&[0.31, 0.38, 0.82, 0.62, 1., 0.75, 4. / 11., 0.29, 0.5, 0.72]);
+    data(p)
+}
+
+#[test]
+fn eleven_routes_match_nota_through_mono_glide_and_release() {
+    // OperatorSynth ea4778c2, 48 kHz, sample 877 of each 1024-frame block.
+    let reference = [
+        [-0.11396688, -0.08995671, 0.004244745],
+        [0.02740771, 0.27847975, -0.003316909],
+        [0.008426758, 0.0953725, 0.003899757],
+        [-0.12331251, -0.10392503, 0.003001488],
+        [0.074583605, -0.19675207, -0.003316909],
+        [-0.03545339, -0.029633218, 0.002757545],
+        [-0.30254304, -0.056906886, 0.002450704],
+        [0.021423943, 0.068846785, -0.002345409],
+        [0.1354838, 0.050763376, 0.002251526],
+        [0.030022133, -0.1472358, 0.002450704],
+        [0.03508554, 0.077882074, -0.001658455],
+    ];
+    for (algorithm, expected) in reference.into_iter().enumerate() {
+        let mut synth = prepare(9, &fm_patch(algorithm as u32), 39, RATE).unwrap();
+        let mut legato = note(0, 54, 127);
+        if let MidiEventKind::NoteOn {
+            ref mut velocity, ..
+        } = legato.kind
+        {
+            *velocity = 0.5;
+        }
+        let mut block = [[0.; 2]; 1024];
+        for (message, sample) in [note(0, 69, 127), legato, note(0, 54, 0)]
+            .into_iter()
+            .zip(expected)
+        {
+            synth.process(&mut block, &[message]);
+            assert!(
+                (block[877][0] - sample).abs() < 2e-6,
+                "algorithm {}: {:?} vs {sample}",
+                algorithm + 1,
+                block[877]
+            );
+            assert_eq!(block[877][0], block[877][1]);
+        }
+    }
+}
