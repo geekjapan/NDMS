@@ -9,7 +9,7 @@ use ndms_session::{
     RhythmMacroTarget, RhythmState, Stamp,
 };
 
-use super::{Chain, KIT_CONTROLS, VOICE_CONTROLS, VOICES, device_name, normalized_number};
+use super::{Card, Chain, KIT_CONTROLS, VOICE_CONTROLS, VOICES, device_name, normalized_number};
 use crate::devices_editor::range_bar::{Scale, Unit, swept};
 use crate::{mixer, theme};
 
@@ -32,6 +32,7 @@ impl Group {
 
 pub(super) fn show(
     ui: &mut Ui,
+    card: Card<'_>,
     chain: Chain<'_>,
     state: &RhythmState,
     params: &[ndms_instruments::Parameter],
@@ -67,7 +68,7 @@ pub(super) fn show(
         if let Some(index) = params.iter().position(|p| p.id == knob)
             && let Some(change) = normalized_number(
                 ui,
-                chain,
+                (card, chain),
                 (index, &slot.name),
                 f64::from(slot.value),
                 |value| RhythmEdit::SetMacro {

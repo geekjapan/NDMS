@@ -826,6 +826,85 @@ fn rhythm_lane_picker_lists_the_kit_and_card_macro_drag_records_its_own_id() {
     );
 }
 
+/// RhythmInstrumentCard.cs 154, 172 and 394, MacroPanel.cs 169, AutomationContextMenu.cs.
+#[test]
+fn f1213_every_rhythm_knob_offers_its_lane_and_its_default_value() {
+    use crate::control_automation::{Request, take};
+    use ndms_session::AutomationTarget;
+
+    for (page, text, id) in [
+        ("Perform", "Volume", "volume"),
+        ("Perform", "Glue", "glue"),
+        ("Voice controls", "Drive", "v0_drive"),
+        ("Macros", "0.000", "macro1"),
+    ] {
+        let mut panel = Panel::new(460.);
+        let track = panel.session.track_id(0).unwrap();
+        let device = panel
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+        panel.click(page, Modifiers::NONE);
+        for _ in 0..12 {
+            panel.frame(vec![]);
+        }
+        let shapes = panel.frame(vec![]).0;
+        let mut at = tests::text_position(&shapes, text);
+        if page != "Macros" {
+            // The number stands before its name, at the left edge of the section.
+            at.x = 44.;
+        }
+        let menu = |panel: &Panel, choice| {
+            let secondary = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            panel.frame(vec![Event::PointerMoved(at)]);
+            panel.frame(vec![
+                Event::PointerMoved(at),
+                secondary(true),
+                secondary(false),
+            ]);
+            panel.click(choice, Modifiers::NONE);
+            take(&panel.ctx).unwrap_or_else(|| panic!("{id}: {choice}"))
+        };
+        let (stamp, request) = menu(&panel, "Show automation");
+        assert_eq!(stamp, panel.session.stamp());
+        let target = AutomationTarget::Device {
+            device,
+            param: index,
+        };
+        assert!(
+            matches!(request, Request::Show(Some(at), shown) if at == track && shown == target),
+            "{id}"
+        );
+
+        let read = |panel: &Panel| panel.session.rhythm_state(track).unwrap().parameters[index];
+        let default = read(&panel);
+        panel
+            .session
+            .apply_manual(
+                panel.session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value: 0.25,
+                }],
+            )
+            .unwrap();
+        assert_eq!(read(&panel), 0.25);
+        let (stamp, request) = menu(&panel, "Reset to default");
+        let Request::Reset(command) = request else {
+            panic!("{id}")
+        };
+        panel.session.apply_manual(stamp, &[command]).unwrap();
+        assert_eq!(read(&panel), default, "{id}");
+    }
+}
+
 #[test]
 fn rhythm_drags_record_intermediate_moves_and_undo_together() {
     use crate::{Action, Desktop, Workspace};

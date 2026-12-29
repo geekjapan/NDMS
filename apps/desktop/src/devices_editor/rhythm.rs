@@ -263,6 +263,7 @@ pub(super) fn show(
             Tab::Macros => match &macros {
                 Ok(editor) => macros::show(
                     ui,
+                    card,
                     chain,
                     &state,
                     registration.parameters,
@@ -281,7 +282,7 @@ pub(super) fn show(
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             number_with_touch(ui, stamp, label, value, Scale::Normalized);
-                        super::parameters::cv_control(ui, &response, index);
+                        super::parameters::instrument_control(ui, &response, card, chain, index);
                         super::parameters::record_touch(
                             ui,
                             card,
@@ -390,12 +391,12 @@ fn record_drag(ui: &Ui, chain: Chain<'_>, edit: RhythmEdit, released: bool) {
 
 fn normalized_number(
     ui: &mut Ui,
-    chain: Chain<'_>,
+    owner: (Card<'_>, Chain<'_>),
     parameter: (usize, &str),
     value: f64,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    number(ui, chain, parameter, value, Scale::Normalized, change)
+    number(ui, owner, parameter, value, Scale::Normalized, change)
 }
 
 #[derive(Clone, Copy)]
@@ -407,7 +408,7 @@ enum Scale {
 
 fn number(
     ui: &mut Ui,
-    chain: Chain<'_>,
+    (card, chain): (Card<'_>, Chain<'_>),
     (index, label): (usize, &str),
     value: f64,
     scale: Scale,
@@ -415,7 +416,7 @@ fn number(
 ) -> Option<RhythmEdit> {
     let (changed, response, touch) =
         number_with_touch(ui, chain.session.stamp(), label, value, scale);
-    super::parameters::cv_control(ui, &response, index);
+    super::parameters::instrument_control(ui, &response, card, chain, index);
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
@@ -664,7 +665,7 @@ fn sound(
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
             let response = ui.checkbox(&mut reverse, "Reverse");
-            super::parameters::cv_control(ui, &response, index);
+            super::parameters::instrument_control(ui, &response, card, chain, index);
             if response.changed() {
                 edit(RhythmEdit::SetParameters {
                     values: vec![(index, if reverse { 1.0 } else { 0.0 })],
@@ -740,11 +741,12 @@ fn sound(
                 (true, _) => Scale::Percent,
             };
             if let Some((index, value)) = lookup(id)
-                && let Some(change) = number(ui, chain, (index, label), value, scale, |value| {
-                    RhythmEdit::SetParameters {
-                        values: vec![(index, value)],
-                    }
-                })
+                && let Some(change) =
+                    number(ui, (card, chain), (index, label), value, scale, |value| {
+                        RhythmEdit::SetParameters {
+                            values: vec![(index, value)],
+                        }
+                    })
             {
                 edit(change);
             }
