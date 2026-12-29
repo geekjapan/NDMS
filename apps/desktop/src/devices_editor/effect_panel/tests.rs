@@ -26,6 +26,121 @@ pub(super) fn reopen(song: &ProjectSession) -> ProjectSession {
     ProjectSession::new(ProjectDocument::open(&path).unwrap())
 }
 
+pub(super) fn press(ctx: &Context, song: &ProjectSession, label: &str) -> Vec<Command> {
+    let (out, commands) = frame(ctx, song, vec![]);
+    assert!(commands.is_empty());
+    let at = editor::text_position(&out.shapes, label);
+    frame(
+        ctx,
+        song,
+        click(at, PointerButton::Primary, Modifiers::NONE),
+    )
+    .1
+}
+
+pub(super) fn type_value(
+    ctx: &Context,
+    song: &ProjectSession,
+    label: &str,
+    text: &str,
+) -> Vec<Command> {
+    ctx.enable_accesskit();
+    let draw = |events| frame_in_viewport(ctx, song, events, egui::vec2(330., 1024.), None);
+    let output = draw(vec![]).0;
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.label() == Some(label) && node.supports_action(egui::accesskit::Action::SetValue)
+        })
+        .unwrap_or_else(|| panic!("missing field {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    assert!(
+        draw(click(pos, PointerButton::Primary, Modifiers::NONE))
+            .1
+            .is_empty()
+    );
+    draw(vec![]);
+    assert!(ctx.wants_keyboard_input(), "{label} at {pos}");
+    assert!(draw(vec![Event::Text(text.into())]).1.is_empty());
+    draw(key(egui::Key::Enter, Modifiers::NONE)).1
+}
+
+pub(super) fn expect_parameter(edits: &[Command], param: usize, expected: f64) {
+    assert!(
+        matches!(edits, [Command::SetDeviceParameter{index,value,..}]
+            if *index == param && (*value-expected).abs()<1e-6),
+        "expected parameter {param} = {expected}, got {edits:?}"
+    );
+}
+
+pub(super) fn check_sound_edit(song: &mut ProjectSession, edits: &[Command]) {
+    fn render(song: &ProjectSession) -> Vec<ndms_effects::Frame> {
+        let value = &song.document().manifest()["tracks"][0]["devices"][0];
+        let mut effect = ndms_effects::Effect::prepare(value, 48_000, 128).unwrap();
+        let mut audio: Vec<_> = (0..8192)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * i as f64 / 48_000.0;
+                [(0.37 * (phase * 442.).sin() + 0.18 * (phase * 1973.).sin()) as f32; 2]
+            })
+            .collect();
+        for (block, frames) in audio.chunks_mut(128).enumerate() {
+            effect.process(
+                frames,
+                ndms_effects::ProcessContext {
+                    start_frame: (block * 128) as u64,
+                    beat: (block * 128) as f64 / 24_000.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        assert!(audio.iter().flatten().all(|v| v.is_finite()));
+        assert!(audio.iter().flatten().any(|v| v.abs() > 1e-4));
+        audio
+    }
+
+    let before = song.document().manifest().clone();
+    let dry = render(song);
+    song.apply(song.stamp(), edits).unwrap();
+    let after = song.document().manifest().clone();
+    let wet = render(song);
+    let delta = dry
+        .iter()
+        .flatten()
+        .zip(wet.iter().flatten())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "effect {} edits {edits:?} peak difference {delta}",
+        after["tracks"][0]["devices"][0]["builtinKind"]
+    );
+    assert!(delta > 1e-4);
+    let saved = reopen(song);
+    assert_eq!(
+        saved.document().manifest()["tracks"][0]["devices"][0],
+        after["tracks"][0]["devices"][0]
+    );
+    assert_eq!(render(&saved), wet);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before);
+    assert_eq!(render(song), dry);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), after);
+    assert_eq!(render(song), wet);
+}
+
 pub(super) fn frame(
     ctx: &Context,
     session: &ProjectSession,

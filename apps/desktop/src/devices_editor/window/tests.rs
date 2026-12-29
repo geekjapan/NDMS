@@ -752,6 +752,66 @@ fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target
 }
 
 #[test]
+fn dedicated_effect_panels_edit_only_the_open_rack_slot_with_one_undo() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    for (kind, name, button, index, value) in [
+        (6, "Amp", "Bright", 21, 1.),
+        (8, "Vintage", "Character", 14, 0.),
+        (12, "Crush", "Anti-alias", 8, 1.),
+        (27, "Color", "A#", 19, 0.),
+    ] {
+        let mut rack = RackState::empty(RackKind::Audio);
+        let child = Child {
+            kind,
+            ..Default::default()
+        };
+        rack.chains.push(Chain {
+            name: "Two inserts".into(),
+            effects: vec![child.clone(), child],
+            ..Default::default()
+        });
+        let (doc, state) = project()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["devices"][0]["state"] = json!(state);
+        let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+        test.app.settings.current.language = Language::English;
+        test.open_control("Audio Effect Rack");
+        test.open_control("Two inserts");
+        // The access tree does not guarantee insertion order for identical labels.
+        let label = format!("{name}: Dedicated device editor");
+        let (tree, _) = test.until_visible(&label);
+        let (first_slot, _) = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label.as_str()))
+            .min_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+            .unwrap();
+        let actions = test.press(*first_slot);
+        test.dispatch(actions);
+        test.until_visible("Dock device editor");
+        let read = |test: &DesktopTest| test.session().rack_state(test.rack).unwrap();
+        let before = read(&test);
+        let edits = test.click_text(button);
+        assert_eq!(edits.len(), 1, "{name}");
+        test.dispatch(edits);
+        let after = read(&test);
+        let first = &after.chains[0].effects[0];
+        assert_eq!(first.params.get(index), Some(&value), "{name} {after:?}");
+        if kind == 27 {
+            assert_eq!(first.params[1], 1., "Color also switches to Custom");
+        }
+        assert_eq!(after.chains[0].effects[1], before.chains[0].effects[1]);
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(read(&test), before);
+        test.dispatch(vec![Action::Redo]);
+        assert_eq!(read(&test), after);
+    }
+}
+
+#[test]
 fn child_window_edits_rack_insert_presets_and_bypass_with_undo_and_stale_guard() {
     let mut test = DesktopTest::with_project(child_project());
     test.app.settings.current.language = Language::English;

@@ -46,6 +46,8 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
         (14, 11, "Ceiling dB", 0, -5.5, -5.5),
         (18, 10, "Trim dB", 3, 6.0, 0.75),
+        (12, 13, "Bits", 0, 0.25, 0.25),
+        (27, 27, "Amount", 2, 0.4, 0.4),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
@@ -139,6 +141,34 @@ fn modular(ctx: &Context, song: &ProjectSession, size: ModularCardSize, width: f
             });
         },
     )
+}
+
+#[test]
+fn dedicated_effect_panels_honor_modular_size_without_changing_the_project() {
+    for (kind, detail) in [
+        (6, "Harmonics"),
+        (8, "Wear"),
+        (12, "Spectrum"),
+        (27, "Root"),
+    ] {
+        let ctx = editor::test_context();
+        let song = panel::session(kind);
+        let before = song.document().manifest().clone();
+        for (size, width) in [
+            (ModularCardSize::Small, 146.),
+            (ModularCardSize::Large, 248.),
+            (ModularCardSize::Large, 740.),
+        ] {
+            let output = modular(&ctx, &song, size, width);
+            assert_eq!(
+                editor::find_text_position(&output.shapes, detail).is_some(),
+                matches!(size, ModularCardSize::Large),
+                "{kind} {width}"
+            );
+            assert!(panel::plot(&output).width() <= width);
+        }
+        assert_eq!(*song.document().manifest(), before);
+    }
 }
 
 #[test]
