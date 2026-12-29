@@ -1138,7 +1138,7 @@ fn browser_custom_rack_preset_source_entries_share_one_budget() {
 }
 
 #[test]
-fn f1659_browser_confirms_dormant_rack_replacement_and_restores_exact_bytes() {
+fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     use egui::{Context, Event, RawInput, Rect, accesskit};
 
     const SOURCE: &str =
@@ -1162,7 +1162,7 @@ fn f1659_browser_confirms_dormant_rack_replacement_and_restores_exact_bytes() {
     };
     let custom = Child {
         kind: 28,
-        bypassed: true,
+        bypassed: false,
         payload: Payload::Bytes(saved.to_bytes()),
         ..Child::default()
     };
@@ -1376,7 +1376,7 @@ fn f1659_browser_confirms_dormant_rack_replacement_and_restores_exact_bytes() {
 }
 
 #[test]
-fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
+fn f1659_review_accepts_unbypassed_effects_and_refuses_unknown_destinations() {
     let replacement = RackPreset {
         state: example_rack(RackKind::Audio).encode().unwrap(),
         samples: vec![],
@@ -1394,13 +1394,7 @@ fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
     let preview = |session: &ProjectSession| {
         let track = session.track_id(0).unwrap();
         let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        session.preview_dormant_rack_replacement(
-            session.stamp(),
-            rack,
-            DeviceKind::Audio,
-            5,
-            &replacement,
-        )
+        session.preview_rack_replacement(session.stamp(), rack, DeviceKind::Audio, 5, &replacement)
     };
     assert!(preview(&fixture(&dormant, Value::Null)).is_ok());
 
@@ -1421,8 +1415,8 @@ fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
         payload: Payload::Bytes(vec![0xff, 0, 1]),
         ..Child::default()
     };
+    assert!(preview(&fixture(&active, Value::Null)).is_ok());
     for existing in [
-        active,
         unsupported,
         unsupported_instrument,
         opaque,
@@ -1433,26 +1427,71 @@ fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
         assert!(preview(&destination).is_err());
         assert!(!destination.can_undo());
     }
+}
 
-    let mut destination = fixture(&dormant, Value::Null);
-    let track = destination.track_id(0).unwrap();
-    let rack = destination.device_id(track, DeviceKind::Audio, 0).unwrap();
-    destination
-        .apply(
-            destination.stamp(),
-            &[Command::EditRack {
-                rack,
-                edit: RackEdit::ActivateHostedEffect {
-                    chain: 0,
-                    slot: 1,
-                    plugin_id: plugin,
-                },
-            }],
-        )
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn f1659_review_retires_approval_even_for_identical_bypassed_state() {
+    use crate::devices_editor::RackHostedRequest;
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+    use ndms_session::{PluginId, RackHostedAddress};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root
+        .path()
+        .join(if cfg!(windows) { "Test.dll" } else { "Test.so" });
+    std::fs::write(&path, b"synthetic identity only").unwrap();
+    let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+        .unwrap()
+        .approve();
+    let plugin = PluginId::Vst2(42);
+    let mut original = example_rack(RackKind::Audio);
+    original.chains[0].effects.push(Child {
+        plugin_id: plugin.to_string(),
+        bypassed: true,
+        payload: Payload::Bytes(vec![0xff, 0, 0x42]),
+        ..Child::default()
+    });
+    let mut session = fixture(&original, Value::Null);
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let activate = || Command::EditRack {
+        rack,
+        edit: RackEdit::ActivateHostedEffect {
+            chain: 0,
+            slot: 1,
+            plugin_id: plugin,
+        },
+    };
+    session.apply(session.stamp(), &[activate()]).unwrap();
+    let mut playback = crate::playback::Playback::default();
+    let request = RackHostedRequest {
+        stamp: session.stamp(),
+        track,
+        rack,
+        rack_slot: Some(0),
+        address: RackHostedAddress {
+            drum: None,
+            chain: 0,
+            slot: Some(1),
+        },
+        plugin,
+        enabled: true,
+    };
+    playback
+        .set_rack_hosted(&session, request, Some(binary.clone()))
         .unwrap();
-    destination
+    let old_id = session.rack_effect_id(rack, 0, 1).unwrap();
+    assert!(playback.hosted_plan(&session).unwrap().is_active());
+    session
         .apply(
-            destination.stamp(),
+            session.stamp(),
             &[Command::EditRack {
                 rack,
                 edit: RackEdit::SetChildBypass {
@@ -1464,9 +1503,53 @@ fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
             }],
         )
         .unwrap();
-    assert!(destination.rack_state(rack).unwrap().chains[0].effects[1].bypassed);
-    assert!(destination.rack_effect_id(rack, 0, 1).is_some());
-    let stamp = destination.stamp();
-    assert!(preview(&destination).is_err());
-    assert_eq!(destination.stamp(), stamp);
+    let preset = save_through_browser(
+        &mut session,
+        DeviceKind::Audio,
+        &root.path().join("browser.json"),
+    );
+    let stamp = session.stamp();
+    let preview = session
+        .preview_rack_replacement(stamp, rack, DeviceKind::Audio, 5, &preset.rack.unwrap().0)
+        .unwrap();
+    assert!(
+        playback
+            .rack_hosted_approvals(&session)
+            .contains_key(&old_id)
+    );
+    session.commit_preview(preview).unwrap();
+    assert_eq!(session.stamp().revision, stamp.revision + 1);
+    assert_eq!(session.rack_state(rack).unwrap(), original);
+    assert_eq!(session.rack_effect_id(rack, 0, 1), None);
+    assert!(playback.rack_hosted_approvals(&session).is_empty());
+    assert!(
+        playback
+            .set_rack_hosted(&session, request, Some(binary.clone()))
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 1), Some(old_id));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 1), None);
+    session.apply(session.stamp(), &[activate()]).unwrap();
+    let id = session.rack_effect_id(rack, 0, 1).unwrap();
+    assert_ne!(old_id, id);
+    assert!(!playback.hosted_plan(&session).unwrap().is_active());
+    let fresh = RackHostedRequest {
+        stamp: session.stamp(),
+        ..request
+    };
+    assert!(playback.set_rack_hosted(&session, fresh, None).is_err());
+    playback
+        .set_rack_hosted(&session, fresh, Some(binary))
+        .unwrap();
+    assert!(playback.hosted_plan(&session).unwrap().is_active());
+    assert_eq!(
+        session
+            .hosted_rack_effect(track, rack, id, plugin)
+            .unwrap()
+            .state
+            .as_ref(),
+        &[0xff, 0, 0x42]
+    );
 }

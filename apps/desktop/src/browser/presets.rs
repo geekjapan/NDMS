@@ -565,7 +565,7 @@ enum PresetDialog {
         name: String,
     },
     Trash,
-    ReplaceDormantRack {
+    ReplaceRack {
         name: String,
         destination: String,
         track_name: String,
@@ -819,7 +819,7 @@ impl PresetState {
                         if let Some(PortableRack(rack)) = &preset.rack
                             && let Some(track_index) = session.track_index(device.track)
                             && let Some(rack_type) = device.rack_label()
-                            && let Ok(preview) = session.preview_dormant_rack_replacement(
+                            && let Ok(preview) = session.preview_rack_replacement(
                                 session.stamp(),
                                 device.id,
                                 device.family.kind(),
@@ -827,7 +827,7 @@ impl PresetState {
                                 rack,
                             )
                         {
-                            self.dialog = Some(PresetDialog::ReplaceDormantRack {
+                            self.dialog = Some(PresetDialog::ReplaceRack {
                                 name: preset.name.clone(),
                                 destination: format!(
                                     "Track {} · {rack_type} at position {}",
@@ -929,26 +929,27 @@ impl PresetState {
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
-        if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceDormantRack { .. })) {
+        if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceRack { .. })) {
             self.dialog = None;
             return;
         }
         match &self.dialog {
-            Some(PresetDialog::ReplaceDormantRack {
+            Some(PresetDialog::ReplaceRack {
                 name,
                 destination,
                 track_name,
                 ..
             }) => {
-                let modal = egui::Modal::new("confirm-dormant-rack-preset".into()).show(ctx, |ui| {
+                let modal = egui::Modal::new("confirm-rack-preset".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Replace dormant rack contents?");
+                    ui.heading("Replace rack contents?");
                     ui.label(destination);
                     if !track_name.is_empty() {
                         ui.label(track_name);
                     }
                     ui.label(name);
-                    ui.label("This replaces the rack’s chains, including saved external and Custom device state. Undo restores the previous rack.");
+                    ui.label("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.");
+                    ui.label("External plug-ins need approval again. Custom effects stay bypassed inside the rack.");
                     ui.horizontal_wrapped(|ui| {
                         let cancel = ui.button("Cancel");
                         let confirm = ui.button("Replace rack contents");
@@ -961,9 +962,7 @@ impl PresetState {
                 });
                 let (cancel, confirm) = modal.inner;
                 if confirm {
-                    if let Some(PresetDialog::ReplaceDormantRack { preview, .. }) =
-                        self.dialog.take()
-                    {
+                    if let Some(PresetDialog::ReplaceRack { preview, .. }) = self.dialog.take() {
                         self.confirmed_replacement = Some(preview);
                     }
                 } else if cancel || modal.should_close() {
