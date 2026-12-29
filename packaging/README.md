@@ -6,7 +6,7 @@
 ターゲット用の C/C++ ツールチェーンを用意する。Signalsmith の静的 DSP ライブラリは C++20 でコンパイルされる。
 
 ```sh
-cargo build --release --locked --target TARGET -p ndms-cli -p ndms-desktop -p ndms-plugin-host -p ndms-script-host
+cargo build --release --locked --offline --target TARGET -p ndms-cli -p ndms-desktop -p ndms-plugin-host -p ndms-script-host
 ```
 
 ローカル組み立てには Python 3.11 以上、Git、Cargo と下表のツールを使う。Cargo の依存ソースをローカルに用意しておく。組み立ては `--locked --offline` で依存関係を読み、出力先には新しいディレクトリを指定する。
@@ -16,6 +16,45 @@ cargo build --release --locked --target TARGET -p ndms-cli -p ndms-desktop -p nd
 | macOS アプリと DMG | `aarch64-apple-darwin`、`x86_64-apple-darwin` | macOS の `hdiutil`、`codesign`、`lipo`、`otool` |
 | Windows セットアップ | `x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | NSIS の `makensis`、LLVM の `llvm-objdump`、7-Zip の `7z` |
 | Linux AppImage | `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | GNU Binutils の `readelf`、`appimagetool`（`file` が必要）、SquashFS の `unsquashfs`、対象 CPU 用のローカル type-2 ランタイム |
+
+## Linux x86_64 で同梱漏れを検出する
+
+外部通信を遮断し、音声機器を割り当てていない試験環境を使う。Git にコミットしたソースと、`Cargo.lock` の全ターゲットの依存キャッシュを用意する。以下は署名や公開をせず、AppDir を作る手順。AppImage ランタイムは不要。HOME を切り替えるため、リポジトリのルートで試験用のシェルを開いて実行する。
+
+```sh
+set -eu
+scratch=$(mktemp -d)
+echo "$scratch"
+triple=x86_64-unknown-linux-gnu
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$scratch/home" CARGO_NET_OFFLINE=true
+mkdir -m 700 "$HOME"
+python3 -B tools/package/package.py stage --from-source "$triple" "$scratch/linux"
+stage="$scratch/linux/NDMS.AppDir"
+manifest="$stage/usr/share/ndms/package.json"
+digest=$(sha256sum "$manifest" | cut -d' ' -f1)
+tag=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+python3 -B tools/package/check_distribution.py "$triple" "$stage" "$digest" . \
+  --check-local "$tag" --all-targets > "$scratch/distribution.json"
+```
+
+この例は自分で作った直後の目録から SHA-256 を記録する。受け取った配布物を調べるときは、別途信頼できる経路で得た値を使う。予定するタグ名が決まっていれば、その文字列を `--check-local` に渡す。Git タグの参照や作成は行わない。
+
+- `--check-local` は `v` とワークスペースの版の完全一致を要求する。版は先頭に余分なゼロがない ASCII 数字の 3 要素とする。検査には依存を含む v2 の対応ソースが必要。実行ファイル 5 本、告知、フォント、スキル資料、未分類ファイルを検査し、デスクトップ内の変更履歴、同じ版の英語と日本語のリリースノート、更新照会先とリリースリンクの文字列を照合する。
+- `--all-targets` は同梱した依存ソースから 6 構成の Cargo 依存と告知を再計算する。`source_targets` に対象別の予定ファイル名と告知不足が入る。実行形式と同梱ファイルを検査する対象は指定したステージのみ。
+- 終了コード 0 は `local_check.status` が `PASS` の場合。1 は不足または不一致。詳細は `local_check.issues` か標準エラーを確認する。告知内容のレビュー、対応ソースの公開提供、実際の更新先は別途確認するため、全体の `status` は `UNRESOLVED` のまま。`--check-local` を省くと従来どおり未解決の記録を出力して 2 を返す。
+
+次に、信頼したステージを同じ OS と CPU で起動する。Bash、Xvfb、xauth、xdotool、xprop、Mesa のソフトウェア描画と [Linux の実行用ライブラリ](../docs/verification/linux.md#依存関係) を用意する。
+
+```sh
+python3 -B tools/package/check_project.py "$triple" "$stage" "$digest" "$scratch/project" \
+  --linux-x11 > "$scratch/project.json"
+```
+
+CLI の履歴復元と PCM の比較に続き、専用の HOME と Xvfb で `AppRun` を起動する。合成プロジェクトのトラック名を変更し、Undo、Redo、別名保存、終了後の CLI 再読込と原本の不変を確認する。プロジェクトは `$scratch/project/x11` に残る。最初の起動を前提に英語の画面と内蔵の保存ダイアログを操作する。`/dev/snd` がある場合は中止する。外部通信の遮断は実行環境側で行う。
+
+AppDir と Nix のデスクトップファイル名は `io.github.geekjapan.ndms.desktop`。X11 の `StartupWMClass` は既存のウィンドウクラス `ndms.desktop` に合わせる。設定保存先とローカル更新の名前空間は変更しない。
 
 ## ソースを同梱するビルド
 
@@ -119,6 +158,8 @@ python3 -B tools/package/check_rollup.py \
 - `--device` には実機で確認した環境、各操作の結果と根拠を記す。Linux では起動した Nix の出力ディレクトリを名前ごと記録の隣へコピーする。`nix_launch` に出力名と、対象・版・ソースコミット・実行ファイル 5 本の SHA-256 を記した JSON を指定する。必要な項目と形式は `--help` で確認できる。未実施は `NOT RUN`、理由を明記して省いた試験は `SKIP` として扱う。
 
 Linux の `artifact.appimage_runtime` には、入力ランタイムのファイル名、SHA-256、告知レビュー状態が残る。AppImage があれば、SquashFS の手前にあるランタイムを照合して `embedded_sha256` と `payload_verified` を記録する。照合では、パッケージ生成時に書き込まれる `.digest_md5` 領域を考慮する。告知レビューは引き続き `REQUIRED` として扱う。
+
+Nix の起動記録を照合するときは、`share/ndms/notices.json` の依存と告知の一覧、`LICENSE`、`AUTHORS`、各告知ファイルの SHA-256 を同じ対象の `distribution.notice_inventory` と照合する。目録のない古い記録では `nix_notice_metadata_missing` が残る。`--check-local` の失敗を含む記録には `local_payload_check_failed` が残る。
 
 `distribution.notice_inventory` には、Cargo 依存の名前、版、取得元、レビュー状態、同梱した告知ファイルの SHA-256 と、その他の同梱告知の SHA-256 が入る。既存の配布記録にこの目録がない場合は `null` になる。必要な対象では、同じ配布ステージとソースを指定して `check_distribution.py` を再実行する。
 
