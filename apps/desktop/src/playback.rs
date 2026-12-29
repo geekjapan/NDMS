@@ -448,7 +448,11 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: ndms_engine::NodeId::Track(session.track_index(track)?),
+            node: if track == TrackId::MASTER {
+                ndms_engine::NodeId::Master
+            } else {
+                ndms_engine::NodeId::Track(session.track_index(track)?)
+            },
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
