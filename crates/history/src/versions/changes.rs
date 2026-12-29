@@ -31,6 +31,7 @@ const MIX: &[&str] = &["volume", "pan", "mute", "solo", "sends"];
 pub enum VersionSidecar {
     Sections,
     MidiMap,
+    ControllerOverrides,
     ModularLayout,
     Freeze,
 }
@@ -51,6 +52,23 @@ pub struct VersionChanges {
     pub mix: usize,
     pub new_audio: usize,
     pub other: Vec<VersionSidecar>,
+}
+
+impl Version {
+    pub fn changed_sidecars(&self, parent: &Self) -> impl Iterator<Item = VersionSidecar> {
+        [
+            ("sections.json", VersionSidecar::Sections),
+            ("midimap.json", VersionSidecar::MidiMap),
+            (
+                "controlleroverrides.json",
+                VersionSidecar::ControllerOverrides,
+            ),
+            ("modular-layout.json", VersionSidecar::ModularLayout),
+            ("freeze-links.json", VersionSidecar::Freeze),
+        ]
+        .into_iter()
+        .filter_map(|(key, kind)| (parent.files.get(key) != self.files.get(key)).then_some(kind))
+    }
 }
 
 impl HistoryIndex {
@@ -339,17 +357,9 @@ fn compare(
         }
     }
     let sections_changed = !equal(sections(before)?, sections(after)?);
-    for (key, kind) in [
-        ("sections.json", VersionSidecar::Sections),
-        ("midimap.json", VersionSidecar::MidiMap),
-        ("modular-layout.json", VersionSidecar::ModularLayout),
-        ("freeze-links.json", VersionSidecar::Freeze),
-    ] {
-        if parent.files.get(key) != version.files.get(key)
-            || (kind == VersionSidecar::Sections && sections_changed)
-        {
-            changes.other.push(kind);
-        }
+    changes.other = version.changed_sidecars(parent).collect();
+    if sections_changed && !changes.other.contains(&VersionSidecar::Sections) {
+        changes.other.insert(0, VersionSidecar::Sections);
     }
     Some(changes)
 }

@@ -443,3 +443,18 @@ fn invalid_history_object_cannot_publish_an_index_supplied_summary() {
         -32602
     );
 }
+
+#[test]
+fn controller_and_midi_versions_share_one_public_midi_label() {
+    use ndms_history::{VersionChanges, VersionSidecar};
+    for other in [
+        vec![VersionSidecar::ControllerOverrides],
+        vec![VersionSidecar::MidiMap, VersionSidecar::ControllerOverrides],
+    ] {
+        let summary = super::public_changes(VersionChanges {
+            other,
+            ..Default::default()
+        });
+        assert_eq!(summary.other, [ndms_mcp::VersionSidecar::MidiMap]);
+    }
+}

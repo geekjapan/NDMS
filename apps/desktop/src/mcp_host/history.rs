@@ -158,6 +158,20 @@ fn summary(index: &HistoryIndex, version: &Version, max_format: u32) -> Option<P
 }
 
 fn public_changes(changes: ndms_history::VersionChanges) -> ndms_mcp::VersionChanges {
+    let mut other = changes
+        .other
+        .into_iter()
+        .map(|kind| match kind {
+            ndms_history::VersionSidecar::Sections => ndms_mcp::VersionSidecar::Sections,
+            ndms_history::VersionSidecar::MidiMap
+            | ndms_history::VersionSidecar::ControllerOverrides => {
+                ndms_mcp::VersionSidecar::MidiMap
+            }
+            ndms_history::VersionSidecar::ModularLayout => ndms_mcp::VersionSidecar::ModularLayout,
+            ndms_history::VersionSidecar::Freeze => ndms_mcp::VersionSidecar::Freeze,
+        })
+        .collect::<Vec<_>>();
+    other.dedup();
     ndms_mcp::VersionChanges {
         first: changes.first,
         track_count: changes.track_count,
@@ -172,18 +186,7 @@ fn public_changes(changes: ndms_history::VersionChanges) -> ndms_mcp::VersionCha
         sound: changes.sound,
         mix: changes.mix,
         new_audio: changes.new_audio,
-        other: changes
-            .other
-            .into_iter()
-            .map(|kind| match kind {
-                ndms_history::VersionSidecar::Sections => ndms_mcp::VersionSidecar::Sections,
-                ndms_history::VersionSidecar::MidiMap => ndms_mcp::VersionSidecar::MidiMap,
-                ndms_history::VersionSidecar::ModularLayout => {
-                    ndms_mcp::VersionSidecar::ModularLayout
-                }
-                ndms_history::VersionSidecar::Freeze => ndms_mcp::VersionSidecar::Freeze,
-            })
-            .collect(),
+        other,
     }
 }
 
