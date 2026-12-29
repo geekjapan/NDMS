@@ -15,7 +15,7 @@ mod rows;
 use rows::Rows;
 
 use super::{SelectedClip, array, note_name, number, numeric_edit, source_cursor, source_length};
-use crate::theme::{digits, role, secondary, track_color};
+use crate::theme::{digits, ink_on, mix, role, secondary, track_color};
 
 const EPS: f64 = 1e-9;
 const TOLERANCE: f64 = 1.0 / 64.0;
@@ -1026,8 +1026,19 @@ fn row_buttons(
         })
     };
     let label = |text| Button::new(text).min_size(vec2(24.0, 0.0));
+    // PatternRowHeader.cs:152-157
+    let key = |text: &str, on: bool, tone| {
+        let (fill, ink) = if on {
+            (tone, ink_on(tone))
+        } else {
+            (role("Well"), role("TextSecondary"))
+        };
+        label(egui::RichText::new(text).color(ink))
+            .selected(on)
+            .fill(fill)
+    };
     if ui
-        .add_enabled(!row.is_empty(), label("M").selected(muted))
+        .add_enabled(!row.is_empty(), key("M", muted, role("Mute")))
         .on_hover_text(format!("Mute {}", note_name(pitch)))
         .clicked()
     {
@@ -1035,7 +1046,7 @@ fn row_buttons(
         out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
     }
     if ui
-        .add_enabled(!row.is_empty(), label("S").selected(solo))
+        .add_enabled(!row.is_empty(), key("S", solo, role("Solo")))
         .on_hover_text(format!("Solo {}", note_name(pitch)))
         .clicked()
     {
@@ -1067,7 +1078,7 @@ fn row_buttons(
         }
     }
     if ui
-        .add_enabled(!row.is_empty(), label("×"))
+        .add_enabled(!row.is_empty(), label("×".into()))
         .on_hover_text(format!("Clear {}", note_name(pitch)))
         .clicked()
     {
@@ -1128,6 +1139,24 @@ impl Cell {
             }
             _ => {}
         }
+        // PatternLane.cs:48-53,162-170
+        let ground = role(if ((start + EPS) as usize).is_multiple_of(2) {
+            "SurfaceInset"
+        } else {
+            "SurfaceDeep"
+        });
+        let ground = if active {
+            mix(ground, role("TextPrimary"), 0.07)
+        } else {
+            ground
+        };
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = if color == tone {
+            mix(ground, tone, if active { 0.40 } else { 0.22 })
+        } else {
+            mix(role("SurfaceInset"), color, 0.25)
+        };
+        visuals.widgets.inactive.weak_bg_fill = ground;
         let padding = ui.spacing().button_padding.x;
         // The final, partial step can be just wide enough for its two digits.
         ui.spacing_mut().button_padding.x = 0.0;
