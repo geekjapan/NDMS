@@ -455,8 +455,22 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
         draw(settings, vec![])
     };
     click(&mut settings, "Classic");
-    click(&mut settings, "Aqua");
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![focus(&page, "Lime")]);
+    draw(&mut settings, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        appearance_node(&page, "Aqua").0
+    );
+    assert_eq!(settings.preview().appearance.accent, theme::Accent::Orange);
+    draw(&mut settings, vec![key(Key::Space, Modifiers::NONE)]);
     let before = settings.preview().appearance;
+    assert_eq!(before.accent, theme::Accent::Aqua);
     let saved = ctx.style().visuals.selection.stroke.color;
     let has_hex = |page: &FullOutput, hex: &str| {
         page.platform_output
@@ -511,8 +525,10 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     assert!(saved.classic);
     assert_eq!(saved.appearance.accent, theme::Accent::Custom);
     assert_eq!(saved.appearance.custom_accent, [170, 51, 255]);
-    let mut settings = Settings::default();
-    settings.current = saved;
+    let mut settings = Settings {
+        current: saved,
+        ..Default::default()
+    };
     settings.apply_stored_appearance(&ctx);
     settings.open();
     click(&mut settings, "Aqua");
@@ -655,8 +671,10 @@ fn f1908_legacy_default_keeps_studio_dark_when_classic_is_applied_and_reopened()
         );
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut settings = Settings::default();
-        settings.current = Preferences::load(Some(&storage));
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Default::default()
+        };
         settings.apply_stored_appearance(&ctx);
         settings.open();
         let page = appearance_frame(&ctx, &mut settings, vec![]);
@@ -670,8 +688,10 @@ fn f1908_legacy_default_keeps_studio_dark_when_classic_is_applied_and_reopened()
         assert!(theme::solid_clips());
         appearance_frame(&ctx, &mut settings, vec![appearance_click(&page, "Apply")]);
         eframe::set_value(&mut storage, "preferences", &settings.current);
-        let mut reopened = Settings::default();
-        reopened.current = Preferences::load(Some(&storage));
+        let mut reopened = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Default::default()
+        };
         let fresh = egui::Context::default();
         reopened.apply_stored_appearance(&fresh);
         assert_eq!(reopened.current.appearance.scale, 125);
