@@ -62,6 +62,17 @@ impl Fixture {
         std::fs::write(self.project.join("project.json"), manifest.to_string()).unwrap();
     }
 
+    /// Store a device state beside the project and return its reference for the manifest.
+    pub(super) fn write_state(&self, bytes: &[u8]) -> String {
+        let (_, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(bytes)
+            .unwrap();
+        let path = self.project.join(&reference);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        reference
+    }
+
     /// Launch from the saved settings and draw the first frames.
     fn launch(&self) -> Desktop {
         self.launch_with_state(None)

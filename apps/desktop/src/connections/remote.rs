@@ -16,13 +16,13 @@ use ndms_remote::{
     LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
     RemoteHub, TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, RackEdit, Stamp, TrackId};
 use ndms_transport::Transport;
 
 use super::port_in_use;
 use crate::{
     Workspace,
-    devices_editor::insert_id,
+    devices_editor::{insert_id, rack_macros},
     playback::Playback,
     record::RemoteSlotTake,
     settings::{RemoteListenerPreferences, SessionGridOrientation},
@@ -1096,6 +1096,21 @@ pub(crate) fn preview_commands(
                     && let Ok(index) = u32::try_from(index)
                 {
                     effects.push((EffectTarget::Insert(id), index, value as f32));
+                }
+            }
+            Command::EditRack {
+                rack,
+                edit:
+                    RackEdit::SetMacro {
+                        index,
+                        value: Some(value),
+                        ..
+                    },
+            } => {
+                if let Some(target) = rack_macros(session, rack)
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    effects.push((target, index, value as f32));
                 }
             }
             _ => {}

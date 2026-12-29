@@ -929,3 +929,99 @@ fn f0808_a_held_custom_device_knob_is_heard_before_its_release() {
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &before);
 }
+
+/// Nota RemoteHub.Apply.cs 135-190 turns a rack macro at every phase as well.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0808_a_held_rack_macro_is_heard_before_its_release() {
+    use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
+    // Macro 1 is the gain of the only chain.
+    let gain = MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -2,
+        parameter: 0,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    };
+    let rack = |kind| RackState {
+        chains: vec![Chain {
+            instrument: Child {
+                kind: if kind == RackKind::Instrument { 0 } else { -1 },
+                ..Child::default()
+            },
+            ..Chain::default()
+        }],
+        mappings: vec![gain],
+        macro_values: [1.0; 8],
+        ..RackState::empty(kind)
+    };
+    for kind in [RackKind::Instrument, RackKind::Audio] {
+        let fixture = Fixture::new();
+        let state = fixture.write_state(&rack(kind).encode().unwrap());
+        let (instrument, devices) = if kind == RackKind::Instrument {
+            (json!({"kind":3,"state":state}), json!([]))
+        } else {
+            (
+                json!({"kind":0}),
+                json!([{"builtinKind":4},{"builtinKind":5,"state":state}]),
+            )
+        };
+        fixture.write_project(&json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":1,"name":"Tone","instrument":instrument,"devices":devices,
+                "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                    {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
+        }));
+        let mut app = fixture.launch_with_state(None);
+        app.remote.listen.port.clear();
+        fixture.click(&mut app, REMOTE, "Start on this computer");
+        let (mut phone, id, _) = pair(&mut app);
+        app.remote
+            .handle(Intent::Access(id, Access::Control))
+            .unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        app.playback
+            .prepare_test_output(&fixture.ctx, session, Some(4.0))
+            .unwrap();
+        fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+        phone.send(json!({"t":"sub","s":"Macros"}));
+        if kind == RackKind::Audio {
+            phone.send(json!({"t":"nav","s":"deviceAt","i":2}));
+        }
+        let shown = (0..200).any(|_| {
+            fixture.frame(&mut app, None);
+            let packet = phone.receive();
+            packet["t"] == "mac" && packet["k"][0]["n"] == "Macro 1" && packet["k"][0]["v"] == 1.0
+        });
+        assert!(shown, "{kind:?}: Macros shows the rack");
+        let open = loudest(&fixture, &mut app);
+        assert!(open > 1e-3, "{kind:?}: {open}");
+
+        phone.send(json!({"t":"mac","i":0,"v":0.9,"ph":1}));
+        phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":0}));
+        fixture.until(&mut app, "the held move", |app| {
+            let stamp = app.workspace.as_ref().unwrap().session.stamp();
+            let held = app.remote.held_moves(stamp);
+            held.first().is_some_and(|held| held.value == 0.0)
+        });
+        let closed = loudest(&fixture, &mut app);
+        assert!(closed < open * 0.2, "{kind:?}: {open} -> {closed}");
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+
+        phone.send(json!({"t":"mac","i":0,"v":0.0,"ph":2}));
+        fixture.until(&mut app, "the committed move", Desktop::dirty);
+        app.dispatch(crate::Action::Undo, &fixture.ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
