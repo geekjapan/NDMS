@@ -2364,12 +2364,12 @@ impl Desktop {
             let tempo_recording = &mut self.tempo_recording;
             let parameter_recording = &mut self.parameter_recording;
             let before = workspace.session.stamp();
+            let clock = (playback.has_graph()).then(|| RoutingEdit::before(&workspace.session));
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             let automation_recording =
                 parameter_recording.pending(before) || tempo_recording.transport_drag_pending();
             let mut reduced_automation = false;
-            let mut tempo_changed = false;
             let mut automation_error = None;
             let automation_clock_ready = !self.settings.is_open()
                 && !self.recording.busy()
@@ -2410,7 +2410,6 @@ impl Desktop {
                         TransportCommand::Stop | TransportCommand::Seek { .. } => {
                             let tempo =
                                 tempo_recording.finish_transport_drag(session, playback.beat);
-                            tempo_changed |= matches!(tempo, Ok(true));
                             match parameter_recording.finish(session, playback.beat) {
                                 Ok((_, reduced)) => reduced_automation |= reduced,
                                 Err(error) if matches!(command, TransportCommand::Stop) => {
@@ -2452,11 +2451,9 @@ impl Desktop {
             );
             scripts.finish(&mut workspace.session);
             if workspace.session.stamp() != before {
-                let change = if tempo_changed {
-                    GraphChange::Tempo
-                } else {
-                    GraphChange::Replace
-                };
+                let change = clock
+                    .and_then(|clock| clock.tempo_change(&workspace.session))
+                    .unwrap_or(GraphChange::Replace);
                 self.revision_changed_for_graph(ctx, change);
             }
             if let Some((task, error)) = automation_error {
@@ -4496,6 +4493,7 @@ impl Desktop {
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
         let before_script = workspace.session.stamp();
+        let clock = (self.playback.has_graph()).then(|| RoutingEdit::before(&workspace.session));
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -4510,14 +4508,15 @@ impl Desktop {
             &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
-            self.revision_changed_for_graph(
-                ctx,
-                if previous == before_script {
-                    change
-                } else {
-                    GraphChange::Replace
-                },
-            );
+            let change = if previous != before_script {
+                GraphChange::Replace
+            } else {
+                clock
+                    .filter(|_| change == GraphChange::Replace)
+                    .and_then(|clock| clock.tempo_change(&workspace.session))
+                    .unwrap_or(change)
+            };
+            self.revision_changed_for_graph(ctx, change);
         }
         if let Some(landed) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace
