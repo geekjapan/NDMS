@@ -1987,3 +1987,82 @@ fn mpe_stays_below_the_keys_in_a_small_dock_and_cancels_when_the_lane_disappears
     );
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
+    for track_mode in [false, true] {
+        let mut roll = roll_with_clips(false, false, |manifest| {
+            manifest["tracks"][0]["articulationMap"] = json!({
+                "format":"nota-articulation-map","version":1,"name":"Synthetic","id":"test",
+                "articulations":[{"id":2,"name":"Short","colorArgb":0xffa3427cu32}]
+            });
+            [(0, 1), (1, 0)]
+        });
+        roll.editor.clip_panel.track_mode = track_mode;
+        let initial = roll.session.document().manifest().clone();
+        let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+            .gamma_multiply(0.8);
+        let rects: Vec<_> = roll
+            .frame(vec![])
+            .0
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == tone && r.rect.height() <= PITCH_ROW && r.rect.width() > 10.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let hit = rects[2].center();
+        roll.click(rects[0].center(), Modifiers::NONE);
+        key(&mut roll, Key::A, Modifiers::COMMAND);
+        for down in [true, false] {
+            assert!(
+                roll.button(hit, PointerButton::Secondary, down, Modifiers::NONE)
+                    .is_empty()
+            );
+        }
+        let mut click_menu = |label: &str| {
+            let pos = roll
+                .frame(vec![])
+                .0
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            roll.click(pos, Modifiers::NONE)
+        };
+        assert!(click_menu("Articulation").is_empty());
+        let edits = click_menu("Short");
+        assert_eq!(edits.len(), 3);
+        roll.apply(&edits);
+        let mut expected = initial.clone();
+        for clip in expected["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+            for note in clip["notes"].as_array_mut().unwrap() {
+                note["articulation"] = json!(2);
+            }
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        roll.undo();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            initial["tracks"]
+        );
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+    }
+}

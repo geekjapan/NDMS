@@ -1864,7 +1864,7 @@ impl Editor {
                 AMBER
             } else if tools::is_muted(note.data()) {
                 MUTED
-            } else if self.articulation_colours {
+            } else if self.clip_panel.articulation_colours {
                 entry.map_or(tone, articulation::swatch)
             } else {
                 tone

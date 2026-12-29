@@ -16,6 +16,7 @@ pub(crate) enum Side {
 pub(crate) struct Preferences {
     pub(super) midi: Panel,
     pub(crate) track_mode: bool,
+    pub(super) articulation_colours: bool,
     pub(super) audio: Panel,
 }
 
@@ -24,6 +25,7 @@ impl Default for Preferences {
         Self {
             midi: Panel::new(Section::Notes),
             track_mode: false,
+            articulation_colours: false,
             audio: Panel::new(Section::Clip),
         }
     }

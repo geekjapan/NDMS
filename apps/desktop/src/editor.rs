@@ -11,6 +11,7 @@ mod field;
 mod fold;
 mod lanes;
 mod note_handles;
+mod note_menu;
 mod pattern;
 mod pitch_expression;
 mod playhead;
@@ -115,8 +116,7 @@ pub(crate) struct Editor {
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_available: bool,
     scale: scale::Scale,
-    articulation_colours: bool,
-    articulation_menu_stamp: Option<Stamp>,
+    note_menu: Option<(Stamp, NoteId)>,
     pattern: pattern::Pattern,
     pattern_playing: bool,
     pitch_expression: pitch_expression::Controls,
@@ -1238,7 +1238,10 @@ impl Editor {
             if !editor.clip_panel.midi.shown {
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
-                        ui.checkbox(&mut editor.articulation_colours, "Colour by articulation");
+                        ui.checkbox(
+                            &mut editor.clip_panel.articulation_colours,
+                            "Colour by articulation",
+                        );
                     });
                 }
                 ui.menu_button("Clip", |ui| editor.midi_properties(ui, target, out, false));
@@ -1880,6 +1883,13 @@ impl Editor {
                     tools::Tool::Select | tools::Tool::Draw
                 )
         });
+        if !input_taken
+            && !previewing
+            && !self.tools.active()
+            && self.tools.current(using_secondary) == tools::Tool::Select
+        {
+            self.note_context_menu(&response, clips, grid, cancelled, out);
+        }
         if clips.multi() {
             let visible = clips.visible(grid);
             self.paint_multi_notes(&body, clips, grid, &visible, &expression_preview);
@@ -1989,7 +1999,7 @@ impl Editor {
                     AMBER
                 } else if note_mutes.get(index) == Some(&true) {
                     MUTED
-                } else if self.articulation_colours {
+                } else if self.clip_panel.articulation_colours {
                     articulation.map_or(color, |entry| articulation::swatch(entry))
                 } else {
                     color
@@ -2032,33 +2042,6 @@ impl Editor {
         }
         if input_taken {
             return;
-        }
-        if !map.is_null() && !self.tools.active() {
-            let open = if response.secondary_clicked() {
-                let note = hit.filter(|_| !cancelled);
-                if let Some((index, _)) = note {
-                    self.pick_note(target, index, false);
-                    self.articulation_menu_stamp = Some(target.session.stamp());
-                }
-                Some(egui::SetOpenCommand::Bool(note.is_some()))
-            } else if clicked || self.articulation_menu_stamp != Some(target.session.stamp()) {
-                Some(egui::SetOpenCommand::Bool(false))
-            } else {
-                None
-            };
-            egui::Popup::context_menu(&response)
-                .open_memory(open)
-                .show(|ui| {
-                    ui.menu_button("Articulation", |ui| {
-                        self.articulation_choices(
-                            ui,
-                            target,
-                            map,
-                            target.data["notes"][self.note_index]["articulation"].as_u64(),
-                            out,
-                        );
-                    });
-                });
         }
         if !cancelled
             && self.note_tools(
@@ -2639,9 +2622,7 @@ impl Editor {
                     };
                     egui::ComboBox::from_id_salt("articulation")
                         .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            self.articulation_choices(ui, target, map, art, out)
-                        });
+                        .show_ui(ui, |ui| self.articulation_choices(ui, clips, target, out));
                 }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
@@ -2649,44 +2630,6 @@ impl Editor {
                 });
             })
         });
-    }
-
-    fn articulation_choices(
-        &self,
-        ui: &mut Ui,
-        target: SelectedClip<'_>,
-        map: &Value,
-        current: Option<u64>,
-        out: &mut Vec<Command>,
-    ) {
-        let choices = std::iter::once((None, "Default")).chain(
-            array(&map["articulations"])
-                .iter()
-                .filter(|entry| articulation::enabled(entry))
-                .filter_map(|entry| {
-                    Some((
-                        Some(u32::try_from(entry["id"].as_u64()?).ok()?),
-                        entry["name"].as_str().unwrap_or("Articulation"),
-                    ))
-                }),
-        );
-        for (id, label) in choices {
-            if ui
-                .selectable_label(current.filter(|id| *id != 0) == id.map(u64::from), label)
-                .clicked()
-            {
-                let ids = target.session.note_ids(target.id).unwrap_or_default();
-                out.extend(
-                    self.selected_note_indices(ids)
-                        .into_iter()
-                        .map(|(note, _)| Command::SetNoteArticulation {
-                            note,
-                            articulation: id,
-                        }),
-                );
-                ui.close();
-            }
-        }
     }
 
     fn midi_side_panel(
@@ -2748,7 +2691,10 @@ impl Editor {
                 Section::Display => {
                     ui.checkbox(&mut self.label_all_notes, "Label all notes");
                     if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
-                        ui.checkbox(&mut self.articulation_colours, "Colour by articulation");
+                        ui.checkbox(
+                            &mut self.clip_panel.articulation_colours,
+                            "Colour by articulation",
+                        );
                     }
                 }
                 Section::Generate => {
