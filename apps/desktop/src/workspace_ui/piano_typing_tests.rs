@@ -211,7 +211,6 @@ fn entering_text_clears_a_held_note_and_prevents_new_notes() {
     assert_eq!(text, "w");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn gamepads_highlight_their_exact_notes_and_release_on_disconnect_focus_loss_and_disable() {
     use ndms_io::gamepad::Sample;
@@ -239,6 +238,7 @@ fn gamepads_highlight_their_exact_notes_and_release_on_disconnect_focus_loss_and
         (app.playback.keyboard_pitches(), labels)
     };
     assert_eq!(draw(&mut app, &[sample(1, &[0])], true, vec![], 1).0, 0);
+    app.settings.current.synthetic_gamepads = true;
     app.settings.current.gamepad_enabled = true;
     draw(&mut app, &[sample(1, &[])], true, vec![], 2);
     let (pitches, highlighted) = draw(

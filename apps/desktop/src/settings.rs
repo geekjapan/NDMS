@@ -1682,6 +1682,9 @@ pub struct Preferences {
     performance_midi_input_priority: Vec<i32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
@@ -1745,6 +1748,8 @@ impl Default for Preferences {
             performance_midi_inputs: BTreeSet::new(),
             performance_midi_input_priority: Vec::new(),
             audio_input_setups: BTreeMap::new(),
+            #[cfg(test)]
+            synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
@@ -1833,8 +1838,16 @@ impl Preferences {
         })
     }
 
+    fn gamepad_supported(&self) -> bool {
+        #[cfg(test)]
+        if self.synthetic_gamepads {
+            return true;
+        }
+        cfg!(target_os = "macos")
+    }
+
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
-        cfg!(target_os = "macos") && self.gamepad_enabled
+        self.gamepad_supported() && self.gamepad_enabled
     }
 
     pub(crate) fn grid_mut(
@@ -2249,7 +2262,7 @@ impl Page {
                         .labelled_by(range_label.id);
                 });
             }
-            Page::Connection(ConnectionPage::Gamepads) if !cfg!(target_os = "macos") => {
+            Page::Connection(ConnectionPage::Gamepads) if !draft.gamepad_supported() => {
                 ui.label(tr("Gamepad input is available on macOS."));
             }
             Page::Connection(page @ ConnectionPage::Gamepads) => {
@@ -2908,7 +2921,7 @@ impl Settings {
     }
 
     pub(crate) fn showing_gamepads(&self) -> bool {
-        cfg!(target_os = "macos")
+        self.current.gamepad_supported()
             && self.is_open()
             && self.page == Page::Connection(ConnectionPage::Gamepads)
     }
@@ -3335,6 +3348,7 @@ impl Settings {
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 last_update_check: self.current.last_update_check,
+                gamepad_octave: self.current.gamepad_octave,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
