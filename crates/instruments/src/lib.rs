@@ -9,6 +9,7 @@ pub mod factory_kits;
 pub mod factory_mosaic;
 mod flux;
 mod grain;
+mod helpers;
 mod keys;
 mod monolith;
 mod mosaic;
@@ -41,6 +42,7 @@ use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
+pub use helpers::{Helpers, for_each};
 pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
@@ -65,7 +67,6 @@ use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
-use rayon_core::ThreadPool;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -247,11 +248,15 @@ pub(crate) trait VoiceEngine: Send {
     fn render_with_key(&mut self, output: &mut [[f32; 2]], _: Option<&[[f32; 2]]>) {
         self.render(output);
     }
-    fn render_offline(
+    /// How many voice groups can sound side by side, or 0 for an instrument that stays whole.
+    fn helper_tasks(&self) -> usize {
+        0
+    }
+    fn render_with_helpers(
         &mut self,
         output: &mut [[f32; 2]],
         key: Option<&[[f32; 2]]>,
-        _: &ThreadPool,
+        _: &dyn Helpers,
     ) {
         self.render_with_key(output, key);
     }
@@ -646,23 +651,31 @@ impl Instrument {
         events: &[MidiEvent],
         key: Option<&[[f32; 2]]>,
     ) {
-        self.process_with_key_offline(output, events, key, None);
+        self.process_with_helpers(output, events, key, None);
     }
 
-    /// Renders an offline block with an optional pool supplied by the caller.
-    pub fn process_with_key_offline(
+    /// See `VoiceEngine::helper_tasks`.
+    pub fn helper_tasks(&self) -> usize {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.helper_tasks())
+    }
+
+    /// Renders with threads that the caller can spare for this instrument. The output does
+    /// not depend on them.
+    pub fn process_with_helpers(
         &mut self,
         output: &mut [[f32; 2]],
         events: &[MidiEvent],
         key: Option<&[[f32; 2]]>,
-        pool: Option<&ThreadPool>,
+        helpers: Option<&dyn Helpers>,
     ) {
         output.fill([0.0; 2]);
         let render =
             |device: &mut dyn VoiceEngine, output: &mut [[f32; 2]], start: usize, end: usize| {
                 let key = key.map(|frames| &frames[start.min(frames.len())..end.min(frames.len())]);
-                if let Some(pool) = pool {
-                    device.render_offline(&mut output[start..end], key, pool);
+                if let Some(helpers) = helpers {
+                    device.render_with_helpers(&mut output[start..end], key, helpers);
                 } else {
                     device.render_with_key(&mut output[start..end], key);
                 }
