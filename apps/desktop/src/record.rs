@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod arming;
 pub(crate) mod automation_loop;
 mod capture;
 pub(crate) mod input_setup;
@@ -53,6 +54,7 @@ pub(crate) struct RecordingState {
     devices: Option<Vec<AudioDeviceInfo>>,
     settings: Settings,
     phase: Phase,
+    pending_arms: Option<arming::PendingArms>,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -1015,6 +1017,7 @@ impl Desktop {
             });
             receive
         });
+        self.commit_recording_arms(ctx);
     }
 
     fn recording_tick_with(
@@ -1482,10 +1485,10 @@ impl RecordingState {
                         .checkbox(&mut changed, format!("Arm {}", track.title))
                         .changed()
                     {
-                        actions.push(Action::Commands(vec![Command::SetArmed {
-                            track: track.id,
-                            value: changed,
-                        }]));
+                        let session = &workspace.session;
+                        let commands = crate::mixer::group_link::GroupLinks::read(session)
+                            .arm_click(ui,track.id);
+                        actions.push(Action::PanelCommands(session.stamp(), commands));
                     }
                     ui.label(secondary(track.kind));
                     if track.kind == "Audio" {

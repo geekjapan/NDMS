@@ -105,6 +105,13 @@ impl State {
         egui::ScrollArea::vertical()
             .id_salt(("browser track", track))
             .show(ui, |ui| {
+                let live = crate::mixer::group_link::GroupLinks::live(ui.ctx(), stamp);
+                if let Some(links) = &live
+                    && let Some(mut armed) = links.armed(track)
+                    && ui.checkbox(&mut armed, "Arm").changed()
+                {
+                    commands.extend(links.arm_click(ui, track));
+                }
                 ui.add_enabled_ui(!target.blocked, |ui| {
                     let edit = self.name.get_or_insert_with(|| {
                         let shown = track_title(node, index);
@@ -134,7 +141,9 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         for (field, label) in [("mute", "Mute"), ("solo", "Solo"), ("armed", "Arm")]
                         {
-                            if (field == "solo" && kind == 2) || (field == "armed" && kind > 1) {
+                            if (field == "solo" && kind == 2)
+                                || (field == "armed" && (kind > 1 || live.is_some()))
+                            {
                                 continue;
                             }
                             let mut value = node[field].as_bool().unwrap_or(false);

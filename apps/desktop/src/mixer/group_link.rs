@@ -2,7 +2,9 @@
 // Arm behavior follows Nota TrackArm.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use eframe::egui::{Context, Id};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use eframe::egui::{Label, Ui, WidgetInfo, WidgetType};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
@@ -27,6 +29,7 @@ struct ArmTrack {
 pub(crate) struct GroupLinks {
     tracks: BTreeMap<TrackId, ArmTrack>,
     member_counts: BTreeMap<usize, usize>,
+    recording: bool,
 }
 
 impl GroupLinks {
@@ -56,7 +59,44 @@ impl GroupLinks {
         Self {
             tracks,
             member_counts,
+            recording: false,
         }
+    }
+
+    pub(crate) fn publish_recording(
+        ctx: &Context,
+        current: Option<(&ProjectSession, Option<&BTreeMap<TrackId, bool>>)>,
+    ) {
+        let live = current.map(|(session, changes)| {
+            let mut links = Self::read(session);
+            links.recording = true;
+            if let Some(changes) = changes {
+                for (track, &armed) in changes {
+                    if let Some(row) = links.tracks.get_mut(track) {
+                        row.armed = armed;
+                    }
+                }
+            }
+            (session.stamp(), Arc::new(links))
+        });
+        let id = Id::new("recording-arm-links");
+        ctx.data_mut(|data| {
+            if let Some(live) = live {
+                data.insert_temp(id, live);
+            } else {
+                data.remove::<(Stamp, Arc<Self>)>(id);
+            }
+        });
+    }
+
+    pub(crate) fn live(ctx: &Context, stamp: Stamp) -> Option<Arc<Self>> {
+        let (current, links) =
+            ctx.data(|data| data.get_temp::<(Stamp, Arc<Self>)>(Id::new("recording-arm-links")))?;
+        (current == stamp).then_some(links)
+    }
+
+    pub(crate) fn armed(&self, track: TrackId) -> Option<bool> {
+        self.tracks.get(&track).map(|t| t.armed)
     }
 
     pub(crate) fn linked(&self, track: TrackId) -> bool {
@@ -101,7 +141,7 @@ impl GroupLinks {
                 let value = if targeted {
                     arm
                 } else {
-                    candidate.armed && (!arm || additive)
+                    candidate.armed && (!arm || additive || self.recording)
                 };
                 (candidate.armed != value).then_some(Command::SetArmed { track: id, value })
             })
@@ -131,7 +171,9 @@ impl GroupLinks {
         height: f32,
         commands: &mut Vec<Command>,
     ) {
-        let Some(target) = self.tracks.get(&track) else {
+        let live = Self::live(ui.ctx(), stamp);
+        let links = live.as_deref().unwrap_or(self);
+        let Some(target) = links.tracks.get(&track) else {
             return;
         };
         let response = ui
@@ -151,7 +193,7 @@ impl GroupLinks {
             )
         });
         if project_focus(ui, response).clicked() {
-            commands.extend(self.arm_click(ui, track));
+            commands.extend(links.arm_click(ui, track));
         }
     }
 }
