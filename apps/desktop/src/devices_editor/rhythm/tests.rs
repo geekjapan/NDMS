@@ -80,7 +80,11 @@ impl Panel {
                         },
                         None,
                     );
-                    assert!(ui.min_rect().right() <= right + 1.0);
+                    assert!(
+                        ui.min_rect().right() <= right + 1.0,
+                        "card expanded to {} past {right}",
+                        ui.min_rect().right()
+                    );
                 });
             },
         );
@@ -562,6 +566,20 @@ fn rhythm_map_all_replaces_only_matching_receivers_and_keeps_fx_slot_numbers() {
     let choose = |panel: &Panel, label| assert!(panel.click(label, Modifiers::NONE).is_empty());
     let map = |panel: &mut Panel, label| {
         choose(panel, "Add mapping");
+        if label == "Utility 2 · Gain" {
+            let over = tests::text_position(&panel.frame(vec![]).0, "Decay");
+            panel.frame(vec![
+                Event::PointerMoved(over),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -470.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..20 {
+                panel.frame(vec![]);
+            }
+        }
         let commands = panel.click(label, Modifiers::NONE);
         assert!(!commands.is_empty());
         panel

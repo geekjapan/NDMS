@@ -74,14 +74,20 @@ pub(super) fn show(
                 value: Some(value as f32),
             });
         }
-        ui.horizontal_wrapped(|ui| {
+        let layout = if ui.available_width() < 314. {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        };
+        ui.with_layout(layout, |ui| {
             let id = ui.id().with("group");
             let mut group = ui
                 .data(|data| data.get_temp::<Group>(id))
                 .unwrap_or(Group::Voice(usize::from(state.selected_voice)));
             egui::ComboBox::from_id_salt("scope")
                 .selected_text(group.label())
-                .width(126.)
+                .width(150.)
+                .height(340.)
                 .truncate()
                 .show_ui(ui, |ui| {
                     for item in [Group::Kit, Group::All]
@@ -92,9 +98,10 @@ pub(super) fn show(
                     }
                 });
             ui.data_mut(|data| data.insert_temp(id, group));
-            egui::ComboBox::from_id_salt("map")
+            egui::ComboBox::from_id_salt(("map", group.label()))
                 .selected_text("Add mapping")
-                .width(124.)
+                .width(150.)
+                .height(340.)
                 .truncate()
                 .show_ui(ui, |ui| {
                     map_menu(ui, group, &editor, slot, params, edit);
@@ -118,24 +125,33 @@ pub(super) fn show(
             .show(ui, |ui| {
                 for row in rows {
                     ui.push_id((stamp.revision, row.mapping), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(target) = receiver(row, &editor, params, state) {
-                                ui.add(egui::Label::new(&target.label).truncate())
-                                    .on_hover_text(&target.label);
-                                ui.label(theme::secondary(format!("{:.3}", target.value)));
-                                range(ui, row, &target, edit);
-                            } else {
-                                ui.label(theme::secondary(format!(
-                                    "Unavailable target {}",
-                                    row.mapping + 1
-                                )));
-                            }
+                        let target = receiver(row, &editor, params, state);
+                        ui.horizontal(|ui| {
                             if ui.button("Remove").clicked() {
                                 edit(RhythmEdit::UnmapMacro {
                                     mapping: row.mapping,
                                 });
                             }
+                            if let Some(target) = &target {
+                                ui.label(theme::secondary(format!("{:.3}", target.value)));
+                                ui.add(egui::Label::new(&target.label).truncate())
+                                    .on_hover_text(&target.label);
+                            } else {
+                                ui.add(
+                                    egui::Label::new(theme::secondary(format!(
+                                        "Unavailable target {}",
+                                        row.mapping + 1
+                                    )))
+                                    .truncate(),
+                                );
+                            }
                         });
+                        if let Some(target) = target {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                range(ui, row, &target, edit);
+                            });
+                        }
                     });
                 }
             });
