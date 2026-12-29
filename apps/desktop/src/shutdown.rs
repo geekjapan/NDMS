@@ -2,7 +2,7 @@
 // Based on Nota's MainWindow.Recovery.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -38,12 +38,12 @@ pub(crate) struct Shutdown {
 struct Failures {
     root: Option<PathBuf>,
     file: Option<File>,
-    unresolved: HashSet<&'static str>,
+    unresolved: HashMap<&'static str, &'static str>,
 }
 
 impl Failures {
     fn record(&mut self, name: &'static str, reason: &'static str) {
-        if !self.unresolved.insert(name) {
+        if self.unresolved.insert(name, reason) == Some(reason) {
             return;
         }
         let entry = format!("{} {name}: {reason}", chrono::Utc::now().to_rfc3339());

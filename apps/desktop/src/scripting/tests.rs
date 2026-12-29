@@ -3914,3 +3914,54 @@ tool({name:"Versions",can:"destroy",params:{mode:{type:"text"}},run({mode}) {
     assert_eq!(ndms_history::read_history(&new_path).unwrap(), history);
     assert!(!desktop.workspace.as_ref().unwrap().session.is_dirty());
 }
+
+#[test]
+fn shutdown_waits_for_script_execution_and_verification_without_applying_results() {
+    use eframe::egui::{ViewportCommand, ViewportId};
+    for checking in [true, false] {
+        let ctx = Context::default();
+        let mut app = crate::Desktop::empty(None, vec![]);
+        app.replace(ndms_project::ProjectDocument::new(), &ctx);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let (approval, approval_result) = mpsc::channel();
+        let (run, run_result) = mpsc::channel();
+        let cancel = Cancellation::default();
+        if checking {
+            app.scripts.pending_approval = Some(PendingApproval {
+                stamp,
+                result: approval_result,
+                cancelled: false,
+            });
+        } else {
+            app.scripts.pending = Some(Pending {
+                recorder: None,
+                multisample: None,
+                mosaic_label: None,
+                sample: None,
+                stamp,
+                cancel: cancel.clone(),
+                purpose: Purpose::Run,
+                result: run_result,
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                controller: None,
+            });
+        }
+        app.request_transition(crate::Transition::Quit, &ctx);
+        let mut closed = || {
+            ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx))
+                .viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::Close)
+        };
+        assert!(!closed());
+        if checking {
+            approval.send(Err("synthetic failure".into())).ok().unwrap();
+        } else {
+            assert!(cancel.is_cancelled());
+            run.send(Err(ScriptError::Cancelled)).ok().unwrap();
+        }
+        assert!(closed());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert!(!app.scripts.busy());
+    }
+}

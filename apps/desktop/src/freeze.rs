@@ -1021,3 +1021,34 @@ pub(crate) fn menu(
         }
     }
 }
+
+#[test]
+fn shutdown_waits_for_cancelled_freeze_and_discards_its_edit() {
+    use std::time::Duration;
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::new(), &ctx);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let (release, held) = mpsc::channel();
+    let (done, cancelled) = mpsc::channel();
+    app.freeze = Some(
+        Job::start(&ctx, stamp, Edit::Freeze, 1, None, move |cancel, _| {
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            done.send(cancel.load(Ordering::Acquire)).unwrap();
+            Err(Failure::Render(ExportError::Cancelled))
+        })
+        .unwrap(),
+    );
+    app.request_transition(Transition::Quit, &ctx);
+    assert!(app.exit_approved);
+    let output = ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx));
+    assert!(
+        !output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    release.send(()).unwrap();
+    eframe::App::on_exit(&mut app, None);
+    assert!(cancelled.try_recv().unwrap());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}

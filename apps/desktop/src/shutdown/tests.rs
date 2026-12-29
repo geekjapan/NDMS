@@ -264,3 +264,69 @@ fn quit_during_a_long_export_waits_for_cancellation_and_can_be_abandoned() {
         assert!(log(root.path()).is_empty());
     }
 }
+
+#[test]
+fn unexpected_shutdown_records_a_stall_without_losing_the_final_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let state = root.path().join("state");
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 145. }]),
+        &ctx,
+    );
+    let (sender, result) = mpsc::channel();
+    app.consolidation = Some(PendingConsolidation {
+        stamp: app.workspace.as_ref().unwrap().session.stamp(),
+        previous: vec![],
+        isolated: false,
+        result,
+    });
+    app.shutdown.failed("audio export");
+    app.shutdown.watch("audio export", || None);
+    eframe::App::on_exit(&mut app, None);
+    drop(sender);
+    drop(app);
+    let report = log(&state);
+    assert!(report.contains("clip consolidation: timed out"));
+    assert!(report.contains("audio export: failed"));
+    assert!(report.contains("audio export: timed out"));
+    let offer = RecoveryStore::new(&state.join("recovery"))
+        .discover()
+        .unwrap()
+        .unwrap();
+    let document = ProjectDocument::open(offer.bundle_path()).unwrap();
+    assert_eq!(document.manifest()["transport"]["bpm"], 145.);
+}
+
+#[test]
+fn failed_final_autosave_preserves_the_last_readable_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let recovery = state.join("recovery");
+    let snapshots = recovery.join("snapshots");
+    let parked = root.path().join("previous");
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 135. }]),
+        &ctx,
+    );
+    app.autosave_at = Some(Instant::now());
+    app.tick(&ctx);
+    fs::rename(&snapshots, &parked).unwrap();
+    fs::write(&snapshots, b"keep").unwrap();
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 155. }]),
+        &ctx,
+    );
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    assert!(log(&state).contains("final autosave: failed"));
+    assert_eq!(fs::read(&snapshots).unwrap(), b"keep");
+    fs::remove_file(&snapshots).unwrap();
+    fs::rename(&parked, &snapshots).unwrap();
+    let offer = RecoveryStore::new(&recovery).discover().unwrap().unwrap();
+    let document = ProjectDocument::open(offer.bundle_path()).unwrap();
+    assert_eq!(document.manifest()["transport"]["bpm"], 135.);
+}

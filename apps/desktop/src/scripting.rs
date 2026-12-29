@@ -1144,6 +1144,11 @@ impl crate::Desktop {
 
 impl ScriptPanel {
     pub(crate) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        if let Some(check) = self.pending_approval.take() {
+            shutdown.watch("script verification", move || {
+                crate::shutdown::received(&check.result, |_| false)
+            });
+        }
         if let Some(pending) = self.pending.take() {
             pending.cancel.cancel();
             shutdown.watch("script", move || {
