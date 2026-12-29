@@ -494,6 +494,7 @@ pub(crate) struct Twin {
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
     layout: Layout,
+    pending: automation::Pending,
     split: u8,
     pad: [f32; 3],
     bend_range: f32,
@@ -549,6 +550,7 @@ impl Twin {
             quiet_frames: 0,
             upper_quiet_frames: None,
             layout,
+            pending: automation::Pending::default(),
             split: steps(global(Global::GSplitKey), 127.0) as u8,
             pad: [
                 global(Global::GPadX),
@@ -1194,6 +1196,7 @@ impl VoiceEngine for Twin {
     }
 
     fn event(&mut self, event: &MidiEvent) {
+        self.commit_controls();
         let key = |id, pitch| Key {
             id,
             pitch,
@@ -1258,6 +1261,7 @@ impl VoiceEngine for Twin {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.commit_controls();
         let hang =
             self.silent_hangover(self.parts.iter().any(|part| part.controls.fx.enabled()[3]));
         if self.quiet_frames > hang && !self.sequence.needs_service(self.playing) {
@@ -1393,6 +1397,7 @@ impl VoiceEngine for Twin {
     }
 
     fn reset(&mut self) {
+        self.commit_controls();
         let lower = self.layout.lower();
         let split = self.layout.mode != 0;
         self.voices = std::array::from_fn(|i| {

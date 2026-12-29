@@ -328,3 +328,29 @@ fn rack_twin_validates_normalized_points_and_rejects_view() {
         assert!(Renderer::prepare(&in_rack(false, false, lane), RATE).is_err());
     }
 }
+
+#[test]
+fn a_graph_edit_does_not_release_the_mode_already_selected_by_a_lane() {
+    let state = ndms_instruments::with_parameter_value(
+        18,
+        Some(STATE),
+        twin_parameter_index("lo.a.o1wave").unwrap(),
+        0.125,
+    )
+    .unwrap();
+    for id in ["mode", "lo.voicemode"] {
+        let lane = step_lane(id, 0.5, 0.5);
+        let mut old = Renderer::prepare(&fixture(STATE, json!([lane])), RATE).unwrap();
+        let mut next = Renderer::prepare(&fixture(&state, json!([lane])), RATE).unwrap();
+        let expected = render(
+            &fixture(STATE, json!([lane, step_lane("lo.a.o1wave", 0.5, 0.125)])),
+            128,
+        );
+        let mut pcm = vec![[0.; 2]; 8192];
+        old.process(&mut pcm[..2048]);
+        assert!(next.continue_routing_from(&mut old));
+        next.continue_session_wires(&mut old, true);
+        next.process(&mut pcm[2048..]);
+        assert_samples(&pcm, &expected);
+    }
+}

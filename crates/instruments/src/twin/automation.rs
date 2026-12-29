@@ -4,7 +4,7 @@ use super::parameters::{
     COUNT, DESTINATIONS, GLOBAL_KEYS, GLOBALS, Global, PART, PART_HEAD, PartParam, ROUTE_START,
     SIDE, SIDE_HEAD, SIDE_V1,
 };
-use super::{BEND_RANGES, Layout, Twin, steps};
+use super::{BEND_RANGES, Twin, steps};
 
 enum Control {
     Global(Global),
@@ -43,41 +43,61 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
     index < COUNT && index != Global::GView as usize
 }
 
+// A replacement graph writes the saved controls before its lanes reassert
+// their values. Only the final mode at this frame may release notes or reset
+// the sequencer, including when several mappings share a target.
+#[derive(Default)]
+pub(super) struct Pending {
+    globals: [Option<f32>; GLOBALS],
+    dirty: bool,
+}
+
 impl Twin {
-    pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
+    pub(super) fn commit_controls(&mut self) {
         use Global::*;
+        if !self.pending.dirty {
+            return;
+        }
+        self.pending.dirty = false;
+        let mut layout = self.layout;
+        for (index, slot) in self.pending.globals.iter_mut().enumerate() {
+            let Some(value) = slot.take() else { continue };
+            match GLOBAL_KEYS[index] {
+                GMode => layout.mode = steps(value, 2.),
+                GShare => layout.share = 2 + 2 * steps(value, 4.),
+                GVoices => layout.cap = 4 + steps(value, 8.),
+                GSplitKey => self.split = steps(value, 127.) as u8,
+                GBendRange => self.bend_range = BEND_RANGES[steps(value, 3.)],
+                GPadX | GPadY | GPadZ => self.pad[index - GPadX as usize] = value,
+                key => self.sequence.set_parameter(key, value),
+            }
+        }
+        self.set_layout(layout);
+        for part in 0..2 {
+            let mode = steps(
+                self.parts[part].patch.fixed[PartParam::VoiceMode as usize],
+                3.,
+            );
+            if mode != self.parts[part].controls.mode {
+                self.release_part(part);
+                self.parts[part].controls.mode = mode;
+            }
+        }
+    }
+
+    pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
         if !value.is_finite() || !twin_automation_parameter_supported(index) {
             return;
         }
         let value = value.clamp(0., 1.);
         self.quiet_frames = 0;
         match control(index) {
-            Some(Control::Global(GMode)) => self.set_layout(Layout {
-                mode: steps(value, 2.),
-                ..self.layout
-            }),
-            Some(Control::Global(GShare)) => self.set_layout(Layout {
-                share: 2 + 2 * steps(value, 4.),
-                ..self.layout
-            }),
-            Some(Control::Global(GVoices)) => self.set_layout(Layout {
-                cap: 4 + steps(value, 8.),
-                ..self.layout
-            }),
-            Some(Control::Global(GSplitKey)) => self.split = steps(value, 127.) as u8,
-            Some(Control::Global(GBendRange)) => self.bend_range = BEND_RANGES[steps(value, 3.)],
-            Some(Control::Global(GPadX | GPadY | GPadZ)) => {
-                self.pad[index - GPadX as usize] = value
+            Some(Control::Global(key)) => {
+                self.pending.globals[key as usize] = Some(value);
+                self.pending.dirty = true;
             }
-            Some(Control::Global(key)) => self.sequence.set_parameter(key, value),
             Some(Control::Part(part, offset)) => {
-                if offset == PartParam::VoiceMode as usize {
-                    let mode = steps(value, 3.);
-                    if mode != self.parts[part].controls.mode {
-                        self.release_part(part);
-                        self.parts[part].controls.mode = mode;
-                    }
-                }
+                self.pending.dirty |= offset == PartParam::VoiceMode as usize;
                 let patch = &mut self.parts[part].patch;
                 patch.routes_dirty |= offset >= ROUTE_START && patch.fixed[offset] != value;
                 patch.fixed[offset] = value;
