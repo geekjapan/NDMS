@@ -92,19 +92,17 @@ pub(crate) enum ProfileAction {
     StopTrack,
     StopAll,
     Save,
-    ShowView(crate::View),
-    ShowPlayhead,
-    AudioSettings,
-    ShortcutSettings,
+    Palette(crate::settings::Shortcut),
     Steps(functions::Pair, i8),
 }
 
 impl ProfileAction {
     /// Commands that stay available while a take is open. The rest would edit or replace it.
     pub(crate) fn available_while_recording(self) -> bool {
+        // The palette refuses its own commands one by one.
         matches!(
             self,
-            Self::Stop | Self::Record | Self::ToggleSlot | Self::TapTempo
+            Self::Stop | Self::Record | Self::ToggleSlot | Self::TapTempo | Self::Palette(_)
         )
     }
 }

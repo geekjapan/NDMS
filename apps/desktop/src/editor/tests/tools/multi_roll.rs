@@ -2752,6 +2752,36 @@ fn f0138_palette_quantize_settles_paste_once_and_rejects_stale_actions() {
 }
 
 #[test]
+fn f1055_a_controller_button_quantizes_the_selected_notes() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[0]["start"] = json!(0.61);
+    });
+    roll.click(roll.at(0.7, 60), Modifiers::NONE);
+    assert!(roll.editor.has_note_selection());
+    let before = roll.session.document().manifest().clone();
+    let ctx = roll.ctx;
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.replace(roll.session.document().clone(), &ctx);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.session = roll.session;
+    ws.editor = roll.editor;
+    ws.refresh();
+    ws.arrangement.selection = Some(roll.selection);
+    let start = |app: &crate::Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["start"].clone()
+    };
+    app.press_controller_command("roll.quantize", &ctx);
+    close(&start(&app), 0.5);
+    app.press_controller_command("edit.undo", &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    app.press_controller_command("edit.redo", &ctx);
+    close(&start(&app), 0.5);
+}
+
+#[test]
 fn f0138_q_settles_a_paste_before_quantizing_the_copy_as_a_separate_edit() {
     let mut roll = Roll::with_note_fixture(false, |notes| {
         notes[2]["start"] = json!(2.69);

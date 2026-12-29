@@ -1066,7 +1066,7 @@ impl crate::Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        if let Some(command) = action.palette_command() {
+        if let Palette(command) = action {
             self.run_palette_command(command, workspace.session.stamp(), self.palette_host, ctx);
             return;
         }

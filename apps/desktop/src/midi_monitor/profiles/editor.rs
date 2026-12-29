@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::classifier::{Candidate, Capture};
 use super::command_picker::{Picker, covers};
-use super::functions::{FUNCTIONS, function};
+use super::functions::{commands, function};
 use super::high_resolution::{Address, nrpn_packet};
 use super::{Declaration, Encoder, MAX_CONTROLS, MAX_FILES, Mode, Profile, ProfileKey, Role};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
@@ -29,9 +29,7 @@ struct AddedCommand {
 
 impl AddedCommand {
     fn declaration(&self) -> Option<Declaration> {
-        let f = FUNCTIONS
-            .iter()
-            .find(|f| f.is_command() && f.id == self.id)?;
+        let f = commands().find(|f| f.id == self.id)?;
         Some(Declaration {
             role: f.role,
             encoder: Encoder::Absolute,
