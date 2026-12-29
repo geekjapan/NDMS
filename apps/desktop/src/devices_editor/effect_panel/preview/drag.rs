@@ -330,3 +330,277 @@ fn utility_graph_and_crush_knob_audition_the_release_values() {
         }
     }
 }
+
+fn view(kind: u32, compact: bool) -> ProjectSession {
+    let params: Vec<_> = ndms_effects::builtin_parameters(kind)
+        .unwrap()
+        .iter()
+        .map(|p| {
+            if p.name == "View" {
+                f32::from(compact)
+            } else {
+                p.default
+            }
+        })
+        .collect();
+    ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":0,"devices":[{"builtinKind":kind,"params":params}]}]}))
+            .unwrap(),
+    )
+}
+
+#[derive(Clone)]
+struct Handle {
+    label: String,
+    rect: egui::Rect,
+    /// Graphs report no value and can hold several handles.
+    graph: bool,
+    drags: bool,
+}
+
+impl Handle {
+    fn grabs(&self, columns: i32) -> Vec<Pos2> {
+        if !self.graph {
+            return vec![self.rect.center()];
+        }
+        let step = |i: i32, n: i32| i as f32 / n as f32;
+        (1..columns)
+            .flat_map(|x| (1..6).map(move |y| egui::vec2(step(x, columns), step(y, 6))))
+            .map(|at| self.rect.min + at * self.rect.size())
+            .collect()
+    }
+}
+
+fn handles(output: &FullOutput) -> Vec<Handle> {
+    use egui::accesskit::Role;
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            let graph = node.role() == Role::Unknown;
+            let drags = graph || node.numeric_value().is_some();
+            let clicks = matches!(node.role(), Role::Button | Role::RadioButton);
+            let (label, bounds) = (node.label()?, node.bounds()?);
+            ((drags || clicks) && !node.is_disabled()).then(|| Handle {
+                label: label.into(),
+                rect: egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                ),
+                graph,
+                drags,
+            })
+        })
+        .collect()
+}
+
+/// What one held drag auditioned and what its release saved.
+struct Drag {
+    held: Vec<ndms_engine::EffectTouch>,
+    saved: Vec<Command>,
+    early: Vec<Command>,
+}
+
+fn drag(
+    ctx: &egui::Context,
+    song: &ProjectSession,
+    from: Pos2,
+    by: egui::Vec2,
+    mut draw: impl FnMut(Vec<Event>) -> Vec<Command>,
+) -> Drag {
+    let to = from + by;
+    let mut early = draw(vec![Event::PointerMoved(from), button(from, true)]);
+    early.extend(draw(vec![Event::PointerMoved(to)]));
+    take_effect_previews(ctx, song);
+    early.extend(draw(vec![]));
+    let held = take_effect_previews(ctx, song);
+    let saved = draw(vec![button(to, false)]);
+    draw(vec![Event::PointerMoved(Pos2::ZERO)]);
+    take_effect_previews(ctx, song);
+    Drag { held, saved, early }
+}
+
+/// Every parameter the playing graph can audition for this card.
+fn audible(song: &ProjectSession) -> std::collections::BTreeSet<usize> {
+    ndms_engine::Renderer::prepare(song.document(), 48_000)
+        .unwrap()
+        .effect_parameter_previews()
+        .map(|(_, index, _)| index as usize)
+        .collect()
+}
+
+#[test]
+fn every_card_drag_auditions_the_values_it_saves() {
+    use super::super::tests::frame_in_viewport;
+    let size = egui::vec2(700., 2400.);
+    let mut missing = std::collections::BTreeSet::new();
+    for kind in (0..64).filter(|&kind| super::super::has_panel(kind)) {
+        let kind = kind as u32;
+        let heard = audible(&view(kind, false));
+        let mut covered = std::collections::BTreeSet::new();
+        // Color only answers within 8 px of its two frequency edges.
+        let columns = if kind == 27 { 64 } else { 10 };
+        for compact in [false, true] {
+            if compact && !super::super::supports_compact(kind as i32) {
+                continue;
+            }
+            let song = view(kind, compact);
+            let open = |tab: Option<Pos2>| {
+                let ctx = test_context();
+                ctx.enable_accesskit();
+                let draw = |events| frame_in_viewport(&ctx, &song, events, size, None);
+                draw(vec![]);
+                for pressed in tab.iter().flat_map(|_| [true, false]) {
+                    let at = tab.unwrap();
+                    let (_, edits, request) =
+                        draw(vec![Event::PointerMoved(at), button(at, pressed)]);
+                    if !edits.is_empty() || request.is_some() {
+                        return None;
+                    }
+                }
+                let output = draw(vec![]).0;
+                take_effect_previews(&ctx, &song);
+                Some((ctx, handles(&output)))
+            };
+            let labels = |list: &[Handle]| -> Vec<String> {
+                let drags = list.iter().filter(|handle| handle.drags);
+                drags.map(|handle| handle.label.clone()).collect()
+            };
+            let (_, first) = open(None).unwrap();
+            let mut seen = vec![labels(&first)];
+            let mut pages = vec![None];
+            for handle in first.iter().filter(|handle| !handle.drags) {
+                let tab = Some(handle.rect.center());
+                if let Some((_, list)) = open(tab)
+                    && !seen.contains(&labels(&list))
+                {
+                    seen.push(labels(&list));
+                    pages.push(tab);
+                }
+            }
+            for tab in pages {
+                let (ctx, list) = open(tab).unwrap();
+                // A pitch class flips once on release, so it has no held value to audition.
+                let toggles = "Select a pitch class to edit the scale";
+                for handle in list.iter().filter(|h| h.drags && h.label != toggles) {
+                    for from in handle.grabs(columns) {
+                        for by in [egui::vec2(24., -18.), egui::vec2(-24., 18.)] {
+                            let result = drag(&ctx, &song, from, by, |events| {
+                                frame_in_viewport(&ctx, &song, events, size, None).1
+                            });
+                            let name = format!("{kind} compact {compact} {:?}", handle.label);
+                            if !result.early.is_empty() {
+                                missing.insert(format!("{name}: saved while held"));
+                            }
+                            for edit in result.saved {
+                                let Command::SetDeviceParameter { index, value, .. } = edit else {
+                                    continue;
+                                };
+                                if heard.contains(&index) {
+                                    covered.insert(index);
+                                    let value = value as f32;
+                                    if !result
+                                        .held
+                                        .iter()
+                                        .any(|touch| touch.1 as usize == index && touch.2 == value)
+                                    {
+                                        missing.insert(format!("{name}: {index} was silent"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "kind {kind}: card drags save {} of {} audible parameters",
+            covered.len(),
+            heard.len()
+        );
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+#[test]
+fn every_listed_effect_number_auditions_the_value_it_saves() {
+    use crate::devices_editor::{
+        effect_panel::preview::Audition,
+        parameters::{parameter_groups, parameters},
+    };
+    let mut numbers = 0;
+    for kind in (0..64).filter(|&kind| super::super::has_panel(kind as i32)) {
+        let song = view(kind, false);
+        let heard = audible(&song);
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let value = &song.document().manifest()["tracks"][0]["devices"][0];
+        for param in parameters(DeviceKind::Audio, value, None).unwrap() {
+            let ctx = test_context();
+            ctx.enable_accesskit();
+            let draw = |events| {
+                let mut edits = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(320., 240.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    edits.clear();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let audition = Audition::insert(&song, device);
+                        let params = std::slice::from_ref(&param);
+                        parameter_groups(ui, params, None, Some(audition), |index, value| {
+                            edits.push(Command::SetDeviceParameter {
+                                device,
+                                index,
+                                value,
+                            });
+                        });
+                    });
+                });
+                (output, edits)
+            };
+            let output = draw(vec![]).0;
+            let Some(number) = handles(&output)
+                .into_iter()
+                .find(|handle| !handle.graph && handle.drags)
+            else {
+                continue;
+            };
+            let mut saves = 0;
+            for by in [egui::vec2(0., -110.), egui::vec2(0., 110.)] {
+                let result = drag(&ctx, &song, number.rect.center(), by, |events| {
+                    draw(events).1
+                });
+                assert!(result.early.is_empty(), "{kind} {}", param.index);
+                let [Command::SetDeviceParameter { index, value, .. }] = result.saved[..] else {
+                    assert!(result.saved.is_empty());
+                    continue;
+                };
+                saves += 1;
+                if heard.contains(&index) {
+                    assert!(
+                        matches!(result.held[..], [(_, held, touch)] if held as usize == index && touch == value as f32),
+                        "{kind} {index}: saved {value}, held {:?}",
+                        result.held
+                    );
+                }
+            }
+            assert!(saves > 0, "{kind} {} never moved", param.index);
+            numbers += 1;
+        }
+    }
+    eprintln!("{numbers} listed numbers");
+    assert!(numbers > 100);
+}

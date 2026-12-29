@@ -421,18 +421,25 @@ fn configure_band(
     band: Band,
     selection: &mut Selection,
 ) {
-    let base = b * layout.stride;
-    panel.set(base, f64::from(band.on));
-    panel.set(base + 1, band.shape as f64);
-    panel.set(base + 2, band.hz);
-    panel.set(base + 3, band.gain);
-    panel.set(base + 4, band.q);
-    panel.set(layout.slope + b, band.slope as f64);
-    panel.set(layout.channel + b, band.channel as f64);
-    if layout.is_dynamic() {
-        panel.set(base + 5, band.mode as f64);
+    for (index, value) in band_values(layout, b, band) {
+        panel.set(index, value);
     }
     selection.select(b);
+}
+
+fn band_values(layout: Layout, b: usize, band: Band) -> impl Iterator<Item = (usize, f64)> {
+    let base = b * layout.stride;
+    [
+        (base, f64::from(band.on)),
+        (base + 1, band.shape as f64),
+        (base + 2, band.hz),
+        (base + 3, band.gain),
+        (base + 4, band.q),
+        (layout.slope + b, band.slope as f64),
+        (layout.channel + b, band.channel as f64),
+    ]
+    .into_iter()
+    .chain(layout.is_dynamic().then_some((base + 5, band.mode as f64)))
 }
 
 fn edit_bands(
