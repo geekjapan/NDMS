@@ -19,6 +19,8 @@ mod click_preview;
 
 #[path = "exchange/count_in.rs"]
 mod count_in;
+#[path = "exchange/count_in_tempo.rs"]
+mod count_in_tempo;
 
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
