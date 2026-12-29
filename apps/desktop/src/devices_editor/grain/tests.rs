@@ -487,3 +487,120 @@ fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation()
         .unwrap();
     assert!(!before.instrument_controls(&session));
 }
+
+#[test]
+fn grain_picker_and_shape_buttons_follow_the_playable_parameters() {
+    use crate::{
+        control_automation::{Request, take},
+        devices_editor::parameters::automation_parameters,
+    };
+    use ndms_session::AutomationTarget;
+
+    let mut manifest = document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["sampler"] = json!({"params":[0.125,0.5]});
+    let session = ProjectSession::new(document().with_manifest(manifest).unwrap());
+    let doc = session.document();
+    let node = &doc.manifest()["tracks"][0]["instrument"];
+    let controls: Vec<_> = automation_parameters(doc, DeviceKind::Instrument, node).collect();
+    assert_eq!(controls.len(), 23);
+    assert_eq!(controls[0].2, 0.125);
+    for (i, (index, name, _, _)) in controls.iter().enumerate() {
+        assert_eq!(*index, i);
+        assert_eq!(
+            Some(name.as_str()),
+            ndms_instruments::named_automation_parameter(KIND, i)
+        );
+    }
+
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let ctx = device_tests::test_context();
+    let mut editor = DeviceEditor::default();
+    select(&ctx, &mut editor, &session, 365.);
+    for (label, index) in [("Gauss", 21), ("Key", 11)] {
+        let output = screen(&ctx, &mut editor, &session, 365., vec![]).0;
+        let at = device_tests::text_position(&output.shapes, label);
+        take(&ctx);
+        let (_, commands) = screen(
+            &ctx,
+            &mut editor,
+            &session,
+            365.,
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, true),
+                pointer(at, false),
+            ],
+        );
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter{device, index:i, ..}] if *device==id && *i==index)
+        );
+        assert!(
+            matches!(take(&ctx), Some((_,Request::Follow(AutomationTarget::Device{device, param}))) if device==id && param==index),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn grain_waveform_drag_records_the_turning_point_in_one_undo_step() {
+    use crate::{
+        Action,
+        control_automation::{Request, take},
+    };
+    use ndms_session::AutomationTarget;
+    let ctx = device_tests::test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document(), &ctx, false));
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    let mut editor = DeviceEditor::default();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let area = select(&ctx, &mut editor, session, 365.);
+    let [start, peak, end] = [0.13, 0.77, 0.43].map(|x| point(area, x));
+    take(&ctx);
+    for (beat, events) in [
+        (
+            0.125,
+            vec![Event::PointerMoved(start), pointer(start, true)],
+        ),
+        (0.25, vec![Event::PointerMoved(peak)]),
+        (0.375, vec![Event::PointerMoved(end), pointer(end, false)]),
+    ] {
+        app.playback.beat = beat;
+        app.publish_graph_recording(&ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let (_, commands) = screen(&ctx, &mut editor, session, 365., events);
+        if beat == 0.125 {
+            assert!(
+                matches!(take(&ctx), Some((_,Request::Follow(AutomationTarget::Device{device, param:0}))) if device==id)
+            );
+        }
+        app.record_parameter_drags(&ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+        }
+        app.finish_parameter_pointer(&ctx);
+    }
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    let lane = &after["tracks"][0]["automation"][0];
+    assert_eq!(lane["pluginParamId"], "position");
+    let points = lane["points"].as_array().unwrap();
+    for (beat, value) in [(0.125, 0.13), (0.25, 0.77), (0.375, 0.43)] {
+        assert!(
+            points
+                .iter()
+                .any(|p| p["beat"] == beat && (p["value"].as_f64().unwrap() - value).abs() < 1e-5),
+            "{points:?}"
+        );
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
