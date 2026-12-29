@@ -94,6 +94,12 @@ pub(crate) enum NewTrack {
     Return,
 }
 
+impl NewTrack {
+    pub(crate) const RHYTHM: Self = Self::Instrument(Instrument::Builtin(
+        crate::browser::device_drop::RHYTHM as u32,
+    ));
+}
+
 pub(crate) const KINDS: [(NewTrack, &str, &str); 3] = [
     (
         NewTrack::Instrument(Instrument::Builtin(VOLT)),

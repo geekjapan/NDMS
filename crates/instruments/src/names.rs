@@ -2,6 +2,28 @@
 // Parameter names from each instrument's pluginParamName at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::{collections::BTreeMap, sync::LazyLock};
+
+/// Each row holds the instrument kind, its name and its controls' names in index order.
+static TABLE: LazyLock<BTreeMap<i32, Vec<&'static str>>> = LazyLock::new(|| {
+    include_str!("instrument-names.tsv")
+        .lines()
+        .filter_map(|row| {
+            let (kind, fields) = row.split_once('\t')?;
+            Some((kind.parse().ok()?, fields.split('\t').collect()))
+        })
+        .collect()
+});
+
+pub fn display_name(kind: i32) -> Option<&'static str> {
+    TABLE.get(&kind)?.first().copied()
+}
+
+/// The name Nota gives any built-in instrument's control, a rack's macros included.
+pub fn control_name(kind: i32, index: usize) -> Option<&'static str> {
+    TABLE.get(&kind)?.get(index.checked_add(1)?).copied()
+}
+
 /// The control's name in routing and MIDI menus, for the instruments that have one here.
 pub fn parameter_name(kind: i32, index: usize) -> Option<&'static str> {
     let names: &[&str] = match kind {
@@ -319,4 +341,29 @@ fn every_named_instrument_names_each_of_its_controls() {
     assert_eq!(named(5, "fxreverbsize"), Some("Reverb Size"));
     assert_eq!(named(7, "fenvexp"), Some("Filter Env Exp"));
     assert_eq!(named(10, "drywet"), Some("Dry/Wet"));
+}
+
+#[test]
+fn the_name_table_covers_every_control_in_order() {
+    for registration in crate::REGISTRATIONS {
+        let kind = registration.kind;
+        let count = registration.parameters.len();
+        assert!(display_name(kind).is_some(), "kind {kind}");
+        assert_eq!(control_name(kind, count), None, "kind {kind}");
+        for index in 0..count {
+            let name = control_name(kind, index);
+            assert!(
+                name.is_some_and(|name| !name.is_empty()),
+                "kind {kind} {index}"
+            );
+            assert!(
+                parameter_name(kind, index).is_none_or(|own| Some(own) == name),
+                "kind {kind} {index}"
+            );
+        }
+    }
+    for kind in [3, 4] {
+        assert_eq!(control_name(kind, 7), Some("Macro 8"));
+        assert_eq!(control_name(kind, 8), None);
+    }
 }

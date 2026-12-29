@@ -10,6 +10,11 @@ impl Playback {
         self.custom_permissions.publish_readbacks(ctx, self.playing);
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_custom_plan(&self, session: &ProjectSession) -> custom_devices::Plan {
+        self.custom_permissions.live_plan(session).unwrap()
+    }
+
     pub(crate) fn preview_custom_parameters<'a>(
         &self,
         stamp: ndms_session::Stamp,

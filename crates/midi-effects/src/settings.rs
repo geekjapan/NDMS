@@ -60,16 +60,9 @@ impl MidiEffectKind {
         self.info(index).is_some_and(|p| p.name != "View")
     }
 
-    /// Control-rate targets with a fixed render timing bound.
+    /// Every control but the editor view takes CV (EngineCvTopology.cpp 73-76).
     pub fn cv_parameter(self, index: usize) -> Option<Parameter> {
-        let info = self.param(index)?;
-        let supported = match self {
-            Self::Arpeggiator | Self::NoteLength => false,
-            Self::Chord => index != 6,
-            Self::Random => !matches!(index, 0 | 3),
-            Self::Scale | Self::Velocity => true,
-        };
-        (supported && info.name != "View").then_some(info)
+        self.param(index).filter(|info| info.name != "View")
     }
 
     pub fn param_count(self) -> usize {

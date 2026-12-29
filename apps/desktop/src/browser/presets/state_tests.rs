@@ -456,3 +456,59 @@ fn importing_a_file_stores_one_preset_and_a_damaged_file_changes_nothing() {
     let label = "あ".repeat(23);
     assert_eq!(patch.effect_state(), band_text(&[(0, &label, "")]));
 }
+
+// Nota BrowserView.cs, lines 836 and 896: every row below a top folder is quieter.
+#[test]
+fn saved_presets_and_their_device_folders_use_secondary_ink() {
+    let (_temp, path) = settings();
+    let mut session = effect(0, Some(&band_text(&[(0, "Low", "")])));
+    let (preset, _) = save(&mut session, DeviceKind::Audio, &path);
+    let device = preset.device_label();
+    let presets = [preset];
+    let ctx = egui::Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut panel = PresetState::default();
+    let mut draw = || {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut rows = crate::browser::audition::rows::Rows::new(None);
+                let target = crate::browser::BrowserTarget {
+                    session: &session,
+                    selected_track: session.track_id(0),
+                    plugins: &[],
+                    plugin_visibility: &Default::default(),
+                    master_selected: false,
+                    blocked: false,
+                };
+                panel.show(ui, &target, (&presets, &[]), false, &mut rows, |_| {});
+            });
+        })
+    };
+    draw();
+    let output = draw();
+    let secondary = theme::role_color("TextSecondary", egui::Color32::PLACEHOLDER);
+    let quiet: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) => Some(text),
+            _ => None,
+        })
+        .map(|text| {
+            let color = text.galley.job.sections[0].format.color;
+            (
+                text.galley.text(),
+                text.override_text_color.unwrap_or(color) == secondary,
+            )
+        })
+        .filter(|(text, _)| ["Audio Effects", &*device, "合成 Preset"].contains(text))
+        .collect();
+    for (name, expected) in [
+        ("Audio Effects", false),
+        (&*device, true),
+        ("合成 Preset", true),
+    ] {
+        assert!(quiet.contains(&(name, expected)), "{name}: {quiet:?}");
+        assert!(!quiet.contains(&(name, !expected)), "{name}: {quiet:?}");
+    }
+}
