@@ -1073,3 +1073,92 @@ fn f2372_custom_rack_take_isolated_from_sibling_and_parent_survives_reopen() {
     assert_eq!(rack_state(&reopened, rack, 1).values()[0].1, 0.125);
     assert_eq!(rack_state(&reopened, rack, 0).values()[0].1, 1.);
 }
+
+#[test]
+fn f2356_reviewed_preset_replacement_and_remove_then_insert_retire_child_approvals() {
+    use ndms_session::RackEdit;
+    let (mut session, rack) = rack_project();
+    let track = session.track_id(0).unwrap();
+    let initial = session.custom_rack_layout(rack);
+    let preset = ndms_session::preset::capture_rack(&session, track, DeviceKind::Audio, 0).unwrap();
+    let preview = session
+        .preview_rack_replacement(session.stamp(), rack, DeviceKind::Audio, 5, &preset)
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    assert_ne!(session.custom_rack_layout(rack), initial);
+    session.undo(session.stamp()).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let kind = DeviceKind::Audio;
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 1,
+                kind,
+            }),
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 0,
+                kind,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    let single = session.custom_rack_layout(rack);
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 0,
+                kind,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    assert_ne!(session.custom_rack_layout(rack), single);
+}
+
+#[test]
+fn f2356_ungroup_keeps_the_bypass_selected_inside_a_custom_rack() {
+    use ndms_session::RackEdit;
+    let mut session = new_session();
+    let track = session.track_id(0).unwrap();
+    let kind = DeviceKind::Audio;
+    apply(&mut session,&[
+        Command::InsertCustomDevice{track:Some(track),kind,index:0,
+            source:"export default device({params:{g:percent(25)},process(l,r){return [l*g,r*g];}});".into(),samples:vec![]},
+        Command::GroupDeviceCards{track,midi:(-1,0),instrument:false,effects:(0,1)}
+    ]);
+    let rack = session.device_id(track, kind, 0).unwrap();
+    let bypass = |bypassed| Command::EditRack {
+        rack,
+        edit: RackEdit::SetChildBypass {
+            chain: 0,
+            kind,
+            slot: 0,
+            bypassed,
+        },
+    };
+    assert!(session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+    apply(&mut session, &[bypass(false)]);
+    assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+    apply(
+        &mut session,
+        &[bypass(true), Command::UngroupDeviceCard { rack }],
+    );
+    let row = &session.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(row["builtinKind"], 28);
+    assert_eq!(row["bypassed"], true);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+}

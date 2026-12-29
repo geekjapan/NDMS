@@ -336,40 +336,47 @@ pub(crate) fn update(
         )),
         _ => None,
     };
-    let changed_layout = matches!(
-        change,
-        None | Some((
+    // Removing the last effect and inserting an identical one can happen in
+    // a single edit. The final state alone cannot tell those instances apart.
+    let changed_layout = match change {
+        Some((
+            _,
+            RackEdit::RemoveChain { .. }
+            | RackEdit::SetChainInstrument { .. }
+            | RackEdit::RemoveChild {
+                kind: DeviceKind::Audio,
+                ..
+            },
+        )) => true,
+        None
+        | Some((
             _,
             RackEdit::MoveChain { .. }
-                | RackEdit::DuplicateChain { .. }
-                | RackEdit::RemoveChain { .. }
-                | RackEdit::SetChainInstrument { .. }
-                | RackEdit::MoveChild {
-                    kind: DeviceKind::Audio,
-                    ..
-                }
-                | RackEdit::MoveChildToChain {
-                    kind: DeviceKind::Audio,
-                    ..
-                }
-                | RackEdit::DuplicateChild {
-                    kind: DeviceKind::Audio,
-                    ..
-                }
-                | RackEdit::RemoveChild {
-                    kind: DeviceKind::Audio,
-                    ..
-                }
-        ))
-    ) && root.chains.iter().any(|chain| {
-        let custom = |chain: &ndms_racks::Chain| chain.effects.iter().any(|child| child.kind == 28);
-        custom(chain)
-            || chain
-                .instrument
-                .payload
-                .rack()
-                .is_some_and(|rack| rack.chains.iter().any(custom))
-    });
+            | RackEdit::DuplicateChain { .. }
+            | RackEdit::MoveChild {
+                kind: DeviceKind::Audio,
+                ..
+            }
+            | RackEdit::MoveChildToChain {
+                kind: DeviceKind::Audio,
+                ..
+            }
+            | RackEdit::DuplicateChild {
+                kind: DeviceKind::Audio,
+                ..
+            },
+        )) => root.chains.iter().any(|chain| {
+            let custom =
+                |chain: &ndms_racks::Chain| chain.effects.iter().any(|child| child.kind == 28);
+            custom(chain)
+                || chain
+                    .instrument
+                    .payload
+                    .rack()
+                    .is_some_and(|rack| rack.chains.iter().any(custom))
+        }),
+        _ => false,
+    };
     if !changed_layout && added.is_none() && !batch.ids.1.contains_key(&rack) {
         return;
     }
