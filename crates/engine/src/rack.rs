@@ -531,7 +531,7 @@ enum MidiStage {
 
 pub(crate) struct TrackMidi {
     stages: Vec<MidiStage>,
-    automation: Vec<MidiAutomation>,
+    pub(crate) automation: Vec<MidiAutomation>,
 }
 
 impl TrackMidi {

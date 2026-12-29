@@ -28,6 +28,18 @@ struct Lane {
 }
 
 impl MidiAutomation {
+    pub(crate) fn swap_curve(&mut self, parameter: usize, curve: &mut Automation) -> bool {
+        let Some(lane) = self
+            .0
+            .iter_mut()
+            .find(|lane| !lane.driven_by_cv && lane.child.is_none() && lane.parameter == parameter)
+        else {
+            return false;
+        };
+        std::mem::swap(&mut lane.curve, curve);
+        true
+    }
+
     pub(crate) fn prepare(
         document: &ProjectDocument,
         track: &Value,

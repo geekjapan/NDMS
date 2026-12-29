@@ -89,6 +89,59 @@ fn match_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
 }
 
 #[test]
+fn rolling_device_preview_uses_the_prepared_midi_stage_and_named_instrument() {
+    use ndms_engine::{MidiPreview, NodeId};
+
+    let project = ProjectDocument::new();
+    let scale = json!([{"kind":2,"params":[0,0,0]}]);
+    let mut manifest = fixture(&project, scale, automation(2, 0., false), 57)
+        .manifest()
+        .clone();
+    manifest["tracks"][0]["instrument"]["kind"] = json!(5);
+    manifest["tracks"][0]["automation"].as_array_mut().unwrap().push(
+        json!({"target":3,"deviceIndex":-1,"pluginParamId":"bend","points":[{"beat":0,"value":0.5}]})
+    );
+    let base = project.with_manifest(manifest.clone()).unwrap();
+    for (index, parameter, value) in [(0, 2, 12.), (1, 144, 0.75)] {
+        let mut changed = manifest.clone();
+        changed["tracks"][0]["automation"][index]["points"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!(value);
+        let changed = project.with_manifest(changed).unwrap();
+        let mut preview = MidiPreview::prepare_device_automation(
+            &changed,
+            48_000.,
+            NodeId::Track(0),
+            index,
+            parameter,
+        )
+        .unwrap();
+        let expected = render(&changed, 128);
+        let plain = render(&base, 128);
+        assert_ne!(expected, plain);
+        for restore in [false, true] {
+            let mut renderer = Renderer::prepare(&base, 48_000).unwrap();
+            let mut actual = vec![[0.; 2]; 8192];
+            HEAP_OPS.set(Some(0));
+            assert!(renderer.swap_midi_preview(&mut preview));
+            if restore {
+                assert!(renderer.swap_midi_preview(&mut preview));
+            }
+            for block in actual.chunks_mut(128) {
+                renderer.process(block);
+            }
+            if !restore {
+                assert!(renderer.swap_midi_preview(&mut preview));
+            }
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            match_pcm(&actual, if restore { &plain } else { &expected });
+        }
+    }
+}
+
+#[test]
 fn raw_scale_curve_changes_the_following_note_and_keeps_its_old_note_off() {
     let doc = ProjectDocument::new();
     let reference = fixture(&doc, json!([]), json!([]), 69);
