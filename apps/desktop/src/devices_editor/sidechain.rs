@@ -15,11 +15,13 @@ pub(super) struct Route {
     source: Option<usize>,
     part: i64,
     pre: bool,
+    carrier: bool,
 }
 
 impl Route {
     pub(super) fn track(row: &Value) -> Self {
         Self {
+            carrier: false,
             source: row["sidechainSource"]
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok()),
@@ -28,8 +30,16 @@ impl Route {
         }
     }
 
+    pub(super) fn carrier(row: &Value) -> Self {
+        Self {
+            carrier: true,
+            ..Self::track(row)
+        }
+    }
+
     pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
         Self {
+            carrier: false,
             source: row.and_then(|row| usize::try_from(row["source"].as_u64()?).ok()),
             part: row.and_then(|row| row["part"].as_i64()).unwrap_or(-1),
             pre: row.map_or_else(
@@ -134,7 +144,26 @@ pub(super) fn picker(
                     pre: None,
                 });
             }
+            // A parent group's audio already contains this vocoder's output.
+            let mut parents = Vec::new();
+            if current.carrier {
+                let mut index = session.track_index(owner);
+                while let Some(parent) = index.and_then(|i| tracks.get(i)?["groupId"].as_u64()) {
+                    let parent = parent as usize;
+                    if parents.contains(&parent)
+                        || !tracks.get(parent).is_some_and(|t| t["type"] == 3)
+                    {
+                        break;
+                    }
+                    parents.push(parent);
+                    index = Some(parent);
+                }
+            }
             for (index, track) in tracks.iter().enumerate() {
+                if parents.contains(&index) {
+                    continue;
+                }
+
                 let Some(source) = session.track_id(index).filter(|source| *source != owner) else {
                     continue;
                 };
@@ -142,6 +171,7 @@ pub(super) fn picker(
                 if choice(
                     ui,
                     selected && current.part == -1,
+                    current.carrier,
                     track_name(track, index),
                     available(index, -1),
                     "All sidechain routes are in use.",
@@ -160,6 +190,7 @@ pub(super) fn picker(
                             if choice(
                                 ui,
                                 selected && current.part == index_part,
+                                current.carrier,
                                 name,
                                 info.playable && available(index, index_part),
                                 if info.playable {
@@ -214,6 +245,7 @@ pub(super) fn picker(
 fn choice(
     ui: &mut Ui,
     selected: bool,
+    allow_reselect: bool,
     name: impl Into<eframe::egui::WidgetText>,
     enabled: bool,
     reason: &str,
@@ -224,7 +256,7 @@ fn choice(
     } else {
         response.on_disabled_hover_text(reason)
     };
-    response.clicked() && !selected
+    response.clicked() && (allow_reselect || !selected)
 }
 
 struct Parts {

@@ -49,7 +49,7 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
 }
 
 pub(super) struct Controls {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
 }
 
 #[derive(Clone, Copy)]

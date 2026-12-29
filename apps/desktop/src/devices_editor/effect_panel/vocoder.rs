@@ -4,8 +4,10 @@
 
 use eframe::egui::{self, Align2, FontId, Rect, Shape, Stroke, Ui};
 
-use super::{Panel, fraction, frequency};
+use super::{Panel, compact::Controls, fraction, frequency};
+use crate::devices_editor::sidechain;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, SUBTLE};
+use ndms_session::Command;
 
 const RANGE: [(f64, f64); 2] = [(20.0, 1000.0), (2000.0, 20_000.0)];
 const MAX_BANDS: usize = 32;
@@ -22,6 +24,56 @@ fn observed_bands(scope: &[f32]) -> impl Iterator<Item = (f32, f32, f32)> + '_ {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let controls = Controls::new(panel);
+    if let Some(track) = controls.track {
+        carrier_track(ui, panel, track);
+    }
+    graph(ui, panel);
+}
+
+fn carrier_track(ui: &mut Ui, panel: &mut Panel<'_>, track: ndms_session::TrackId) {
+    let label = ui
+        .horizontal(|ui| {
+            let tracks =
+                crate::devices_editor::array(&panel.session.document().manifest()["tracks"]);
+            if let Some(index) = panel.card.value["sidechainSource"]
+                .as_u64()
+                .map(|i| i as usize)
+                .filter(|&i| i < tracks.len())
+            {
+                let color =
+                    crate::theme::track_color(crate::song::track_palette_index(tracks, index));
+                ui.colored_label(color, "●");
+            }
+            ui.label("Carrier track")
+        })
+        .inner;
+    let Some(change) = sidechain::picker(
+        ui,
+        panel.session,
+        track,
+        sidechain::Route::carrier(panel.card.value),
+        (label.id, "None"),
+        true,
+        true,
+    ) else {
+        return;
+    };
+    panel.commands.push(Command::SetTrackSidechain {
+        track,
+        device_index: Some(panel.card.slot),
+        source: change.source,
+        part: change.part,
+        tap_pre: change.pre,
+        gain_db: None,
+    });
+    // Selecting a source and activating it are a single session edit. Tap edits keep the oscillator.
+    if change.source.is_some() && change.pre.is_none() && (panel.value(8) * 2.).round() != 2. {
+        panel.set(8, 1.);
+    }
+}
+
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(ui, 116.0, "Drag a range edge · double-click to reset") else {
         return;
     };

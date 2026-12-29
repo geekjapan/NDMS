@@ -1678,7 +1678,8 @@ impl DeviceEditor {
         let compact_effect = effect_panel::is_compact(card, effect_size);
         if card.stage == DeviceKind::Audio
             && !compact_effect
-            && kind(card).is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
+            && kind(card)
+                .is_some_and(|kind| !matches!(kind, 19 | 26) && DeviceKind::builtin_sidechain(kind))
         {
             let label = ui.label(theme::secondary("Sidechain source"));
             commands.extend(sidechain::effect(

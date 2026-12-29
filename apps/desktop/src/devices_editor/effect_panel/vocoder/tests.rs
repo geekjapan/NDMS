@@ -177,3 +177,119 @@ fn out_of_range_imported_band_settings_stay_on_the_log_axis() {
     text_position(&output.shapes, "High 20000 Hz");
     assert!(commands.is_empty());
 }
+
+#[test]
+fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
+    use crate::devices_editor::{DeviceEditor, tests::frame_at_height};
+    use ndms_project::ProjectDocument;
+    use ndms_session::{DeviceKind, ProjectSession};
+    use serde_json::json;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("carrier.nota");
+    fs::create_dir_all(path.join("samples")).unwrap();
+    for (file, hz) in [("voice", 375.), ("source", 750.)] {
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: (0..8192)
+                .map(|i| [0.4 * (std::f32::consts::TAU * hz * i as f32 / 48_000.).sin(); 2])
+                .collect(),
+        }
+        .write_wav(&path.join(format!("samples/{file}.wav")))
+        .unwrap();
+    }
+    fs::write(
+        path.join("project.json"),
+        json!({
+            "formatVersion":39, "tracks":[
+                {"type":0,"name":"Voice","devices":[{"builtinKind":26}],
+                 "audioClips":[{"sample":"samples/voice.wav","startBeat":0}]},
+                {"type":0,"name":"Timbre","mute":true,"colorIndex":3,
+                 "audioClips":[{"sample":"samples/source.wav","startBeat":0}]},
+                {"type":1,"name":"Keys","instrument":{"kind":12}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut song = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = song.track_id(0).unwrap();
+    let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    editor.select_one(Some(device));
+    let mut click = |song: &ProjectSession, name| {
+        let (mut shapes, _) = frame_at_height(&ctx, &mut editor, song, track, None, 1450.);
+        // A selected entry has the same name as the caption below the popup.
+        shapes.reverse();
+        frame_at_height(
+            &ctx,
+            &mut editor,
+            song,
+            track,
+            Some(text_position(&shapes, name)),
+            1450.,
+        )
+        .1
+    };
+    let render = |song: &ProjectSession| {
+        ndms_engine::Renderer::prepare(song.document(), 48_000)
+            .unwrap()
+            .render(8192, 128)
+            .unwrap()
+            .frames
+    };
+    let state =
+        |song: &ProjectSession| song.document().manifest()["tracks"][0]["devices"][0].clone();
+    let before = song.document().manifest().clone();
+    let saw = render(&song);
+    click(&song, "None");
+    let edits = click(&song, "Timbre");
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(state(&song)["sidechainSource"], 1);
+    assert_eq!(state(&song)["params"][8], 1.);
+    let routed = render(&song);
+    assert_ne!(saw, routed);
+    assert!(routed[4096..].iter().any(|frame| frame[0].abs() > 0.001));
+    let saved = tmp.path().join("routed.nota");
+    ndms_storage::save_as(song.document(), &saved).unwrap();
+    let loaded = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
+    assert_eq!(state(&loaded), state(&song));
+    assert_eq!(render(&loaded), routed);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    assert_eq!(render(&song), saw);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(render(&song), routed);
+    let noise = Command::SetDeviceParameter {
+        device,
+        index: 8,
+        value: 0.5,
+    };
+    song.apply(song.stamp(), &[noise]).unwrap();
+    let tap = if state(&song)["sidechainTapPre"] == true {
+        "Pre FX"
+    } else {
+        "Post FX"
+    };
+    let edits = click(&song, tap);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(state(&song)["params"][8], 0.5);
+    click(&song, "Timbre");
+    let edits = click(&song, "Timbre");
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(state(&song)["params"][8], 1.);
+    song.undo(song.stamp()).unwrap();
+    click(&song, "Timbre");
+    let edits = click(&song, "1 Kick");
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(state(&song)["sidechainPart"], 0);
+    assert_eq!(state(&song)["sidechainSource"], 2);
+    assert_eq!(state(&song)["params"][8], 1.);
+    click(&song, "Keys · 1 Kick");
+    let edits = click(&song, "None");
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(state(&song)["sidechainSource"], -1);
+    assert_eq!(state(&song)["params"][8], 1.);
+}
