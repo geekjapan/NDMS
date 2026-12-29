@@ -1404,8 +1404,9 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
                 .is_some_and(|card| card.id == restored)
         })
         .unwrap();
-    assert!(target.location.approvable().is_none());
-    assert_eq!(target.location.saved_source(&reopened).unwrap(), SOURCE);
+    let saved = crate::custom_devices::Review::read(&reopened, target.location).unwrap();
+    assert_eq!(saved.source, SOURCE);
+    assert!(saved.validation.is_ok());
     let render = |state: &RackState| {
         use ndms_effects::{PrepareSpec, ProcessContext, Processor};
         let mut rack = ndms_racks::AudioRack::prepare(

@@ -22,6 +22,7 @@ struct ChildIdentity {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Identities {
+    custom_layout: u64,
     reference: Option<String>,
     children: BTreeMap<RackHostedAddress, ChildIdentity>,
 }
@@ -146,6 +147,15 @@ impl RackEffectPosition {
 }
 
 impl ProjectSession {
+    /// Identical children can trade places without changing any serialized bytes.
+    pub fn custom_rack_layout(&self, rack: DeviceId) -> u64 {
+        self.current
+            .ids
+            .1
+            .get(&rack)
+            .map_or(0, |ids| ids.custom_layout)
+    }
+
     pub fn rack_effect_id(&self, rack: DeviceId, chain: usize, slot: usize) -> Option<DeviceId> {
         let (position, _) =
             hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
@@ -326,7 +336,41 @@ pub(crate) fn update(
         )),
         _ => None,
     };
-    if added.is_none() && !batch.ids.1.contains_key(&rack) {
+    let changed_layout = matches!(
+        change,
+        None | Some((
+            _,
+            RackEdit::MoveChain { .. }
+                | RackEdit::DuplicateChain { .. }
+                | RackEdit::RemoveChain { .. }
+                | RackEdit::SetChainInstrument { .. }
+                | RackEdit::MoveChild {
+                    kind: DeviceKind::Audio,
+                    ..
+                }
+                | RackEdit::MoveChildToChain {
+                    kind: DeviceKind::Audio,
+                    ..
+                }
+                | RackEdit::DuplicateChild {
+                    kind: DeviceKind::Audio,
+                    ..
+                }
+                | RackEdit::RemoveChild {
+                    kind: DeviceKind::Audio,
+                    ..
+                }
+        ))
+    ) && root.chains.iter().any(|chain| {
+        let custom = |chain: &ndms_racks::Chain| chain.effects.iter().any(|child| child.kind == 28);
+        custom(chain)
+            || chain
+                .instrument
+                .payload
+                .rack()
+                .is_some_and(|rack| rack.chains.iter().any(custom))
+    });
+    if !changed_layout && added.is_none() && !batch.ids.1.contains_key(&rack) {
         return;
     }
     let reference = device::get(batch, position)["state"]
@@ -335,6 +379,9 @@ pub(crate) fn update(
     let identities = batch.ids.1.entry(rack).or_default();
     if identities.reference.as_deref() != previous {
         identities.children.clear();
+    }
+    if changed_layout {
+        identities.custom_layout = crate::identity::next_id();
     }
     identities.reference = reference;
     let children = std::mem::take(&mut identities.children);

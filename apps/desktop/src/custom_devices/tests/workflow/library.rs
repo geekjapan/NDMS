@@ -221,7 +221,7 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
             .reviews(&receiver)
             .pending
             .iter()
-            .any(|target| target.location.approvable() == Some(inserted.into()))
+            .any(|target| target.location == inserted.into())
     );
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());
@@ -351,7 +351,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
             .reviews(&receiver)
             .pending
             .iter()
-            .any(|target| target.location.approvable() == Some(inserted.into()))
+            .any(|target| target.location == inserted.into())
     );
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());

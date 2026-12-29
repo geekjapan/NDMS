@@ -13,7 +13,9 @@ mod replacement;
 mod review_targets;
 mod source_share;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
-pub(crate) use review_targets::{ReviewLocation, ReviewTarget};
+pub(crate) use review_targets::{
+    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget,
+};
 pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
@@ -47,12 +49,6 @@ impl Hash for Device {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Target {
-    Track(Device),
-    Master(usize),
-}
-
 impl From<Device> for Target {
     fn from(device: Device) -> Self {
         Self::Track(device)
@@ -63,6 +59,8 @@ impl From<Device> for Target {
 enum GrantKey {
     Track(DeviceId),
     Master(usize),
+    RackTrack(DeviceId, ndms_racks::HostedEffectAddress),
+    RackMaster(usize, ndms_racks::HostedEffectAddress),
 }
 
 impl Target {
@@ -70,6 +68,13 @@ impl Target {
         match self {
             Self::Track(device) => GrantKey::Track(device.id),
             Self::Master(slot) => GrantKey::Master(slot),
+            Self::Rack { owner, .. } => {
+                let path = self.rack_address().unwrap();
+                match owner {
+                    RackOwner::Track(device) => GrantKey::RackTrack(device.id, path),
+                    RackOwner::Master(slot) => GrantKey::RackMaster(slot, path),
+                }
+            }
         }
     }
 }
@@ -164,6 +169,7 @@ pub(crate) struct Review {
     pub(crate) sample_labels: Vec<String>,
     pub(crate) sample_pcm_bytes: Option<usize>,
     generation: u64,
+    rack_layout: u64,
     master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
     bytes: Vec<u8>,
@@ -212,6 +218,7 @@ impl Consent {
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     pub(crate) pending: Vec<&'a ReviewTarget>,
+    pub(crate) approved_racks: Vec<&'a ReviewTarget>,
     pub(crate) approved_master: Vec<&'a ReviewTarget>,
 }
 
@@ -307,7 +314,7 @@ impl Approvals {
         }
         let before = self.active.len();
         self.active.retain(|target, grant| {
-            matches!(target, GrantKey::Master(_)) || !self.remembered.keys.contains(&grant.key)
+            !matches!(target, GrantKey::Track(_)) || !self.remembered.keys.contains(&grant.key)
         });
         for grant in self.active.values_mut() {
             grant.revoke_tail();
@@ -448,9 +455,10 @@ impl Approvals {
                 }
                 let key = review.key()?;
                 if remember {
-                    if matches!(review.target, Target::Master(_)) {
+                    if !matches!(review.target, Target::Track(_)) {
                         return Err(
-                            "Master Custom DSP can only be approved for the open project.".into(),
+                            "Master and rack Custom DSP can only be approved for the open project."
+                                .into(),
                         );
                     }
                     if !self.remembered.available {
@@ -480,7 +488,7 @@ impl Approvals {
             Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
-                if matches!(device, Target::Master(_)) {
+                if !matches!(device, Target::Track(_)) {
                     return Ok(if active.is_some() {
                         Notice::Revoked(device)
                     } else {
@@ -505,7 +513,7 @@ impl Approvals {
                     if self.remembered.keys.remove(&key) {
                         self.remembered.changed = true;
                         self.active.retain(|target, grant| {
-                            matches!(target, GrantKey::Master(_)) || grant.key != key
+                            !matches!(target, GrantKey::Track(_)) || grant.key != key
                         });
                         revoked = true;
                     }
@@ -606,15 +614,17 @@ impl Approvals {
         }
         let mut reviews = Reviews::default();
         for target in self.review_targets.iter().flat_map(|(_, targets)| targets) {
-            let approved = target.location.approvable().is_some_and(|device| {
-                self.active.get(&device.key()).is_some_and(|grant| {
-                    grant.review.target == device && grant.source_stamp == stamp
-                })
-            });
+            let device = target.location;
+            let approved = self
+                .active
+                .get(&device.key())
+                .is_some_and(|grant| grant.review.target == device && grant.source_stamp == stamp);
             if !approved {
                 reviews.pending.push(target);
             } else if matches!(target.location, ReviewLocation::Master(_)) {
                 reviews.approved_master.push(target);
+            } else if matches!(target.location, ReviewLocation::Rack { .. }) {
+                reviews.approved_racks.push(target);
             }
         }
         reviews
@@ -625,6 +635,7 @@ impl Approvals {
         (grant.source_stamp == stamp
             && grant.review.target == review.target
             && grant.review.generation == review.generation
+            && grant.review.rack_layout == review.rack_layout
             && grant.review.master_chain == review.master_chain
             && grant.review.identity == review.identity)
             .then_some(&grant.telemetry)
@@ -703,6 +714,7 @@ impl Approvals {
                     successor.map(|_| grant.token.as_ref().expect("active approval").clone());
                 let grant = successor.unwrap_or(grant);
                 if grant.review.generation != generation
+                    || grant.review.target.layout(session) != grant.review.rack_layout
                     || (!include_deferred && grant.deferred_live_audio)
                 {
                     return None;
@@ -737,6 +749,23 @@ impl Approvals {
                     }
                     continue;
                 };
+                if let Some(child) = review.target.rack_address() {
+                    let owner = match row {
+                        Row::Master(slot) => ndms_engine::EffectId {
+                            node: ndms_engine::NodeId::Master,
+                            slot: Some(slot),
+                        },
+                        Row::Track { track, stage, slot } => ndms_engine::EffectId {
+                            node: ndms_engine::NodeId::Track(track),
+                            slot: (stage == 0).then_some(slot),
+                        },
+                    };
+                    plan.programs
+                        .register_rack_effect(instance, owner, child, program, telemetry)
+                        .map_err(|e| e.to_string())?;
+                    plan.needed = true;
+                    continue;
+                }
                 let state = SavedState::from_parts(
                     *program.source_fingerprint(),
                     stored.state.values().to_vec(),
@@ -843,19 +872,28 @@ impl Review {
     ) -> Result<Arc<Self>, String> {
         let target = target.into();
         let (_, row) = resolve(session, target).ok_or("This custom device was replaced.")?;
-        let stored = bundle::read(session.document(), row)?;
+        let child;
+        let (stored, row) = if matches!(target, Target::Rack { .. }) {
+            let (stored, values) = target.read_child(session.document(), row)?;
+            child = values;
+            (stored, &child)
+        } else {
+            (bundle::read(session.document(), row)?, row)
+        };
         let expected = match target {
             Target::Track(device) => kind(device.stage, row).expect("resolved custom kind"),
-            Target::Master(_) => Kind::Audio,
+            Target::Master(_) | Target::Rack { .. } => Kind::Audio,
         };
-        Ok(Self::from_bundle(
+        let mut review = Self::from_bundle(
             session.stamp().generation,
             session.document(),
             target,
             row,
             stored,
             expected,
-        ))
+        );
+        Arc::get_mut(&mut review).unwrap().rack_layout = target.layout(session);
+        Ok(review)
     }
 
     fn from_bundle(
@@ -878,6 +916,11 @@ impl Review {
                         "This device needs a {expected:?} program. The source declares {:?}.",
                         metadata.kind
                     ));
+                }
+                if matches!(target, Target::Rack { .. })
+                    && metadata.source_fingerprint != stored.identity.program
+                {
+                    return Err("The saved rack effect differs from its source.".into());
                 }
                 if expected != Kind::Instrument && stored.state.sample_fingerprints().is_some() {
                     return Err("Only a custom instrument can bind samples.".into());
@@ -921,7 +964,16 @@ impl Review {
             validation,
             samples,
             generation,
-            master_chain: matches!(target, Target::Master(_)).then(|| master_chain(document)),
+            rack_layout: 0,
+            master_chain: matches!(
+                target,
+                Target::Master(_)
+                    | Target::Rack {
+                        owner: RackOwner::Master(_),
+                        ..
+                    }
+            )
+            .then(|| master_chain(document)),
             identity: stored.identity,
             bytes,
             state: stored.state,
@@ -959,6 +1011,7 @@ impl Review {
 
     fn matches(&self, session: &ProjectSession) -> bool {
         self.generation == session.stamp().generation
+            && self.target.layout(session) == self.rack_layout
             && resolve(session, self.target)
                 .is_some_and(|(row, _)| self.stored_at(session.document(), row).is_some())
     }
@@ -974,9 +1027,15 @@ impl Review {
         if !row["pluginId"].is_null() {
             return None;
         }
-        bundle::read(document, row)
-            .ok()
-            .filter(|stored| stored.identity == self.identity)
+        if self.target.rack_address().is_some() {
+            self.target
+                .read_child(document, row)
+                .ok()
+                .map(|(stored, _)| stored)
+        } else {
+            bundle::read(document, row).ok()
+        }
+        .filter(|stored| stored.identity == self.identity)
     }
 }
 
@@ -988,7 +1047,19 @@ fn master_chain(document: &ProjectDocument) -> ProgramDigest {
 fn resolve(session: &ProjectSession, target: Target) -> Option<(Row, &Value)> {
     let manifest = session.document().manifest();
     let device = match target {
-        Target::Track(device) => device,
+        Target::Track(device)
+        | Target::Rack {
+            owner: RackOwner::Track(device),
+            ..
+        } => device,
+        Target::Rack {
+            owner: RackOwner::Master(slot),
+            ..
+        } => {
+            let position = Row::Master(slot);
+            let row = position.get(manifest);
+            return review_targets::rack_input(DeviceKind::Audio, row).map(|_| (position, row));
+        }
         Target::Master(slot) => {
             let position = Row::Master(slot);
             let row = position.get(manifest);
@@ -1006,7 +1077,11 @@ fn resolve(session: &ProjectSession, target: Target) -> Option<(Row, &Value)> {
     let (slot, row) = values.iter().enumerate().find(|(slot, row)| {
         session.device_id(device.track, device.stage, *slot) == Some(device.id)
             && row["pluginId"].is_null()
-            && kind(device.stage, row).is_some()
+            && if target.rack_address().is_some() {
+                review_targets::rack_input(device.stage, row).is_some()
+            } else {
+                kind(device.stage, row).is_some()
+            }
     })?;
     Some((Row::Track { track, stage, slot }, row))
 }
