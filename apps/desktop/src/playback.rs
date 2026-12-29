@@ -3369,7 +3369,8 @@ impl Playback {
     }
 
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
-        self.parameter_write_available(session)
+        session.document().manifest()["transport"]["loopOn"] != true
+            && self.parameter_write_available(session)
             && !self.preparing
             && self
                 .snapshot
@@ -3378,7 +3379,8 @@ impl Playback {
     }
 
     pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
-        session.document().manifest()["transport"]["loopOn"] != true
+        (session.document().manifest()["transport"]["loopOn"] != true
+            || crate::record::automation_loop::bounds(session).is_some())
             && !self.connecting_output()
             && self
                 .output

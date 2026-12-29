@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod automation_loop;
 mod capture;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;

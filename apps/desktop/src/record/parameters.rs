@@ -9,7 +9,7 @@ use ndms_session::{
     ProjectSession, SessionError, Stamp,
 };
 
-use super::{Capture, Phase, capture::ParameterPosition};
+use super::{Capture, Phase, automation_loop::LoopWrites, capture::ParameterPosition};
 use crate::{Action, Desktop};
 
 pub(super) type Write = (Command, Vec<Point>);
@@ -33,6 +33,7 @@ struct Pass {
     released: bool,
     simplified: bool,
     hardware_touch: bool,
+    playback_loop: Option<Box<LoopWrites<Write>>>,
 }
 
 impl Pass {
@@ -46,7 +47,33 @@ impl Pass {
             released: false,
             simplified: false,
             hardware_touch: false,
+            playback_loop: None,
         }
+    }
+
+    fn restart(&mut self, beat: f64) {
+        let last = *self.samples.last().unwrap();
+        self.samples.clear();
+        self.samples.push(Point { beat, ..last });
+        self.last_beat = beat;
+    }
+
+    fn advance_playback(&mut self, beat: f64) {
+        if let Some(laps) = &mut self.playback_loop
+            && let Some(start) = laps.advance(beat, &mut self.samples, |samples| {
+                (self.command.clone(), samples)
+            })
+        {
+            self.last_beat = start;
+        }
+    }
+
+    fn append_writes(&self, writes: &mut Vec<Write>, end: f64) -> Result<(), SessionError> {
+        if let Some(laps) = &self.playback_loop {
+            writes.extend(laps.completed().cloned());
+        }
+        writes.push(self.finish(end)?);
+        Ok(())
     }
 
     fn sample(&mut self, beat: f64, value: f64, command: Command) -> Result<(), SessionError> {
@@ -145,14 +172,7 @@ impl ParameterRecording {
                     break;
                 };
                 for pass in self.pointer.iter_mut().chain(&mut self.latched) {
-                    let value = pass.samples.last().unwrap().value;
-                    pass.samples.clear();
-                    pass.samples.push(Point {
-                        beat: next.start_beat,
-                        value,
-                        curve: 0.0,
-                    });
-                    pass.last_beat = next.start_beat;
+                    pass.restart(next.start_beat);
                     pass.simplified = false;
                 }
                 previous = next;
@@ -235,15 +255,12 @@ impl ParameterRecording {
         let stamp = session.stamp();
         self.follow_revision(session);
         let mut simplified = false;
-        let writes = self
-            .pointer
-            .iter()
-            .chain(&self.latched)
-            .map(|pass| {
-                simplified |= pass.simplified;
-                pass.finish(end.max(pass.last_beat))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut writes = Vec::new();
+        for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+            pass.advance_playback(end);
+            simplified |= pass.simplified;
+            pass.append_writes(&mut writes, end.max(pass.last_beat))?;
+        }
         if writes.is_empty() {
             return Ok((stamp, false));
         }
@@ -333,8 +350,14 @@ impl Desktop {
         .then_some(self.playback.beat)
     }
 
-    fn advance_arrangement_parameter_lap(&mut self) -> Option<f64> {
+    fn advance_parameter_lap(&mut self) -> Option<f64> {
         let Phase::Capturing(capture) = &mut self.recording.phase else {
+            if let Some(beat) = self.parameter_write_position() {
+                let recording = &mut self.parameter_recording;
+                for pass in recording.pointer.iter_mut().chain(&mut recording.latched) {
+                    pass.advance_playback(beat);
+                }
+            }
             return None;
         };
         let position = capture.parameter_position()?;
@@ -380,7 +403,7 @@ impl Desktop {
     }
 
     fn sample_parameter(&mut self, stamp: Stamp, command: Command, latched: bool, immediate: bool) {
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
         let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
             return;
         };
@@ -413,6 +436,9 @@ impl Desktop {
                 .check_parameter_recording_start(target, beat, immediate)
                 .and_then(|()| {
                     let mut pass = Pass::new(stamp, target, command.clone(), beat);
+                    if take_beat.is_none() {
+                        pass.playback_loop = LoopWrites::new(session, beat);
+                    }
                     pass.sample(beat, value, command)?;
                     passes.retain(|pass| pass.target != target);
                     passes.push(pass);
@@ -445,7 +471,7 @@ impl Desktop {
         if cancelled {
             self.parameter_recording.cancel_pointer();
         }
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
         let can_touch = self.parameter_write_available() && !cancelled;
@@ -637,7 +663,7 @@ impl Desktop {
         if self.draining_take_parameters() {
             return;
         }
-        self.advance_arrangement_parameter_lap();
+        self.advance_parameter_lap();
         let Some(stamp) = self
             .workspace
             .as_ref()
@@ -693,7 +719,7 @@ impl Desktop {
     }
 
     pub(crate) fn hold_parameter_latches(&mut self) {
-        let take_beat = self.advance_arrangement_parameter_lap();
+        let take_beat = self.advance_parameter_lap();
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;
         };
@@ -787,22 +813,17 @@ impl Desktop {
         };
         let end = position.map_or(self.playback.beat, |position| position.beat);
         let mut simplified = false;
-        let writes = passes
-            .into_iter()
-            .filter(|pass| pass.stamp == stamp)
-            .map(|pass| {
-                simplified |= pass.simplified;
-                pass.finish(end)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let writes = match writes {
-            Ok(writes) if !writes.is_empty() => writes,
-            Ok(_) => return false,
-            Err(error) => {
+        let mut writes = Vec::new();
+        for pass in passes.into_iter().filter(|pass| pass.stamp == stamp) {
+            simplified |= pass.simplified;
+            if let Err(error) = pass.append_writes(&mut writes, end) {
                 self.error("Could not record automation", error);
                 return false;
             }
-        };
+        }
+        if writes.is_empty() {
+            return false;
+        }
         if let Phase::Capturing(capture) = &mut self.recording.phase
             && let Some(position) = position
         {

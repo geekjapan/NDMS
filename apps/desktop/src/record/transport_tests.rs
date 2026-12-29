@@ -229,3 +229,36 @@ fn f1022_controller_holds_through_wrap_and_undo_does_not_erase_the_previous_edit
     assert_eq!(points[2], json!({"beat":3.0,"value":-0.5}));
     assert_eq!(points[3], json!({"beat":6.0,"value":-0.5}));
 }
+
+#[test]
+fn f1022_mouse_release_at_loop_start_replaces_the_hold_without_duplicate_samples() {
+    let ctx = Context::default();
+    let mut app = looping(&ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let pan = |pan| Command::SetMasterPan { pan };
+    let before = manifest(&app).clone();
+    for (beat, value, release) in [(5., 0.25, false), (6., 0.5, false), (2., 0.75, true)] {
+        app.playback.beat = beat;
+        let _ = ctx.run(Default::default(), |ctx| {
+            parameters::touch(ctx, stamp, pan(value), release);
+            app.record_parameter_drags(ctx);
+            if release {
+                app.dispatch(Action::PanelCommands(stamp, vec![pan(value)]), ctx);
+                app.finish_parameter_pointer(ctx);
+            }
+        });
+    }
+    app.playback.beat = 3.;
+    app.dispatch(Action::Stop, &ctx);
+    let points = &manifest(&app)["master"]["automation"][0]["points"];
+    assert_eq!(
+        points,
+        &json!([
+            {"beat":2.0,"value":0.0},{"beat":2.0,"value":0.75},
+            {"beat":5.0,"value":0.0},{"beat":5.0,"value":0.25},{"beat":6.0,"value":0.5}
+        ])
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &before);
+}
