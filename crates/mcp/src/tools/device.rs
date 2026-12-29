@@ -944,6 +944,7 @@ pub(super) fn query(
 pub struct DeviceParameterEdit {
     commands: Vec<Command>,
     preview: EditPreview,
+    restart: Option<TrackId>,
 }
 
 impl DeviceParameterEdit {
@@ -952,8 +953,32 @@ impl DeviceParameterEdit {
         self,
         session: &mut ProjectSession,
         recording_beat: Option<f64>,
-        mut lane_owned: impl FnMut(AutomationTarget) -> bool,
+        lane_owned: impl FnMut(AutomationTarget) -> bool,
     ) -> Result<(), String> {
+        self.commit_with_playback(session, recording_beat, lane_owned, |_, _| (None, None))
+    }
+
+    /// Resolve the current Pendulum queue and pulse end at commit time. An idle
+    /// project has no running phases to restart, so it needs no pending action.
+    pub fn commit_with_playback(
+        self,
+        session: &mut ProjectSession,
+        recording_beat: Option<f64>,
+        mut lane_owned: impl FnMut(AutomationTarget) -> bool,
+        playback: impl FnOnce(
+            &ProjectSession,
+            TrackId,
+        ) -> (Option<ndms_effects::ActionSender>, Option<f64>),
+    ) -> Result<(), String> {
+        if self.preview.stamp() != session.stamp() {
+            return Err(
+                "Stale project generation or revision. Read get_overview and retry.".into(),
+            );
+        }
+        let (sender, reset_end) = self
+            .restart
+            .map(|track| playback(session, track))
+            .unwrap_or_default();
         let mut writes = Vec::new();
         for command in self.commands {
             let Some((target, value)) = session.recordable_parameter(&command) else {
@@ -971,14 +996,37 @@ impl DeviceParameterEdit {
                 );
             }
             if let Some(beat) = recording_beat {
-                writes.push((
-                    command,
-                    vec![AutomationBreakpoint {
-                        beat,
-                        value,
-                        curve: 0.0,
-                    }],
-                ));
+                let point = |beat, value| AutomationBreakpoint {
+                    beat,
+                    value,
+                    curve: 0.,
+                };
+                let samples = if self.restart.is_some()
+                    && matches!(
+                        target,
+                        AutomationTarget::Device {
+                            param: pendulum::RESET,
+                            ..
+                        }
+                    ) {
+                    let end = reset_end.ok_or("The Pendulum reset requires an Auto Rec clock.")?;
+                    vec![point(beat, 1.), point(end, 0.)]
+                } else {
+                    vec![point(beat, value)]
+                };
+                writes.push((command, samples));
+            }
+        }
+        if let Some(sender) = sender {
+            if recording_beat.is_some() {
+                // Validate the complete take before sending an irreversible audio action.
+                session
+                    .command_snapshot()
+                    .prepare_recorded_parameters(&writes)
+                    .map_err(session_error)?;
+            }
+            if !sender.enqueue(ndms_instruments::PENDULUM_RESET_PHASE, 0, 1.) {
+                return Err("Pendulum reset queue is busy.".into());
             }
         }
         if recording_beat.is_some() {
@@ -1019,38 +1067,46 @@ pub(crate) fn edit_parameters(
         .transpose()?
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
+    let mut restart = None;
     let commands = if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else {
-        if target.instrument_profile() == Some(Profile::Keys) && !args["values"].is_null() {
-            keys::changes(&parameters, &args["values"], &args["raw"])?
-        } else {
-            parameter_changes(
-                target.has_eq3_profile(),
-                &parameters,
-                &args["values"],
-                &args["raw"],
-            )?
+        let mut changes =
+            if target.instrument_profile() == Some(Profile::Keys) && !args["values"].is_null() {
+                keys::changes(&parameters, &args["values"], &args["raw"])?
+            } else {
+                parameter_changes(
+                    target.has_eq3_profile(),
+                    &parameters,
+                    &args["values"],
+                    &args["raw"],
+                )?
+            };
+        if target.instrument_profile() == Some(Profile::Pendulum)
+            && pendulum::take_restart(&mut changes)
+        {
+            restart = Some(target.address.track);
         }
-        .into_iter()
-        .map(|(index, value)| match target.address.rack {
-            Some(address) => Command::SetRackDeviceParameter {
-                rack: target.id,
-                chain: address.chain,
-                kind: address.kind,
-                slot,
-                index,
-                value,
-            },
-            None => Command::SetDeviceParameter {
-                device: target.id,
-                index,
-                value,
-            },
-        })
-        .collect::<Vec<_>>()
+        changes
+            .into_iter()
+            .map(|(index, value)| match target.address.rack {
+                Some(address) => Command::SetRackDeviceParameter {
+                    rack: target.id,
+                    chain: address.chain,
+                    kind: address.kind,
+                    slot,
+                    index,
+                    value,
+                },
+                None => Command::SetDeviceParameter {
+                    device: target.id,
+                    index,
+                    value,
+                },
+            })
+            .collect::<Vec<_>>()
     };
     let track = session
         .track_index(target.address.track)
@@ -1066,7 +1122,14 @@ pub(crate) fn edit_parameters(
             transport.playing,
         );
         if !commands.is_empty() {
-            apply(session, DeviceParameterEdit { commands, preview })?;
+            apply(
+                session,
+                DeviceParameterEdit {
+                    commands,
+                    preview,
+                    restart,
+                },
+            )?;
         }
         return Ok(state);
     }
@@ -1084,7 +1147,14 @@ pub(crate) fn edit_parameters(
         && (staged.instrument_profile() != Some(Profile::Keys) || args["values"].is_null());
     let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
     if !commands.is_empty() {
-        apply(session, DeviceParameterEdit { commands, preview })?;
+        apply(
+            session,
+            DeviceParameterEdit {
+                commands,
+                preview,
+                restart,
+            },
+        )?;
     }
     Ok(state)
 }

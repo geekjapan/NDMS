@@ -2327,10 +2327,25 @@ impl Desktop {
                                 );
                             }
                             let stamp = session.stamp();
-                            return edit.commit(
+                            return edit.commit_with_playback(
                                 session,
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
+                                |session, track| {
+                                    let sender = playback.device_meters(session).and_then(|m| {
+                                        m.instrument_actions(session, track).cloned()
+                                    });
+                                    let end = writing.then(|| {
+                                        let rate = playback
+                                            .active_render_sample_rate()
+                                            .unwrap_or(song::EXPORT_RATE);
+                                        tempo.beat_at_sample(
+                                            tempo.sample_at(playback.beat, rate) + 1.,
+                                            rate,
+                                        )
+                                    });
+                                    (sender, end)
+                                },
                             );
                         }
                     };

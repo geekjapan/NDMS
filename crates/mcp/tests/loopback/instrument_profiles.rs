@@ -144,3 +144,38 @@ fn f2204_pendulum_without_scope_matches_the_empty_managed_snapshot() {
         );
     });
 }
+
+#[test]
+fn f2204_pendulum_reset_is_momentary_and_does_not_displace_undo_or_redo() {
+    with_instrument(8, |client, device| {
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let before = read();
+        let edit = client.tool(
+            "set_device_params",
+            json!({"device":device,"raw":[{"id":"hold","value":1},{"id":"reset","value":1}]}),
+            Some(recent(&before)),
+        );
+        let edited = result(&edit);
+        assert_eq!(edited["parameters"][25]["value"], 0.);
+        assert_eq!(edited["parameters"][21]["value"], 1.);
+        result(&client.tool("undo", json!({}), None));
+        for _ in 0..2 {
+            let now = read();
+            let reset = client.tool(
+                "set_device_params",
+                json!({"device":device,"raw":[{"index":25,"value":1}]}),
+                Some(recent(&now)),
+            );
+            assert_eq!(result(&reset), result(&before));
+            assert_eq!(recent(&reset), recent(&now));
+        }
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(result(&read()), edited);
+    });
+}

@@ -76,6 +76,19 @@ const READOUTS: &[(&str, &str)] = &[
     ("barNotes", "object[]"),
 ];
 
+pub(super) const RESET: usize = 25;
+
+/// Reset is consumed once by the renderer. Never latch the trigger into a saved patch.
+pub(super) fn take_restart(changes: &mut Vec<(usize, f64)>) -> bool {
+    let Some(&(_, reset)) = changes.iter().rfind(|(index, _)| *index == RESET) else {
+        return false;
+    };
+    changes.retain(|(index, _)| *index != RESET);
+    let trigger = reset as f32 >= 0.5;
+    changes.push((RESET, if trigger { 0. } else { reset }));
+    trigger
+}
+
 pub(super) fn profile() -> Value {
     Profile::Pendulum.info(READ_GUIDE, None, json!([]), READOUTS, json!([]))
 }
@@ -242,79 +255,5 @@ pub(super) fn readouts(parameters: &[Value], live: Option<Live<'_>>) -> Value {
     })
 }
 
-#[test]
-fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument() {
-    use ndms_engine::{LiveMidiKind, MidiWireEvent};
-    use ndms_instruments::{Instrument, PENDULUM_SCOPE_VALUES};
-    use ndms_transport::MeterMarker;
-    let params = super::instrument_raw(8, &[]).unwrap();
-    let mut synth = Instrument::prepare(
-        &ndms_project::ProjectDocument::new(),
-        &json!({"type":1,"instrument":{"kind":8}}),
-        48000,
-    )
-    .unwrap();
-    let scope = synth.observe_synth_scope().unwrap();
-    let meter = MeterMap::new(&[MeterMarker::new(0, 3, 4)]).unwrap();
-    let read = |synth: &Instrument| {
-        let mut data = [0.; PENDULUM_SCOPE_VALUES];
-        let n = scope.read(&mut data);
-        let snapshot = PendulumSnapshot::read(&data[..n]).unwrap();
-        readouts(
-            &params,
-            Some(Live {
-                snapshot: &snapshot,
-                meter: &meter,
-                voices: synth.active_voices().unwrap(),
-                playing: true,
-            }),
-        )
-    };
-    synth.set_transport(2.5, 12000., true);
-    synth.set_automated_parameter(1, 0.25);
-    synth.set_automated_parameter(6, 0.);
-    let mut frames = [[0.; 2]; 4800];
-    synth.process(
-        &mut frames,
-        &[MidiWireEvent {
-            track: 0,
-            role: 0,
-            frame_offset: 0,
-            channel: 0,
-            kind: LiveMidiKind::NoteOn {
-                note_id: 1,
-                pitch: 61,
-                velocity: 0.8,
-            },
-        }],
-    );
-    let live = read(&synth);
-    assert_eq!(live["live"], true);
-    assert_eq!(live["transportRolling"], true);
-    assert_eq!(live["lastNote"], "C#4");
-    assert_eq!(live["heldChord"], json!(["C#4"]));
-    assert_eq!(live["activeVoices"], 4);
-    assert_eq!(live["swingSeconds"], 0.5);
-    assert_eq!(live["stepsPerBar"], 12);
-    assert_eq!(live["barPosition"], 0.967);
-    assert_eq!(
-        live["balls"][0],
-        json!({"index":0,"phase":0.8,"position":0.345,
-        "note":"C#4","direction":"up","ratePercent":-50.,"secondsToWall":0.15,"justFired":true})
-    );
-    assert_eq!(
-        live["barNotes"],
-        json!([{"step":10,"note":"C#4","bar":"this"}])
-    );
-    synth.set_transport(3., 12000., true);
-    synth.set_automated_parameter(1, 0.5);
-    synth.process(&mut frames, &[]);
-    let still = read(&synth);
-    assert_eq!(still["balls"][0]["direction"], "still");
-    assert_eq!(still["balls"][0]["secondsToWall"], -1.);
-    assert_eq!(still["balls"][0]["justFired"], false);
-    assert_eq!(
-        still["barNotes"],
-        json!([{"step":10,"note":"C#4","bar":"last"}])
-    );
-}
+#[cfg(test)]
+mod tests;
