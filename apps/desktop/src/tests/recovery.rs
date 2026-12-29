@@ -7,6 +7,52 @@ use std::process::Stdio;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let ctx = desktop_context();
+    let mut app = Desktop::empty(None, vec![]);
+    let project = ProjectDocument::new().with_manifest(serde_json::json!({
+        "formatVersion":39,
+        "tracks":[{"type":0, "devices":[{"builtinKind":-1}, {"builtinKind":4}]}]
+    }))?;
+    app.replace(project, &ctx);
+    let destination = root.path().join("Copy.nota");
+    assert!(app.save_to(&ctx, &destination, false));
+    for in_place in [false, true] {
+        if in_place {
+            app.dispatch(
+                Action::Commands(vec![Command::SetTempo { bpm: 130. }]),
+                &ctx,
+            );
+            app.dispatch(Action::Save, &ctx);
+        }
+        assert!(!app.dirty());
+        let notice = app.notice.as_ref().unwrap();
+        assert!(!notice.error);
+        assert!(notice.message.contains("Saved"));
+        assert!(
+            notice.message.contains("missing plug-in ID"),
+            "{}",
+            notice.message
+        );
+        assert!(notice.message.contains("tracks[0].devices[0]"));
+        assert_eq!(notice.message.contains("Previous copy"), in_place);
+        let saved = ProjectDocument::open(&destination)?;
+        assert_eq!(
+            saved.manifest()["tracks"][0]["devices"][0]["builtinKind"],
+            -1
+        );
+        assert_eq!(
+            saved.manifest()["tracks"][0]["devices"][1]["builtinKind"],
+            4
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn save_updates_only_the_chosen_copy_and_refuses_an_external_edit()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;

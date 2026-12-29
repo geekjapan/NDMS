@@ -1529,13 +1529,23 @@ impl Desktop {
                     self.assistant
                         .project_saved(before, workspace.session.document());
                 }
-                self.reset_connections();
                 let title = files::title(&path);
+                let mut message = format!("Saved {title}");
+                for warning in workspace.session.document().warnings() {
+                    if warning
+                        .split_once(": ")
+                        .is_some_and(|(_, detail)| detail.starts_with("missing plug-in ID."))
+                    {
+                        message.push_str(" · ");
+                        message.push_str(warning);
+                    }
+                }
+                if let Some(backup) = previous {
+                    message.push_str(&format!(" · Previous copy in {}", backup.display()));
+                }
+                self.reset_connections();
                 self.remember(path);
-                self.status(match previous {
-                    Some(backup) => format!("Saved {title}. Previous copy in {}", backup.display()),
-                    None => format!("Saved {title}"),
-                });
+                self.status(message);
                 self.update_save_location(new_location);
                 if let Err(error) = layout {
                     self.error(
