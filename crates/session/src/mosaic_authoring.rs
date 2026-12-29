@@ -698,6 +698,7 @@ pub(crate) fn rack_reset_slots(
     Ok(authoring_program(Some(old))
         .ok()
         .and_then(bundle_slot_tokens)
+        .map(|files| files.slots)
         .into_iter()
         .flatten()
         .map(|(_, slot)| slot)
@@ -726,7 +727,7 @@ pub(crate) fn prune_reset_slots(
     else {
         return Ok(());
     };
-    for (_, slot) in tokens.iter().flatten() {
+    for (_, slot) in tokens.iter().flat_map(|files| &files.slots) {
         if *slot >= table.len() {
             return Ok(());
         }
@@ -747,9 +748,20 @@ pub(crate) fn prune_reset_slots(
     if kept.len() == table.len() {
         return Ok(());
     }
+    // A sibling may name a staged file directly, including via a percent-encoded
+    // path in its binary program. A manifest-only reference check cannot see it.
+    let mut unused = Vec::new();
+    if tokens.iter().all(|files| !files.has_direct_files) {
+        for slot in removed {
+            if let Some(path) = table.get(slot).and_then(|row| row["sample"].as_str()) {
+                unused.push(path.to_owned());
+            }
+        }
+    }
+    candidate.sample_prune_candidates.extend(unused);
     for (state, tokens) in programs.into_iter().zip(tokens) {
         let mut rewritten = None;
-        for (range, slot) in tokens.into_iter().rev() {
+        for (range, slot) in tokens.slots.into_iter().rev() {
             if remap[slot] != slot {
                 let program = rewritten.get_or_insert_with(|| {
                     authoring_program(Some(state))
@@ -793,9 +805,15 @@ fn rack_programs<'a>(rack: &'a mut RackState, programs: &mut Vec<&'a mut Vec<u8>
     }
 }
 
-fn bundle_slot_tokens(text: &str) -> Option<Vec<(Range<usize>, usize)>> {
+#[derive(Default)]
+struct ProgramFiles {
+    slots: Vec<(Range<usize>, usize)>,
+    has_direct_files: bool,
+}
+
+fn bundle_slot_tokens(text: &str) -> Option<ProgramFiles> {
     ndms_instruments::mosaic_program_summary(text).ok()?;
-    let mut tokens = Vec::new();
+    let mut tokens = ProgramFiles::default();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
@@ -807,7 +825,9 @@ fn bundle_slot_tokens(text: &str) -> Option<Vec<(Range<usize>, usize)>> {
         let source = fields.next()?;
         if let Some(slot) = ndms_instruments::mosaic_bundle_sample_index(source).ok()? {
             let at = start + line.find(source)?;
-            tokens.push((at..at + source.len(), slot));
+            tokens.slots.push((at..at + source.len(), slot));
+        } else {
+            tokens.has_direct_files = true;
         }
     }
     Some(tokens)

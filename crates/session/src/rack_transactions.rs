@@ -555,15 +555,7 @@ pub(crate) fn apply(
     };
     if changed {
         if let Some(slots) = reset_slots {
-            // A replacement can drop a prepared sample. The batch checks all
-            // remaining references after the shared slot table is remapped.
-            let samples = &device::get(batch, position)["mosaicSamples"];
-            let old_samples: Vec<_> = slots
-                .iter()
-                .filter_map(|&slot| samples[slot]["sample"].as_str().map(str::to_owned))
-                .collect();
             crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;
-            batch.sample_prune_candidates.extend(old_samples);
             batch.state_prune_candidates.extend(
                 device::get(batch, position)["state"]
                     .as_str()
