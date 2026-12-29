@@ -337,7 +337,7 @@ impl State {
             }
             let mut bindings = learner
                 .preferences
-                .gamepad_bindings(control, session)
+                .gamepad_bindings(control, routing.selected, session)
                 .peekable();
             if let Some(binding) = bindings.peek() {
                 activity
@@ -409,7 +409,11 @@ impl State {
                     &mut edits,
                 );
             }
-            for binding in learner.preferences.gamepad_bindings(axis.control, session) {
+            for binding in
+                learner
+                    .preferences
+                    .gamepad_bindings(axis.control, routing.selected, session)
+            {
                 if receiving && !captured {
                     binding.apply(
                         session,

@@ -1974,17 +1974,12 @@ impl Controller {
                                     }
                                 });
                             let song_matched = song_input && self.song.claims(signal.control);
-                            if song_matched && mapping && learned_source != Some(signal.control) {
-                                self.song.dispatch(signal, was_pressed, session, &mut edits);
-                            }
                             if matched || rack_matched || explicit || song_matched {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched
-                                || rack_matched
-                                || song_matched
-                                || learned_source == Some(signal.control))
-                                && !explicit
+                            let explicit = explicit || song_matched;
+                            if learned_source == Some(signal.control)
+                                || (matched || rack_matched) && !explicit
                             {
                                 continue;
                             }
@@ -2128,6 +2123,7 @@ impl Controller {
                                     was_pressed,
                                     auto_mixer,
                                     surface,
+                                    song_input.then_some(&self.song.routes),
                                     &mut edits,
                                 );
                                 if minilab_display && let Some(target) = target {
@@ -2214,13 +2210,19 @@ impl Controller {
                 };
                 let claimed = |control| {
                     self.preferences.binding(source, control, session).is_some()
+                        || song_input && self.song.claims(control)
                         || reserved(control)
                 };
                 let mut values = BTreeMap::new();
                 if enabled {
-                    values = self
-                        .preferences
-                        .feedback(source, session, selected, auto_mixer, surface);
+                    values = self.preferences.feedback(
+                        source,
+                        session,
+                        selected,
+                        auto_mixer,
+                        surface,
+                        song_input.then_some(&self.song.routes),
+                    );
                     values.retain(|&control, _| !reserved(control));
                     self.profile.value_feedback(
                         session,
@@ -2823,6 +2825,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetVolume { track, value: 1.5 }]);
@@ -2845,18 +2848,19 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         let commands = edits.commands();
         assert_eq!(commands, [Command::SetPan { track, value: 1.0 }]);
         session.apply(session.stamp(), &commands).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None),
+            preferences.feedback(&port, &session, Some(track), true, None, None),
             BTreeMap::from([(control.control, 127)]),
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None)[&control.control],
+            preferences.feedback(&port, &session, Some(track), true, None, None)[&control.control],
             64
         );
     }
@@ -2895,6 +2899,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2905,6 +2910,7 @@ mod tests {
             true,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2914,6 +2920,7 @@ mod tests {
             None,
             true,
             preferences.auto_mixer,
+            None,
             None,
             &mut edits,
         );
@@ -3231,6 +3238,7 @@ mod tests {
                 None,
                 false,
                 controller.preferences.auto_mixer,
+                None,
                 None,
                 &mut edits,
             );

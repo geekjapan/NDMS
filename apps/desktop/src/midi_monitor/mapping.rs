@@ -65,6 +65,19 @@ impl Control {
                 }
     }
 
+    pub fn from_launch(source: LaunchSource) -> Option<Self> {
+        let (kind, channel, number) = match source {
+            LaunchSource::Cc { channel, number } => (Kind::Cc, channel, number),
+            LaunchSource::Note { channel, number } => (Kind::Note, channel, number),
+            LaunchSource::Gamepad(_) => return None,
+        };
+        Some(Self {
+            kind,
+            channel,
+            number,
+        })
+    }
+
     pub fn launch_source(self) -> Option<LaunchSource> {
         let Self {
             kind,
@@ -928,9 +941,10 @@ impl Preferences {
     pub fn gamepad_bindings(
         &self,
         control: PadControl,
+        selected: Option<TrackId>,
         session: &ProjectSession,
     ) -> impl Iterator<Item = &Binding> {
-        self.matching(Source::Gamepad(control), session)
+        self.active_bindings(Source::Gamepad(control), session, selected)
     }
 
     fn matching(
@@ -940,6 +954,21 @@ impl Preferences {
     ) -> impl Iterator<Item = &Binding> {
         self.bindings.iter().filter(move |binding| {
             binding.source() == Some(source) && binding.in_project(Some(session))
+        })
+    }
+
+    fn active_bindings(
+        &self,
+        source: Source<'_>,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+    ) -> impl Iterator<Item = &Binding> {
+        self.matching(source, session).filter(move |binding| {
+            !matches!(binding.scope, Scope::Selected)
+                || !self.matching(source, session).any(|other| {
+                    matches!(other.scope, Scope::Fixed { id: Some(id), .. } if Some(id) == selected)
+                        && binding.parameter == other.parameter
+                })
         })
     }
 
@@ -958,6 +987,7 @@ impl Preferences {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn routes<'a>(
         &'a self,
         port: &Port,
@@ -966,14 +996,17 @@ impl Preferences {
         selected: Option<TrackId>,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'a>>,
+        song: Option<&SongRoutes>,
     ) -> impl Iterator<Item = (Destination<'a>, MappingRange)> {
         let mut bindings = self
-            .matching(Source::Midi(port, control), session)
+            .active_bindings(Source::Midi(port, control), session, selected)
             .peekable();
+        let learned = song.and_then(|routes| routes.get(&control));
         let automatic = selected
             .zip(control.auto_parameter())
             .filter(|&(track, parameter)| {
                 auto_mixer
+                    && learned.is_none()
                     && bindings.peek().is_none()
                     && !self.has_target(port, session, selected, track, parameter)
             })
@@ -983,13 +1016,22 @@ impl Preferences {
                     MappingRange::default(),
                 )
             });
-        bindings
-            .filter_map(move |binding| {
-                Some((
-                    binding.destination(session, selected, hosted)?,
-                    binding.range,
-                ))
-            })
+        let local = bindings.filter_map(move |binding| {
+            let target = binding.destination(session, selected, hosted)?;
+            if learned
+                .into_iter()
+                .flatten()
+                .any(|(t, _)| target.matches(t))
+            {
+                return None;
+            }
+            Some((target, binding.range))
+        });
+        learned
+            .into_iter()
+            .flatten()
+            .filter_map(|(target, range)| Some((target.song_destination()?, *range)))
+            .chain(local)
             .chain(automatic)
     }
 
@@ -1000,6 +1042,7 @@ impl Preferences {
         selected: Option<TrackId>,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'_>>,
+        song: Option<&SongRoutes>,
     ) -> BTreeMap<Control, u16> {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
@@ -1014,12 +1057,16 @@ impl Preferences {
         });
         mapped
             .chain(auto)
+            .chain(song.into_iter().flat_map(|r| r.keys().copied()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .filter_map(|control| {
                 let (target, range) = self
-                    .routes(port, control, session, selected, auto_mixer, hosted)
+                    .routes(port, control, session, selected, auto_mixer, hosted, song)
                     .next()?;
                 let normalized = match target {
                     Destination::Track(track, parameter) => current(session, track, parameter)?,
+                    Destination::Master => super::surface::master(session),
                     Destination::CueLevel => cue_level(session),
                     Destination::Hosted(_, parameter) => hosted?.normalized(parameter)?,
                     Destination::Device(target) => target.parameter(session)?.normalized(),
@@ -1044,44 +1091,48 @@ impl Preferences {
         was_pressed: bool,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'_>>,
+        song: Option<&SongRoutes>,
         edits: &mut Edits,
     ) -> Option<minilab::Movement> {
-        self.routes(port, signal.control, session, selected, auto_mixer, hosted)
-            .filter_map(|(target, range)| {
-                let applied = apply(
-                    target,
-                    range,
-                    session,
-                    ValueChange {
-                        normalized: signal.value,
-                        source: signal.control.launch_source(),
-                        edges: Some((was_pressed, signal.pressed())),
-                        write_continuous: signal.learnable(),
-                    },
-                    edits,
-                );
-                if !applied || !signal.learnable() {
-                    return None;
+        let change = ValueChange {
+            normalized: signal.value,
+            source: signal.control.launch_source(),
+            edges: Some((was_pressed, signal.pressed())),
+            write_continuous: signal.learnable(),
+        };
+        let mut display = None;
+        for (target, range) in self.routes(
+            port,
+            signal.control,
+            session,
+            selected,
+            auto_mixer,
+            hosted,
+            song,
+        ) {
+            if !apply(target, range, session, change, edits) || !signal.learnable() {
+                continue;
+            }
+            display = Some(match target {
+                Destination::Master => minilab::Movement::Mixer(profiles::Target::Master),
+                Destination::Track(track, parameter) => {
+                    minilab::Movement::Mixer(profiles::Target::Track(track, parameter))
                 }
-                match target {
-                    Destination::Track(track, parameter) => Some(minilab::Movement::Mixer(
-                        profiles::Target::Track(track, parameter),
-                    )),
-                    Destination::CueLevel => Some(minilab::Movement::CueLevel),
-                    Destination::Device(target) => Some(minilab::Movement::Device(target)),
-                    Destination::Hosted(address, parameter) => Some(minilab::Movement::Hosted {
-                        address,
-                        name: parameter.name.clone(),
-                        before: hosted.and_then(|surface| surface.normalized(parameter)),
-                        requested: edits
-                            .hosted
-                            .get(&(address.device.id, address.parameter))
-                            .map(|edit| edit.normalized),
-                    }),
-                    Destination::Tool(_) => None,
-                }
-            })
-            .last()
+                Destination::CueLevel => minilab::Movement::CueLevel,
+                Destination::Device(target) => minilab::Movement::Device(target),
+                Destination::Hosted(address, parameter) => minilab::Movement::Hosted {
+                    address,
+                    name: parameter.name.clone(),
+                    before: hosted.and_then(|surface| surface.normalized(parameter)),
+                    requested: edits
+                        .hosted
+                        .get(&(address.device.id, address.parameter))
+                        .map(|edit| edit.normalized),
+                },
+                Destination::Tool(_) => continue,
+            });
+        }
+        display
     }
 }
 
@@ -1132,27 +1183,43 @@ impl Binding {
     }
 }
 
-pub(super) fn apply_song(
+pub(super) type SongRoutes = BTreeMap<Control, Vec<(LearnTarget, MappingRange)>>;
+
+impl LearnTarget {
+    fn song_destination(&self) -> Option<Destination<'static>> {
+        Some(match *self {
+            Self::Fixed(t, p) => Destination::Track(t, p),
+            Self::Device(d) => Destination::Device(d),
+            Self::CueLevel => Destination::CueLevel,
+            Self::Master => Destination::Master,
+            _ => return None,
+        })
+    }
+}
+
+impl Destination<'_> {
+    fn matches(self, target: &LearnTarget) -> bool {
+        match self {
+            Self::Track(t, p) => target == &LearnTarget::Fixed(t, p),
+            Self::Device(d) => target == &LearnTarget::Device(d),
+            Self::CueLevel => target == &LearnTarget::CueLevel,
+            Self::Master => target == &LearnTarget::Master,
+            Self::Tool(_) | Self::Hosted(..) => false,
+        }
+    }
+}
+
+pub(super) fn apply_pin(
     target: LearnTarget,
-    range: MappingRange,
     signal: Signal,
     was_pressed: bool,
     session: &ProjectSession,
     edits: &mut Edits,
 ) {
-    let (target, range) = match target {
-        LearnTarget::Fixed(t, p) if p.is_button() => (
-            Destination::Track(t, p),
-            MappingRange {
-                invert: range.invert,
-                ..Default::default()
-            },
-        ),
-        LearnTarget::Fixed(t, p) => (Destination::Track(t, p), range),
-        LearnTarget::Device(d) => (Destination::Device(d), range),
-        LearnTarget::CueLevel => (Destination::CueLevel, range),
-        _ => return,
+    let Some(target) = target.song_destination() else {
+        return;
     };
+    let range = MappingRange::default();
     apply(
         target,
         range,
@@ -1176,6 +1243,11 @@ fn apply(
 ) -> bool {
     let value = range.apply(change.normalized);
     match target {
+        Destination::Master => {
+            if change.write_continuous {
+                edits.master = Some((super::surface::master(session), value));
+            }
+        }
         Destination::Hosted(address, _) => {
             if change.write_continuous {
                 edits.hosted.insert(
@@ -1261,6 +1333,7 @@ fn apply(
 
 #[derive(Clone, Copy)]
 enum Destination<'a> {
+    Master,
     Track(TrackId, Parameter),
     CueLevel,
     Device(device::Target),

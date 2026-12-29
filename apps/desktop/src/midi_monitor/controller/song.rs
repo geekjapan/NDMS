@@ -92,6 +92,7 @@ pub(super) struct Song {
     changes: Vec<(Target, Change)>,
     pub(super) learn: bool,
     learned: Vec<SongMidiMapping>,
+    pub(super) routes: mapping::SongRoutes,
     picker: Option<Target>,
     allow_transport: bool,
 }
@@ -102,6 +103,35 @@ impl Song {
             .into_iter()
             .flat_map(ProjectSession::song_midi_mappings)
             .collect();
+        self.routes.clear();
+        if let Some(session) = session {
+            for row in &self.learned {
+                let m = row.mapping;
+                let Some(control) = Control::from_launch(m.source) else {
+                    continue;
+                };
+                let routes = self.routes.entry(control).or_default();
+                let Some(target) = resolve(row, session) else {
+                    continue;
+                };
+                if routes.iter().any(|(t, _)| *t == target) {
+                    continue;
+                }
+                let mut range = MappingRange {
+                    min: m.min,
+                    max: m.max,
+                    invert: m.invert,
+                };
+                if matches!(
+                    target,
+                    LearnTarget::Fixed(_, Parameter::Mute | Parameter::Solo | Parameter::Cue)
+                ) {
+                    range.min = 0.;
+                    range.max = 1.;
+                }
+                routes.push((target, range));
+            }
+        }
         let changes = session
             .map(ProjectSession::controller_overrides)
             .unwrap_or_default();
@@ -170,92 +200,43 @@ impl Song {
         if let Some(&(_, action, _)) = TRANSPORT.iter().find(|row| row.0 == target) {
             return (self.allow_transport && signal.pressed() && !was_pressed).then_some(action);
         }
-        if enabled {
-            apply(
-                SongMidiTarget::Mixer(target),
-                None,
-                MappingRange::default(),
-                signal,
-                was_pressed,
-                session,
-                edits,
-            );
+        if enabled && let Some(target) = mixer_target(target) {
+            mapping::apply_pin(target, signal, was_pressed, session, edits);
         }
         None
     }
 
     pub(super) fn claims(&self, control: Control) -> bool {
-        control
-            .launch_source()
-            .is_some_and(|source| self.learned.iter().any(|m| m.mapping.source == source))
-    }
-
-    pub(super) fn dispatch(
-        &self,
-        signal: Signal,
-        was_pressed: bool,
-        session: &ProjectSession,
-        edits: &mut Edits,
-    ) {
-        for row in &self.learned {
-            let m = row.mapping;
-            if Some(m.source) == signal.control.launch_source() {
-                let range = MappingRange {
-                    min: m.min,
-                    max: m.max,
-                    invert: m.invert,
-                };
-                apply(
-                    row.target,
-                    row.parameter_id.as_deref(),
-                    range,
-                    signal,
-                    was_pressed,
-                    session,
-                    edits,
-                );
-            }
-        }
+        self.routes.contains_key(&control)
     }
 }
 
-fn apply(
-    target: SongMidiTarget,
-    parameter_id: Option<&str>,
-    range: MappingRange,
-    signal: Signal,
-    was_pressed: bool,
-    session: &ProjectSession,
-    edits: &mut Edits,
-) {
-    let target = match target {
-        SongMidiTarget::Mixer(Target::Master) => {
-            if signal.learnable() {
-                edits.master = Some((surface::master(session), range.apply(signal.value)));
-            }
-            return;
+fn mixer_target(target: Target) -> Option<LearnTarget> {
+    Some(match target {
+        Target::Master => LearnTarget::Master,
+        Target::CueLevel => LearnTarget::CueLevel,
+        t => {
+            let (track, param) = mixer(t)?;
+            LearnTarget::Fixed(track, param)
         }
-        SongMidiTarget::Mixer(Target::CueLevel) => LearnTarget::CueLevel,
-        SongMidiTarget::Mixer(target) => {
-            let Some((t, p)) = mixer(target) else {
-                return;
-            };
-            LearnTarget::Fixed(t, p)
-        }
+    })
+}
+
+fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarget> {
+    match row.target {
+        SongMidiTarget::Mixer(t) => mixer_target(t),
         SongMidiTarget::Device {
             device,
             parameter,
             custom,
-        } => {
-            let Some(target) =
-                device::Target::from_song(session, device, parameter, custom, parameter_id)
-            else {
-                return;
-            };
-            LearnTarget::Device(target)
-        }
-    };
-    mapping::apply_song(target, range, signal, was_pressed, session, edits);
+        } => Some(LearnTarget::Device(device::Target::from_song(
+            session,
+            device,
+            parameter,
+            custom,
+            row.parameter_id.as_deref(),
+        )?)),
+    }
 }
 
 pub(super) fn bind(
