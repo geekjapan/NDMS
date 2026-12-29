@@ -463,7 +463,10 @@ impl RecordingState {
                 .joined_slots
                 .iter()
                 .all(|slot| slot.active.plan.track != track)
-            && self.live_slot_takes().any(|take| !take.pending)
+            // A slot that waits for its launch takes others along. Nota ea4778c2 refuses them
+            // only during the count-in (recording/EngineRecordingMidi.cpp 205-208).
+            && (self.active_slot.iter()).all(|active| active.count_in_clock.is_none())
+            && self.live_slot_takes().next().is_some()
     }
 
     pub(super) fn cancel_slot_materialization(&mut self, track: TrackId) {
@@ -529,7 +532,7 @@ impl Desktop {
         let audio_already_authorized = self
             .recording
             .live_slot_takes()
-            .any(|take| !take.pending && take.plan.kind == ndms_session::SessionTakeKind::Audio);
+            .any(|take| take.plan.kind == ndms_session::SessionTakeKind::Audio);
         if plan.kind == ndms_session::SessionTakeKind::Audio && !audio_already_authorized {
             self.recording.sync_asio_input(self.playback.asio_input());
             self.recording.joining_slot = Some(Authorization {
@@ -1334,8 +1337,12 @@ impl Desktop {
                         until: Instant::now() + Duration::from_secs(5),
                     });
                 }
+                let recorded = "Recorded Session slot. Undo removes the take.";
                 self.recording.message =
-                    Some("Recorded Session slot. Undo removes the take.".into());
+                    Some(match super::lost_input::describe(&origin, &recording) {
+                        Some(lost) => format!("{recorded} {lost}"),
+                        None => recorded.into(),
+                    });
                 self.revision_changed_for_graph(ctx, crate::playback::GraphChange::Edit);
             }
             Err(error) => {
@@ -2437,6 +2444,84 @@ mod tests {
         assert!(!session.can_undo());
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &recorded);
+    }
+
+    fn two_midi_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 2]) {
+        let lane = json!({"type":1, "armed":true, "instrument":{"kind":0}});
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":1, "transport":{"bpm":120},
+                "session":{"launchQuant":4}, "tracks":[lane, lane]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, ctx, false));
+        app.recording.recovery_root = Some(root.to_owned());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = [0, 1].map(|index| session.track_id(index).unwrap());
+        (app, tracks)
+    }
+
+    #[test]
+    fn f0885_a_second_midi_slot_joins_while_the_first_waits_for_its_launch() {
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, tracks) = two_midi_slots(&ctx, root.path());
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.play_recording_test_clock();
+        clock.step(&mut app);
+        let (first, _) = app.plan_slot(tracks[0], 0).unwrap();
+        app.start_slot_plan(stamp, first, None, None, Capture::synthetic_slot)
+            .unwrap();
+        clock.step(&mut app);
+        app.recording_tick(&ctx);
+        let indicators = |app: &Desktop| app.recording.slot_indicators().collect::<Vec<_>>();
+        assert_eq!(indicators(&app), [(tracks[0], 0, true)]);
+        assert!(!app.recording.can_join_slot(tracks[0]));
+        assert!(app.recording.can_join_slot(tracks[1]));
+        let second = app.plan_slot_join(tracks[1], 0).unwrap();
+        assert!(second.capture_frame > first.capture_frame);
+        assert_eq!(second.start_frame, first.start_frame);
+        app.start_slot_join(second, Capture::synthetic_slot)
+            .unwrap();
+        assert_eq!(
+            indicators(&app),
+            [(tracks[0], 0, true), (tracks[1], 0, true)]
+        );
+        clock.run_until(&mut app, "both launches", |app| {
+            app.recording_tick(&ctx);
+            indicators(app) == [(tracks[0], 0, false), (tracks[1], 0, false)]
+        });
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        clock.run_until(&mut app, "both landings", |app| {
+            app.recording_tick(&ctx);
+            !app.recording.capturing()
+        });
+        let rows = app.workspace.as_ref().unwrap().session.document();
+        for index in 0..2 {
+            let note = &rows.manifest()["tracks"][index]["sessionSlots"][0]["notes"][0];
+            assert_eq!(note["pitch"], 73);
+            assert!((note["start"].as_f64().unwrap() - 0.005).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn f0885_no_slot_joins_during_the_count_in() {
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, tracks) = two_midi_slots(&ctx, root.path());
+        app.recording.settings.count_in_bars = 1;
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let mut clock = SteppedClock::connect(&mut app);
+        let (first, count_in) = app.plan_slot(tracks[0], 0).unwrap();
+        assert!(count_in.is_some());
+        app.start_slot_plan(stamp, first, count_in, None, Capture::synthetic_slot)
+            .unwrap();
+        clock.step(&mut app);
+        app.recording_tick(&ctx);
+        assert_eq!(app.recording.slot_indicator(), Some((tracks[0], 0, true)));
+        assert!(!app.recording.can_join_slot(tracks[1]));
     }
 
     #[test]
