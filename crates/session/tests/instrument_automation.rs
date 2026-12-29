@@ -51,7 +51,7 @@ fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gest
     let mut program = ndms_instruments::SamplerProgram::default();
     program.set_cuts(vec![1024, 3072]);
     let state = ndms_instruments::sampler_program_state(&sampler, None, &program).unwrap();
-    let state = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.125).unwrap();
+    let state = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.5).unwrap();
     std::fs::write(root.join("plugin-states/sampler.bin"), &state).unwrap();
     let manifest = json!({"formatVersion":39, "tracks":[{
         "type":1, "instrument":{"kind":1,"state":"plugin-states/sampler.bin","sampler":sampler},
@@ -69,9 +69,9 @@ fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gest
     let command = Command::SetDeviceParameter {
         device,
         index: 4,
-        value: 0.5,
+        value: 0.125,
     };
-    let writes = [(command, vec![point(0.0625, 0.25), point(0.125, 0.5)])];
+    let writes = [(command, vec![point(0.0625, 0.25), point(0.125, 0.125)])];
     let (preview, _) = s
         .command_snapshot()
         .prepare_recorded_parameters(&writes)
@@ -82,9 +82,9 @@ fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gest
     let lane = &lanes(&s)[0];
     assert_eq!(lane["pluginParamId"], "start");
     assert_eq!(lane["points"][0]["beat"], 0.0625);
-    assert_eq!(lane["points"][0]["value"], 0.125);
+    assert_eq!(lane["points"][0]["value"], 0.5);
     assert_eq!(lane["points"][1]["value"], 0.25);
-    assert_eq!(lane["points"][2]["value"], 0.5);
+    assert_eq!(lane["points"][2]["value"], 0.125);
     let pcm = render(&recorded);
     assert_eq!(pcm, render(preview.document()));
     assert!(pcm[..6000].iter().any(|frame| frame[0].abs() > 0.01));
@@ -101,7 +101,7 @@ fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gest
     let reopened = ProjectDocument::open(&path).unwrap();
     assert_eq!(reopened.manifest()["tracks"][0]["automation"], *lanes(&s));
     assert_eq!(render(&reopened), pcm);
-    let expected = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.5).unwrap();
+    let expected = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.125).unwrap();
     for doc in [s.document(), &reopened] {
         let node = &doc.manifest()["tracks"][0]["instrument"];
         assert_eq!(
@@ -122,6 +122,8 @@ fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gest
 
 #[test]
 fn invalid_sampler_state_cannot_leave_a_partially_recorded_lane() {
+    use ndms_session::SessionError;
+
     for state in [b"SLC2".to_vec(), vec![0; 4097]] {
         let (doc, reference) = ProjectDocument::new().with_plugin_state(&state).unwrap();
         let doc = doc
@@ -147,7 +149,12 @@ fn invalid_sampler_state_cannot_leave_a_partially_recorded_lane() {
             ),
         ];
         let stamp = s.stamp();
-        assert!(s.apply_recorded_parameters(stamp, &writes).is_err());
+        let error = s.apply_recorded_parameters(stamp, &writes).unwrap_err();
+        if state.len() > 4096 {
+            assert!(matches!(error, SessionError::InvalidEdit(_)));
+        } else {
+            assert!(matches!(error, SessionError::Instrument(_)));
+        }
         assert_eq!(s.stamp(), stamp);
         assert_eq!(s.document().manifest(), doc.manifest());
         assert!(!s.can_undo());
