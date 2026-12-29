@@ -23,7 +23,11 @@ fn request(device: Option<&str>) -> OutputSettings {
 
 fn connect(launches: &Launches, app: &mut Desktop, settings: OutputSettings, mode: OutputMode) {
     app.dispatch(
-        Action::Connect(OutputRoute { settings, mode }),
+        Action::Connect(OutputRoute {
+            settings,
+            mode,
+            attempt: None,
+        }),
         &launches.ctx,
     );
     launches.settle(app);
@@ -109,12 +113,14 @@ fn f0035_only_an_exclusive_connection_from_settings_opens_one_later() {
     manifest["audio"] = json!({"wasapiExclusive": true, "exclusive": true});
     app.replace(project.with_manifest(manifest).unwrap(), &launches.ctx);
     launches.settle(&mut app);
-    assert!(app.playback.output.is_none());
+    // Every launch and project opens the shared default (MainWindowViewModel.cs:142).
+    assert!(app.playback.output.is_some() && !is_exclusive(&app));
     launches.close(app);
     let app = launches.start();
-    assert!(app.playback.output.is_none());
+    assert!(app.playback.output.is_some() && !is_exclusive(&app));
     launches.close(app);
     assert!(exclusive().is_empty());
+    assert_eq!(shared(), vec![OutputSettings::default(); 3]);
 
     // A later shared request replaces an exclusive one, even while the old route remains.
     let launches = with_saved_exclusive(Some(DEVICE));
@@ -169,7 +175,10 @@ fn f0035_project_opened_during_the_shared_fallback_does_not_retry_exclusive_mode
     assert!(app.playback.connecting_output());
     app.replace(crate::project_template::new(), &launches.ctx);
     launches.settle(&mut app);
-    assert_eq!((exclusive().len(), shared().len()), (1, 1));
+    // The new project opens the shared output again, because the first one had not started.
+    assert_eq!((exclusive().len(), shared().len()), (1, 2));
+    assert!(app.playback.output.is_some() && !is_exclusive(&app));
+    assert!(notice(&app).ends_with("Using WASAPI shared output."));
     assert!(app.playback.preferred.exclusive);
 }
 

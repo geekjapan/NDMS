@@ -11,7 +11,7 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
-#[cfg(all(windows, target_pointer_width = "64", not(test)))]
+#[cfg(not(test))]
 mod host;
 #[cfg(any(
     unix,
@@ -40,6 +40,7 @@ mod routing_edit;
 mod sample_rate_tests;
 mod scene_capture;
 mod scene_clock;
+mod shared_output;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
@@ -358,6 +359,8 @@ struct RoutingRelease {
 pub(crate) struct OutputRoute {
     settings: OutputSettings,
     mode: OutputMode,
+    /// The output being opened, or the one in use when the settings above could not open.
+    attempt: Option<shared_output::Attempt>,
 }
 
 impl From<OutputSettings> for OutputRoute {
@@ -372,7 +375,6 @@ impl From<OutputSettings> for OutputRoute {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeConnection {
     Select,
-    Resume,
     ChangeBuffer,
 }
 
@@ -883,8 +885,6 @@ pub struct Playback {
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
-    #[cfg(target_os = "linux")]
-    startup_output_missing: Option<Arc<AtomicBool>>,
     external_midi: external_midi::Output,
     streaming: StreamingPolicy,
     disk_observer: Option<StreamingObserver>,
@@ -914,15 +914,18 @@ pub struct Playback {
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_start: asio::StartGuard,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    asio_resets: asio::Resets,
+    asio_resets: shared_output::Resets,
     /// The driver opened again after a reset, and the main window has not said so.
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_was_reset: bool,
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     output_resume: bool,
-    /// Why the exclusive device is not in use, until the main window shows it.
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    exclusive_notice: Option<String>,
+    /// The shared output failed during a take. An output opens again when the take ends.
+    output_lost: bool,
+    output_resets: shared_output::Resets,
+    /// Why the chosen output is not in use, until the main window shows it.
+    output_notice: Option<String>,
+    /// The last such reason, so that a new project does not repeat it.
+    output_fallback: Option<String>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_fallback: Option<asio::Fallback>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -956,7 +959,7 @@ pub struct Playback {
     pub(crate) transport_epoch: u64,
     // Unlike callback state, explicit commands do not advance as an owned stop settles.
     pub(crate) transport_command_epoch: u64,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     test_silent_route: bool,
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
@@ -1975,6 +1978,8 @@ impl Playback {
     ) -> Result<(), String> {
         let preference = device_settings::Preference::native(&route);
         let resume = self.playing.then_some(self.beat);
+        self.output_notice = None;
+        self.output_fallback = None;
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1985,7 +1990,6 @@ impl Playback {
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
-            self.exclusive_notice = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
                 self.release_output_to_reopen();
@@ -2025,7 +2029,7 @@ impl Playback {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
         }
         let pairs_device = self.restore_output_pairs(&mut route);
-        let settings = &route.settings;
+        let settings = route.in_use();
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
         let negotiation = match reason {
@@ -2034,13 +2038,15 @@ impl Playback {
             NativeConnection::Select if settings.buffer_frames.is_some() => {
                 Output::negotiate_buffer_change(settings)
             }
+            // Linux can connect to no device at all. An explicit device or rate must not replace
+            // a working route with a fallback clock.
             #[cfg(target_os = "linux")]
-            NativeConnection::Resume => Output::negotiate_resume(settings),
-            // An explicit rate must not replace a working route with a fallback clock.
-            NativeConnection::Select if settings.sample_rate.is_some() => {
-                Output::negotiate(settings)
+            NativeConnection::Select
+                if settings.device_id.is_none() && settings.sample_rate.is_none() =>
+            {
+                Output::negotiate_playback(settings)
             }
-            _ => Output::negotiate_playback(settings),
+            NativeConnection::Select => Output::negotiate(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
@@ -2215,12 +2221,14 @@ impl Playback {
         } else {
             self.hosted_workers.clone()
         };
+        // ALSA chooses its default period only when it opens. A queue that is too long adds no delay.
+        let frames = config.buffer_frames.or(Some(4096));
         let plan = self.stage_live_hosted(
             ctx,
             session,
             plan,
             &previous,
-            (config.sample_rate, config.buffer_frames),
+            (config.sample_rate, frames),
             true,
         )?;
         let request = prepare_graph(
@@ -2228,7 +2236,7 @@ impl Playback {
             session,
             plan,
             config.sample_rate,
-            config.buffer_frames,
+            frames,
             previous,
             GraphDestination::Open {
                 negotiation: Box::new(negotiation),
@@ -2258,10 +2266,7 @@ impl Playback {
         session: &ProjectSession,
         start_at: Option<f64>,
     ) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            self.test_silent_route = true;
-        }
+        self.test_silent_route = true;
         self.prepare_open(
             ctx,
             session,
@@ -2298,14 +2303,7 @@ impl Playback {
         route: OutputRoute,
         workers: Vec<HostedWorker>,
     ) {
-        #[cfg(target_os = "linux")]
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|out| !out.config().is_silent())
-        {
-            self.startup_output_missing = None;
-        }
+        let route = self.output_opened(route);
         self.transport_changed();
         self.dropouts = Default::default();
         self.stop_audio_tests();
@@ -2445,33 +2443,22 @@ impl Playback {
             self.update_graph(ctx, session);
             return Err("The updated playback graph is still loading.".into());
         }
-        #[cfg(target_os = "linux")]
         if !needs_reconnect
             && !self.external_midi.graph_dirty
             && self
                 .output
                 .as_ref()
                 .is_some_and(|out| out.config().is_silent())
-            && let Ok((route, native)) = self.negotiate_profiled_native_route(self.route.clone())
+            && self.leave_silent_output(ctx, session)?
         {
-            let plan = self.hosted_plan(session)?;
-            return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
+            return Ok(());
         }
         if needs_reconnect || self.external_midi.graph_dirty {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if asio_id(&self.route.settings).is_some() {
                 return self.resume_asio(ctx, session, Some(self.beat));
             }
-            self.connect_at(
-                ctx,
-                session,
-                self.route.clone(),
-                Some(self.beat),
-                NativeConnection::Resume,
-            )?;
-            if self.preparing {
-                return Ok(());
-            }
+            return self.open_shared_output(ctx, session, self.route.clone(), Some(self.beat));
         }
         let output = self.output.as_mut().expect("output connected");
         if output.control().snapshot().stamp != stamp(session) {
@@ -2598,7 +2585,7 @@ impl Playback {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
-        if self.connecting_output() {
+        if !self.keep_opening_output() && self.connecting_output() {
             self.pending = None;
             self.retire_unconnected_loads();
             self.preparing = false;
@@ -2650,7 +2637,6 @@ impl Playback {
 
     /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
     /// running until the next graph takes over their live settings.
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     fn release_output_to_reopen(&mut self) {
         let healthy = self
             .output
@@ -2678,9 +2664,7 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
-        if !self.route.mode.is_exclusive() {
-            self.route.mode = OutputMode::Default;
-        }
+        self.route.attempt = None;
         self.playing = false;
         self.peak = [0.0; 2];
         self.disk_observer = None;
@@ -3437,6 +3421,14 @@ impl Playback {
                             self.playing = false;
                             self.peak = [0.0; 2];
                         }
+                        match self.open_after_failed_start(ctx, session, &route, &error, start_at) {
+                            Ok(true) => return,
+                            Ok(false) => {}
+                            Err(error) => {
+                                self.setup_failed(route.mode.open_error(error));
+                                return;
+                            }
+                        }
                         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
@@ -3512,7 +3504,6 @@ impl Playback {
         ) {
             self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.poll_output_start(ctx, session, recording.transport);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
@@ -3529,11 +3520,12 @@ impl Playback {
         }
         self.slot_recording_started_transport &= recording.transport;
 
+        let shared_output = self.uses_shared_output();
         let Some(output) = &mut self.output else {
             return;
         };
         output.control().reclaim();
-        let status = output.status();
+        let status = host::status(output);
         let snapshot = output.control().snapshot();
         let unavailable = status.needs_reconnect
             || snapshot.faulted
@@ -3559,6 +3551,10 @@ impl Playback {
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording.transport);
+            return;
+        }
+        if shared_output && shared_output::is_lost(&status) {
+            self.recover_shared_output(ctx, session, tempo, snapshot, recording.transport);
             return;
         }
         if update_transport_snapshot(&mut self.snapshot, snapshot) {
@@ -4253,35 +4249,10 @@ impl Playback {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(all(target_os = "linux", not(test)))]
-    pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
-        let missing = Arc::new(AtomicBool::new(false));
-        self.startup_output_missing = Some(missing.clone());
-        let settings = self.route.settings.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("ndms-output-discovery".into())
-            .spawn(move || {
-                // ALSA advertises virtual plugins even when there is no default PCM.
-                if Output::negotiate_resume(&settings).is_ok_and(|plan| plan.config().is_silent()) {
-                    missing.store(true, Ordering::Relaxed);
-                    ctx.request_repaint();
-                }
-            });
-    }
-
     pub(crate) fn silent_output_message(&self) -> Option<&'static str> {
         if let Some(output) = &self.output {
             return (output.config().is_silent() && !output.status().needs_reconnect)
                 .then_some("Playback is silent. Connect an audio output to hear it.");
-        }
-        #[cfg(target_os = "linux")]
-        if self
-            .startup_output_missing
-            .as_ref()
-            .is_some_and(|missing| missing.load(Ordering::Relaxed))
-        {
-            return Some("No audio output detected. Connect an audio output to hear playback.");
         }
         None
     }
@@ -4322,7 +4293,7 @@ impl Playback {
     pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
         self.output_device_id()
             .and_then(|id| self.output_pairs.get(id))
-            .map_or(self.route.settings.cue_pair, |pairs| pairs.cue)
+            .map_or(self.route.in_use().cue_pair, |pairs| pairs.cue)
     }
 
     pub fn cue_output(&self) -> Option<String> {
@@ -4335,6 +4306,10 @@ impl Playback {
 
     pub fn device_details(&self, ui: &mut Ui) {
         if let Some(message) = self.silent_output_message() {
+            let message = self
+                .route
+                .fallback_notice()
+                .unwrap_or_else(|| message.into());
             ui.label(RichText::new(message).color(WARNING));
             return;
         }
@@ -4353,9 +4328,9 @@ impl Playback {
         #[cfg(all(windows, target_pointer_width = "64"))]
         if output.asio().is_none() {
             ui.label(secondary(self.route.mode.wasapi_label()));
-            if let OutputMode::WasapiSharedFallback(reason) = &self.route.mode {
-                ui.label(RichText::new(reason).color(WARNING));
-            }
+        }
+        if let Some(reason) = self.route.fallback_notice() {
+            ui.label(RichText::new(reason).color(WARNING));
         }
         let buffer = status.callback_frames.or(cfg.buffer_frames);
         let latency = status.latency_frames.or(cfg.latency_frames);
@@ -6530,16 +6505,25 @@ mod hosted_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn missing_linux_output_is_visible_before_playback_and_while_using_the_silent_clock() {
-    let mut playback = Playback {
-        startup_output_missing: Some(Arc::new(AtomicBool::new(true))),
-        ..Playback::default()
-    };
-    assert_eq!(playback.summary(), "Silent output · Select an audio device");
+    // The output opens at launch, silently if need be (MainWindowViewModel.cs:142-148).
+    let launches = asio::startup_tests::Launches::new();
+    asio::startup_tests::host::script(|script| script.shared_failures = 1);
+    let app = launches.start();
+    assert!(!app.playback.playing);
     assert_eq!(
-        playback.silent_output_message(),
-        Some("No audio output detected. Connect an audio output to hear playback.")
+        app.playback.summary(),
+        "Silent output · Select an audio device"
+    );
+    assert_eq!(
+        app.playback.silent_output_message(),
+        Some("Playback is silent. Connect an audio output to hear it.")
+    );
+    assert_eq!(
+        asio::startup_tests::notice(&app),
+        "The system default output failed: no default audio output device. Playback is silent. Connect an audio output to hear it."
     );
 
+    let mut playback = Playback::default();
     let negotiation = Output::negotiate_silent();
     let renderer =
         Renderer::prepare(&ProjectDocument::new(), negotiation.config().sample_rate).unwrap();

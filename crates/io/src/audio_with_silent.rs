@@ -41,7 +41,21 @@ pub(crate) enum Stream {
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
-        let (device, config) = native::Device::prepare(settings)?;
+        #[cfg(target_os = "macos")]
+        return Self::prepare_buffer(settings, crate::hardware_buffer::Intent::Match);
+        #[cfg(target_os = "linux")]
+        {
+            let (device, config) = native::Device::prepare(settings)?;
+            Ok((Self::Native(Box::new(device)), config))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_buffer(
+        settings: &OutputSettings,
+        buffer: crate::hardware_buffer::Intent,
+    ) -> Result<(Self, OutputConfig), IoError> {
+        let (device, config) = native::Device::prepare(settings, buffer)?;
         Ok((Self::Native(Box::new(device)), config))
     }
 
@@ -74,7 +88,7 @@ impl Device {
                 let rate = config.sample_rate;
                 match device.start(config, endpoint, counters, monitor) {
                     Ok((stream, config)) => Ok((Stream::Native(stream), config)),
-                    Err((error, Some(render))) if unavailable(&error) => {
+                    Err((error, Some(render))) if error.is_output_failure() => {
                         let (endpoint, monitor) = *render;
                         let mut silent = Output::negotiate_silent().config;
                         silent.sample_rate = rate;
@@ -102,31 +116,11 @@ impl Stream {
 }
 
 #[cfg(target_os = "linux")]
-fn unavailable(error: &IoError) -> bool {
-    matches!(
-        error,
-        IoError::NoDefaultOutput | IoError::UnsupportedOutputConfig | IoError::AudioBackend { .. }
-    )
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn playback(
     settings: &OutputSettings,
-    mut negotiate: impl FnMut(&OutputSettings) -> Result<OutputNegotiation, IoError>,
+    negotiate: impl FnMut(&OutputSettings) -> Result<OutputNegotiation, IoError>,
 ) -> Result<OutputNegotiation, IoError> {
-    let mut result = negotiate(settings);
-    if settings.device_id.is_some() {
-        return result;
-    }
-    if (settings.sample_rate.is_some() || settings.buffer_frames.is_some())
-        && result.as_ref().is_err_and(unavailable)
-    {
-        let mut defaults = settings.clone();
-        defaults.sample_rate = None;
-        defaults.buffer_frames = None;
-        result = negotiate(&defaults);
-    }
-    allow_silent(result)
+    allow_silent(try_fallbacks(settings, negotiate))
 }
 
 #[cfg(target_os = "linux")]
@@ -139,22 +133,8 @@ fn allow_silent(result: Result<OutputNegotiation, IoError>) -> Result<OutputNego
             device: Device::Automatic(device),
             config,
         }),
-        Err(IoError::AudioDeviceUnavailable(_)) => Ok(Output::negotiate_silent()),
-        Err(error) if unavailable(&error) => Ok(Output::negotiate_silent()),
+        Err(error) if error.is_output_failure() => Ok(Output::negotiate_silent()),
         other => other,
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Output {
-    /// Keep a transport clock if a previously selected device is missing. Only
-    /// retry the same device. Explicit connection requests still report errors.
-    pub fn negotiate_resume(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
-        if settings.device_id.is_some() {
-            allow_silent(Self::negotiate(settings))
-        } else {
-            Self::negotiate_playback(settings)
-        }
     }
 }
 
@@ -169,16 +149,21 @@ fn f0038_automatic_playback_can_run_without_a_usable_pcm_configuration() {
         device_id: Some("alsa:hw:CARD=Missing,DEV=0".into()),
         ..OutputSettings::default()
     };
-    assert!(matches!(
-        playback(&explicit, |_| Err(IoError::NoDefaultOutput)),
-        Err(IoError::NoDefaultOutput)
-    ));
+    // MiniaudioDriver.cpp:114-133 ends every request in the silent device.
+    assert!(
+        playback(&explicit, |_| Err(IoError::NoDefaultOutput))
+            .unwrap()
+            .config()
+            .is_silent()
+    );
     let unsupported = playback(&automatic, |_| Err(IoError::UnsupportedOutputConfig)).unwrap();
     assert!(unsupported.config().is_silent());
-    assert!(matches!(
-        playback(&explicit, |_| Err(IoError::UnsupportedOutputConfig)),
-        Err(IoError::UnsupportedOutputConfig)
-    ));
+    assert!(
+        playback(&explicit, |_| Err(IoError::UnsupportedOutputConfig))
+            .unwrap()
+            .config()
+            .is_silent()
+    );
     assert!(matches!(
         Output::negotiate_playback(&OutputSettings {
             buffer_frames: Some(0),
@@ -223,6 +208,51 @@ fn f0038_default_format_retry_preserves_routes_and_never_hides_invalid_settings(
         playback(&settings, |_| Err(IoError::OverlappingCue)),
         Err(IoError::OverlappingCue)
     ));
+}
+
+// A missing device resolves to the default (MiniaudioDriver.cpp:78 and :96), which still gets the
+// chosen rate and period. The next attempt drops both (:114-118), and the last one is silent.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn f0038_saved_device_falls_back_to_the_default_before_silence() {
+    let saved = OutputSettings {
+        device_id: Some("alsa:hw:CARD=Missing,DEV=0".into()),
+        sample_rate: Some(96_000),
+        buffer_frames: Some(64),
+        pair: ChannelPair { left: 4, right: 5 },
+        cue_pair: Some(ChannelPair { left: 6, right: 7 }),
+    };
+    let missing = || IoError::AudioDeviceUnavailable("alsa:hw:CARD=Missing,DEV=0".into());
+    let default = OutputSettings {
+        sample_rate: Some(96_000),
+        buffer_frames: Some(64),
+        ..Default::default()
+    };
+    let attempts = |errors: Vec<IoError>| {
+        let mut errors = errors.into_iter();
+        let mut attempts = Vec::new();
+        let output = playback(&saved, |request| {
+            attempts.push(request.clone());
+            errors
+                .next()
+                .map_or_else(|| Ok(Output::negotiate_silent()), Err)
+        });
+        (attempts, output.map(|_| ()))
+    };
+    let plain = OutputSettings::default();
+    let (tried, output) = attempts(vec![missing()]);
+    assert_eq!(tried, [saved.clone(), default.clone()]);
+    output.unwrap();
+    let (tried, output) = attempts(vec![missing(), IoError::UnsupportedOutputConfig]);
+    assert_eq!(tried, [saved.clone(), default.clone(), plain.clone()]);
+    output.unwrap();
+    // A device that is busy or refuses the format is replaced by the default in its own format.
+    let (tried, output) = attempts(vec![backend_error("open output", "device busy")]);
+    assert_eq!(tried, [saved.clone(), plain]);
+    output.unwrap();
+    let (tried, output) = attempts(vec![IoError::OverlappingCue]);
+    assert_eq!(tried, [saved.clone()]);
+    assert!(matches!(output, Err(IoError::OverlappingCue)));
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -97,6 +97,7 @@ impl Preference {
             return OutputRoute {
                 settings,
                 mode: OutputMode::WasapiExclusive,
+                attempt: None,
             };
         }
         settings.into()
@@ -464,6 +465,7 @@ mod tests {
                 ..Default::default()
             },
             mode: OutputMode::WasapiExclusive,
+            attempt: None,
         };
         let mut original = Playback {
             preferred: Preference::native(&request),
