@@ -283,23 +283,23 @@ fn reorder_keeps_the_open_clip_and_output_destination() {
     assert!(paints_text(&reordered, "Lead / Phrase", SCREEN));
 }
 
-#[test]
-fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
-    #[derive(Default)]
-    struct Profile(std::collections::BTreeMap<String, String>);
+#[derive(Default)]
+struct Profile(std::collections::BTreeMap<String, String>);
 
-    impl eframe::Storage for Profile {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.to_owned(), value);
-        }
-
-        fn flush(&mut self) {}
+impl eframe::Storage for Profile {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
     }
 
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
     fn click(ui: &mut Harness, point: Pos2) {
         ui.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
         ui.frame(vec![pointer(point, false)]);

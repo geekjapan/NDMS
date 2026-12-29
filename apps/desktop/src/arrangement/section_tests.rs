@@ -583,14 +583,15 @@ fn overlap_explains_marker_only_drag_but_intentional_alt_drag_does_not_warn() {
 #[test]
 fn section_visibility_is_an_app_preference_and_does_not_dirty_the_project() {
     use crate::settings::Preferences;
-    let legacy: Preferences = serde_json::from_value(json!({})).unwrap();
-    assert!(legacy.arrangement_show_sections);
+    let mut profile = Profile::default();
+    eframe::Storage::set_string(&mut profile, "preferences", "(classic:false)".into());
+    assert!(Preferences::load(Some(&profile)).arrangement_show_sections);
     let (mut ui, lane) = project(spans());
     let output = ui.frame(vec![]);
     click_control(&mut ui, &output, "Sections");
-    let stored = serde_json::to_vec(&ui.app.settings.current).unwrap();
+    eframe::App::save(&mut ui.app, &mut profile);
     let (mut reopened, _) = project(spans());
-    reopened.app.settings.current = serde_json::from_slice(&stored).unwrap();
+    reopened.app.settings.current = Preferences::load(Some(&profile));
     assert!(!reopened.app.settings.current.arrangement_show_sections);
     let hidden = reopened.frame(vec![]);
     assert!(!paints_text(&hidden, "A", span(lane, 0., 4.)));
@@ -654,4 +655,63 @@ fn section_palette_edits_follow_the_playhead_and_report_unavailable_moves() {
     assert!(!ui.app.settings.current.arrangement_show_sections);
     palette_command(&mut ui, "Lock envelopes");
     assert!(ui.workspace().session.automation_locked());
+}
+
+#[test]
+fn view_and_edit_menus_share_the_section_preference_and_project_envelope_lock() {
+    let (mut ui, _) = project(spans());
+    ui.app.settings.current.show_menu_bar = true;
+    for (menu, label) in [("View", "Sections"), ("Edit", "Lock envelopes")] {
+        let output = ui.frame(vec![]);
+        click_control(&mut ui, &output, menu);
+        let popup = ui.frame(vec![]);
+        let (_, checkbox) = popup
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(label) && node.role() == egui::accesskit::Role::CheckBox
+            })
+            .unwrap_or_else(|| panic!("missing {label} in {menu}"));
+        let point = bounds(checkbox).center();
+        ui.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
+        ui.frame(vec![pointer(point, false)]);
+    }
+    assert!(ui.workspace().session.automation_locked());
+    assert!(!ui.app.settings.current.arrangement_show_sections);
+    assert!(!ui.workspace().arrangement.sections_visible());
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(!ui.workspace().session.automation_locked());
+    assert!(!ui.workspace().session.can_undo());
+    assert!(!ui.app.settings.current.arrangement_show_sections);
+}
+
+#[test]
+fn overlapping_playhead_targets_the_last_covering_marker_but_never_moves_shared_content() {
+    let (mut ui, _) = project(json!([
+        {"start":0,"length":8,"name":"outer"},
+        {"start":2,"length":4,"name":"inner"}
+    ]));
+    ui.app.dispatch(Action::Seek(2.), &ui.ctx);
+    palette_command(&mut ui, "Duplicate section with content");
+    assert!(
+        ui.app
+            .notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("inner overlaps")
+    );
+    assert!(!ui.workspace().session.can_undo());
+    let before = ui.workspace().session.document().manifest().clone();
+    palette_command(&mut ui, "Reset section name");
+    let after = ui.workspace().session.document().manifest();
+    assert_eq!(after["sections"][0], before["sections"][0]);
+    assert_eq!(after["sections"][1]["name"], "");
+    assert_eq!(after["tracks"], before["tracks"]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
 }
