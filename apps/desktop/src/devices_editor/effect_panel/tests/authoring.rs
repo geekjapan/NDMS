@@ -431,3 +431,85 @@ fn prism_types_crossovers_in_hz_and_the_lower_handle_in_db_without_resetting() {
     );
     ui.type_at(below, "-32 dB", 32, 0.6);
 }
+
+#[test]
+fn factory_presets_render_identically_in_both_card_sizes() {
+    use ndms_session::preset::{PresetTarget, factory_catalog};
+
+    for (kind, view, expected) in [(7, 26, 30), (17, 36, 32), (21, 52, 12)] {
+        let mut ui = Editor::new(kind);
+        let track = ui.song.track_id(0).unwrap();
+        let device = ui.song.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut count = 0;
+        for preset in factory_catalog()
+            .iter()
+            .filter(|preset| preset.kind == DeviceKind::Audio && preset.builtin_kind == kind as i32)
+        {
+            let edit = Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index: 0 },
+                patch: preset.patch(true).unwrap(),
+                tag: Some((preset.id.clone(), preset.name().into())),
+            };
+            ui.song.apply(ui.song.stamp(), &[edit]).unwrap();
+            let large = ui.frame(vec![]);
+            assert!(large.1.is_empty());
+            assert!(plot(&large.0).width() > 260.);
+            let reference = ui.signal();
+            assert!(reference.iter().flatten().all(|v| v.is_finite()));
+            assert!(
+                reference.iter().flatten().any(|v| v.abs() > 1e-6),
+                "{}",
+                preset.name()
+            );
+            let resize = Command::SetDeviceParameter {
+                device,
+                index: view,
+                value: 1.,
+            };
+            ui.apply(vec![resize], view, 1.);
+            let small = ui.frame(vec![]);
+            assert!(small.1.is_empty());
+            assert!(plot(&small.0).width() <= 260.);
+            assert!(reference == ui.signal(), "{}", preset.name());
+            ui.song.undo(ui.song.stamp()).unwrap();
+            count += 1;
+        }
+        assert_eq!(count, expected);
+        eprintln!("kind {kind}: {count} presets");
+    }
+}
+
+#[test]
+fn prism_holds_each_peak_for_one_and_a_half_seconds_and_clears_missing_data() {
+    let mut ui = Editor::new(21);
+    ui.click("Peak hold", 11, 1.);
+    let lines = |time, scope: &[f32]| {
+        let (out, edits, _) =
+            scope_frame(&ui.ctx, &ui.song, scope, 330., time, vec![], prism::show);
+        assert!(edits.is_empty());
+        out.shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                Shape::LineSegment { points, stroke }
+                    if stroke.color == crate::theme::INK && points[0].y == points[1].y =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let peaks = lines(1., &[3., 6., 9., 0., 0., 0.]);
+    assert_eq!(peaks.len(), 3);
+    assert!(peaks[0] < peaks[1] && peaks[1] < peaks[2]);
+    let silence = [0.; 6];
+    assert_eq!(lines(2.5, &silence), peaks);
+    let decay = lines(2.6, &silence);
+    assert_eq!(decay.len(), 3);
+    for (held, now) in peaks.iter().zip(decay) {
+        // 0.2 dB per update over a 12 dB, 60-point bar.
+        assert!((held - now - 1.).abs() < 0.01);
+    }
+    assert!(lines(2.7, &[]).is_empty());
+    assert!(lines(2.8, &silence).is_empty());
+}
