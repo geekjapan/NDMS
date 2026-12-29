@@ -361,13 +361,19 @@ fn prepare(
         let root = source.parent().ok_or("Invalid instrument path")?;
         // Only files explicitly selected alongside the SFZ may satisfy references.
         let mut dependencies = std::collections::BTreeMap::new();
+        let mut unique_names = std::collections::BTreeMap::new();
         for path in paths.iter().filter(|p| *p != source) {
             let name = path
                 .strip_prefix(root)
                 .ok()
                 .and_then(|p| p.to_str())
                 .ok_or("Choose the SFZ and its dependencies from the same folder.")?;
-            dependencies.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), path);
+            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+            unique_names
+                .entry(name.to_lowercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(path));
+            dependencies.insert(name, path);
         }
         let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
         let mut opened = std::collections::BTreeSet::new();
@@ -375,11 +381,15 @@ fn prepare(
             &options,
             file,
             |name| {
-                let Some(path) = dependencies.get(name) else {
+                let Some(path) = dependencies
+                    .get(name)
+                    .copied()
+                    .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
+                else {
                     return Ok(None);
                 };
                 let file = open(path)?;
-                if opened.insert(*path) {
+                if opened.insert(path) {
                     progress(opened.len(), bytes);
                     bytes = bytes.saturating_add(file.metadata()?.len());
                 }
