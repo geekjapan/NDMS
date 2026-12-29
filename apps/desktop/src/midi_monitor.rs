@@ -874,7 +874,7 @@ impl crate::Desktop {
                             == true,
                         position: (u64::from(bar), beat - meter.beat_at_bar(bar)),
                         levels: self.playback.mixer_meters(&workspace.session).0,
-                        knobs: page,
+                        knobs: &page,
                         master_volume: self
                             .playback
                             .mixer_master_controls(&workspace.session)

@@ -36,15 +36,28 @@ impl Monitor {
         }
     }
 
-    pub(crate) fn set_remote_page(&mut self, page: usize) {
+    pub(crate) fn set_remote_page(
+        &mut self,
+        remote: &crate::connections::RemotePanel,
+        track: TrackId,
+        device: Option<ndms_session::DeviceId>,
+        page: usize,
+    ) {
+        let layout = device.and_then(|device| {
+            Some(std::sync::Arc::new(super::controller::RemotePages {
+                device,
+                pages: remote.parameter_pages(track, device)?,
+            }))
+        });
         for controller in [&mut self.controller, &mut self.companion] {
             if controller.active_for_remote()
                 && controller.profile.has_knobs()
                 && controller.profile.knob_mode() == Mode::Device
-                && controller.profile.surface_page != page
             {
+                controller.remote_pages = layout.clone();
                 controller.profile.surface_page = page;
                 controller.profile.reset_pickup();
+                controller.surface.reset_pickup();
             }
         }
     }
@@ -282,5 +295,53 @@ mod tests {
         assert_eq!(app.midi_monitor.companion.profile.bank_origin(session), 2);
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
+    }
+    #[test]
+    fn the_first_mcu_knob_on_auto_filter_mod_edits_env_attack_and_undo_restores_it() {
+        use ndms_remote::HostAction;
+        let (mut app, ctx) = hardware_for_test(json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Synthetic","devices":[{"builtinKind":7,"params":[0.3,0.4,0,0,0,0.5,0.15,0.45,0]}]}
+        ]}));
+        poll_hardware_for_test(&mut app, &ctx, &[[0x90, 24, 127]], false);
+        let workspace = app.workspace.as_ref().unwrap();
+        let track = workspace.selected_track().unwrap();
+        let device = workspace
+            .session
+            .device_id(track, DeviceKind::Audio, 0)
+            .unwrap();
+        let before = workspace.session.document().manifest().clone();
+        app.remote.present(
+            workspace,
+            &app.playback,
+            &app.settings,
+            &ctx,
+            None,
+            crate::connections::RemoteSessionPresentation {
+                selection: None,
+                orientation: app.settings.current.session_grid,
+                take: None,
+            },
+        );
+        app.remote_event(
+            &ctx,
+            HostAction::SetDevicePage {
+                track,
+                device,
+                page: 1,
+            },
+        );
+        poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 16, 4]], false);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let after = session.document().manifest().clone();
+        let params = &after["tracks"][0]["devices"][0]["params"];
+        assert!(
+            params[6].as_f64().unwrap() > 0.15,
+            "Mod knob 1 must move Env Attack: {params}"
+        );
+        assert_eq!(params[8].as_f64(), Some(0.0));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
     }
 }

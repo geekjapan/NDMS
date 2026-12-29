@@ -350,6 +350,14 @@ impl RemotePanel {
         self.hub.suspend()
     }
 
+    pub(crate) fn parameter_pages(
+        &self,
+        track: TrackId,
+        device: ndms_session::DeviceId,
+    ) -> Option<Vec<Vec<usize>>> {
+        self.hub.parameter_pages(track, device)
+    }
+
     pub(crate) fn mix_previews(&self) -> Vec<(ndms_remote::Fader, f64)> {
         self.hub.mix_previews()
     }

@@ -691,6 +691,29 @@ impl RemoteHub {
         }
     }
 
+    /// Parameter indices in the order shown on each Macros page, for hardware input and feedback.
+    pub fn parameter_pages(&self, track: TrackId, device: DeviceId) -> Option<Vec<Vec<usize>>> {
+        let core = lock(&self.core);
+        let row = core
+            .controls
+            .on_track(Some(track))?
+            .devices
+            .iter()
+            .find(|d| d.id() == Some(device))?;
+        row.pages
+            .iter()
+            .map(|page| {
+                page.knobs
+                    .iter()
+                    .map(|knob| match knob.binding {
+                        ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
+                        ControlBinding::RackMacro { .. } => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Render a selected Macros page directly from the host catalog.
     pub fn render_display(&self, track: TrackId, device: usize, page: usize) -> Option<Value> {
         let core = lock(&self.core);

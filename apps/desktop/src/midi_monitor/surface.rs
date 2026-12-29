@@ -423,6 +423,7 @@ fn send_level(session: &ProjectSession, track: TrackId, bus: u8) -> Option<f64> 
     )
 }
 
+#[derive(Clone)]
 pub(crate) enum DeviceKnob {
     Local {
         device: DeviceId,

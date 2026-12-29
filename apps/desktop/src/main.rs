@@ -4298,7 +4298,12 @@ impl Desktop {
         {
             self.midi_monitor.follow_remote_track(workspace, track);
             if workspace.selected_track() != Some(track) {
-                self.midi_monitor.set_remote_page(0);
+                let device = self
+                    .device_editor
+                    .hardware_focus_name(&workspace.session, track)
+                    .map(|(id, _)| id);
+                self.midi_monitor
+                    .set_remote_page(&self.remote, track, device, 0);
             }
         }
         let scene = (self.view == View::Session).then(|| {
@@ -4338,7 +4343,8 @@ impl Desktop {
                     if workspace.selected_track() != Some(track) {
                         self.remote_select_track(ctx, track);
                     }
-                    self.midi_monitor.set_remote_page(0);
+                    self.midi_monitor
+                        .set_remote_page(&self.remote, track, Some(device), 0);
                     ctx.request_repaint();
                 }
             }
@@ -4355,7 +4361,8 @@ impl Desktop {
                         .hardware_focus_name(&workspace.session, track)
                         .is_some_and(|(id, _)| id == device)
                 {
-                    self.midi_monitor.set_remote_page(page);
+                    self.midi_monitor
+                        .set_remote_page(&self.remote, track, Some(device), page);
                     ctx.request_repaint();
                 }
             }
