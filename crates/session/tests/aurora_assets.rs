@@ -371,10 +371,7 @@ fn portable_preset_reinstalls_tables_into_a_different_project() {
     assert_eq!(render(s.document()), pcm);
 }
 
-#[test]
-fn legacy_stereo_reference_keeps_its_mono_mix_when_the_other_oscillator_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("stereo.nota");
+fn legacy_stereo_project(source: &Path) -> ProjectSession {
     fs::create_dir_all(source.join("samples")).unwrap();
     let path = source.join("samples/legacy.wav");
     ndms_media::Audio {
@@ -386,13 +383,64 @@ fn legacy_stereo_reference_keeps_its_mono_mix_when_the_other_oscillator_changes(
     }
     .write_wav(&path)
     .unwrap();
-    let before = fs::read(&path).unwrap();
     let mut manifest = session().document().manifest().clone();
     manifest["tracks"][0]["instrument"]["wavetables"] = json!([
         {"sample":"samples/legacy.wav","frames":1,"name":"old"}
     ]);
     fs::write(source.join("project.json"), manifest.to_string()).unwrap();
-    let mut s = ProjectSession::new(ProjectDocument::open(&source).unwrap());
+    ProjectSession::new(ProjectDocument::open(source).unwrap())
+}
+
+#[test]
+fn untouched_legacy_stereo_table_keeps_its_reference_bytes_and_sound_on_save_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("stereo.nota");
+    let mut s = legacy_stereo_project(&source);
+    let bytes = fs::read(source.join("samples/legacy.wav")).unwrap();
+    let original = render(s.document());
+    let tables = instrument(s.document())["wavetables"].clone();
+    for name in ["copy.nota", "again.nota"] {
+        let target = dir.path().join(name);
+        save(&mut s, &target);
+        assert_eq!(instrument(s.document())["wavetables"], tables);
+        assert_eq!(fs::read_dir(target.join("samples")).unwrap().count(), 1);
+        assert_eq!(fs::read(target.join("samples/legacy.wav")).unwrap(), bytes);
+        assert_eq!(render(&ProjectDocument::open(&target).unwrap()), original);
+    }
+    assert_eq!(fs::read(source.join("samples/legacy.wav")).unwrap(), bytes);
+}
+
+#[test]
+fn stereo_exception_requires_native_aurora_and_matching_frame_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("stereo.nota");
+    let s = legacy_stereo_project(&source);
+    for (kind, plugin, frames) in [
+        (0, Value::Null, 1),
+        (5, json!("external"), 1),
+        (5, Value::Null, 2),
+    ] {
+        let mut manifest = s.document().manifest().clone();
+        manifest["tracks"][0]["instrument"]["kind"] = json!(kind);
+        manifest["tracks"][0]["instrument"]["pluginId"] = plugin;
+        manifest["tracks"][0]["instrument"]["wavetables"][0]["frames"] = json!(frames);
+        let doc = s.document().with_manifest(manifest).unwrap();
+        let target = dir.path().join("invalid.nota");
+        assert!(matches!(
+            ndms_storage::save_as(&doc, &target),
+            Err(ndms_storage::SaveError::Reference(_))
+        ));
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn legacy_stereo_reference_keeps_its_mono_mix_when_the_other_oscillator_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("stereo.nota");
+    let mut s = legacy_stereo_project(&source);
+    let path = source.join("samples/legacy.wav");
+    let before = fs::read(&path).unwrap();
     let original = render(s.document());
     change(&mut s, 0, 1, install("second", 0.5, 1));
     change(&mut s, 0, 1, TableEdit::UseCustom(false));
