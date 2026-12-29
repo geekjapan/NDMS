@@ -20,6 +20,7 @@ mod actions;
 mod eq3;
 mod eq8;
 mod midi;
+mod mosaic;
 mod raw;
 mod sampler;
 mod text;
@@ -244,6 +245,9 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
+        } else if mosaic::supports(self) {
+            identity["profile"] = json!(mosaic::SLUG);
+            identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {
             profile.identify(&mut identity);
         }
@@ -842,6 +846,8 @@ pub(super) fn query(
                     eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
+                } else if mosaic::supports(&resolved) {
+                    mosaic::profile()
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
@@ -853,6 +859,10 @@ pub(super) fn query(
             }
             let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
                 "parameters":parameters,"skill":null,"notes":notes});
+            if mosaic::supports(&resolved) {
+                result["skill"] = json!(mosaic::SLUG);
+                result["notes"] = json!([]);
+            }
             if !numbered.is_empty() {
                 result["numberedActions"] = json!(numbered);
             }
@@ -866,6 +876,16 @@ pub(super) fn query(
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
             {
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
+            }
+            if mosaic::supports(&resolved) {
+                return mosaic::state(
+                    &resolved,
+                    session,
+                    session.document(),
+                    raw,
+                    transport.playing,
+                    mosaic::include_zones(&args["options"])?,
+                );
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
@@ -1078,7 +1098,11 @@ pub(crate) fn edit_parameters(
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null());
-    let state = staged.state(raw, transport, &[], document, session, sample)?;
+    let state = if mosaic::supports(&staged) {
+        mosaic::state(&staged, session, document, raw, transport.playing, false)?
+    } else {
+        staged.state(raw, transport, &[], document, session, sample)?
+    };
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }
