@@ -36,12 +36,17 @@ fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>, device: Option<Device
         && (device.is_some() || fields.get("device").is_none())
 }
 
+#[derive(Clone)]
 struct Grant {
     publication: Weak<ScriptPublication>,
     lease: ApprovalLease,
 }
 
 impl Grant {
+    fn matches(&self, live: &Self) -> bool {
+        self.lease.is_current() && self.publication.ptr_eq(&live.publication)
+    }
+
     fn current(
         &self,
         scripts: &ScriptPanel,
@@ -64,13 +69,18 @@ impl Grant {
 }
 
 #[derive(Default)]
-struct Published {
+pub(super) struct Sharing {
+    selected: HashMap<String, Grant>,
+}
+
+#[derive(Default)]
+pub(super) struct Published {
     tools: Vec<ToolDescriptor>,
     grants: HashMap<String, Grant>,
 }
 
 impl Published {
-    fn collect(scripts: Option<&ScriptPanel>, session: &ProjectSession) -> Self {
+    pub fn collect(scripts: Option<&ScriptPanel>, session: &ProjectSession) -> Self {
         let mut published = Self::default();
         let Some(scripts) = scripts else {
             return published;
@@ -108,6 +118,54 @@ impl Published {
         }
         published
     }
+
+    pub fn choose(&self, ui: &mut Ui, mode: Mode, sharing: &mut Sharing) {
+        sharing.selected.retain(|name, grant| {
+            self.grants
+                .get(name)
+                .is_some_and(|live| grant.matches(live))
+        });
+        let mut shown = false;
+        for tool in self.tools.iter().filter(|tool| tool.allowed(mode)) {
+            if !shown {
+                ui.label(theme::secondary(
+                    "Choose published tools to share in this chat. Each call needs your approval.",
+                ));
+                shown = true;
+            }
+            let mut selected = sharing.selected.contains_key(&tool.name);
+            let access = if tool.read_only {
+                "Read only"
+            } else {
+                "Can change the project"
+            };
+            if ui
+                .checkbox(&mut selected, format!("Offer {}", tool.name))
+                .on_hover_text(format!("{access} · {}", tool.description))
+                .changed()
+            {
+                if selected {
+                    sharing
+                        .selected
+                        .insert(tool.name.clone(), self.grants[&tool.name].clone());
+                } else {
+                    sharing.selected.remove(&tool.name);
+                }
+            }
+        }
+    }
+
+    pub fn shared(mut self, sharing: &Sharing) -> Self {
+        self.grants.retain(|name, live| {
+            sharing
+                .selected
+                .get(name)
+                .is_some_and(|grant| grant.matches(live))
+        });
+        self.tools
+            .retain(|tool| self.grants.contains_key(&tool.name));
+        self
+    }
 }
 
 pub(super) struct Offer {
@@ -117,6 +175,7 @@ pub(super) struct Offer {
     track: Option<TrackId>,
     device: Option<Device>,
     pub question: String,
+    pub script_context: Option<String>,
     pub expires: Instant,
 }
 
@@ -128,14 +187,13 @@ pub(super) struct Run {
 impl Offer {
     pub fn new(
         session: &ProjectSession,
-        scripts: Option<&ScriptPanel>,
+        mut published: Published,
         track: Option<TrackId>,
         device: Option<Device>,
         question: &str,
         previous: Option<&str>,
         pinned: &[String],
     ) -> Self {
-        let mut published = Published::collect(scripts, session);
         let mode = if track.is_some() {
             Mode::Act
         } else {
@@ -144,6 +202,7 @@ impl Offer {
         let pinned = pinned
             .iter()
             .map(String::as_str)
+            .chain(published.tools.iter().map(|tool| tool.name.as_str()))
             .chain([
                 "get_transport",
                 "apply_edits",
@@ -185,6 +244,7 @@ impl Offer {
             track,
             device,
             question: question.into(),
+            script_context: None,
             expires: Instant::now() + Duration::from_secs(300),
         }
     }
@@ -463,8 +523,15 @@ impl Call {
                 {
                     return Err("Enter keywords and a limit from 1 to 10.".into());
                 }
-                let published = Published::collect(Some(scripts), session);
-                let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
+                let shared = self
+                    .run
+                    .offer
+                    .tools
+                    .iter()
+                    .filter(|t| t.group == "User")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &shared);
                 hits.retain(|tool| in_scope(tool, self.run.offer.track, self.run.offer.device));
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
                 for hit in &hits {
@@ -504,8 +571,15 @@ impl AssistantPanel {
         ui: &mut Ui,
         session: Option<&ProjectSession>,
         scripts: Option<&ScriptPanel>,
+        script_context: Option<&str>,
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
+        if call.run.offer.script_context.as_deref() != script_context {
+            self.finish_tool(Err(
+                "The focused script changed. Send a fresh request.".into()
+            ));
+            return None;
+        }
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
         if let Err(reason) = call.run.offer.current(
             session,

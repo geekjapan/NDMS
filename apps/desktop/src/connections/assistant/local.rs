@@ -13,7 +13,7 @@ use ndms_session::{ProjectSession, Stamp, TrackId};
 use super::{
     Mode,
     history::Turn,
-    tools::{Call, Offer, Run},
+    tools::{Call, Offer, Published, Run, Sharing},
 };
 use crate::theme;
 
@@ -48,6 +48,7 @@ pub(super) struct LocalPanel {
     question: String,
     enabled: bool,
     offer_tools: bool,
+    sharing: Sharing,
     pub(super) pinned: Vec<String>,
     model: Option<LocalModel>,
     pending: Option<Pending>,
@@ -98,6 +99,7 @@ impl LocalPanel {
     pub fn cancel(&mut self) {
         self.pinned.clear();
         self.offer_tools = false;
+        self.sharing = Sharing::default();
         self.cancel_request();
         self.cancel_discovery();
         self.answer = None;
@@ -169,7 +171,10 @@ impl LocalPanel {
             .as_ref()
             .and_then(|p| p.run.as_ref())
             .or(self.continuation.as_ref());
-        if let Some(run) = active
+        if active.is_some_and(|run| run.offer.script_context.as_deref() != access.script_context) {
+            self.cancel();
+            self.status = Some("The focused script changed. Send a fresh request.");
+        } else if let Some(run) = active
             && let Err(reason) = run.offer.current(
                 access.session,
                 target.map(|t| t.track),
@@ -528,17 +533,25 @@ impl LocalPanel {
         let can_offer = !access.chat_full && (mode == Mode::Ask || target.is_some());
         let offer = access.session.filter(|_| can_offer).and_then(|session| {
             ui.checkbox(&mut self.offer_tools, "Offer tools")
-                .on_hover_text("Include matching built-in tools and enabled tools you published. Review each call before it runs.");
-            (self.offer_tools && !request.is_empty()).then(|| {
-                Offer::new(
+                .on_hover_text("Show built-in tools and choose which published tools to include. Review each call before it runs.");
+            if !self.offer_tools {
+                self.sharing = Sharing::default();
+                return None;
+            }
+            let published = Published::collect(access.scripts, session);
+            published.choose(ui,mode,&mut self.sharing);
+            (!request.is_empty()).then(|| {
+                let mut offer = Offer::new(
                     session,
-                    access.scripts,
+                    published.shared(&self.sharing),
                     target.map(|t| t.track),
                     access.device,
                     request,
                     access.previous,
                     &self.pinned,
-                )
+                );
+                offer.script_context = access.script_context.map(str::to_owned);
+                offer
             })
         });
         let submission = match (mode, context) {
@@ -558,7 +571,10 @@ impl LocalPanel {
                     "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. Use trackId {} for the selected track.{device} Request: {request}",
                     serde_json::json!(track)
                 );
-                Some((Some(context.target), prompt))
+                Some((
+                    Some(context.target),
+                    ask_prompt(&prompt, access.script_context),
+                ))
             }
             (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)

@@ -186,8 +186,22 @@ impl AssistantPanel {
             self.status = None;
         }
         ui.separator();
+        let script_context = if !recording && self.local.enabled() {
+            scripts
+                .filter(|(_, visible)| *visible)
+                .map(|(panel, _)| panel)
+                .zip(session)
+                .and_then(|(scripts, session)| scripts.assistant_script_context(session))
+        } else {
+            None
+        };
         if self.tool.is_some() {
-            return self.show_tool(ui, session, scripts.map(|(panel, _)| panel));
+            return self.show_tool(
+                ui,
+                session,
+                scripts.map(|(panel, _)| panel),
+                script_context.as_deref(),
+            );
         }
         if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
@@ -211,15 +225,6 @@ impl AssistantPanel {
                     session,
                 })
             })
-        } else {
-            None
-        };
-        let script_context = if !recording && mode == Mode::Ask && self.local.enabled() {
-            scripts
-                .filter(|(_, visible)| *visible)
-                .map(|(panel, _)| panel)
-                .zip(session)
-                .and_then(|(scripts, session)| scripts.assistant_script_context(session))
         } else {
             None
         };

@@ -13,6 +13,7 @@ struct Fixture {
     panel: AssistantPanel,
     session: ProjectSession,
     scripts: ScriptPanel,
+    scripts_visible: bool,
     ctx: egui::Context,
 }
 
@@ -34,6 +35,7 @@ impl Fixture {
             panel,
             session,
             scripts: Default::default(),
+            scripts_visible: false,
         }
     }
 
@@ -41,7 +43,8 @@ impl Fixture {
         let track = (self.panel.mode == Mode::Act).then_some(self.panel.draft.track.unwrap());
         Offer::new(
             &self.session,
-            Some(&self.scripts),
+            Published::collect(Some(&self.scripts), &self.session)
+                .shared(&self.panel.local.sharing),
             track,
             self.panel.draft.device,
             query,
@@ -74,7 +77,7 @@ impl Fixture {
                         ui,
                         Some(&self.session),
                         false,
-                        Some((&self.scripts, false)),
+                        Some((&self.scripts, self.scripts_visible)),
                     ) {
                         assert!(matches!(action, AssistantAction::PollTool));
                         self.panel.poll_tool(
@@ -237,6 +240,42 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
     assert!(user_names(&fixture).is_empty());
     publish(&mut fixture.scripts, &mut fixture.session, 0, true);
     publish(&mut fixture.scripts, &mut fixture.session, 1, false);
+    assert!(
+        user_names(&fixture).is_empty(),
+        "MCP publication alone does not opt in to model access"
+    );
+    fixture.scripts_visible = true;
+    let (listener, stream, first) = fixture.start("Check tempo");
+    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("00000000-0000-4000-8000-000000000001"));
+    assert!(!first.to_string().contains("nota.set_tempo"));
+    assert!(!first["tools"].to_string().contains("user_check_tempo"));
+    suggest(stream, "search", "find_tools", json!({"query":"tempo"}));
+    fixture.wait_for("Run tool");
+    fixture.click("Run tool");
+    fixture.settle();
+    fixture.click("Continue with result");
+    let (stream, search) = read_model_request(&listener);
+    assert!(!search.to_string().contains("user_check_tempo"));
+    reply(stream, json!({"content":"Ready to check"}));
+    fixture.wait_for("Ready to check");
+    fixture.click("Offer user_check_tempo");
+    assert_eq!(user_names(&fixture), ["user_check_tempo"]);
+    fixture.click("Send to local model");
+    let (stream, shared) = read_model_request(&listener);
+    assert!(shared["tools"].to_string().contains("user_check_tempo"));
+    assert!(!shared.to_string().contains("user_adjust_tempo"));
+    suggest(stream, "check", "user_check_tempo", json!({}));
+    fixture.wait_for("Run tool");
+    fixture.click("Run tool");
+    fixture.settle();
+    fixture.wait_for("Continue with result");
+    fixture.scripts_visible = false;
+    assert!(control(&fixture.frame(vec![]), "Continue with result").is_none());
+    assert_no_request(&listener);
+    fixture.click("Offer tools");
+    fixture.click("Offer user_check_tempo");
+    fixture.click("Offer user_adjust_tempo");
     assert_eq!(
         user_names(&fixture),
         ["user_check_tempo", "user_adjust_tempo"]
