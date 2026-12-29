@@ -232,7 +232,15 @@ struct AfterExit {
 }
 
 impl AfterExit {
-    fn finish(mut self, cli_safe_graphics: bool) -> std::io::Result<()> {
+    fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
+        self.finish_with(cli_safe_graphics, |command| command.spawn().map(|_| ()))
+    }
+
+    fn finish_with(
+        mut self,
+        cli_safe_graphics: bool,
+        launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let exe = match &mut self.update {
             Some(update) => update.apply()?,
             None => std::env::current_exe()?,
@@ -241,7 +249,7 @@ impl AfterExit {
             let mut command = startup::restart_command(exe, project, cli_safe_graphics, settings);
             #[cfg(target_os = "linux")]
             settings::graphics::mesa::clear_restart_override(&mut command);
-            if let Err(error) = command.spawn() {
+            if let Err(error) = launch(&mut command) {
                 if let Some(mut update) = self.update {
                     update.restore()?;
                 }

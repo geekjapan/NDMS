@@ -664,6 +664,29 @@ mod update_flow {
 
     #[test]
     #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f1964_rejected_relaunch_restores_the_original_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut view = fixture(root.path());
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        click(&mut view, "Apply and restart");
+        view.app.finish_shutdown();
+        let exit = view.app.restart.take().unwrap();
+        let result = exit.finish_with(false, |command| {
+            assert_eq!(active(root.path()), "2.1.0");
+            assert!(Path::new(command.get_program()).starts_with(root.path().join("sandbox")));
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(active(root.path()), VERSION);
+        assert!(!root.path().join("restarted").exists());
+    }
+
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
     fn f1964_shutdown_failure_or_unexpected_exit_never_installs_or_relaunches() {
         for approved in [false, true] {
             let root = tempfile::tempdir().unwrap();

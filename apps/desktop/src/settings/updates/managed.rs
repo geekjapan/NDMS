@@ -20,6 +20,42 @@ const DESKTOP: &str = "NDMS.AppDir/usr/bin/ndms-desktop";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const PYTHON: &str = "/usr/bin/python3";
 
+fn interpreter() -> &'static str {
+    // On macOS the system shim can predate the standard-library modules
+    // used by the distribution verifier. Never search the caller's PATH.
+    #[cfg(target_os = "macos")]
+    {
+        const FRAMEWORK: &str = "/Library/Frameworks/Python.framework/Versions/Current/bin/python3";
+        if Path::new(FRAMEWORK).is_file() {
+            return FRAMEWORK;
+        }
+    }
+    PYTHON
+}
+
+fn verifier() -> Command {
+    let mut command = Command::new(interpreter());
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-I", "-B", "-S", "-c"]);
+    command
+}
+
+fn update_dir(parent: Option<&Path>) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".ndms-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    match parent {
+        Some(path) => builder.tempdir_in(path),
+        None => builder.tempdir(),
+    }
+}
+
 fn target() -> String {
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "macos") {
@@ -45,6 +81,9 @@ pub(super) struct Asset {
 
 impl Asset {
     pub(super) fn select(tag: &str, assets: &[Value]) -> Option<Self> {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return None;
+        }
         Self::for_target(tag, assets, &target())
     }
 
@@ -172,13 +211,24 @@ pub(super) struct Installation {
 impl Installation {
     pub(super) fn running() -> Option<Self> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
-            || !Path::new(PYTHON).is_file()
+            || !Path::new(interpreter()).is_file()
         {
             return None;
         }
         let exe = std::env::current_exe().ok()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if cfg!(target_os = "macos") {
+            if ![
+                "/usr/bin/hdiutil",
+                "/usr/bin/codesign",
+                "/usr/bin/lipo",
+                "/usr/bin/otool",
+            ]
+            .into_iter()
+            .all(|tool| Path::new(tool).is_file())
+            {
+                return None;
+            }
             return Self::bundle(&exe);
         }
         if !cfg!(target_os = "linux")
@@ -284,7 +334,7 @@ impl Installation {
     fn run(&self, step: &str, version: &str, digest: &str, source: &Path) -> io::Result<String> {
         // Load only the tools that were built into this copy of NDMS. The
         // downloaded payload and the user's working directory are never imports.
-        let tools = tempfile::tempdir()?;
+        let tools = update_dir(None)?;
         macro_rules! bundle {
             ($($file:literal),+) => { $(
                 fs::write(tools.path().join($file), include_bytes!(concat!("../../../../../tools/package/", $file)))?;
@@ -298,12 +348,10 @@ impl Installation {
             "package.py",
             "update.py"
         );
-        let mut command = Command::new(PYTHON);
+        let mut command = verifier();
         command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .current_dir(tools.path())
-            .args(["-I", "-B", "-c", include_str!("managed.py")])
+            .arg(include_str!("managed.py"))
             .arg(tools.path())
             .arg(step)
             .arg(&self.root)
@@ -424,13 +472,21 @@ impl Download {
         let worker = std::thread::Builder::new()
             .name("NDMS update".into())
             .spawn(move || {
-                let mut builder = tempfile::Builder::new();
-                builder.prefix(".ndms-update-");
-                let staging = match install.kind {
-                    Kind::Managed => builder.tempdir()?,
-                    _ => builder
-                        .tempdir_in(install.root.parent().ok_or(io::ErrorKind::InvalidInput)?)?,
-                };
+                let staging = update_dir(match install.kind {
+                    Kind::Managed => None,
+                    _ => Some(install.root.parent().ok_or(io::ErrorKind::InvalidInput)?),
+                })?;
+                // Check verifier prerequisites before requesting any release data.
+                let check = verifier()
+                    .current_dir(staging.path())
+                    .arg("import hashlib, sqlite3, tomllib; hashlib.file_digest")
+                    .output()?;
+                if !check.status.success() {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                if stop.check().is_err() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 let image = if let Some(receipt) = &asset.receipt {
                     let mut bytes = Vec::new();
                     download(
@@ -684,7 +740,7 @@ mod tests {
     #[test]
     #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
     fn f1964_standalone_appimage_swaps_only_the_approved_copy_and_can_restore() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{MetadataExt, symlink};
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();
         let (_, digest) = make_fixture(&root, true);
@@ -702,6 +758,10 @@ mod tests {
             Asset::select("v2.1.0", &[asset(&digest, image.metadata().unwrap().len())]).unwrap();
         let job = Download::start(install, offer, &digest, Some(image.clone())).unwrap();
         let mut ready = job.worker.join().unwrap().unwrap();
+        assert_eq!(
+            ready.staging.path().metadata().unwrap().mode() & 0o777,
+            0o700
+        );
         assert_eq!(fs::read(&old).unwrap(), original);
         assert_eq!(ready.apply().unwrap(), old);
         assert_eq!(fs::read(&old).unwrap(), fs::read(&image).unwrap());
