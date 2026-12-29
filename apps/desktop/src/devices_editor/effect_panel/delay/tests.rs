@@ -180,6 +180,9 @@ fn render_graph(
                 let mut commands = Vec::new();
                 if let Some(scope) = partial {
                     let mut panel = Panel {
+                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                            session, card.id,
+                        ),
                         ctx: ui.ctx().clone(),
                         card,
                         stamp: session.stamp(),

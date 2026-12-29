@@ -118,6 +118,11 @@ impl ToolSelector {
         Self { tools, index }
     }
 
+    /// Whether this is one of the built-in tools.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name == name)
+    }
+
     /// The owner supplies a fresh list of approved publications for each request.
     pub fn rank<'a>(
         &'a self,

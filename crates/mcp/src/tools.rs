@@ -467,8 +467,8 @@ static TOOLS: &[Tool] = &[
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
     tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?" = 20),
-    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe a project audio clip up to 30 seconds into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?" = "harmony"),
-    tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip up to 30 seconds into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
+    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe the first 30 million source frames of a project audio clip into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?" = "harmony"),
+    tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip from 0.1 seconds to 10 minutes into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
     tool!(
         "list_ai_models",
         ["ai"],
@@ -517,10 +517,10 @@ static TOOLS: &[Tool] = &[
         "list_user_tools",
         ["scripting"],
         ScriptView,
-        "List the selected user tool whose approved source the owner shares."
+        "List the user tool whose approved source the owner shares, and the drafts you sent that still wait for the owner."
     ),
-    tool!("read_user_tool", ["scripting"], ScriptView, "Read the source and declaration of the owner-shared tool. Omit id for the selected tool.", "id":"string?"),
-    tool!("draft_user_tool", ["scripting"], HostChange, "Propose JavaScript for the Scripts editor. Use export default tool({name, description, can, params, run(args) { … }}) to declare a tool. Omit id for a new script. Returns the item UUID after a syntax check. Saving and approving execution are owner actions.", "source":"string","id":"string?","request":"string?"),
+    tool!("read_user_tool", ["scripting"], ScriptView, "Read the source, declaration and waiting draft of the owner-shared tool. Omit id for the selected tool. An id from your own waiting drafts returns the draft text.", "id":"string?"),
+    tool!("draft_user_tool", ["scripting"], HostChange, "Propose JavaScript for the Scripts editor. Use export default tool({name, description, can, params, run(args) { … }}) to declare a tool. Omit id for a new script. Several items can hold a draft at once. A second draft for the same item replaces the first. Returns the item UUID after a syntax check. Saving and approving execution are owner actions.", "source":"string","id":"string?","request":"string?"),
     tool!("draft_tool_patch", ["scripting"], HostChange, "Propose a Nota v1 tool patch as JSON text. Omit id for a new item. The owner reviews the draft before saving it.", "patch":"string","id":"string?","request":"string?"),
     tool!("draft_custom_device", ["scripting"], HostChange, "Propose text DSP or a Nota v1 patch for a Custom audio effect. The owner reviews the draft in the device editor.", "trackId":"integer","deviceIndex":"integer","source":"string","request":"string?"),
     tool!("set_track_arm", ["mixer"], Change, "Change the saved track arming flag.", "trackId":"integer","armed":"boolean"),
@@ -1261,13 +1261,9 @@ pub(crate) fn edit(
             Ok(json!(session.track_id(position)))
         }
         "add_instrument_track" => {
-            let kind = args["kind"]
-                .as_u64()
-                .and_then(|kind| u32::try_from(kind).ok())
-                .filter(|kind| DeviceKind::supports_builtin_instrument(*kind))
-                .ok_or("Unsupported built-in instrument kind")?;
+            let command = assistant::creation(name, args, session)?;
             let position = items(&session.document().manifest()["tracks"]).len();
-            apply(session, &[Command::CreateInstrumentTrack { kind }])?;
+            apply(session, &[command])?;
             Ok(json!(session.track_id(position)))
         }
         "group_tracks" => {
@@ -1284,16 +1280,10 @@ pub(crate) fn edit(
             Ok(json!(session.track_id(position)))
         }
         "add_midi_clip" => {
-            let (track, value) = track_at(session, args)?;
+            let (_, value) = track_at(session, args)?;
             let index = items(&value["midiClips"]).len();
-            apply(
-                session,
-                &[Command::CreateMidiClip {
-                    track,
-                    start_beat: number(&args["startBeat"], f64::NAN),
-                    length_beats: number(&args["lengthBeats"], f64::NAN),
-                }],
-            )?;
+            let command = assistant::creation(name, args, session)?;
+            apply(session, &[command])?;
             Ok(json!(index))
         }
         "move_clip" | "trim_clip" => {
@@ -1343,7 +1333,12 @@ pub(crate) fn edit(
             )?;
             Ok(Value::Null)
         }
-        "add_notes" | "set_clip_notes" | "clear_notes" => {
+        "add_notes" => {
+            let command = assistant::creation(name, args, session)?;
+            apply(session, &[command])?;
+            Ok(Value::Null)
+        }
+        "set_clip_notes" | "clear_notes" => {
             let (track, value) = track_at(session, args)?;
             let (kind, index, _) = clip_at(value, args)?;
             if kind != ClipKind::Midi {
@@ -1356,20 +1351,14 @@ pub(crate) fn edit(
                     |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
                 )?
             };
-            let command = if name == "add_notes" {
-                Command::AppendMidiNotes {
+            apply(
+                session,
+                &[Command::ReplaceMidiNotes {
                     track,
                     index,
                     notes,
-                }
-            } else {
-                Command::ReplaceMidiNotes {
-                    track,
-                    index,
-                    notes,
-                }
-            };
-            apply(session, &[command])?;
+                }],
+            )?;
             Ok(Value::Null)
         }
         "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {
@@ -1530,7 +1519,7 @@ pub(crate) fn edit(
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
         return Ok(Command::SetTempo {
-            bpm: number(&args["bpm"], f64::NAN),
+            bpm: number(&args["bpm"], f64::NAN).clamp(20.0, 300.0),
         });
     }
     let track = track_id(args)?;

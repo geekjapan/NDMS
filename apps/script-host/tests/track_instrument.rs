@@ -118,7 +118,8 @@ fn replacement_preserves_indexed_automation_links_and_track_content() {
             1,
             false,
             false,
-            [[3, "volume"], [4, "device_param"]]
+            // Nota lists every lane (AutomationTools.cs:35-50). Lane 0 was the rack's first macro.
+            [[0, "device_param"], [3, "volume"], [4, "device_param"]]
         ])
     );
     let new = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
