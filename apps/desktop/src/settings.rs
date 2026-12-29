@@ -763,6 +763,11 @@ impl Language {
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
             "Select a Session clip first." => "先にセッションのクリップを選んでください。",
+            "Take length" => "録音の長さ",
+            "Global" => "全体の設定",
+            "When the take lands" => "録音が終わったら",
+            "Launch the next scene" => "次のシーンを起動",
+            "Next scene" => "次のシーン",
             "Clip edit" => "クリップの編集",
             "Copy a clip before pasting." => "先にクリップをコピーしてください。",
             "Paste a MIDI clip onto an instrument track, or an audio clip onto an audio track." => {

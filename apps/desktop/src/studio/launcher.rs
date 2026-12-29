@@ -23,6 +23,7 @@ use super::{
 
 use super::authoring::{SlotAddress, Target};
 
+mod next_take;
 mod slot_length;
 
 const EDIT_WIDTH: f32 = 27.0;
@@ -66,6 +67,8 @@ struct TrackColumn {
     effective_color: usize,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
+    /// Empty slots that prepare their next take.
+    next_takes: BTreeMap<usize, next_take::NextTake>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -167,7 +170,7 @@ impl SessionGrid {
                     _ => TrackKind::Return,
                 };
                 let source_slots = array(&track["sessionSlots"]);
-                let slots = source_slots
+                let slots: BTreeMap<_, _> = source_slots
                     .iter()
                     .filter(|_| kind.editable())
                     .filter_map(|slot| {
@@ -213,6 +216,13 @@ impl SessionGrid {
                     edit_link: track["editLink"] == true,
                     color: track["colorIndex"].as_i64().unwrap_or(-1),
                     effective_color: track_palette_index(source, track_index),
+                    next_takes: ["sessionTakeLengths", "sessionLandingRules"]
+                        .into_iter()
+                        .flat_map(|field| array(&track[field]))
+                        .map(|row| index(&row["scene"]).unwrap_or(0))
+                        .filter(|scene| *scene < scene_count && !slots.contains_key(scene))
+                        .map(|scene| (scene, next_take::NextTake::read(track, scene)))
+                        .collect(),
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -1279,6 +1289,15 @@ impl GridControls<'_> {
                 (self.stamp, self.held),
                 if launch_only { EDIT_WIDTH } else { width },
             );
+            next_take::paint(
+                ui,
+                grid,
+                grid.slot_meter(self.launch),
+                track,
+                scene,
+                launch.rect,
+                self.track_menu.language,
+            );
             let body = filled.map(|slot| {
                 let response = ui
                     .push_id((self.stamp.revision, track.id, scene), |ui| {
@@ -1512,7 +1531,7 @@ impl GridControls<'_> {
         let tr = |label: &'static str| language.text(label);
         let live = self.launch.and_then(|launch| launch.slots.as_ref());
         let Some(slot) = column.slots.get(&scene) else {
-            self.empty_slot_menu(ui, column, scene);
+            self.empty_slot_menu(ui, grid, column, scene);
             return;
         };
         let place = format!("{} · {} {}", column.name, tr("Scene"), scene + 1);
@@ -1608,7 +1627,13 @@ impl GridControls<'_> {
         });
     }
 
-    fn empty_slot_menu(&mut self, ui: &mut Ui, column: &TrackColumn, scene: usize) {
+    fn empty_slot_menu(
+        &mut self,
+        ui: &mut Ui,
+        grid: &SessionGrid,
+        column: &TrackColumn,
+        scene: usize,
+    ) {
         let track = column.id;
         let target = Target::Slot { track, scene };
         let language = self.track_menu.language;
@@ -1656,8 +1681,9 @@ impl GridControls<'_> {
                 enabled,
             });
         }
-        ui.separator();
         ui.add_enabled_ui(editable, |ui| {
+            self.next_take_menu(ui, grid, column, scene);
+            ui.separator();
             self.cell_item(ui, target, (Glyph::Paste, "Paste", Shortcut::EditPaste));
             ui.separator();
             self.add_track_menu(ui, track);

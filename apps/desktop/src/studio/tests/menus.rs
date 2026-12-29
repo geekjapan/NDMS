@@ -420,3 +420,75 @@ fn f1933_a_scene_pastes_only_clips_copied_in_the_arrangement() {
     grid.output(vec![], Modifiers::NONE);
     assert_eq!(grid.slots(0), [(0, "Lead".into()), (1, "Lead".into())]);
 }
+
+#[test]
+fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
+    let mut grid = Grid::new();
+    let slot = "Edit slot on Keys in scene 3";
+    let before = grid.session().document().manifest().clone();
+    let pick = |grid: &mut Grid, submenu: &str, row: &str| {
+        grid.menu_of(slot);
+        grid.click(submenu);
+        grid.output(vec![], Modifiers::NONE);
+        grid.output(vec![], Modifiers::NONE);
+        grid.click(row);
+        grid.output(vec![], Modifiers::NONE)
+    };
+    let saved =
+        |grid: &Grid, rows: &str| grid.session().document().manifest()["tracks"][0][rows].clone();
+    let menu = grid.menu_of(slot);
+    assert_rows(
+        &menu,
+        &[
+            "Remove stop button",
+            "Take length",
+            "When the take lands",
+            "Paste",
+        ],
+    );
+    text(&menu, "Global (Open)");
+    text(&menu, "Off");
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    let cell = pick(&mut grid, "Take length", "2 bars");
+    assert_eq!(
+        saved(&grid, "sessionTakeLengths"),
+        json!([{"scene": 2, "mode": 2, "bars": 2, "beats": 0}])
+    );
+    text(&cell, "2 bars");
+    let cell = pick(&mut grid, "When the take lands", "Launch Opening");
+    assert_eq!(
+        saved(&grid, "sessionLandingRules"),
+        json!([{"scene": 2, "action": 2, "targetScene": 0, "quantBeats": -1.0}])
+    );
+    text(&cell, "→ Opening");
+
+    let menu = grid.menu_of(slot);
+    text(&menu, "2 bars");
+    grid.click("Take length");
+    grid.output(vec![], Modifiers::NONE);
+    let submenu = grid.output(vec![], Modifiers::NONE);
+    let tree = submenu.platform_output.accesskit_update.as_ref().unwrap();
+    let rows: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == accesskit::Role::RadioButton)
+        .map(|(_, node)| (node.label().unwrap_or_default(), node.toggled()))
+        .collect();
+    assert_eq!(rows.len(), 8, "{rows:?}");
+    for (label, toggled) in rows {
+        let chosen = label == "2 bars";
+        assert_eq!(toggled, Some(accesskit::Toggled::from(chosen)), "{label}");
+    }
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    grid.undo();
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+    let cell = grid.output(vec![], Modifiers::NONE);
+    assert!(
+        shapes(&cell)
+            .into_iter()
+            .all(|shape| !matches!(shape, Shape::Text(text) if text.galley.text() == "2 bars"))
+    );
+}

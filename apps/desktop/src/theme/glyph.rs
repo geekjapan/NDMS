@@ -28,6 +28,7 @@ pub(crate) enum Glyph {
     Split,
     Stems,
     Stop,
+    Tick,
     Trash,
 }
 
@@ -202,6 +203,7 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             }
         }
         Glyph::Stop => pen.block((-0.5, -0.5, 1., 1.)),
+        Glyph::Tick => pen.line(&[(-0.36, 0.02), (-0.1, 0.28), (0.36, -0.26)]),
         Glyph::Trash => {
             pen.line(&[(-0.4, -0.24), (0.4, -0.24)]);
             pen.line(&[(-0.12, -0.26), (-0.12, -0.4), (0.12, -0.4), (0.12, -0.26)]);
