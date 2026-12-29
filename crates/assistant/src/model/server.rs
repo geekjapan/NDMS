@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use ureq::http::Uri;
+use ureq::tls::TlsConfig;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
-use super::{ChatModel, ModelAddress, ModelInfo, ModelProtocol, ToolSupport, valid_name};
+use super::{
+    ChatModel, ModelAddress, ModelInfo, ModelProtocol, Network, Proxy, ToolSupport, valid_name,
+};
 use crate::{AssistantError, Cancellation};
 
 const MAX_KEY_BYTES: usize = 1024;
@@ -62,10 +65,12 @@ pub struct ModelServer {
     protocol: ModelProtocol,
     address: ModelAddress,
     key: Option<ApiKey>,
+    network: Network,
 }
 
 impl ModelServer {
-    /// A server on another computer needs `allowed`, the user's permission to contact that address.
+    /// A server on another computer needs `allowed`, the user's permission to contact that address
+    /// through the proxy its [`Network`] names, if any.
     pub fn new(
         protocol: ModelProtocol,
         address: ModelAddress,
@@ -79,7 +84,12 @@ impl ModelServer {
             protocol,
             address,
             key,
+            network: Network::default(),
         })
+    }
+
+    pub fn with_network(self, network: Network) -> Self {
+        Self { network, ..self }
     }
 
     pub fn protocol(&self) -> ModelProtocol {
@@ -88,6 +98,11 @@ impl ModelServer {
 
     pub fn address(&self) -> &ModelAddress {
         &self.address
+    }
+
+    /// The proxy every request to this server goes through.
+    pub fn proxy(&self) -> Option<Proxy> {
+        self.network.proxy(&self.address)
     }
 
     /// Choose a model by name. This makes no request.
@@ -138,11 +153,18 @@ impl ModelServer {
         }
     }
 
-    /// No proxy and no redirects: the request goes to the address the user saw, or nowhere.
+    /// No redirects: the request goes to the address the user saw, or nowhere. The certificate
+    /// check always covers the server itself, also behind a proxy.
     pub(super) fn agent(&self, limit: Option<Duration>) -> ureq::Agent {
         let local = self.address.on_this_computer();
+        let proxy = self.proxy();
+        let mut tls = TlsConfig::builder();
+        if self.address.secure() || proxy.is_some() {
+            tls = tls.root_certs(self.network.roots());
+        }
         let config = ureq::Agent::config_builder()
-            .proxy(None)
+            .proxy(proxy.map(|proxy| proxy.connection()))
+            .tls_config(tls.build())
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(5)))

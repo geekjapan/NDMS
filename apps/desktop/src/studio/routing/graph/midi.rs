@@ -4,13 +4,6 @@
 
 use super::{Command, Language, ProjectSession, Strip, StudioInput, TrackId, Ui, egui, model};
 
-pub(super) fn hint(language: Language) -> &'static str {
-    match language {
-        Language::English => "Drag to another instrument’s MIDI input. Press Esc to cancel.",
-        Language::Japanese => "別の楽器の MIDI 入力へドラッグします。Esc でキャンセルできます。",
-    }
-}
-
 pub(super) fn inspect(
     ui: &mut Ui,
     session: &ProjectSession,

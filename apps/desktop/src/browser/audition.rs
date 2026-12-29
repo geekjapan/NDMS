@@ -30,7 +30,7 @@ use input::Input;
 
 pub(super) use demo::{Demo, SampleInput};
 
-pub(super) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
+pub(crate) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
 
 #[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {

@@ -644,6 +644,10 @@ fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> +
     })
 }
 
+pub(super) fn is_return(strips: &[Strip<'_>], track: Option<TrackId>) -> bool {
+    returns(strips).any(|(id, _)| Some(id) == track)
+}
+
 // Keep each source slot, including missing tracks. Editing a different cable must
 // never silently drop a source we cannot encode as a TrackId.
 pub(super) fn midi_slots(
