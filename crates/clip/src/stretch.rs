@@ -448,6 +448,39 @@ mod sampler_tests {
     use super::*;
 
     #[test]
+    fn sampler_keeps_sub_frame_precision_until_rounding_the_accumulated_input() {
+        let frames: Vec<_> = (0..32_000)
+            .map(|i| [((i * 53) % 997 - 498) as f32 / 2048.; 2])
+            .collect();
+        let render = |ratio: f64| {
+            let mut stretch = SamplerStretch::new(4800, 1200).unwrap();
+            let mut output = vec![[0.; 2]; 24_000];
+            for (index, block) in output.chunks_mut(16).enumerate() {
+                stretch.render(
+                    SamplerStretchInput {
+                        frames: &frames,
+                        region: 0.0..frames.len() as f64,
+                        source_step: 1.,
+                        reverse: false,
+                        ratio: ratio as _,
+                        pitch: 1.25,
+                        formant: 0.,
+                    },
+                    (index == 0).then_some(0.),
+                    block,
+                );
+            }
+            output
+        };
+        // Both rates consume just under 16.5 frames per block. Rounding the
+        // rate to f32 first moves one of them onto the half-frame boundary.
+        let a = render(1.031_249_99);
+        let b = render(1.031_249_8);
+        assert!(a.iter().any(|f| f[0].abs() > 0.1));
+        assert!(a == b);
+    }
+
+    #[test]
     fn stretch_rejects_non_finite_restart() {
         let mut stretch = SamplerStretch::new(2048, 512).unwrap();
         let frames = vec![[0.4, 0.0]; 8192];
