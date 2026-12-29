@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use serde_json::{Value, json};
 
 use super::{
-    ChatModel, Event, MAX_REPLY_BYTES, Message, ModelProtocol, ModelReply, ToolDescriptor,
+    ChatModel, Conversation, Event, MAX_REPLY_BYTES, Message, ModelProtocol, ModelReply,
     parse_call, whole_message,
 };
 use crate::AssistantError;
@@ -26,13 +26,13 @@ struct Heard {
 }
 
 impl ChatModel {
-    /// Read a streamed reply and pass its text on as it arrives. Only the first tool call counts:
-    /// the user reviews one at a time, and the model asks again for the rest.
+    /// Read a streamed reply and pass its text on as it arrives. Tool calls count only when the
+    /// request `offered` tools.
     pub(super) fn read_stream(
         &self,
         agent: &ureq::Agent,
         body: &Value,
-        tools: &[ToolDescriptor],
+        offered: bool,
         send: &mpsc::Sender<Event>,
     ) -> Result<ModelReply, AssistantError> {
         let protocol = self.server.protocol();
@@ -88,7 +88,7 @@ impl ChatModel {
                 Event::Working
             });
         }
-        heard.finish(tools)
+        heard.finish(offered)
     }
 }
 
@@ -181,18 +181,22 @@ impl Heard {
         Ok(())
     }
 
-    fn finish(mut self, tools: &[ToolDescriptor]) -> Result<ModelReply, AssistantError> {
+    fn finish(mut self, offered: bool) -> Result<ModelReply, AssistantError> {
         if !self.ended && !self.cut {
             return Err(AssistantError::ModelUnavailable);
         }
-        self.calls.sort_by_key(|(index, _)| *index);
-        if let Some((_, call)) = self.calls.first_mut() {
-            // A tool without parameters may come with no arguments at all.
-            let arguments = &mut call["function"]["arguments"];
-            if arguments.is_null() || arguments == "" {
-                *arguments = json!({});
-            }
-            return parse_call(call, tools);
+        if offered && !self.calls.is_empty() {
+            self.calls.sort_by_key(|(index, _)| *index);
+            // One call past the limit is enough to know that the model wanted more.
+            self.calls.truncate(Conversation::MAX_STEPS + 1);
+            return Ok(ModelReply::Tools {
+                text: self.text,
+                calls: self
+                    .calls
+                    .iter()
+                    .map(|(_, call)| parse_call(call))
+                    .collect::<Result<_, _>>()?,
+            });
         }
         if self.text.trim().is_empty() {
             return Err(AssistantError::EmptyReply);
