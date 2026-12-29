@@ -223,7 +223,7 @@ fn lens_requests_export_only_on_explicit_click_with_exact_mono_capture() {
 }
 
 #[test]
-fn synced_scope_uses_live_beat_span_without_exporting_the_triggered_window() {
+fn synced_scope_keeps_the_beat_grid_and_exports_only_on_explicit_click() {
     let ctx = editor::test_context();
     let mut song = session(22);
     set(&mut song, 0, 0.5);
@@ -246,18 +246,40 @@ fn synced_scope_uses_live_beat_span_without_exporting_the_triggered_window() {
 
     let (output, edits, request) = frame_with_request(&ctx, &song, vec![], 265.0, live);
     assert!(has_text(&output, "0.25 beats · 120.0 BPM"));
-    assert!(!has_text(&output, "Export WAV") && !has_text(&output, "Δt"));
+    // LensDeviceBody.cs:353–379, 416–436, 541–543 keeps the cursor panel
+    // during Sync. LensScopeView ignores graph gestures on the beat grid.
+    assert!(has_text(&output, "Export WAV") && has_text(&output, "Δt"));
     assert!(edits.is_empty() && request.is_none());
+    let export = editor::text_position(&output.shapes, "Export WAV");
+    let mut expected = [0.; 16384];
+    let n = observer.read_layer_wave(3, &mut expected);
+    assert!(n > 0);
+    let events = vec![
+        Event::PointerMoved(export),
+        button(export, true),
+        button(export, false),
+    ];
+    let (_, edits, request) = frame_with_request(&ctx, &song, events, 265.0, live);
+    assert!(edits.is_empty());
+    assert!(
+        matches!(request, Some(Request::ExportMono("Nota Lens capture.wav", 48_000, samples)) if samples == expected[..n])
+    );
+    set(&mut song, 25, 0.);
+    let (traces, _, request) = frame_with_request(&ctx, &song, vec![], 265., live);
+    assert!(!has_text(&traces, "Export WAV") && !has_text(&traces, "Δt"));
+    assert!(has_text(&traces, "Holdoff ms") && request.is_none());
 }
 
 #[test]
 fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
+    // LensDeviceBody.cs:112–113, 223, 253, 298, 361–368 puts the changing
+    // time unit on the value and keeps the control label stable.
     let ctx = editor::test_context();
     let mut song = session(22);
     let draw = |song: &ProjectSession| frame_with_live(&ctx, song, vec![], 700., None).0;
     let spectrum = draw(&song);
     for name in [
-        "Average", "Smooth %", "Decay s", "Tilt dB", "Floor dB", "Peak s", "Top dB", "Range dB",
+        "Average", "Smooth %", "Decay", "Tilt dB", "Floor dB", "Peak", "Top dB", "Range dB",
     ] {
         editor::text_position(&spectrum.shapes, name);
     }
@@ -279,12 +301,12 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
     set(&mut song, 0, 0.5);
     let scope = draw(&song);
     for name in [
-        "Time/Div ms",
+        "Time/Div",
         "Volt/Div",
         "Trig level",
         "Key gain dB",
         "Holdoff ms",
-        "Persist s",
+        "Persist",
         "Traces",
         "Bright %",
     ] {
@@ -293,13 +315,7 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
     assert!(!has_text(&scope, "Export WAV"));
     set(&mut song, 25, 1.);
     let cursors = draw(&song);
-    for name in [
-        "A pos ms",
-        "B pos ms",
-        "Re-arm",
-        "Export WAV",
-        "Snap to peaks",
-    ] {
+    for name in ["A pos", "B pos", "Re-arm", "Export WAV", "Snap to peaks"] {
         editor::text_position(&cursors.shapes, name);
     }
     assert!(!has_text(&cursors, "Holdoff ms"));
@@ -307,6 +323,7 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
 
 #[test]
 fn f1490_lens_units_edit_the_saved_scale_timebase_and_fft() {
+    // Adaptive readout labels per LensDeviceBody.cs:112–113, 223, 253, 367–368.
     use super::super::{color::tests::click, tests::reopen};
     use egui::accesskit::{Action, ActionData, ActionRequest};
     let ctx = editor::test_context();
@@ -349,12 +366,12 @@ fn f1490_lens_units_edit_the_saved_scale_timebase_and_fft() {
     };
     enter(&mut song, "Top dB", -21., 13, 0.75);
     enter(&mut song, "Average", 13., 6, 0.8);
-    enter(&mut song, "Decay s", 0.05, 8, 0.);
+    enter(&mut song, "Decay", 0.05, 8, 0.);
     press(&mut song, "Scope");
-    enter(&mut song, "Time/Div ms", 0.2, 15, 1. / 3.);
+    enter(&mut song, "Time/Div", 0.2, 15, 1. / 3.);
     enter(&mut song, "Volt/Div", 0.2, 16, 0.5);
     press(&mut song, "Cursors");
-    enter(&mut song, "B pos ms", 1.2, 27, 0.75);
+    enter(&mut song, "B pos", 1.2, 27, 0.75);
     press(&mut song, "Waterfall");
     press(&mut song, "Blackman-Harris");
     press(&mut song, "16384");
@@ -384,4 +401,29 @@ fn f1490_lens_units_edit_the_saved_scale_timebase_and_fft() {
         song.redo(song.stamp()).unwrap();
     }
     assert_eq!(song.document().manifest()["tracks"][0]["devices"][0], *row);
+}
+
+#[test]
+fn lens_time_readouts_choose_units_with_the_native_thresholds() {
+    let ctx = editor::test_context();
+    let mut song = session(22);
+    let draw = |song: &ProjectSession| frame_with_live(&ctx, song, vec![], 700., None).0;
+    set(&mut song, 8, 0.);
+    set(&mut song, 12, 1.);
+    let top = draw(&song);
+    assert!(has_text(&top, "50 ms"));
+    assert!(has_text(&top, "30.0 s"));
+    set(&mut song, 0, 0.5);
+    set(&mut song, 15, 0.);
+    set(&mut song, 22, 1.);
+    let low = draw(&song);
+    assert!(has_text(&low, "20 µs"));
+    assert!(has_text(&low, "2.0 s"));
+    set(&mut song, 25, 1.);
+    set(&mut song, 26, 0.25);
+    assert!(has_text(&draw(&song), "40 µs"));
+    set(&mut song, 15, 1.);
+    let high = draw(&song);
+    assert!(has_text(&high, "20.00 ms"));
+    assert!(has_text(&high, "40.00 ms"));
 }

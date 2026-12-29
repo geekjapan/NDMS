@@ -19,7 +19,7 @@ const KEY: Color32 = TRACKS[0];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, controls: &Controls) {
     let synced = on(panel, 37);
-    let cursors = !synced && on(panel, 25);
+    let cursors = on(panel, 25);
     ui.horizontal_wrapped(|ui| {
         controls.toggle(ui, panel, 37, "Sync");
         if synced {
@@ -39,9 +39,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     });
     ui.horizontal_wrapped(|ui| {
         controls.toggle(ui, panel, 21, "Afterglow");
-        if !synced {
-            controls.toggle(ui, panel, 25, "Cursors");
-        }
+        controls.toggle(ui, panel, 25, "Cursors");
         choices(ui, panel, controls, 41, &["Overlay", "Stacked"]);
         if cursors {
             controls.toggle(ui, panel, 28, "Snap to peaks");
@@ -51,12 +49,32 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     });
     if synced {
         draw_synced(ui, panel, height);
+        // The grid has no draggable trigger or cursors. The side panel
+        // still measures and exports the separate raw trigger capture.
+        if cursors {
+            let mut raw = [0.; RAW_MAX];
+            let mut trace = [0.; CURVE];
+            let (capture, rate) = read_capture(panel, &mut raw, &mut trace);
+            if capture.is_some() {
+                ui.small("Triggered capture");
+                measure(
+                    ui,
+                    panel,
+                    panel.value(26) as f32,
+                    panel.value(27) as f32,
+                    &trace,
+                );
+            }
+            capture_actions(ui, panel, capture, rate);
+        } else if let Some(scope) = panel.scope.get(..13) {
+            ui.small(format!("Vpp {:.3} · RMS {:.3}", scope[10], scope[11]));
+        }
     } else {
         draw_triggered(ui, panel, id, cursors, height);
     }
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!synced, |ui| {
-            controls.number(ui, panel, 15, ("Time/Div ms", "ms"), Log(0.02, 20.), 3);
+            super::time_number(ui, panel, controls, 15, "Time/Div", Log(0.02, 20.));
         });
         controls.number(ui, panel, 16, ("Volt/Div", ""), Log(0.02, 2.), 2);
         ui.add_enabled_ui(!synced, |ui| {
@@ -66,8 +84,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     if cursors {
         let span = Linear(span_ms(panel), 0.);
         ui.horizontal_wrapped(|ui| {
-            controls.number(ui, panel, 26, ("A pos ms", "ms"), span, 3);
-            controls.number(ui, panel, 27, ("B pos ms", "ms"), span, 3);
+            super::time_number(ui, panel, controls, 26, "A pos", span);
+            super::time_number(ui, panel, controls, 27, "B pos", span);
         });
     } else {
         if let Some(track) = controls.track {
@@ -92,12 +110,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         }
         ui.horizontal_wrapped(|ui| {
             controls.number(ui, panel, 40, ("Key gain dB", "db"), Linear(48., -24.), 1);
-            if !synced {
-                controls.number(ui, panel, 20, ("Holdoff ms", "ms"), Linear(200., 0.), 0);
-                controls.number(ui, panel, 22, ("Persist s", "s"), Log(0.05, 2.), 2);
-                controls.number(ui, panel, 23, ("Traces", ""), Linear(7., 1.), 0);
-                controls.number(ui, panel, 24, ("Bright %", "%"), PERCENT, 0);
-            }
+            controls.number(ui, panel, 20, ("Holdoff ms", "ms"), Linear(200., 0.), 0);
+            super::time_number(ui, panel, controls, 22, "Persist", Log(0.05, 2.));
+            controls.number(ui, panel, 23, ("Traces", ""), Linear(7., 1.), 0);
+            controls.number(ui, panel, 24, ("Bright %", "%"), PERCENT, 0);
         });
     }
 }
@@ -187,19 +203,8 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
     let painter = ui.painter().with_clip_rect(plot.rect);
     let (volts, key_gain) = scale(panel);
     let mut raw = [0.0; RAW_MAX];
-    let count = read(panel, 3, &mut raw);
-    let rate = panel.scope.get(18).copied().unwrap_or_default();
-    let capture = raw.get(..count).filter(|samples| {
-        panel.scope.len() >= 22
-            && samples.len() >= 2
-            && rate.is_finite()
-            && rate >= 1.0
-            && rate < u32::MAX as f32
-            && samples.iter().all(|sample| sample.is_finite())
-    });
     let mut trace = [0.; CURVE];
-    let capture = capture
-        .filter(|_| read(panel, 2, &mut trace) == CURVE && trace.iter().all(|p| p.is_finite()));
+    let (capture, rate) = read_capture(panel, &mut raw, &mut trace);
     let key = capture.is_some()
         && on(panel, 39)
         && panel.scope.get(20).is_some_and(|value| *value >= 0.5);
@@ -320,17 +325,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
             panel.scope[12], panel.scope[10], panel.scope[11]
         ));
         if cursors {
-            let delta_ms = (b - a).abs() * span_ms(panel) as f32;
-            let hz = if delta_ms > 0.0 {
-                1000.0 / delta_ms
-            } else {
-                0.0
-            };
-            let delta_v = sample(&trace, b) - sample(&trace, a);
-            ui.label(format!(
-                "Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}",
-                note(hz)
-            ));
+            measure(ui, panel, a, b, &trace);
         }
         panel.scope[9]
     } else {
@@ -359,27 +354,65 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
                 name,
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(panel.observer.is_some(), egui::Button::new("Re-arm"))
-                .clicked()
-            {
-                panel.device_action(0, 0, 0.0);
-            }
-            if ui
-                .add_enabled(capture.is_some(), egui::Button::new("Export WAV"))
-                .on_hover_text("Save the captured scope window")
-                .clicked()
-                && let Some(samples) = capture
-            {
-                panel.export_mono_wave(
-                    "Nota Lens capture.wav",
-                    rate.round() as u32,
-                    samples.to_vec(),
-                );
-            }
-        });
+        capture_actions(ui, panel, capture, rate);
     }
+}
+
+fn read_capture<'a>(
+    panel: &Panel<'_>,
+    raw: &'a mut [f32],
+    trace: &mut [f32; CURVE],
+) -> (Option<&'a [f32]>, f32) {
+    let count = read(panel, 3, raw);
+    let rate = panel.scope.get(18).copied().unwrap_or_default();
+    let capture = raw.get(..count).filter(|samples| {
+        panel.scope.len() >= 22
+            && samples.len() >= 2
+            && rate.is_finite()
+            && rate >= 1.0
+            && rate < u32::MAX as f32
+            && samples.iter().all(|sample| sample.is_finite())
+    });
+    let capture =
+        capture.filter(|_| read(panel, 2, trace) == CURVE && trace.iter().all(|p| p.is_finite()));
+    (capture, rate)
+}
+
+fn measure(ui: &mut Ui, panel: &Panel<'_>, a: f32, b: f32, trace: &[f32; CURVE]) {
+    let delta_ms = (b - a).abs() * span_ms(panel) as f32;
+    let hz = if delta_ms > 0.0 {
+        1000.0 / delta_ms
+    } else {
+        0.0
+    };
+    let delta_v = sample(trace, b) - sample(trace, a);
+    ui.label(format!(
+        "Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}",
+        note(hz)
+    ));
+}
+
+fn capture_actions(ui: &mut Ui, panel: &mut Panel<'_>, capture: Option<&[f32]>, rate: f32) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(panel.observer.is_some(), egui::Button::new("Re-arm"))
+            .clicked()
+        {
+            panel.device_action(0, 0, 0.0);
+        }
+        if ui
+            .add_enabled(capture.is_some(), egui::Button::new("Export WAV"))
+            .on_hover_text("Save the triggered scope window")
+            .clicked()
+            && let Some(samples) = capture
+        {
+            panel.export_mono_wave(
+                "Nota Lens capture.wav",
+                rate.round() as u32,
+                samples.to_vec(),
+            );
+        }
+    });
 }
 
 fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {

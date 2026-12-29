@@ -76,7 +76,7 @@ pub(super) fn show_at_height(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         spectrum::show(ui, panel, height);
         ui.horizontal_wrapped(|ui| {
             spectrum_controls(ui, panel, &controls);
-            controls.number(ui, panel, 12, ("Peak s", "s"), Log(0.5, 30.), 2);
+            time_number(ui, panel, &controls, 12, "Peak", Log(0.5, 30.));
             controls.number(ui, panel, 6, ("Average", ""), Linear(15., 1.), 0);
             controls.number(ui, panel, 13, ("Top dB", "db"), Linear(-60., 24.), 0);
             controls.number(ui, panel, 14, ("Range dB", "db"), Linear(90., 30.), 0);
@@ -100,9 +100,41 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     ui.horizontal_wrapped(|ui| spectrum_controls(ui, panel, controls));
 }
 
+// LensDeviceBody.cs:112–113. Keep numeric edits in the original scale,
+// including AccessKit and unit parsing. Only the readout changes units.
+fn time_number(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    index: usize,
+    label: &str,
+    scale: super::compact::Scale,
+) {
+    let millis = matches!(index, 15 | 26 | 27);
+    ui.scope(|ui| {
+        ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |value, _| {
+            if millis {
+                if value >= 1000. {
+                    format!("{:.2} s", value / 1000.)
+                } else if value >= 1. {
+                    format!("{value:.2} ms")
+                } else {
+                    format!("{:.0} µs", value * 1000.)
+                }
+            } else if value >= 1. {
+                format!("{value:.1} s")
+            } else {
+                format!("{:.0} ms", value * 1000.)
+            }
+        });
+        let (unit, decimals) = if millis { ("ms", 3) } else { ("s", 2) };
+        controls.number(ui, panel, index, (label, unit), scale, decimals);
+    });
+}
+
 fn spectrum_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     controls.number(ui, panel, 7, ("Smooth %", "%"), PERCENT, 0);
-    controls.number(ui, panel, 8, ("Decay s", "s"), Log(0.05, 8.), 2);
+    time_number(ui, panel, controls, 8, "Decay", Log(0.05, 8.));
     controls.number(ui, panel, 9, ("Tilt dB", "db"), Linear(9., 0.), 1);
     controls.number(ui, panel, 10, ("Floor dB", "db"), Linear(80., -120.), 0);
 }
