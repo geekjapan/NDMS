@@ -11,6 +11,10 @@ pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
 pub(super) const MIXER_HEADER: f32 = 32.;
 pub(super) const WINDOW_HEADER: f32 = 36.;
 
+pub(super) fn mixer_grip(ctx: &Context) -> i8 {
+    ctx.style().interaction.resize_grab_radius_side.ceil() as i8
+}
+
 pub(super) fn mixer_heights(ctx: &Context) -> crate::mixer::Heights {
     let mut heights = crate::mixer::heights(ctx, ctx.viewport_id());
     let chrome = MIXER_HEADER + 1. + 5. + ctx.style().spacing.item_spacing.y;
@@ -29,7 +33,7 @@ pub(super) fn fit_main_window(ctx: &Context, mixer: bool, detail: bool) {
         } else {
             MAIN_HEIGHT
         };
-        (chrome + other + mixer_heights(ctx).minimum)
+        (chrome + other + mixer_grip(ctx) as f32 + mixer_heights(ctx).minimum)
             .ceil()
             .max(620.)
     } else {

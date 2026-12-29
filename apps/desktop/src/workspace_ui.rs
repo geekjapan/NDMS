@@ -52,6 +52,8 @@ mod transport_readouts_tests;
 mod theme_offscreen;
 pub(crate) use theme_offscreen::{ScriptPreviews, render_theme};
 
+const INITIAL_SCENE_ROWS: usize = 8;
+
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
 
 pub(super) struct RecentProject {
@@ -120,6 +122,7 @@ impl Desktop {
         !detail_docked
             || height
                 >= dock::DETAIL_MAIN_HEIGHT
+                    + dock::mixer_grip(ctx) as f32
                     + dock::mixer_heights(ctx).minimum.min(short)
                     + detail::Tab::MIN_HEIGHT
     }
@@ -988,13 +991,15 @@ impl Desktop {
                             && !self.detached
                             && self.settings.current.session_grid == SessionGridOrientation::Down
                         {
-                            let rows = crate::studio::scene_count(&workspace.session).min(8);
+                            let rows = crate::studio::scene_count(&workspace.session)
+                                .min(INITIAL_SCENE_ROWS)
+                                as f32;
                             let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-                            let shortfall = (rows + 6) as f32 * row - ui.available_height();
+                            let gaps = rows + 4.;
+                            let shortfall = (gaps + 2.) * row - ui.available_height();
                             if shortfall > 0. {
-                                ui.spacing_mut().item_spacing.y = (ui.spacing().item_spacing.y
-                                    - shortfall / (rows + 4) as f32)
-                                    .max(1.);
+                                ui.spacing_mut().item_spacing.y =
+                                    (ui.spacing().item_spacing.y - shortfall / gaps).max(1.);
                             }
                         }
                         self.studio.show_session_with_layout(
@@ -1554,7 +1559,7 @@ impl Desktop {
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
-            dock::mixer_heights(ctx).minimum
+            dock::mixer_grip(ctx) as f32 + dock::mixer_heights(ctx).minimum
         } else {
             0.0
         };
@@ -1975,6 +1980,8 @@ impl Desktop {
             .as_ref()
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
+        let grip = dock::mixer_grip(ctx);
+        let available = area.height() - grip as f32;
         let heights = dock::mixer_heights(ctx);
         let mut fitted = heights;
         let main_height = if self.detail_docked() {
@@ -1994,10 +2001,11 @@ impl Desktop {
                 main = main.max(dock::MAIN_HEIGHT + 10. * row);
             }
             if scenes {
-                let rows = crate::studio::scene_count(&workspace.session).min(8);
-                main = main.max(dock::MAIN_HEIGHT + (3. + rows as f32) * row);
+                let rows =
+                    crate::studio::scene_count(&workspace.session).min(INITIAL_SCENE_ROWS) as f32;
+                main = main.max(dock::MAIN_HEIGHT + (2. + rows) * row);
             }
-            let space = area.height() - main;
+            let space = available - main;
             if browser || scenes {
                 let short = if browser {
                     dock::MIXER_HEADER + spacing.item_spacing.y + 2. * row
@@ -2013,15 +2021,15 @@ impl Desktop {
         let height = edge.size(
             ctx,
             &mut self.settings.current.dock_sizes.mixer,
-            area.height() - main_height,
+            available - main_height,
         );
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
-            .exact_height(height)
+            .exact_height(height + grip as f32)
             .frame(
                 panel(worn_surface(BASE, self.settings.preview().classic), 13, 5).inner_margin(
                     egui::Margin {
-                        top: 1,
+                        top: 1 + grip,
                         ..egui::Margin::symmetric(13, 5)
                     },
                 ),
@@ -2111,12 +2119,7 @@ impl Desktop {
                 {
                     ctx.request_discard("fit the mixer to the measured controls");
                 }
-                let layer =
-                    egui::LayerId::new(panel.layer_id().order, panel.id().with("mixer-splitter"));
-                ctx.set_sublayer(panel.layer_id(), layer);
-                let mut grip = panel.new_child(egui::UiBuilder::new().layer_id(layer));
-                grip.set_clip_rect(area);
-                edge.show(&grip, area, height, tr("Reset mixer height"));
+                edge.show(panel, area, height, tr("Reset mixer height"));
             });
     }
 
