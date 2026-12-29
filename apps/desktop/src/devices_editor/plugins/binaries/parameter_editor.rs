@@ -18,13 +18,29 @@ use crate::{
 #[test]
 #[ignore = "requires Xvfb, the sibling scanner and host, and a self-built VST2 without an editor"]
 fn vst2_without_gui_opens_the_parameter_editor() {
-    exercise(BinaryFormat::Vst2, "NDMS_TEST_VST2_NO_GUI", "Gain");
+    exercise(BinaryFormat::Vst2, "NDMS_TEST_VST2_NO_GUI", "Gain", false);
 }
 
 #[test]
 #[ignore = "requires Xvfb, the sibling scanner and host, and a self-built VST3 without an editor"]
 fn vst3_without_gui_opens_the_parameter_editor() {
-    exercise(BinaryFormat::Vst3, "NDMS_TEST_VST3_NO_GUI", "Linear gain");
+    exercise(
+        BinaryFormat::Vst3,
+        "NDMS_TEST_VST3_NO_GUI",
+        "Linear gain",
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires private Xvfb and the self-built VST3 editor fixture"]
+fn f1706_save_preset_with_the_native_vst3_editor_open() {
+    exercise(
+        BinaryFormat::Vst3,
+        "NDMS_TEST_VST3_EDITOR",
+        "Linear gain",
+        true,
+    );
 }
 
 struct Screen {
@@ -133,7 +149,7 @@ impl Screen {
     }
 }
 
-fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
+fn exercise(format: BinaryFormat, variable: &str, parameter: &str, native: bool) {
     assert_eq!(std::env::var("NDMS_TEST_XVFB").as_deref(), Ok("1"));
     let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
     let binary = StagedBinary::stage(format, &path).unwrap().approve();
@@ -168,7 +184,7 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
         ctx,
         plugin,
         stage: DeviceKind::Audio,
-        small: true,
+        small: !native,
     };
     screen.wait("Plug-in unavailable. Saved state is retained.");
     let binaries = &mut screen.app.device_editor.plugins.binaries;
@@ -195,6 +211,18 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     assert_eq!(
         screen.app.workspace.as_ref().unwrap().session.stamp(),
         before
+    );
+    assert_eq!(
+        screen
+            .app
+            .device_editor
+            .plugins
+            .editor
+            .as_ref()
+            .unwrap()
+            .phase
+            == super::super::Phase::EditorOpen,
+        native
     );
     screen.input("Save preset", None);
     screen.input("Save to Presets", None);
