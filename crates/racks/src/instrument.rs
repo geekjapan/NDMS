@@ -53,6 +53,7 @@ struct Branch {
     loading: Option<Box<LoadingMidi>>,
     effects: Vec<AudioChild>,
     midi: Option<MidiChain>,
+    routed_pitches: u128,
     active: bool,
     key: [i32; 2],
     velocity: [i32; 2],
@@ -325,8 +326,9 @@ impl InstrumentRack {
             if let (Some(next), Some(old)) = (&mut next.pad, &old.pad) {
                 next.gain = old.gain;
             }
-            if let (Some(next), Some(old)) = (&mut next.midi, &mut old.midi) {
-                next.continue_midi_routing_from(old);
+            if let (Some(next_midi), Some(old_midi)) = (&mut next.midi, &mut old.midi) {
+                next.routed_pitches = old.routed_pitches;
+                next_midi.continue_midi_routing_from(old_midi);
             }
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                 match (next, old) {
@@ -666,6 +668,7 @@ impl InstrumentRack {
                 loading,
                 effects,
                 midi,
+                routed_pitches: 0,
                 active: !chain.mute && (!solo || chain.solo),
                 key: chain.key,
                 velocity: chain.velocity,
@@ -754,6 +757,7 @@ impl InstrumentRack {
                 pad.gain = 0.0;
             }
             if let Some(midi) = &mut branch.midi {
+                branch.routed_pitches = 0;
                 midi.reset();
             }
             for effect in &mut branch.effects {
@@ -1297,12 +1301,7 @@ impl BlockRouting<'_> {
             routed.extend(
                 incoming
                     .iter()
-                    .filter(|event| {
-                        (self.admit)(index, event)
-                            && note_on(event).is_none_or(|(pitch, velocity)| {
-                                contains(branch.key, pitch) && contains(branch.velocity, velocity)
-                            })
-                    })
+                    .filter(|event| (self.admit)(index, event) && branch.admit_event(event))
                     .take(EVENT_CAPACITY)
                     .copied(),
             );
@@ -1335,6 +1334,31 @@ struct BlockDsp<'audio, 'rack> {
 }
 
 impl Branch {
+    // A release-triggered MIDI effect must only see releases for admitted onsets.
+    // As in RackInstrument::runBlockMidi, each press opens its pitch until release.
+    fn admit_event(&mut self, event: &MidiEvent) -> bool {
+        if let Some((pitch, velocity)) = note_on(event) {
+            let admitted = contains(self.key, pitch) && contains(self.velocity, velocity);
+            if admitted && self.midi.is_some() {
+                self.routed_pitches |= 1 << pitch;
+            }
+            return admitted;
+        }
+        if self.midi.is_some() {
+            match event.kind {
+                MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
+                    let bit = 1u128 << pitch.min(127);
+                    let admitted = self.routed_pitches & bit != 0;
+                    self.routed_pitches &= !bit;
+                    return admitted;
+                }
+                MidiEventKind::AllNotesOff => self.routed_pitches = 0,
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn processes_inserts(&self) -> bool {
         self.active || self.part.is_some() || self.pad.is_some()
     }
