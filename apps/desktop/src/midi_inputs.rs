@@ -19,7 +19,12 @@ thread_local! {
 /// What a take that opens now would miss: the keys still down and the last position of every
 /// controller, wheel and channel pressure, oldest first.
 #[derive(Clone, Default)]
-struct Pressed(Vec<MidiEvent>);
+struct Pressed {
+    events: Vec<MidiEvent>,
+    /// The MPE zones and bend ranges that the device has set, oldest first. Each is the
+    /// parameter's number and its data.
+    setup: Vec<[MidiEvent; 3]>,
+}
 
 impl Pressed {
     fn observe(&mut self, packet: MidiEvent) {
@@ -34,22 +39,45 @@ impl Pressed {
         let channel = command & 15;
         match command & 0xf0 {
             0x80 | 0x90 => {
-                self.0
+                self.events
                     .retain(|event| key(event) != (0x90 | channel, number));
                 if command & 0xf0 == 0x90 && value != 0 {
-                    self.0.push(packet);
+                    self.events.push(packet);
                 }
             }
             0xb0 if matches!(number, 120 | 123) => {
-                self.0.retain(|event| key(event).0 != 0x90 | channel);
+                self.events.retain(|event| key(event).0 != 0x90 | channel);
             }
             0xb0 if number > 120 => {}
+            0xb0 if number == 6 => {
+                let selected = |number| {
+                    let mut events = self.events.iter();
+                    events.find(|event| key(event) == (command, number))
+                };
+                let (Some(&high), Some(&low)) = (selected(101), selected(100)) else {
+                    return;
+                };
+                let parameter = [high, low].map(|event| event.words()[0] as u8);
+                if matches!(parameter, [0, 0 | 6]) {
+                    self.setup
+                        .retain(|[_, last, _]| last.words() != low.words());
+                    self.setup.push([high, low, packet]);
+                }
+            }
             0xb0 | 0xd0 | 0xe0 => {
-                self.0.retain(|event| key(event) != key(&packet));
-                self.0.push(packet);
+                self.events.retain(|event| key(event) != key(&packet));
+                self.events.push(packet);
             }
             _ => {}
         }
+    }
+
+    fn into_events(self) -> Vec<MidiEvent> {
+        self.setup
+            .into_iter()
+            .flatten()
+            .chain(self.events)
+            .collect()
     }
 }
 
@@ -133,7 +161,8 @@ impl Source {
         match event {
             Delivery::Midi(MidiInputPoll::Event(packet)) if !claimed => self.held.observe(packet),
             Delivery::Midi(MidiInputPoll::Event(_)) => {}
-            _ => self.held.0.clear(),
+            Delivery::SurfaceClaimed(_) => self.held.events.clear(),
+            _ => self.held = Pressed::default(),
         }
         self.readers.retain(|reader| {
             let Some(reader) = reader.upgrade() else {
@@ -264,11 +293,12 @@ impl Subscription {
         self.source.borrow_mut().drain();
     }
 
-    /// The keys and controllers that were already down when this reader opened.
+    /// The keys and controllers that were already down when this reader opened, and the MPE
+    /// setup that they were played with.
     pub(crate) fn take_held(&self) -> Vec<MidiEvent> {
         // Input older than the reader can still be queued in the backend.
         self.follow_held();
-        std::mem::take(&mut self.reader.borrow_mut().held.0)
+        std::mem::take(&mut self.reader.borrow_mut().held).into_events()
     }
 
     pub(crate) fn surface_claimed(&self) -> bool {

@@ -177,6 +177,54 @@ fn f0694_a_rolling_take_keeps_the_press_time_of_a_hardware_key() {
     assert!(at(48) > at(60) + 0.05, "{clip}");
 }
 
+#[test]
+fn f0694_a_take_decodes_mpe_as_the_port_was_set_up_before_it() {
+    // MpeInput.cpp:98-118 keeps the zones and bend ranges for as long as the port is open.
+    let (ctx, mut app, port, _root) =
+        connected(json!([{"type":1,"armed":true,"instrument":{"kind":0}}]));
+    app.settings.current.midi_mpe.enabled = true;
+    frame(&mut app, &ctx);
+    send(
+        &port,
+        &[
+            // The zone of the first channel gets two members, with a bend range of 12.
+            0x20b0_6500,
+            0x20b0_6406,
+            0x20b0_0602,
+            0x20b1_6500,
+            0x20b1_6400,
+            0x20b1_060c,
+            // Then no parameter is selected, and data for it changes nothing.
+            0x20b1_657f,
+            0x20b1_647f,
+            0x20b1_0601,
+        ],
+    );
+    frame(&mut app, &ctx);
+    wait();
+    record(&mut app, &ctx);
+    wait();
+    // A member bends its note, and a channel outside the zone moves the wheel.
+    send(&port, &[0x2091_3c64, 0x20e1_7f7f, 0x2093_4064, 0x20e3_7f7f]);
+    wait();
+    frame(&mut app, &ctx);
+    send(&port, &[0x2081_3c00, 0x2083_4000]);
+    wait();
+    frame(&mut app, &ctx);
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    let bend = |pitch: u8| {
+        let note = notes.iter().find(|note| note["pitch"] == pitch).unwrap();
+        note["mpe"]["bend"]
+            .as_array()
+            .and_then(|list| list.last()?.as_f64())
+    };
+    assert_eq!(bend(60), Some(12.0), "{clip}");
+    assert_eq!(bend(64), None, "{clip}");
+    assert_eq!(points(clip, 128).first().unwrap().1, 1.0, "{clip}");
+}
+
 /// A track that listens to another one and to the hardware.
 fn listening(bars: u8) -> (Context, Desktop, Subscription, tempfile::TempDir) {
     let source = json!([{
