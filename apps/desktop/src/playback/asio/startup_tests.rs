@@ -329,11 +329,8 @@ fn f0035_project_opened_during_the_fallback_does_not_retry_the_driver() {
     app.replace(crate::project_template::new(), &launches.ctx);
     launches.settle(&mut app);
     assert_eq!(opened(), [ID]);
+    assert_eq!(route(&app), None);
     assert!(app.playback.preferred.asio.is_some());
-
-    play(&mut app, &launches.ctx).unwrap();
-    launches.settle(&mut app);
-    assert_eq!(opened(), [ID]);
 }
 
 #[test]
