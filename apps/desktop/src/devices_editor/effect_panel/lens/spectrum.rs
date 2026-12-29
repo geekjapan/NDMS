@@ -173,7 +173,7 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     if on(panel, 11) {
         let mut peak = [0.0; CURVE];
         if read(panel, 1, &mut peak) == CURVE {
-            draw(&peak, 1.0, role("TextTertiary").gamma_multiply(0.7));
+            draw(&peak, 1.0, role("TextTertiary"));
         }
     }
     draw(&curve, 1.6, role("VizInk"));
@@ -194,11 +194,13 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
         mark(&painter, rect, pos.x, 0x99);
         let hz = axis.hz(x_fraction(rect, pos.x));
         let bin = if scope[13] > 0. { hz / scope[13] } else { 0. };
-        ui.label(format!(
+        // LensViews.cs:286
+        let reading = format!(
             "{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}",
             note(hz),
             sample(&curve, axis.curve(hz))
-        ));
+        );
+        ui.colored_label(role("AccentBright"), reading);
     }
 }
 
