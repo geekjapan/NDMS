@@ -540,6 +540,11 @@ impl Language {
                 "トラックやクリップを選択したときに詳細パネルを開く"
             }
             "Fade audio clips when splitting" => "音声クリップの分割位置にフェードを追加",
+            "Maximum render workers" => "レンダリングの補助スレッド上限",
+            "Off" => "オフ",
+            "Auto adds workers when independent effects exceed the audio buffer time." => {
+                "独立したエフェクトの処理がバッファの時間を超えると、必要に応じて補助スレッドを使います。"
+            }
             "Lookahead for eligible audio tracks" => "対応する音声トラックを先読みする",
             "Lookahead uses background workers for audio clips in memory. Other tracks use live processing." => {
                 "メモリ上の音声クリップをバックグラウンドで先読みし、それ以外のトラックは再生時に処理します。"
@@ -1518,6 +1523,7 @@ pub struct Preferences {
     pub stream_wav: bool,
     pub(crate) record_version_history: bool,
     pub lookahead: bool,
+    pub render_workers: Option<usize>,
     pub piano_roll_single_click_adds_note: bool,
     pub piano_roll_label_all_notes: bool,
     pub(crate) detached_clip_show_devices: bool,
@@ -1584,6 +1590,7 @@ impl Default for Preferences {
             stream_wav: false,
             record_version_history: true,
             lookahead: false,
+            render_workers: None,
             piano_roll_single_click_adds_note: false,
             piano_roll_label_all_notes: false,
             detached_clip_show_devices: true,
@@ -1708,6 +1715,7 @@ impl Preferences {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.translations.normalize();
+        prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
@@ -2113,8 +2121,32 @@ impl Page {
                 );
                 ui.small(tr("Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback."));
                 ui.separator();
+                ui.add_enabled_ui(can_change_storage, |ui| {
+                    let label = ui.label(tr("Maximum render workers"));
+                    let option = |value| match value {
+                        None => tr("Auto").to_string(),
+                        Some(0) => tr("Off").to_string(),
+                        Some(count) => format!("{count}"),
+                    };
+                    egui::ComboBox::from_id_salt("render-workers")
+                        .selected_text(option(draft.render_workers))
+                        .show_ui(ui, |ui| {
+                            for limit in std::iter::once(None).chain((0..=64).map(Some)) {
+                                ui.selectable_value(
+                                    &mut draft.render_workers,
+                                    limit,
+                                    option(limit),
+                                );
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id);
+                });
+                ui.small(tr(
+                    "Auto adds workers when independent effects exceed the audio buffer time.",
+                ));
                 ui.add_enabled(
-                    can_change_storage && !draft.stream_wav,
+                    can_change_storage && !draft.stream_wav && draft.render_workers != Some(0),
                     egui::Checkbox::new(
                         &mut draft.lookahead,
                         tr("Lookahead for eligible audio tracks"),
@@ -3067,6 +3099,7 @@ impl Settings {
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
             draft.lookahead = self.current.lookahead;
+            draft.render_workers = self.current.render_workers;
         }
         if apply
             && (draft.graphics_options != self.current.graphics_options
@@ -3407,6 +3440,20 @@ mod tests {
         };
         frame(vec![Event::PointerMoved(pos), click(true)]);
         assert_eq!(state(&frame(vec![click(false)])), Some(Toggled::False));
+    }
+
+    #[test]
+    fn render_workers_default_to_auto_and_roundtrip_independently_of_lookahead() {
+        let mut store = Store("(classic:true,lookahead:true)".into());
+        let mut prefs = Preferences::load(Some(&store));
+        assert_eq!(prefs.render_workers, None);
+        for count in [Some(0), Some(3), Some(100), None] {
+            prefs.render_workers = count;
+            eframe::set_value(&mut store, "preferences", &prefs);
+            let reopened = Preferences::load(Some(&store));
+            assert_eq!(reopened.render_workers, count.map(|n| n.min(64)));
+            assert!(reopened.classic && reopened.lookahead);
+        }
     }
 
     #[test]

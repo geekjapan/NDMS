@@ -411,7 +411,10 @@ impl Desktop {
                 && self.freeze.is_none();
             let previous = self.settings.current.stream_wav;
             self.settings_window(ctx, can_switch, actions);
-            self.playback.set_lookahead(self.settings.current.lookahead);
+            self.playback.set_render_workers(
+                self.settings.current.render_workers,
+                self.settings.current.lookahead,
+            );
             let enabled = self.settings.current.stream_wav;
             if previous != enabled {
                 self.playback.set_streaming(enabled);

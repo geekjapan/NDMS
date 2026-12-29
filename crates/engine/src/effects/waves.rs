@@ -197,7 +197,19 @@ impl Waves {
         tracks: &[TrackSource],
         limit: usize,
     ) -> Option<Self> {
-        if limit == 0 {
+        if limit == 0
+            || effects
+                .tracks
+                .iter()
+                .filter(|strip| {
+                    strip
+                        .iter()
+                        .any(|insert| matches!(insert, Some(Insert::Leaf(_))))
+                })
+                .take(2)
+                .count()
+                < 2
+        {
             return None;
         }
         let eligible = |id: EffectId| {
@@ -576,15 +588,12 @@ mod tests {
 
     #[test]
     fn same_cycle_workers_match_three_key_levels_and_resume_after_seek_and_detach() {
-        if crate::thread_clock::default_workers() == 0 {
-            return;
-        }
         let doc = graph();
         let prepare = || Renderer::prepare(&doc, 48_000).unwrap();
         let mut serial = prepare();
         let mut parallel = prepare();
         let observer = parallel
-            .enable_device_hybrid(&doc, 0, Default::default())
+            .enable_device_workers(&doc, 0, None, Some(1))
             .unwrap()
             .unwrap();
         assert_eq!(parallel.main_latency(), 3 * 48);

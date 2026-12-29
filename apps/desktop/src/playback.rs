@@ -265,6 +265,7 @@ pub struct HostedPlan {
     custom: custom_devices::Plan,
     policy: StreamingPolicy,
     lookahead: Option<HybridCounters>,
+    render_workers: Option<usize>,
 }
 
 struct LiveHostedPlan {
@@ -821,6 +822,7 @@ pub struct Playback {
     streaming: StreamingPolicy,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
+    render_workers: Option<usize>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
     remote_levels: Vec<[f32; 2]>,
@@ -1677,9 +1679,11 @@ impl Playback {
         }
     }
 
-    pub fn set_lookahead(&mut self, enabled: bool) {
-        if enabled != self.lookahead.is_some() {
+    pub fn set_render_workers(&mut self, limit: Option<usize>, lookahead: bool) {
+        let enabled = lookahead && limit != Some(0);
+        if limit != self.render_workers || enabled != self.lookahead.is_some() {
             self.disconnect_output();
+            self.render_workers = limit;
             self.lookahead = enabled.then(HybridCounters::default);
         }
     }
@@ -1765,6 +1769,7 @@ impl Playback {
             custom: custom_devices::Plan::default(),
             policy: self.streaming,
             lookahead: self.lookahead.clone(),
+            render_workers: self.render_workers,
         })
     }
 
@@ -1894,6 +1899,8 @@ impl Playback {
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
             renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
+            let observer =
+                renderer.enable_device_workers(document.as_ref(), 0, None, plan.render_workers)?;
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
             let peaks = renderer.observe_track_peaks();
             let meters = renderer.observe_mixer_levels()?;
@@ -1908,10 +1915,11 @@ impl Playback {
                 stereo,
                 device_meters,
                 cv,
+                observer,
             ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv)| {
+            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv, observer)| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -1926,10 +1934,10 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, device_meters, cv))
+                Ok((peaks, meters, stereo, device_meters, cv, observer))
             },
         );
-        let (peaks, meters, stereo, device_meters, cv) = match connected {
+        let (peaks, meters, stereo, device_meters, cv, observer) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -1946,6 +1954,7 @@ impl Playback {
             }
         };
         self.install_stream_state(target, route, Vec::new());
+        self.hybrid_observer = observer.map(|observer| (target, observer));
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
         self.device_meters = device_meters;
@@ -3923,6 +3932,23 @@ impl Playback {
                 stats.read_errors
             ));
         }
+        if let Some((stamp, observer)) = &self.hybrid_observer
+            && let Some(snapshot) = self.snapshot.filter(|snapshot| snapshot.stamp == *stamp)
+            && observer.insert_capacity() > 0
+        {
+            ui.label(format!(
+                "Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures",
+                if snapshot.playing {
+                    observer.insert_helpers()
+                } else {
+                    0
+                },
+                observer.insert_capacity(),
+                observer.callback_worker_inserts(),
+                observer.late_inserts(),
+                observer.failed_workers()
+            ));
+        }
         if self.lookahead.is_some() {
             if let Some((stamp, observer)) = &self.hybrid_observer
                 && let Some(snapshot) = self.snapshot.filter(|snapshot| snapshot.stamp == *stamp)
@@ -4059,7 +4085,8 @@ fn prepare_graph_document(
         .name("ndms-prepare-graph".into())
         .spawn(move || {
             let stream = plan.plan.streams_wav();
-            let lookahead = plan.plan.lookahead.clone();
+            let lookahead = (!stream).then(|| plan.plan.lookahead.clone()).flatten();
+            let limit = plan.plan.render_workers;
             #[cfg(any(
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -4088,20 +4115,16 @@ fn prepare_graph_document(
                 let frame = TempoMap::from_manifest(document.manifest())
                     .map_err(|e| e.to_string())?
                     .beat_to_frame(warm_beat, rate);
-                let observer = if stream {
+                if stream {
                     graph
                         .renderer
                         .preload_streaming_at(frame)
                         .map_err(|e| e.to_string())?;
-                    None
-                } else if let Some(counters) = lookahead {
-                    graph
-                        .renderer
-                        .enable_device_hybrid(&document, frame, counters)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    None
-                };
+                }
+                let observer = graph
+                    .renderer
+                    .enable_device_workers(&document, frame, lookahead, limit)
+                    .map_err(|e| e.to_string())?;
                 Ok((graph, observer))
             });
             if sender.send((target, result)).is_ok() {
@@ -4795,7 +4818,7 @@ fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
     let end = Renderer::prepare(session.document(), 48_000)?.duration_frames();
     for auto in [false, true] {
         let mut playback = Playback::default();
-        playback.set_lookahead(auto);
+        playback.set_render_workers(None, auto);
         playback.prepare_test_output(&ctx, &session, Some(0.0))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -4878,7 +4901,7 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
     assert!(off.is_none());
     let expected = render(serial);
     assert!(expected[17][0] > 0.0);
-    playback.set_lookahead(true);
+    playback.set_render_workers(None, true);
     let (mut graph, active) = prepare(&playback)?;
     let observer = active.unwrap();
     let start = observer.stats(true);
@@ -4898,8 +4921,82 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
     let (_, disk) = prepare(&playback)?;
     assert!(disk.is_none());
     playback.set_streaming(false);
-    playback.set_lookahead(false);
+    playback.set_render_workers(None, false);
     assert!(prepare(&playback)?.1.is_none());
+    Ok(())
+}
+
+#[test]
+fn render_workers_follow_graph_edits_with_lookahead_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
+    let document = ProjectDocument::open(&path)?;
+    let mut manifest = document.manifest().clone();
+    let mut tracks = vec![manifest["tracks"][0].clone(); 3];
+    for (index, row) in tracks[1..].iter_mut().enumerate() {
+        row["armed"] = serde_json::json!(true);
+        row["devices"] = serde_json::json!([{
+            "builtinKind":1, "params":[-35,8,0.1,20,0,0,100,1],
+            "sidechainSource":0, "sidechainTapPre":index == 0
+        }]);
+    }
+    tracks[0]["mainOutput"] = serde_json::json!(-1);
+    manifest["tracks"] = serde_json::json!(tracks);
+    let mut session = ProjectSession::new(document.with_manifest(manifest)?);
+    let context = Context::default();
+    let render = |session: &ProjectSession| -> Result<_, Box<dyn std::error::Error>> {
+        let mut playback = Playback::default();
+        let mut expected = [[0.0; 2]; 1024];
+        Renderer::prepare(session.document(), 48_000)?.process(&mut expected);
+        for limit in [0, 1, 32] {
+            playback.set_render_workers(Some(limit), false);
+            let job = prepare_graph(
+                &context,
+                session,
+                playback.hosted_plan(session)?,
+                48_000,
+                Some(128),
+                Vec::new(),
+                GraphDestination::Publish {
+                    beat: 0.0,
+                    change: GraphChange::Replace,
+                },
+            )?;
+            let (target, result) = job.result.recv_timeout(Duration::from_secs(10))?;
+            assert_eq!(target, stamp(session));
+            let (mut graph, observer) = result?;
+            let mut pcm = [[0.0; 2]; 1024];
+            graph.renderer.process(&mut pcm);
+            assert_eq!(pcm, expected);
+            assert_eq!(observer.is_some(), limit > 0, "limit {limit}");
+            if let Some(observer) = observer {
+                assert_eq!(observer.insert_capacity(), 1);
+                assert_eq!(observer.stats(true).anticipative_tracks, 0);
+                assert_eq!(observer.stats(true).cache_hits, 0);
+            }
+        }
+        Ok(expected)
+    };
+    let original = render(&session)?;
+    let track = session.track_id(1).unwrap();
+    session.apply(
+        session.stamp(),
+        &[ndms_session::Command::SetVolume { track, value: 0.1 }],
+    )?;
+    let edited = render(&session)?;
+    assert_ne!(edited, original);
+    session.undo(session.stamp())?;
+    assert_eq!(render(&session)?, original);
+    session.redo(session.stamp())?;
+    assert_eq!(render(&session)?, edited);
+    let dir = tempfile::tempdir()?;
+    let saved = dir.path().join("Keyed.nota");
+    ndms_storage::save_as(session.document(), &saved)?;
+    assert_eq!(
+        render(&ProjectSession::new(ProjectDocument::open(&saved)?))?,
+        edited
+    );
     Ok(())
 }
 
