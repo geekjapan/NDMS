@@ -4,7 +4,6 @@
 use ndms_transport::{MeterMap, MeterMarker};
 use serde_json::{Value, json};
 
-use super::set_integer;
 use crate::{SessionError, edit::object};
 
 pub(super) fn set(
@@ -15,14 +14,17 @@ pub(super) fn set(
     denominator: u32,
 ) -> Result<(), SessionError> {
     let map = MeterMap::from_manifest(manifest)?;
-    let at = |bar| map.at_bar(bar).marker;
-    let original = from_bar.map(at);
-    if let Some(original) = original
-        && (Some(original.bar) != from_bar || (original.bar == 0 && bar != 0))
-    {
-        return Err(SessionError::InvalidEdit("cannot move this meter marker"));
-    }
-    if at(bar).bar == bar && from_bar != Some(bar) {
+    let stored = |bar| {
+        manifest["transport"]["meterMarkers"]
+            .as_array()
+            .is_some_and(|markers| index(markers, bar).is_ok())
+    };
+    let original = match from_bar {
+        Some(from) if stored(from) && (from != 0 || bar == 0) => Some(map.at_bar(from).marker),
+        Some(_) => return Err(SessionError::InvalidEdit("cannot move this meter marker")),
+        None => None,
+    };
+    if from_bar != Some(bar) && stored(bar) {
         return Err(SessionError::InvalidEdit(
             "this bar already has a meter marker",
         ));
@@ -42,30 +44,24 @@ pub(super) fn set(
         return Ok(());
     }
 
-    let transport = &mut manifest["transport"];
-    if bar == 0 {
-        set_integer(transport, "timeSigNumerator", i64::from(numerator), 4)?;
-        set_integer(transport, "timeSigDenominator", i64::from(denominator), 4)?;
-    }
-    let rows = object(transport, "transport")?;
-    if bar == 0
-        && rows.get("meterMarkers").is_none_or(|markers| {
-            markers.is_null() || markers.as_array().is_some_and(Vec::is_empty)
-        })
-    {
-        return Ok(());
-    }
-    let markers = rows.entry("meterMarkers").or_insert(Value::Null);
-    if markers.is_null() || markers.as_array().is_some_and(Vec::is_empty) {
-        *markers = json!([encode(at(0))]);
+    let markers = object(&mut manifest["transport"], "transport")?
+        .entry("meterMarkers")
+        .or_insert(Value::Null);
+    if markers.is_null() {
+        *markers = json!([]);
     }
     let markers = markers
         .as_array_mut()
         .ok_or(SessionError::MalformedField("meterMarkers"))?;
     let mut marker = match from_bar {
         Some(from) => markers.remove(index(markers, from)?),
-        None => encode(at(bar)),
+        None => encode(map.at_bar(bar).marker),
     };
+    // The first stored marker is always at bar zero. When the user starts later,
+    // a copy of the base signature takes that place.
+    if markers.is_empty() && bar != 0 {
+        markers.push(encode(map.at_bar(0).marker));
+    }
     marker["bar"] = json!(bar);
     marker["numerator"] = json!(numerator);
     marker["denominator"] = json!(denominator);

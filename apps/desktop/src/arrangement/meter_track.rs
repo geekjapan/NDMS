@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Button, PointerButton, Pos2, Rect, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{Command, ProjectSession, Stamp};
-use ndms_transport::{MeterMap, MeterMarker};
+use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 
 use super::{Arrangement, Columns, Grid, Scale};
 use crate::{settings::Language, theme::*};
@@ -38,12 +38,15 @@ struct Draft {
 }
 
 impl Draft {
-    fn at(meter: &MeterMap, bar: u32, anchor: Pos2) -> Self {
+    fn at(meter: &MeterMap, stored: &[MeterRegion], bar: u32, anchor: Pos2) -> Self {
         let original = meter.at_bar(bar).marker;
         Self {
             anchor,
             original,
-            from_bar: (original.bar == bar).then_some(bar),
+            from_bar: stored
+                .iter()
+                .any(|region| region.marker.bar == bar)
+                .then_some(bar),
             display_bar: bar + 1,
             numerator: original.numerator,
             denominator: original.denominator,
@@ -171,6 +174,13 @@ impl MeterTrack {
             self.gesture = None;
         }
 
+        // Without stored markers the map still holds the base signature as one region.
+        let markers = &session.document().manifest()["transport"]["meterMarkers"];
+        let stored = if crate::song::array(markers).is_empty() {
+            &[]
+        } else {
+            meter.regions()
+        };
         let language = self.language;
         let tr = |text| language.text(text);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
@@ -203,14 +213,14 @@ impl MeterTrack {
             let bar = nearest_bar(meter, playhead);
             self.gesture = Some((
                 stamp,
-                Gesture::Edit(Draft::at(meter, bar, add.rect.left_bottom())),
+                Gesture::Edit(Draft::at(meter, stored, bar, add.rect.left_bottom())),
             ));
         } else if (background.secondary_clicked()
             || crate::workspace_ui::pointer_double_click(&background))
             && let Some(pointer) = background.interact_pointer_pos()
         {
             let bar = nearest_bar(meter, scale.beat(pointer.x));
-            self.gesture = Some((stamp, Gesture::Edit(Draft::at(meter, bar, pointer))));
+            self.gesture = Some((stamp, Gesture::Edit(Draft::at(meter, stored, bar, pointer))));
         }
 
         {
@@ -220,7 +230,7 @@ impl MeterTrack {
                     .max_rect(lane),
             );
             ui.set_clip_rect(ui.clip_rect().intersect(lane));
-            for region in meter.regions() {
+            for region in stored {
                 let marker = region.marker;
                 let x = scale.x(region.start_beat);
                 let rect = Rect::from_min_size(pos2(x, row.top() + 3.0), vec2(48.0, HEIGHT - 6.0));
@@ -240,7 +250,8 @@ impl MeterTrack {
                         marker.bar + 1
                     ));
                     if response.clicked() || response.secondary_clicked() {
-                        let draft = Draft::at(meter, marker.bar, response.rect.left_bottom());
+                        let draft =
+                            Draft::at(meter, stored, marker.bar, response.rect.left_bottom());
                         self.gesture = Some((stamp, Gesture::Edit(draft)));
                     } else if response.drag_started_by(PointerButton::Primary)
                         && let Some(press) = ui.input(|input| input.pointer.press_origin())
