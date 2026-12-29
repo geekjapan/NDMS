@@ -1876,18 +1876,20 @@ impl Capture {
         let Some(plan) = &self.count_in else { return };
         match playback.arrangement_count_in_playing(plan) {
             Some(false) => {}
-            Some(true) => {
-                self.count_in_waiting = false;
-                if let Err(error) = self.recorder.complete_count_in() {
-                    self.report.problem.get_or_insert_with(|| error.to_string());
-                }
-            }
+            Some(true) => self.complete_arrangement_count_in(),
             None => {
-                self.stop_at(self.span.start);
+                self.request_stop();
                 self.report.problem.get_or_insert_with(|| {
-                    "Playback changed before the Arrangement count-in finished.".into()
+                    "Playback changed while the Arrangement recording was starting.".into()
                 });
             }
+        }
+    }
+
+    fn complete_arrangement_count_in(&mut self) {
+        self.count_in_waiting = false;
+        if let Err(error) = self.recorder.complete_count_in() {
+            self.report.problem.get_or_insert_with(|| error.to_string());
         }
     }
 
@@ -2018,6 +2020,10 @@ impl Capture {
         }
         if let Some(bus) = &self.bus {
             bus.capture.seal();
+            // The tap publishes only post-count-in frames, even if playback has since closed.
+            if self.count_in_waiting && bus.end_frame() > self.span.start {
+                self.complete_arrangement_count_in();
+            }
         }
         let frame = if self.count_in_waiting {
             self.span.start
@@ -2096,11 +2102,7 @@ impl Capture {
         }
         if self.report.problem.is_some() {
             self.request_stop();
-            if self
-                .bus
-                .as_ref()
-                .is_none_or(|bus| bus.capture.available_frames() == 0)
-            {
+            if self.bus.is_none() {
                 return true;
             }
         }
@@ -2112,12 +2114,6 @@ impl Capture {
         let Some((end, timeout)) = self.stop else {
             return false;
         };
-        let target = if end <= self.span.punch_in.unwrap_or(self.span.start) {
-            end
-        } else {
-            end.saturating_add(self.delay)
-        };
-        let raw_input = status.map_or(self.now, |status| status.next_frame);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let gamepad_pending = end > self.span.punch_in.unwrap_or(self.span.start)
             && self
@@ -2126,11 +2122,8 @@ impl Capture {
                 .is_some_and(|midi| midi.gamepad_pending_at(end));
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let gamepad_pending = false;
-        if raw_input >= target
-            && self.now >= end
-            && self.recorder.audio_frames_ready(end)
-            && !gamepad_pending
-        {
+        // A sealed bus can finish before the last latency-corrected input samples arrive.
+        if self.now >= end && self.recorder.audio_frames_ready(end) && !gamepad_pending {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
@@ -2923,8 +2916,8 @@ mod tests {
         app.recording.settings.count_in_bars = 4;
         let session = &app.workspace.as_ref().unwrap().session;
         app.playback.connect_recording_test_clock(session);
-        app.playback.start_arrangement_bus(12_000, 0.5);
-        app.playback.finish_arrangement_rolling();
+        app.playback.seek(0.5);
+        app.playback.play_recording_test_clock();
 
         let until = Instant::now() + Duration::from_secs(2);
         let before = loop {
@@ -3206,24 +3199,27 @@ mod tests {
         source.frames[pulse_frame] = pulse;
         source.write_wav(&scratch.path().join("pulse.wav")).unwrap();
 
-        for (name, node, gain, existing_track) in [
+        for (name, node, gain, existing_track, stop) in [
             (
                 "group",
                 NodeId::Track(1),
                 group_gain,
                 Some(json!({"type": 0, "groupId": 1, "monitor": true})),
+                Action::Stop,
             ),
             (
                 "return",
                 NodeId::Track(2),
                 return_gain,
                 Some(json!({"type": 0, "sends": [1.0], "monitor": true})),
+                Action::PlayStop,
             ),
             (
                 "master",
                 NodeId::Master,
                 (group_gain + return_gain) * 0.5,
                 None,
+                Action::PlayPause,
             ),
         ] {
             let mut tracks = vec![
@@ -3286,7 +3282,7 @@ mod tests {
             let session = &app.workspace.as_ref().unwrap().session;
             let before = session.document().manifest().clone();
             app.playback.connect_recording_test_clock(session);
-            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
             let until = Instant::now() + Duration::from_secs(5);
             loop {
                 app.recording_tick(&ctx);
@@ -3300,7 +3296,11 @@ mod tests {
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(1));
             }
-            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            app.dispatch(stop, &ctx);
+            assert!(
+                matches!(&app.recording.phase, Phase::Capturing(capture) if capture.stopping()),
+                "{name} transport did not stop the recording"
+            );
             while !matches!(app.recording.phase, Phase::Review(_)) {
                 app.recording_tick(&ctx);
                 assert!(
@@ -3313,6 +3313,8 @@ mod tests {
             let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
                 unreachable!();
             };
+            assert!(!app.playback.playing);
+            assert_eq!(app.playback.beat, 0.0);
             assert!(review.report.problem.is_none());
             let [take] = review.recording.takes() else {
                 panic!("expected one {name} take");
@@ -3360,6 +3362,7 @@ mod tests {
                 Audio::read(&audio_path).unwrap().frames == expected,
                 "landed {name} PCM"
             );
+            let saved = session.document().manifest().clone();
             app.dispatch(Action::Undo, &ctx);
             let session = &app.workspace.as_ref().unwrap().session;
             let mut after = session.document().manifest().clone();
@@ -3367,6 +3370,18 @@ mod tests {
                 before["tracks"][0]["audioClips"][0]["sample"].clone();
             assert_eq!(after, before, "{name} undo");
             assert!(session.can_redo());
+            app.dispatch(Action::Redo, &ctx);
+            let restored = app.workspace.as_ref().unwrap().session.document();
+            assert_eq!(restored.manifest(), &saved, "{name} redo");
+            let sample = restored.manifest()["tracks"][index]["audioClips"][0]["sample"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                Audio::read(&restored.resolve_sample(sample).unwrap())
+                    .unwrap()
+                    .frames,
+                expected
+            );
         }
     }
 
@@ -3460,41 +3475,27 @@ mod tests {
 
     #[test]
     fn arrangement_internal_bus_and_synthetic_physical_input_share_take_with_separate_delays() {
+        mixed_bus_take(false);
+    }
+
+    #[test]
+    fn f0901_f1022_output_loss_keeps_the_delayed_physical_tail_and_active_drag() {
+        mixed_bus_take(true);
+    }
+
+    fn mixed_bus_take(lose_output: bool) {
+        use crate::record::{Phase, Saved, parameters};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
         use ndms_engine::Renderer;
         use ndms_media::Audio;
         use ndms_project::ProjectDocument;
+        use ndms_session::Command;
 
+        let ctx = Context::default();
         let scratch = tempfile::tempdir().unwrap();
         let rate = 48_000;
         let start = 1_200;
-        let stamp = GraphStamp {
-            generation: 5,
-            revision: 7,
-        };
-        let settings = Settings {
-            delay_in: 3,
-            delay_out: 4,
-            ..Settings::default()
-        };
-        let config = RecordingConfig {
-            generation: stamp.generation,
-            sample_rate: rate,
-            start_frame: start,
-            punch_in: None,
-            punch_out: None,
-            loop_frames: None,
-            project_loop: None,
-            audio_queue_frames: 128,
-            event_queue_capacity: 8,
-            audio: vec![
-                AudioSource::Physical(0, 1).route(1, &settings),
-                AudioSource::Bus(NodeId::Master).route(2, &settings),
-            ],
-            midi: Vec::new(),
-            session_slots: false,
-        };
-        let (mut inputs, recorder) = open(scratch.path(), config, None).unwrap();
-        let mut physical = inputs.audio.remove(0);
         let mut sample = vec![[0.0; 2]; 2_000];
         sample[1_211] = [0.5, -0.25];
         Audio {
@@ -3508,51 +3509,224 @@ mod tests {
             .unwrap()
             .with_manifest(json!({
                 "formatVersion":39,
-                "tracks":[{"type":0,"audioClips":[{"sample":"pulse.wav","lengthFrames":2000}]}]
+                "uid":"dc477fde-4480-4d02-9355-ce27121adcf5",
+                "transport":{"bpm":120},
+                "tracks":[
+                    {"type":0,"audioClips":[{"sample":"pulse.wav","lengthFrames":2000}]},
+                    {"type":0,"armed":true,"recordInput":-1},
+                    {"type":0,"armed":true,"inputWidth":1},
+                    {"type":0,"armed":true,"recordInput":-1}
+                ]
             }))
             .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let origin = Origin::from_session(session);
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let settings = Settings {
+            multi_audio_routes: true,
+            delay_in: 3,
+            delay_out: 4,
+            ..Settings::default()
+        };
+        assert!(has_armed_hardware(session, &settings));
+        let node = arrangement_bus(session, &settings, 0.05).unwrap().unwrap();
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let config = RecordingConfig {
+            generation: stamp.generation,
+            sample_rate: rate,
+            start_frame: start,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+            audio_queue_frames: 128,
+            event_queue_capacity: 8,
+            audio: [2, 1, 3]
+                .map(|index| {
+                    audio_source(&tracks[index], index, tracks.len())
+                        .unwrap()
+                        .route(index, &settings)
+                })
+                .to_vec(),
+            midi: Vec::new(),
+            session_slots: false,
+        };
+        let (mut inputs, recorder) = open(scratch.path(), config, None).unwrap();
+        let mut physical = inputs.audio.remove(0);
         let (mut control, mut output) =
-            ndms_realtime::connect(Renderer::prepare(&document, rate).unwrap(), stamp);
-        let mut bus = BusInput {
-            capture: control
-                .start_bus_capture(stamp, NodeId::Master, 128)
-                .unwrap(),
+            ndms_realtime::connect(Renderer::prepare(session.document(), rate).unwrap(), stamp);
+        let bus = BusInput {
+            capture: control.start_bus_capture(stamp, node, 128).unwrap(),
             routes: inputs.audio,
             next_frame: start,
         };
+        let tempo = session.playback_tempo().unwrap();
+        let track = session.track_id(1).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let fader_track = session.track_id(2).unwrap();
+        let pointer_track = session.track_id(3).unwrap();
+        let session_stamp = session.stamp();
+        app.recording.phase = Phase::Capturing(Box::new(Capture {
+            origin,
+            recorder,
+            input: None,
+            bus: Some(bus),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate,
+            span: range(&tempo, rate, 0.05, &settings, &Value::Null).unwrap(),
+            parameter_tempo: Some(tempo),
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
+            arrangement_beat: Some(0.05),
+            count_in: None,
+            count_in_waiting: false,
+            rolling: None,
+            delay: 7,
+            now: start,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+        }));
         control.seek(start);
         control.play();
-        output.process(&mut [[0.0; 2]; 32]);
-        bus.capture.seal();
-        bus.pump(stamp.generation);
-        assert_eq!(bus.end_frame(), start + 32);
-        assert!(!recorder.audio_frames_ready(bus.end_frame()));
-
-        let mut loopback = [[0.0; 2]; 39];
+        app.playback.playing = true;
+        output.process(&mut [[0.0; 2]; 16]);
+        app.recording_tick(&ctx);
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
+            &ctx,
+        );
+        let drag = |app: &mut Desktop, value, released| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                parameters::touch(
+                    ctx,
+                    session_stamp,
+                    Command::SetPan {
+                        track: pointer_track,
+                        value,
+                    },
+                    released,
+                );
+                app.record_parameter_drags(ctx);
+                if released {
+                    app.finish_parameter_pointer(ctx);
+                }
+            });
+        };
+        drag(&mut app, -0.25, false);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        assert!(app.sample_hardware_fader(
+            session_stamp,
+            &Command::SetVolume {
+                track: fader_track,
+                value: 0.625,
+            }
+        ));
+        output.process(&mut [[0.0; 2]; 16]);
+        let mut loopback = [[0.0; 2]; 32];
         loopback[18] = [0.75; 2];
         physical.push(stamp.generation, start, &loopback);
-        assert!(recorder.audio_frames_ready(bus.end_frame()));
-        let recording = recorder.finish(bus.end_frame()).unwrap();
-        let [take] = recording.takes() else {
+        if lose_output {
+            drop(output);
+        } else {
+            app.dispatch(
+                Action::Recording(crate::record::RecordingAction::Toggle),
+                &ctx,
+            );
+        }
+        app.recording_tick(&ctx);
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!("finalized before the physical input reached the bus stop frame");
+        };
+        assert!(capture.stopping());
+        assert!(!capture.recorder.audio_frames_ready(start + 32));
+        drag(&mut app, 0.75, true);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        app.release_hardware_fader(
+            ndms_session::AutomationTarget::Volume { track: fader_track },
+            &ctx,
+        );
+        let mut tail = [[0.0; 2]; 7];
+        tail[6] = [-0.625; 2];
+        assert_eq!(physical.push(stamp.generation, start + 32, &tail), 7);
+        app.recording_tick(&ctx);
+        assert!(!matches!(app.recording.phase, Phase::Capturing(_)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() && Instant::now() < deadline {
+            app.recording_tick(&ctx);
+            std::thread::yield_now();
+        }
+        let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+            panic!("expected mixed take: {:?}", app.recording.message);
+        };
+        assert_eq!(review.report.problem.is_some(), lose_output);
+        let [take] = review.recording.takes() else {
             panic!("expected one mixed take");
         };
         assert_eq!((take.start_frame, take.frame_count), (start, 32));
-        for (route, channels, impulse) in [
-            (&take.audio[0], 1, [0.75; 2]),
-            (
-                &take.audio[1],
-                2,
-                [0.5, -0.25].map(|sample| sample * std::f32::consts::FRAC_1_SQRT_2),
-            ),
+        assert_eq!(take.audio.len(), 3);
+        assert!(take.audio.iter().all(|route| route.missing_frames == 0));
+        let path = scratch.path().join("mixed.nota");
+        let document = review.save_to(&path, false);
+        app.finish_recording_save(&ctx, Saved { review, document });
+        let saved = ProjectDocument::open(&path).unwrap();
+        let rows = &saved.manifest()["tracks"];
+        for (track, target, value) in [
+            (1, 0, 0.5),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            (2, 0, 0.625),
+            (3, 1, -0.25),
         ] {
-            let (audio, actual_channels) =
-                Audio::read_wav_file(&std::fs::File::open(&route.path).unwrap()).unwrap();
-            assert_eq!(actual_channels, channels);
-            assert_eq!(route.missing_frames, 0);
-            let mut expected = vec![[0.0; 2]; 32];
-            expected[11] = impulse;
+            let lane = &rows[track]["automation"][0];
+            assert_eq!(lane["target"], target);
+            let points = lane["points"].as_array().unwrap();
+            assert_eq!(points.last().unwrap()["value"], value);
+            assert_eq!(
+                points.last().unwrap()["beat"],
+                (start + 32) as f64 / 24_000.0
+            );
+        }
+        let mut master = [[0.0; 2]; 32];
+        master[11] = [0.5, -0.25].map(|sample| sample * std::f32::consts::FRAC_1_SQRT_2);
+        let mut mono = [[0.0; 2]; 32];
+        mono[11] = [0.75; 2];
+        mono[31] = [-0.625; 2];
+        for (index, width, expected) in [(1, 2, master), (2, 1, mono), (3, 2, master)] {
+            let clip = &rows[index]["audioClips"][0];
+            assert_eq!(clip["startBeat"], 0.05);
+            assert_eq!(clip["lengthFrames"], 32);
+            let path = saved
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap();
+            let (audio, channels) =
+                Audio::read_wav_file(&std::fs::File::open(path).unwrap()).unwrap();
+            assert_eq!(channels, width);
             assert_eq!(audio.frames, expected);
         }
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.can_undo());
+        for row in &session.document().manifest()["tracks"].as_array().unwrap()[1..] {
+            assert!(row["audioClips"].is_null());
+            assert!(row["automation"].is_null());
+        }
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            saved.manifest()
+        );
     }
 
     #[test]
@@ -3682,6 +3856,54 @@ mod tests {
             arrangement_bus(session, &Settings::default(), 6.0),
             Ok(Some(NodeId::Master))
         );
+    }
+
+    #[test]
+    fn f0901_output_loss_before_the_first_ui_tick_keeps_rendered_bus_frames() {
+        use crate::record::{Phase, RecordingAction};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_project::ProjectDocument;
+
+        let ctx = Context::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(scratch.path().to_owned());
+        app.playback
+            .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+        app.playback.beat = 1.0;
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(app.playback.playing, "{:?}", app.recording.message);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.playback.input_clock().unwrap().1 < 24_512 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.playback.replace_project();
+        while app.recording.capturing() && Instant::now() < deadline {
+            app.recording_tick(&ctx);
+            std::thread::yield_now();
+        }
+        let Phase::Review(review) = &app.recording.phase else {
+            panic!("lost the first rendered block: {:?}", app.recording.message);
+        };
+        assert!(review.report.problem.is_some());
+        let [take] = review.recording.takes() else {
+            panic!("expected one interrupted take");
+        };
+        assert_eq!(take.start_frame, 24_000);
+        assert!(take.frame_count >= 512);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.beat, 1.0);
     }
 
     #[test]
@@ -4407,6 +4629,7 @@ mod tests {
             (true, true, false, false),
             (false, false, true, false),
             (false, false, true, true),
+            (false, true, true, true),
         ] {
             let ctx = Context::default();
             let scratch = tempfile::tempdir().unwrap();
@@ -4481,7 +4704,8 @@ mod tests {
                     .session_clips(&app.workspace.as_ref().unwrap().session);
                 if wrap {
                     if let Some(later) = clips.iter().find(|clip| {
-                        (clip.span.start_beat - 1.0).abs() < 1e-6 && clip.span.end_beat >= 1.3
+                        (clip.span.start_beat - 1.0).abs() < 1e-6
+                            && clip.span.phase + clip.span.end_beat - clip.span.start_beat >= 2.30
                     }) {
                         let earlier = clips.iter().find(|clip| clip.span.end_beat == 2.0).unwrap();
                         assert!((later.span.phase - (2.0 - earlier.span.start_beat)).abs() < 1e-6);
@@ -4527,11 +4751,15 @@ mod tests {
                     latest + 1 + usize::from(earlier_start.is_some())
                 );
                 let clip = &clips[latest];
-                assert!(
-                    crate::song::array(&clip["notes"])
-                        .iter()
-                        .any(|note| note["pitch"] == pitch)
-                );
+                let note = crate::song::array(&clip["notes"])
+                    .iter()
+                    .find(|note| note["pitch"] == pitch)
+                    .unwrap_or_else(|| {
+                        panic!("missing pitch {pitch}, start {earlier_start:?}, clip {clip}")
+                    });
+                let expected = earlier_start.unwrap_or_default() + 0.12;
+                assert!((note["start"].as_f64().unwrap() - expected).abs() < 1e-6);
+                assert!((note["length"].as_f64().unwrap() - 0.1).abs() < 1e-6);
                 if let Some(earlier_start) = earlier_start {
                     if latest > 0 {
                         let prefix = &clips[0];
@@ -4544,11 +4772,19 @@ mod tests {
                     assert_eq!(clip["startBeat"], 1.0);
                     assert_eq!(start, 1.0 + clip["lengthBeats"].as_f64().unwrap());
                     assert_eq!(start + tail["lengthBeats"].as_f64().unwrap(), 2.0);
-                    assert!(
-                        crate::song::array(&tail["notes"])
-                            .iter()
-                            .any(|note| note["pitch"] == 67)
-                    );
+                    let onset = earlier_start + 1.75;
+                    let (part, beat) = if onset < 2.0 {
+                        (tail, onset)
+                    } else {
+                        (clip, onset - 1.0)
+                    };
+                    let note = crate::song::array(&part["notes"])
+                        .iter()
+                        .find(|note| note["pitch"] == 67)
+                        .expect("note on the correct lap");
+                    let position =
+                        part["startBeat"].as_f64().unwrap() + note["start"].as_f64().unwrap();
+                    assert!((position - beat).abs() < 1e-6);
                 }
             };
             if wrap {
