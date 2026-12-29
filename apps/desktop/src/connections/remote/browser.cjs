@@ -90,6 +90,11 @@ async function exercise(browser) {
       await step(name);
       await selected.getByText(length, { exact: true }).waitFor();
     }
+    await page.locator('[data-track-group]').tap();
+    const lastScene = page.locator('[data-slot][data-row="128"]');
+    await lastScene.nth(129).waitFor();
+    assert.equal(await lastScene.count(), 130);
+    assert.equal(await lastScene.getByText('Tail clip', { exact: true }).count(), 2);
     assert.deepEqual(errors, []);
     return;
   }
