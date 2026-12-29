@@ -6,7 +6,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("draft_user_tool", &["source", "id", "request"]),
     ("draft_tool_patch", &["patch", "id", "request"]),

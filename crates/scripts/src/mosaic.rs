@@ -186,7 +186,6 @@ pub(crate) fn parse(
     ))
 }
 
-#[cfg(feature = "worker")]
 pub(crate) const LOAD_OPERATION: (&str, &[&str]) = (
     "load_mosaic_preset",
     &["name", "trackId", "folder", "chain"],

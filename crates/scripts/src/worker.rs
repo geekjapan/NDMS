@@ -2953,6 +2953,9 @@ fn registered_argument_names_match_their_published_contracts() {
     use std::collections::BTreeSet;
     let catalog = ndms_mcp::Toolsets::default();
     let mut registered = BTreeSet::new();
+    let mut blocks = crate::tool_patch_block_kinds()
+        .filter(|kind| kind.starts_with("op."))
+        .collect::<BTreeSet<_>>();
     for &(name, fields) in EDIT_OPERATIONS
         .iter()
         .chain(SESSION_OPERATIONS)
@@ -2983,6 +2986,15 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(DESTROY_OPERATIONS)
     {
         assert!(registered.insert(name), "duplicate registration for {name}");
+        if !matches!(name, "annotate_version" | "save_version" | "switch_version") {
+            let block = format!("op.{name}");
+            assert!(blocks.remove(&block), "missing {block}");
+            assert_eq!(
+                crate::tool_patch_ports(&block).unwrap().value_inputs,
+                fields,
+                "{block}"
+            );
+        }
         let definition = if name == project_samples::SIMILAR.0 {
             catalog.definition(name)
         } else {
@@ -3021,4 +3033,5 @@ fn registered_argument_names_match_their_published_contracts() {
             "{name}"
         );
     }
+    assert!(blocks.is_empty(), "unregistered blocks: {blocks:?}");
 }

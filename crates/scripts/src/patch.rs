@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::wire::{
-    DESTROY_OPERATIONS, EDIT_OPERATIONS, MAX_EDITS, MAX_SOURCE, READ_OPERATIONS, operation_fields,
+    DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations,
 };
 use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
 
@@ -115,6 +115,37 @@ const EVENTS: &[(&str, &[&str])] = &[
     ("sceneLaunch", &["onStop"]),
 ];
 
+fn run_operations() -> impl Iterator<Item = &'static Operation> {
+    [
+        crate::controller::CHANGE_OPERATIONS,
+        crate::controller::DESTROY_OPERATIONS,
+        crate::playback::SESSION_OPERATIONS,
+        crate::playback::RECORDER_OPERATIONS,
+        crate::theme::CHANGE_OPERATIONS,
+        crate::theme::DESTROY_OPERATIONS,
+        crate::theme::RENDER_OPERATIONS,
+        crate::tool_draft::OPERATIONS,
+        crate::factory_kits::OPERATIONS,
+        crate::mosaic::import::OPERATIONS,
+        crate::sample_info::import::OPERATIONS,
+        crate::sample_info::library::READ_OPERATIONS,
+    ]
+    .into_iter()
+    .flatten()
+    .chain([
+        &crate::mosaic::LOAD_OPERATION,
+        &crate::sample_info::library::SIMILAR,
+    ])
+}
+
+fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
+    crate::wire::operation_fields(operation).or_else(|| {
+        run_operations()
+            .find(|(name, _)| *name == operation)
+            .map(|(_, fields)| *fields)
+    })
+}
+
 /// Blocks supported by the inert Nota tool patch compiler.
 pub fn tool_patch_block_kinds() -> impl Iterator<Item = String> {
     BUILTIN_BLOCKS
@@ -122,12 +153,8 @@ pub fn tool_patch_block_kinds() -> impl Iterator<Item = String> {
         .map(|(kind, _)| (*kind).to_owned())
         .chain(EVENTS.iter().map(|(event, _)| format!("event.{event}")))
         .chain(
-            EDIT_OPERATIONS
-                .iter()
-                .chain(DESTROY_OPERATIONS)
-                .chain(READ_OPERATIONS)
-                .chain(crate::theme::READ_OPERATIONS)
-                .chain(crate::live::READ_OPERATIONS)
+            project_operations()
+                .chain(run_operations())
                 .map(|(operation, _)| format!("op.{operation}")),
         )
 }
@@ -676,6 +703,8 @@ impl<'a> Graph<'a> {
                     }
                     let destructive = DESTROY_OPERATIONS
                         .iter()
+                        .chain(crate::controller::DESTROY_OPERATIONS)
+                        .chain(crate::theme::DESTROY_OPERATIONS)
                         .any(|(name, _)| *name == operation)
                         || (operation == "move_device_to_track"
                             && !self.values.contains_key(&(id, "chain"))
@@ -831,6 +860,33 @@ impl<'a> Graph<'a> {
                                         | "fxFirst"
                                         | "fxCount"
                                 ) | ("create_midi_output_role", "outputUid")
+                                    | ("set_controller", "profileId" | "enabled" | "pickup")
+                                    | (
+                                        "get_controller_focus" | "step_controller_device",
+                                        "portUid"
+                                    )
+                                    | ("draft_user_tool" | "draft_tool_patch", "id" | "request")
+                                    | ("draft_custom_device", "request")
+                                    | ("read_user_tool", "id")
+                                    | ("list_downloads", "filter" | "refresh")
+                                    | ("load_mosaic_preset", "trackId" | "folder" | "chain")
+                                    | ("import_sfz", "trackId" | "controllers")
+                                    | ("import_sf2", "trackId" | "preset")
+                                    | ("search_samples", _)
+                                    | ("find_similar_samples", "count")
+                                    | (
+                                        "add_sampler_track"
+                                            | "add_grain_track"
+                                            | "load_sampler_sample"
+                                            | "load_grain_sample",
+                                        "rootNote" | "detectRoot"
+                                    )
+                                    | ("load_chain_sample", "rootNote")
+                                    | ("launch_slot", "velocity")
+                                    | ("back_to_arrangement", "trackId")
+                                    | ("get_theme", "look")
+                                    | ("preview_theme", "surfaces" | "accent" | "look")
+                                    | ("save_theme", "overwrite")
                                     | ("move_device_to_track", "atIndex" | "copy")
                                     | ("ungroup_rack", "index")
                                     | ("get_rhythm", "bank")

@@ -338,3 +338,56 @@ fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() 
         assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
     }
 }
+
+#[test]
+fn controller_blocks_use_the_same_grant_and_confirmation_as_javascript() {
+    use ndms_scripts::MidiControllerAction;
+    use std::sync::Arc;
+    let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},
+            {"id":"set","type":"op.step_controller_device","params":{"direction":1}}],
+        "wires":[{"from":"start.fired","to":"set.run"}]});
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let review = put_patch(&mut session, patch.to_string());
+    let stamp = session.stamp();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let prepare = || host.prepare_bundle(&session, &review, json!({})).unwrap();
+    assert!(host.execute(prepare(), &cancel).is_err());
+    let lease = Arc::new(());
+    let granted = prepare()
+        .with_midi_controller_controls(
+            stamp,
+            "controller-0123456789abcdef".into(),
+            false,
+            None,
+            Arc::downgrade(&lease),
+        )
+        .unwrap();
+    let staged = host.execute(granted, &cancel).unwrap();
+    let expected = MidiControllerAction::StepDevice {
+        direction: 1,
+        port_uid: None,
+    };
+    assert_eq!(staged.midi_controller_action(), Some(&expected));
+    let mut calls = Vec::new();
+    host.commit_midi_controller_action(&mut session, staged, &cancel, &mut |_, action| {
+        calls.push(action.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, [expected]);
+    assert_eq!(session.stamp(), stamp);
+    patch["blocks"][0]["type"] = json!("event.beat");
+    assert!(
+        matches!(validate_tool_patch(&patch.to_string()),Err(ScriptError::Rejected(reason)) if reason.contains("On run"))
+    );
+    patch["blocks"][0]["type"] = json!("event.run");
+    patch["blocks"][1] = json!({"id":"set","type":"op.clear_midi_mappings"});
+    assert!(
+        ndms_scripts::preview_tool_patch(&patch.to_string())
+            .unwrap()
+            .contains("can:'destroy'")
+    );
+}

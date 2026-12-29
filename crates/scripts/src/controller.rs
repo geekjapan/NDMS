@@ -229,7 +229,6 @@ impl MidiControllerAction {
     }
 }
 
-#[cfg(feature = "worker")]
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_activity", &[]),
     ("reload_controller_profiles", &[]),
@@ -246,7 +245,6 @@ pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("step_controller_device", &["direction", "portUid"]),
 ];
 
-#[cfg(feature = "worker")]
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_mappings", &[]),
     ("remove_midi_mapping", &["index"]),
