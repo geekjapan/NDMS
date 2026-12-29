@@ -572,3 +572,165 @@ fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revis
         hidden(client);
     });
 }
+
+// Nota ea4778c2 MidiFxTools.cs setter signatures and state records, in declaration order.
+#[test]
+fn tools_and_profile_schemas_describe_the_callable_midi_interface() {
+    fn fields(specs: &Value) -> String {
+        specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}/{}",
+                    s["name"].as_str().unwrap(),
+                    s["type"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let expected = [
+        (
+            "nota-arp",
+            127,
+            "order/string rate/string freeMs/number gatePercent/number swingPercent/number velAmtPercent/number octaves/integer octaveMode/string retrig/string hold/boolean transpose/integer steps/integer loopMode/string view/string",
+            "order/string sync/boolean rate/string freeMs/number gatePercent/number swingPercent/number velAmtPercent/number octaves/integer octaveMode/string retrig/string hold/boolean transpose/integer steps/integer loopMode/string view/string lanes/object currentStep/integer chord/integer[] running/boolean",
+        ),
+        (
+            "nota-chord",
+            25,
+            "type/string shifts/integer[] strumMs/number spreadPercent/number keepRoot/boolean fold/boolean foldKey/string foldMode/string view/string",
+            "type/string shifts/object[] strumMs/number spreadPercent/number keepRoot/boolean fold/boolean foldKey/string foldMode/string view/string lastRoot/integer heldKeys/integer lastChord/integer[] soundedNotes/integer",
+        ),
+        (
+            "nota-scale",
+            21,
+            "root/string scale/string degrees/integer[] notes/string[] fold/string transpose/integer rangeLow/integer rangeHigh/integer followKey/boolean learn/boolean view/string",
+            "root/string scale/string degrees/integer[] notes/string[] fold/string transpose/integer rangeLow/integer rangeHigh/integer followKey/boolean learning/boolean view/string lastIn/integer lastOut/integer foldMap/string[] heldPitchClasses/integer[]",
+        ),
+        (
+            "nota-length",
+            13,
+            "mode/string division/string ms/number gatePercent/number startFrom/string velToLenPercent/number keyToLenPercent/number randomPercent/number legato/boolean clipLimit/boolean view/string",
+            "mode/string division/string ms/number gatePercent/number baseLengthMs/number startFrom/string velToLenPercent/number keyToLenPercent/number randomPercent/number legato/boolean clipLimit/boolean view/string lastNote/object sounding/integer finished/integer",
+        ),
+        (
+            "nota-velocity",
+            9,
+            "mode/string drive/number fixedValue/integer outLow/integer outHigh/integer randomOn/boolean randomAmount/number randomDirection/string view/string",
+            "mode/string drive/number fixedValue/integer outLow/integer outHigh/integer randomOn/boolean randomAmount/integer randomDirection/string view/string curve/integer[] lastNotes/object[] notesShaped/integer",
+        ),
+        (
+            "nota-random",
+            13,
+            "chancePercent/number noteRangeSemitones/integer velocityRange/number timingMaxMs/number skipPercent/number octaveRange/number distribution/string rate/string stayInScale/boolean seed/integer reroll/boolean locked/boolean lockBar/integer view/string",
+            "chancePercent/number noteRangeSemitones/integer velocityRange/integer timingMaxMs/number skipPercent/number octaveRange/integer distribution/string rate/string stayInScale/boolean seed/integer locked/boolean lockBar/integer view/string bar/integer notesIn/integer changed/integer skipped/integer queued/integer lastNote/object",
+        ),
+    ];
+    let mut session = project(json!(
+        (0..6).map(|kind| json!({"kind":kind})).collect::<Vec<_>>()
+    ));
+    let track = session.track_id(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let tools = client.request("tools/list", json!({}));
+        let tool = |name: &str| {
+            tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()
+        };
+        let set = tool("set_device_params");
+        assert_eq!(set["annotations"]["readOnlyHint"], false);
+        assert_eq!(set["inputSchema"]["required"], json!(["device"]));
+        let args = &set["inputSchema"]["properties"];
+        assert_eq!(args["device"]["properties"]["chain"]["examples"][1], "midi");
+        assert_eq!(args["part"]["type"], json!(["string", "null"]));
+        assert!(args.get("partIndex").is_some());
+        assert_eq!(args["values"]["type"], json!(["object", "null"]));
+        for name in ["get_device_state", "describe_device"] {
+            assert_eq!(tool(name)["annotations"]["readOnlyHint"], true);
+        }
+        for (i, (slug, count, values, readouts)) in expected.into_iter().enumerate() {
+            let device = json!({"track":track,"chain":"midi","index":i});
+            let description =
+                result(&client.tool("describe_device", json!({"device":device,"limit":1}), None));
+            let profile = &description["profile"];
+            assert_eq!(description["identity"]["profile"], slug);
+            assert_eq!(description["identity"]["profileVersion"], 1);
+            assert_eq!(description["parameterCount"], count);
+            assert_eq!(description["parameters"].as_array().unwrap().len(), 1);
+            assert_eq!(profile["slug"], slug);
+            assert_eq!(profile["version"], 1);
+            assert_eq!(fields(&profile["values"]), values);
+            assert_eq!(fields(&profile["readouts"]), readouts);
+            assert!(
+                profile["values"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s["required"] == false)
+            );
+            let read = result(&client.tool("get_device_state", json!({"device":device}), None));
+            assert_eq!(read["identity"], description["identity"]);
+            assert!(read["parameters"].is_null());
+            let state = read["readouts"].as_object().unwrap();
+            assert_eq!(state.len(), readouts.split_whitespace().count());
+            for field in profile["readouts"].as_array().unwrap() {
+                assert!(
+                    state.contains_key(field["name"].as_str().unwrap()),
+                    "{slug} {field}"
+                );
+            }
+            let parts = profile["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let required = s["values"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|x| x["required"] == true)
+                        .count();
+                    json!([
+                        s["name"],
+                        s["count"],
+                        s["indexType"],
+                        fields(&s["values"]),
+                        required
+                    ])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                json!(parts),
+                match i {
+                    0 => json!([
+                        ["lane", 7, "string", "values/number[]", 1],
+                        [
+                            "step",
+                            16,
+                            "integer",
+                            "velocity/number length/number chance/number ratchet/integer transpose/integer on/boolean",
+                            0
+                        ]
+                    ]),
+                    1 => json!([[
+                        "slot",
+                        6,
+                        "integer",
+                        "semitones/integer on/boolean velocity/integer",
+                        0
+                    ]]),
+                    2 => json!([["note", 12, "string", "on/boolean", 1]]),
+                    _ => json!([]),
+                }
+            );
+        }
+    });
+}
