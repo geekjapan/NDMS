@@ -166,6 +166,7 @@ ndms.missing_translations_appear_in_english	Missing translations appear in Engli
 ndms.translated_labels	translated labels
 ndms.undo_language_changes	Undo language changes
 ndms.unused_translations	Unused translations
+ndms.unused_entries	Unused translations ({0})	plural
 palette.search.devices	Devices
 palette.search.tracks	Tracks
 patch.box.gain	Gain
@@ -201,6 +202,8 @@ preferences.keyboard_shortcuts_subtitle	Customize keyboard shortcuts
 preferences.label_every_note_in_the	Label every note in the piano roll
 preferences.language	Language
 preferences.language.applies_after_restart	Restart NDMS to apply the language everywhere.
+preferences.language.is_not_installed	{0} · Language not installed. Using English.
+preferences.language.loaded_file	{0} · {1} translated · {2} unused
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
 preferences.language.restart	Apply and restart

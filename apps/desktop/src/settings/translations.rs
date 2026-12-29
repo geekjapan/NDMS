@@ -2,6 +2,7 @@
 // Language format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod catalog;
+mod pattern;
 pub(super) use catalog::Catalog;
 
 use super::Language;
@@ -17,17 +18,84 @@ use std::{
     fs::{File, Metadata},
     io::Read,
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
+
+struct Reference {
+    key: &'static str,
+    label: &'static str,
+    counted: bool,
+    indices: u16,
+}
+
+static ENGLISH: LazyLock<Vec<Reference>> = LazyLock::new(|| {
+    REFERENCE
+        .lines()
+        .filter_map(|line| {
+            let (key, label) = line.split_once('\t')?;
+            let (label, counted) = label
+                .strip_suffix("\tplural")
+                .map_or((label, false), |s| (s, true));
+            Some(Reference {
+                key,
+                label,
+                counted,
+                indices: pattern::indices(label).expect("invalid English pattern"),
+            })
+        })
+        .collect()
+});
+
+static LABEL_COUNT: LazyLock<usize> = LazyLock::new(|| {
+    ENGLISH
+        .iter()
+        .map(|r| r.label)
+        .collect::<BTreeSet<_>>()
+        .len()
+});
+
+impl Reference {
+    fn accepts(&self, text: &str, singular: bool) -> bool {
+        !text.trim().is_empty()
+            && text.len() <= 65536
+            && pattern::indices(text).is_some_and(|used| {
+                if singular {
+                    used & !self.indices == 0
+                } else {
+                    used == self.indices
+                }
+            })
+    }
+
+    fn read<'a>(&self, value: &'a serde_json::Value) -> Option<(&'a str, Option<&'a str>)> {
+        let (text, one) = if self.counted {
+            let one = match value.get("one") {
+                Some(v) => Some(v.as_str()?).filter(|s| !s.is_empty()),
+                None => None,
+            };
+            (value.get("other")?.as_str()?, one)
+        } else {
+            (value.as_str()?, None)
+        };
+        (self.accepts(text, false) && one.is_none_or(|s| self.accepts(s, true)))
+            .then_some((text, one))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PackData {
     code: String,
     name: String,
     labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    singular: BTreeMap<String, String>,
+    #[serde(default)]
+    zero_is_one: bool,
+    #[serde(skip)]
+    literals: BTreeMap<String, String>,
     problems: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repository: Option<catalog::RepositoryVersion>,
@@ -44,7 +112,7 @@ impl Serialize for Pack {
 
 impl<'de> Deserialize<'de> for Pack {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        PackData::deserialize(deserializer).map(|data| Self(Arc::new(data)))
+        PackData::deserialize(deserializer).map(Self::from_data)
     }
 }
 
@@ -64,7 +132,12 @@ pub(crate) struct Translation {
 impl Translation {
     pub(crate) fn text<'a>(&'a self, label: &'a str) -> &'a str {
         match &self.pack {
-            Some(pack) => pack.0.labels.get(label).map_or(label, String::as_str),
+            Some(pack) => pack
+                .0
+                .literals
+                .get(label)
+                .or_else(|| pack.0.labels.get(label))
+                .map_or(label, String::as_str),
             None => self.builtin.text(label),
         }
     }
@@ -272,10 +345,7 @@ impl Packs {
                 .labelled_by(label.id)
         });
         if let Some(code) = self.missing_code() {
-            ui.small(format!(
-                "{code} · {}",
-                tr("Language not installed. Using English.")
-            ));
+            ui.small(translation.format("{0} · Language not installed. Using English.", &[code]));
         }
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -313,12 +383,18 @@ impl Packs {
             ui.label(format!("{} {error}", tr("Could not load translation.")));
         }
         if let Some(pack) = self.translation(*builtin).pack {
-            let supported = REFERENCE
-                .lines()
-                .filter_map(|line| line.split_once('\t'))
-                .map(|(_, label)| label)
-                .collect::<BTreeSet<_>>()
-                .len();
+            let supported = *LABEL_COUNT;
+            let problems = pack.0.problems.len();
+            if pack.0.repository.is_none() {
+                ui.small(translation.format(
+                    "{0} · {1} translated · {2} unused",
+                    &[
+                        &pack.0.name,
+                        &format!("{}%", pack.coverage()),
+                        &problems.to_string(),
+                    ],
+                ));
+            }
             ui.small(format!(
                 "{} / {} {}",
                 pack.0.labels.len(),
@@ -328,7 +404,11 @@ impl Packs {
             ui.small(tr("Missing translations appear in English."));
             if !pack.0.problems.is_empty() {
                 ui.collapsing(
-                    format!("{} ({})", tr("Unused translations"), pack.0.problems.len()),
+                    translation.count(
+                        "Unused translations ({0})",
+                        "Unused translation ({0})",
+                        problems,
+                    ),
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("translation-problems")
@@ -426,6 +506,38 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl Pack {
+    fn coverage(&self) -> usize {
+        self.0.labels.len() * 100 / *LABEL_COUNT
+    }
+
+    fn from_data(mut data: PackData) -> Self {
+        let mut labels = BTreeMap::new();
+        for reference in ENGLISH.iter() {
+            let key = reference.label;
+            let Some(text) = data.labels.remove(key) else {
+                continue;
+            };
+            if !reference.accepts(&text, false)
+                || data
+                    .singular
+                    .get(key)
+                    .is_some_and(|one| !reference.counted || !reference.accepts(one, true))
+            {
+                data.problems
+                    .push((reference.key.into(), "Invalid saved translation.".into()));
+                data.singular.remove(key);
+                continue;
+            }
+            if reference.indices == 0 && text.contains(['{', '}']) {
+                data.literals
+                    .insert(key.into(), text.replace("{{", "{").replace("}}", "}"));
+            }
+            labels.insert(key.to_owned(), text);
+        }
+        data.labels = labels;
+        Self(Arc::new(data))
+    }
+
     fn read(path: &Path) -> Result<Self, String> {
         Self::check_file(path.symlink_metadata().map_err(|error| error.to_string())?)?;
         Self::read_file(File::open(path).map_err(|error| error.to_string())?)
@@ -497,7 +609,10 @@ impl Pack {
         if !valid_code(&code) {
             return Err("Invalid translation language code.".into());
         }
-        if name.trim().is_empty() || name.encode_utf16().count() > 40 {
+        if name.trim().is_empty()
+            || name.contains(char::is_control)
+            || name.encode_utf16().count() > 40
+        {
             return Err("A translation name must be 1–40 characters.".into());
         }
         if !(matches!(plural.as_str(), "one_is_1" | "one_is_0_1")
@@ -507,21 +622,25 @@ impl Pack {
         }
 
         let mut labels = BTreeMap::new();
+        let mut singular = BTreeMap::new();
         let mut problems = Vec::new();
-        for (key, label) in REFERENCE.lines().filter_map(|line| line.split_once('\t')) {
+        for reference in ENGLISH.iter() {
+            let (key, label) = (reference.key, reference.label);
             let Some(value) = strings.remove(key) else {
                 continue;
             };
-            let text = value.as_str().filter(|text| !text.trim().is_empty());
-            match text {
-                Some(text) if !text.contains(['{', '}']) => {
+            match reference.read(&value) {
+                Some((text, one)) => {
+                    if let Some(one) = one {
+                        singular.insert(label.to_owned(), one.to_owned());
+                    }
                     labels
                         .entry(label.to_owned())
                         .or_insert_with(|| text.to_owned());
                 }
                 _ => problems.push((
                     key.to_owned(),
-                    "Expected plain text without placeholders.".into(),
+                    "Wrong text, plural form or placeholders.".into(),
                 )),
             }
         }
@@ -533,13 +652,16 @@ impl Pack {
             };
             (key, reason.to_owned())
         }));
-        Ok(Self(Arc::new(PackData {
+        Ok(Self::from_data(PackData {
             code,
             name,
             labels,
+            singular,
+            zero_is_one: plural == "one_is_0_1",
+            literals: BTreeMap::new(),
             problems,
             repository: None,
-        })))
+        }))
     }
 }
 

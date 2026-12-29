@@ -779,6 +779,11 @@ impl Language {
             "Could not load translation." => "翻訳を読み込めませんでした。",
             "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
             "Unused translations" => "未使用の翻訳",
+            "Unused translations ({0})" | "Unused translation ({0})" => "未使用の翻訳 ({0})",
+            "{0} · Language not installed. Using English." => {
+                "{0} · 未導入の言語のため、英語で表示しています。"
+            }
+            "{0} · {1} translated · {2} unused" => "{0} · 翻訳率 {1} · 未使用 {2} 件",
             "translated labels" => "項目を翻訳済み",
             "Browser: Back" => "ブラウザーで戻る",
             "Browser: Forward" => "ブラウザーで進む",
