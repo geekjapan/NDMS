@@ -417,6 +417,7 @@ impl Desktop {
                             if let Some(ws) = workspace.filter(|_| !self.recording.busy()) {
                                 selected_tool = self.scripts.assistant_tools(ui, &ws.session);
                             }
+                            self.assistant.set_manual_language(&translation);
                             if let Some(action) = self.assistant.show(
                                 ui,
                                 workspace.map(|workspace| &workspace.session),

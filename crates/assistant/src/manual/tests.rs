@@ -127,6 +127,22 @@ fn passage_rows_and_semantic_fusion_use_the_bundled_order_and_chosen_language() 
     let russian = search_manual_with_vectors("жжжжж", 3, &cancel, &question, &sections).unwrap();
     assert_eq!(russian[0].source, format!("{BASE}ru/"));
 
+    sections[727][0] = 0.95;
+    for (query, ui, folder) in [
+        ("qwzx florbidity zamboni", "fr_CA", "fr/"),
+        ("qwzx florbidity zamboni", "ja", ""),
+        ("жжжжж", "fr", "ru/"),
+    ] {
+        let hits =
+            search_manual_with_vectors_in_language(query, ui, 3, &cancel, &question, &sections)
+                .unwrap();
+        assert_eq!(hits[0].source, format!("{BASE}{folder}"));
+        assert_eq!(
+            manual_topic(&manual_home(query, ui)).unwrap().hit.source,
+            hits[0].source
+        );
+    }
+
     sections[0][0] = 0.82;
     sections[29][0] = 0.0;
     sections[1183][0] = 0.0;

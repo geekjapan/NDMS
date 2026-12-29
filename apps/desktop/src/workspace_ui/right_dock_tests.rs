@@ -711,6 +711,50 @@ fn f2310_wide_controls_scroll_under_a_fixed_dock_header() {
 }
 
 #[test]
+fn f2024_manual_search_uses_the_active_translation_and_english_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-ca.json");
+    std::fs::write(&path, r#"{"formatVersion":2,"code":"fr-ca","name":"Français","plural":"one_is_0_1","strings":{"common.file":"Fichier"}}"#).unwrap();
+    let mut view = Offscreen::new(vec2(1280.0, 900.0));
+    view.app
+        .settings
+        .apply_startup_language_override(Some(path.as_os_str()));
+    view.app.dispatch(Action::OpenAssistant, &view.ctx);
+    let stamp = view.app.workspace.as_ref().unwrap().session.stamp();
+    let search = view
+        .frame(vec![])
+        .into_iter()
+        .find(|(_, node)| node.placeholder() == Some("Search manual"))
+        .unwrap()
+        .0;
+    view.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: search,
+        data: None,
+    })]);
+    view.frame(vec![Event::Text("palette".into())]);
+    view.activate("Search");
+    let output = view.frame_output(vec![]);
+    assert!(output.platform_output.commands.is_empty());
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, n)| {
+        n.value()
+            .is_some_and(|label| label.contains("Palette de commandes"))
+    }));
+    view.app
+        .settings
+        .apply_startup_language_override(Some(std::ffi::OsStr::new("ja")));
+    view.activate("Search");
+    assert!(view.frame(vec![]).iter().any(|(_, n)| {
+        n.value()
+            .is_some_and(|label| label.contains("Command palette"))
+    }));
+    let session = &view.app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
     let mut view = Offscreen::new(vec2(1280.0, 900.0));
     view.app.view = crate::View::Session;

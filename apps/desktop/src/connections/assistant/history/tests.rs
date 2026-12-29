@@ -112,8 +112,7 @@ fn ask_renders_reply_tables_and_copies_the_original_markdown_after_reopening() {
     panel.project_opened(&doc);
     let mut view = View::new();
     let question = "**Keep my question literal**";
-    let reply =
-        "| **Action** | Key |\n| --- | --- |\n| Create | `Ctrl N` |\n\n> [!TIP]\n> Save early.";
+    let reply = "| **Action** | Key |\n| --- | --- |\n| Create | `Ctrl N` |\n| ~~Old~~ | https://example.org |\n\n> [!TIP]\n> Save early.";
     panel
         .local
         .stage_reply(None, Some(question), Ok(reply.into()));
@@ -130,6 +129,8 @@ fn ask_renders_reply_tables_and_copies_the_original_markdown_after_reopening() {
     reopened.project_opened(&doc);
     view.frame(&mut reopened, &project);
     assert!(view.node("Create").is_some());
+    assert!(view.node("Old").is_some());
+    assert!(view.node("https://example.org").is_some());
     let target = view.node("Copy reply").unwrap();
     view.events(
         &mut reopened,

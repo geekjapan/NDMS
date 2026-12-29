@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Assistant replies and manual rendering from Nota ea4778c2. See AUTHORS.
 
-use eframe::egui::{self, Color32, FontId, OpenUrl, RichText, ScrollArea, TextFormat, Ui};
+use eframe::egui::{self, OpenUrl, RichText, ScrollArea, Ui};
 
 use crate::{theme, workspace_ui::documentation::reference_url};
+
+mod inline;
+use inline::{cells, inline};
 
 pub(super) fn reply(ui: &mut Ui, answer: &str) {
     if let Some(target) = show(ui, answer)
@@ -24,25 +27,35 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {
     let mut lines = markdown.lines().peekable();
     let mut target = None;
     while let Some(line) = lines.next() {
+        if let Some(code) = line
+            .strip_prefix("    ")
+            .or_else(|| line.strip_prefix('\t'))
+        {
+            show_code(ui, code);
+            continue;
+        }
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("```") {
+        if let Some(fence) = fence(line) {
             let code = lines
                 .by_ref()
-                .take_while(|line| !line.trim_start().starts_with("```"))
+                .take_while(|line| {
+                    !line
+                        .trim()
+                        .strip_prefix(fence)
+                        .is_some_and(|rest| rest.bytes().all(|b| b == fence.as_bytes()[0]))
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
-            theme::panel(theme::WELL, 6, 5).show(ui, |ui| {
-                ui.label(RichText::new(code).monospace());
-            });
+            show_code(ui, &code);
         } else if line.starts_with('|') && lines.peek().is_some_and(|line| table_separator(line)) {
             lines.next();
             let rows = std::iter::once(line).chain(std::iter::from_fn(|| {
                 lines.next_if(|line| line.trim_start().starts_with('|'))
             }));
-            let columns = line.trim_matches('|').split('|').count() as f32;
+            let columns = cells(line).count().max(1) as f32;
             let cell_width = ((ui.available_width() - 12.0 * columns) / columns).clamp(80.0, 140.0);
             ui.push_id(ui.next_auto_id(), |ui| {
                 ScrollArea::horizontal().show(ui, |ui| {
@@ -50,10 +63,9 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {
                         .striped(true)
                         .show(ui, |ui| {
                             for (row, line) in rows.enumerate() {
-                                for cell in line.trim().trim_matches('|').split('|') {
+                                for cell in cells(line) {
                                     ui.allocate_ui(egui::vec2(cell_width, 0.0), |ui| {
-                                        target =
-                                            inline(ui, cell.trim(), row == 0).or(target.take());
+                                        target = inline(ui, cell, row == 0).or(target.take());
                                     });
                                 }
                                 ui.end_row();
@@ -101,9 +113,8 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {
                     let line = line.trim();
                     !line.is_empty()
                         && !line.starts_with(['#', '>', '|'])
-                        && !["```", "- ", "* "]
-                            .iter()
-                            .any(|prefix| line.starts_with(prefix))
+                        && fence(line).is_none()
+                        && !["- ", "* "].iter().any(|prefix| line.starts_with(prefix))
                         && line
                             .split_once(". ")
                             .is_none_or(|(n, _)| n.parse::<u16>().is_err())
@@ -118,6 +129,12 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {
     target
 }
 
+fn show_code(ui: &mut Ui, code: &str) {
+    theme::panel(theme::WELL, 6, 5).show(ui, |ui| {
+        ui.label(RichText::new(code).monospace());
+    });
+}
+
 fn table_separator(line: &str) -> bool {
     let line = line.trim();
     line.starts_with('|')
@@ -125,35 +142,13 @@ fn table_separator(line: &str) -> bool {
         && line.bytes().all(|c| matches!(c, b'|' | b'-' | b':' | b' '))
 }
 
-fn inline(ui: &mut Ui, mut text: &str, bold: bool) -> Option<String> {
-    let mut target = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        while let Some(start) = text.find('[') {
-            let Some((label, link)) = text[start + 1..].split_once("](") else {
-                break;
-            };
-            let Some((url, rest)) = link.split_once(')') else {
-                break;
-            };
-            if label.contains('[') {
-                styled(ui, &text[..start + 1], bold);
-                text = &text[start + 1..];
-                continue;
-            }
-            let image = text[..start].ends_with('!');
-            let end = if image { start - 1 } else { start };
-            styled(ui, &text[..end], bold);
-            if image {
-                styled(ui, label, bold);
-            } else if self::link(ui, &label.replace("**", "").replace('`', "")) {
-                target = Some(url.to_owned());
-            }
-            text = rest;
-        }
-        styled(ui, text, bold);
-    });
-    target
+fn fence(line: &str) -> Option<&str> {
+    let marker = line.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let count = line.len() - line.trim_start_matches(marker).len();
+    (count >= 3).then_some(&line[..count])
 }
 
 pub(super) fn link(ui: &mut Ui, label: &str) -> bool {
@@ -172,83 +167,5 @@ pub(super) fn link(ui: &mut Ui, label: &str) -> bool {
         .clicked()
 }
 
-fn styled(ui: &mut Ui, mut text: &str, default_bold: bool) {
-    if text.is_empty() {
-        return;
-    }
-    let mut bold = default_bold;
-    let mut italic = false;
-    let mut code = false;
-    let mut job = egui::text::LayoutJob::default();
-    let spacing = ui.visuals().widgets.inactive.bg_fill;
-    let color = ui.visuals().text_color();
-    while !text.is_empty() {
-        if let Some(rest) = text.strip_prefix('`') {
-            code = !code;
-            text = rest;
-        } else if !code && let Some(rest) = text.strip_prefix("**") {
-            bold = !bold;
-            text = rest;
-        } else if !code && let Some(rest) = text.strip_prefix('*') {
-            italic = !italic;
-            text = rest;
-        } else if let Some((tag, rest)) = text.strip_prefix('<').and_then(|s| s.split_once('>')) {
-            text = rest;
-            if tag.eq_ignore_ascii_case("kbd") {
-                if let Some((key, rest)) = text.split_once("</kbd>") {
-                    job.append(
-                        key,
-                        0.0,
-                        TextFormat {
-                            font_id: FontId::monospace(12.0),
-                            background: spacing,
-                            color,
-                            ..Default::default()
-                        },
-                    );
-                    text = rest;
-                }
-            } else if let Some(keys) = tag
-                .strip_prefix("Kbd keys=\"")
-                .and_then(|s| s.split_once('"'))
-            {
-                job.append(
-                    keys.0,
-                    0.0,
-                    TextFormat {
-                        font_id: FontId::monospace(12.0),
-                        background: spacing,
-                        color,
-                        ..Default::default()
-                    },
-                );
-            }
-        } else {
-            let len = text
-                .char_indices()
-                .skip(1)
-                .find(|&(_, c)| matches!(c, '*' | '`' | '<'))
-                .map_or(text.len(), |(i, _)| i);
-            let format = TextFormat {
-                font_id: if code {
-                    FontId::monospace(12.0)
-                } else {
-                    FontId::proportional(if bold { 14.0 } else { 13.0 })
-                },
-                background: if code { spacing } else { Color32::TRANSPARENT },
-                color: if bold {
-                    ui.visuals().strong_text_color()
-                } else {
-                    color
-                },
-                italics: italic,
-                ..Default::default()
-            };
-            job.append(&text[..len], 0.0, format);
-            text = &text[len..];
-        }
-    }
-    if !job.text.is_empty() {
-        ui.label(job);
-    }
-}
+#[cfg(test)]
+mod tests;

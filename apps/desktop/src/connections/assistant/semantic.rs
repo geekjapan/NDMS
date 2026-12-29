@@ -10,26 +10,33 @@ use std::{
 
 use eframe::egui::Ui;
 use ndms_analysis::{Cancellation, runtime_pin, text::TextEmbedder};
-use ndms_assistant::{ManualHit, manual_passages, manual_query_prefix, search_manual_with_vectors};
+use ndms_assistant::{
+    ManualHit, manual_passages, manual_query_prefix, search_manual_with_vectors_in_language,
+};
 
 use super::{AssistantPanel, Status};
 use crate::theme;
 
+struct Query {
+    text: String,
+    language: &'static str,
+}
+
 enum Update {
     Progress(usize, usize),
     Ready,
-    Results(String, Vec<ManualHit>),
+    Results(Query, Vec<ManualHit>),
     Failed(String),
 }
 
 pub(super) struct Worker {
     folder: PathBuf,
     cancel: Arc<Cancellation>,
-    queries: mpsc::SyncSender<String>,
+    queries: mpsc::SyncSender<Query>,
     updates: mpsc::Receiver<Update>,
     progress: Option<(usize, usize)>,
     waiting: bool,
-    latest: Option<String>,
+    latest: Option<Query>,
 }
 
 impl Drop for Worker {
@@ -63,8 +70,11 @@ impl Worker {
         })
     }
 
-    pub(super) fn submit(&mut self, query: &str) {
-        self.latest = Some(query.into());
+    pub(super) fn submit(&mut self, text: &str, language: &'static str) {
+        self.latest = Some(Query {
+            text: text.into(),
+            language,
+        });
         self.send_ready();
     }
 
@@ -80,7 +90,7 @@ impl Worker {
 
 fn run(
     folder: PathBuf,
-    input: mpsc::Receiver<String>,
+    input: mpsc::Receiver<Query>,
     output: &mpsc::Sender<Update>,
     cancel: &Cancellation,
     idle: Duration,
@@ -124,10 +134,11 @@ fn run(
             }
         };
         let question = embedder
-            .embed(&[&query], true, cancel)
+            .embed(&[&query.text], true, cancel)
             .map_err(|e| e.to_string())?;
-        let hits = search_manual_with_vectors(
-            &query,
+        let hits = search_manual_with_vectors_in_language(
+            &query.text,
+            query.language,
             12,
             &ndms_assistant::Cancellation::default(),
             &question[0],
@@ -170,7 +181,8 @@ impl AssistantPanel {
                     // when the user retypes the original query without submitting it.
                     if self.search_results.is_some()
                         && worker.latest.is_none()
-                        && query == manual_query_prefix(&self.search)
+                        && query.language == self.manual_language
+                        && query.text == manual_query_prefix(&self.search)
                         && !hits.is_empty()
                     {
                         self.search_results = Some(hits);
@@ -331,13 +343,36 @@ mod tests {
         assert!(!other.is_empty());
         assert_ne!(original, other);
         output
-            .send(Update::Results("export".into(), other))
+            .send(Update::Results(
+                Query {
+                    text: "export".into(),
+                    language: "",
+                },
+                other.clone(),
+            ))
+            .unwrap();
+        panel.poll_manual_model();
+        assert_eq!(panel.search_results.as_ref(), Some(&original));
+        output
+            .send(Update::Results(
+                Query {
+                    text: "tempo".into(),
+                    language: "fr",
+                },
+                other,
+            ))
             .unwrap();
         panel.poll_manual_model();
         assert_eq!(panel.search_results.as_ref(), Some(&original));
         panel.search_results = None;
         output
-            .send(Update::Results("tempo".into(), original.clone()))
+            .send(Update::Results(
+                Query {
+                    text: "tempo".into(),
+                    language: "",
+                },
+                original.clone(),
+            ))
             .unwrap();
         panel.poll_manual_model();
         assert!(panel.search_results.is_none());

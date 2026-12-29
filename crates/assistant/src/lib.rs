@@ -12,9 +12,9 @@ use std::sync::{
 
 pub use act::{ActProposal, Decision, Mode, propose_act};
 pub use manual::{
-    ManualHit, ManualStep, ManualTopic, ToolDescriptor, ToolSelector, manual_passages,
+    ManualHit, ManualStep, ManualTopic, ToolDescriptor, ToolSelector, manual_home, manual_passages,
     manual_query_prefix, manual_topic, search_manual, search_manual_in_language,
-    search_manual_with_vectors,
+    search_manual_with_vectors, search_manual_with_vectors_in_language,
 };
 pub use model::{LocalConversation, LocalModel, LocalModelInfo, LocalModelProtocol, ModelReply};
 pub use model_act::{act_prompt, preview_model_act};
