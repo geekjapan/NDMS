@@ -239,6 +239,13 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
             .find(|preset| preset.id == *id)
             .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
     }
+    // A recent entry names an instrument, not the SoundFont it plays (MainWindow.Recent.cs:35).
+    if commands
+        .iter()
+        .any(|command| matches!(command, Command::LoadFactoryMosaicPreset { .. }))
+    {
+        return None;
+    }
     commands.iter().find_map(|command| match command {
         Command::InsertNamedHostedPlugin { plugin_id, .. } => Some(UsageKey::Plugin(*plugin_id)),
         Command::InsertDevice {

@@ -530,8 +530,11 @@ impl Desktop {
                     .is_some_and(|w| w.session.stamp() == source.stamp)
             {
                 self.browser.stop_sample_player();
-                self.mosaic_import
-                    .open_local(source.stamp, source.path, source.from_library);
+                let (stamp, path, library) = (source.stamp, source.path, source.from_library);
+                match source.target {
+                    Some(target) => self.mosaic_import.place_local(stamp, path, library, target),
+                    None => self.mosaic_import.open_local(stamp, path, library),
+                }
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()

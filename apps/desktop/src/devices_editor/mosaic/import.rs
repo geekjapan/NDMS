@@ -470,6 +470,26 @@ impl FileImport {
             .map_err(|e| e.to_string())
     }
 
+    /// The program for a file that already has a destination, or why it won't load.
+    pub(crate) fn placed(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<Result<PreparedFactoryMosaicPreset, String>> {
+        if !self.0.poll(ctx) {
+            ctx.request_repaint();
+        }
+        match &self.0.phase {
+            Phase::Ready((preset, _)) => {
+                if let Some(picker) = &self.0.picker {
+                    picker.remember(ctx, self.0.key.0.generation);
+                }
+                Some(Ok(preset.clone()))
+            }
+            Phase::Failed(error) => Some(Err(error.clone())),
+            Phase::Choosing(_) | Phase::Reading(_) => None,
+        }
+    }
+
     pub(crate) fn review(
         &mut self,
         ui: &mut Ui,

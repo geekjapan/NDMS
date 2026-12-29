@@ -2234,7 +2234,9 @@ impl BrowserState {
         }
         if let Some(path) = insert {
             if mosaic::supported(&path) {
-                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                let alt = ui.input(|input| input.modifiers.alt);
+                let target = device_drop::Target::activation(session, selected_track, alt);
+                mosaic::Instrument::new(&path, session.stamp()).place(ui.ctx(), target);
             } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
