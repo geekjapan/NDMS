@@ -1711,13 +1711,19 @@ impl DeviceEditor {
             })
             .and_then(|cached| cached.values.as_ref());
         match parameters(card.stage, card.value, instrument) {
-            Ok(params) if !params.is_empty() => {
+            Ok(mut params) if !params.is_empty() => {
                 ui.separator();
                 if card.stage == DeviceKind::Audio {
                     let live = self
                         .device_meters
                         .as_ref()
                         .and_then(|meters| meters.effect(chain.session, chain.track, card.slot));
+                    if kind(card) == Some(12)
+                        && let Some((rate, _)) = live
+                        && let Some(control) = params.iter_mut().find(|p| p.index == 1)
+                    {
+                        control.set_crush_rate(rate);
+                    }
                     let view = if xl {
                         let height = (ui.clip_rect().height() - 200.0).clamp(120.0, 330.0);
                         Some(effect_panel::View::Xl(height))

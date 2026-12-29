@@ -150,6 +150,115 @@ pub(super) fn drag(
 }
 
 #[test]
+fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
+    use crate::devices_editor::{Chain, parameters::parameter_groups};
+    use crate::settings::Language;
+    for (kind, label, inputs) in [
+        (
+            12,
+            "13.7 bit",
+            [
+                ("8 bit", 0, 7.0 / 23.0),
+                ("4 kHz", 1, 8.0_f64.ln() / 46.08_f64.ln()),
+            ],
+        ),
+        (30, "0 st", [("−12 st", 1, 0.25), ("25 ct", 2, 0.625)]),
+    ] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        let track = song.track_id(0).unwrap();
+        let stage = DeviceKind::Audio;
+        let device = song.device_id(track, stage, 0).unwrap();
+        let before = song.document().manifest().clone();
+        let render = |song: &ProjectSession, events| {
+            let tracks = song.document().manifest()["tracks"].as_array().unwrap();
+            let value = &tracks[0]["devices"][0];
+            let params = parameters(stage, value, None).unwrap();
+            let card = Card {
+                id: device,
+                stage,
+                slot: 0,
+                value,
+            };
+            let chain = Chain {
+                session: song,
+                track,
+                tracks,
+                node: &tracks[0],
+                len: 1,
+                language: Language::English,
+            };
+            let mut edits = vec![];
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(220.0, 645.0))),
+                    time: Some(ctx.input(|i| i.time) + 0.1),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    edits.clear();
+                    CentralPanel::default().show(ctx, |ui| {
+                        parameter_groups(
+                            ui,
+                            &params,
+                            Some((card, chain, &[0, 1, 2])),
+                            |index, value| {
+                                edits.push(Command::SetDeviceParameter {
+                                    device,
+                                    index,
+                                    value,
+                                });
+                            },
+                        );
+                        assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+                    });
+                },
+            );
+            (output, edits)
+        };
+        let first = render(&song, vec![]).0;
+        let at = editor::text_position(&first.shapes, label);
+        render(&song, click(at, PointerButton::Primary, Modifiers::ALT));
+        for (text, index, expected) in inputs {
+            render(&song, vec![]);
+            assert!(ctx.wants_keyboard_input(), "{text}");
+            assert!(render(&song, vec![Event::Text(text.into())]).1.is_empty());
+            let edits = render(&song, key(egui::Key::Tab, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+                if *actual == index && (*value-expected).abs() < 1e-6),
+                "{text} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        let after = song.document().manifest().clone();
+        for _ in 0..2 {
+            song.undo(song.stamp()).unwrap();
+        }
+        assert_eq!(song.document().manifest(), &before);
+        for _ in 0..2 {
+            song.redo(song.stamp()).unwrap();
+        }
+        assert_eq!(song.document().manifest(), &after);
+        let label = if kind == 12 { "8.0 bit" } else { "-12 st" };
+        let at = editor::text_position(&render(&song, vec![]).0.shapes, label);
+        let single = || click(at, PointerButton::Primary, Modifiers::NONE);
+        assert!(render(&song, single()).1.is_empty());
+        let reset = render(&song, single()).1;
+        let expected = if kind == 12 { 0.55 } else { 0.5 };
+        assert!(
+            matches!(&reset[..], [Command::SetDeviceParameter{index,value,..}]
+            if *index == inputs[0].1 && (*value-expected).abs()<1e-6),
+            "{kind}: {reset:?}"
+        );
+        song.apply(song.stamp(), &reset).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &after);
+    }
+}
+
+#[test]
 fn compressor_curve_and_key_drag_commit_once_and_reject_stale_graphs() {
     let ctx = editor::test_context();
     let mut song = session(1);
