@@ -22,6 +22,7 @@ pub(super) enum Action {
     Delete,
     ResetRange,
     Transform(Transform),
+    Points(super::points::Edit),
     Shape,
     Clean,
 }
@@ -65,6 +66,7 @@ enum Preview {
     Shape,
     Clean,
     Transform(Transform),
+    Points(super::points::Edit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,8 +608,27 @@ impl Controls {
         }
     }
 
-    pub fn preview(&self, items: &[Item], bounds: Bounds) -> Option<(Vec<Item>, bool)> {
+    pub fn points(&mut self, owner: (ClipId, Stamp), input: Option<(super::points::Edit, bool)>) {
+        if let Some((edit, commit)) = input {
+            if commit {
+                self.pending = Some(Action::Points(edit));
+                self.amount_owner = None;
+            } else {
+                self.amount_owner = Some(owner);
+                self.amount_drawn = true;
+                self.view = Some(Preview::Points(edit));
+            }
+        }
+    }
+
+    pub fn preview(
+        &self,
+        items: &[Item],
+        bounds: Bounds,
+        frame: Frame<'_>,
+    ) -> Option<(Vec<Item>, bool)> {
         match self.view? {
+            Preview::Points(edit) => Some((edit.apply(items, self.range, bounds, frame), true)),
             Preview::Shape => Some((self.shape.insert(items, self.range, bounds), false)),
             Preview::Clean => Some((self.clean.apply(items, self.range, bounds), false)),
             Preview::Transform(transform) => Some((self.transform(transform, items, bounds), true)),
@@ -624,6 +645,7 @@ impl Controls {
     ) -> Vec<Item> {
         self.view = None;
         match action {
+            Action::Points(edit) => edit.apply(items, self.range, bounds, frame),
             Action::All | Action::Invert | Action::Clear => {
                 self.range = None;
                 items

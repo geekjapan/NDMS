@@ -84,6 +84,10 @@ pub(super) fn readout(
     let ctx = ui.ctx().clone();
     let keep = |d| ctx.data_mut(|data| data.insert_temp(id, (frame, d)));
     if let Some(Draft::Text { mut text, start }) = draft {
+        if cancel {
+            // Escape belongs to the entry, not the selection on the canvas.
+            consume(ui, Key::Escape);
+        }
         let field = id.with("type");
         if start {
             ui.memory_mut(|mem| mem.request_focus(field));

@@ -2914,6 +2914,7 @@ impl Editor {
             (Section::Playback, 4.0),
             (Section::Warp, 4.0),
             (Section::Adsr, 9.0),
+            (Section::EnvelopePoints, 7.0),
             (Section::EnvelopeTransform, 8.0),
             (Section::EnvelopeShapes, 7.0),
             (Section::EnvelopeCleanUp, 6.0),
@@ -2947,12 +2948,18 @@ impl Editor {
                         adsr_handles = picked;
                         adsr_control(ui, target, out, true, &mut value_preview);
                     }
-                    Section::EnvelopeTransform
+                    Section::EnvelopePoints
+                    | Section::EnvelopeTransform
                     | Section::EnvelopeShapes
                     | Section::EnvelopeCleanUp => {
                         if picked {
-                            self.audio_tools
-                                .panel_section(ui, target, section, material);
+                            self.audio_tools.panel_section(
+                                ui,
+                                target,
+                                section,
+                                material,
+                                self.show_time,
+                            );
                         }
                     }
                     _ => unreachable!(),
@@ -2972,6 +2979,13 @@ impl Editor {
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
         self.audio_tools.bar(ui, target, material, out);
+        if keep_envelope_section != self.audio_tools.envelope() {
+            self.clip_panel.audio.picked = if keep_envelope_section {
+                Section::Clip
+            } else {
+                Section::EnvelopePoints
+            };
+        }
         let adsr_handles = adsr_handles && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;

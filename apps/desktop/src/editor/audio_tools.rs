@@ -12,6 +12,7 @@ mod controls;
 mod detail;
 mod edits;
 mod material;
+mod points;
 mod trim;
 mod view;
 
@@ -151,6 +152,7 @@ impl AudioTools {
         target: SelectedClip<'_>,
         section: side_panel::Section,
         material: Material,
+        show_time: bool,
     ) {
         if let Some(lane) = self.lane {
             let bounds = Bounds {
@@ -160,6 +162,32 @@ impl AudioTools {
             let authored = read_points(target.data, lane);
             self.sync_selection(&authored, bounds);
             let items = self.items(&authored, bounds);
+            if section == side_panel::Section::EnvelopePoints {
+                let change = ui
+                    .push_id(lane.field(), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.available_height())
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(self.held.is_none(), |ui| {
+                                    points::section(
+                                        ui,
+                                        target,
+                                        material,
+                                        show_time,
+                                        &items,
+                                        bounds,
+                                        self.controls.range,
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner
+                    })
+                    .inner;
+                self.controls
+                    .points((target.id, target.session.stamp()), change);
+                return;
+            }
             self.controls.panel_section(
                 ui,
                 section,
@@ -833,7 +861,7 @@ impl AudioTools {
                 }
             }
             if visual.is_none()
-                && let Some((draft, live)) = self.controls.preview(&items, bounds)
+                && let Some((draft, live)) = self.controls.preview(&items, bounds, frame)
             {
                 let points = controls::points(&draft);
                 if points != authored {

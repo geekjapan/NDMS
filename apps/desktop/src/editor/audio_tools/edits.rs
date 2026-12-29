@@ -4,7 +4,7 @@
 
 use super::{Lane, Point, curve_for_midpoint, minimum, segment_value, value_at};
 
-const GAP: f64 = 1.0 / 1024.0;
+pub(super) const GAP: f64 = 1.0 / 1024.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
