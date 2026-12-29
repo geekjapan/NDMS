@@ -762,3 +762,117 @@ fn approved_custom_cv_uses_the_bound_audio_and_midi_slots_and_respects_disable()
     manifest["tracks"][0]["midiEffects"][1]["ndmsCustomDisabled"] = json!(true);
     render(&manifest, 60.0, 1.0);
 }
+
+fn automation_project(lane: Value) -> (Value, CustomPrograms) {
+    // Slot zero belonged to a removed parameter. The remaining knob is at slot one.
+    let mut programs = CustomPrograms::default();
+    let mut bind = |field, kind, id, source: &str| {
+        let bytes = ndms_custom::compiler::compile_with_slots(source, &[1234]).unwrap();
+        grant(&mut programs, id, &bytes);
+        reference(field, kind, id, &bytes)
+    };
+    let voice = bind(
+        "kind",
+        20,
+        1,
+        r#"export default device({
+        kind:"instrument", voices: 2, params: { level: percent(50) },
+        voice: { process() { return [note.pitch / 127 * note.gate * level, 0]; } }
+    });"#,
+    );
+    let midi = bind(
+        "kind",
+        7,
+        2,
+        r#"export default device({
+        kind:"midi", params: { shift: percent(50) },
+        onNote(n) { send({ ...n, pitch: n.pitch + shift * 12 }); }
+    });"#,
+    );
+    let audio = bind(
+        "builtinKind",
+        28,
+        3,
+        r#"export default device({
+        params: { gain: percent(50) },
+        process(l, r) { return [gain * l, gain * r]; }
+    });"#,
+    );
+    let mut lane = lane;
+    lane["points"] = json!([{"beat":0.0,"value":0.25},{"beat":0.02,"value":1.0}]);
+    let manifest = json!({"formatVersion":39,"transport":{"tempo":120.0},"tracks":[{
+        "type":1, "volume":1.0,"pan":0.0, "instrument":voice,
+        "midiEffects":[{"kind":1,"bypassed":true}, midi],
+        "devices":[audio], "automation":[lane],
+        "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,"notes":[
+            {"pitch":60,"start":0.0,"length":0.01,"velocity":1.0},
+            {"pitch":60,"start":0.04,"length":0.01,"velocity":1.0}
+        ]}]
+    }]});
+    (manifest, programs)
+}
+
+fn check_automated_notes(
+    manifest: &Value,
+    programs: &CustomPrograms,
+    pitches: [f32; 2],
+    gains: [f32; 2],
+) {
+    let doc = ProjectDocument::new()
+        .with_manifest(manifest.clone())
+        .unwrap();
+    let mut live = Renderer::prepare_with_custom(&doc, RATE, programs).unwrap();
+    let mut pcm = vec![[0.0; 2]; 1152];
+    for block in pcm.chunks_mut(73) {
+        live.process(block);
+    }
+    let mut export = Renderer::prepare_with_custom(&doc, RATE, programs).unwrap();
+    let mut offline = vec![[0.0; 2]; pcm.len()];
+    export.process_offline(&mut offline).unwrap();
+    for (i, frame) in [32, 1030].into_iter().enumerate() {
+        let expected = gains[i] * pitches[i] / 127.0 * std::f32::consts::FRAC_1_SQRT_2;
+        for output in [&pcm, &offline] {
+            assert!(
+                (output[frame][0] - expected).abs() < 1e-6,
+                "at {frame}: {} != {expected}",
+                output[frame][0]
+            );
+        }
+    }
+}
+
+#[test]
+fn f2372_midi_automation_reaches_approved_stage_and_skips_disabled_device() {
+    let (mut manifest, programs) =
+        automation_project(json!({"target":4, "deviceIndex":1,"paramIndex":1}));
+    check_automated_notes(&manifest, &programs, [63., 72.], [0.25; 2]);
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(true);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
+    manifest["tracks"][0]["midiEffects"][1]["ndmsCustomDisabled"] = json!(true);
+    check_automated_notes(&manifest, &programs, [60.; 2], [0.25; 2]);
+}
+
+#[test]
+fn f2372_instrument_automation_resolves_exact_name_and_legacy_slot() {
+    let (mut manifest, programs) = automation_project(
+        json!({"target":3, "deviceIndex":-1,"paramIndex":-1,"pluginParamId":"level"}),
+    );
+    for id in ["level", "slot1"] {
+        manifest["tracks"][0]["automation"][0]["pluginParamId"] = json!(id);
+        check_automated_notes(&manifest, &programs, [66.; 2], [0.125, 0.5]);
+    }
+    for id in ["Level", "slot0", "retired"] {
+        manifest["tracks"][0]["automation"][0]["pluginParamId"] = json!(id);
+        check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
+    }
+}
+
+#[test]
+fn f2372_audio_automation_survives_removal_of_the_target_knob() {
+    let (mut manifest, programs) =
+        automation_project(json!({"target":2,"deviceIndex":0,"paramIndex":1}));
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.125, 0.5]);
+    manifest["tracks"][0]["automation"][0]["paramIndex"] = json!(0);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
+}
