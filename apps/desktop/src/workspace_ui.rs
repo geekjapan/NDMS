@@ -1283,6 +1283,9 @@ impl Desktop {
                 if let Some(location) = input.clip_location {
                     actions.push(Action::LocateClip(stamp, location));
                 }
+                if let Some(at) = input.paste_bounced {
+                    actions.push(Action::PasteBounced(stamp, Some(at)));
+                }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
                 }

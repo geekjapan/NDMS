@@ -301,6 +301,7 @@ enum Action {
     Export,
     CancelExport,
     TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
+    PasteBounced(ndms_session::Stamp, Option<(TrackId, f64)>),
     ConfirmFlatten(ndms_session::Stamp, TrackId),
     ConfirmLegacyFreeze(freeze::LegacyConfirmation),
     CancelFreeze,
@@ -2912,6 +2913,7 @@ impl Desktop {
                     | Action::ControlAutomation(..)
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::PasteBounced(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3071,6 +3073,7 @@ impl Desktop {
                     self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
                 }
             }
+            Action::PasteBounced(stamp, location) => self.paste_bounced(ctx, stamp, location),
             Action::TrackFreeze(stamp, edit, tracks) => {
                 self.edit_track_freeze(ctx, stamp, edit, tracks, None);
             }
@@ -5243,6 +5246,13 @@ impl Desktop {
                     actions.push(Action::Recording(record::RecordingAction::SetLoopMode {
                         replace: !self.recording.loop_record_replace(),
                     }));
+                }
+                if arrangement_visible
+                    && !popup_open
+                    && input.focused
+                    && shortcuts.consume_bounce(input)
+                {
+                    actions.push(Action::PasteBounced(workspace.session.stamp(), None));
                 }
                 if self.view == View::Arrangement
                     && !self.clip_maximized

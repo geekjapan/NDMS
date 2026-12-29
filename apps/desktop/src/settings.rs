@@ -45,6 +45,8 @@ pub enum Shortcut {
     ToggleAssistant,
     Undo,
     Redo,
+    #[serde(rename = "edit.pasteBounced")]
+    PasteBounced,
     Consolidate,
     GroupTracks,
     UngroupTracks,
@@ -246,6 +248,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Redo,
         "Redo",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        PasteBounced,
+        "Paste bounced audio",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V),
     ),
     (
         Consolidate,
@@ -769,6 +776,31 @@ impl Language {
             "The track selection changed." => "トラックの選択が変わりました。",
             "Select a track in the arrangement." => "アレンジメントでトラックを選択してください。",
             "Copy tracks before pasting." => "貼り付けるトラックを先にコピーしてください。",
+            "Paste bounced audio" => "バウンスしたオーディオを貼り付ける",
+            "Preparing bounce…" => "バウンスを準備中…",
+            "Bouncing audio…" => "オーディオをバウンス中…",
+            "Cancel bounce" => "バウンスをキャンセル",
+            "Bounce cancelled" => "バウンスをキャンセルしました",
+            "Could not paste bounced audio" => "バウンスしたオーディオを貼り付けられませんでした",
+            "Pasted bounced audio" => "バウンスしたオーディオを貼り付けました",
+            "The bounce worker stopped." => "バウンス処理が停止しました。",
+            "The project changed before the bounce." => {
+                "バウンス前にプロジェクトが変更されました。"
+            }
+            "The project changed during the bounce." => {
+                "バウンス中にプロジェクトが変更されました。"
+            }
+            "The bounce selection is empty or too long." => "バウンスの範囲が空か、長すぎます。",
+            "Select a time range on an audio or instrument track first." => {
+                "オーディオまたは楽器トラック上で時間範囲を選択してください。"
+            }
+            "Select a time range on just one track." => "1トラックだけを範囲選択してください。",
+            "Select an audio track for the bounced clip." => {
+                "貼り付け先のオーディオトラックを選択してください。"
+            }
+            "Unfreeze the destination before pasting audio." => {
+                "貼り付け先のフリーズを解除してください。"
+            }
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Consolidate clips" => "クリップを結合",
@@ -1752,6 +1784,7 @@ impl Preferences {
         for id in [
             Save,
             SaveAs,
+            PasteBounced,
             Consolidate,
             Record,
             RetryTake,
@@ -1833,6 +1866,32 @@ impl Preferences {
             .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
     }
 
+    pub(crate) fn consume_bounce(&self, input: &mut InputState) -> bool {
+        let mut triggered = self.consume(input, PasteBounced);
+        let native = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        if Slot::ALL.into_iter().any(|slot| {
+            self.slot_binding(PasteBounced, slot) == Some(KeyboardShortcut::new(native, Key::V))
+        }) {
+            // egui-winit replaces a paste key press with clipboard text and sends only
+            // the key release when the system clipboard is empty.
+            let modifiers = input.modifiers;
+            input.events.retain(|event| match event {
+                Event::Paste(_) if modifiers.matches_exact(native) => false,
+                Event::Key {
+                    key: Key::V,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(native) => {
+                    triggered = true;
+                    false
+                }
+                _ => true,
+            });
+        }
+        triggered
+    }
+
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
         self.consume_binding(input, command, false)
     }
@@ -1870,6 +1929,7 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | ToggleAssistant
+                        | PasteBounced
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks

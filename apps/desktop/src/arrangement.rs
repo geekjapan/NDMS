@@ -144,6 +144,7 @@ pub struct Arrangement {
     picked_alone: bool,
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
+    pub(crate) bounce_source: Option<crate::freeze::BounceSource>,
     pending_range_copy: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
     headers: track_order::Headers,
@@ -202,6 +203,7 @@ impl Default for Arrangement {
             picked_alone: false,
             additional: Vec::new(),
             time_range: None,
+            bounce_source: None,
             pending_range_copy: None,
             range_drag: None,
             headers: track_order::Headers::default(),
@@ -281,6 +283,7 @@ pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
+    pub(crate) paste_bounced: Option<(TrackId, f64)>,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) clip_analysis: Option<(TrackId, usize, crate::analysis::ClipAnalysis)>,
     pub(crate) setup_transcription: bool,
@@ -556,6 +559,40 @@ impl Arrangement {
             self.picked_alone = isolated;
             self.additional
                 .extend(placed.map(|(_, _, id)| (id, isolated)));
+        }
+    }
+
+    fn update_range(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        outline: &Outline,
+        row: usize,
+        beat: f64,
+        stopped: bool,
+    ) {
+        let Some((start_row, start, bypass, stamp)) = self.range_drag else {
+            return;
+        };
+        let row = row.min(outline.rows.len() - 1);
+        let end = self.snap_maybe(song, beat, bypass);
+        self.time_range = (end != start).then_some(TimeRange {
+            rows: outline.rows[start_row.min(row)..=start_row.max(row)].to_vec(),
+            beats: [start.min(end), start.max(end)],
+            bypass,
+            stamp,
+        });
+        self.paste_cursor = end;
+        if stopped {
+            if let Some(range) = &self.time_range
+                && let Ok(tracks) = self.range_tracks(session, song, range)
+            {
+                self.bounce_source = Some(crate::freeze::BounceSource {
+                    tracks: clip_tracks(&tracks),
+                    beats: range.beats,
+                });
+            }
+            self.range_drag = None;
         }
     }
 
@@ -1183,6 +1220,7 @@ impl Arrangement {
         {
             self.drag = None;
             self.clip_press = None;
+            self.range_drag = None;
         }
         let bounds = ui.available_rect_before_wrap();
         let width = bounds.width();
@@ -1613,39 +1651,18 @@ impl Arrangement {
                         ));
                     }
                     if (empty.dragged() || empty.drag_stopped())
-                        && let Some((start_row, start, bypass, stamp)) =
-                            self.range_drag.filter(|(row, _, _, _)| index == *row)
+                        && self.range_drag.is_some_and(|(row, ..)| row == index)
                         && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
                     {
-                        let row = rows.index_at(pointer.y - top).min(outline.rows.len() - 1);
-                        let end = self.snap_maybe(song, scale.beat(pointer.x), modifiers.alt);
-                        self.time_range = (end != start).then_some(TimeRange {
-                            rows: outline.rows[start_row.min(row)..=start_row.max(row)].to_vec(),
-                            beats: [start.min(end), start.max(end)],
-                            bypass,
-                            stamp,
-                        });
-                        self.paste_cursor = end;
-                        if empty.drag_stopped() {
-                            self.range_drag = None;
-                        }
-                    }
-                    if let Some(range) = self.time_range.as_ref().filter(|range| {
-                        range.covers(
-                            crate::song::array(&session.document().manifest()["tracks"]),
-                            manifest_row,
-                        )
-                    }) {
-                        painter.rect_filled(
-                            Rect::from_min_max(
-                                pos2(scale.x(range.beats[0]), lane.top()),
-                                pos2(scale.x(range.beats[1]), lane.bottom()),
-                            ),
-                            0.0,
-                            themed(SOLO).linear_multiply(0.22),
+                        self.update_range(
+                            session,
+                            song,
+                            &outline,
+                            rows.index_at(pointer.y - top),
+                            scale.beat(pointer.x),
+                            empty.drag_stopped(),
                         );
                     }
-
                     empty.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
@@ -1684,6 +1701,13 @@ impl Arrangement {
                     }
                     empty.context_menu(|ui| {
                         self.consolidation_menu(ui, &mut result.consolidate);
+                        self.bounce_menu(
+                            ui,
+                            session,
+                            track.id,
+                            track_menu.language,
+                            &mut result.paste_bounced,
+                        );
                         self.clip_menu_edits(
                             ui,
                             session,
@@ -1745,8 +1769,25 @@ impl Arrangement {
                             &mut drag_preview,
                             &selected_partners,
                             over_new_rows,
+                            track_menu.language,
                         );
                     }
+                    if let Some(range) = self.time_range.as_ref().filter(|range| {
+                        range.covers(
+                            crate::song::array(&session.document().manifest()["tracks"]),
+                            manifest_row,
+                        )
+                    }) {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                pos2(scale.x(range.beats[0]), lane.top()),
+                                pos2(scale.x(range.beats[1]), lane.bottom()),
+                            ),
+                            0.0,
+                            themed(SOLO).linear_multiply(0.22),
+                        );
+                    }
+
                     if let Some(take) = recording
                         .iter()
                         .find(|take| take.track == track.id && take.scene.is_none())
@@ -1990,6 +2031,7 @@ impl Arrangement {
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
             self.clip_press = None;
+            self.range_drag = None;
             self.adsr_drag = None;
             self.takes.finish_swipe();
         }
@@ -2068,6 +2110,35 @@ impl Arrangement {
         self.sizing.column_handle(ui, body, columns);
         self.sizing.advance(ui, scroll.inner);
         result
+    }
+
+    pub(crate) fn can_paste_bounced(&self, session: &ProjectSession, target: TrackId) -> bool {
+        self.bounce_source
+            .as_ref()
+            .is_some_and(|source| source.resolve(session, target).is_ok())
+    }
+
+    fn bounce_menu(
+        &self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        language: crate::settings::Language,
+        paste: &mut Option<(TrackId, f64)>,
+    ) {
+        if self.can_paste_bounced(session, track)
+            && ui
+                .add_enabled(
+                    self.freeze_availability
+                        .blocked(crate::freeze::Edit::Freeze)
+                        .is_none(),
+                    Button::new(language.text("Paste bounced audio")),
+                )
+                .clicked()
+        {
+            *paste = Some((track, self.paste_cursor));
+            ui.close();
+        }
     }
 
     fn consolidation_menu(&self, ui: &mut Ui, consolidate: &mut bool) {
@@ -2825,6 +2896,7 @@ impl Arrangement {
         drag_preview: &mut Vec<DragPreview<'a>>,
         selected_partners: &[ClipId],
         over_new_rows: bool,
+        language: crate::settings::Language,
     ) {
         let commands = &mut input.commands;
         let Some(id) = clip_id(session, track, index) else {
@@ -2887,6 +2959,34 @@ impl Arrangement {
             .map(|p| p.modifiers)
             .unwrap_or_else(|| ui.input(|input| input.modifiers));
         let placement = Placement::from_press(modifiers);
+        let selecting_time = !shaping && modifiers.shift && matches!(placement, Placement::Move);
+        if selecting_time
+            && start_drag
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        {
+            self.select(track.id);
+            self.range_drag = Some((
+                outline.position(track),
+                self.snap_maybe(song, scale.beat(origin.x), modifiers.alt),
+                modifiers.alt,
+                session.stamp(),
+            ));
+        }
+        if selecting_time
+            && (response.dragged() || response.drag_stopped())
+            && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+        {
+            let top = lane.top() - rows.top(outline.position(track));
+            self.update_range(
+                session,
+                song,
+                outline,
+                rows.index_at(pointer.y - top),
+                scale.beat(pointer.x),
+                response.drag_stopped(),
+            );
+        }
+        let start_drag = start_drag && !selecting_time;
         let copying = start_drag && matches!(placement, Placement::Copy { .. });
         let device_track = self.selection.map(|selection| selection.track);
         let selecting = response.clicked() || response.secondary_clicked() || start_drag;
@@ -3076,6 +3176,7 @@ impl Arrangement {
                 }
             }
             self.consolidation_menu(ui, &mut input.consolidate);
+            self.bounce_menu(ui, session, track.id, language, &mut input.paste_bounced);
             if ui.button("Loop selection").clicked() {
                 commands.push(self.clip_loop(session, song, clip));
                 ui.close();

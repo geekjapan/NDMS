@@ -614,3 +614,6 @@ fn f0372_project_switch_waits_for_freeze_cancellation() {
 ))]
 #[path = "rack_capture_tests.rs"]
 mod rack_capture_tests;
+
+#[path = "bounce_tests.rs"]
+mod bounce_tests;
