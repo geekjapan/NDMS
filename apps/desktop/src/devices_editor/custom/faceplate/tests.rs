@@ -302,3 +302,87 @@ fn custom_faceplate_drag_aligns_centers_and_right_edges_after_grid_snap() {
         card.bounds("Ref").center().x
     );
 }
+
+impl Card {
+    fn type_in(&mut self, old: &str, new: &str) {
+        let output = self.frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == old => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing field {old}"));
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+        let stamp = self.session.stamp();
+        self.key(egui::Key::A, egui::Modifiers::COMMAND);
+        self.frame(vec![Event::Paste(new.to_owned())]);
+        assert_eq!(stamp, self.session.stamp());
+    }
+}
+
+#[test]
+fn custom_faceplate_inspector_edits_text_and_geometry_without_losing_other_keys() {
+    use egui::{Key, Modifiers};
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true}
+    ]));
+    card.click("Edit card");
+    card.click("Signal path");
+    let before = source(&card.session);
+    card.type_in("112", "NaN");
+    card.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(source(&card.session), before);
+    card.type_in("112", "147");
+    card.key(Key::Enter, Modifiers::NONE);
+    let mut wider = before.clone();
+    wider["card"]["controls"][0]["w"] = 147.0.into();
+    card.check_history(&before, &wider);
+    card.type_in("Signal path", "Noise gate");
+    card.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(source(&card.session), wider);
+    card.type_in("Signal path", "入力");
+    card.click("Done editing card");
+    let mut changed = wider.clone();
+    changed["card"]["controls"][0]["text"] = "入力".into();
+    card.check_history(&wider, &changed);
+}
+
+#[test]
+fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"armed","x":8,"y":8,"label":"Level","size":36},
+        {"type":"scope","tap":1,"x":8,"y":96}
+    ]));
+    card.click("Edit card");
+    card.click("Level");
+    card.click("44");
+    card.click("Show value");
+    assert_eq!(card.bounds("Level").size(), vec2(60.0, 62.0));
+    let before = source(&card.session);
+    card.click("armed");
+    card.frame(vec![]);
+    card.click("gain");
+    let mut rebound = before.clone();
+    rebound["card"]["controls"][0]["param"] = "gain".into();
+    card.check_history(&before, &rebound);
+    card.click("Scope");
+    card.type_in("1", "16");
+    card.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(source(&card.session)["card"]["controls"][1]["tap"], 3);
+    card.click("Done editing card");
+    let knob = card.bounds("Reset Level");
+    card.drag(knob.center(), vec2(0.0, -75.0));
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[0]), 0.0);
+    assert_eq!(review.normalized(&params[1]), 0.5);
+}

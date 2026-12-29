@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use crate::custom_devices::{Device, Review};
 use crate::{theme, workspace_ui::project_focus};
 
+mod inspector;
+
 #[derive(Default)]
 pub(super) struct Editor {
     snapshot: Option<Result<Snapshot, String>>,
@@ -89,11 +91,11 @@ impl Editor {
         } else {
             "Edit card"
         });
+        let was_editing = self.editing;
         if project_focus(ui, toggle).clicked() {
             self.editing = !self.editing;
-            self.selected = None;
         }
-        if self.editing {
+        if self.editing || was_editing {
             let original = snapshot.controls.as_ref();
             let mut card = snapshot.card.clone();
             if original.is_none() {
@@ -110,11 +112,27 @@ impl Editor {
                 &arranged
             };
             self.selected.take_if(|i| *i >= controls.len());
+            let inspected = self.selected;
             let change = design(ui, controls, session.stamp().revision, &mut self.selected);
             let values = card["controls"]
                 .as_array_mut()
                 .expect("loaded card controls");
-            let changed = if let Some(change) = change {
+            let inspection = inspected.and_then(|i| {
+                ui.push_id((device.id, session.stamp().revision, i), |ui| {
+                    inspector::show(
+                        ui,
+                        i,
+                        &controls[i],
+                        &values[i],
+                        &snapshot.program().parameters,
+                    )
+                })
+                .inner
+            });
+            if !self.editing {
+                self.selected = None;
+            }
+            let changed = if let Some(change) = change.or(inspection) {
                 change.apply(controls, values)
             } else {
                 add(ui, controls, &snapshot.program().parameters, values)
@@ -194,12 +212,26 @@ fn initial_layout(card: &Value, parameters: &[Parameter]) -> Vec<Value> {
 
 enum Change {
     Update(usize, Control),
+    Property(usize, &'static str, Value),
     Remove(usize),
 }
 
 impl Change {
     fn apply(self, controls: &[Control], values: &mut Vec<Value>) -> bool {
         match self {
+            Self::Property(i, key, value) => {
+                if values[i][key] == value {
+                    return false;
+                }
+                if value.is_null() {
+                    values[i]
+                        .as_object_mut()
+                        .expect("validated control")
+                        .remove(key);
+                } else {
+                    values[i][key] = value;
+                }
+            }
             Self::Update(i, next) => {
                 let old = &controls[i];
                 let value = &mut values[i];
@@ -210,6 +242,10 @@ impl Change {
                     changed = true;
                 }
                 if old.kind == ControlKind::Knob {
+                    if old.show_value != next.show_value {
+                        value["showValue"] = next.show_value.into();
+                        changed = true;
+                    }
                     if old.size != next.size {
                         value["size"] = next.size.into();
                         changed = true;
