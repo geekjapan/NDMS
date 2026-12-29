@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use ndms_plugins::{AudioBlock, BLOCK_FRAMES, PluginEffect};
+use ndms_plugins::{AudioBlock, PluginEffect};
 
 use super::HostedClock;
 use crate::parallel::realtime::attached::worker_time_left;
@@ -37,9 +37,9 @@ impl WorkerBudget {
         now.saturating_duration_since(began)
     }
 
-    fn left(&self, elapsed: Duration) -> Duration {
+    fn left(&self, elapsed: Duration, capacity: Duration) -> Duration {
         worker_time_left(
-            Duration::from_nanos(self.period_ns.load(Relaxed)),
+            Duration::from_nanos(self.period_ns.load(Relaxed)).min(capacity),
             Duration::from_nanos(self.serial_ns.load(Relaxed)),
             elapsed,
             Duration::from_nanos(self.spent_ns.load(Relaxed)),
@@ -93,10 +93,11 @@ impl HostedClock {
     pub(super) fn take_wet(&self, effect: &mut PluginEffect) -> Option<AudioBlock> {
         let budget = &self.budget;
         let now = Instant::now();
-        let left = budget.left(budget.elapsed(now));
-        // A stalled worker must not claim the whole span in a single tile.
-        let tile = Duration::from_secs_f64(BLOCK_FRAMES as f64 / self.rate);
-        let wet = effect.take_previous_wet_until(now + left.min(tile / 2));
+        // Charge replies against the callback, even when several fall in one span.
+        // An oversized device callback cannot grant more than the negotiated period.
+        let capacity = Duration::from_secs_f64(f64::from(effect.max_callback_frames()) / self.rate);
+        let left = budget.left(budget.elapsed(now), capacity);
+        let wet = effect.take_previous_wet_until(now + left);
         budget
             .spent_ns
             .fetch_add(now.elapsed().as_nanos() as u64, Relaxed);
@@ -118,14 +119,18 @@ mod tests {
         assert!(clock.begin_span(128).is_none());
         budget.spent_ns.store(500_000, Relaxed);
         let tail = clock.begin_span(1).unwrap();
-        assert_eq!(budget.left(us(600)), Duration::from_nanos(843_750));
-        assert_eq!(budget.left(us(2688)), Duration::ZERO);
+        assert_eq!(
+            budget.left(us(600), us(2688)),
+            Duration::from_nanos(843_750)
+        );
+        assert_eq!(budget.left(us(2688), us(2688)), Duration::ZERO);
+        assert_eq!(budget.left(us(600), us(1000)), Duration::ZERO);
         drop(tail);
 
         // A short planar callback gets exactly its own allowance.
         let short = clock.begin_span(3).unwrap();
-        assert!(budget.left(Duration::ZERO) <= Duration::from_nanos(31_250));
-        assert_eq!(budget.left(us(63)), Duration::ZERO);
+        assert!(budget.left(Duration::ZERO, Duration::MAX) <= Duration::from_nanos(31_250));
+        assert_eq!(budget.left(us(63), Duration::MAX), Duration::ZERO);
         drop(short);
 
         // An interrupted conversion cannot carry unused time into the next device callback.
@@ -133,7 +138,7 @@ mod tests {
         assert!(clock.begin_span(128).is_none());
         clock.begin_callback(1);
         let _next = clock.begin_span(1).unwrap();
-        assert_eq!(budget.left(us(21)), Duration::ZERO);
+        assert_eq!(budget.left(us(21), Duration::MAX), Duration::ZERO);
     }
 
     #[test]
@@ -143,6 +148,9 @@ mod tests {
         budget.finish(Duration::from_micros(600));
         budget.period_ns.store(1_000_000, Relaxed);
         budget.spent_ns.store(0, Relaxed);
-        assert_eq!(budget.left(Duration::ZERO), Duration::from_nanos(487_500));
+        assert_eq!(
+            budget.left(Duration::ZERO, Duration::MAX),
+            Duration::from_nanos(487_500)
+        );
     }
 }
