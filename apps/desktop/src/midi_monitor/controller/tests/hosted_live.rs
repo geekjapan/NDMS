@@ -28,6 +28,8 @@ enum Place {
     /// On the track, with a sidechain fed from a silent track.
     Keyed,
     Master,
+    /// Both plug-ins in one Instrument Rack chain, each on its own macro.
+    Rack,
 }
 
 struct Rig {
@@ -94,19 +96,28 @@ impl Rig {
             "automation": lanes,
         });
         let empty = json!({"devices": [], "automation": []});
-        let (on_track, on_master) = if place == Place::Master {
-            (&empty, &chain)
-        } else {
-            (&chain, &empty)
+        let (on_track, on_master) = match place {
+            Place::Track | Place::Keyed => (&chain, &empty),
+            Place::Master => (&empty, &chain),
+            Place::Rack => (&empty, &empty),
         };
-        let document = ProjectDocument::new()
+        let mut document = ProjectDocument::new();
+        let mut source = json!({"kind": -1, "pluginId": instrument, "bypassed": false});
+        if place == Place::Rack {
+            let (staged, state) = document
+                .with_plugin_state(&rack(instrument, effect).encode().unwrap())
+                .unwrap();
+            document = staged;
+            source = json!({"kind": 3, "state": state});
+        }
+        let document = document
             .with_manifest(json!({
                 "formatVersion": 39,
                 "uid": "56f38767-5208-40da-b711-9864a2e70483",
                 "transport": {"bpm": 120},
                 "tracks": [{
                     "type": 1, "name": "Source", "volume": 1.0, "armed": true,
-                    "instrument": {"kind": -1, "pluginId": instrument, "bypassed": false},
+                    "instrument": source,
                     "devices": on_track["devices"],
                     "automation": on_track["automation"],
                     "midiClips": [{"startBeat": 0, "lengthBeats": 4000, "notes": [
@@ -146,6 +157,10 @@ impl Rig {
                 self.allow_master(true);
                 continue;
             }
+            if self.place == Place::Rack {
+                self.allow_in_rack(index, true);
+                continue;
+            }
             let approval = self.approval(index);
             let session = &self.app.workspace.as_ref().unwrap().session;
             self.app.playback.approve_hosted(session, approval).unwrap();
@@ -158,8 +173,12 @@ impl Rig {
         self.until("both plug-ins to play", |rig| {
             rig.app.playback.playing
                 && rig.app.playback.studio_ready(rig.session())
-                && rig.app.playback.playing_devices(rig.session()).count() == 2
+                && rig.all_play()
         });
+    }
+
+    fn all_play(&self) -> bool {
+        self.place == Place::Rack || self.app.playback.playing_devices(self.session()).count() == 2
     }
 
     fn scan(&mut self, index: usize) -> ApprovedBinary {
@@ -185,6 +204,26 @@ impl Rig {
         self.app.dispatch(action, &self.ctx);
     }
 
+    fn allow_in_rack(&mut self, index: usize, enabled: bool) {
+        let session = self.session();
+        let request = crate::devices_editor::RackHostedRequest {
+            stamp: session.stamp(),
+            track: session.track_id(0).unwrap(),
+            rack: self.device(0),
+            rack_slot: None,
+            address: ndms_session::RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: [None, Some(0)][index],
+            },
+            plugin: self.binaries[index].0,
+            enabled,
+        };
+        let binary = enabled.then(|| self.binaries[index].1.clone());
+        self.app
+            .dispatch(Action::RackHosted(request, binary), &self.ctx);
+    }
+
     fn approve(&mut self, index: usize) {
         if self.on_master(index) {
             self.allow_master(true);
@@ -196,8 +235,7 @@ impl Rig {
             });
         }
         self.until("the approved plug-in", |rig| {
-            rig.app.playback.studio_ready(rig.session())
-                && rig.app.playback.playing_devices(rig.session()).count() == 2
+            rig.app.playback.studio_ready(rig.session()) && rig.all_play()
         });
     }
 
@@ -324,6 +362,11 @@ impl Rig {
         controller.preferences.source = Some(source());
         controller.test = Some(TestPort::default());
         for (index, cc) in [(0, INSTRUMENT_CC), (1, EFFECT_CC)] {
+            if self.place == Place::Rack {
+                self.learn_macro(index);
+                self.turn(cc, 127);
+                continue;
+            }
             let address = self.address(index);
             let name = self
                 .app
@@ -348,6 +391,19 @@ impl Rig {
                 index + 1
             );
         }
+    }
+
+    fn learn_macro(&mut self, index: usize) {
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        let label = format!("1 Rack · Macro {}", index + 1);
+        let (target, _) = device::choices(session, session.track_id(0).unwrap())
+            .into_iter()
+            .find(|(_, choice)| *choice == label)
+            .unwrap_or_else(|| panic!("missing MIDI Learn target {label}"));
+        self.app
+            .midi_monitor
+            .controller
+            .learn_target(LearnTarget::Device(target));
     }
 
     /// The master level once every queued block has the current controls. A block that a busy
@@ -408,9 +464,7 @@ impl Rig {
             self.frame();
         }
         // The new worker is heard shortly before the next frame can reach its controls.
-        self.until("both plug-ins to accept controls", |rig| {
-            rig.app.playback.playing_devices(rig.session()).count() == 2
-        });
+        self.until("both plug-ins to accept controls", |rig| rig.all_play());
     }
 
     fn underruns(&self) -> u64 {
@@ -429,6 +483,32 @@ impl Rig {
             !rig.app.device_editor.has_live_moves()
         });
     }
+}
+
+/// One chain with `instrument` and `effect`. Macro 1 moves the instrument, macro 2 the effect.
+fn rack(instrument: &PluginId, effect: &PluginId) -> ndms_racks::RackState {
+    use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
+    let child = |plugin: &PluginId| Child {
+        plugin_id: plugin.to_string(),
+        ..Child::default()
+    };
+    let mapping = |macro_index, device| MacroMapping {
+        macro_index,
+        chain: 0,
+        device,
+        parameter: 0,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: child(instrument),
+        effects: vec![child(effect)],
+        ..Chain::default()
+    });
+    rack.mappings = vec![mapping(0, -1), mapping(1, 0)];
+    rack
 }
 
 fn norm(value: u8) -> f32 {
@@ -926,4 +1006,54 @@ fn f1728_vst2_master_moves_record_into_a_lane() {
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_master_moves_record_into_a_lane() {
     moves_record_into_a_lane(BinaryFormat::Vst3, Place::Master);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_rack_macros_move_plugins_without_an_editor() {
+    rack_macros_move_plugins_without_an_editor(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_rack_macros_move_plugins_without_an_editor() {
+    rack_macros_move_plugins_without_an_editor(BinaryFormat::Vst3);
+}
+
+/// Nota reaches a plug-in inside a rack from MIDI through a macro mapped to it.
+fn rack_macros_move_plugins_without_an_editor(format: BinaryFormat) {
+    let mut rig = Rig::build(format, Place::Rack, None);
+    rig.learn();
+    assert!(!rig.app.device_editor.has_plugin_editor());
+    let full = rig.full();
+    rig.turn(EFFECT_CC, 64);
+    rig.settle(full * norm(64));
+    rig.turn(INSTRUMENT_CC, 32);
+    rig.settle(full * norm(64) * norm(32));
+    rig.act(Action::Undo);
+    rig.settle(full * norm(64));
+    rig.act(Action::Undo);
+    rig.settle(full);
+    rig.act(Action::Redo);
+    rig.settle(full * norm(64));
+
+    // The project and the mapping both survive a save. The binaries need a new approval.
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| !rig.app.dirty());
+    let path = rig.app.path().unwrap().to_owned();
+    rig.app
+        .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
+    rig.frame();
+    rig.play();
+    rig.settle(full * norm(64));
+    rig.turn(EFFECT_CC, 96);
+    rig.settle(full * norm(96));
+
+    // Without its approval the effect stays dry, whatever the macro says.
+    rig.allow_in_rack(1, false);
+    rig.turn(EFFECT_CC, 16);
+    rig.app.dispatch(Action::PlayPause, &rig.ctx);
+    rig.settle(full);
+    rig.allow_in_rack(1, true);
+    rig.settle(full * norm(16));
 }

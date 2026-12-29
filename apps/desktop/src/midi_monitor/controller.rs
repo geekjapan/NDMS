@@ -1050,9 +1050,14 @@ impl Controller {
             // A closed mixer picker should not decode the track's entire rack tree.
             let devices = std::cell::LazyCell::new(|| {
                 session
-                    .zip(selected)
-                    .map(|(session, track)| device::choices(session, track))
-                    .unwrap_or_default()
+                    .into_iter()
+                    .flat_map(|session| {
+                        selected
+                            .into_iter()
+                            .chain([TrackId::MASTER])
+                            .flat_map(|track| device::choices(session, track))
+                    })
+                    .collect::<Vec<_>>()
             });
             if !self.song.learn && self.picker == LearnPicker::Master {
                 self.picker = LearnPicker::default();

@@ -1524,6 +1524,126 @@ fn f1037_rack_levels_and_rhythm_voice_effects_restore_separate_undoable_bindings
 }
 
 #[test]
+fn f1037_rack_macros_learn_on_every_rack_and_reopen_except_on_master() {
+    use ndms_session::RackEdit;
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "uid": UID,
+                "tracks": [
+                    {"type": 1, "name": "Keys"},
+                    {"type": 1, "name": "Notes"},
+                    {"type": 0, "name": "Audio"},
+                ],
+            }))
+            .unwrap(),
+    );
+    let places = |session: &ProjectSession| {
+        let track = |index| session.track_id(index).unwrap();
+        [
+            (track(0), DeviceKind::Instrument, 3, "1 Rack · Macro 3"),
+            (track(1), DeviceKind::Midi, 6, "1 Rack · Macro 3"),
+            (track(2), DeviceKind::Audio, 5, "1 Rack · Macro 3"),
+            (
+                TrackId::MASTER,
+                DeviceKind::Audio,
+                5,
+                "Master · 1 Rack · Macro 3",
+            ),
+        ]
+    };
+    let inserts = places(&project).map(|(track, kind, builtin_kind, _)| {
+        if track == TrackId::MASTER {
+            Command::AppendMasterBuiltinEffect {
+                kind: builtin_kind,
+                preset: None,
+            }
+        } else {
+            Command::InsertDevice {
+                track,
+                kind,
+                builtin_kind,
+                index: 0,
+            }
+        }
+    });
+    project.apply(project.stamp(), &inserts).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("racks.nota");
+    ndms_storage::save_as(project.document(), &path).unwrap();
+    let mut project = reopen(&path);
+
+    let mut controller = select_parameter(&project, "Master · 1 Rack · Macro 3");
+    assert!(poll(&mut controller, &project, None, &[[0xB2, 78, 0]], true).is_empty());
+    let targets = places(&project);
+    for (cc, (track, _, _, label)) in (75..).zip(&targets[..3]) {
+        let (target, _) = device::choices(&project, *track)
+            .into_iter()
+            .find(|(_, choice)| choice == label)
+            .unwrap();
+        controller.learn_target(LearnTarget::Device(target));
+        assert!(poll(&mut controller, &project, None, &[[0xB2, cc, 0]], true).is_empty());
+    }
+    assert_eq!(controller.preferences.bindings.len(), 4);
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+
+    let racks = targets.map(|(track, kind, ..)| project.device_id(track, kind, 0).unwrap());
+    let readback = |session: &ProjectSession| {
+        racks.map(|rack| session.rack_state(rack).unwrap().macro_values[2])
+    };
+    let moves = [
+        [0xB2, 75, 127],
+        [0xB2, 76, 64],
+        [0xB2, 77, 32],
+        [0xB2, 78, 96],
+    ];
+    let moved = moves.map(|[_, _, value]| f32::from(value) / 127.0);
+    let commands = poll(&mut controller, &project, None, &moves, true);
+    assert!(
+        commands.iter().all(|command| matches!(
+            command,
+            Command::EditRack {
+                edit: RackEdit::SetMacro {
+                    index: 2,
+                    name: None,
+                    ..
+                },
+                ..
+            }
+        )),
+        "{commands:?}"
+    );
+    project.apply_manual(project.stamp(), &commands).unwrap();
+    assert_eq!(readback(&project), moved);
+    poll(&mut controller, &project, None, &[], true);
+    let reply = &controller.test.as_ref().unwrap().reply;
+    for packet in moves {
+        assert!(reply.chunks_exact(3).any(|sent| sent == packet));
+    }
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(readback(&project), [0.0; 4]);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(readback(&project), moved);
+
+    let reopened = reopen(&path);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened));
+    let commands = poll(&mut loaded, &reopened, None, &moves, true);
+    let restored =
+        places(&reopened).map(|(track, kind, ..)| reopened.device_id(track, kind, 0).unwrap());
+    let reached: Vec<_> = commands
+        .iter()
+        .map(|command| match command {
+            Command::EditRack { rack, .. } => *rack,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(reached, restored[..3]);
+}
+
+#[test]
 fn f2356_f2392_custom_learn_reopens_only_for_the_same_program_and_never_approves_it() {
     use crate::custom_devices::{Action as CustomAction, Device, Review};
     use crate::{Action, Desktop};

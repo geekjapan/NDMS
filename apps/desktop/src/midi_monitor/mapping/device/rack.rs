@@ -208,12 +208,53 @@ impl Gain {
     }
 }
 
+/// The eight macros, which reach every mapped control in the rack, external plug-ins included.
+pub(super) fn macros(session: &ProjectSession, id: DeviceId) -> Option<Vec<Parameter>> {
+    let rack = session.rack_state(id).ok()?;
+    let parameter = |(index, value): (usize, f32)| Parameter {
+        id,
+        index,
+        name: format!("Macro {}", index + 1),
+        current: value.into(),
+        min: 0.0,
+        max: 1.0,
+    };
+    Some(
+        rack.macro_values
+            .into_iter()
+            .enumerate()
+            .map(parameter)
+            .collect(),
+    )
+}
+
+pub(super) fn set_macro(rack: DeviceId, index: usize, value: f64) -> Command {
+    let edit = RackEdit::SetMacro {
+        index,
+        value: Some(value),
+        name: None,
+    };
+    Command::EditRack { rack, edit }
+}
+
 pub(super) fn choices(
     root: &RackState,
     host: Target,
     host_slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
+    for (index, name) in root.macro_names.iter().enumerate() {
+        let target = Target {
+            child: Some(ChildPath::Macro),
+            index,
+            ..host
+        };
+        let mut label = format!("{} Rack · Macro {}", host_slot + 1, index + 1);
+        if !name.is_empty() {
+            label = format!("{label} · {name}");
+        }
+        choices.push((target, label));
+    }
     if root.kind != RackKind::Midi {
         let mut add = |path: Gain| {
             let target = Target {

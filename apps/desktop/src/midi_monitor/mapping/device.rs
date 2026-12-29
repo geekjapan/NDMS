@@ -38,6 +38,7 @@ enum ChildPath {
     Custom(custom::Path),
     Rack(rack::Path),
     Gain(rack::Gain),
+    Macro,
     Rhythm(rhythm::Path),
 }
 
@@ -47,6 +48,7 @@ impl ChildPath {
             Self::Custom(path) => path.label(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
+            Self::Macro => "Rack".into(),
             Self::Rhythm(path) => path.label(),
         }
     }
@@ -61,6 +63,7 @@ impl ChildPath {
             Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
+            Self::Macro => rack::macros(session, id),
             Self::Rhythm(path) => path.read(session, track, id),
         }
     }
@@ -72,6 +75,7 @@ impl Target {
         session: &ProjectSession,
     ) -> Option<(ndms_session::SongMidiTarget, String)> {
         let custom = match self.child {
+            _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
             None if !self.is_hosted() => None,
             _ => return None,
@@ -196,8 +200,7 @@ impl Target {
             };
             return (self.stage == expected).then_some((slot.unwrap_or(0), node));
         }
-        let track = tracks(session).get(session.track_index(self.track)?)?;
-        stage_values(track, self.stage)
+        stage_values(owner(session, self.track)?, self.stage)
             .iter()
             .enumerate()
             .find(|(slot, _)| session.device_id(self.track, self.stage, *slot) == Some(self.id))
@@ -209,6 +212,7 @@ impl Target {
             ChildPath::Custom(path) => path.command(self.id, value),
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
+            ChildPath::Macro => rack::set_macro(self.id, self.index, value),
             ChildPath::Rhythm(path) => path.command(self.track, self.index, value),
         })
     }
@@ -279,14 +283,18 @@ fn name(stage: DeviceKind, kind: i32) -> Option<String> {
     .map(device_name)
 }
 
+fn owner(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        return Some(&session.document().manifest()["master"]);
+    }
+    tracks(session).get(session.track_index(track)?)
+}
+
 pub(in crate::midi_monitor) fn choices(
     session: &ProjectSession,
     track: TrackId,
 ) -> Vec<(Target, String)> {
-    let Some(node) = session
-        .track_index(track)
-        .and_then(|index| tracks(session).get(index))
-    else {
+    let Some(node) = owner(session, track) else {
         return Vec::new();
     };
     let mut choices = Vec::new();
@@ -335,6 +343,11 @@ pub(in crate::midi_monitor) fn choices(
             }));
         }
     }
+    if track == TrackId::MASTER {
+        for (_, label) in &mut choices {
+            label.insert_str(0, "Master · ");
+        }
+    }
     choices
 }
 
@@ -349,6 +362,8 @@ pub(super) struct Location {
     child: Option<rack::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack_gain: Option<rack::Gain>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rack_macro: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rhythm_fx: Option<rhythm::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +381,7 @@ impl Location {
         self.child
             .map(ChildPath::Rack)
             .or_else(|| self.rack_gain.map(ChildPath::Gain))
+            .or_else(|| self.rack_macro.then_some(ChildPath::Macro))
             .or_else(|| self.rhythm_fx.map(ChildPath::Rhythm))
             .or_else(|| self.custom.map(ChildPath::Custom))
     }
@@ -396,6 +412,7 @@ impl Location {
                 Some(ChildPath::Gain(path)) => Some(path),
                 _ => None,
             },
+            rack_macro: target.child == Some(ChildPath::Macro),
             custom: match target.child {
                 Some(ChildPath::Custom(path)) => Some(path),
                 _ => None,
