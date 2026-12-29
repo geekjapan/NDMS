@@ -343,11 +343,13 @@ impl Page {
                     };
                     effect_panel::View::RackChamber(destination, ir)
                 });
-                let utility = meters
-                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
+                let live = meters
+                    .filter(|_| {
+                        matches!(self.builtin, 2 | 4 | 20) && parent.value["bypassed"] != true
+                    })
                     .and_then(|m| {
                         let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_utility(chain.session, chain.track, rack, index, slot)
+                        m.rack_effect(chain.session, chain.track, rack, index, slot)
                     });
                 let request = effect_panel::show(
                     ui,
@@ -355,7 +357,7 @@ impl Page {
                     chain.session,
                     params,
                     &mut edits,
-                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    live.map(|(rate, observer, _)| (rate, observer)),
                     view,
                 );
                 if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
@@ -370,15 +372,19 @@ impl Page {
                     });
                 }
                 if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && action.id == 1
-                    && let Some((_, _, actions)) = utility
+                    && matches!((self.builtin, action.id), (2, 0) | (4, 1))
+                    && let Some((_, _, Some(actions))) = live
                 {
-                    if !actions.enqueue(1, 0, 0.0) {
-                        ui.label(
-                            egui::RichText::new("Meter reset queue full")
-                                .color(theme::color(theme::WARNING)),
-                        );
-                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
+                    if !actions.enqueue(action.id as i32, action.index, action.value) {
+                        let message = if self.builtin == 2 {
+                            "Kill tail queue full"
+                        } else {
+                            "Meter reset queue full"
+                        };
+                        ui.label(egui::RichText::new(message).color(theme::color(theme::WARNING)));
+                    } else if self.builtin == 4
+                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                    {
                         edits.push(Command::SetDeviceParameter {
                             device: id,
                             index: 0,
