@@ -230,6 +230,38 @@ fn sampler_mod_view_tracks_pitch_edits_playback_and_undo() {
 }
 
 #[test]
+fn sampler_reports_slice_notes_hover_times_and_warp_beats_on_waveform() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    program.first_note = 60;
+    program.set_cuts(vec![1200, -2400]);
+    h.set_program(program.clone());
+    let (wave, shapes) = h.waveform();
+    for note in ["C4", "C♯4", "D4"] {
+        assert!(wave.contains(card_test::text_position(&shapes, note)));
+    }
+    let point = wave.center() - egui::vec2(wave.width() / 8., 0.);
+    let (shapes, edits) = h.frame(vec![Event::PointerMoved(point)]);
+    assert!(edits.is_empty());
+    card_test::text_position(&shapes, "C♯4 · 0.025–0.050 s");
+    let zoom = card_test::text_position(&shapes, "Zoom in");
+    assert!(h.click(zoom).is_empty());
+    let (_, shapes) = h.waveform();
+    let reset = card_test::text_position(&shapes, "2.0× · Fit");
+    assert!(wave.contains(reset));
+    assert!(h.click(reset).is_empty());
+    card_test::text_position(&h.waveform().1, "0.000–0.100 s");
+    program.sliced = false;
+    program.playback = SamplerPlayback::Stretch;
+    program.set_warp_markers(vec![[0., 0.], [2400., 0.5], [4800., 1.]]);
+    h.set_program(program);
+    let (shapes, edits) = h.frame(vec![Event::PointerMoved(wave.center())]);
+    assert!(edits.is_empty());
+    assert!(wave.contains(card_test::text_position(&shapes, "1.5")));
+}
+
+#[test]
 fn sampler_scrollbar_pans_zooms_and_resets_without_editing_slices() {
     let mut h = Harness::new();
     let mut program = h.program();
