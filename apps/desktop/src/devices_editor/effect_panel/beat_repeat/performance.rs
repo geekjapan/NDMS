@@ -160,3 +160,73 @@ fn latch_toggles_on_press_and_persists_without_a_second_release_edit() {
         );
     }
 }
+
+#[test]
+fn grid_preserves_legacy_triplets_and_filter_type_enables_filter_in_one_edit() {
+    let ctx = test_context();
+    let mut song = session(11);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply_manual(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: 2,
+            value: 0.8,
+        }],
+    )
+    .unwrap();
+    let click = |song: &ProjectSession, text: &str| {
+        let at = text_position(&frame(&ctx, song, vec![]).0.shapes, text);
+        frame(
+            &ctx,
+            song,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        )
+        .1
+    };
+    let select = |song: &mut ProjectSession, text: &str| {
+        let edits = click(song, text);
+        assert!(!edits.is_empty(), "{text}");
+        song.apply_manual(song.stamp(), &edits).unwrap();
+    };
+    select(&mut song, "Gate");
+    assert_eq!(
+        song.document().manifest()["tracks"][0]["devices"][0]["params"][13],
+        1.
+    );
+    assert!(click(&song, "Slices").is_empty());
+    text_position(
+        &frame(&ctx, &song, vec![]).0.shapes,
+        "Capture 1/8T · slice 167 ms",
+    );
+    let legacy = song.document().manifest().clone();
+    assert!(click(&song, "1/8T").is_empty());
+    select(&mut song, "1/32T");
+    let saved = reopen(&song);
+    let raw = &saved.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert!((raw[2].as_f64().unwrap() - 0.6).abs() < 1e-6);
+    assert_eq!(raw[17], 1.);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &legacy);
+    song.redo(song.stamp()).unwrap();
+    text_position(
+        &frame(&ctx, &song, vec![]).0.shapes,
+        "Capture 1/32T · slice 42 ms",
+    );
+    assert!(click(&song, "Filter").is_empty());
+    let before = song.document().manifest().clone();
+    select(&mut song, "HP");
+    let raw = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert_eq!(raw[10], 1.);
+    assert_eq!(raw[18], 1.);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    song.redo(song.stamp()).unwrap();
+    select(&mut song, "Narrow with repeats");
+    let output = frame(&ctx, &song, vec![]).0;
+    for label in ["Pitch", "Pitch decay", "0 st", "2.0 oct", "0.0 dB"] {
+        text_position(&output.shapes, label);
+    }
+}
