@@ -10,6 +10,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 
+pub(crate) mod activity;
 mod cv;
 mod layout;
 mod midi;
@@ -418,6 +419,13 @@ impl Editor {
                     port_anchor(node, *rect, port.1, output)
                 };
 
+                let now = ui.input(|i| i.time);
+                if scope.is_none()
+                    && let Some(activity) = cards.activity
+                {
+                    activity.request();
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 for wire in &graph.wires {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
@@ -428,6 +436,21 @@ impl Editor {
                             wire.from.1.color()
                         } else {
                             theme::LINE
+                        };
+                        let color = if scope.is_none()
+                            && wire.from.1 != Jack::Cv
+                            && !matches!(wire.from.0, NodeId::MissingMidi(..))
+                        {
+                            color.gamma_multiply(activity::opacity(
+                                cards.activity,
+                                session,
+                                graph,
+                                wire,
+                                positioned[&wire.from.0].0.owner,
+                                now,
+                            ))
+                        } else {
+                            color
                         };
                         let mut width = 2.0;
                         if let NodeId::Modulator(track, id) = wire.from.0

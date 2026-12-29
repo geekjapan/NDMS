@@ -1056,6 +1056,7 @@ impl Desktop {
                             language,
                             crate::studio::ModularCards {
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
+                                activity: self.playback.routing_activity(&workspace.session),
                                 editor: &mut self.device_editor,
                                 editable: kit_drops_allowed,
                                 cv_readback: self

@@ -158,7 +158,7 @@ struct GraphBindings {
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -833,7 +833,7 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     remote_levels: Vec<[f32; 2]>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -1911,7 +1911,7 @@ impl Playback {
             let observer =
                 renderer.enable_device_workers(document.as_ref(), 0, None, plan.render_workers)?;
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
-            let peaks = renderer.observe_track_peaks();
+            let peaks = crate::studio::RoutingMeters::observe(&mut renderer, session);
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
@@ -2914,7 +2914,10 @@ impl Playback {
             return;
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
-        let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let track_peaks = Some((
+            target,
+            crate::studio::RoutingMeters::observe(&mut renderer, session),
+        ));
         let mut device_meters = match DeviceMeters::observe(&mut renderer, target) {
             Ok(meters) => meters,
             Err(error) => {
@@ -3243,7 +3246,7 @@ impl Playback {
             .track_peaks
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
-            .map_or_else(Vec::new, |(_, peaks)| peaks.take());
+            .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
         self.mixer_master_level = None;
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
@@ -3527,6 +3530,27 @@ impl Playback {
         self.studio_ready(session)
             .then_some(self.snapshot?)
             .map(|snapshot| snapshot.master_controls)
+    }
+
+    pub(crate) fn routing_activity(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<crate::studio::Activity<'_>> {
+        let (graph, meters) = self.track_peaks.as_ref()?;
+        let snapshot = self.snapshot?;
+        (*graph == stamp(session)
+            && *graph == snapshot.stamp
+            && !snapshot.closed
+            && !snapshot.render_faulted
+            && !snapshot.faulted
+            && !self.output.as_ref()?.status().needs_reconnect
+            && (snapshot.playing
+                || snapshot.session_slots_active
+                || snapshot.peak.iter().any(|v| *v > 0.)))
+        .then_some(crate::studio::Activity {
+            meters,
+            peaks: &self.remote_levels,
+        })
     }
 
     pub(crate) fn cv_readback(

@@ -267,6 +267,8 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
                 ("Source · Input · MIDI out", "Receiver · MIDI in"),
                 ("Source · Output · Main out", "Master · Audio in"),
                 ("Source · Output · Send out", "Room · Input · Audio in"),
+                ("Source · Input · MIDI out", "Voice · MIDI in"),
+                ("Voice · Audio out", "Source · Output · Audio in"),
                 (
                     "Source · Output · Sidechain out",
                     "Compressor · Sidechain in",
@@ -319,7 +321,7 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(heard);
-    eprintln!("MIDI, Main, Send, Sidechain alpha {silent:?} -> {peak:?}");
+    eprintln!("MIDI, Main, Send, fixed MIDI, fixed audio, Sidechain alpha {silent:?} -> {peak:?}");
     assert!(peak.iter().zip(silent).all(|(a, b)| *a > b));
     assert!(peak[1] > peak[2]);
     ui.shortcut(id, Key::Enter, Modifiers::NONE);

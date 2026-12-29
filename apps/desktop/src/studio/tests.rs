@@ -393,6 +393,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             Language::English,
             ModularCards {
                 shortcuts: None,
+                activity: None,
                 editor: &mut Default::default(),
                 editable: true,
                 cv_readback: None,
@@ -409,6 +410,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             Language::English,
             ModularCards {
                 shortcuts: None,
+                activity: None,
                 editor: &mut Default::default(),
                 editable: true,
                 cv_readback: None,
@@ -430,6 +432,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             Language::English,
             ModularCards {
                 shortcuts: None,
+                activity: None,
                 editor: &mut Default::default(),
                 editable: true,
                 cv_readback: None,
@@ -529,6 +532,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
             Language::English,
             ModularCards {
                 shortcuts: None,
+                activity: None,
                 editor: &mut Default::default(),
                 editable: true,
                 cv_readback: None,
@@ -565,6 +569,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                     Language::English,
                     ModularCards {
                         shortcuts: None,
+                        activity: None,
                         editor: &mut Default::default(),
                         editable: true,
                         cv_readback: None,
@@ -586,6 +591,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                 Language::English,
                 ModularCards {
                     shortcuts: None,
+                    activity: None,
                     editor: &mut Default::default(),
                     editable: true,
                     cv_readback: None,
@@ -615,6 +621,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                 Language::English,
                 ModularCards {
                     shortcuts: None,
+                    activity: None,
                     editor: &mut Default::default(),
                     editable: true,
                     cv_readback: None,

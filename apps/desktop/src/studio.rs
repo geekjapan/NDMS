@@ -13,6 +13,7 @@ mod authoring;
 mod cv;
 mod launcher;
 mod routing;
+pub(crate) use routing::{Activity, RoutingMeters};
 
 const MAX_SCENES: usize = 65_536;
 
@@ -27,6 +28,7 @@ pub(crate) struct ModularCards<'a> {
     pub(crate) shortcuts: Option<&'a crate::settings::Preferences>,
     pub(crate) editor: &'a mut crate::devices_editor::DeviceEditor,
     pub(crate) editable: bool,
+    pub(crate) activity: Option<Activity<'a>>,
     pub(crate) cv_readback: Option<crate::playback::cv_monitors::CvReadback<'a>>,
 }
 
