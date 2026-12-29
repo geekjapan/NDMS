@@ -88,7 +88,7 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
             pair: ChannelPair { left: 4, right: 4 },
             cue_pair: Some(ChannelPair { left: 2, right: 3 }),
             buffer_frames: Some(1),
-            latency_frames: None,
+            latency_frames: Some(12),
             sample_format: "ASIO".into(),
         },
         1,
@@ -104,6 +104,7 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
             }),
         )
         .unwrap();
+    let before = crate::midi_host_time();
     let mut render = || {
         let mut output = [f32::NAN; 5];
         routing.render(&mut endpoint, &mut output, &counters, &mut monitor);
@@ -121,4 +122,6 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
     assert_eq!(render(), [0.0; 5]);
     assert_eq!(control.snapshot().position, 1);
     assert_eq!(counters.callback_count.load(Relaxed), 4);
+    // ASIO reports 12 frames at 48 kHz between the switch and audible output.
+    assert!(counters.callback_host_time.load(Relaxed) >= before + 250_000);
 }
