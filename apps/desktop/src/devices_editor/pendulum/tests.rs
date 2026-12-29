@@ -173,3 +173,125 @@ fn pendulum_card_opens_tabs_and_undo_restores_parameters() {
     ui.session.undo(ui.session.stamp()).unwrap();
     assert_eq!(ui.values()[21], 0.0);
 }
+
+#[test]
+fn pendulum_recorded_reset_is_one_pulse_and_round_trips_without_latching() {
+    use crate::{Action, Desktop, Workspace};
+    let Harness {
+        ctx,
+        mut editor,
+        session,
+        track,
+    } = Harness::new();
+    let before = session.document().manifest().clone();
+    let mut app = Desktop::empty(None, vec![]);
+    let mut workspace = Workspace::new(session.document().clone(), &ctx, false);
+    workspace.session = session;
+    app.workspace = Some(workspace);
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 0.25;
+
+    let mut press = |app: &mut Desktop, label| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        app.publish_graph_recording(&ctx);
+        let (shapes, _) = editor::frame(&ctx, &mut editor, session, track, None);
+        let at = editor::text_position(&shapes, label);
+        let (_, commands) = editor::frame(&ctx, &mut editor, session, track, Some(at));
+        app.record_parameter_drags(&ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+        }
+        app.finish_parameter_pointer(&ctx);
+    };
+    press(&mut app, "Pendulum");
+    press(&mut app, "Reset phase");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    let lane = &after["tracks"][0]["automation"][0];
+    assert_eq!(lane["pluginParamId"], "reset");
+    let points = lane["points"].as_array().unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0]["value"], 0.);
+    assert_eq!(points[1]["value"], 1.);
+    assert_eq!(points[1]["beat"], 0.25);
+    assert_eq!(points[2]["value"], 0.);
+    assert!((points[2]["beat"].as_f64().unwrap() - 6001. / 24000.).abs() < 1e-12);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trigger.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let doc = ProjectDocument::open(&path).unwrap();
+    let values =
+        ndms_instruments::read_parameter_values(&doc, &doc.manifest()["tracks"][0]["instrument"])
+            .unwrap();
+    assert_eq!(values[25], 0.);
+    assert_eq!(doc.manifest()["tracks"][0]["automation"][0], *lane);
+    for block in [73, 128] {
+        let mut renderer = ndms_engine::Renderer::prepare(&doc, 48000).unwrap();
+        let reader = renderer.observe_instruments().unwrap().unwrap();
+        let phase = || {
+            let mut scope = [0.; ndms_instruments::PENDULUM_SCOPE_VALUES];
+            let count = reader.scope(0, &mut scope);
+            PendulumSnapshot::read(&scope[..count]).unwrap().balls[0].phase
+        };
+        for span in vec![[0.; 2]; 6000].chunks_mut(block) {
+            renderer.process(span);
+        }
+        assert!(phase() > 0.05);
+        renderer.process(&mut [[0.; 2]; 1]);
+        let first = phase();
+        assert!(first > 0. && first < 0.001);
+        renderer.process(&mut [[0.; 2]; 1]);
+        assert!((phase() - 2. * first).abs() < 1e-7);
+        renderer.process(&mut [[0.; 2]; 1024]);
+        assert!(phase() > 0.01);
+    }
+}
+
+#[test]
+fn pendulum_button_touches_follow_their_named_automation_targets() {
+    use crate::control_automation::{Request, take};
+    use ndms_session::AutomationTarget;
+    let mut ui = Harness::new();
+    ui.press("Pendulum");
+    let target = ui
+        .session
+        .device_id(ui.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    for (label, index) in [
+        ("+", 0),
+        ("Hold", 21),
+        ("Restart on first note", 22),
+        ("Bell", 15),
+        ("Humanize", 20),
+    ] {
+        if index == 15 {
+            ui.press("Voice");
+        }
+        let (shapes, _) =
+            editor::frame_at_height(&ui.ctx, &mut ui.editor, &ui.session, ui.track, None, 1600.);
+        let at = editor::text_position(&shapes, label);
+        take(&ui.ctx);
+        let (_, commands) = editor::frame_at_height(
+            &ui.ctx,
+            &mut ui.editor,
+            &ui.session,
+            ui.track,
+            Some(at),
+            1600.,
+        );
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter {device, index: i, ..}] if *device == target && *i == index),
+            "{label}"
+        );
+        assert!(
+            matches!(take(&ui.ctx), Some((_, Request::Follow(AutomationTarget::Device{device, param}))) if device == target && param == index),
+            "{label}"
+        );
+    }
+}
