@@ -7,8 +7,10 @@ use std::{
 };
 
 use eframe::egui::{self, Ui};
+use ndms_assistant::{ManualTopic, manual_topic};
 use ndms_project::{LockedFile, ProjectDocument};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::theme;
 
@@ -16,7 +18,10 @@ mod step;
 
 const VERSION: u32 = 1;
 const MAX_CHATS: usize = 32;
-const MAX_TURNS: usize = 32;
+const MAX_GUIDES: usize = 4;
+const MAX_GUIDE: usize = 512;
+/// Tool steps count too, and one request can have 25 of them.
+const MAX_TURNS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QUESTION: usize = 4_096;
 const MAX_ANSWER: usize = 16 * 1024;
@@ -29,6 +34,15 @@ pub(super) struct Turn {
     pub(super) answer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     step: Option<step::Step>,
+    /// The model wrote this beside its tool calls, so the same request goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    before_tools: bool,
+    /// The answer is the model's summary of everything before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    summary: bool,
+    /// Manual sections with steps the app can point at, offered below the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guides: Vec<String>,
 }
 
 impl Turn {
@@ -37,13 +51,45 @@ impl Turn {
             question,
             answer,
             step: None,
+            before_tools: false,
+            summary: false,
+            guides: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_guides(self, guides: Vec<String>) -> Self {
+        Self { guides, ..self }
+    }
+
+    fn summary(text: String) -> Self {
+        Self {
+            summary: true,
+            ..Self::message(String::new(), text)
+        }
+    }
+
+    pub(super) fn before_tools(self) -> Self {
+        Self {
+            before_tools: true,
+            ..self
         }
     }
 
     fn valid(&self) -> bool {
+        if self.summary {
+            return self.question.is_empty()
+                && self.step.is_none()
+                && !self.before_tools
+                && self.guides.is_empty()
+                && valid_text(&self.answer, MAX_ANSWER);
+        }
+        if self.guides.len() > MAX_GUIDES || self.guides.iter().any(|guide| guide.len() > MAX_GUIDE)
+        {
+            return false;
+        }
         valid_text(&self.question, MAX_QUESTION)
             && match &self.step {
-                Some(step) => self.answer.is_empty() && step.valid(),
+                Some(step) => self.answer.is_empty() && !self.before_tools && step.valid(),
                 None => valid_text(&self.answer, MAX_ANSWER),
             }
     }
@@ -79,6 +125,7 @@ impl Chat {
             .as_ref()
             .is_none_or(|title| valid_text(title, TITLE_LENGTH * 4) && title_from(title) == *title)
             && (1..=MAX_TURNS).contains(&self.turns.len())
+            && !self.turns[0].summary
             && self.turns.iter().all(Turn::valid)
     }
 }
@@ -236,29 +283,87 @@ impl History {
     }
 
     pub(super) fn previous_question(&self) -> Option<&str> {
-        self.draft.turns.last().map(|turn| turn.question.as_str())
+        let mut turns = self.draft.turns.iter().rev();
+        turns
+            .find(|turn| !turn.summary)
+            .map(|turn| turn.question.as_str())
     }
 
-    /// The chat as the model reads it: questions, answers and a short note per tool step.
-    pub(super) fn for_model(&self) -> Vec<serde_json::Value> {
+    /// The chat as the model reads it: the latest summary, then questions, answers and a short
+    /// note per tool step.
+    pub(super) fn for_model(&self) -> Vec<Value> {
+        let turns = &self.draft.turns;
+        let from = turns.iter().rposition(|turn| turn.summary).unwrap_or(0);
+        self.messages(from).map(|(_, message)| message).collect()
+    }
+
+    /// The turn where a message of [`Self::for_model`] starts, or the end of the chat.
+    pub(super) fn turn_of(&self, message: usize) -> usize {
+        let turns = &self.draft.turns;
+        let from = turns.iter().rposition(|turn| turn.summary).unwrap_or(0);
+        let mut messages = self.messages(from);
+        messages.nth(message).map_or(turns.len(), |(turn, _)| turn)
+    }
+
+    /// What the user asked for in this chat, newest first.
+    pub(super) fn requests(&self) -> impl Iterator<Item = String> {
+        let mut requests: Vec<_> = self
+            .messages(0)
+            .filter(|(_, message)| message["role"] == "user")
+            .filter_map(|(_, message)| message["content"].as_str().map(str::to_owned))
+            .collect();
+        requests.reverse();
+        requests.into_iter()
+    }
+
+    /// Whether this chat already names the skill as a step.
+    pub(super) fn has_skill(&self, id: &str) -> bool {
+        self.draft
+            .turns
+            .iter()
+            .any(|turn| turn.step.as_ref().is_some_and(|step| step.is_skill(id)))
+    }
+
+    /// Put a summary before the turn it does not cover any more. The turns it covers stay.
+    pub(super) fn insert_summary(&mut self, before: usize, text: String) -> bool {
+        let summary = Turn::summary(text);
+        let turns = &mut self.draft.turns;
+        if turns.len() >= MAX_TURNS || !(1..=turns.len()).contains(&before) || !summary.valid() {
+            return false;
+        }
+        turns.insert(before, summary);
+        if before < self.first_visible {
+            self.first_visible += 1;
+        }
+        true
+    }
+
+    fn messages(&self, from: usize) -> impl Iterator<Item = (usize, Value)> {
         let mut messages = Vec::new();
         let mut asked = None;
-        for turn in &self.draft.turns {
+        for (index, turn) in self.draft.turns.iter().enumerate().skip(from) {
+            if turn.summary {
+                asked = None;
+                messages.push((index, ndms_assistant::summary_message(&turn.answer)));
+                continue;
+            }
             // The steps of one request share its question.
             if asked != Some(&turn.question) {
                 asked = Some(&turn.question);
-                messages.push(serde_json::json!({"role":"user","content":turn.question}));
+                messages.push((index, json!({"role":"user","content":turn.question})));
             }
             let answer = match &turn.step {
                 Some(step) => step.for_model(),
                 None => {
-                    asked = None;
+                    if !turn.before_tools {
+                        asked = None;
+                    }
                     turn.answer.clone()
                 }
             };
-            messages.push(serde_json::json!({"role":"assistant","content":answer}));
+            messages.push((index, json!({"role":"assistant","content":answer})));
         }
-        messages
+        messages.into_iter()
     }
 
     pub(super) fn full(&self) -> bool {
@@ -526,10 +631,16 @@ impl History {
         select.is_some()
     }
 
-    pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) {
+    /// Show the chat and return the manual section whose steps the user asked to see.
+    pub(super) fn show_transcript(
+        &self,
+        ui: &mut Ui,
+        running: Option<&Turn>,
+    ) -> Option<ManualTopic> {
         if self.draft.turns.len() <= self.first_visible && running.is_none() {
-            return;
+            return None;
         }
+        let mut chosen = None;
         egui::ScrollArea::vertical()
             .id_salt(("assistant-chat-transcript", self.current))
             .max_height(170.0)
@@ -544,6 +655,13 @@ impl History {
                     .skip(self.first_visible)
                 {
                     ui.push_id((index, &turn.question), |ui| {
+                        if turn.summary {
+                            ui.collapsing(
+                                theme::secondary("Earlier messages summarized for the model"),
+                                |ui| ui.label(&turn.answer),
+                            );
+                            return;
+                        }
                         ui.label(theme::secondary("You"));
                         ui.label(&turn.question);
                         ui.label(theme::secondary("Assistant"));
@@ -552,9 +670,17 @@ impl History {
                         } else {
                             super::markdown::reply(ui, &turn.answer);
                         }
+                        let guides = turn.guides.iter().filter_map(|guide| manual_topic(guide));
+                        for topic in guides.filter(|topic| !topic.steps.is_empty()) {
+                            let label = format!("Show me: {}", topic.hit.title);
+                            if ui.add(theme::quiet_button(label)).clicked() {
+                                chosen = Some(topic);
+                            }
+                        }
                     });
                 }
             });
+        chosen
     }
 }
 
