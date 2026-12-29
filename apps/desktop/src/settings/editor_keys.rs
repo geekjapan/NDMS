@@ -23,6 +23,8 @@ type Bindings = [Option<KeyboardShortcut>; 2];
 
 #[rustfmt::skip]
 pub(super) const ROWS: &[Row] = &[
+    (RollSplitNotes, "Split notes at playhead", "roll.splitNotes", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::I)),
+    (RollJoinNotes, "Join notes", "roll.joinNotes", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::N)),
     (RollMoveLeft, "Move notes left", "roll.moveLeft", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::ArrowLeft)),
     (RollMoveRight, "Move notes right", "roll.moveRight", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::ArrowRight)),
     (RollTransposeUp, "Transpose up", "roll.transposeUp", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::ArrowUp)),
@@ -76,6 +78,7 @@ fn key(scope: Scope, binding: KeyboardShortcut) -> egui::Id {
 }
 
 pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
+    clip_keys::install_menu_keys(ctx, prefs);
     ctx.data_mut(|data| {
         for (id, scope, default) in ROWS
             .iter()

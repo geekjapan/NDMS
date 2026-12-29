@@ -96,13 +96,13 @@ impl LiveMidiEvent {
     /// Whether dropping this event could leave a note or pedal held.
     pub fn releases_hold(self) -> bool {
         matches!(
-            self.event.kind,
-            MidiEventKind::NoteOff { .. }
+            self.event.kind.with_normalized_controller(),
+            MidiEventKind::Controller {
+                controller: 64..=67,
+                value: 0.0..0.5,
+                ..
+            } | MidiEventKind::NoteOff { .. }
                 | MidiEventKind::NoteOn { velocity: 0.0, .. }
-                | MidiEventKind::ControlChange {
-                    controller: 64..=67,
-                    value: 0..=63
-                }
                 | MidiEventKind::AllNotesOff
         )
     }
@@ -120,6 +120,9 @@ impl LiveMidiEvent {
             MidiEventKind::NoteOff {
                 pitch, velocity, ..
             } => pitch <= 127 && velocity <= 127,
+            MidiEventKind::Controller {
+                controller, value, ..
+            } => ndms_midi::valid_controller_value(controller, value),
             MidiEventKind::ControlChange { controller, value } => controller <= 127 && value <= 127,
             MidiEventKind::PolyPressure { pitch, value } => pitch <= 127 && value <= 127,
             MidiEventKind::ChannelPressure { value } => value <= 127,
@@ -698,12 +701,10 @@ impl LiveMidi {
             .iter()
             .filter(|item| item.event.track == track);
         for event in events {
-            let (controller, value) = match event.kind {
-                MidiEventKind::ControlChange { controller, value } => {
-                    (controller, f32::from(value) / 127.0)
-                }
-                MidiEventKind::ChannelPressure { value } => (129, f32::from(value) / 127.0),
-                MidiEventKind::PitchBend { value } => (128, (f32::from(value) - 8192.0) / 8192.0),
+            let (controller, value) = match event.kind.with_normalized_controller() {
+                MidiEventKind::Controller {
+                    controller, value, ..
+                } => (controller, value),
                 MidiEventKind::AllNotesOff => {
                     for controller in [64, 65, 66, 67, 68, 69, 128] {
                         let slot = &self.receipts.values[track][controller];
@@ -1039,8 +1040,11 @@ impl Renderer {
         mut cue: Option<&mut [Frame]>,
         monitor: Option<&mut crate::MonitorSource<'_>>,
     ) {
-        if !main.is_empty() && self.mixer.has_automation() {
-            self.mixer.hold_automation_at(Some(self.position));
+        if !main.is_empty() {
+            self.end_loop_fade();
+            if self.mixer.has_automation() {
+                self.mixer.hold_automation_at(Some(self.position));
+            }
         }
         let audible = monitor.is_some() || self.has_audible_preview();
         if (!audible && !self.needs_stopped_idle_render())

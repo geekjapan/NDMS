@@ -597,6 +597,7 @@ impl Conductor {
         if markers.len() > 1 {
             manifest["transport"]["meterMarkers"] = json!(markers);
         }
+        MeterMap::stored(manifest)?;
         MeterMap::from_manifest(manifest)?;
         Ok(())
     }

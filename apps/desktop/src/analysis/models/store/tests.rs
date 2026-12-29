@@ -231,3 +231,14 @@ fn catalog_requires_both_search_files_and_the_runtime_notices() {
         assert_eq!(files[2].name, "third-party-notices.txt");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_finished_model_change_releases_the_store_while_another_process_inherits_it() {
+    let (_root, store, _) = fixture();
+    let lock = store.lock().unwrap();
+    let _inherited = lock.try_clone().unwrap();
+    assert!(store.lock().is_err());
+    drop(lock);
+    store.lock().unwrap();
+}

@@ -617,8 +617,10 @@ fn touchable(sidechain: bool) -> (ProjectSession, hosted::Device, ParameterCard)
         plugin: APPROVED,
     };
     let mut card = ParameterCard {
-        last_read: Some(Instant::now()),
-        watched: vec![3],
+        watched: Watch {
+            ids: vec![3],
+            last_read: Some(Instant::now()),
+        },
         info: Some(PluginInfo {
             descriptor: PluginDescriptor {
                 sidechain: None,

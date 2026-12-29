@@ -137,6 +137,27 @@ fn show_saved_review(
     ui.separator();
 }
 
+pub(super) fn view_anchor(view: View) -> &'static str {
+    match view {
+        View::Arrangement => "ui:arrangement",
+        View::Session => "ui:session",
+        View::Modular => "ui:modular",
+    }
+}
+
+/// The key that runs a guide step's command now, or nothing when it has none.
+fn anchor_key(ctx: &Context, prefs: &crate::settings::Preferences, anchor: &str) -> String {
+    let command = match anchor.strip_prefix("cmd:") {
+        Some("view.palette") => Some(Shortcut::CommandPalette),
+        Some(id) => crate::palette::commands::CATALOG
+            .iter()
+            .find(|item| item.3 == id)
+            .map(|item| item.0),
+        None => None,
+    };
+    command.map_or_else(String::new, |command| prefs.label(ctx, command))
+}
+
 impl Desktop {
     pub(crate) fn assistant_visible(&self) -> bool {
         self.settings.current.dock_sizes.assistant_shown
@@ -174,20 +195,21 @@ impl Desktop {
         if self.assistant.manual_anchor() != Some(anchor) || !self.assistant_visible() {
             return;
         }
+        let mut fallback = None;
         let guidance = if self.workspace.is_none() || self.show_welcome {
             Some("First, open a project to see this control.")
         } else {
             match anchor {
                 "ui:view.arrangement" | "ui:arrangement" | "cmd:view.arrangement" => {
-                    self.view = crate::View::Arrangement;
+                    self.show_workspace_view(View::Arrangement, ctx);
                     None
                 }
                 "ui:view.session" | "ui:session" | "cmd:view.session" => {
-                    self.view = crate::View::Session;
+                    self.show_workspace_view(View::Session, ctx);
                     None
                 }
                 "ui:view.modular" | "ui:modular" | "cmd:view.modular" => {
-                    self.view = crate::View::Modular;
+                    self.show_workspace_view(View::Modular, ctx);
                     None
                 }
                 "ui:transport.mixer" | "ui:mixer" | "cmd:view.mixer" => {
@@ -199,11 +221,14 @@ impl Desktop {
                 | "ui:browser.collapse"
                 | "cmd:view.toggleBrowser" => {
                     self.browser_visible = true;
+                    if anchor == "ui:browser.search" {
+                        self.browser.reveal_manual_tab("ui:browser.tab.files");
+                    }
                     None
                 }
                 anchor if self.browser.reveal_manual_tab(anchor) => {
                     if anchor == "ui:browser.tab.modular" {
-                        self.view = crate::View::Modular;
+                        self.show_workspace_view(View::Modular, ctx);
                     }
                     self.browser_visible = true;
                     None
@@ -212,8 +237,20 @@ impl Desktop {
                 | "ui:transport.stop"
                 | "ui:transport.tempo"
                 | "ui:transport.time-signature"
-                | "ui:transport.automation" => None,
-                "ui:detail" | "ui:detail.devices"
+                | "ui:transport.automation"
+                | "ui:status.version"
+                | "ui:assistant.clear" => None,
+                a if a.starts_with("ui:transport.") => None,
+                "ui:detail"
+                    if self.detail_docked()
+                        || self.workspace.as_ref().unwrap().editor.is_floating() =>
+                {
+                    None
+                }
+                "ui:detail"
+                | "ui:detail.devices"
+                | "ui:detail.freeze"
+                | "ui:detail.live-freeze"
                     if self
                         .workspace
                         .as_ref()
@@ -221,48 +258,167 @@ impl Desktop {
                         .is_some() =>
                 {
                     self.show_devices_detail();
-                    None
+                    let ws = self.workspace.as_ref().unwrap();
+                    if ws.editor.is_floating() {
+                        self.settings.current.detached_clip_show_devices = true;
+                    }
+                    let track = ws.selected_track().unwrap();
+                    if matches!(anchor, "ui:detail.freeze" | "ui:detail.live-freeze")
+                        && (!crate::freeze::Edit::entries(&ws.session, track)
+                            .contains(&crate::freeze::Edit::Freeze)
+                            || ws.editor.is_floating())
+                    {
+                        fallback = Some("ui:detail");
+                        Some(
+                            "Select an unfrozen audio or instrument track and dock the Devices panel.",
+                        )
+                    } else {
+                        None
+                    }
                 }
                 "ui:detail"
                 | "ui:detail.devices"
                 | "ui:detail.freeze"
                 | "ui:detail.live-freeze" => {
+                    fallback = Some(view_anchor(self.view));
                     Some("First, select the track in the project and open the Devices tab.")
                 }
-                "ui:clip-editor" | "ui:pattern-editor" => {
-                    Some("First, select a MIDI clip and open it in the Clip editor.")
-                }
-                "ui:audio-editor" => {
-                    Some("First, select an audio clip and open it in the Clip editor.")
+                "ui:clip-editor" | "ui:pattern-editor" | "ui:audio-editor" => {
+                    let ws = self.workspace.as_mut().unwrap();
+                    let midi = match self.view {
+                        View::Session => {
+                            self.studio
+                                .selected_clip_slot(&ws.session)
+                                .map(|(track, scene)| {
+                                    crate::studio::slot_audio(&ws.session, track, scene).is_none()
+                                })
+                        }
+                        View::Arrangement => ws.arrangement.selection.and_then(|s| {
+                            let clip = ws.song.track(s.track)?.clips.get(s.clip?)?;
+                            Some(matches!(clip.content, ClipContent::Midi(_)))
+                        }),
+                        View::Modular => None,
+                    };
+                    if midi == Some(anchor != "ui:audio-editor") {
+                        self.devices_detail_visible = false;
+                        self.editor_visible = true;
+                        ws.editor.select_detail_tab(anchor == "ui:pattern-editor");
+                        None
+                    } else {
+                        fallback = Some(view_anchor(self.view));
+                        Some(if anchor == "ui:audio-editor" {
+                            "First, select an audio clip and open it in the Clip editor."
+                        } else {
+                            "First, select a MIDI clip and open it in the Clip editor."
+                        })
+                    }
                 }
                 "cmd:file.new" => Some("Choose File › New project."),
                 "cmd:file.open" => Some("Choose File › Open project."),
                 "cmd:file.save" => Some("Choose File › Save."),
                 "cmd:file.export" => Some("Choose File › Export audio."),
-                "ui:assistant.clear" => Some("Use New chat at the top of the Assistant."),
+                "cmd:view.palette" => Some("Choose View › Command palette."),
+                "cmd:transport.loop" => Some("Use Loop on the transport bar."),
+                "cmd:transport.retryTake" => Some("Choose Transport › Retry take."),
                 anchor if anchor.starts_with("cmd:prefs.") => {
-                    Some("Open Settings and choose the page named in this step.")
+                    // Only reveal settings. A manual page must never execute a project command.
+                    let command = crate::palette::commands::CATALOG
+                        .iter()
+                        .find(|item| Some(item.3) == anchor.strip_prefix("cmd:"));
+                    if let Some(&(id, title, ..)) = command
+                        && let Ok(
+                            action @ (Action::OpenPaletteSettings(..)
+                            | Action::DeviceWindow
+                            | Action::OpenAssistant),
+                        ) = self.command_action(id, ctx, egui::ViewportId::ROOT)
+                    {
+                        self.dispatch(action, ctx);
+                        Some(title)
+                    } else {
+                        Some("Open Settings and choose the page named in this step.")
+                    }
                 }
-                anchor if anchor.starts_with("ui:device.") => Some(
-                    "Open the selected track’s Devices tab and locate the device named in this step.",
-                ),
+                anchor if let Some((stage, id)) = documentation::manual_device(anchor) => {
+                    if let Some(track) = self.workspace.as_ref().and_then(Workspace::selected_track)
+                    {
+                        self.show_devices_detail();
+                        let ws = self.workspace.as_ref().unwrap();
+                        if ws.editor.is_floating() {
+                            self.settings.current.detached_clip_show_devices = true;
+                        }
+                        if self
+                            .device_editor
+                            .reveal_manual_device(&ws.session, track, stage, id)
+                        {
+                            None
+                        } else {
+                            let tab = match stage {
+                                ndms_session::DeviceKind::Instrument => {
+                                    "ui:browser.tab.instruments"
+                                }
+                                ndms_session::DeviceKind::Audio => "ui:browser.tab.audio-effects",
+                                ndms_session::DeviceKind::Midi => "ui:browser.tab.midi-effects",
+                            };
+                            self.browser_visible = true;
+                            self.browser.reveal_manual_tab(tab);
+                            fallback = Some(tab);
+                            Some("Add the device named in this step to the selected track first.")
+                        }
+                    } else {
+                        fallback = Some(view_anchor(self.view));
+                        Some("First, select a track.")
+                    }
+                }
                 _ => {
                     Some("Follow the instructions above. This control cannot be highlighted here.")
                 }
             }
         };
-        self.assistant.set_manual_guidance(guidance);
+        self.assistant.set_manual_guidance(guidance, fallback);
+        self.bring_guide_target_forward(ctx);
         ctx.request_repaint();
+    }
+
+    fn bring_guide_target_forward(&mut self, ctx: &Context) {
+        let floating = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.editor.is_floating());
+        let window = match self.assistant.manual_highlight() {
+            Some("ui:mixer") if self.detached => MIXER_WINDOW_ID,
+            Some("ui:mixer" | "ui:arrangement" | "ui:session" | "ui:modular") => {
+                self.clip_maximized = false;
+                return;
+            }
+            Some(anchor) if anchor.starts_with("ui:browser") => {
+                self.clip_maximized = false;
+                return;
+            }
+            Some("ui:clip-editor" | "ui:pattern-editor" | "ui:audio-editor") if floating => {
+                CLIP_WINDOW_ID
+            }
+            Some(anchor)
+                if floating
+                    && (anchor.starts_with("ui:detail") || anchor.starts_with("ui:device.")) =>
+            {
+                CLIP_WINDOW_ID
+            }
+            _ => return,
+        };
+        ctx.send_viewport_cmd_to(
+            ViewportId::from_hash_of(window),
+            egui::ViewportCommand::Focus,
+        );
     }
 
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let recorder_allowed = self.script_recorder_interaction_available();
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
+        // Nota keeps this column outside the body, so a filled editor leaves it in place.
         let scripts = self.scripts_visible && workspace.is_some();
         let assistant = self.assistant_visible();
         let area = ctx.available_rect();
-        if self.clip_maximized
-            || self.modal.is_some()
+        if self.modal.is_some()
             || self.operation_modal_active()
             || self.exit_approved
             || area.height() <= SPLITTER_HEIGHT
@@ -385,6 +541,17 @@ impl Desktop {
                 } else {
                     false
                 };
+                if assistant {
+                    self.assistant.set_manual_language(&translation);
+                }
+                if assistant && let Some(anchor) = self.assistant.manual_anchor() {
+                    let key = anchor_key(ui.ctx(), &self.settings.current, anchor);
+                    self.assistant.set_manual_key(key);
+                    let step = footer(ui, &mut assistant_rect, |ui| {
+                        self.assistant.show_manual_step(ui)
+                    });
+                    actions.extend(step.map(Action::Assistant));
+                }
                 let close_assistant = assistant
                     && pane(
                         ui,
@@ -396,7 +563,6 @@ impl Desktop {
                             if let Some(ws) = workspace.filter(|_| !self.recording.busy()) {
                                 selected_tool = self.scripts.assistant_tools(ui, &ws.session);
                             }
-                            self.assistant.set_manual_language(&translation);
                             if let Some(action) = self.assistant.show(
                                 ui,
                                 workspace.map(|workspace| &workspace.session),
@@ -508,6 +674,28 @@ fn pane(
             .show(&mut pane, contents);
     }
     false
+}
+
+/// Takes a strip off the bottom of a pane, as tall as its contents but at most half of the pane.
+fn footer<R>(ui: &mut Ui, pane: &mut Rect, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = egui::Id::new("assistant-footer");
+    let known = ui.data(|data| data.get_temp::<f32>(id));
+    let height = known.unwrap_or(f32::INFINITY).min(pane.height() * 0.5);
+    let rect = pane.with_min_y(pane.bottom() - height);
+    pane.max.y = rect.top();
+    let mut strip = ui.new_child(
+        egui::UiBuilder::new()
+            .id(id)
+            .max_rect(rect.shrink2(egui::vec2(10.0, 0.0))),
+    );
+    let output = egui::ScrollArea::vertical()
+        .min_scrolled_height(0.0)
+        .show(&mut strip, contents);
+    if known != Some(output.content_size.y) {
+        ui.data_mut(|data| data.insert_temp(id, output.content_size.y));
+        ui.ctx().request_repaint();
+    }
+    output.inner
 }
 
 fn surrender_pane_focus(ctx: &Context, pane: &str) {

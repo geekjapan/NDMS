@@ -36,6 +36,7 @@ mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+mod loop_fade;
 mod metronome;
 mod modulation;
 pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
@@ -96,7 +97,7 @@ pub use ndms_mixer::{
         ScopeSample, ScopeTrace, ValueObserver, scope_trace,
     },
 };
-use ndms_mixer::{Mixer, MixerError};
+use ndms_mixer::{AuxInput, Mixer, MixerError};
 
 /// Decode a fader curve without preparing audio or opening project assets.
 pub fn prepare_mixer_automation(
@@ -271,6 +272,8 @@ pub struct HardwareMonitorRoute {
 pub struct Renderer {
     sample_rate: f64,
     position: u64,
+    /// Frames of the host callback not yet rendered, when it arrives in shorter spans.
+    callback_left: usize,
     preview_frame: Option<u64>,
     #[cfg(any(
         unix,
@@ -300,6 +303,7 @@ pub struct Renderer {
     custom_fault: bool,
     loop_window: Option<prepare::LoopWindow>,
     loop_armed: bool,
+    loop_fade: loop_fade::LoopFade,
     arrangement_running: bool,
     offline_pool: Option<Box<instrument::offline::OfflinePool>>,
     session_audio: Option<Vec<Vec<SessionClip>>>,
@@ -891,6 +895,8 @@ impl Renderer {
         if let Some(waves) = &mut self.insert_waves {
             waves.span(output.len(), self.sample_rate);
         }
+        let callback = std::mem::take(&mut self.callback_left).max(output.len());
+        self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
             midi.begin_live_block(self.position, preview_position, &self.tracks);
@@ -917,8 +923,13 @@ impl Renderer {
         if self.modulation.is_none()
             && !split_wires
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
-            && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
+            && (preview
+                || (self.metronome.is_none()
+                    && !self.loop_armed
+                    && !self.loop_fade.is_active()
+                    && !player))
         {
+            self.begin_segment(callback, callback);
             self.render_span(output, cue, (tap, meter), preview, monitor);
             if let Some(activity) = &self.routing_activity {
                 activity.block().finish(output);
@@ -931,18 +942,18 @@ impl Renderer {
         self.mixer.begin_callback(output.len());
         let mut cursor = 0;
         while cursor < output.len() {
-            let remaining = (output.len() - cursor).min(MIX_FRAMES);
-            let mut frames = if !preview
+            let mut segment = callback - cursor;
+            if !preview
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
             {
-                remaining.min(
+                segment = segment.min(
                     (window.end_frame(self.tempo.sample_phase()) - self.position)
                         .min(usize::MAX as u64) as usize,
-                )
-            } else {
-                remaining
-            };
+                );
+            }
+            let mut frames = segment.min(output.len() - cursor).min(MIX_FRAMES);
+            let mut control = segment;
             if let Some(modulation) = &mut self.modulation {
                 frames = modulation.begin(
                     self.position,
@@ -952,6 +963,7 @@ impl Renderer {
                     &mut self.effects,
                     &mut self.tracks,
                 );
+                control = control.min(modulation.interval_left().unwrap_or(usize::MAX));
             }
             if !preview
                 && !self.faulted()
@@ -966,6 +978,7 @@ impl Renderer {
                 }
             }
             let end = cursor + frames;
+            self.begin_segment(segment, control);
             self.render_span(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
@@ -1006,6 +1019,16 @@ impl Renderer {
         }
     }
 
+    fn begin_segment(&mut self, frames: usize, control: usize) {
+        self.effects.begin_segment(self.position, frames, control);
+        let end = self.effects.track_segment_end();
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(instrument) = track {
+                instrument.segment_end = end;
+            }
+        }
+    }
+
     /// Complete a loop seam without releasing live-held notes or effect tails.
     pub fn wrap_to_loop_start(&mut self) {
         let Some(window) = &self.loop_window else {
@@ -1042,8 +1065,14 @@ impl Renderer {
         if let Some(metronome) = &mut self.metronome {
             metronome.reset_pulse(start_beat, None);
         }
+        self.loop_fade.wrap();
         self.position = start;
         self.set_sample_phase(phase);
+    }
+
+    /// Playback that resumes after a hold starts at full level, even inside a seam's fade.
+    pub fn end_loop_fade(&mut self) {
+        self.loop_fade.cancel();
     }
 
     fn render_span(
@@ -1073,6 +1102,9 @@ impl Renderer {
                 midi_cc,
                 modulation,
                 metronome,
+                loop_window,
+                loop_armed,
+                loop_fade,
                 click_sounds,
                 stereo,
                 track_peaks,
@@ -1136,6 +1168,17 @@ impl Renderer {
                         click_sounds,
                     )
                 });
+            let until_wrap = loop_window
+                .as_ref()
+                .filter(|_| *loop_armed)
+                .map(|window| window.end_frame(tempo.sample_phase()).saturating_sub(start));
+            let fade = (!preview)
+                .then(|| loop_fade.gains(output.len(), until_wrap))
+                .flatten();
+            let aux = (click.is_some() || fade.is_some()).then(|| AuxInput {
+                main_gain: fade,
+                ..click.unwrap_or_default()
+            });
             if let Some(midi) = midi.as_mut() {
                 *faulted |= !midi.prepare_routed_events(
                     tracks,
@@ -1150,7 +1193,7 @@ impl Renderer {
             mixer.process_insert_waves(
                 start,
                 output,
-                (cue.as_deref_mut(), click),
+                (cue.as_deref_mut(), aux),
                 (
                     tracks.as_mut_slice(),
                     |tracks, index, start, frames, instrument_key, rack_keys| {
@@ -1543,8 +1586,9 @@ impl Renderer {
         self.mixer.begin_master_pan_callback(frames);
     }
 
-    /// Keep one pan-law ramp and one worker budget across device conversion spans.
+    /// Keep pan-law and insert gain ramps and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
+        self.callback_left = frames;
         self.begin_master_pan_callback(frames);
         if let Some(waves) = &mut self.insert_waves {
             waves.begin(frames, self.sample_rate);
@@ -1714,6 +1758,7 @@ impl Renderer {
             .loop_window
             .as_ref()
             .is_some_and(|window| frame < window.end_frame(phase));
+        self.loop_fade.cancel();
         self.faulted = false;
         self.custom_fault = false;
         self.arrangement_running |= !session_seek;
@@ -1962,6 +2007,7 @@ impl Renderer {
         }
         self.arrangement_running = previous.arrangement_running;
         self.loop_armed = previous.loop_armed;
+        self.loop_fade.continue_from(&previous.loop_fade);
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
         self.continue_live_preview(previous);
         true
@@ -2040,6 +2086,7 @@ impl Renderer {
         }
         self.arrangement_running = previous.arrangement_running;
         self.loop_armed = previous.loop_armed;
+        self.loop_fade.continue_from(&previous.loop_fade);
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
         if parameter_edit || previous.has_live_preview() {
             self.continue_live_preview(previous);
@@ -2509,6 +2556,7 @@ impl Renderer {
             return self.check_fault();
         }
         let underruns = self.streaming_stats().rt_underruns;
+        self.callback_left = self.callback_left.max(output.len());
         while !output.is_empty() {
             let mut frames = output.len().min(MIX_FRAMES);
             if self.loop_armed

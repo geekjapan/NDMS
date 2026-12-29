@@ -528,6 +528,47 @@ fn control_drag_previews_the_grid_and_midi_against_audio_and_commits_once() {
     assert!((ui.session().playback_tempo().unwrap().seconds_at(2.0) - 1.25).abs() < 1e-6);
 }
 
+/// TempoAxis is true while a boundary is held (ArrangementView.TimeAxis.cs 16 and 64-65),
+/// so an unmarked 7/8 song shows its written bars only during the drag.
+#[test]
+fn a_mapping_drag_shows_the_written_bars_of_an_unmarked_song() {
+    let (_temp, doc) = mapping_document(false);
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(7);
+    manifest["transport"]["timeSigDenominator"] = json!(8);
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let boundary = position(&ui, canvas, 3.5, 110.0);
+    let bar_line = |output: &FullOutput| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::LineSegment { points, stroke }
+                if stroke.color == role_color("GridBar", Color32::PLACEHOLDER) && (points[0].x - boundary.x).abs() < 0.2
+                    && points[1].y - points[0].y > ROW)
+        })
+    };
+    let still = ui.frame(vec![Event::PointerMoved(boundary)], Modifiers::CTRL);
+    assert!(!bar_line(&still));
+    let press = pointer(boundary, PointerButton::Primary, true, Modifiers::CTRL);
+    ui.frame(vec![press], Modifiers::CTRL);
+    let held = ui.frame(
+        vec![Event::PointerMoved(boundary + vec2(12.0, 0.0))],
+        Modifiers::CTRL | Modifiers::ALT,
+    );
+    let moved = boundary.x + 12.0;
+    assert!(held.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::LineSegment { points, stroke }
+            if stroke.color == role_color("GridBar", Color32::PLACEHOLDER) && (points[0].x - moved).abs() < 0.2
+                && points[1].y - points[0].y > ROW)
+    }));
+    let escaped = ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(!bar_line(&escaped));
+}
+
 #[test]
 fn control_drag_escape_preserves_the_manifest_and_keyboard_mapping_uses_focused_lane() {
     let (_temp, doc) = mapping_document(false);
@@ -730,13 +771,15 @@ fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
         let timeline = MidiTimeline::prepare(doc, &tempo, 48000).unwrap();
         let mut starts = vec![];
         let mut wheel = vec![];
-        timeline.arrangement_events(0, 48000 * 130, |event| match event.kind {
-            MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
-            MidiEventKind::ControlChange {
-                controller: 1,
-                value,
-            } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
-            _ => {}
+        timeline.arrangement_events(0, 48000 * 130, |event| {
+            match event.kind.with_wire_controller() {
+                MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value,
+                } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
+                _ => {}
+            }
         });
         // Two beats at 120 BPM, then two at 150 BPM, put beat four at 1.8 s.
         assert_eq!(starts.len(), 300);

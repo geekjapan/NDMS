@@ -13,8 +13,7 @@ use serde_json::Value;
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, Sustain, VOICES,
     exp_map, exp2_fast, expression_coeff, glide, note_frequency, phase_wrap, pitch_ratio,
-    poly_blep, rate, sin_phase_fast, steps, subtractive_env, velocity, voice_slot, wheel,
-    xorshift32,
+    poly_blep, rate, sin_phase_fast, steps, subtractive_env, velocity, voice_slot, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
 use crate::{InstrumentError, Registration, SynthScope, VoiceEngine, decode_params};
@@ -847,7 +846,7 @@ impl VoiceEngine for Volt {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -866,28 +865,39 @@ impl VoiceEngine for Volt {
                 pitch,
                 velocity: vel,
             } => self.note_on(key(note_id, pitch), vel),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(channel, value);
                 while let Some(key) = self.sustain.release_next() {
                     self.note_off(key);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::PitchBend { value } => {
-                self.pitch_wheel = wheel(value);
+                ..
+            } => self.global[2] = value - 0.5,
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.pitch_wheel = value;
                 self.global[0] = self.pitch_wheel * self.bend_range;
             }
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
                     if voice.note.channel == channel
@@ -915,7 +925,7 @@ impl VoiceEngine for Volt {
                 }
             }
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.clear_notes(),

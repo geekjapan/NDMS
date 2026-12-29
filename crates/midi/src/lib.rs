@@ -74,6 +74,14 @@ impl ArticulationAction {
     }
 }
 
+pub fn valid_controller_value(controller: u8, value: f32) -> bool {
+    match controller {
+        128 => (-1.0..=1.0).contains(&value),
+        0..=127 | 129 => (0.0..=1.0).contains(&value),
+        _ => false,
+    }
+}
+
 /// Converts a MIDI wire velocity into the normalized instrument-event value.
 pub const fn normalized_velocity(velocity: u8) -> f32 {
     velocity as f32 / 127.0
@@ -95,6 +103,13 @@ pub enum MidiEventKind {
         note_id: u64,
         pitch: u8,
         velocity: u8,
+    },
+    /// Continuous CC (0..=127), bipolar pitch wheel (128) or channel pressure (129).
+    /// Keep the clip's order through MIDI effects that merge notes back into the stream.
+    Controller {
+        controller: u8,
+        value: f32,
+        after_notes: bool,
     },
     ControlChange {
         controller: u8,
@@ -188,24 +203,83 @@ struct Scheduled {
     sample: f64,
     event: MidiEvent,
     order: usize,
-    clip_control: bool,
     articulation: articulation::Event,
 }
 
 impl MidiEventKind {
+    pub fn controller(controller: u8, value: f32) -> Self {
+        Self::Controller {
+            controller,
+            value,
+            after_notes: false,
+        }
+    }
+
+    /// Decode integer input once at a continuous consumer. Other events pass through.
+    pub fn with_normalized_controller(self) -> Self {
+        match self {
+            Self::ControlChange { controller, value } => {
+                Self::controller(controller, normalized_velocity(value.min(127)))
+            }
+            Self::ChannelPressure { value } => {
+                Self::controller(129, normalized_velocity(value.min(127)))
+            }
+            Self::PitchBend { value } => {
+                Self::controller(128, (f32::from(value.min(16383)) - 8192.0) / 8192.0)
+            }
+            other => other,
+        }
+    }
+
+    /// Encode only continuous controllers. Forward existing wire messages byte for byte.
+    pub fn with_wire_controller(self) -> Self {
+        match self {
+            Self::Controller {
+                controller: 128,
+                value,
+                ..
+            } => Self::PitchBend {
+                value: ((value.clamp(-1.0, 1.0) + 1.0) * 8191.5).round() as u16,
+            },
+            Self::Controller {
+                controller: 129,
+                value,
+                ..
+            } => Self::ChannelPressure {
+                value: velocity_byte(value),
+            },
+            Self::Controller {
+                controller, value, ..
+            } => Self::ControlChange {
+                controller,
+                value: velocity_byte(value),
+            },
+            other => other,
+        }
+    }
+
     /// Order simultaneous MIDI edges without changing the ordering within a source.
     pub fn order_priority(self) -> u8 {
         match self {
             MidiEventKind::AllNotesOff => 0,
             MidiEventKind::NoteOff { .. }
             | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
-            MidiEventKind::ControlChange {
+            Self::Controller {
+                after_notes: true, ..
+            } => 7,
+            Self::Controller {
+                controller: 64..=69,
+                value: 0.0,
+                ..
+            }
+            | MidiEventKind::ControlChange {
                 controller: 64..=69,
                 value: 0,
             } => 2,
             MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
             MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
-            MidiEventKind::ControlChange { .. }
+            Self::Controller { .. }
+            | MidiEventKind::ControlChange { .. }
             | MidiEventKind::AddressedPedal { .. }
             | MidiEventKind::ProgramChange { .. }
             | MidiEventKind::PitchBend { .. }
@@ -222,8 +296,6 @@ impl Scheduled {
     fn key(self) -> (u64, u8, usize) {
         let priority = match (self.articulation, self.event.kind) {
             (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
-            // Nota dispatches the note queue before the clip expression queue at a tie.
-            _ if self.clip_control => 7,
             (_, event) => event.order_priority(),
         };
         (self.frame, priority, self.order)

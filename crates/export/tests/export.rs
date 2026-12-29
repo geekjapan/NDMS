@@ -85,7 +85,10 @@ fn float_export_matches_playback_and_frame_range() {
         .render(FRAMES, 53)
         .unwrap();
     let mut manifest = doc.manifest().clone();
+    // A seam inside the range would jump back and fade Main (RenderBlockLoop.cpp 541-556).
     manifest["transport"]["loopOn"] = json!(true);
+    manifest["transport"]["loopStart"] = json!(0.0);
+    manifest["transport"]["loopEnd"] = json!(0.01);
     manifest["transport"]["metronomeOn"] = json!(true);
     let doc = doc.with_manifest(manifest).unwrap();
     let out = root.path().join("section.wav");
@@ -218,6 +221,113 @@ fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
         None
     );
     assert_ne!(full, plain.frames);
+}
+
+#[test]
+fn exports_and_freezes_default_to_the_native_call_length() {
+    use ndms_export::{bounce_range, freeze_track};
+
+    const TOTAL: usize = 20_000;
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 2, TOTAL);
+    let mut manifest = doc.manifest().clone();
+    let point = |frame: usize, value| json!({"beat":frame as f64 / 24_000.0, "value":value});
+    // Each output step falls 25 frames before a multiple of 256.
+    for (track, edits) in [(0, [743, 9191]), (1, [1255, 16_359])] {
+        manifest["tracks"][track]["devices"] = json!([{"builtinKind":6}]);
+        manifest["tracks"][track]["automation"] = json!([
+            {"target":2, "deviceIndex":0, "paramIndex":6, "points":[
+                point(0, 2), point(edits[0], 2), point(edits[0], 8),
+                point(edits[1], 8), point(edits[1], 3)
+            ]}
+        ]);
+    }
+    let doc = doc.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = |range: Option<std::ops::Range<u64>>, block_size: Option<usize>| {
+        let options = ExportOptions {
+            range,
+            ..Default::default()
+        };
+        ExportOptions {
+            block_size: block_size.unwrap_or(options.block_size),
+            ..options
+        }
+    };
+    let output = root.path().join("mix.wav");
+    let export = |options: ExportOptions| {
+        let _ = fs::remove_file(&output);
+        export_mix(&doc, &output, &options, &cancel).unwrap();
+        Audio::read(&output).unwrap().frames
+    };
+    let render = |block| {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let frames = renderer.duration_frames() as usize;
+        renderer.render(frames, block).unwrap().frames
+    };
+
+    let native = export(options(None, None));
+    assert_eq!(native, render(8192));
+    // An explicit block size keeps its own result.
+    for block in [128, 256] {
+        let short = export(options(None, Some(block)));
+        assert_eq!(short, render(block));
+        let first = short.iter().zip(&native).position(|(a, b)| a != b);
+        assert_eq!(first, Some(743), "block {block}");
+    }
+
+    // A range starts its own calls after the rendered lead, and its last call is short.
+    for (range, block) in [(700..701, 700), (700..900, 700), (8000..20_000, 8000)] {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.render(range.start, block).unwrap();
+        let expected = renderer.render(range.len(), 8192).unwrap().frames;
+        let range = range.start as u64..range.end as u64;
+        assert_eq!(
+            export(options(Some(range.clone()), None)),
+            expected,
+            "{range:?}"
+        );
+    }
+
+    // Stems, a freeze and a bounce make the same calls.
+    let stems = root.path().join("stems");
+    export_stems(&doc, &stems, &options(None, None), &cancel).unwrap();
+    let mut files: Vec<_> = fs::read_dir(&stems)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    let taps = [0, 1].map(|track| {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.prepare_track_capture(track).unwrap();
+        let mut tap = vec![[0.0; 2]; TOTAL];
+        for tap in tap.chunks_mut(8192) {
+            let mut main = vec![[0.0; 2]; tap.len()];
+            renderer
+                .process_offline_freeze_tap(&mut main, track, tap)
+                .unwrap();
+        }
+        tap
+    });
+    for (track, (file, tap)) in files.iter().zip(&taps).enumerate() {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][1 - track]["mute"] = json!(true);
+        let isolated = doc.with_manifest(manifest).unwrap();
+        let mut renderer = Renderer::prepare(&isolated, RATE).unwrap();
+        let expected = renderer.render(native.len(), 8192).unwrap().frames;
+        assert_eq!(Audio::read(file).unwrap().frames, expected, "stem {track}");
+
+        let frozen = freeze_track(&doc, track, TOTAL as u64, RATE, &cancel).unwrap();
+        // The freeze goes on for its tail, so only its whole calls match the shorter capture.
+        assert_eq!(
+            frozen.audio().frames[..16_384],
+            tap[..16_384],
+            "freeze {track}"
+        );
+        let bounced = bounce_range(&doc, track, 0..TOTAL as u64, RATE, &cancel).unwrap();
+        assert_eq!(bounced.frames, tap[..], "bounce {track}");
+    }
 }
 
 #[test]
@@ -996,6 +1106,28 @@ fn long_streaming_exports_match_unencoded_render() {
     }
 }
 
+/// ExportWindow.cs 217 adds the numerator in quarter beats when there are no markers.
+#[test]
+fn the_tail_of_an_unmarked_song_is_the_numerator_in_quarter_beats() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 1, FRAMES);
+    for (numerator, denominator, frames) in [(3, 4, 72_000), (6, 8, 144_000), (7, 8, 168_000)] {
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(120);
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(denominator);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let options = ExportOptions {
+            range: Some(0..480),
+            one_bar_tail: true,
+            ..Default::default()
+        };
+        let out = root.path().join(format!("{numerator}-{denominator}.wav"));
+        let report = export_mix(&doc, &out, &options, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.frames, 480 + frames, "{numerator}/{denominator}");
+    }
+}
+
 #[test]
 fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
     let root = TempDir::new().unwrap();
@@ -1196,7 +1328,10 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
     let doc = impulses(root.path(), 1, FRAMES);
     let existing = root.path().join("already.wav");
     fs::write(&existing, b"unchanged").unwrap();
-    let options = ExportOptions::default();
+    let options = ExportOptions {
+        block_size: 256,
+        ..Default::default()
+    };
     let cancel = AtomicBool::new(false);
     assert!(matches!(
         export_mix(&doc, &existing, &options, &cancel),
@@ -2026,7 +2161,10 @@ fn injected_renderer_fault_discards_mix_and_every_stem() {
     let doc = impulses(root.path(), 2, FRAMES);
     let cancel = AtomicBool::new(false);
     let count = fs::read_dir(root.path()).unwrap().count();
-    let options = ExportOptions::default();
+    let options = ExportOptions {
+        block_size: 256,
+        ..Default::default()
+    };
     let path = root.path().join("mix.wav");
     for normalize in [false, true] {
         let result = export_mix_with_renderer(

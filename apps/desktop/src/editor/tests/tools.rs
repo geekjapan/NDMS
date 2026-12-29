@@ -8,6 +8,7 @@ mod multi_clip;
 mod multi_roll;
 mod pitch_expression;
 mod playhead;
+mod stretch;
 
 struct Roll {
     session: ProjectSession,
@@ -293,8 +294,11 @@ impl Roll {
             .nodes
             .iter()
             .find(|(_, node)| {
-                node.label()
-                    .is_some_and(|label| label.starts_with("Piano roll"))
+                // The clip tab has the same name. Node order follows ids, so skip it.
+                node.role() != eframe::egui::accesskit::Role::Button
+                    && node
+                        .label()
+                        .is_some_and(|label| label.starts_with("Piano roll"))
             })
             .unwrap()
             .0;

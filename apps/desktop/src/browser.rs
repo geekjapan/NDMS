@@ -245,6 +245,7 @@ enum Request {
     StopAudition,
     DeviceAudition(u64, audition::Plan, f64),
     SavedDevice(devices::SavedAction),
+    ImportPreset,
     Folder(folders::Action),
     RevealFile(PathBuf),
     DropFiles(Vec<PathBuf>, Destination),
@@ -386,6 +387,7 @@ pub(crate) struct BrowserState {
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
     library_locations: OnceCell<user_dirs::Locations>,
+    default_folders_due: bool,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
     system_trash: system_trash::SystemTrash,
@@ -493,6 +495,7 @@ impl BrowserState {
                     if !self.preferences.roots.is_empty() {
                         self.requests.push(Request::Refresh);
                     }
+                    self.default_folders_due = true;
                 }
                 Err(error) => self.settings_error = Some(error),
             }
@@ -548,7 +551,7 @@ impl BrowserState {
             .presets
             .iter()
             .chain(&self.preferences.preset_trash)
-            .filter_map(presets::Preset::mcp_publication)
+            .filter_map(presets::Preset::mcp_complete)
             .take(ndms_mcp::USER_PRESET_LIMIT)
             .count();
         if used == ndms_mcp::USER_PRESET_LIMIT {
@@ -566,6 +569,10 @@ impl BrowserState {
     pub(crate) fn request_device_import(&mut self) {
         self.requests
             .push(Request::SavedDevice(devices::SavedAction::Import));
+    }
+
+    pub(crate) fn request_preset_import(&mut self) {
+        self.requests.push(Request::ImportPreset);
     }
 
     pub(crate) fn request_import(&mut self) {
@@ -988,6 +995,7 @@ impl BrowserState {
                     | Request::ChooseProjectsFolder
                     | Request::UseDefaultProjectsFolder
                     | Request::SavedDevice(_)
+                    | Request::ImportPreset
                     | Request::Prepare { .. }
                     | Request::DropFiles(..)
             )
@@ -1514,6 +1522,7 @@ impl BrowserState {
                 self.dirty |= view_changed | drop_changed;
             },
         );
+        crate::connections::assistant_manual::outline(ui, &search, "ui:browser.search");
         let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
             Mode::Browse
@@ -3011,6 +3020,23 @@ impl BrowserState {
         Ok(changed)
     }
 
+    fn import_preset(&mut self, file: &Path) -> Result<(), String> {
+        let settings = self
+            .settings_path()
+            .filter(|_| self.mcp_preset_store_available())
+            .ok_or("Saved preset storage is unavailable.")?;
+        let preset = presets::Preset::import(file)?;
+        let notice = format!("Imported preset “{}”.", preset.name());
+        self.preferences.presets.push(preset);
+        if let Err(error) = self.preferences.save(&settings) {
+            self.preferences.presets.pop();
+            return Err(error);
+        }
+        self.dirty = false;
+        self.notice = Some(Ok(notice));
+        Ok(())
+    }
+
     fn pump_preset_storage(&mut self, action: presets::StorageAction) -> Result<(), String> {
         let path = self
             .settings_path()
@@ -3068,6 +3094,9 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
+        if std::mem::take(&mut self.default_folders_due) {
+            self.adopt_default_folders(ctx);
+        }
         if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
             self.notice = Some(result);
             if refresh_projects {
@@ -3157,26 +3186,8 @@ impl BrowserState {
                         .pick_folder()
                         .map_or(Ok(()), |folder| self.set_projects_folder(&folder))
                 }
-                Request::UseDefaultSamplesFolder => {
-                    if self.preferences.roots.is_empty()
-                        && let Some(folder) = self.library_locations().samples.clone()
-                    {
-                        user_dirs::create_default_folder(&folder)
-                            .and_then(|()| self.approve_folder(ctx, &folder))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Request::UseDefaultProjectsFolder => {
-                    if self.preferences.projects_folder.is_none()
-                        && let Some(folder) = self.library_locations().projects.clone()
-                    {
-                        user_dirs::create_default_folder(&folder)
-                            .and_then(|()| self.set_projects_folder(&folder))
-                    } else {
-                        Ok(())
-                    }
-                }
+                Request::UseDefaultSamplesFolder => self.use_default_samples_folder(ctx),
+                Request::UseDefaultProjectsFolder => self.use_default_projects_folder(),
                 Request::StopAudition => {
                     self.stop_audition();
                     self.notice = None;
@@ -3195,6 +3206,11 @@ impl BrowserState {
                         })
                 }
                 Request::DeviceAudition(..) => Ok(()),
+                Request::ImportPreset => crate::chooser::FileDialog::new()
+                    .set_title("Import preset")
+                    .add_filter("Preset", &["notapreset"])
+                    .pick_file()
+                    .map_or(Ok(()), |file| self.import_preset(&file)),
                 Request::SavedDevice(action) => {
                     let message = match action {
                         devices::SavedAction::Import => crate::chooser::FileDialog::new()

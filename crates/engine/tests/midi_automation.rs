@@ -981,3 +981,34 @@ fn controller_lane_previews_bend_held_notes_in_the_arrangement_and_in_session() 
         }
     }
 }
+
+#[test]
+fn synth_hears_pitch_and_pressure_changes_smaller_than_a_midi_step() {
+    let doc = ProjectDocument::new();
+    for (ctl, low, high) in [(128, 0.5, 0.50002), (129, 0.749, 0.751)] {
+        for automation in [false, true] {
+            let project = |value: f32| {
+                let mut track = json!({"type":1,"instrument":{"kind":0},
+                    "midiClips":[{"lengthBeats":1,"notes":[
+                        {"pitch":60,"start":0.01,"length":0.25,"velocity":1.0}
+                    ]}]
+                });
+                if automation {
+                    track["automation"] = json!([{"target":7,"paramIndex":ctl,
+                        "points":[{"beat":0.005,"value":value}]}]);
+                } else {
+                    track["midiClips"][0]["controllers"] =
+                        json!([{"ctl":ctl,"beats":[0.005],"values":[value]}]);
+                }
+                doc.with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},
+                    "tracks":[track]}))
+                    .unwrap()
+            };
+            let a = render(&project(low), 128);
+            let b = render(&project(high), 128);
+            assert!(a.iter().flatten().any(|s| s.abs() > 0.01));
+            assert!(a != b, "ctl {ctl}, automation {automation}");
+            match_pcm(&render(&project(high), 23), &b);
+        }
+    }
+}

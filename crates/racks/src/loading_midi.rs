@@ -8,9 +8,9 @@ pub const MAX_LOADING_REPLAY_EVENTS: usize =
 
 #[derive(Default)]
 struct LoadingChannel {
-    sustain: [Option<(u8, bool)>; 2],
-    pitch_bend: Option<u16>,
-    pressure: Option<u8>,
+    sustain: [Option<MidiEventKind>; 2],
+    pitch_bend: Option<MidiEventKind>,
+    pressure: Option<MidiEventKind>,
 }
 
 impl LoadingChannel {
@@ -22,29 +22,8 @@ impl LoadingChannel {
         self.sustain
             .into_iter()
             .flatten()
-            .map(|(value, addressed)| {
-                if addressed {
-                    MidiEventKind::AddressedPedal {
-                        controller: 64,
-                        value,
-                    }
-                } else {
-                    MidiEventKind::ControlChange {
-                        controller: 64,
-                        value,
-                    }
-                }
-            })
-            .chain(
-                [
-                    self.pitch_bend
-                        .map(|value| MidiEventKind::PitchBend { value }),
-                    self.pressure
-                        .map(|value| MidiEventKind::ChannelPressure { value }),
-                ]
-                .into_iter()
-                .flatten(),
-            )
+            .chain(self.pitch_bend)
+            .chain(self.pressure)
     }
 }
 
@@ -160,26 +139,33 @@ impl LoadingMidi {
                         }
                     }
                 }
-                MidiEventKind::ControlChange {
-                    controller: 64,
-                    value,
-                }
-                | MidiEventKind::AddressedPedal {
-                    controller: 64,
-                    value,
-                } => {
+                MidiEventKind::ControlChange { controller: 64, .. }
+                | MidiEventKind::Controller { controller: 64, .. }
+                | MidiEventKind::AddressedPedal { controller: 64, .. } => {
                     let addressed = matches!(event.kind, MidiEventKind::AddressedPedal { .. });
+                    let down = matches!(
+                        event.kind,
+                        MidiEventKind::Controller { value: 0.5.., .. }
+                            | MidiEventKind::ControlChange { value: 64.., .. }
+                            | MidiEventKind::AddressedPedal { value: 64.., .. }
+                    );
                     // The default route and explicit channel 1 own separate holds.
                     channel.sustain[usize::from(addressed && event.channel == 0)] =
-                        (value >= 64).then_some((value, addressed));
+                        down.then_some(event.kind);
                     if !channel.sustaining() {
                         self.notes.retain(|note| {
                             note.on.channel != event.channel || note.release.is_none()
                         });
                     }
                 }
-                MidiEventKind::PitchBend { value } => channel.pitch_bend = Some(value),
-                MidiEventKind::ChannelPressure { value } => channel.pressure = Some(value),
+                MidiEventKind::PitchBend { .. }
+                | MidiEventKind::Controller {
+                    controller: 128, ..
+                } => channel.pitch_bend = Some(event.kind),
+                MidiEventKind::ChannelPressure { .. }
+                | MidiEventKind::Controller {
+                    controller: 129, ..
+                } => channel.pressure = Some(event.kind),
                 MidiEventKind::AllNotesOff => {
                     if channel.sustaining() {
                         for note in self
