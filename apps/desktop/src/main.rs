@@ -5199,6 +5199,9 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
+        if !self.show_welcome && !popup_open && text_active.is_none() {
+            self.device_editor.capture_patch_shortcuts(ctx);
+        }
         if self.scripts_visible && !self.show_welcome && !popup_open {
             if text_active.is_none() {
                 self.scripts.patch_graph_history_shortcuts(ctx);

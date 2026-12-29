@@ -503,7 +503,7 @@ fn design(
     (change, board)
 }
 
-fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+pub(super) fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
     ctx.input(|input| {
         input.events.iter().rev().find_map(|event| match event {
             egui::Event::PointerButton {
@@ -517,7 +517,7 @@ fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
     })
 }
 
-fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2> {
+pub(super) fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2> {
     let key = response.id.with("press-origin");
     if response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = response.ctx.input(|input| input.pointer.press_origin())

@@ -157,14 +157,16 @@ impl Inspector {
             .device_id(track, stage, slot)
             .ok_or("Unknown audio effect.")?;
         validate(source, Kind::Audio)?;
+        let target = Device { track, id, stage };
+        let applied = Review::read(session, target).ok();
         self.proposal = Some(Proposal {
             origin,
-            target: Device { track, id, stage },
+            target,
             draft: Draft {
                 stamp,
                 source: source.to_owned(),
                 samples: None,
-                patch_editor: patch::Editor::default(),
+                patch_editor: patch::Editor::new(applied.as_ref().map(|r| r.source.as_str())),
                 validation: None,
                 submitted: false,
             },
@@ -226,7 +228,9 @@ impl Inspector {
                             stamp,
                             source: file.source,
                             samples: file.samples.map(Arc::from),
-                            patch_editor: patch::Editor::default(),
+                            patch_editor: patch::Editor::new(
+                                selection.review.as_ref().map(|r| r.source.as_str()),
+                            ),
                             validation: None,
                             submitted: false,
                         });
@@ -489,7 +493,7 @@ impl Inspector {
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
                     samples: None,
-                    patch_editor: patch::Editor::default(),
+                    patch_editor: patch::Editor::new(review.map(|r| r.source.as_str())),
                     validation: None,
                     submitted: false,
                 });
@@ -865,27 +869,7 @@ fn edit_source(
             .color(WARNING),
         );
     }
-    let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
-    let changed = if patch_source {
-        // Keep the JSON disclosure and draft actions reachable below the graph.
-        let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
-        let mut changed = egui::ScrollArea::vertical()
-            .id_salt("custom-patch-board")
-            .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-            .show(ui, |ui| draft.patch_editor.edit(ui, &mut draft.source))
-            .inner;
-        egui::CollapsingHeader::new("Patch JSON")
-            .default_open(true)
-            .show(ui, |ui| {
-                if source_text(ui, &mut draft.source) {
-                    draft.patch_editor = patch::Editor::default();
-                    changed = true;
-                }
-            });
-        changed
-    } else {
-        source_text(ui, &mut draft.source)
-    };
+    let changed = draft.patch_editor.show(ui, &mut draft.source, kind);
     if changed {
         draft.validation = None;
         draft.submitted = false;
@@ -942,18 +926,19 @@ fn edit_source(
     review && !close
 }
 
-fn source_text(ui: &mut Ui, source: &mut String) -> bool {
+fn source_text(ui: &mut Ui, editor: &mut patch::Editor, source: &mut String) -> bool {
+    let mut text = source.clone();
     egui::ScrollArea::vertical()
         .id_salt("custom-draft-text")
         .max_height(220.0)
         .show(ui, |ui| {
-            crate::theme::text_edit(
+            let response = crate::theme::text_edit(
                 ui,
-                egui::TextEdit::multiline(source)
+                egui::TextEdit::multiline(&mut text)
                     .code_editor()
                     .desired_width(f32::INFINITY),
-            )
-            .changed()
+            );
+            response.changed() && editor.commit(source, text, Some(response.id))
         })
         .inner
 }
@@ -991,6 +976,20 @@ fn starter(kind: Kind) -> &'static str {
   kind: 'instrument',
   voice: { process() { return [0, 0]; } },
 });"
+        }
+    }
+}
+
+impl super::DeviceEditor {
+    pub(crate) fn capture_patch_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(current) = self.custom.current.as_mut() else {
+            return;
+        };
+        if current.replacement.is_none()
+            && let Some(draft) = current.draft.as_mut()
+            && !draft.submitted
+        {
+            draft.patch_editor.capture(ctx);
         }
     }
 }
