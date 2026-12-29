@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's Chamber.cpp at ea4778c2d0b1048340542d955fdaec28642636e7.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::{
+    ptr,
+    sync::{
+        Arc, RwLock,
+        atomic::{
+            AtomicBool, AtomicPtr, AtomicU64,
+            Ordering::{AcqRel, Acquire, Release},
+        },
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{ChamberWaves, EffectError, Frame, build, ir, kernel::Kernel};
+
+const CROSSFADE: usize = 1536;
+const RAMP: usize = 1024;
+
+// The sample rate and user IR are immutable for the lifetime of this worker.
+// The other nine fields fit in one atomic snapshot (4 x 12 + 5 + 2 + 3 bits).
+pub(super) fn signature(p: &[f32; 46]) -> u64 {
+    let quantize = |index: usize, scale: f32| (p[index] * scale).round() as u64;
+    let mut key = quantize(6, 16.0) | quantize(42, 2.0) << 5;
+    for index in [13, 14, 44] {
+        key = key << 1 | u64::from(p[index] >= 0.5);
+    }
+    for index in 7..=10 {
+        key = key << 12 | quantize(index, 4000.0);
+    }
+    key
+}
+
+fn parameters(mut key: u64) -> [f32; 46] {
+    let mut p = [0.0; 46];
+    for index in (7..=10).rev() {
+        p[index] = (key & 4095) as f32 / 4000.0;
+        key >>= 12;
+    }
+    for index in [44, 14, 13] {
+        p[index] = (key & 1) as f32;
+        key >>= 1;
+    }
+    p[6] = (key & 31) as f32 / 16.0;
+    p[42] = (key >> 5) as f32 / 2.0;
+    p
+}
+
+pub(super) struct Prepared {
+    pub kernel: Kernel,
+    pub waves: Arc<ChamberWaves>,
+    pub key: u64,
+}
+
+#[derive(Default)]
+struct Slot(AtomicPtr<Prepared>);
+
+impl Slot {
+    fn empty(&self) -> bool {
+        self.0.load(Acquire).is_null()
+    }
+
+    // Each slot has exactly one writer. Only the reader removes a published box.
+    fn publish(&self, value: Box<Prepared>) {
+        debug_assert!(self.empty());
+        self.0.store(Box::into_raw(value), Release);
+    }
+
+    fn take(&self) -> Option<Box<Prepared>> {
+        let raw = self.0.swap(ptr::null_mut(), AcqRel);
+        // SAFETY: only publish stores non-null pointers, and the exchange
+        // transfers sole ownership to this call before the box is dereferenced.
+        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+struct Shared {
+    requested: AtomicU64,
+    installed: AtomicU64,
+    failed: AtomicU64,
+    ready: Slot,
+    retired: [Slot; 4],
+    stop: AtomicBool,
+    // Only the builder and GUI acquire this lock. The render thread publishes
+    // the selection by storing the installed key.
+    waves: RwLock<[(u64, Arc<ChamberWaves>); 2]>,
+}
+
+impl Shared {
+    fn run(&self, rate: f64, user: Option<Arc<ir::Source>>) {
+        let mut earliest = Instant::now();
+        while !self.stop.load(Acquire) {
+            thread::park_timeout(Duration::from_millis(10));
+            for slot in &self.retired {
+                drop(slot.take());
+            }
+            let key = self.requested.load(Acquire);
+            if self.stop.load(Acquire)
+                || key == self.installed.load(Acquire)
+                || key == self.failed.load(Acquire)
+                || !self.ready.empty()
+                || Instant::now() < earliest
+            {
+                continue;
+            }
+            let result = build(&parameters(key), rate, user.clone());
+            earliest = Instant::now() + Duration::from_millis(25);
+            if self.requested.load(Acquire) != key {
+                continue;
+            }
+            let Ok(next) = result else {
+                self.failed.store(key, Release);
+                continue;
+            };
+            let mut waves = self.waves.write().unwrap();
+            if waves[1].0 == self.installed.load(Acquire) {
+                waves.swap(0, 1);
+            }
+            waves[1] = (key, next.waves.clone());
+            self.ready.publish(next);
+        }
+        drop(self.ready.take());
+        for slot in &self.retired {
+            drop(slot.take());
+        }
+    }
+
+    fn retire(&self, old: Box<Prepared>) {
+        // Before accepting a build all slots must be free. At most the new
+        // build and three old kernels can be retired before the next acceptance.
+        self.retired
+            .iter()
+            .find(|slot| slot.empty())
+            .unwrap()
+            .publish(old);
+    }
+}
+
+pub(super) struct Convolution {
+    pub current: Box<Prepared>,
+    shared: Arc<Shared>,
+    worker: Option<thread::JoinHandle<()>>,
+    morph: Option<Box<Prepared>>,
+    fade: Option<Box<Prepared>>,
+    ramp: Option<Box<Prepared>>,
+    morph_pos: isize,
+    ramp_pos: usize,
+}
+
+impl Drop for Convolution {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Convolution {
+    pub fn new(
+        p: &[f32; 46],
+        rate: f64,
+        user: Option<Arc<ir::Source>>,
+    ) -> Result<Self, EffectError> {
+        let current = build(p, rate, user.clone())?;
+        let key = current.key;
+        let shared = Arc::new(Shared {
+            requested: AtomicU64::new(key),
+            installed: AtomicU64::new(key),
+            failed: AtomicU64::new(u64::MAX),
+            ready: Slot::default(),
+            retired: Default::default(),
+            stop: AtomicBool::new(false),
+            waves: RwLock::new(std::array::from_fn(|_| (key, current.waves.clone()))),
+        });
+        let builder = shared.clone();
+        let worker = thread::Builder::new()
+            .name("ndms-chamber".into())
+            .spawn(move || builder.run(rate, user))
+            .map_err(|e| EffectError::Invalid(format!("Chamber IR worker: {e}")))?;
+        Ok(Self {
+            current,
+            shared,
+            worker: Some(worker),
+            morph: None,
+            fade: None,
+            ramp: None,
+            morph_pos: 0,
+            ramp_pos: 0,
+        })
+    }
+
+    pub fn layers(&self) -> crate::LayerWaves {
+        let shared = self.shared.clone();
+        crate::LayerWaves::from_static(move |layer, output| {
+            if layer == 3 {
+                return 0;
+            }
+            let waves = shared.waves.read().unwrap();
+            let index = usize::from(waves[1].0 == shared.installed.load(Acquire));
+            let selected = waves[index].1.clone();
+            drop(waves);
+            selected.read(layer, output)
+        })
+    }
+
+    pub fn request(&self, p: &[f32; 46]) {
+        self.shared.requested.store(signature(p), Release);
+    }
+
+    pub fn pending(&self) -> bool {
+        let key = self.shared.requested.load(Acquire);
+        key != self.current.key && key != self.shared.failed.load(Acquire)
+    }
+
+    pub fn install(&mut self, active: bool) -> bool {
+        if self.morph.is_some()
+            || self.shared.ready.empty()
+            || !self.shared.retired.iter().all(Slot::empty)
+        {
+            return false;
+        }
+        let Some(mut next) = self.shared.ready.take() else {
+            return false;
+        };
+        if next.key != self.shared.requested.load(Acquire) || next.key == self.current.key {
+            self.shared.retire(next);
+            return false;
+        }
+        if !active {
+            self.reset();
+            self.shared
+                .retire(std::mem::replace(&mut self.current, next));
+        } else if let Some(warmup) = next.kernel.transplant(&self.current.kernel) {
+            self.morph_pos = -(warmup as isize);
+            self.morph = Some(std::mem::replace(&mut self.current, next));
+        } else {
+            if let Some(old) = self.ramp.take() {
+                self.shared.retire(old);
+            }
+            self.ramp = self.fade.take();
+            self.ramp_pos = 0;
+            self.fade = Some(std::mem::replace(&mut self.current, next));
+        }
+        self.shared.installed.store(self.current.key, Release);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.current.kernel.reset();
+        for tail in [&mut self.morph, &mut self.fade, &mut self.ramp] {
+            if let Some(old) = tail.take() {
+                self.shared.retire(old);
+            }
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        1 + usize::from(self.morph.is_some())
+            + usize::from(self.fade.is_some())
+            + usize::from(self.ramp.is_some())
+    }
+
+    pub fn tick(&mut self, input: Frame) -> Frame {
+        let mut out = self.current.kernel.tick(input);
+        if let Some(old) = &mut self.morph {
+            let previous = old.kernel.tick(input);
+            let phase = self.morph_pos.max(0) as f32 / CROSSFADE as f32;
+            let (new_gain, old_gain) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
+            out = std::array::from_fn(|i| out[i] * new_gain + previous[i] * old_gain);
+            self.morph_pos += 1;
+            if self.morph_pos >= CROSSFADE as isize {
+                self.shared.retire(self.morph.take().unwrap());
+            }
+        }
+        if let Some(old) = &mut self.fade {
+            let previous = old.kernel.tick([0.0; 2]);
+            out = std::array::from_fn(|i| out[i] + previous[i]);
+            if old.kernel.remaining == 0 {
+                self.shared.retire(self.fade.take().unwrap());
+            }
+        }
+        if let Some(old) = &mut self.ramp {
+            let previous = old.kernel.tick([0.0; 2]);
+            let gain = 1.0 - self.ramp_pos as f32 / RAMP as f32;
+            out = std::array::from_fn(|i| out[i] + previous[i] * gain);
+            self.ramp_pos += 1;
+            if self.ramp_pos >= RAMP {
+                self.shared.retire(self.ramp.take().unwrap());
+            }
+        }
+        out
+    }
+}

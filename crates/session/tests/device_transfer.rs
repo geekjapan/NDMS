@@ -697,15 +697,6 @@ fn arp_transfer_refuses_controls_that_need_processor_validation() {
         (18, 7),
         (19, 24),
         (19, 27),
-        (20, 6),
-        (20, 7),
-        (20, 8),
-        (20, 9),
-        (20, 10),
-        (20, 13),
-        (20, 14),
-        (20, 42),
-        (20, 44),
         (27, 22),
         (27, 24),
         (27, 28),
@@ -756,7 +747,7 @@ fn arp_transfer_refuses_controls_that_need_processor_validation() {
 }
 
 #[test]
-fn arp_transfer_validates_the_authored_eq_and_shutter_modes() {
+fn arp_transfer_validates_eq_and_shutter_modes_and_allows_chamber_ir_controls() {
     for (kind, parameter, mode_slot, mode, allowed) in [
         (0, 7, 64, None, true),
         (0, 7, 64, Some(json!(1.49)), true),
@@ -772,6 +763,15 @@ fn arp_transfer_validates_the_authored_eq_and_shutter_modes() {
         (19, 16, 24, Some(json!(0.5)), false),
         (19, 16, 24, Some(json!(2.0)), false),
         (19, 16, 24, Some(Value::Null), false),
+        (20, 6, 0, None, true),
+        (20, 7, 0, None, true),
+        (20, 8, 0, None, true),
+        (20, 9, 0, None, true),
+        (20, 10, 0, None, true),
+        (20, 13, 0, None, true),
+        (20, 14, 0, None, true),
+        (20, 42, 0, None, true),
+        (20, 44, 0, None, true),
     ] {
         let mut insert = json!({"builtinKind":kind});
         if let Some(mode) = &mode {

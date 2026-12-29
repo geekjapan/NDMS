@@ -66,6 +66,7 @@ pub(super) fn prepare(
     Ok(Box::new(Shutter {
         params,
         rate,
+        bpm: 120.0,
         delay,
         write: 0,
         quiet: 0,
@@ -93,6 +94,7 @@ fn supports_parameter(index: usize, pattern_retrigger: f32) -> bool {
 struct Shutter {
     params: [f32; VIEW + 1],
     rate: f64,
+    bpm: f64,
     delay: Vec<Frame>,
     write: usize,
     quiet: usize,
@@ -475,7 +477,8 @@ impl Processor for Shutter {
         let depth = p[18];
         let synced = p[19] >= 0.5;
         let retrigger = p[24] >= 0.5;
-        let locked = synced && !retrigger;
+        let playing = context.playing && context.beat.is_finite();
+        let locked = synced && !retrigger && playing;
         let smooth = p[20] * 0.5;
         let swing = p[21] * 0.75 * 0.5;
         let step_count = [8, 16, 32][steps(p[22], 2)];
@@ -491,7 +494,11 @@ impl Processor for Shutter {
             4.0
         };
         let beats = [1.0, 2.0, bar, 2.0 * bar, 4.0 * bar][pattern_rate];
-        let spb = self.rate * 60.0 / context.bpm.max(1.0);
+        // The engine supplies the transport span's effective tempo, including ramps.
+        if context.bpm.is_finite() && context.bpm > 1.0 && context.bpm < self.rate * 60.0 {
+            self.bpm = context.bpm;
+        }
+        let spb = self.rate * 60.0 / self.bpm;
         let phase_increment = if synced {
             1.0 / (beats * spb).max(1.0)
         } else {
@@ -499,6 +506,7 @@ impl Processor for Shutter {
         };
         let pattern_pole = pole(1.0, self.rate);
         if pattern
+            && playing
             && !locked
             && self
                 .pattern
@@ -511,15 +519,15 @@ impl Processor for Shutter {
         if std::mem::take(&mut self.midi_trigger) && pattern && retrigger {
             self.pattern.phase = 0.0;
         }
-        self.pattern.next_beat = Some(context.beat + frames.len() as f64 / spb);
+        self.pattern.next_beat = playing.then_some(context.beat + frames.len() as f64 / spb);
         let output_beat = context.beat - lookahead as f64 / spb;
         let meter_release = pole(80.0, self.rate);
         let ratio_release = pole((self.window * 1000.0) as f32, self.rate);
         let column_size = (self.window * self.rate / HISTORY as f64).round().max(1.0) as usize;
         if let Some(meter) = &mut self.meter {
-            meter.bpm = context.bpm as f32;
+            meter.bpm = self.bpm as f32;
             meter.external = sidechain.is_some();
-            meter.pattern_beats = if locked { beats as f32 } else { 0.0 };
+            meter.pattern_beats = if synced { beats as f32 } else { 0.0 };
         }
 
         let quiet_limit = 16_384 + self.delay.len();

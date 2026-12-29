@@ -26,6 +26,41 @@ fn event(track: usize, kind: MidiEventKind) -> LiveMidiEvent {
 }
 
 #[test]
+fn stopped_pendulum_reset_wakes_after_sleep_and_remains_silent() {
+    use ndms_instruments::{PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 8}}],
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&document, 44_100).unwrap();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let actions = readback.instrument_actions(0).unwrap();
+    let phase = || {
+        let mut scope = [0.; PENDULUM_SCOPE_VALUES];
+        readback.scope(0, &mut scope);
+        PendulumSnapshot::read(&scope).unwrap().balls[0].phase
+    };
+    let mut frames = [[0.; 2]; 256];
+    renderer.process_live_preview(&mut frames, None);
+    let first_block = phase();
+    assert!(first_block > 0.0 && first_block < 0.01);
+    for _ in 1..65 {
+        renderer.process_live_preview(&mut frames, None);
+    }
+    assert!(!renderer.has_live_preview());
+    assert!(phase() > 0.1);
+    assert!(actions.enqueue(PENDULUM_RESET_PHASE, 0, 1.0));
+    assert!(renderer.has_live_preview());
+    renderer.process_live_preview(&mut frames, None);
+    assert_eq!(phase(), first_block);
+    assert_eq!(frames, [[0.; 2]; 256]);
+    assert_eq!(renderer.position(), 0);
+}
+
+#[test]
 fn stopped_editor_actions_wake_a_silent_graph_without_starting_transport() {
     let document = ProjectDocument::new()
         .with_manifest(json!({

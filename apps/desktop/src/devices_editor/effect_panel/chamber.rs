@@ -143,6 +143,7 @@ const BINS: usize = 256;
 #[derive(Clone)]
 struct ObservedIr {
     stamp: Stamp,
+    generation: Option<f64>,
     seconds: f64,
     kernel_seconds: f64,
     source: [f32; BINS],
@@ -153,8 +154,10 @@ fn observed_ir(ui: &Ui, panel: &Panel<'_>) -> Option<ObservedIr> {
     let observer = panel.observer?;
     let seconds = scope(panel, 9).filter(|seconds| *seconds > 0.0)?;
     let kernel_seconds = scope(panel, 12).unwrap_or_default();
+    let generation = scope(panel, 21);
     let key = ui.id().with("observed-ir");
     if let Some(saved) = ui.data(|data| data.get_temp::<ObservedIr>(key))
+        && saved.generation == generation
         && (saved.stamp, saved.seconds, saved.kernel_seconds)
             == (panel.stamp, seconds, kernel_seconds)
     {
@@ -175,6 +178,7 @@ fn observed_ir(ui: &Ui, panel: &Panel<'_>) -> Option<ObservedIr> {
     let shaped = (observer.read_layer_wave(2, &mut shaped) > 0).then_some(shaped);
     let observed = ObservedIr {
         stamp: panel.stamp,
+        generation,
         seconds,
         kernel_seconds,
         source,

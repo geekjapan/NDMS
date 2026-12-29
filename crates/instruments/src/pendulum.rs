@@ -22,6 +22,7 @@ pub use observation::{
 const BALLS: usize = 6;
 const HELD: usize = 16;
 const VOICES: usize = 24;
+const IDLE_SAMPLES: usize = 16_384;
 const SUSTAIN: f64 = 0.62;
 const DIVISION: [f64; 5] = [4.0, 2.0, 1.0, 0.5, 0.25];
 const SEED: u32 = 0x0123_4567;
@@ -220,7 +221,7 @@ pub(crate) struct Pendulum {
     spb: f64,
     controls: Controls,
     reset_pending: bool,
-    reset_high: bool,
+    quiet_samples: usize,
     grid_elapsed: f64,
     beat: f64,
     history: [Option<Generated>; HISTORY],
@@ -250,7 +251,7 @@ impl Pendulum {
             spb: 22050.0,
             controls: Controls::default(),
             reset_pending: false,
-            reset_high: false,
+            quiet_samples: 0,
             grid_elapsed: 0.0,
             beat: 0.0,
             history: [None; HISTORY],
@@ -304,12 +305,10 @@ impl Pendulum {
             22 => controls.restart = on,
             23 => controls.root = steps(value, 11.0) as i32,
             24 => controls.scale = [0x0FFF, 2741, 1453, 1709, 1717, 1193][steps(value, 5.0)],
-            25 => {
-                self.reset_pending |= on && !self.reset_high;
-                self.reset_high = on;
-            }
-            _ => {}
+            25 => self.reset_pending = on,
+            _ => return,
         }
+        self.quiet_samples = 0;
     }
 
     fn cycle_frames(&self) -> f64 {
@@ -326,6 +325,7 @@ impl Pendulum {
     }
 
     fn note_on(&mut self, pitch: u8) {
+        self.quiet_samples = 0;
         if self.controls.latch && self.physical_count == 0 {
             self.held_count = 0;
         }
@@ -344,6 +344,7 @@ impl Pendulum {
     }
 
     fn note_off(&mut self, pitch: u8) {
+        self.quiet_samples = 0;
         self.physical_count = self.physical_count.saturating_sub(1);
         if self.controls.latch {
             return;
@@ -393,6 +394,7 @@ impl Pendulum {
     }
 
     fn stop(&mut self) {
+        self.quiet_samples = 0;
         self.held_count = 0;
         self.physical_count = 0;
         self.voices.fill(Voice::default());
@@ -422,11 +424,12 @@ impl VoiceEngine for Pendulum {
     }
 
     fn apply_action(&mut self, _action: DeviceAction) {
+        self.quiet_samples = 0;
         self.reset_pending = true;
     }
 
     fn needs_stopped_idle_render(&self) -> bool {
-        true
+        self.quiet_samples <= IDLE_SAMPLES
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
@@ -490,6 +493,9 @@ impl VoiceEngine for Pendulum {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if self.quiet_samples > IDLE_SAMPLES {
+            return;
+        }
         if std::mem::take(&mut self.reset_pending) {
             self.balls = initial_balls();
         }
@@ -498,6 +504,7 @@ impl VoiceEngine for Pendulum {
         let grid_frames = self.controls.grid_beats * self.spb;
         let beats_per_sample = self.spb.recip();
         let end_beat = self.beat + output.len() as f64 * beats_per_sample;
+        let mut peak = 0.0_f32;
         for (offset, frame) in output.iter_mut().enumerate() {
             let evaluate = if grid_frames > 0.0 {
                 self.grid_elapsed += 1.0;
@@ -594,10 +601,20 @@ impl VoiceEngine for Pendulum {
                     *sum += voice.filter[channel] as f32 * gain * voice.pan[channel];
                 }
             }
-            frame[0] += sum[0] * self.controls.volume;
-            frame[1] += sum[1] * self.controls.volume;
+            for (out, sample) in frame.iter_mut().zip(sum) {
+                let value = sample * self.controls.volume;
+                peak = peak.max(value.abs());
+                *out += value;
+            }
         }
         self.beat = end_beat;
+        // A held or latched chord may generate the next note without another event.
+        if self.held_count != 0 || peak > 1e-5 || self.voices.iter().any(|v| v.stage != Stage::Off)
+        {
+            self.quiet_samples = 0;
+        } else {
+            self.quiet_samples += output.len();
+        }
     }
 
     fn release_for_playback_seek(&mut self) {
@@ -608,6 +625,7 @@ impl VoiceEngine for Pendulum {
 
     fn reset(&mut self) {
         self.release_for_playback_seek();
+        self.reset_pending = false;
         self.beat = 0.0;
         self.balls = initial_balls();
         self.grid_elapsed = 0.0;
