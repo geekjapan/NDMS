@@ -457,9 +457,17 @@ impl RecordingState {
             return;
         }
         let mut open = self.open;
+        // The project bar draws this window before the transport claims its rows.
+        // Start below the previous frame's transport, respecting any user position.
+        let position = egui::panel::PanelState::load(ui.ctx(), egui::Id::new("transport"))
+            .map_or_else(
+                || ui.ctx().content_rect().center(),
+                |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
+            );
         egui::Window::new("Recording")
             .id(egui::Id::new("ndms recording"))
             .open(&mut open)
+            .default_pos(position)
             .default_width(520.0)
             .max_width(560.0)
             .resizable(true)

@@ -231,7 +231,7 @@ impl TempoRecording {
     }
 
     pub(crate) fn independent_paused(&self) -> bool {
-        self.independent_paused && !self.transport_armed
+        self.independent_paused
     }
 
     pub(crate) fn toggle_independent(&mut self) {

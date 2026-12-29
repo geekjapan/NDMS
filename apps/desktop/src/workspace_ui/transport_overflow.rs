@@ -923,8 +923,7 @@ fn automation_record(
     let mut armed = app.tempo_recording.armed;
     let label = translation.text("Automation Record");
     let caption = if menu_item { label } else { "AUTO REC" };
-    let paused = app.tempo_recording.independent_paused();
-    let enabled = enabled && !app.recording.busy();
+    let paused = app.tempo_recording.independent_paused() && !app.record_button_active();
     let toggle = ui
         .add_enabled(enabled, egui::Checkbox::new(&mut armed, caption))
         .on_hover_text(translation.text("Record automation during playback"));
