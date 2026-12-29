@@ -405,7 +405,7 @@ impl State {
 pub(super) struct Routing<'a> {
     pub session: Option<&'a ProjectSession>,
     pub selected: Option<TrackId>,
-    pub surface: Option<&'a hosted::Surface<'a>>,
+    pub surface: Option<&'a hosted::Surfaces<'a>>,
     pub editing: bool,
     pub writing_parameters: bool,
     pub receiving: bool,
@@ -453,7 +453,7 @@ impl Learner<'_> {
         &mut self,
         control: PadControl,
         session: &ProjectSession,
-        surface: Option<&hosted::Surface<'_>>,
+        surface: Option<&hosted::Surfaces<'_>>,
         edits: &mut Edits,
     ) -> bool {
         let Some(target) = self.pending.take() else {

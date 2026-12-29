@@ -1551,6 +1551,16 @@ pub enum Command {
         expected_state: Option<String>,
         bytes: Vec<u8>,
     },
+    /// One mapped move that automation recording writes to a lane. The plug-in plays it already.
+    #[serde(skip)]
+    RecordHostedParameter {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+        value: f64,
+        /// The value a new lane starts from. The plug-in reports it shortly after the move.
+        before: Option<f64>,
+    },
     #[serde(skip)]
     SetHostedPluginPreview {
         device: DeviceId,

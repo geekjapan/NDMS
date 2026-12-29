@@ -19,6 +19,8 @@ use crate::{
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 
+mod touches;
+pub use touches::ParameterTouches;
 #[cfg(unix)]
 mod workgroup;
 #[cfg(unix)]
@@ -51,6 +53,7 @@ pub enum PluginCommand {
         id: u32,
         value: f32,
     },
+    ContinueTouches(ParameterTouches),
     SetIdlePolicy {
         automatic_sleep: Option<bool>,
         editor_hold: bool,
@@ -77,6 +80,7 @@ pub enum PluginEvent {
 
 pub struct PluginControl {
     commands: SyncSender<PluginCommand>,
+    touches: ParameterTouches,
     events: Consumer<PluginEvent>,
     stop: Arc<AtomicBool>,
     status: Arc<PlaybackStatus>,
@@ -89,6 +93,21 @@ impl PluginControl {
     pub fn try_command(&self, command: PluginCommand) -> Result<(), TrySendError<PluginCommand>> {
         self.commands.try_send(command)?;
         self.worker.as_ref().unwrap().thread().unpark();
+        Ok(())
+    }
+
+    /// Live moves this worker follows between audio blocks.
+    pub fn touches(&self) -> &ParameterTouches {
+        &self.touches
+    }
+
+    /// Take over the live moves of the worker this one replaces. Call before audio starts.
+    pub fn continue_touches(
+        &mut self,
+        touches: &ParameterTouches,
+    ) -> Result<(), TrySendError<PluginCommand>> {
+        self.try_command(PluginCommand::ContinueTouches(touches.clone()))?;
+        self.touches = touches.clone();
         Ok(())
     }
 
@@ -474,6 +493,8 @@ fn start_worker(
     } else {
         (None, None)
     };
+    let touches = ParameterTouches::default();
+    let worker_touches = touches.clone();
     let async_status = status.clone();
     let async_stop = stop.clone();
     let cancellation = Arc::new(OpenCancellation::default());
@@ -489,6 +510,7 @@ fn start_worker(
                 stop: async_stop,
                 render_input,
                 render_output,
+                touches: worker_touches,
                 commands: control_input,
                 events: events_out,
             };
@@ -520,6 +542,7 @@ fn start_worker(
     };
     Ok((
         PluginControl {
+            touches,
             commands,
             events,
             stop,
@@ -540,6 +563,7 @@ struct PlaybackWorker {
     render_input: Consumer<InputBlock>,
     render_output: Producer<Block>,
     commands: Receiver<PluginCommand>,
+    touches: ParameterTouches,
     events: Producer<PluginEvent>,
 }
 
@@ -575,13 +599,22 @@ impl PlaybackWorker {
         self.status.revision.store(revision, Ordering::Release);
         let _ = self.events.push(PluginEvent::Ready(host.info().clone()));
         let mut previous: Option<(u64, u64)> = None;
+        let mut applied = touches::Applied::default();
         #[cfg(unix)]
         let mut binding = workgroup::Binding::default();
         while !self.stop.load(Ordering::Acquire) {
             // Reserve one slot for a terminal error if the control consumer is stalled.
-            if self.events.slots() > 1
-                && let Ok(command) = self.commands.try_recv()
-            {
+            let command = (self.events.slots() > 1)
+                .then(|| self.commands.try_recv().ok())
+                .flatten();
+            // A state request sent after a move must include it.
+            applied.follow(&self.touches, &mut host)?;
+            if let Some(PluginCommand::ContinueTouches(shared)) = command {
+                self.touches = shared;
+                applied = touches::Applied::default();
+                continue;
+            }
+            if let Some(command) = command {
                 let (event, invalidates_audio) = match handle_command(&mut host, command) {
                     Ok(result) => result,
                     Err(
@@ -602,7 +635,7 @@ impl PlaybackWorker {
             if let Some(updates) = &self.workgroup {
                 binding.poll(updates, &mut host, packet.is_ok())?;
             }
-            if let Ok(packet) = packet {
+            if let Ok(mut packet) = packet {
                 let mut block = packet.block;
                 if block.revision != revision
                     || block.continuity != self.status.continuity.load(Ordering::Acquire)
@@ -615,6 +648,7 @@ impl PlaybackWorker {
                     host.reset()?;
                 }
                 previous = Some((block.sequence, block.continuity));
+                applied.override_events(&mut packet.parameters[..packet.parameter_count]);
                 block.audio = host.process_block_with_sidechain(
                     &block.audio,
                     packet.sidechain.as_ref(),
@@ -663,6 +697,7 @@ fn handle_command(
             host.set_parameter(id, value)?;
             (PluginEvent::ParameterSet, true)
         }
+        PluginCommand::ContinueTouches(_) => unreachable!("the worker loop switches its moves"),
         PluginCommand::SetIdlePolicy {
             automatic_sleep,
             editor_hold,

@@ -493,9 +493,9 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let surface = session
-            .filter(|_| editing)
-            .and_then(|session| editor.hosted_midi_surface(session));
+        let surfaces = session
+            .filter(|_| editing || writing_parameters)
+            .and_then(|session| editor.hosted_midi_surfaces(session));
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -503,14 +503,14 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        let surface: Option<hosted::Surface<'_>> = None;
+        let surfaces: Option<hosted::Surfaces<'_>> = None;
         self.controller.drop_stale_tool_learn(ctx);
         let (activity, mut edits) = self.controller.gamepad_frame(
             poll,
             gamepad::Routing {
                 session,
                 selected,
-                surface: surface.as_ref(),
+                surface: surfaces.as_ref(),
                 editing,
                 writing_parameters,
                 receiving,
@@ -524,7 +524,7 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if editing
+        if (editing || writing_parameters)
             && !edits.hosted.is_empty()
             && let Some(session) = session
         {
@@ -595,9 +595,14 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let surface = session
-            .filter(|_| enabled)
-            .and_then(|session| _editor.hosted_midi_surface(session));
+        let (editor_surface, surfaces) = session
+            .filter(|_| enabled || writing_parameters)
+            .map_or_else(Default::default, |session| {
+                (
+                    _editor.hosted_midi_surface(session),
+                    _editor.hosted_midi_surfaces(session),
+                )
+            });
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -605,7 +610,7 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        let surface: Option<hosted::Surface<'_>> = None;
+        let surfaces: Option<hosted::Surfaces<'_>> = None;
 
         let (mut commands, mut edits, mut launches, mut tools) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -634,7 +639,7 @@ impl Monitor {
                     .zip(selected)
                     .filter(|_| owner.needs_device_knobs())
                     .map_or_else(Vec::new, |(session, track)| {
-                        _editor.hardware_knobs(session, track, surface.as_ref())
+                        _editor.hardware_knobs(session, track, editor_surface.as_ref())
                     }),
             );
             let intent = (!owner.companion_input)
@@ -644,7 +649,7 @@ impl Monitor {
                 ctx,
                 (session, selected),
                 (enabled, writing_parameters),
-                (surface.as_ref(), intent),
+                (surfaces.as_ref(), intent),
                 &mut |note, channel, number, value| {
                     if !companion_first {
                         incoming(note, channel, number, value);
@@ -665,7 +670,7 @@ impl Monitor {
             )
         ))]
         {
-            if let Some(session) = session.filter(|_| enabled) {
+            if let Some(session) = session.filter(|_| enabled || writing_parameters) {
                 _editor.stage_hosted_midi(ctx, session, edits);
             }
             if (!self.pending_other_port || *budget == 0)
@@ -934,7 +939,10 @@ impl crate::Desktop {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]
-            let hosted = self.device_editor.hosted_midi_surface(session);
+            let (editor_surface, hosted) = (
+                self.device_editor.hosted_midi_surface(session),
+                self.device_editor.hosted_midi_surfaces(session),
+            );
             #[cfg(not(any(
                 target_os = "macos",
                 all(
@@ -942,10 +950,10 @@ impl crate::Desktop {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             )))]
-            let hosted = None;
+            let (editor_surface, hosted) = (None, None);
             let knobs = track.map_or_else(Vec::new, |track| {
                 self.device_editor
-                    .hardware_knobs(session, track, hosted.as_ref())
+                    .hardware_knobs(session, track, editor_surface.as_ref())
             });
             self.publish_parameter_latches(ctx);
             let latches = crate::record::parameters::read_latches(ctx, session.stamp());

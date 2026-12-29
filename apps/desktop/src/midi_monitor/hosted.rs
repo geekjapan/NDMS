@@ -30,6 +30,7 @@ pub(crate) struct ParameterReading {
     pub text: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Surface<'a> {
     pub device: Device,
     pub info: &'a PluginInfo,
@@ -57,12 +58,52 @@ impl<'a> Surface<'a> {
             .then_some(parameter)
     }
 
+    /// The plain value of a move on this device.
+    pub fn value(&self, edit: &Edit) -> Option<(u32, f32)> {
+        let parameter = self.parameter(edit.address)?;
+        let min = f64::from(parameter.min);
+        let max = f64::from(parameter.max);
+        (0.0..=1.0)
+            .contains(&edit.normalized)
+            .then_some((parameter.id, (min + edit.normalized * (max - min)) as f32))
+    }
+
     pub fn normalized(&self, parameter: &ParameterInfo) -> Option<f64> {
-        let reading = self.readings.get(&parameter.id)?.as_ref()?.value;
-        reading.is_finite().then(|| {
-            let min = f64::from(parameter.min);
-            ((f64::from(reading) - min) / (f64::from(parameter.max) - min)).clamp(0.0, 1.0)
-        })
+        normalized(self.readings.get(&parameter.id)?.as_ref()?.value, parameter)
+    }
+}
+
+pub(crate) fn normalized(value: f32, parameter: &ParameterInfo) -> Option<f64> {
+    value.is_finite().then(|| {
+        let min = f64::from(parameter.min);
+        ((f64::from(value) - min) / (f64::from(parameter.max) - min)).clamp(0.0, 1.0)
+    })
+}
+
+/// Every plug-in that controls can reach, with an open editor before the playing devices.
+pub(crate) struct Surfaces<'a>(Vec<Surface<'a>>);
+
+impl<'a> Surfaces<'a> {
+    pub fn new(surfaces: impl IntoIterator<Item = Surface<'a>>) -> Option<Self> {
+        let surfaces: Vec<_> = surfaces.into_iter().collect();
+        (!surfaces.is_empty()).then_some(Self(surfaces))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Surface<'a>> {
+        self.0.iter()
+    }
+
+    pub fn mapped_parameter(&self, address: Address, name: &str) -> Option<&'a ParameterInfo> {
+        self.0
+            .iter()
+            .find_map(|surface| surface.mapped_parameter(address, name))
+    }
+
+    pub fn normalized(&self, address: Address, parameter: &ParameterInfo) -> Option<f64> {
+        self.0
+            .iter()
+            .find(|surface| surface.device == address.device)?
+            .normalized(parameter)
     }
 }
 

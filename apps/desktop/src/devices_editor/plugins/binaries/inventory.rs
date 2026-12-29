@@ -19,7 +19,8 @@ use super::worker;
 use crate::settings::plugin_scan::{Roots, Store};
 
 const MAX_WORKERS: usize = 4;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// For one binary, as OutOfProcessScanner.h:19. A VST2 shell creates every plug-in it lists.
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const SOLO_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]

@@ -12,10 +12,26 @@ mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
 #[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod hosted_live;
+#[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(crate) use hosted_live::PlayingDevice;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
@@ -335,6 +351,8 @@ struct HostedWorker {
     facts: hosted_loading::CardFacts,
     parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
+    info: Arc<PluginInfo>,
+    touches: ndms_plugins::ParameterTouches,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -1156,9 +1174,15 @@ impl HostedPlan {
                 }
                 .map_err(|error| error.to_string())?;
                 let info = wait_ready(&mut control, binding.id, cancelled)?;
+                if let Some(current) = current {
+                    control
+                        .continue_touches(&current.touches)
+                        .map_err(|_| "The plug-in did not accept its live controls.".to_owned())?;
+                }
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let touches = control.touches().clone();
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
@@ -1197,8 +1221,10 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 facts: hosted_loading::CardFacts::from(&info),
-                parameters: info.parameters.into(),
+                parameters: info.parameters.clone().into(),
                 automation,
+                info: Arc::new(info),
+                touches,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
             });
