@@ -21,10 +21,20 @@ const WAIT: Duration = Duration::from_secs(10);
 const EFFECT_CC: u8 = 7;
 const INSTRUMENT_CC: u8 = 8;
 
+/// Where the gain effect plays.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Place {
+    Track,
+    /// On the track, with a sidechain fed from a silent track.
+    Keyed,
+    Master,
+}
+
 struct Rig {
     _root: tempfile::TempDir,
     ctx: Context,
     app: Desktop,
+    place: Place,
     variables: [&'static str; 2],
     binaries: [(PluginId, ApprovedBinary); 2],
 }
@@ -32,12 +42,12 @@ struct Rig {
 impl Rig {
     /// `[instrument, effect]` from one plug-in format.
     fn new(format: BinaryFormat) -> Self {
-        Self::build(format, false, None)
+        Self::build(format, Place::Track, None)
     }
 
-    /// `keyed` feeds the effect's sidechain from a silent track. The optional lane holds the
-    /// effect gain at one value.
-    fn build(format: BinaryFormat, keyed: bool, lane: Option<f64>) -> Self {
+    /// The optional lane holds the effect gain at one value.
+    fn build(format: BinaryFormat, place: Place, lane: Option<f64>) -> Self {
+        let keyed = place == Place::Keyed;
         let variables = match (format, keyed) {
             (BinaryFormat::Vst2, false) => [
                 "NDMS_TEST_VST2_INSTRUMENT_FIXTURE",
@@ -76,6 +86,19 @@ impl Rig {
             })
             .into_iter()
             .collect();
+        let chain = json!({
+            "devices": [{
+                "pluginId": effect, "builtinKind": -1, "params": [],
+                "sidechainSource": if keyed { 1 } else { -1 },
+            }],
+            "automation": lanes,
+        });
+        let empty = json!({"devices": [], "automation": []});
+        let (on_track, on_master) = if place == Place::Master {
+            (&empty, &chain)
+        } else {
+            (&chain, &empty)
+        };
         let document = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39,
@@ -84,15 +107,13 @@ impl Rig {
                 "tracks": [{
                     "type": 1, "name": "Source", "volume": 1.0, "armed": true,
                     "instrument": {"kind": -1, "pluginId": instrument, "bypassed": false},
-                    "devices": [{
-                        "pluginId": effect, "builtinKind": -1, "params": [],
-                        "sidechainSource": if keyed { 1 } else { -1 },
-                    }],
-                    "automation": lanes,
+                    "devices": on_track["devices"],
+                    "automation": on_track["automation"],
                     "midiClips": [{"startBeat": 0, "lengthBeats": 4000, "notes": [
                         {"pitch": 60, "start": 0, "length": 4000, "velocity": 0.5}
                     ]}],
                 }, {"type": 0, "name": "Key", "volume": 1.0}],
+                "master": on_master,
             }))
             .unwrap();
         let path = root.path().join("Live.nota");
@@ -103,6 +124,7 @@ impl Rig {
             _root: root,
             ctx,
             app,
+            place,
             variables,
             binaries,
         };
@@ -120,6 +142,10 @@ impl Rig {
 
     fn open(&mut self) {
         for index in 0..2 {
+            if self.on_master(index) {
+                self.allow_master(true);
+                continue;
+            }
             let approval = self.approval(index);
             let session = &self.app.workspace.as_ref().unwrap().session;
             self.app.playback.approve_hosted(session, approval).unwrap();
@@ -145,12 +171,30 @@ impl Rig {
         )
     }
 
+    fn on_master(&self, index: usize) -> bool {
+        index == 1 && self.place == Place::Master
+    }
+
+    fn allow_master(&mut self, enabled: bool) {
+        let action = Action::MasterHostedApproval {
+            stamp: self.session().stamp(),
+            slot: 0,
+            plugin: self.binaries[1].0,
+            enabled,
+        };
+        self.app.dispatch(action, &self.ctx);
+    }
+
     fn approve(&mut self, index: usize) {
-        let approval = self.approval(index);
-        self.act(Action::HostedApproval {
-            approval,
-            processing: HostedProcessing::AllowAndEnable,
-        });
+        if self.on_master(index) {
+            self.allow_master(true);
+        } else {
+            let approval = self.approval(index);
+            self.act(Action::HostedApproval {
+                approval,
+                processing: HostedProcessing::AllowAndEnable,
+            });
+        }
         self.until("the approved plug-in", |rig| {
             rig.app.playback.studio_ready(rig.session())
                 && rig.app.playback.playing_devices(rig.session()).count() == 2
@@ -172,12 +216,18 @@ impl Rig {
         &self.app.workspace.as_ref().unwrap().session
     }
 
+    fn track(&self, index: usize) -> TrackId {
+        if self.on_master(index) {
+            TrackId::MASTER
+        } else {
+            self.session().track_id(0).unwrap()
+        }
+    }
+
     fn device(&self, index: usize) -> DeviceId {
         let session = self.session();
         let kind = [DeviceKind::Instrument, DeviceKind::Audio][index];
-        session
-            .device_id(session.track_id(0).unwrap(), kind, 0)
-            .unwrap()
+        session.device_id(self.track(index), kind, 0).unwrap()
     }
 
     fn address(&self, index: usize) -> hosted::Address {
@@ -185,7 +235,7 @@ impl Rig {
         hosted::Address {
             device: hosted::Device {
                 generation: session.stamp().generation,
-                track: session.track_id(0).unwrap(),
+                track: self.track(index),
                 id: self.device(index),
                 plugin: self.binaries[index].0,
             },
@@ -193,15 +243,24 @@ impl Rig {
         }
     }
 
+    fn owner(&self, index: usize) -> &serde_json::Value {
+        let manifest = self.session().document().manifest();
+        if self.on_master(index) {
+            &manifest["master"]
+        } else {
+            &manifest["tracks"][0]
+        }
+    }
+
     fn state(&self, index: usize) -> Option<&str> {
-        let track = &self.session().document().manifest()["tracks"][0];
-        [&track["instrument"], &track["devices"][0]][index]["state"].as_str()
+        let owner = self.owner(index);
+        [&owner["instrument"], &owner["devices"][0]][index]["state"].as_str()
     }
 
     /// Values of the lane on one device's first parameter.
     fn lane(&self, index: usize) -> Vec<f64> {
         let device = [-1, 0][index];
-        self.session().document().manifest()["tracks"][0]["automation"]
+        self.owner(index)["automation"]
             .as_array()
             .into_iter()
             .flatten()
@@ -546,23 +605,23 @@ fn moves_end_with_the_approval_or_the_device(format: BinaryFormat) {
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst2_moves_take_over_a_lane_until_it_is_enabled_again() {
-    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst2);
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst2, Place::Track);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_moves_take_over_a_lane_until_it_is_enabled_again() {
-    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst3);
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst3, Place::Track);
 }
 
-fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
-    let mut rig = Rig::build(format, false, Some(0.25));
+fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat, place: Place) {
+    let mut rig = Rig::build(format, place, Some(0.25));
     rig.learn();
     rig.turn(INSTRUMENT_CC, 127);
     rig.commit();
     let automated = rig.level();
     assert!(automated > 0.0);
-    let track = rig.session().track_id(0);
+    let track = Some(rig.track(1)).filter(|track| *track != TrackId::MASTER);
 
     rig.turn(EFFECT_CC, 127);
     assert_eq!(rig.session().overridden_automation(track).count(), 0);
@@ -671,29 +730,29 @@ fn gamepad_moves_play_and_record(format: BinaryFormat) {
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst2_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst2, false);
+    moves_record_into_a_lane(BinaryFormat::Vst2, Place::Track);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst3, false);
+    moves_record_into_a_lane(BinaryFormat::Vst3, Place::Track);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst2_sidechained_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst2, true);
+    moves_record_into_a_lane(BinaryFormat::Vst2, Place::Keyed);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_sidechained_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst3, true);
+    moves_record_into_a_lane(BinaryFormat::Vst3, Place::Keyed);
 }
 
-fn moves_record_into_a_lane(format: BinaryFormat, keyed: bool) {
-    let mut rig = Rig::build(format, keyed, None);
+fn moves_record_into_a_lane(format: BinaryFormat, place: Place) {
+    let mut rig = Rig::build(format, place, None);
     rig.learn();
     let full = rig.full();
     let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
@@ -782,4 +841,89 @@ fn moves_record_into_a_take(format: BinaryFormat) {
     rig.act(Action::Undo);
     rig.settle(full);
     assert!(rig.lane(0).is_empty() && rig.lane(1).is_empty());
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_master_moves_play_without_an_editor() {
+    master_moves_play_without_an_editor(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_master_moves_play_without_an_editor() {
+    master_moves_play_without_an_editor(BinaryFormat::Vst3);
+}
+
+fn master_moves_play_without_an_editor(format: BinaryFormat) {
+    let mut rig = Rig::build(format, Place::Master, None);
+    rig.learn();
+    assert!(!rig.app.device_editor.has_plugin_editor());
+    let full = rig.full();
+    let saved = rig.state(1).unwrap().to_owned();
+    rig.turn(EFFECT_CC, 64);
+    rig.settle(full * norm(64));
+    rig.commit();
+    assert_ne!(rig.state(1), Some(saved.as_str()));
+    rig.act(Action::Undo);
+    rig.settle(full);
+    assert_eq!(rig.state(1), Some(saved.as_str()));
+    rig.act(Action::Redo);
+    rig.settle(full * norm(64));
+
+    // Withdrawing the approval drops the unsaved move and ends the mapping's reach.
+    let stamp = rig.session().stamp();
+    let state = rig.state(1).unwrap().to_owned();
+    rig.turn(EFFECT_CC, 16);
+    assert!(rig.app.device_editor.has_live_moves());
+    rig.allow_master(false);
+    rig.frame();
+    assert!(!rig.app.device_editor.has_live_moves());
+    rig.turn(EFFECT_CC, 32);
+    assert!(!rig.app.device_editor.has_live_moves());
+    assert_eq!(rig.session().stamp(), stamp);
+    assert_eq!(rig.state(1), Some(state.as_str()));
+    rig.open();
+    rig.settle(full * norm(64));
+
+    // The project keeps the settings. Like Nota, a loaded project starts without Master mappings.
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| !rig.app.dirty());
+    let path = rig.app.path().unwrap().to_owned();
+    rig.app
+        .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
+    rig.play();
+    rig.settle(full * norm(64));
+    assert_eq!(
+        rig.app.midi_monitor.controller.preferences.bindings.len(),
+        1
+    );
+    let stamp = rig.session().stamp();
+    rig.turn(EFFECT_CC, 127);
+    assert!(!rig.app.device_editor.has_live_moves());
+    assert_eq!(rig.session().stamp(), stamp);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_master_moves_take_over_a_lane_until_it_is_enabled_again() {
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst2, Place::Master);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_master_moves_take_over_a_lane_until_it_is_enabled_again() {
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst3, Place::Master);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_master_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst2, Place::Master);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_master_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst3, Place::Master);
 }

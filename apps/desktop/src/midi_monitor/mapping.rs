@@ -280,6 +280,15 @@ impl TrackLocation {
     }
 
     fn describe(session: &ProjectSession, track: TrackId) -> Option<Self> {
+        if track == TrackId::MASTER {
+            // MidiLearnService.LoadMappings drops Master targets, so this position never resolves.
+            return Some(Self {
+                project: project_path(session).unwrap_or_default().to_owned(),
+                index: usize::MAX,
+                name: "Master".into(),
+                kind: u64::MAX,
+            });
+        }
         let index = session.track_index(track)?;
         let node = tracks(session).get(index)?;
         Some(Self {

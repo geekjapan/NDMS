@@ -37,7 +37,7 @@ impl PluginInspector {
             .is_some_and(|(target, _)| target.device == card.id);
         let can_save = editor.map_or_else(
             || card.value["state"].is_string(),
-            |editor| editor.midi_enabled() && !editor.parameters.has_held_midi(),
+            |editor| editor.parameters_enabled() && !editor.parameters.has_held_midi(),
         );
         let loaded = card.value["preset"]["name"]
             .as_str()

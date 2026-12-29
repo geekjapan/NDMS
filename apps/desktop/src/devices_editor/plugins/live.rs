@@ -148,7 +148,7 @@ impl crate::devices_editor::DeviceEditor {
             plugins.live = Live::default();
             return;
         };
-        let approvals: HashMap<_, _> = playback.track_hosted_approvals(session).collect();
+        let approvals: HashMap<_, _> = playback.insert_hosted_approvals(session).collect();
         let current = |target: &Target| {
             target.matches(session, &plugins.binaries, &plugins.rack_approved)
                 && approvals
@@ -218,7 +218,7 @@ impl crate::devices_editor::DeviceEditor {
         session: &ProjectSession,
     ) -> Option<hosted::Surfaces<'_>> {
         hosted::Surfaces::new(
-            self.hosted_midi_surface(session).into_iter().chain(
+            self.hosted_automation_surface(session).into_iter().chain(
                 self.plugins
                     .live
                     .playing

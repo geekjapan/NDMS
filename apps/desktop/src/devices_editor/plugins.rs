@@ -183,10 +183,6 @@ enum HostEvent {
 }
 
 impl ActiveEditor {
-    fn midi_enabled(&self) -> bool {
-        self.target.track != TrackId::MASTER && self.parameters_enabled()
-    }
-
     fn parameters_enabled(&self) -> bool {
         matches!(self.target.saved, SavedState::Insert(_))
             && self.capture.is_none()
@@ -235,7 +231,7 @@ impl ActiveEditor {
             return None;
         }
         let target = self.target.midi_device();
-        let learn = self.midi_enabled() && session.is_some();
+        let learn = self.parameters_enabled() && session.is_some();
         let focus = self.parameters.show(
             ui,
             &mut view,
@@ -300,6 +296,7 @@ impl super::DeviceEditor {
         self.plugins.save_card_pictures = enabled;
     }
 
+    /// The open editor on the selected track, for a controller's parameter pages.
     pub(crate) fn hosted_midi_surface(
         &self,
         session: &ProjectSession,
@@ -333,7 +330,7 @@ impl super::DeviceEditor {
             self.move_playing(edit, now);
         }
         let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.midi_enabled()
+            editor.parameters_enabled()
                 && editor.target.matches(
                     session,
                     &self.plugins.binaries,

@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{TrackLocation, tracks};
-use crate::devices_editor::{device_name, learnable_effect_parameters, stage_values};
+use crate::devices_editor::{
+    device_name, learnable_effect_parameters, parameter_device, stage_values,
+};
 use crate::midi_monitor::hosted;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,7 +151,7 @@ impl Target {
         if session.stamp().generation != device.generation {
             return None;
         }
-        let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+        let (slot, _) = parameter_device(session, device.track, device.id, device.plugin)?;
         Some(Self {
             track: device.track,
             stage: if slot.is_some() {
@@ -186,7 +188,7 @@ impl Target {
 
     fn slot(self, session: &ProjectSession) -> Option<(usize, &Value)> {
         if let Kind::Hosted(plugin) = self.kind {
-            let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
+            let (slot, node) = parameter_device(session, self.track, self.id, plugin)?;
             let expected = if slot.is_some() {
                 DeviceKind::Audio
             } else {

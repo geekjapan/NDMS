@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ndms_plugins::{ApprovedBinary, ParameterTouches, PluginInfo};
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, TrackId};
 
 use super::{HostedOwner, Playback};
 use crate::midi_monitor::hosted;
@@ -23,8 +23,10 @@ impl Playback {
         session: &ProjectSession,
     ) -> impl Iterator<Item = PlayingDevice> {
         self.hosted_workers.iter().filter_map(|worker| {
-            let HostedOwner::Track { track, device } = worker.binding.owner else {
-                return None;
+            let (track, device) = match worker.binding.owner {
+                HostedOwner::Track { track, device } => (track, device),
+                HostedOwner::Master(device) => (TrackId::MASTER, device),
+                HostedOwner::Rack { .. } => return None,
             };
             self.plays_saved_state(session, &worker.binding)
                 .then(|| PlayingDevice {
@@ -54,9 +56,13 @@ impl Playback {
         previous: Option<&str>,
         saved: Option<&str>,
     ) {
-        let owner = HostedOwner::Track {
-            track: device.track,
-            device: device.id,
+        let owner = if device.track == TrackId::MASTER {
+            HostedOwner::Master(device.id)
+        } else {
+            HostedOwner::Track {
+                track: device.track,
+                device: device.id,
+            }
         };
         let attaching = self
             .hosted_install
