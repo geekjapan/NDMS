@@ -596,3 +596,74 @@ fn a_flattened_loop_renders_like_the_measured_nota_clip() {
         }
     }
 }
+
+#[test]
+fn loop_controls_stay_dormant_until_consolidation_across_seeks_and_reload() {
+    let project = |kind: u8, curves: bool, carry: bool| {
+        let mut clip = json!({
+            "startBeat":1, "lengthBeats":3.5, "loop":{"begin":1,"end":2,"offset":-0.75},
+            "notes":[{"pitch":60,"start":1.5,"length":0.25,"velocity":1}]
+        });
+        if curves {
+            clip["controllers"] = json!([
+                {"ctl":64,"beats":[1.375],"values":[1]},
+                {"ctl":128,"beats":[1.375],"values":[0.5]}
+            ]);
+        }
+        let mut clips = Vec::new();
+        if carry {
+            clips.push(json!({"lengthBeats":5,"controllers":[
+                {"ctl":64,"beats":[0.875],"values":[1]},
+                {"ctl":128,"beats":[0.875],"values":[-0.5]}
+            ]}));
+        }
+        clips.push(clip);
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},
+                "tracks":[{"type":1,"instrument":{"kind":kind},"midiClips":clips}]
+            }))
+            .unwrap()
+    };
+    let render = |doc: &ProjectDocument| {
+        let mut renderer = ndms_engine::Renderer::prepare(doc, 48_000).unwrap();
+        let mut frames = renderer.render(126_000, 128).unwrap().frames;
+        renderer.seek(55_123);
+        frames.extend(renderer.render(8_192, 23).unwrap().frames);
+        for start in [31_111, 78_001, 30_001] {
+            renderer.seek_while_playing(start, |_| {});
+            frames.extend(renderer.render(8_192, 257).unwrap().frames);
+        }
+        renderer.stop_with_session_changes(0, |_| {});
+        frames.extend(renderer.render(42_000, 128).unwrap().frames);
+        frames
+    };
+    let same = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.iter().zip(b).position(|(a, b)| a != b), None);
+    };
+    for kind in [0, 11] {
+        let plain = render(&project(kind, false, false));
+        let held = render(&project(kind, true, true));
+        assert!(held.iter().any(|frame| frame[0].abs() > 0.01));
+        assert!(plain != held);
+        same(&held, &render(&project(kind, false, true)));
+        let mut session = ProjectSession::new(project(kind, true, false));
+        let before = session.document().manifest().clone();
+        same(&plain, &render(session.document()));
+        consolidate(&mut session, 1.25, 3.75);
+        let after = render(session.document());
+        assert!(plain != after);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Loop.nota");
+        let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        same(&after, &render(&reopened));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+        same(&plain, &render(session.document()));
+        session.redo(session.stamp()).unwrap();
+        same(&after, &render(session.document()));
+    }
+}
