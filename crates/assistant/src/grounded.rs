@@ -4,7 +4,7 @@
 //! Answers grounded in the manual. The best sections go to the model numbered `[1]` to `[4]`.
 //! In the reply those numbers become links to the sections, and nothing else stays a link.
 
-use crate::{ManualHit, Mode};
+use crate::{ManualHit, Mode, manual_topic};
 
 mod skills;
 pub use skills::{SkillNote, skill_text};
@@ -179,6 +179,27 @@ impl Grounding {
             }
         }
         text
+    }
+
+    /// The sections whose steps the app can point at, for a reply as [`Self::cite`] shows it. A
+    /// reply that cites nothing offers every section it could have used, unless it is about the
+    /// project.
+    pub fn guides(&self, shown: &str, only_cited: bool) -> Vec<String> {
+        let sections = self.sections.iter().map(|section| section.source);
+        let (cited, rest): (Vec<_>, Vec<_>) =
+            sections.partition(|source| shown.contains(&format!("]({source})")));
+        let offered = if cited.is_empty() && !only_cited {
+            rest
+        } else {
+            cited
+        };
+        let steps =
+            |source: &&str| manual_topic(source).is_some_and(|topic| !topic.steps.is_empty());
+        offered
+            .into_iter()
+            .filter(steps)
+            .map(str::to_owned)
+            .collect()
     }
 
     fn line(&self, line: &str, out: &mut String, cited: &mut Vec<usize>) {

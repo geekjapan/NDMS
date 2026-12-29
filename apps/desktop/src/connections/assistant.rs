@@ -173,7 +173,8 @@ impl AssistantPanel {
             self.status = None;
         }
         let running = self.tool.as_ref().and_then(|call| call.running());
-        self.history.show_transcript(ui, running);
+        let guide = self.history.show_transcript(ui, running);
+        let guide = guide.map(|topic| self.manual_reader.begin(topic));
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, Mode::Ask, "Ask");
@@ -204,12 +205,13 @@ impl AssistantPanel {
             None
         };
         if self.tool.is_some() {
-            return self.show_tool(
+            let action = self.show_tool(
                 ui,
                 session,
                 scripts.map(|(panel, _)| panel),
                 script_context.as_deref(),
             );
+            return guide.or(action);
         }
         if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
@@ -305,7 +307,7 @@ impl AssistantPanel {
                 &status.text,
             );
         }
-        action
+        guide.or(action)
     }
 
     fn receive_model_proposal(&mut self, session: &ProjectSession, target: Target, reply: &str) {

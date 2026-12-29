@@ -128,7 +128,7 @@ fn f2032_a_summary_is_saved_with_the_chat_and_used_after_reopening() {
     f.panel.local.name = "small".into();
     f.panel.local.enable();
     fill(&mut f);
-    f.panel.local.question = "What next?".into();
+    f.panel.local.question = "How do I record audio?".into();
     f.click(INCLUDE);
     f.click("Send request");
     let (stream, _) = accept(&listener);
@@ -138,11 +138,14 @@ fn f2032_a_summary_is_saved_with_the_chat_and_used_after_reopening() {
     f.wait_for("Export it.");
     f.wait_for_model_idle();
     let before = f.panel.history.for_model();
+    let guides = offered(&mut f);
+    assert!(!guides.is_empty());
     f.click("Save chat");
     drop(f);
 
     let mut f = start();
     assert_eq!(f.panel.history.for_model(), before);
+    assert_eq!(offered(&mut f), guides);
     assert!(f.shows("Earlier messages summarized for the model"));
     assert!(f.shows("Question 0"));
     f.panel.local.question = "Which format?".into();

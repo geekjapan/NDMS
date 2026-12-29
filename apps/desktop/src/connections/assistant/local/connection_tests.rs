@@ -21,7 +21,7 @@ use egui::accesskit::Action;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
-use super::super::AssistantPanel;
+use super::super::{AssistantAction, AssistantPanel};
 use super::link::Vaults;
 use super::retry_tests::{accept_request, activate, assert_no_request, control, nodes};
 use super::tool_tests::{Fixture, reply, suggest};
@@ -421,6 +421,84 @@ fn cited_numbers_open_the_manual_section_they_stand_for() {
     );
 }
 
+/// The guided sections an answer offers, by title.
+fn offered(f: &mut Fixture) -> Vec<String> {
+    let mut titles: Vec<_> = nodes(&f.frame(vec![]))
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+        .filter_map(|(_, node)| Some(node.label()?.strip_prefix("Show me: ")?.to_owned()))
+        .collect();
+    titles.sort();
+    titles
+}
+
+// GroundedPrompt.cs:166-180.
+#[test]
+fn f2032_an_answer_offers_the_steps_of_the_sections_it_uses() {
+    let question = "How do I record audio?";
+    let hits = search_manual_in_language(question, "en", 4, &Cancellation::default()).unwrap();
+    let guided = |hit: &&ndms_assistant::ManualHit| {
+        ndms_assistant::manual_topic(hit.source).is_some_and(|topic| !topic.steps.is_empty())
+    };
+    let mut all: Vec<_> = hits
+        .iter()
+        .filter(guided)
+        .map(|hit| hit.title.to_owned())
+        .collect();
+    all.sort();
+    assert!(all.len() > 1, "{all:?}");
+    let first = hits.iter().position(|hit| guided(&hit)).unwrap();
+    let title = hits[first].title;
+
+    // Cited, only that section. The chat's text stays as the model gets it.
+    let (mut f, listener) = connected(Mode::Ask);
+    f.ask(question);
+    let (stream, _) = accept(&listener);
+    reply(
+        stream,
+        json!({"content":format!("Use File [{}].", first + 1)}),
+    );
+    f.wait_for(&format!("Show me: {title}"));
+    assert_eq!(offered(&mut f), [title]);
+    assert!(
+        !f.panel.history.for_model()[1]
+            .to_string()
+            .contains("Show me")
+    );
+    assert_eq!(f.panel.manual_anchor(), None);
+    let view = f.frame(vec![]);
+    let show = activate(&view, &format!("Show me: {title}"), Action::Click);
+    let topic = ndms_assistant::manual_topic(hits[first].source).unwrap();
+    let anchor = topic.steps[0].anchor.as_str();
+    assert!(matches!(
+        f.frame_action(vec![show]),
+        Some(AssistantAction::Guide(shown)) if shown == anchor
+    ));
+    assert_eq!(f.panel.manual_anchor(), Some(anchor));
+    assert_no_request(&listener);
+
+    // Nothing cited, every section with steps.
+    let (mut f, listener) = connected(Mode::Ask);
+    f.ask(question);
+    let (stream, _) = accept(&listener);
+    reply(stream, json!({"content":"Use the File menu."}));
+    f.wait_for("Use the File menu.");
+    assert_eq!(offered(&mut f), all);
+
+    // An answer about the project offers none unless it cites one.
+    let (mut f, listener) = connected(Mode::Ask);
+    f.click("Offer tools");
+    f.ask(question);
+    let (stream, _) = accept(&listener);
+    suggest(stream, "read", "get_transport", json!({}));
+    f.wait_for("Continue with result");
+    f.click("Continue with result");
+    let (stream, _) = accept(&listener);
+    reply(stream, json!({"content":"The tempo is 120."}));
+    f.wait_for("The tempo is 120.");
+    assert_eq!(offered(&mut f), Vec::<String>::new());
+}
+
 #[test]
 fn a_failed_question_searches_the_manual_in_its_place() {
     let (mut f, listener) = connected(Mode::Ask);
@@ -442,15 +520,23 @@ fn a_failed_question_searches_the_manual_in_its_place() {
 }
 
 impl Fixture {
-    /// Like `frame`, for a frame that may ask for a manual search.
-    fn frame_for_search(&mut self) {
+    /// Like `frame`, for a frame that may ask for something outside the panel.
+    fn frame_action(&mut self, events: Vec<egui::Event>) -> Option<AssistantAction> {
         let mut action = None;
-        let _ = self.ctx().run(egui::RawInput::default(), |ctx| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = self.ctx().run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 action = self.panel.show(ui, Some(&self.session), false, None);
             });
         });
-        if let Some(action) = action {
+        action
+    }
+
+    fn frame_for_search(&mut self) {
+        if let Some(action) = self.frame_action(vec![]) {
             assert!(!self.panel.dispatch(action, Some(&mut self.session), false));
         }
     }

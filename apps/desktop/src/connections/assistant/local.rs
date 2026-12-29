@@ -179,11 +179,21 @@ impl Pending {
     fn partial(&self) -> Option<Turn> {
         let text = self.partial.trim();
         (!text.is_empty()).then_some(())?;
-        Some(Turn::message(
-            self.question()?.to_owned(),
-            self.grounding.cite(text),
-        ))
+        Some(self.message(self.question()?, text))
     }
+
+    /// The reply for the chat. After a tool call it is about the project, so it offers only the
+    /// steps of sections it cites (ModelResponder.cs:169).
+    fn message(&self, question: &str, text: &str) -> Turn {
+        let after_tools = self.run.as_ref().is_some_and(|run| run.steps() > 0);
+        message(&self.grounding, question, text, after_tools)
+    }
+}
+
+fn message(grounding: &Grounding, question: &str, text: &str, only_cited: bool) -> Turn {
+    let answer = grounding.cite(text);
+    let guides = grounding.guides(&answer, only_cited);
+    Turn::message(question.to_owned(), answer).with_guides(guides)
 }
 
 impl Drop for Pending {
@@ -873,7 +883,7 @@ impl LocalPanel {
                 run.chat.answered();
                 let question = run.offer.question.clone();
                 let words = (!text.trim().is_empty())
-                    .then(|| Turn::message(question, pending.grounding.cite(&text)));
+                    .then(|| message(&pending.grounding, &question, &text, true));
                 run.take(text, calls);
                 match run.next_call() {
                     Ok(call) => Some(Reply::Tool(words.map(Turn::before_tools), Box::new(call))),
@@ -885,10 +895,9 @@ impl LocalPanel {
             }
             Ok(ModelReply::Text(answer)) => match pending.target {
                 Some(target) if pending.run.is_none() => Some(Reply::Act(target, answer)),
-                _ => Some(Reply::Message(Turn::message(
-                    pending.question()?.to_owned(),
-                    pending.grounding.cite(&answer),
-                ))),
+                _ => Some(Reply::Message(
+                    pending.message(pending.question()?, &answer),
+                )),
             },
             Err(AssistantError::Cancelled) => None,
             Err(error) => {

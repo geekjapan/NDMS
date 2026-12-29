@@ -323,7 +323,7 @@ impl Run {
         }
     }
 
-    fn steps(&self) -> usize {
+    pub fn steps(&self) -> usize {
         self.chat.steps() + self.done.len()
     }
 

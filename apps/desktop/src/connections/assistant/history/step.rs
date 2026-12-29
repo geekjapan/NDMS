@@ -49,6 +49,7 @@ impl Turn {
             answer: String::new(),
             before_tools: false,
             summary: false,
+            guides: Vec::new(),
             step: Some(Step {
                 tool,
                 arguments,

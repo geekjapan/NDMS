@@ -7,6 +7,7 @@ use std::{
 };
 
 use eframe::egui::{self, Ui};
+use ndms_assistant::{ManualTopic, manual_topic};
 use ndms_project::{LockedFile, ProjectDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ mod step;
 
 const VERSION: u32 = 1;
 const MAX_CHATS: usize = 32;
+const MAX_GUIDES: usize = 4;
+const MAX_GUIDE: usize = 512;
 /// Tool steps count too, and one request can have 25 of them.
 const MAX_TURNS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -37,6 +40,9 @@ pub(super) struct Turn {
     /// The answer is the model's summary of everything before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     summary: bool,
+    /// Manual sections with steps the app can point at, offered below the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guides: Vec<String>,
 }
 
 impl Turn {
@@ -47,7 +53,12 @@ impl Turn {
             step: None,
             before_tools: false,
             summary: false,
+            guides: Vec::new(),
         }
+    }
+
+    pub(super) fn with_guides(self, guides: Vec<String>) -> Self {
+        Self { guides, ..self }
     }
 
     fn summary(text: String) -> Self {
@@ -69,7 +80,12 @@ impl Turn {
             return self.question.is_empty()
                 && self.step.is_none()
                 && !self.before_tools
+                && self.guides.is_empty()
                 && valid_text(&self.answer, MAX_ANSWER);
+        }
+        if self.guides.len() > MAX_GUIDES || self.guides.iter().any(|guide| guide.len() > MAX_GUIDE)
+        {
+            return false;
         }
         valid_text(&self.question, MAX_QUESTION)
             && match &self.step {
@@ -615,10 +631,16 @@ impl History {
         select.is_some()
     }
 
-    pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) {
+    /// Show the chat and return the manual section whose steps the user asked to see.
+    pub(super) fn show_transcript(
+        &self,
+        ui: &mut Ui,
+        running: Option<&Turn>,
+    ) -> Option<ManualTopic> {
         if self.draft.turns.len() <= self.first_visible && running.is_none() {
-            return;
+            return None;
         }
+        let mut chosen = None;
         egui::ScrollArea::vertical()
             .id_salt(("assistant-chat-transcript", self.current))
             .max_height(170.0)
@@ -648,9 +670,17 @@ impl History {
                         } else {
                             super::markdown::reply(ui, &turn.answer);
                         }
+                        let guides = turn.guides.iter().filter_map(|guide| manual_topic(guide));
+                        for topic in guides.filter(|topic| !topic.steps.is_empty()) {
+                            let label = format!("Show me: {}", topic.hit.title);
+                            if ui.add(theme::quiet_button(label)).clicked() {
+                                chosen = Some(topic);
+                            }
+                        }
                     });
                 }
             });
+        chosen
     }
 }
 
