@@ -150,10 +150,30 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
             })
             .unwrap();
         assert!(
-            events
-                .iter()
-                .any(|(at, kind)| *at == 0
-                    && matches!(kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+            matches!(
+                events[..],
+                [
+                    (0, MidiEventKind::AllNotesOff),
+                    (
+                        0,
+                        MidiEventKind::ControlChange {
+                            controller: 64,
+                            value: 0
+                        }
+                    ),
+                    (0, MidiEventKind::NoteOn { pitch: 60, .. }),
+                    (
+                        0,
+                        MidiEventKind::ControlChange {
+                            controller: 64,
+                            value: 127
+                        }
+                    ),
+                    (0, MidiEventKind::PitchBend { value: 12288 }),
+                    ..
+                ]
+            ),
+            "{events:?}"
         );
         let controls: Vec<_> = events
             .iter()
@@ -161,6 +181,37 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
             .collect();
         assert_eq!(controls, [(0, (64, 0)), (0, (64, 127)), (0, (128, 12288))]);
     }
+}
+
+#[test]
+fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{
+            "lengthBeats":1,
+            "notes":[{"pitch":60,"start":0.5,"length":0.25}],
+            "events":[{"beat":0.5,"controller":1,"value":19}],
+            "controllers":[{"ctl":128,"beats":[0.5],"values":[0.5]}]
+        }]}]),
+        Value::Null,
+    );
+    let kinds: Vec<_> = arrangement(&midi, 64)
+        .into_iter()
+        .filter_map(|(frame, event)| (frame == 250).then_some(event.kind))
+        .collect();
+    assert!(
+        matches!(
+            kinds[..],
+            [
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 19
+                },
+                MidiEventKind::NoteOn { pitch: 60, .. },
+                MidiEventKind::PitchBend { value: 12288 }
+            ]
+        ),
+        "{kinds:?}"
+    );
 }
 
 #[test]
