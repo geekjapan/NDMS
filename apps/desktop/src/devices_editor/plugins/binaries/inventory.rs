@@ -10,14 +10,17 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
+    time::Duration,
 };
 
 use ndms_plugins::{ApprovedBinary, OpenCancellation, PluginDescriptor, PluginError, PluginId};
 
-use super::{WORKER_TIMEOUT, worker};
+use super::worker;
 use crate::settings::plugin_scan::{Roots, Store};
 
 const MAX_WORKERS: usize = 4;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const SOLO_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(super) struct Job {
@@ -37,6 +40,7 @@ pub(super) enum Outcome {
     OutOfScope,
     Expired,
     Timeout,
+    NoAnswer,
     Failed,
 }
 
@@ -62,7 +66,7 @@ impl Counts {
             Outcome::Found(_) => self.refreshed += 1,
             Outcome::OutOfScope | Outcome::Expired => self.removed += 1,
             Outcome::Timeout => self.timed_out += 1,
-            Outcome::Failed => self.failed += 1,
+            Outcome::NoAnswer | Outcome::Failed => self.failed += 1,
         }
     }
 }
@@ -145,7 +149,7 @@ impl Scan {
                     ..Counts::default()
                 });
                 let counts_for_log = &counts;
-                let run = |job: &Job, cancellation: &OpenCancellation| {
+                let run = |job: &Job, cancellation: &OpenCancellation, timeout: Duration| {
                     let approval = &job.approval;
                     if job.from_settings {
                         match roots.contains(approval.format(), approval.source_path()) {
@@ -160,7 +164,7 @@ impl Scan {
                             ndms_plugins::scan_binary_cancellable(
                                 path,
                                 approval,
-                                WORKER_TIMEOUT,
+                                timeout,
                                 cancellation,
                             )
                         },
@@ -179,6 +183,9 @@ impl Scan {
                         Err(_) if running.cancelled() => Outcome::Failed,
                         Err(_) if approval.validate_for_launch().is_err() => Outcome::Expired,
                         Err(PluginError::Timeout) => Outcome::Timeout,
+                        Err(PluginError::WorkerExit(_) | PluginError::Protocol(_)) => {
+                            Outcome::NoAnswer
+                        }
                         Err(_) => Outcome::Failed,
                     }
                 };
@@ -187,7 +194,9 @@ impl Scan {
                         Outcome::Found(items) => {
                             store.record(&job.approval, job.from_settings, Some(items))
                         }
-                        Outcome::Timeout | Outcome::Failed if scanner.is_ok() => {
+                        Outcome::Timeout | Outcome::NoAnswer | Outcome::Failed
+                            if scanner.is_ok() =>
+                        {
                             store.record(&job.approval, job.from_settings, None)
                         }
                         _ => {}
@@ -231,19 +240,24 @@ fn run_jobs(
     jobs: &[Job],
     workers: usize,
     control: &Control,
-    scan: &(impl Fn(&Job, &OpenCancellation) -> Outcome + Sync),
+    scan: &(impl Fn(&Job, &OpenCancellation, Duration) -> Outcome + Sync),
     report: impl Fn(&Job, Outcome) + Sync,
 ) -> usize {
     let next = AtomicUsize::new(0);
     let retries = Mutex::new(Vec::new());
+    let timeout = if jobs.len() == 1 {
+        SOLO_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
     let work = |slot| {
         while !control.cancelled() {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(job) = jobs.get(index) else { break };
-            let Some(outcome) = control.run(slot, |cancel| scan(job, cancel)) else {
+            let Some(outcome) = control.run(slot, |cancel| scan(job, cancel, timeout)) else {
                 break;
             };
-            if matches!(outcome, Outcome::Timeout) && jobs.len() > 1 {
+            if matches!(outcome, Outcome::Timeout | Outcome::NoAnswer) && jobs.len() > 1 {
                 retries.lock().unwrap().push(index);
             } else {
                 report(job, outcome);
@@ -260,7 +274,7 @@ fn run_jobs(
     let mut attempted = 0;
     for index in retries.into_inner().unwrap() {
         let job = &jobs[index];
-        let Some(outcome) = control.run(0, |cancel| scan(job, cancel)) else {
+        let Some(outcome) = control.run(0, |cancel| scan(job, cancel, SOLO_TIMEOUT)) else {
             break;
         };
         attempted += 1;
@@ -290,7 +304,7 @@ fn write_log(dir: &Path, counts: &Counts, retries: usize, cancelled: bool) -> io
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Condvar, time::Duration};
+    use std::sync::Condvar;
 
     use ndms_plugins::{BinaryFormat, StagedBinary};
 
@@ -327,7 +341,7 @@ mod tests {
             &jobs,
             4,
             &Control::default(),
-            &|job, _| {
+            &|job, _, timeout| {
                 let Classes::Retry(Some(PluginId::Vst2(index))) = job.classes else {
                     panic!("wrong fixture")
                 };
@@ -349,14 +363,18 @@ mod tests {
                         .unwrap();
                     assert_eq!(*arrivals, 4, "four scans must overlap");
                 }
+                assert_eq!(
+                    timeout,
+                    Duration::from_secs(if attempt == 2 { 120 } else { 30 })
+                );
                 if attempt == 2 {
                     assert_eq!(parallel, 1, "the timeout retry must run alone");
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
-                if index == 0 && attempt == 1 {
-                    Outcome::Timeout
-                } else {
-                    Outcome::Found(Vec::new())
+                match (index, attempt) {
+                    (0, 1) => Outcome::Timeout,
+                    (1, 1) => Outcome::NoAnswer,
+                    _ => Outcome::Found(Vec::new()),
                 }
             },
             |_, outcome| {
@@ -364,8 +382,8 @@ mod tests {
                 completed.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(retries, 1);
-        assert_eq!(calls.into_inner().unwrap(), [2, 1, 1, 1, 1, 1]);
+        assert_eq!(retries, 2);
+        assert_eq!(calls.into_inner().unwrap(), [2, 2, 1, 1, 1, 1]);
         assert_eq!(completed.into_inner(), 6);
     }
 
@@ -387,7 +405,7 @@ mod tests {
             &jobs,
             1,
             &control,
-            &|_, _| {
+            &|_, _, _| {
                 ran.fetch_add(1, Ordering::Relaxed);
                 control.cancel();
                 Outcome::Timeout
@@ -497,19 +515,9 @@ exec /bin/sleep 30
         )
         .unwrap();
         fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
-        let jobs = ["one.so", "two.so"].map(|name| {
-            let path = root.path().join(name);
-            fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &path).unwrap();
-            Job {
-                approval: StagedBinary::stage(BinaryFormat::Vst2, &path)
-                    .unwrap()
-                    .approve(),
-                from_settings: false,
-                classes: Classes::Retry(None),
-            }
-        });
+        let jobs = two_fixtures(root.path());
         let scan = Scan::start_with(
-            jobs.into(),
+            jobs,
             Roots::default(),
             None,
             Arc::new(Store::new(Some(root.path()))),
@@ -517,7 +525,7 @@ exec /bin/sleep 30
         )
         .unwrap();
         let Event::Completed(job, Outcome::Found(plugins)) =
-            scan.events.recv_timeout(WORKER_TIMEOUT).unwrap()
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
             panic!("first scan did not return a plug-in");
         };
@@ -545,12 +553,78 @@ exec /bin/sleep 30
         assert!(scan.events.try_recv().is_err());
         scan.cancel();
         assert!(matches!(
-            scan.events.recv_timeout(WORKER_TIMEOUT).unwrap(),
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
             Event::Finished {
                 cancelled: true,
                 ..
             }
         ));
         assert_eq!(records(), paths);
+    }
+    #[cfg(target_os = "linux")]
+    fn two_fixtures(root: &Path) -> Vec<Job> {
+        ["one.so", "two.so"]
+            .into_iter()
+            .map(|name| {
+                let path = root.join(name);
+                fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &path).unwrap();
+                Job {
+                    approval: StagedBinary::stage(BinaryFormat::Vst2, &path)
+                        .unwrap()
+                        .approve(),
+                    from_settings: false,
+                    classes: Classes::Retry(None),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a sibling scanner and the self-built VST2 fixture"]
+    fn f1676_no_reply_retries_alone_and_records_only_the_final_results() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("probe");
+        symlink(
+            worker("ndms-plugin-scan").unwrap(),
+            scanner.with_extension("real"),
+        )
+        .unwrap();
+        fs::write(
+            &scanner,
+            br#"#!/bin/sh
+if /bin/mkdir "$0.first" 2>/dev/null; then exit 17; fi
+exec "$0.real" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
+        let logs = root.path().join("logs");
+        let scan = Scan::start_with(
+            two_fixtures(root.path()),
+            Roots::default(),
+            Some(logs.clone()),
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::Completed(_, Outcome::Found(_))
+            ));
+        }
+        assert!(matches!(
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Finished {
+                cancelled: false,
+                log_failed: false
+            }
+        ));
+        assert_eq!(
+            fs::read_to_string(logs.join("plugin-scan.log")).unwrap(),
+            "approved_scan total=2 completed=2 refreshed=2 removed=0 failed=0 timed_out=0 retried=1 cancelled=false\n"
+        );
     }
 }
