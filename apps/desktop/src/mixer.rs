@@ -63,6 +63,11 @@ pub(crate) fn map_mix_previews(
     stereo_map::mix_previews(ctx, stamp).chain(track_faders::take_touch(ctx, stamp))
 }
 
+/// Let the output follow a master fader while it is held, as `CreateMasterFader` in Nota does.
+pub(crate) fn hold_master_volume(ctx: &egui::Context, stamp: Stamp, volume: f64) {
+    track_faders::hold(ctx, stamp, ndms_remote::Fader::MasterVolume, volume);
+}
+
 pub(crate) fn view_selector(ui: &mut Ui) {
     let map_selected = map_selected(ui.ctx());
     for (view, label) in [
@@ -1457,6 +1462,9 @@ fn master(
                 stamp,
             );
             if let Some((volume, released)) = touch {
+                if !released {
+                    hold_master_volume(ui.ctx(), stamp, volume);
+                }
                 crate::record::parameters::touch(
                     ui.ctx(),
                     stamp,
@@ -2203,6 +2211,34 @@ mod tests {
         dock.frame(vec![click(&edited, "Undo")]);
         assert!(!dock.session().can_undo());
         assert!(dock.session().document().manifest()["master"]["pan"].is_null());
+    }
+
+    /// `MixerView` in Nota sets the master volume on every change of its fader.
+    #[test]
+    fn f1952_master_gain_is_heard_while_it_is_dragged_and_saved_once() {
+        let mut dock = Dock::new(ProjectDocument::new(), vec2(940.0, 620.0));
+        let output = dock.frame(vec![]);
+        let at = parity_tests::point(&output, "Master gain");
+        let to = at + vec2(-20., 0.);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let stamp = dock.session().stamp();
+        dock.frame(vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(to)]);
+        let held: Vec<_> = map_mix_previews(&dock.ctx, stamp).collect();
+        let [(ndms_remote::Fader::MasterVolume, volume)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert!(volume < 1.);
+        assert_eq!(dock.session().stamp(), stamp);
+        dock.frame(vec![pointer(to, false)]);
+        let saved = &dock.session().document().manifest()["transport"]["masterVolume"];
+        assert_eq!(saved.as_f64(), Some(volume));
+        assert_eq!(dock.session().stamp().revision, stamp.revision + 1);
     }
 
     fn automation_menu(dock: &mut Dock, name: &str) -> egui::FullOutput {

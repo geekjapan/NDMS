@@ -527,8 +527,12 @@ impl Bar<'_> {
                         )
                         .ui(ui, |ui| {
                             if !fit.hidden.is_empty() {
+                                let room = (ui.ctx().content_rect().height() - 90.0).max(40.0);
+                                // A new popup offers 400 points. Without a minimum the menu keeps
+                                // that height and hides its last rows on a tall screen.
                                 egui::ScrollArea::vertical()
-                                    .max_height((ui.ctx().content_rect().height() - 90.0).max(40.0))
+                                    .max_height(room)
+                                    .min_scrolled_height(room)
                                     .show(ui, |ui| {
                                         for part in fit.hidden() {
                                             let row = ui.push_id(part, |ui| {
@@ -915,6 +919,8 @@ impl Bar<'_> {
                                 stamp,
                                 vec![Command::SetMasterVolume { volume }],
                             ));
+                        } else if fader.dragged() && volume != original {
+                            mixer::hold_master_volume(&ctx, stamp, volume);
                         }
                     });
                 });

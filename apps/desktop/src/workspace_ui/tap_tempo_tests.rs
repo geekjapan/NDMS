@@ -406,6 +406,68 @@ fn f1952_transport_overflow_fits_and_executes_shed_controls() {
     assert!(bounds(&output, "Interface scale 100%").is_some());
 }
 
+/// `MainWindow.axaml.cs` 971: one fader for the bar and the menu, applied on every change.
+#[test]
+fn f1952_the_master_faders_of_the_bar_and_the_menu_are_heard_while_they_are_dragged() {
+    for (width, name) in [(2600.0, "Master volume"), (470.0, "Master")] {
+        let mut ui = TransportUi::new(ProjectDocument::new());
+        // The menu must fit, so that the pointer reaches its last rows.
+        (ui.width, ui.height) = (width, 1600.0);
+        ui.frame(1.0, vec![]);
+        let slider = |output: &FullOutput, name: &str| {
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            let node = tree.nodes.iter().find(|(_, node)| {
+                node.label() == Some(name)
+                    && (name.starts_with("More") || node.supports_action(AccessAction::SetValue))
+            });
+            node.and_then(|(_, node)| node.bounds()).map(|rect| {
+                Rect::from_min_max(
+                    pos2(rect.x0 as f32, rect.y0 as f32),
+                    pos2(rect.x1 as f32, rect.y1 as f32),
+                )
+            })
+        };
+        let output = ui.frame(1.1, vec![]);
+        if name == "Master" {
+            let more = slider(&output, "More transport controls").expect("the ⋯ menu");
+            let at = more.center();
+            ui.frame(1.2, vec![Event::PointerMoved(at), pointer(at, true)]);
+            ui.frame(1.21, vec![pointer(at, false)]);
+            ui.frame(1.3, vec![]);
+        }
+        let output = ui.frame(1.4, vec![]);
+        let rail = slider(&output, name).unwrap_or_else(|| panic!("{name}"));
+        let at = |part: f32| pos2(rail.left() + part * rail.width(), rail.center().y);
+        let stamp = |ui: &TransportUi| ui.app.workspace.as_ref().unwrap().session.stamp();
+        let before = stamp(&ui);
+        let held =
+            |ui: &TransportUi| crate::mixer::map_mix_previews(&ui.ctx, before).collect::<Vec<_>>();
+        ui.frame(
+            2.0,
+            vec![Event::PointerMoved(at(0.6)), pointer(at(0.6), true)],
+        );
+        let mut volumes = Vec::new();
+        for (step, part) in [0.4, 0.2].into_iter().enumerate() {
+            ui.frame(2.1 + step as f64 * 0.1, vec![Event::PointerMoved(at(part))]);
+            let [(ndms_remote::Fader::MasterVolume, volume)] = held(&ui)[..] else {
+                panic!("{name}: the output does not follow the fader");
+            };
+            volumes.push(volume);
+        }
+        assert!(
+            volumes[0] > volumes[1] && volumes[1] < 1.,
+            "{name} {volumes:?}"
+        );
+        assert_eq!(stamp(&ui), before, "{name}: saved before the release");
+        ui.frame(2.4, vec![pointer(at(0.2), false)]);
+        assert!(held(&ui).is_empty(), "{name}");
+        assert_eq!(stamp(&ui).revision, before.revision + 1, "{name}");
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        let saved = &session.document().manifest()["transport"]["masterVolume"];
+        assert_eq!(saved.as_f64(), Some(volumes[1]), "{name}");
+    }
+}
+
 #[test]
 fn f1952_transport_menu_matches_the_hidden_controls_in_bar_order() {
     const PARTS: &[(&str, &str)] = &[
