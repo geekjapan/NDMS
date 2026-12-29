@@ -45,9 +45,14 @@ pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
 
 pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
 pub(crate) use midi_input::show as midi_source_picker;
-pub(crate) use stereo_map::{
-    cancel_gesture as cancel_map_gesture, mix_previews as map_mix_previews,
-};
+pub(crate) use stereo_map::cancel_gesture as cancel_map_gesture;
+
+pub(crate) fn map_mix_previews(
+    ctx: &egui::Context,
+    stamp: Stamp,
+) -> impl Iterator<Item = (ndms_remote::Fader, f64)> {
+    stereo_map::mix_previews(ctx, stamp).chain(track_faders::take_touch(ctx, stamp))
+}
 
 pub(crate) fn view_selector(ui: &mut Ui) {
     let map_selected = map_selected(ui.ctx());
@@ -1277,7 +1282,10 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     }
     if response.drag_stopped() {
         return previous
-            .filter(|drag| drag.from != value)
+            .filter(|drag| {
+                drag.from != value
+                    || track_faders::automated(session, None, AutomationLaneKey(1, -1, -1))
+            })
             .filter(|_| ui.input(|input| input.pointer.primary_released()))
             .map(|_| value);
     }
@@ -2214,6 +2222,113 @@ mod tests {
         assert_eq!(dock.session().stamp(), stamp);
         assert_eq!(dock.session().document().manifest(), project.manifest());
         assert!(!dock.session().can_undo());
+    }
+
+    #[test]
+    fn f1028_returning_to_the_automated_gain_takes_over_without_editing_the_curve() {
+        use ndms_remote::Fader;
+        let project = automation_ramp();
+        for cancel in [false, true] {
+            let mut dock = Dock::new(project.clone(), vec2(1020.0, 780.0));
+            dock.ctx.data_mut(|data| {
+                data.insert_persisted(Id::new("mixer-strip-layout"), StripLayout::Compact)
+            });
+            let name = "Keys gain, linear multiplier";
+            let frame = dock.frame(vec![]);
+            let start = parity_tests::point(&frame, name);
+            let away = start + vec2(0., 30.);
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let stamp = dock.session().stamp();
+            let track = dock.session().track_id(0).unwrap();
+            dock.frame(vec![egui::Event::PointerMoved(start), pointer(start, true)]);
+            dock.frame(vec![egui::Event::PointerMoved(away)]);
+            assert_eq!(
+                map_mix_previews(&dock.ctx, stamp).collect::<Vec<_>>(),
+                [(Fader::Volume(track), 0.)]
+            );
+            dock.app.playback.seek(4.);
+            dock.frame(vec![egui::Event::PointerMoved(start)]);
+            assert_eq!(
+                map_mix_previews(&dock.ctx, stamp).collect::<Vec<_>>(),
+                [(Fader::Volume(track), 0.25)]
+            );
+            assert_eq!(dock.session().stamp(), stamp);
+            if cancel {
+                dock.frame(vec![key(egui::Key::Escape)]);
+                dock.frame(vec![egui::Event::PointerMoved(away)]);
+                assert!(map_mix_previews(&dock.ctx, stamp).next().is_none());
+            }
+            dock.frame(vec![pointer(start, false)]);
+            assert!(map_mix_previews(&dock.ctx, stamp).next().is_none());
+            assert_eq!(dock.session().track_mix_overrides(track), [!cancel, false]);
+            if !cancel {
+                let next = dock.session().stamp();
+                assert_eq!(
+                    dock.session().document().manifest()["tracks"][0]["volume"],
+                    0.25
+                );
+                assert_eq!(
+                    dock.session().document().manifest()["tracks"][0]["automation"],
+                    project.manifest()["tracks"][0]["automation"]
+                );
+                let session = &mut dock.app.workspace.as_mut().unwrap().session;
+                let undone = session.undo(next).unwrap();
+                assert!(!session.can_undo());
+                assert_eq!(session.document().manifest(), project.manifest());
+                session.redo(undone).unwrap();
+                assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.25);
+                dock.app
+                    .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
+            } else {
+                assert_eq!(dock.session().stamp(), stamp);
+                assert!(!dock.session().can_undo());
+            }
+            assert_eq!(
+                control(&dock.frame(vec![]), name).1.numeric_value(),
+                Some(1.25)
+            );
+        }
+    }
+
+    #[test]
+    fn f1028_same_saved_pan_only_takes_over_an_existing_lane() {
+        for automated in [false, true] {
+            let project = automation_ramp();
+            let mut manifest = project.manifest().clone();
+            let track = &mut manifest["tracks"][0];
+            track["pan"] = json!(0.);
+            track["automation"][1]["points"] = if automated {
+                json!([{"beat":0,"value":0.},{"beat":4,"value":1.}])
+            } else {
+                json!([])
+            };
+            let project = project.with_manifest(manifest).unwrap();
+            let mut dock = Dock::new(project.clone(), vec2(1020., 780.));
+            let track = dock.session().track_id(0).unwrap();
+            let frame = dock.frame(vec![]);
+            let start = parity_tests::point(&frame, "Keys pan, left to right");
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            dock.frame(vec![egui::Event::PointerMoved(start), pointer(true)]);
+            dock.frame(vec![egui::Event::PointerMoved(start + vec2(20., 0.))]);
+            dock.frame(vec![egui::Event::PointerMoved(start)]);
+            dock.frame(vec![pointer(false)]);
+            assert_eq!(
+                dock.session().track_mix_overrides(track),
+                [false, automated]
+            );
+            assert!(!dock.session().can_undo());
+            assert_eq!(dock.session().document().manifest(), project.manifest());
+        }
     }
 
     #[test]
