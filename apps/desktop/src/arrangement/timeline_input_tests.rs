@@ -672,6 +672,8 @@ fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
 #[test]
 fn dragging_below_the_last_row_previews_then_moves_in_source_order() {
     let mut ui = Harness::new(48.);
+    // Keep the two new rows in view above the measured mixer without scrolling.
+    ui.screen.max.y = 1120.;
     let initial = ui.frame(vec![]);
     let a = bounds(control(&initial, "Phrase").1);
     let b = bounds(control(&initial, "Alternate").1);

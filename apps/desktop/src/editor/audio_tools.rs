@@ -141,7 +141,7 @@ impl AudioTools {
             && Some(address.lane) == self.lane
         {
             panel.shown = true;
-            panel.picked = section;
+            panel.pick(section);
         }
     }
 
@@ -152,6 +152,7 @@ impl AudioTools {
         section: side_panel::Section,
         material: Material,
         show_time: bool,
+        picked: bool,
     ) {
         if let Some(lane) = self.lane {
             let bounds = Bounds {
@@ -162,25 +163,27 @@ impl AudioTools {
             self.sync_selection(&authored, bounds);
             let items = self.items(&authored, bounds);
             if section == side_panel::Section::EnvelopePoints {
+                let count = items.iter().filter(|i| i.selected).count();
+                let detail = match (count, items.len()) {
+                    (0, 1) => "1 point".into(),
+                    (0, all) => format!("{all} points"),
+                    (_, all) => format!("{count} of {all} selected"),
+                };
+                section.heading(ui, &detail);
                 let change = ui
                     .push_id(lane.field(), |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(ui.available_height())
-                            .show(ui, |ui| {
-                                ui.add_enabled_ui(self.held.is_none(), |ui| {
-                                    points::section(
-                                        ui,
-                                        target,
-                                        material,
-                                        show_time,
-                                        &items,
-                                        bounds,
-                                        self.controls.range,
-                                    )
-                                })
-                                .inner
-                            })
-                            .inner
+                        ui.add_enabled_ui(self.held.is_none(), |ui| {
+                            points::section(
+                                ui,
+                                target,
+                                material,
+                                show_time,
+                                &items,
+                                bounds,
+                                self.controls.range,
+                            )
+                        })
+                        .inner
                     })
                     .inner;
                 self.controls
@@ -193,6 +196,7 @@ impl AudioTools {
                 &items,
                 bounds,
                 (target.id, target.session.stamp()),
+                picked,
             );
         }
     }

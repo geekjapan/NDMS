@@ -354,12 +354,14 @@ impl Default for ShapeOptions {
     }
 }
 
+pub(super) fn selected_range(items: &[Item], bounds: Bounds) -> Option<TimeRange> {
+    let (first, last, _, _) = span(items)?;
+    TimeRange::between(first.beat, last.beat, bounds)
+}
+
 impl ShapeOptions {
     pub fn insert(self, items: &[Item], range: Option<TimeRange>, bounds: Bounds) -> Vec<Item> {
-        let placement = range.or_else(|| {
-            let (first, last, _, _) = span(items)?;
-            TimeRange::between(first.beat, last.beat, bounds)
-        });
+        let placement = range.or_else(|| selected_range(items, bounds));
         let range = placement.unwrap_or(TimeRange {
             start: 0.0,
             end: bounds.length,

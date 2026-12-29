@@ -1645,7 +1645,8 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
             RawInput {
                 events,
                 time: Some(time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                // The fourth row must be visible immediately after hovering Session.
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 980.))),
                 ..Default::default()
             },
             |ctx| {

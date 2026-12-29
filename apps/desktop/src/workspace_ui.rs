@@ -10,7 +10,9 @@ use std::{path::PathBuf, time::Instant};
 use crate::edit_grid::GridTarget;
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
-use crate::settings::{ConnectionPage, Language, Preferences, Shortcut, Translation};
+use crate::settings::{
+    ConnectionPage, Language, Preferences, SessionGridOrientation, Shortcut, Translation,
+};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
@@ -50,6 +52,8 @@ mod transport_readouts_tests;
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
 pub(crate) use theme_offscreen::{PreviewScene, ScriptPreviews, render_theme};
+
+const INITIAL_SCENE_ROWS: usize = 8;
 
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
 
@@ -111,9 +115,17 @@ impl Desktop {
                 .is_some_and(|workspace| !workspace.editor.is_floating())
     }
 
-    fn mixer_fits(detail_docked: bool, height: f32) -> bool {
+    fn mixer_fits(ctx: &Context, detail_docked: bool, height: f32) -> bool {
+        // If the native window is already smaller than both panels, keep a short
+        // scrollable mixer while its toolbar and a few control rows still fit.
+        let short = dock::MIXER_HEADER
+            + 3. * (ctx.style().spacing.interact_size.y + ctx.style().spacing.item_spacing.y);
         !detail_docked
-            || height >= dock::DETAIL_MAIN_HEIGHT + dock::MIXER_MIN_HEIGHT + detail::Tab::MIN_HEIGHT
+            || height
+                >= dock::DETAIL_MAIN_HEIGHT
+                    + dock::mixer_grip(ctx) as f32
+                    + dock::mixer_heights(ctx).minimum.min(short)
+                    + detail::Tab::MIN_HEIGHT
     }
 
     fn can_maximize_clip(&self) -> bool {
@@ -256,10 +268,10 @@ impl Desktop {
             let full_width_docks =
                 self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
             let maximized = self.clip_maximized;
-            let mixer_docked = self.show_mixer
-                && !self.detached
-                && !maximized
-                && Self::mixer_fits(detail_docked, ctx.available_rect().height());
+            let mixer_requested = self.show_mixer && !self.detached && !maximized;
+            dock::fit_main_window(ctx, mixer_requested, detail_docked);
+            let mixer_docked = mixer_requested
+                && Self::mixer_fits(ctx, detail_docked, ctx.available_rect().height());
             if maximized || full_width_docks && detail_docked {
                 self.detail_dock(ctx, actions, mixer_docked);
             }
@@ -319,6 +331,7 @@ impl Desktop {
                 mixer_visible |= self.mixer_window(ctx, actions);
             }
         } else {
+            dock::fit_main_window(ctx, false, false);
             self.device_editor.close_window();
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
@@ -754,7 +767,8 @@ impl Desktop {
             reveal_mixer: false,
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
-        transport.mixer_fits = Self::mixer_fits(detail_docked, available.height() - fit.height());
+        transport.mixer_fits =
+            Self::mixer_fits(ctx, detail_docked, available.height() - fit.height());
         egui::TopBottomPanel::top("transport")
             .exact_height(fit.height())
             .frame(frame)
@@ -998,6 +1012,21 @@ impl Desktop {
                             }
                         }
                         runtime.connectable &= session_can_start;
+                        if self.show_mixer
+                            && !self.detached
+                            && self.settings.current.session_grid == SessionGridOrientation::Down
+                        {
+                            let rows = crate::studio::scene_count(&workspace.session)
+                                .min(INITIAL_SCENE_ROWS)
+                                as f32;
+                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                            let gaps = rows + 4.;
+                            let shortfall = (gaps + 2.) * row - ui.available_height();
+                            if shortfall > 0. {
+                                ui.spacing_mut().item_spacing.y =
+                                    (ui.spacing().item_spacing.y - shortfall / gaps).max(1.);
+                            }
+                        }
                         self.studio.show_session_with_layout(
                             ui,
                             &workspace.session,
@@ -1566,7 +1595,7 @@ impl Desktop {
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
-            dock::MIXER_MIN_HEIGHT
+            dock::mixer_grip(ctx) as f32 + dock::mixer_heights(ctx).minimum
         } else {
             0.0
         };
@@ -2004,49 +2033,85 @@ impl Desktop {
             .as_ref()
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
-        let edge = dock::Edge::Mixer;
-        // The Arrangement needs room for its toolbars, rulers and a clickable clip row.
+        let grip = dock::mixer_grip(ctx);
+        let available = area.height() - grip as f32;
+        let heights = dock::mixer_heights(ctx);
+        let mut fitted = heights;
         let main_height = if self.detail_docked() {
             dock::DETAIL_MAIN_HEIGHT
         } else {
+            let spacing = &ctx.style().spacing;
+            let row = spacing.interact_size.y + spacing.item_spacing.y;
+            let browser = self.browser_visible
+                && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
+            let scenes = self.view == View::Session
+                && self.settings.current.session_grid == SessionGridOrientation::Down;
+            let mut main = dock::MAIN_HEIGHT;
+            if browser {
+                main = main.max(10. * row);
+            }
+            if self.show_inspector {
+                main = main.max(dock::MAIN_HEIGHT + 10. * row);
+            }
+            if scenes {
+                let rows =
+                    crate::studio::scene_count(&workspace.session).min(INITIAL_SCENE_ROWS) as f32;
+                main = main.max(dock::MAIN_HEIGHT + (2. + rows) * row);
+            }
+            let space = available - main;
+            if browser || scenes {
+                let short = if browser {
+                    dock::MIXER_HEADER + spacing.item_spacing.y + 2. * row
+                } else {
+                    dock::MIXER_HEADER + 4. * row - spacing.item_spacing.y
+                };
+                fitted.minimum = heights.minimum.min(space.max(short));
+            }
+            fitted.natural = heights.natural.min(space).max(fitted.minimum);
             dock::MAIN_HEIGHT
         };
-        let mut height = edge.size(
+        let edge = dock::Edge::Mixer(fitted);
+        let height = edge.size(
             ctx,
             &mut self.settings.current.dock_sizes.mixer,
-            area.height() - main_height,
+            available - main_height,
         );
-        if self.browser_visible
-            && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom
-            && self.settings.current.dock_sizes.mixer.is_none()
-            && !self.detail_docked()
-        {
-            // Leave search, filters and the first results visible until the user drags the edge.
-            height = height.min((area.height() - 360.0).max(dock::MIXER_MIN_HEIGHT));
-        }
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
-            .exact_height(height)
-            .frame(panel(
-                worn_surface(BASE, self.settings.preview().classic),
-                13,
-                5,
-            ))
+            .exact_height(height + grip as f32)
+            .frame(
+                panel(worn_surface(BASE, self.settings.preview().classic), 13, 5).inner_margin(
+                    egui::Margin {
+                        top: 1 + grip,
+                        ..egui::Margin::symmetric(13, 5)
+                    },
+                ),
+            )
             .show(ctx, |panel| {
                 let ui = &mut panel.new_child(egui::UiBuilder::new());
                 let rect = ui.max_rect();
                 ui.painter()
-                    .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
-                ui.horizontal(|ui| {
-                    ui.label(strong(tr("Mixer"), 16.0));
-                    mixer::view_selector(ui);
-                    self.playback.show_master_hosted(
-                        ui,
-                        &self.device_editor,
-                        &workspace.session,
-                        actions,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    .hline(rect.x_range(), rect.top(), Stroke::new(1.0, color(LINE)));
+                mixer_toolbar(
+                    ui,
+                    dock::MIXER_HEADER,
+                    |ui| {
+                        let close = tr("Hide mixer");
+                        let hide = ui
+                            .add(Button::new("×").min_size(vec2(26., 22.)))
+                            .on_hover_text(close);
+                        hide.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                hide.enabled(),
+                                close,
+                            )
+                        });
+                        if hide.clicked() {
+                            self.show_mixer = false;
+                            mixer::cancel_map_gesture(ctx);
+                            ctx.request_repaint();
+                        }
                         if ui
                             .small_button(tr("Pop out"))
                             .on_hover_text(tr("Open mixer in a separate window"))
@@ -2055,8 +2120,23 @@ impl Desktop {
                             mixer::cancel_map_gesture(ctx);
                             self.detached = true;
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        if ui.available_width() >= 215. {
+                            ui.label(strong(tr("Mixer"), 16.0));
+                        }
+                        mixer::view_selector(ui);
+                        self.playback.show_master_hosted(
+                            ui,
+                            &self.device_editor,
+                            &workspace.session,
+                            actions,
+                        );
+                    },
+                );
+                if !self.show_mixer || self.detached {
+                    return;
+                }
                 let mut strips = |ui: &mut Ui| {
                     let selected = mixer_selection(workspace);
                     let result = mixer::show_with_stereo(
@@ -2075,12 +2155,22 @@ impl Desktop {
                     );
                     take_mixer(result, workspace.session.stamp(), actions);
                 };
-                if height < 220.0 {
+                if height < heights.minimum {
                     egui::ScrollArea::vertical()
                         .id_salt("mixer-dock-vertical")
-                        .show(ui, strips);
+                        .min_scrolled_height(0.)
+                        .show(ui, |ui| {
+                            ui.set_max_height(mixer::heights(ctx, ctx.viewport_id()).minimum);
+                            strips(ui);
+                        });
                 } else {
                     strips(ui);
+                }
+                if heights != dock::mixer_heights(ctx)
+                    && ctx.current_pass_index() == 0
+                    && ctx.input(|input| input.events.is_empty())
+                {
+                    ctx.request_discard("fit the mixer to the measured controls");
                 }
                 edge.show(panel, area, height, tr("Reset mixer height"));
             });
@@ -2091,13 +2181,15 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         let dock = std::cell::Cell::new(false);
         let id = ViewportId::from_hash_of(MIXER_WINDOW_ID);
+        let heights = mixer::heights(ctx, id);
+        let chrome = dock::WINDOW_HEADER + 20. + ctx.style().spacing.item_spacing.y;
         let mut window_actions = Vec::new();
         let (close_requested, minimized) = ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
-                .with_inner_size([720.0, 252.0])
-                .with_min_inner_size([440.0, 244.0]),
+                .with_inner_size([720.0, (heights.natural + chrome).max(460.)])
+                .with_min_inner_size([440.0, heights.minimum + chrome]),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate
                     && !ctx.input(|input| input.viewport().close_requested());
@@ -2114,30 +2206,38 @@ impl Desktop {
                 let selected = mixer_selection(workspace);
                 let track = workspace.selected_track();
                 let mut content = |ui: &mut Ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [
-                                ui.available_width().min(112.0),
-                                ui.spacing().interact_size.y,
-                            ],
-                            egui::Label::new(strong(workspace.title(), 16.0)).truncate(),
-                        )
-                        .on_hover_text(workspace.title());
-                        mixer::view_selector(ui);
-                        self.playback.show_master_hosted(
-                            ui,
-                            &self.device_editor,
-                            &workspace.session,
-                            actions,
-                        );
-                        ui.label(
-                            digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0)
-                                .color(MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    mixer_toolbar(
+                        ui,
+                        dock::WINDOW_HEADER,
+                        |ui| {
                             dock.set(ui.add(quiet_button(tr("Dock mixer"))).clicked());
-                        });
-                    });
+                        },
+                        |ui| {
+                            if ui.available_width() >= 330. {
+                                ui.add_sized(
+                                    [112., ui.spacing().interact_size.y],
+                                    egui::Label::new(strong(workspace.title(), 16.0)).truncate(),
+                                )
+                                .on_hover_text(workspace.title());
+                            }
+                            mixer::view_selector(ui);
+                            self.playback.show_master_hosted(
+                                ui,
+                                &self.device_editor,
+                                &workspace.session,
+                                actions,
+                            );
+                            if ui.available_width() >= 72. {
+                                ui.label(
+                                    digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0)
+                                        .color(MUTED),
+                                );
+                            }
+                        },
+                    );
+                    if dock.get() {
+                        return;
+                    }
                     take_mixer(
                         mixer::show_with_stereo(
                             ui,
@@ -2158,10 +2258,17 @@ impl Desktop {
                     );
                 };
                 if class == ViewportClass::Embedded {
+                    // Embedded windows are measured on the parent viewport.
+                    let heights = mixer::heights(ctx, ctx.viewport_id());
+                    let chrome = dock::WINDOW_HEADER + ctx.style().spacing.item_spacing.y;
+                    let mut open = true;
                     egui::Window::new(tr("Mixer"))
                         .id(egui::Id::new("Mixer"))
+                        .min_height(heights.minimum + chrome)
+                        .default_height(heights.natural + chrome)
+                        .open(&mut open)
                         .show(ctx, &mut content);
-                    return (false, false);
+                    return (!open, false);
                 }
                 let (close_requested, minimized) = ctx.input(|input| {
                     (
@@ -2169,6 +2276,16 @@ impl Desktop {
                         input.viewport().minimized == Some(true),
                     )
                 });
+                let close_requested = close_requested
+                    || (shortcuts.is_some()
+                        && !minimized
+                        && crate::focused_text(ctx).is_none()
+                        && !egui::Popup::is_any_open(ctx)
+                        && !ctx.is_using_pointer()
+                        && ctx.memory(|memory| memory.top_modal_layer().is_none())
+                        && ctx.input_mut(|i| {
+                            i.focused && i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                        }));
                 if !close_requested {
                     detached_keys::transport(ctx, shortcuts, false, &mut window_actions);
                     egui::CentralPanel::default()
@@ -2182,7 +2299,7 @@ impl Desktop {
                         detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     }
                 }
-                if floating && !dock.get() {
+                if floating && !close_requested && !dock.get() {
                     if toggle_palette {
                         self.toggle_palette_detached(ctx, track, DetachedOrigin::Mixer);
                     }
@@ -2194,12 +2311,18 @@ impl Desktop {
         );
         if dock.get() || close_requested {
             mixer::cancel_map_gesture(ctx);
-            self.detached = false;
+            if dock.get() {
+                self.detached = false;
+                self.clip_maximized = false;
+            } else if !self.exit_approved && !ctx.input(|input| input.viewport().close_requested())
+            {
+                self.show_mixer = false;
+            }
             ctx.request_repaint();
         } else {
             actions.extend(window_actions);
         }
-        let visible = self.detached && !minimized;
+        let visible = self.show_mixer && self.detached && !minimized;
         if visible
             && (self.playback.playing
                 || (mixer::map_selected(ctx)
@@ -3568,6 +3691,32 @@ fn peek_session_tab(response: &egui::Response, stamp: ndms_session::Stamp) -> bo
     }
     ctx.data_mut(|data| data.remove::<(ClipSample, f64)>(key));
     true
+}
+
+fn mixer_toolbar(
+    ui: &mut Ui,
+    height: f32,
+    buttons: impl FnOnce(&mut Ui),
+    title: impl FnOnce(&mut Ui),
+) {
+    let width = ui.available_width();
+    let header = ui.allocate_ui_with_layout(
+        vec2(width, height),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            buttons(ui);
+            ui.separator();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                title(ui);
+            });
+        },
+    );
+    ui.painter().hline(
+        header.response.rect.x_range(),
+        header.response.rect.bottom() - 0.5,
+        Stroke::new(1., role_color("Seam", color(LINE))),
+    );
 }
 
 fn mixer_selection(workspace: &Workspace) -> Option<mixer::MixerSelection> {

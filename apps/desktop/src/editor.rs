@@ -3024,15 +3024,14 @@ impl Editor {
                     | Section::EnvelopeTransform
                     | Section::EnvelopeShapes
                     | Section::EnvelopeCleanUp => {
-                        if picked {
-                            self.audio_tools.panel_section(
-                                ui,
-                                target,
-                                section,
-                                material,
-                                self.show_time,
-                            );
-                        }
+                        self.audio_tools.panel_section(
+                            ui,
+                            target,
+                            section,
+                            material,
+                            self.show_time,
+                            picked,
+                        );
                     }
                     _ => unreachable!(),
                 },
@@ -3052,11 +3051,7 @@ impl Editor {
         let ui = &mut side_panel::canvas(ui, bounds);
         self.audio_tools.bar(ui, target, material, out);
         if keep_envelope_section != self.audio_tools.envelope() {
-            self.clip_panel.audio.picked = if keep_envelope_section {
-                Section::Clip
-            } else {
-                Section::EnvelopePoints
-            };
+            self.clip_panel.audio.envelope(self.audio_tools.envelope());
         }
         let adsr_handles = adsr_handles && !self.audio_tools.envelope();
         if !adsr_handles {
