@@ -1114,6 +1114,13 @@ pub enum Command {
         label: String,
     },
     #[serde(skip)]
+    SetEqBandText {
+        device: DeviceId,
+        band: usize,
+        label: Option<String>,
+        note: Option<String>,
+    },
+    #[serde(skip)]
     InsertCustomDevice {
         track: Option<TrackId>,
         kind: DeviceKind,

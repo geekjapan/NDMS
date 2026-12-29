@@ -878,6 +878,7 @@ impl<'a> Candidate<'a> {
             | SetDeviceParameter { .. }
             | EditAuroraWavetable { .. }
             | SetEqBandLabel { .. }
+            | SetEqBandText { .. }
             | SetDeviceBypass { .. }
             | SetDeviceFolded { .. }
             | SetTrackSidechain { .. }

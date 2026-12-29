@@ -141,3 +141,37 @@ fn malformed_oversized_stale_and_non_eq_label_edits_leave_state_intact() {
     assert!(song.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
     assert_eq!(song.document().staged_plugin_states().count(), 0);
 }
+
+#[test]
+fn eq_band_note_preserves_untouched_text_through_save_and_undo() {
+    let mut labels = [""; 8];
+    labels[1] = "  keep spaces  ";
+    let mut notes = [""; 8];
+    notes[2] = "other";
+    let (mut song, device) = session(0, Some(&state(labels, notes)));
+    let before = song.document().manifest().clone();
+    let change = |note: &str| Command::SetEqBandText {
+        device,
+        band: 1,
+        label: None,
+        note: Some(note.into()),
+    };
+    for bad in ["a".repeat(2001), "nul\0".into()] {
+        assert!(song.apply(song.stamp(), &[change(&bad)]).is_err());
+        assert_eq!(*song.document().manifest(), before);
+    }
+    notes[1] = "一行目\n二行目 🎛";
+    song.apply(song.stamp(), &[change(notes[1])]).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before);
+    song.redo(song.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Synthetic EQ.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let document = ProjectDocument::open(&path).unwrap();
+    let node = &document.manifest()["tracks"][0]["devices"][0];
+    let bytes = ndms_session::read_eq_annotation_state(&document, node)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, state(labels, notes));
+}

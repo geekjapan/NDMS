@@ -21,12 +21,13 @@ pub(crate) fn labels(
     Ok(parse(bytes.as_deref())?.labels().map(str::to_owned))
 }
 
-pub(super) fn set_label(
+pub(super) fn set_text(
     edit: &mut Candidate<'_>,
     pos: DevicePosition,
     band: usize,
-    expected: &str,
-    label: &str,
+    expected: Option<&str>,
+    label: Option<&str>,
+    note: Option<&str>,
 ) -> Result<(), SessionError> {
     let node = get(edit, pos);
     let bytes = state(&edit.document, pos, node)?;
@@ -35,13 +36,13 @@ pub(super) fn set_label(
     let current = labels
         .get(band)
         .ok_or(SessionError::InvalidEdit("EQ band index is out of bounds"))?;
-    if *current != expected {
+    if expected.is_some_and(|expected| *current != expected) {
         return Err(SessionError::InvalidEdit(
             "EQ band label changed since editing began",
         ));
     }
-    let Some(new) = annotations.with_label(band, label).map_err(|_| {
-        SessionError::InvalidEdit("EQ label must contain up to 24 printable characters")
+    let Some(new) = annotations.with_text(band, label, note).map_err(|_| {
+        SessionError::InvalidEdit("Expected an EQ label of at most 24 printable characters and a note of at most 2000 characters")
     })?
     else {
         return Ok(());

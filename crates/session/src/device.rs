@@ -212,7 +212,23 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             label,
         } => {
             let position = position(edit, *device)?;
-            eq::set_label(edit, position, *band, expected, label)?;
+            eq::set_text(edit, position, *band, Some(expected), Some(label), None)?;
+        }
+        SetEqBandText {
+            device,
+            band,
+            label,
+            note,
+        } => {
+            let position = position(edit, *device)?;
+            eq::set_text(
+                edit,
+                position,
+                *band,
+                None,
+                label.as_deref(),
+                note.as_deref(),
+            )?;
         }
         SetDeviceBypass { device, bypassed } => {
             let position = position(edit, *device)?;

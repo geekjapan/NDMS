@@ -43,34 +43,50 @@ impl<'a> EqAnnotations<'a> {
         self.labels
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
         self.labels.into_iter().zip(self.notes)
     }
 
-    /// Replace one label, retaining the other labels and all notes byte-for-byte.
-    /// An unchanged label returns None. Clearing the last annotation returns empty bytes.
-    pub fn with_label(&self, band: usize, label: &str) -> Result<Option<Vec<u8>>, EffectError> {
-        let previous = self
-            .labels
-            .get(band)
-            .ok_or_else(|| EffectError::Invalid("EQ band index is out of bounds".into()))?;
-        if label.len() > 4 * Self::LABEL_LIMIT
-            || label.chars().count() > Self::LABEL_LIMIT
-            || label.chars().any(char::is_control)
-        {
+    /// Replace only the supplied fields. Clearing the last annotation removes the state.
+    pub fn with_text(
+        &self,
+        band: usize,
+        label: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, EffectError> {
+        if band >= BANDS {
             return Err(EffectError::Invalid(
-                "EQ label must contain up to 24 printable characters".into(),
+                "EQ band index is out of bounds".into(),
             ));
         }
-        let label = label.trim_matches(' ');
-        if *previous == label {
+        let mut labels = self.labels;
+        let mut notes = self.notes;
+        if let Some(label) = label {
+            if label.len() > 4 * Self::LABEL_LIMIT
+                || label.chars().count() > Self::LABEL_LIMIT
+                || label.chars().any(char::is_control)
+            {
+                return Err(EffectError::Invalid(
+                    "EQ label must contain up to 24 printable characters".into(),
+                ));
+            }
+            labels[band] = label.trim_matches(' ');
+        }
+        if let Some(note) = note {
+            if note.len() > 4 * NOTE_LIMIT
+                || note.chars().count() > NOTE_LIMIT
+                || note.contains('\0')
+            {
+                return Err(EffectError::Invalid("Invalid EQ note".into()));
+            }
+            notes[band] = note;
+        }
+        if labels == self.labels && notes == self.notes {
             return Ok(None);
         }
-        let mut labels = self.labels;
-        labels[band] = label;
         let text_bytes = labels
             .iter()
-            .chain(&self.notes)
+            .chain(&notes)
             .map(|text| text.len())
             .sum::<usize>();
         if text_bytes == 0 {
@@ -78,7 +94,7 @@ impl<'a> EqAnnotations<'a> {
         }
         let mut bytes = Vec::with_capacity(SIGNATURE.len() + BANDS * 4 + text_bytes);
         bytes.extend_from_slice(SIGNATURE);
-        for (label, note) in labels.into_iter().zip(self.notes) {
+        for (label, note) in labels.into_iter().zip(notes) {
             for text in [label, note] {
                 bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
                 bytes.extend_from_slice(text.as_bytes());
