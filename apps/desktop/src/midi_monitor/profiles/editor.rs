@@ -1409,4 +1409,73 @@ mod tests {
             Some(ProfileAction::Track(1))
         );
     }
+
+    #[test]
+    fn f1055_profile_pickup_checkbox_reloads_and_rearms_after_learn() {
+        use super::super::{ProfileFiles, Runtime};
+        use crate::midi_monitor::{
+            controller::Controller,
+            mapping::{Edits, Port},
+        };
+        use ndms_project::ProjectDocument;
+        use ndms_session::ProjectSession;
+        let port = Port {
+            id: 95,
+            name: "Synthetic pickup".to_owned(),
+        };
+        let files = ProfileFiles {
+            learned: vec![json!({
+            "format":1, "name":port.name, "id":"learned.pickup","pickup":false,
+            "match":{"portNames":[],"portId":port.id,"exactPortName":port.name},
+            "controls":[{"role":"fader","index":1,"message":"cc14","number":7,"channel":1},
+                        {"role":"fader","index":1,"message":"nrpn","number":300,"channel":1}]
+        }).to_string()],
+            ..Default::default()
+        };
+        let catalog = Catalog::load(&files);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut controller = Controller::default();
+        controller.preferences.source = Some(port.clone());
+        controller.verified_profile_port = Some(port.clone());
+        controller.rematch_profile(&catalog);
+        assert!(controller.profile.active.is_some());
+        assert!(!controller.profile.pickup_enabled());
+        click(&ctx, "Fader pickup", |ui| {
+            controller.show_profile(ui, &catalog)
+        });
+        let mut storage = TestStorage::default();
+        controller.save(&mut storage);
+        let mut restored = Controller::load(Some(&storage));
+        restored.verified_profile_port = Some(port);
+        restored.rematch_profile(&catalog);
+        assert!(restored.profile.pickup_enabled());
+
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":0,"volume":0.75}]
+                }))
+                .unwrap(),
+        );
+        let apply = |runtime: &mut Runtime, packets: &[(u8, u8)]| {
+            let mut edits = Edits::default();
+            for &(number, value) in packets {
+                if let Some(input) = runtime.decode(signal(number, value), false, |_| false) {
+                    runtime.apply(input, &session, &mut edits, |_, _| false);
+                }
+            }
+            edits.commands()
+        };
+        let runtime = &mut restored.profile;
+        for (selector, coarse, fine) in [(&[][..], 7, 39), (&[(99, 2), (98, 44)][..], 6, 38)] {
+            assert!(apply(runtime, selector).is_empty());
+            assert!(apply(runtime, &[(coarse, 1), (fine, 0)]).is_empty());
+            assert!(!apply(runtime, &[(coarse, 64), (fine, 0)]).is_empty());
+            runtime.discard_extended_packet(signal(fine, 1).control);
+            assert!(apply(runtime, selector).is_empty());
+            assert!(apply(runtime, &[(coarse, 1), (fine, 60)]).is_empty());
+            assert!(!apply(runtime, &[(coarse, 90), (fine, 12)]).is_empty());
+        }
+    }
 }
