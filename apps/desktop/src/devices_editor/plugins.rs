@@ -1002,12 +1002,12 @@ impl PluginInspector {
                     .and_then(|catalog| catalog.as_ref().ok())
                     .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
             });
-            let facts = info.map(hosted_loading::CardFacts::from).or_else(|| {
-                self.playback_facts
-                    .get(&card.id)
-                    .copied()
-                    .filter(|_| self.processing_allowed(session, card))
-            });
+            let facts = self
+                .playback_facts
+                .get(&card.id)
+                .copied()
+                .filter(|_| self.processing_allowed(session, card))
+                .or_else(|| info.map(hosted_loading::CardFacts::from));
             card::info(ui, plugin, descriptor, facts);
             let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
             full_picture_bottom = info_bottom

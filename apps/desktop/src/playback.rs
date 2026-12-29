@@ -1160,7 +1160,17 @@ impl HostedPlan {
             self.policy,
             mosaic,
         )
-        .map(|renderer| PreparedGraph { renderer, workers })
+        .map(|renderer| {
+            // Continuations also need the new strip's latency after a sibling attaches.
+            for worker in &mut workers {
+                if let Some(track) = worker.binding.track
+                    && let Some(frames) = renderer.strip_latency(ndms_engine::NodeId::Track(track))
+                {
+                    worker.facts.latency_ms = 1000.0 * frames as f64 / renderer.sample_rate();
+                }
+            }
+            PreparedGraph { renderer, workers }
+        })
         .map_err(|error| error.to_string())
     }
 
@@ -5732,6 +5742,15 @@ mod hosted_tests {
                 graph.renderer.hosted_telemetry().minimum_pipeline_frames,
                 128
             );
+            let strip = graph
+                .renderer
+                .strip_latency(ndms_engine::NodeId::Track(0))
+                .unwrap();
+            assert_eq!(strip, ndms_plugins::BLOCK_FRAMES);
+            assert_eq!(
+                graph.workers[0].facts.latency_ms,
+                1000.0 * strip as f64 / 48_000.0
+            );
             let mut output = [[0.0; 2]; 128];
             for _ in 0..4 {
                 graph.renderer.process(&mut output);
@@ -5751,6 +5770,12 @@ mod hosted_tests {
                 Vec::new(),
                 &cancel,
             )?;
+            let expected_ms = 1000.0
+                * graph
+                    .renderer
+                    .strip_latency(ndms_engine::NodeId::Track(0))
+                    .unwrap() as f64
+                / graph.renderer.sample_rate();
             let target = stamp(&session);
             playback.hosted_workers = graph.workers;
             playback.graph_target = Some(target);
@@ -5765,7 +5790,7 @@ mod hosted_tests {
             let facts = playback.track_hosted_facts(&session);
             let facts = facts.get(&device).unwrap();
             assert_eq!(facts.parameters, 1);
-            assert_eq!(facts.latency_ms, 0.0);
+            assert_eq!(facts.latency_ms, expected_ms);
             playback
                 .snapshot
                 .as_mut()
