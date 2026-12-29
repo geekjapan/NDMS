@@ -1134,7 +1134,25 @@ pub(crate) fn load(
             )));
         }
     };
-    ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))
+    let mut rack =
+        ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))?;
+    bypass_unapproved_children(&mut rack);
+    Ok(rack)
+}
+
+// Grants are scoped to individual top-level devices. A saved child cannot
+// inherit its parent's or a matching sibling's grant, even on imported racks.
+fn bypass_unapproved_children(rack: &mut RackState) {
+    for chain in &mut rack.chains {
+        for child in &mut chain.effects {
+            if child.kind == 28 {
+                child.bypassed = true;
+            }
+        }
+        if let ndms_racks::Payload::Rack(nested) = &mut chain.instrument.payload {
+            bypass_unapproved_children(nested);
+        }
+    }
 }
 
 pub(crate) fn error(location: &str, source: ndms_racks::RackError) -> RenderError {
