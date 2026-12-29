@@ -4,8 +4,10 @@
 
 use std::ops::Range;
 
-use ndms_analysis::{AnalysisError, Job, Note, detect_harmony, detect_melody};
-use ndms_media::Audio;
+use ndms_analysis::{
+    AnalysisError, Job, Model, Note, detect_harmony, detect_melody, transcribe_wav,
+};
+use ndms_media::{Audio, WavReader};
 use ndms_session::{
     AudioAnalysisEdit, AudioClipAnalysis, SessionMedia, WarpMarker, warped_audio_length,
 };
@@ -14,7 +16,7 @@ use ndms_transport::TempoMap;
 use crate::editor::warp;
 
 use super::{
-    jobs::{MAX_SECONDS, run_pitch},
+    jobs::{MAX_SECONDS, open_model},
     mcp::{ClipError, midi_notes, open_clip_audio, read_clip_frames},
 };
 
@@ -31,32 +33,45 @@ pub(super) fn transcribe_clip(
     folder: Option<&std::path::Path>,
     job: &mut Job<'_>,
 ) -> Result<AudioAnalysisEdit, AnalysisError> {
-    let input = MidiInput::read(&source, tempo, job)?;
-    let notes = if let Some(folder) = folder {
-        // A selected model must still pass verification at load time.
-        run_pitch(&input.audio, folder, job)?
+    let timing = if folder.is_some() {
+        Timing::Source
     } else {
+        Timing::Playback
+    };
+    let mut input = MidiInput::open(&source, tempo, timing, job)?;
+    let notes = if let Some(folder) = folder {
+        let mut model = open_model(Model::BasicPitch, folder, job)?;
+        transcribe_wav(&mut input.reader, input.frames.clone(), &mut model, job)?
+    } else {
+        let audio = input.audio(job)?;
         match mode {
-            MidiMode::Melody => detect_melody(&input.audio, job)?,
+            MidiMode::Melody => detect_melody(&audio, job)?,
             MidiMode::Harmony => {
-                let duration = input.audio.frames.len() as f64 / f64::from(input.audio.sample_rate);
-                detect_harmony(&input.audio, 0.5 * duration / input.beats, job)?
+                let duration = audio.frames.len() as f64 / f64::from(audio.sample_rate);
+                detect_harmony(&audio, 0.5 * duration / input.beats, job)?
             }
         }
     };
     input.prepare_edit(source, mode, notes, job)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Timing {
+    Source,
+    Playback,
+}
+
 pub(super) struct MidiInput {
-    pub(super) audio: Audio,
+    reader: WavReader,
+    frames: Range<usize>,
     pub(super) beats: f64,
-    frame_zero: f64,
     range: Range<f64>,
     reverse: bool,
     clock: ClipClock,
 }
 
 enum ClipClock {
+    Source,
     Tempo {
         map: TempoMap,
         start: f64,
@@ -70,18 +85,21 @@ enum ClipClock {
 }
 
 impl MidiInput {
-    pub(super) fn read(
+    pub(super) fn open(
         source: &AudioClipAnalysis,
         tempo: TempoMap,
+        timing: Timing,
         job: &mut Job<'_>,
     ) -> Result<Self, AnalysisError> {
         let clip = source.clip();
-        if !clip["loop"].is_null() || !clip["retainedTiming"].is_null() {
+        if (timing == Timing::Playback && !clip["loop"].is_null())
+            || !clip["retainedTiming"].is_null()
+        {
             return Err(AnalysisError::Audio(
                 "conversion requires an unlooped clip with its own timing",
             ));
         }
-        let mut reader = open_clip_audio(source, job).map_err(ClipError::analysis)?;
+        let reader = open_clip_audio(source, job).map_err(ClipError::analysis)?;
         let rate = reader.sample_rate();
         let frames = reader.len() as f64;
         let extent =
@@ -96,8 +114,14 @@ impl MidiInput {
             from + length as f64
         };
         let mut range = from..to;
-        let clock = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+        let warped = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
+        if warped {
             warped_audio_length(clip, Some(reader.len() as u64)).map_err(|_| invalid_timing())?;
+        }
+        let clock = if timing == Timing::Source {
+            // DeviceOps::clipAudioMono reads forward. Only the displayed length follows warp.
+            ClipClock::Source
+        } else if warped {
             let mapping = warp::read_mapping(clip, range, 0.0, true).ok_or_else(invalid_timing)?;
             let [low, high] = warp::play_window(clip, mapping.beats);
             range = warp::source_at(&mapping.markers, low)..warp::source_at(&mapping.markers, high);
@@ -117,38 +141,66 @@ impl MidiInput {
         if range.start < 0.0 || range.end > frames || range.is_empty() {
             return Err(invalid_timing());
         }
-        let read = range.start.floor() as usize..range.end.ceil() as usize;
-        if read.len() > MAX_SECONDS as usize * rate as usize {
+        let mut read = range.start.floor() as usize..range.end.ceil() as usize;
+        if timing == Timing::Source {
+            // The native limit bounds the source read, never the displayed duration.
+            read.end = read.end.min(read.start.saturating_add(30_000_000));
+        } else if read.len() > MAX_SECONDS as usize * rate as usize {
             return Err(AnalysisError::Audio(
-                "choose an audio clip up to 30 seconds long",
+                "choose an audio clip up to 30 seconds long for local estimation",
             ));
         }
-        let reverse = clip["reversed"].as_bool().unwrap_or(false);
-        let frame_zero = if reverse { read.end } else { read.start } as f64;
-        let mut audio = read_clip_frames(&mut reader, read, job).map_err(ClipError::analysis)?;
-        if reverse {
-            audio.frames.reverse();
-        }
         Ok(Self {
-            audio,
+            reader,
+            frames: read,
             beats: extent.end - extent.start,
-            frame_zero,
             range,
-            reverse,
+            reverse: timing == Timing::Playback && clip["reversed"].as_bool().unwrap_or(false),
             clock,
         })
     }
 
+    fn audio(&mut self, job: &mut Job<'_>) -> Result<Audio, AnalysisError> {
+        let mut audio = read_clip_frames(&mut self.reader, self.frames.clone(), job)
+            .map_err(ClipError::analysis)?;
+        if self.reverse {
+            audio.frames.reverse();
+        }
+        Ok(audio)
+    }
+
+    pub(super) fn mono(&mut self, job: &mut Job<'_>) -> Result<(Vec<f32>, usize), AnalysisError> {
+        let mut mono = Vec::new();
+        mono.try_reserve_exact(self.frames.len())
+            .map_err(|_| AnalysisError::TooLarge)?;
+        for start in self.frames.clone().step_by(32_768) {
+            let end = (start + 32_768).min(self.frames.end);
+            let audio =
+                read_clip_frames(&mut self.reader, start..end, job).map_err(ClipError::analysis)?;
+            mono.extend(
+                audio
+                    .frames
+                    .into_iter()
+                    .map(|[left, right]| left * 0.5 + right * 0.5),
+            );
+        }
+        if self.reverse {
+            mono.reverse();
+        }
+        Ok((mono, self.reader.sample_rate() as usize))
+    }
+
     pub(super) fn beat_at(&self, seconds: f64) -> f64 {
-        let distance = seconds * f64::from(self.audio.sample_rate);
+        let distance = seconds * f64::from(self.reader.sample_rate());
         let frame = if self.reverse {
-            self.frame_zero - distance
+            self.frames.end as f64 - distance
         } else {
-            self.frame_zero + distance
+            self.frames.start as f64 + distance
         }
         .clamp(self.range.start, self.range.end);
 
         match &self.clock {
+            ClipClock::Source => distance * (self.beats / self.frames.len() as f64),
             ClipClock::Tempo {
                 map,
                 start,

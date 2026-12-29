@@ -1350,7 +1350,7 @@ impl Desktop {
                     actions.push(Action::AnalyzeAudioClip(stamp, track, index, kind));
                 }
                 if input.setup_transcription {
-                    self.analysis.show_model_manager();
+                    self.analysis.show_transcription_setup();
                     self.analysis_visible = true;
                     ctx.request_repaint();
                 }

@@ -3169,56 +3169,79 @@ impl Arrangement {
                 commands.push(self.clip_loop(session, song, clip));
                 ui.close();
             }
-            if matches!(clip.content, ClipContent::Audio { .. })
-                && ui.button("Separate Stems").clicked()
-            {
-                input.clip_analysis = Some((track.id, index, crate::analysis::ClipAnalysis::Stems));
-                ui.close();
-            }
-            if self.time_range.is_some() {
-                self.clip_menu_edits(ui, session, song, track.id, true, commands);
-                return;
-            }
             if matches!(clip.content, ClipContent::Audio { .. }) {
                 use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
-                ui.menu_button("Convert", |ui| {
-                    ui.strong(if self.can_transcribe {
-                        "Melody and harmony · Basic Pitch"
-                    } else {
-                        "Local conversion · lower accuracy"
-                    });
-                    for (label, analysis) in [
-                        (
-                            "Melody to new MIDI track",
-                            ClipAnalysis::Midi(MidiMode::Melody),
-                        ),
-                        (
-                            "Harmony to new MIDI track",
-                            ClipAnalysis::Midi(MidiMode::Harmony),
-                        ),
-                    ] {
-                        if ui.button(label).clicked() {
-                            input.clip_analysis = Some((track.id, index, analysis));
-                            ui.close();
-                        }
-                    }
-                    if !self.can_transcribe && ui.button("Set up Basic Pitch…").clicked() {
-                        input.setup_transcription = true;
+                let mut action = |ui: &mut Ui, label: &str, kind| {
+                    if ui.button(label).clicked() {
+                        input.clip_analysis = Some((track.id, index, kind));
                         ui.close();
                     }
-                    ui.separator();
-                    for (label, mode) in [
-                        ("Convert Drums", DrumMidiMode::Drums),
-                        ("Slice to New MIDI Track", DrumMidiMode::Slice),
-                    ] {
-                        if ui.button(label).clicked() {
-                            input.clip_analysis =
-                                Some((track.id, index, ClipAnalysis::DrumMidi(mode)));
+                };
+                action(ui, "Separate Stems", ClipAnalysis::Stems);
+                ui.menu_button("Convert", |ui| {
+                    if self.can_transcribe {
+                        ui.strong("Melody and harmony · Basic Pitch");
+                        action(
+                            ui,
+                            "Melody to new MIDI track",
+                            ClipAnalysis::BasicPitch(MidiMode::Melody),
+                        );
+                        action(
+                            ui,
+                            "Harmony to new MIDI track",
+                            ClipAnalysis::BasicPitch(MidiMode::Harmony),
+                        );
+                        ui.separator();
+                    }
+                    action(
+                        ui,
+                        "Convert Drums",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::Drums),
+                    );
+                    action(
+                        ui,
+                        "Slice to New MIDI Track",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::Slice),
+                    );
+                    if !self.can_transcribe {
+                        ui.separator();
+                        ui.label("Melody and harmony require Basic Pitch.");
+                        if ui.button("Set up Basic Pitch…").clicked() {
+                            input.setup_transcription = true;
                             ui.close();
                         }
                     }
                 });
+                ui.menu_button("Estimate MIDI (local DSP)", |ui| {
+                    ui.label("Playback timing · Up to 30 seconds");
+                    ui.label("Lower accuracy · No model required");
+                    action(
+                        ui,
+                        "Estimate melody (YIN)",
+                        ClipAnalysis::LocalMidi(MidiMode::Melody),
+                    );
+                    action(
+                        ui,
+                        "Estimate harmony (spectral)",
+                        ClipAnalysis::LocalMidi(MidiMode::Harmony),
+                    );
+                    ui.separator();
+                    action(
+                        ui,
+                        "Drums at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackDrums),
+                    );
+                    action(
+                        ui,
+                        "Slice at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackSlice),
+                    );
+                });
+            }
+            if self.time_range.is_some() {
+                self.clip_menu_edits(ui, session, song, track.id, true, commands);
+                return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
                 if !self.additional_midi_selections(session, song).is_empty()
