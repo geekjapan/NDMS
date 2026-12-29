@@ -979,3 +979,104 @@ fn f1037_nested_pad_gain_learns_in_panel_reports_feedback_and_tracks_history() {
         1
     );
 }
+
+#[test]
+fn f1037_rack_levels_and_rhythm_voice_effects_restore_separate_undoable_bindings() {
+    use ndms_session::{RackEdit, RhythmEdit};
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "uid": UID,
+                "tracks":[{"type":1,"name":"Synthetic","instrument":{"kind":12}}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                Command::EditRhythm {
+                    track,
+                    edit: RhythmEdit::AddVoiceFx { voice: 1, kind: 4 },
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 5,
+                    index: 0,
+                },
+            ],
+        )
+        .unwrap();
+    let rack = project.device_id(track, DeviceKind::Audio, 0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+            }],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("voice.nota");
+    ndms_storage::save_as(project.document(), &path).unwrap();
+    let mut project = reopen(&path);
+    let track = project.track_id(0).unwrap();
+    let rack = project.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut controller = Controller::default();
+    for (label, cc) in [
+        ("1 Rack · Gain", 75),
+        ("1 Rack · Chain 1 · Gain", 76),
+        ("Rhythm · Voice 2 · 1 Utility · Gain", 77),
+    ] {
+        learn(&mut controller, &project, label, [0xB2, cc, 0]);
+    }
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&project));
+    let readback = |session: &ProjectSession| {
+        let state = session.rack_state(rack).unwrap();
+        (
+            state.volume,
+            state.chains[0].gain,
+            session.rhythm_voice_fx(track, 1).unwrap()[0].parameters[0],
+        )
+    };
+    let before = readback(&project);
+    let changes = poll(
+        &mut loaded,
+        &project,
+        Some(track),
+        &[[0xB2, 75, 127], [0xB2, 76, 0], [0xB2, 77, 127]],
+        true,
+    );
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    project.apply_manual(project.stamp(), &changes).unwrap();
+    assert_eq!(readback(&project), (2.0, 0.0, 24.0));
+    poll(&mut loaded, &project, Some(track), &[], true);
+    let reply = &loaded.test.as_ref().unwrap().reply;
+    assert!(
+        reply.ends_with(&[0xB2, 75, 127, 0xB2, 76, 0, 0xB2, 77, 127]),
+        "{reply:?}"
+    );
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(readback(&project), before);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(readback(&project), (2.0, 0.0, 24.0));
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::EditRhythm {
+                track,
+                edit: RhythmEdit::RemoveVoiceFx { voice: 1, index: 0 },
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut loaded, &project, Some(track), &[[0xB2, 77, 0]], true).is_empty());
+}

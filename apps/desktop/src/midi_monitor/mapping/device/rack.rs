@@ -6,7 +6,8 @@ use ndms_session::{Command, RackEdit};
 use serde_json::json;
 
 use super::{
-    DeviceId, DeviceKind, Parameter, ProjectSession, Target, device_name, name, parameters,
+    ChildPath, DeviceId, DeviceKind, Parameter, ProjectSession, Target, device_name, name,
+    parameters,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,12 +151,88 @@ fn child_parameters(id: DeviceId, stage: DeviceKind, child: &Child) -> Vec<Param
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Gain {
+    chain: Option<usize>,
+    layout: u64,
+}
+
+impl Gain {
+    pub(super) fn label(self) -> String {
+        self.chain.map_or_else(
+            || "Rack".into(),
+            |index| format!("Rack · Chain {}", index.saturating_add(1)),
+        )
+    }
+
+    pub(super) fn read(self, session: &ProjectSession, id: DeviceId) -> Option<Parameter> {
+        let rack = session.rack_state(id).ok()?;
+        if rack.kind == RackKind::Midi {
+            return None;
+        }
+        let current = if let Some(index) = self.chain {
+            let row = rack.chains.get(index)?;
+            if layout(row, None) != self.layout {
+                return None;
+            }
+            row.gain
+        } else {
+            rack.volume
+        };
+        // Nota ControlApplier.RackGainMax is the MIDI fader's travel, 0 to 2.
+        Some(Parameter {
+            id,
+            index: 0,
+            name: "Gain".into(),
+            current: current.into(),
+            min: 0.0,
+            max: 2.0,
+        })
+    }
+
+    pub(super) fn command(self, rack: DeviceId, value: f64) -> Command {
+        let edit = if let Some(chain) = self.chain {
+            RackEdit::SetChainMix {
+                chain,
+                volume: Some(value),
+                pan: None,
+                mute: None,
+                solo: None,
+                transpose: None,
+            }
+        } else {
+            RackEdit::SetRackGain { volume: value }
+        };
+        Command::EditRack { rack, edit }
+    }
+}
+
 pub(super) fn choices(
     root: &RackState,
     host: Target,
     host_slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
+    if root.kind != RackKind::Midi {
+        let mut add = |path: Gain| {
+            let target = Target {
+                child: Some(ChildPath::Gain(path)),
+                ..host
+            };
+            choices.push((target, format!("{} {} · Gain", host_slot + 1, path.label())));
+        };
+        add(Gain {
+            chain: None,
+            layout: 0,
+        });
+        for (index, row) in root.chains.iter().enumerate() {
+            add(Gain {
+                chain: Some(index),
+                layout: layout(row, None),
+            });
+        }
+    }
     let nested = root.chains.iter().enumerate().filter_map(|(outer, chain)| {
         let rack = chain.instrument.payload.rack()?;
         (root.kind == RackKind::Instrument && rack.kind == RackKind::Drum)
@@ -184,7 +261,7 @@ pub(super) fn choices(
                     };
                     for p in child_parameters(host.id, stage, child) {
                         let target = Target {
-                            child: Some(path),
+                            child: Some(ChildPath::Rack(path)),
                             index: p.index,
                             ..host
                         };
