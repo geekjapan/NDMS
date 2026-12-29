@@ -250,18 +250,25 @@ impl MidiTake {
         !self.notes.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn note_spans(&self) -> Vec<(f64, f64)> {
+        self.notes
+            .iter()
+            .map(|note| (note.start, note.end))
+            .collect()
+    }
+
     pub(super) fn arrangement(
         session: &ProjectSession,
         preview: &TakePreview,
         span: RecordingSpan,
         now: i128,
         rate: u32,
-        tempo: &TempoMap,
+        beat: impl Fn(i128) -> f64,
         replace: Option<u64>,
     ) -> Option<Self> {
         let track = session.track_id(preview.track())?;
         let begin = span.punch_in.unwrap_or(span.start);
-        let beat = |frame: i128| tempo.beat_at_sample(frame as f64, rate);
         let row = &session.document().manifest()["tracks"][preview.track()];
         let target_clip = ndms_recording::midi_recording_target(
             crate::song::array(&row["midiClips"]),

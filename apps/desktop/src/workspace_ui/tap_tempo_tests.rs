@@ -224,7 +224,7 @@ fn f0140_tap_tempo_discards_gaps_older_than_the_last_eight() {
 }
 
 #[test]
-fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_afterwards() {
+fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     let tmp = tempfile::tempdir().unwrap();
     let document = ProjectDocument::new()
         .with_manifest(serde_json::json!({
@@ -278,12 +278,12 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_afterwards() {
     assert_eq!(lit_dots(&output, tap_control(&output).1), 4);
     assert_eq!(
         ui.app.notice.as_ref().unwrap().message,
-        "Tap tempo · 138 BPM · Applies after recording"
+        "Tap tempo · 138 BPM"
     );
 
     assert!(ui.app.recording.capturing());
-    assert_eq!(ui.bpm(), 120.0);
-    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert_eq!(ui.bpm(), 138.0);
+    assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
     ui.app.dispatch(Action::Stop, &ui.ctx);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while ui.app.recording.capturing() {

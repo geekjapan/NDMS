@@ -155,7 +155,7 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
                 node.label()
                     .is_none_or(|text| !text.ends_with("Piano roll · Transform"))
             }));
-            // A tapped tempo is held until the take ends.
+            // Tapping stays available during a take.
             assert!(tree.nodes.iter().any(|(_, node)| {
                 node.label() == Some("Tap tempo   ·   Transport") && !node.is_disabled()
             }));

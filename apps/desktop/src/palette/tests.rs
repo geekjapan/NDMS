@@ -288,7 +288,7 @@ fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead() {
 }
 
 #[test]
-fn f0140_palette_taps_during_a_take_wait_for_it_to_finish() {
+fn f0140_palette_taps_during_a_take_set_its_tempo_at_once() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = desktop(&ctx);
@@ -311,7 +311,7 @@ fn f0140_palette_taps_during_a_take_wait_for_it_to_finish() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    for time in [10.0, 10.6] {
+    for (time, bpm) in [(10.0, 120.0), (10.6, 100.0)] {
         open(&mut app, &ctx);
         let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
         assert!(!node(&nodes, "Tap tempo   ·   Transport").is_disabled());
@@ -322,7 +322,8 @@ fn f0140_palette_taps_during_a_take_wait_for_it_to_finish() {
         }
         app.recording_tick(&ctx);
         assert!(app.recording.capturing());
-        assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 120.0);
+        let tempo = app.workspace.as_ref().unwrap().song.base_bpm;
+        assert!((tempo - bpm).abs() < 1e-9, "{tempo} BPM");
     }
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
     while app.recording.capturing() {

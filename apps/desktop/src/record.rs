@@ -42,6 +42,8 @@ use crate::{Action, Desktop, Workspace, files};
 #[cfg(test)]
 mod arrangement_tests;
 #[cfg(test)]
+mod live_tempo_tests;
+#[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
@@ -1036,6 +1038,12 @@ impl Desktop {
             return;
         };
         let Some(request) = capture.session_request() else {
+            if capture.awaits_tempo() && capture.follows_graph() {
+                while let Some(event) = self.playback.recording_session_event() {
+                    capture.session_event(event);
+                }
+                capture.session_loss(self.playback.recording_session_loss());
+            }
             return;
         };
         for _ in 0..1024 {
@@ -1045,7 +1053,10 @@ impl Desktop {
             capture.session_event(event);
         }
         let loss = self.playback.recording_session_loss();
-        match self.playback.recording_session_clock(request) {
+        match self
+            .playback
+            .recording_session_clock(request, capture.tempo_graphs())
+        {
             Some((rate, Some(frame))) => capture.session_position(Some((rate, frame)), loss),
             Some((_, None)) => {}
             None => capture.session_position(None, loss),
@@ -1138,6 +1149,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
+        self.poll_take_tempo();
         self.poll_slot_recording();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
@@ -1211,6 +1223,20 @@ impl Desktop {
                 retry.defers_restart(std::time::Instant::now(), || {
                     self.playback.arrangement_callback_playing()
                 })
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(12));
+            return;
+        }
+        // A tempo set just before the retry still has to reach the output.
+        if matches!(self.recording.phase, Phase::Finishing(..))
+            && self
+                .recording
+                .retry
+                .as_ref()
+                .is_some_and(|retry| !retry.cancelled())
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                self.playback.graph_readiness(&workspace.session) == GraphReadiness::Preparing
             })
         {
             ctx.request_repaint_after(Duration::from_millis(12));

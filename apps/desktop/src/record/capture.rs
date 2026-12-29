@@ -40,6 +40,7 @@ fn capture_midi_channels(
     route.channels_for(uid) & selected_channel
 }
 
+mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
 
@@ -460,6 +461,7 @@ pub(super) struct Capture {
     report: CaptureReport,
     session: Option<Session>,
     monitoring: bool,
+    tempo: live_tempo::LiveTempo,
 }
 
 #[derive(Clone, Copy)]
@@ -574,6 +576,8 @@ struct Session {
     played: Vec<PlayedSlot>,
     clock: Vec<SessionTempoAnchor>,
     wraps: Vec<SessionWrap>,
+    /// Take frames ahead of the graph position since a tempo edit, modulo 2^64.
+    shift: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -603,6 +607,7 @@ impl Session {
             played: Vec::new(),
             clock: Vec::new(),
             wraps: Vec::new(),
+            shift: 0,
         }
     }
 
@@ -1070,6 +1075,7 @@ impl Capture {
                 },
                 session,
                 monitoring: false,
+                tempo: Default::default(),
             },
             output_monitor,
         ))
@@ -1135,6 +1141,7 @@ impl Capture {
             report: CaptureReport::default(),
             session: Some(session),
             monitoring: false,
+            tempo: Default::default(),
         })
     }
 
@@ -1204,6 +1211,7 @@ impl Capture {
                 report: CaptureReport::default(),
                 session: session_capture,
                 monitoring: false,
+                tempo: Default::default(),
             },
             stream.midi,
         )
@@ -1318,6 +1326,7 @@ impl Capture {
                 report: CaptureReport::default(),
                 session: None,
                 monitoring: false,
+                tempo: Default::default(),
             },
             None,
         ))
@@ -1386,11 +1395,12 @@ impl Capture {
         let Ok(tempo) = project.playback_tempo() else {
             return Vec::new();
         };
+        let (tempo, anchors) = self.clock(&tempo);
         let beat = |frame| {
-            if !session.wraps.is_empty() || tempo.has_tempo_lane() {
-                tempo.frame_to_beat(frame, self.rate)
+            if session.wraps.is_empty() {
+                SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo)
             } else {
-                SessionTempoAnchor::beat_at_frame(&session.clock, frame, self.rate, &tempo)
+                tempo.frame_to_beat(frame, self.rate)
             }
         };
         let end = self
@@ -1431,9 +1441,8 @@ impl Capture {
             .collect()
     }
 
-    pub(super) fn session_position(&mut self, clock: Option<(u32, u64)>, loss: Option<u64>) {
+    pub(super) fn session_loss(&mut self, loss: Option<u64>) {
         let exclusive = self.performance_only();
-        let stopping = self.stopping();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -1445,6 +1454,15 @@ impl Capture {
                 );
             }
         }
+    }
+
+    pub(super) fn session_position(&mut self, clock: Option<(u32, u64)>, loss: Option<u64>) {
+        let exclusive = self.performance_only();
+        let stopping = self.stopping();
+        self.session_loss(loss);
+        let Some(session) = &mut self.session else {
+            return;
+        };
         match clock {
             Some((rate, frame))
                 if rate == self.rate
@@ -1471,6 +1489,13 @@ impl Capture {
         let Some(session) = &mut self.session else {
             return;
         };
+        if session.pass.is_none()
+            && let SessionEventKind::TakeTempo { next, frame, clock } = event.kind
+        {
+            // Without a Session pass, the outgoing graph reports its own revision.
+            self.take_tempo_event(next, frame, clock);
+            return;
+        }
         if event.stamp != session.stamp || session.incomplete {
             return;
         }
@@ -1509,9 +1534,14 @@ impl Capture {
             .wraps
             .last()
             .map_or(0, |wrap| wrap.frame - wrap.landing);
+        let shift = session.shift;
+        let offset = offset.wrapping_add(shift);
         match event.kind {
+            SessionEventKind::TakeTempo { next, frame, clock } => {
+                self.take_tempo_event(next, frame, clock);
+            }
             SessionEventKind::Wrapped { end, landing } => {
-                let frame = end + offset;
+                let frame = end.wrapping_add(offset);
                 let wrap = SessionWrap { frame, landing };
                 session.wraps.push(wrap);
                 if self.stop.is_none_or(|(stop, _)| frame < stop)
@@ -1526,7 +1556,7 @@ impl Capture {
                 }
             }
             SessionEventKind::Transition(mut change) => {
-                change.frame += offset;
+                change.frame = change.frame.wrapping_add(offset);
                 if (!exclusive || change.frame >= self.span.start)
                     && self.stop.is_none_or(|(frame, _)| change.frame < frame)
                     && self.span.punch_out.is_none_or(|end| change.frame < end)
@@ -1548,7 +1578,8 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::Tempo(tempo) => {
+            SessionEventKind::Tempo(mut tempo) => {
+                tempo.frame = tempo.frame.wrapping_add(shift);
                 if (!exclusive || tempo.frame >= self.span.start)
                     && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
                     && self.span.punch_out.is_none_or(|end| tempo.frame < end)
@@ -1574,8 +1605,7 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::TakeTempo { .. }
-            | SessionEventKind::SceneClip { .. }
+            SessionEventKind::SceneClip { .. }
             | SessionEventKind::QueuedClip { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
@@ -1616,16 +1646,29 @@ impl Capture {
                 }
             }
             SessionEventKind::GraphReplaced { frame, .. } | SessionEventKind::Closed { frame } => {
-                let frame = frame + offset;
+                let frame = frame.wrapping_add(offset);
                 self.now = self.now.max(frame);
                 self.stop_at(frame.max(self.span.start));
             }
             SessionEventKind::RenderFault { frame } => {
-                let frame = frame + offset;
+                let frame = frame.wrapping_add(offset);
                 self.report.problem = Some("Session playback stopped after a render fault.".into());
                 self.now = self.now.max(frame);
                 self.stop_at(frame.max(self.span.start));
             }
+        }
+    }
+
+    fn take_tempo_event(
+        &mut self,
+        next: GraphStamp,
+        frame: u64,
+        clock: ndms_realtime::SessionTempo,
+    ) {
+        if let Some(session) = &mut self.session {
+            let frame = frame.wrapping_add(session.shift);
+            session.shift = frame.wrapping_sub(clock.frame);
+            self.reach_tempo(next, frame, clock.beat(), clock.bpm());
         }
     }
 
@@ -1723,7 +1766,8 @@ impl Capture {
         previews
             .into_iter()
             .filter_map(|preview| {
-                MidiTake::arrangement(session, &preview, self.span, now, self.rate, tempo, replace)
+                let beat = |frame| self.beat_at_sample(frame, tempo);
+                MidiTake::arrangement(session, &preview, self.span, now, self.rate, beat, replace)
             })
             .collect()
     }
@@ -1860,17 +1904,14 @@ impl Capture {
         let take = self
             .span
             .take_frame(frame, self.input.is_some() || self.bus.is_some())?;
-        let anchors = if let Some(session) = &self.session
+        if let Some(session) = &self.session
             && session.pass.is_some()
             && !tempo.has_tempo_lane()
+            && (session.waiting_for_snapshot || session.incomplete)
         {
-            if session.waiting_for_snapshot || session.incomplete {
-                return None;
-            }
-            &session.clock[..]
-        } else {
-            &[]
-        };
+            return None;
+        }
+        let (tempo, anchors) = self.clock(tempo);
         let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         Some(ParameterPosition {
             stamp: self.origin.stamp,
@@ -1944,7 +1985,12 @@ impl Capture {
         if self.rolling.is_some() || self.bus.is_none() && self.count_in.is_none() {
             return None;
         }
-        Some((self.span.start, self.arrangement_beat?))
+        let beat = self.arrangement_beat?;
+        let frame = match self.tempo.played {
+            Some(bpm) => TempoMap::constant(bpm).ok()?.beat_to_frame(beat, self.rate),
+            None => self.span.start,
+        };
+        Some((frame, beat))
     }
 
     pub(super) fn owns_count_in_transport(&self) -> bool {
@@ -2075,7 +2121,7 @@ impl Capture {
         let Some(rolling) = &self.rolling else { return };
         if self.stop.is_none()
             && (rolling.timing.plan.clock.rolling_cancelled()
-                || !playback.arrangement_rolling_playing(&rolling.timing.plan))
+                || !playback.arrangement_rolling_playing(&rolling.timing.plan, self.tempo.graph))
         {
             self.report.problem.get_or_insert_with(|| {
                 "Arrangement playback changed during recording. Recorded data was retained.".into()
@@ -2292,6 +2338,9 @@ impl Capture {
                     break;
                 }
             }
+        }
+        if end > self.span.start {
+            self.finish_tempo(end);
         }
         if let Some(session) = &self.session
             && (session.waiting_for_snapshot || self.performance_only())
@@ -3751,6 +3800,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            tempo: Default::default(),
         }));
         control.seek(start);
         control.play();
@@ -4256,6 +4306,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            tempo: Default::default(),
         }));
         app.dispatch(
             Action::Recording(super::super::RecordingAction::SetLoopMode { replace: true }),
@@ -4530,6 +4581,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            tempo: Default::default(),
         }));
         app.recording.recovery_root = Some(root.path().to_owned());
         app.retry_take(None);
