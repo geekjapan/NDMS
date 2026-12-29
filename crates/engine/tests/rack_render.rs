@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "rack_render/bend.rs"]
+mod bend;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
