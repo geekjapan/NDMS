@@ -496,6 +496,10 @@ impl Eq {
 }
 
 impl Processor for Eq {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use crate::device_text::{EQ_BAND_CHANNELS, EQ_BAND_TYPES};
         use std::fmt::Write;
@@ -696,7 +700,7 @@ impl Processor for Eq {
         let decay = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
         let auto_db = (20.0 * self.auto_target.log10()) as f32;
         let silent = crate::quiet_audio(frames);
-        if !matches!(self.phase, Phase::Linear(_)) && silent && self.quiet_frames > 16_384 {
+        if !matches!(self.phase, Phase::Linear(_)) && silent && self.is_idle() {
             if let Some(meter) = &mut self.meter {
                 meter.begin();
                 if sidechain.is_some() {

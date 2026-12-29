@@ -206,6 +206,10 @@ pub fn eq3_summary(p: &[f32; 12]) -> String {
 }
 
 impl Processor for Eq3 {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384
+    }
+
     fn reset(&mut self) {
         self.bands = None;
         self.sections = Default::default();
@@ -316,7 +320,7 @@ impl Processor for Eq3 {
 
     fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
         let silent = frames.iter().flatten().all(|value| value.abs() <= 1.0e-5);
-        if silent && self.quiet_frames > 16_384 {
+        if silent && self.is_idle() {
             return;
         }
         let nyquist_limit = 20_000.0_f64.min(self.rate * 0.45);

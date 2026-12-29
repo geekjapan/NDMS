@@ -74,6 +74,10 @@ impl Compressor {
 }
 
 impl Processor for Compressor {
+    fn is_idle(&self) -> bool {
+        self.quiet > 16_384
+    }
+
     fn device_text_observed(
         &self,
         id: i32,
@@ -156,7 +160,7 @@ impl Processor for Compressor {
         let self_silent = exact_zeros || crate::quiet_audio(frames);
         let key_silent =
             exact_zeros || key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
-        if self_silent && key_silent && self.quiet > 16384 {
+        if self_silent && key_silent && self.is_idle() {
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.begin(frames.len());
             }
