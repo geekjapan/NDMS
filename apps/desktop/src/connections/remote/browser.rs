@@ -479,3 +479,107 @@ fn f0772_remote_chromium_learns_then_records_phone_automation_with_one_undo() {
         &saved
     );
 }
+
+#[test]
+#[ignore = "requires Node.js, Playwright and Chromium"]
+fn f0820_remote_chromium_follows_rack_mpe_after_edits_undo_and_redo() {
+    use ndms_session::{Command, RackEdit};
+
+    let (mut app, ctx) = hardware_for_test(json!({
+        "formatVersion":39,"tracks":[{"type":1,"name":"Synthetic rack","instrument":{"kind":3}}]
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut after = None;
+    let steps = exercise(&mut app, &ctx, "rack", |app, step| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(
+            app.remote.hub.active_clients()[0].device.access,
+            Access::PlayNotes
+        );
+        match step {
+            "add" => {
+                session
+                    .apply_manual(
+                        session.stamp(),
+                        &[Command::EditRack {
+                            rack,
+                            edit: RackEdit::AddChain {
+                                instrument_kind: Some(0),
+                            },
+                        }],
+                    )
+                    .unwrap();
+                after = Some(session.document().manifest().clone());
+            }
+            "undo" => {
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &before);
+            }
+            "redo" => {
+                session.redo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), after.as_ref().unwrap());
+            }
+            _ => panic!("unexpected browser step"),
+        }
+    });
+    assert_eq!(steps, ["add", "undo", "redo"]);
+}
+
+#[test]
+#[ignore = "requires Node.js, Playwright and Chromium"]
+fn f0795_remote_chromium_shows_the_last_group_member_and_updates_scene_129() {
+    use ndms_session::Command;
+    let mut tracks = vec![json!({"type":0,"groupId":0}); 130];
+    tracks[0] = json!({"type":3,"name":"Large group"});
+    let slot = json!({"scene":128,"name":"Tail clip","lengthBeats":4,
+        "notes":[{"pitch":62,"start":0,"length":0.5,"velocity":0.8}]});
+    tracks[128] = json!({"type":1,"groupId":0,"instrument":{"kind":0},"sessionSlots":[slot]});
+    tracks[129] = json!({"type":1,"name":"Tail","instrument":{"kind":0},"sessionSlots":[slot]});
+    let (mut app, ctx) = hardware_for_test(json!({
+        "formatVersion":39, "sceneCount":129,"tracks":tracks
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(129).unwrap();
+    let before = session.document().manifest().clone();
+    app.view = crate::View::Session;
+    app.studio.select_slot_for_test(session.stamp(), track, 128);
+    let mut after = None;
+    let steps = exercise(&mut app, &ctx, "scenes", |app, step| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        match step {
+            "grant" => {
+                let phone = app.remote.hub.active_clients().pop().unwrap();
+                assert_eq!(phone.device.access, Access::PlayNotes);
+                app.remote
+                    .handle(Intent::Access(phone.device.id, Access::Control))
+                    .unwrap();
+            }
+            "edit" => {
+                session
+                    .apply_manual(
+                        session.stamp(),
+                        &[Command::SetSessionSlotLength {
+                            track,
+                            scene: 128,
+                            length_beats: 2.0,
+                        }],
+                    )
+                    .unwrap();
+                after = Some(session.document().manifest().clone());
+            }
+            "undo" => {
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &before);
+            }
+            "redo" => {
+                session.redo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), after.as_ref().unwrap());
+            }
+            _ => panic!("unexpected browser step"),
+        }
+    });
+    assert_eq!(steps, ["grant", "edit", "undo", "redo"]);
+}

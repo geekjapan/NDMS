@@ -39,6 +39,65 @@ async function exercise(browser) {
   assert.equal(new URL(page.url()).hash, '');
 
   const button = name => page.getByRole('button', { name, exact: true });
+  if (scenario === 'rack') {
+    await button('Keys').tap();
+    await button('Scale').tap();
+    const expressive = button('Expressive');
+    assert.equal(await expressive.count(), 0);
+    await step('add');
+    await expressive.tap();
+    await button('Keyboard').tap();
+    assert.equal(await expressive.getAttribute('aria-pressed'), 'true');
+    const key = page.locator('.keys-white').first();
+    const box = await key.boundingBox();
+    const pitch = Number(await key.getAttribute('data-pitch'));
+    const bent = ws.waitForEvent('framesent', { predicate: ({ payload }) => {
+      const packet = JSON.parse(payload);
+      return packet.t === 'x' && packet.p === pitch && packet.d === 0 && packet.v > 1;
+    } });
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height * .85);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 1.5, box.y + box.height * .7);
+    await bent;
+    await page.mouse.up();
+    await step('undo');
+    await expressive.waitFor({ state: 'detached' });
+    await step('redo');
+    await expressive.waitFor();
+    assert.equal(await expressive.getAttribute('aria-pressed'), 'true');
+    await button('Chords').tap();
+    assert.equal(await expressive.count(), 0);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  if (scenario === 'scenes') {
+    await button('Scenes').tap();
+    const group = page.locator('.scene-group-slot[data-row="128"]');
+    const selected = page.locator('[data-slot][data-row="128"]:not(.scene-group-slot)');
+    await group.waitFor();
+    assert.equal(await page.locator('[data-scene]').count(), 129);
+    assert.equal(await group.locator('.clip-name').textContent(), '1 of 128');
+    assert.equal(await group.locator('[data-member]').count(), 128);
+    assert.equal(await group.isDisabled(), true);
+    assert.equal(await selected.getAttribute('aria-current'), 'true');
+    await selected.getByText('Tail clip', { exact: true }).waitFor();
+    await selected.getByText('1 bar', { exact: true }).waitFor();
+    await selected.locator('canvas').waitFor();
+    await step('grant');
+    await page.locator('.scene-group-slot[data-row="128"]:enabled').waitFor();
+    await button('Stop Large group').waitFor();
+    for (const [name, length] of [['edit', '2 beats'], ['undo', '1 bar'], ['redo', '2 beats']]) {
+      await step(name);
+      await selected.getByText(length, { exact: true }).waitFor();
+    }
+    await page.locator('[data-track-group]').tap();
+    const lastScene = page.locator('[data-slot][data-row="128"]');
+    await lastScene.nth(129).waitFor();
+    assert.equal(await lastScene.count(), 130);
+    assert.equal(await lastScene.getByText('Tail clip', { exact: true }).count(), 2);
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (scenario === 'automation') {
     const range = (selector, value) => page.locator(selector).evaluate((input, v) => {
       input.value = String(v);

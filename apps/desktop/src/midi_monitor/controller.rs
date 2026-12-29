@@ -1307,7 +1307,6 @@ impl Controller {
         }
         self.cutoff = midi_host_time();
         self.learn_since = self.cutoff;
-        self.gamepads.start_learning();
     }
 
     pub(super) fn script_learn_available(&self) -> bool {

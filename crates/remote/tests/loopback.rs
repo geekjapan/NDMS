@@ -1058,7 +1058,7 @@ fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
 }
 
 #[test]
-fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
+fn pinned_drum_pads_and_mpe_follow_native_instruments_and_rack_edits() {
     use ndms_session::{Command, DeviceKind, RackEdit};
 
     let document = ProjectDocument::new()
@@ -1067,7 +1067,8 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
             "tracks": [
                 {"type":1,"instrument":{"kind":4}},
                 {"type":1,"instrument":{"kind":12}},
-                {"type":1,"instrument":{"kind":0}}
+                {"type":1,"instrument":{"kind":0}},
+                {"type":1,"instrument":{"kind":3}}
             ]
         }))
         .unwrap();
@@ -1100,6 +1101,9 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     assert_eq!(project["tracks"][2]["kind"], "inst");
     assert!(project["tracks"][2]["pads"].is_null());
 
+    assert_eq!(project["tracks"][2]["mpe"], true);
+    assert!(project["tracks"][3].get("mpe").is_none());
+
     let edits = [
         RackEdit::AddChain {
             instrument_kind: Some(1),
@@ -1120,6 +1124,30 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     let updated =
         phone.until(|packet| packet["t"] == "proj" && packet["rev"] == session.stamp().revision);
     assert_eq!(updated["tracks"][0]["pads"], json!([[61, "Brush"]]));
+    assert!(updated["tracks"][0].get("mpe").is_none());
+
+    let rack = session
+        .device_id(session.track_id(3).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    for kind in [7, 0] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: Some(kind),
+                    },
+                }],
+            )
+            .unwrap();
+        hub.tick(&mut session, &mut transport, |_| {});
+        let project = phone.until(|p| p["t"] == "proj" && p["rev"] == session.stamp().revision);
+        assert_eq!(
+            project["tracks"][3].get("mpe").and_then(Value::as_bool),
+            (kind == 0).then_some(true)
+        );
+    }
 }
 
 #[test]
@@ -1495,33 +1523,65 @@ fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
 }
 
 #[test]
-fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() {
-    let mut tracks = vec![json!({"type":0}); 129];
+fn f0795_group_commands_and_live_selection_reach_all_tracks_and_scenes() {
+    let mut tracks = vec![json!({"type":0}); 130];
     tracks[0] = json!({"type":3});
     tracks[1] = json!({"type":1,"groupId":0});
-    tracks[128] = json!({"type":1,"groupId":0});
+    let slots: Vec<_> = (0..129)
+        .map(|scene| json!({"scene":scene,"lengthBeats":4}))
+        .collect();
+    tracks[129] = json!({"type":1,"groupId":0,"sessionSlots":slots});
     let document = ProjectDocument::new()
-        .with_manifest(json!({"formatVersion":39,"sceneCount":1,"tracks":tracks}))
+        .with_manifest(json!({"formatVersion":39,"sceneCount":129,"tracks":tracks}))
         .unwrap();
     let mut session = ProjectSession::new(document);
     let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
     let group = session.track_id(0).unwrap();
-    let shown = session.track_id(1).unwrap();
+    let first = session.track_id(1).unwrap();
+    let last = session.track_id(129).unwrap();
     let mut hub = RemoteHub::new();
     let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
     let welcome = client.pair(&hub);
-    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
     hub.tick(&mut session, &mut transport, |_| {});
-    let fallback = client.until(|p| p["t"] == "ses");
-    assert_eq!(fallback["tr"].as_array().unwrap().len(), 128);
-    assert_eq!(fallback["tr"][0]["k"], json!([shown]));
-    assert_eq!(fallback["tr"][0]["partial"], true);
+    let project = client.until(|p| p["t"] == "proj");
+    assert_eq!(project["tracks"].as_array().unwrap().len(), 130);
+    assert_eq!(project["tracks"][2]["id"], json!(last));
+    assert_eq!(project["scenes"], 129);
+    let mut packet = client.until(|p| p["t"] == "ses");
+    assert_eq!(packet["tr"].as_array().unwrap().len(), 130);
+    assert_eq!(packet["tr"][0]["k"], json!([first, last]));
+    assert_eq!(packet["tr"][2]["c"][128], json!([1, 4.0, 0.0]));
+    let launch = json!({"t":"launch","id":group,"i":128});
+    client.send(launch.clone());
+    client.until(|p| p["t"] == "toast");
+    hub.tick(&mut session, &mut transport, |_| {
+        panic!("no control permission")
+    });
+
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    packet["tr"][2]["c"][128][0] = json!(2);
+    packet["tr"][2]["w"] = json!(128);
+    packet["q"] = json!([128]);
+    packet["ax"] = json!("across");
+    packet["sel"] = json!({"id":last,"i":128});
+    packet["tr"].as_array_mut().unwrap().reverse();
+    assert!(packet.to_string().len() > 64 * 1024);
+    hub.set_presentation(session.stamp().generation, &[packet]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let live = client.until(|p| p["t"] == "ses");
+    assert_eq!(live["ax"], "across");
+    assert_eq!(live["tr"][0]["k"], json!([first, last]));
+    assert_eq!(live["tr"][2]["id"], json!(last));
+    assert_eq!(live["tr"][2]["c"][128], json!([2, 4.0, 0.0]));
+    assert_eq!(live["sel"], json!({"id":last,"i":128}));
+    assert_eq!(live["q"], json!([128]));
 
     for action in [
-        json!({"t":"launch","id":group,"i":0}),
+        launch,
         json!({"t":"stopSlot","id":group}),
-        json!({"t":"cancel","id":group,"i":0}),
-        json!({"t":"launch","id":shown,"i":0}),
+        json!({"t":"cancel","id":group,"i":128}),
+        json!({"t":"launch","id":last,"i":128}),
+        json!({"t":"launch","id":last,"i":129}),
     ] {
         client.send(action);
     }
@@ -1530,9 +1590,12 @@ fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() 
     hub.tick(&mut session, &mut transport, |event| {
         actions.push(event.action)
     });
-    assert!(
-        matches!(actions.as_slice(), [HostAction::Launch { track, scene: 0 }] if *track == shown)
-    );
+    assert!(matches!(actions.as_slice(), [
+        HostAction::Launch { track: launched, scene: 128 },
+        HostAction::StopSlot { track: stopped },
+        HostAction::Cancel { track: canceled, scene: 128 },
+        HostAction::Launch { track, scene: 128 },
+    ] if *launched == group && *stopped == group && *canceled == group && *track == last));
 }
 
 #[test]
