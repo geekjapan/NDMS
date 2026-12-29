@@ -613,6 +613,20 @@ mod tests {
     }
 
     #[test]
+    fn quick_typing_tap_reaches_the_armed_track_then_releases() {
+        let (mut typing, session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        typing.key(Some(&mut control), LOCAL, 0, false).unwrap();
+        assert!(peak(&mut audio, 1) > 1e-4);
+        assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
+        peak(&mut audio, 1);
+        assert_eq!(control.pressed_pitches(graph, 1), 0);
+        assert!(peak(&mut audio, 1300) < 1e-6);
+        assert_eq!(control.snapshot().position, 0);
+    }
+
+    #[test]
     fn pattern_auditions_one_unarmed_track_and_releases_independently() {
         let (mut typing, session, mut control, mut audio) = setup();
         let graph = stamp(&session);

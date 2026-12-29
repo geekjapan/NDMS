@@ -435,3 +435,75 @@ fn pressed_pitches_follow_live_keys_without_allocating_or_following_sustain() {
     block();
     assert_eq!(control.pressed_pitches(replacement, 1), 0);
 }
+
+#[test]
+fn quick_chord_and_retrigger_keep_pedal_order_across_callbacks() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let key = |pitch: u8, velocity| {
+        event(MidiEventKind::NoteOn {
+            note_id: u64::from(pitch),
+            pitch,
+            velocity,
+        })
+    };
+    let pedal = |value| {
+        event(MidiEventKind::ControlChange {
+            controller: 64,
+            value,
+        })
+    };
+    let mut frames = [[0.0; 2]; 512];
+    let mut block = || check_callback(|| audio.process(&mut frames));
+    control.play();
+    control
+        .enqueue_live_midi(
+            stamp,
+            &[
+                key(60, 0.8),
+                key(67, 0.7),
+                pedal(127),
+                key(60, 0.0),
+                key(67, 0.0),
+                pedal(0),
+            ],
+        )
+        .unwrap();
+    block();
+    assert_eq!(control.pressed_pitches(stamp, 0), (1 << 60) | (1 << 67));
+    assert_eq!(control.delivered_controller(0, 64), Some(1.0));
+    // A full batch must wait for space behind the carried releases.
+    control
+        .enqueue_live_midi(stamp, &vec![pedal(127); LIVE_MIDI_CAPACITY])
+        .unwrap();
+    block();
+    assert_eq!(control.pressed_pitches(stamp, 0), 0);
+    assert_eq!(control.delivered_controller(0, 64), Some(0.0));
+    block();
+    assert_eq!(control.delivered_controller(0, 64), Some(1.0));
+    assert_eq!(control.live_midi_stats().rejected_batches, 0);
+
+    control
+        .enqueue_live_midi(
+            stamp,
+            &[
+                pedal(0),
+                key(60, 0.8),
+                key(60, 0.0),
+                key(60, 0.9),
+                key(60, 0.0),
+            ],
+        )
+        .unwrap();
+    block();
+    assert_eq!(control.pressed_pitches(stamp, 0), 1 << 60);
+    control.stop();
+    block();
+    assert_eq!(control.pressed_pitches(stamp, 0), 0);
+    block();
+    assert_eq!(control.pressed_pitches(stamp, 0), 0);
+    assert_eq!(frames, [[0.0; 2]; 512]);
+}
