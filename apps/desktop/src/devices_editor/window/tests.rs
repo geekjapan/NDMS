@@ -2778,10 +2778,10 @@ fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
 }
 
 #[test]
-fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
+fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
     use crate::devices_editor::{DeviceEditor, tests::text_position};
     let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
-    for kind in [15, 6] {
+    for kind in [15, 6, 7] {
         rack.chains.push(ndms_racks::Chain {
             instrument: ndms_racks::Child {
                 kind,
@@ -2822,7 +2822,7 @@ fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
     for _ in 0..12 {
         audio.process(&mut [[0.0; 2]; 128]);
     }
-    for chain in [0, 1] {
+    for chain in [0, 1, 2] {
         editor.open_child(
             &ctx,
             parent,
@@ -2872,6 +2872,10 @@ fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
         if chain == 0 {
             text_position(&out.shapes, &crate::editor::note_name(61));
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
+        } else if chain == 2 {
+            text_position(&out.shapes, "Mod wheel");
+            text_position(&out.shapes, "±2 st");
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
         } else {
             let at = text_position(&out.shapes, "Env");
             let click = |pressed| Event::PointerButton {
@@ -2885,4 +2889,54 @@ fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
             assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
         }
     }
+}
+
+#[test]
+fn saved_bass_pad_opens_its_panel_and_edits_only_the_nested_instrument() {
+    let project = child_project_with_pad(
+        ndms_racks::Child {
+            kind: 7,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let mut test = DesktopTest::with_project(project);
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Percussion");
+    test.open_control("Drum Rack: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.open_control("Chain");
+    test.open_control("Bass: Dedicated device editor");
+    test.until_visible("Mod wheel");
+    let before = test.session().rack_state(rack).unwrap();
+    let edits = test.click_text("±12");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    assert_eq!(after.chains[2], before.chains[2]);
+    let drum = after.chains[1].instrument.payload.rack().unwrap();
+    let selected = &drum.chains[0].instrument;
+    assert_eq!(selected.kind, 7);
+    let params = ndms_instruments::parameter_values(7, selected.payload.bytes()).unwrap();
+    assert_eq!(&params[34..37], &[0.5, 1., 0.]);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), after);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Bass.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(id).unwrap(), after);
 }
