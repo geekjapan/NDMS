@@ -6515,6 +6515,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        settings::keys::name_shifted_keys(&mut input.events);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
@@ -6524,7 +6525,6 @@ impl eframe::App for Desktop {
         }
         self.observe_app_menu_input(_ctx, input);
         // egui handles focus keys before drawing widgets, so filter before that pass.
-        settings::keys::name_shifted_keys(&mut input.events);
         self.ime_input = filter_ime_events(&mut input.events, input.focused, &mut self.ime_active);
     }
 

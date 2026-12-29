@@ -1091,10 +1091,6 @@ impl Desktop {
                     .flatten()
             },
         );
-        let track_menu = crate::arrangement::add_track::TrackMenu {
-            language,
-            recent: &recent,
-        };
         if SharedInputs::share(
             ctx,
             self.recording
@@ -1105,6 +1101,10 @@ impl Desktop {
                 egui::ViewportId::ROOT,
             ));
         }
+        let track_menu = crate::arrangement::add_track::TrackMenu {
+            language,
+            recent: &recent,
+        };
         workspace.arrangement.track_menu_shortcuts = [
             Shortcut::Rename,
             Shortcut::GroupTracks,

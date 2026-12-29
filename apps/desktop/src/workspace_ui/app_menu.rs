@@ -675,6 +675,7 @@ impl Desktop {
             MidiLearn => {
                 crate::midi_monitor::card_learn::toggle(ctx);
                 self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser.set_folded(false, true);
                 self.browser_visible = true;
                 self.clip_maximized = false;
             }
@@ -683,7 +684,6 @@ impl Desktop {
                     if !ws.editor.is_floating() {
                         let has_clip = if self.view == View::Session {
                             self.studio.selected_clip_slot(&ws.session).is_some()
-                self.browser.set_folded(false, true);
                         } else {
                             ws.arrangement.selection.is_some_and(|s| s.clip.is_some())
                         };
