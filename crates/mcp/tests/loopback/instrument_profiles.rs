@@ -369,7 +369,7 @@ fn f2204_invalid_pendulum_batches_and_stale_restarts_do_not_change_history() {
 }
 
 #[test]
-fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() {
+fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_and_edit_replies() {
     let chord = json!([{"startBeat":0,"lengthBeats":4,"active":true,"notes":[
         {"pitch":61,"start":0,"length":4,"velocity":0.8},
         {"pitch":65,"start":0,"length":4,"velocity":0.8}]}]);

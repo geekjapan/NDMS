@@ -8,7 +8,8 @@ use std::{
 
 use eframe::egui::Context;
 use ndms_mcp::{HostOutcome, TakeRetryResult};
-use ndms_realtime::{SessionOutcome, SessionRequestId};
+use ndms_realtime::{SessionOutcome, SessionRequestId, Snapshot};
+use ndms_recording::RecordingError;
 use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, TrackId};
 
 use super::{
@@ -115,6 +116,13 @@ impl Active {
         }
     }
 
+    /// The output's frame on the take's clock, which runs on while the song loops.
+    /// `None` once this output can no longer be the one that the take started on.
+    fn frame_at(&self, clock: &Snapshot) -> Option<u64> {
+        elapsed(&self.plan, clock)
+            .filter(|&frame| frame >= self.frame && clock.device_rate() == Some(self.plan.rate))
+    }
+
     fn pending(&self, capture: &Capture) -> bool {
         self.frame < self.plan.start_frame || capture.before_start()
     }
@@ -129,9 +137,9 @@ impl Active {
             if let Some(queued) = self.boundary_stamp {
                 let plan = self.plan;
                 playback.cancel_recording_boundaries(
-                    plan.stamp,
+                    plan,
                     queued,
-                    (!capture.unplaced()).then_some(plan.start_frame),
+                    !capture.unplaced(),
                     &[(plan.track_index, plan.scene)],
                 );
             }
@@ -155,6 +163,10 @@ impl Active {
         else {
             return Err("Playback did not accept the Session recording boundary.".into());
         };
+        // The callback counts on through song loops, as the plan does from its own first lap.
+        let frame = frame
+            .checked_sub(self.plan.looped_frames)
+            .ok_or("Playback changed before the Session recording started.")?;
         self.plan = self
             .plan
             .launched_at(session, frame)
@@ -169,13 +181,12 @@ fn with_journal(error: &str, capture: &Capture) -> String {
     format!("{error} Recovery journal: {journal}")
 }
 
-fn transport_position(
+fn recording_clock(
     playback: &mut Playback,
     session: &ndms_session::ProjectSession,
-) -> Result<u64, String> {
+) -> Result<Snapshot, String> {
     playback
         .slot_recording_clock(session)
-        .map(|clock| clock.position)
         .ok_or_else(|| "Playback changed before the Session recording started.".into())
 }
 
@@ -183,13 +194,18 @@ fn transport_position(
 fn next_quantum(
     session: &ndms_session::ProjectSession,
     plan: SessionTakePlan,
-    position: u64,
+    clock: &Snapshot,
 ) -> Result<SessionTakePlan, String> {
+    let position =
+        elapsed(&plan, clock).ok_or("Playback changed before the Session recording started.")?;
     if position <= plan.start_frame {
         return Ok(plan);
     }
-    SessionTakePlan::new(session, plan.track, plan.scene, plan.rate, position)
-        .and_then(|next| plan.launched_at(session, next.start_frame))
+    SessionTakePlan::new(session, plan.track, plan.scene, plan.rate, clock.position)
+        .and_then(|next| {
+            let wait = next.start_frame - clock.position;
+            plan.launched_at(session, position + wait)
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -204,7 +220,7 @@ fn launch_slot(
 ) -> Result<Active, String> {
     let quantized = quantized && plan.start_frame > plan.capture_frame;
     if quantized {
-        plan = next_quantum(session, plan, transport_position(playback, session)?)?;
+        plan = next_quantum(session, plan, &recording_clock(playback, session)?)?;
     }
     let request = playback.queue_recording_boundary(session, plan, quantized)?;
     let mut active = Active::new(plan, request.is_some());
@@ -213,6 +229,12 @@ fn launch_slot(
         capture.place_slot(&plan);
     }
     Ok(active)
+}
+
+/// The output's frame counted from the plan's clock, with later song loop wraps added back.
+pub(crate) fn elapsed(plan: &SessionTakePlan, clock: &Snapshot) -> Option<u64> {
+    let looped = clock.looped_frames.checked_sub(plan.looped_frames)?;
+    Some(clock.position + looped)
 }
 
 pub(super) struct Landing {
@@ -325,6 +347,41 @@ impl RecordingState {
 
     pub(crate) fn holds_transport(&self) -> bool {
         self.capturing() || !self.slot_landings.is_empty()
+    }
+
+    /// Journals on their way into the project, from one track's slot or the whole recording.
+    pub(super) fn unsettled_takes(&self, track: Option<TrackId>) -> Vec<PathBuf> {
+        if self.retry.is_some() {
+            return Vec::new(); // Retry already gave these takes up.
+        }
+        let first = match &self.phase {
+            Phase::Capturing(capture) => Some(capture.directory()),
+            Phase::Finishing(_, journal) => Some(journal.as_path()),
+            _ => None,
+        };
+        let slot = self.active_slot.as_ref().map(|slot| slot.plan.track);
+        first
+            .filter(|_| track.is_none() || track == slot)
+            .into_iter()
+            .chain(
+                self.joined_slots
+                    .iter()
+                    .filter(|slot| track.is_none_or(|track| track == slot.active.plan.track))
+                    .map(|slot| match &slot.phase {
+                        JoinPhase::Capturing(capture) => capture.directory(),
+                        JoinPhase::Finishing(_, journal) => journal,
+                    }),
+            )
+            .map(Path::to_owned)
+            .collect()
+    }
+
+    /// Whether this track's slot is still recording or on its way into the project.
+    pub(super) fn slot_unsettled(&self, track: TrackId) -> bool {
+        self.active_slot
+            .iter()
+            .chain(self.joined_slots.iter().map(|slot| &slot.active))
+            .any(|slot| slot.plan.track == track)
     }
 
     pub(crate) fn slot_take_in_progress(&self) -> bool {
@@ -482,9 +539,7 @@ impl Desktop {
         if count_in.is_some() {
             return Err("Playback stopped before the Session slot could join.".into());
         }
-        let session = &self.workspace.as_ref().expect("validated project").session;
-        SessionTakePlan::joining(session, track, scene, plan.rate, plan.capture_frame)
-            .map_err(|error| error.to_string())
+        Ok(plan)
     }
 
     fn start_slot_join(
@@ -565,13 +620,11 @@ impl Desktop {
             match &mut slot.phase {
                 JoinPhase::Capturing(capture) => {
                     if !capture.stopping() {
-                        let current = clock.filter(|(stamp, clock)| {
-                            *stamp == slot.active.plan.stamp
-                                && clock.position >= slot.active.frame
-                                && clock.device_rate() == Some(slot.active.plan.rate)
-                        });
-                        if let Some((_, clock)) = current {
-                            slot.active.frame = clock.position;
+                        let current = clock
+                            .filter(|(stamp, _)| *stamp == slot.active.plan.stamp)
+                            .and_then(|(_, clock)| slot.active.frame_at(&clock));
+                        if let Some(frame) = current {
+                            slot.active.frame = frame;
                         } else {
                             slot.active.suppress_landing = true;
                             capture.fail_slot("Playback changed before the Session take finished.");
@@ -658,9 +711,10 @@ impl Desktop {
         let plan = if let Some(count) = count {
             SessionTakePlan::from_stop(session, track, scene, rate, clock.position, count.frames)
         } else {
-            SessionTakePlan::new(session, track, scene, rate, clock.position)
+            SessionTakePlan::while_playing(session, track, scene, rate, clock.position)
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .after_loops(clock.looped_frames);
         if plan.kind == SessionTakeKind::Audio {
             let settings = self.recording.input_settings(&self.settings.current);
             let track = &session.document().manifest()["tracks"][plan.track_index];
@@ -704,17 +758,19 @@ impl Desktop {
             .playback
             .slot_recording_clock(session)
             .filter(|clock| {
-                clock.device_rate() == Some(plan.rate) && clock.position >= plan.capture_frame
+                clock.device_rate() == Some(plan.rate)
+                    && elapsed(&plan, clock).is_some_and(|frame| frame >= plan.capture_frame)
             })
             .ok_or("Playback changed before the Session recording restarted.")?;
         let quantized = session.document().manifest()["session"]["launchQuant"]
             .as_f64()
             .unwrap_or(4.0)
             > 0.0;
-        // A retry launches audio and MIDI on the same quantum. Ordinary audio joins
-        // start immediately, so they cannot be used to plan a retried lane.
+        // A retry launches audio and MIDI on the same quantum. An audio take started by hand
+        // begins at once, so it cannot be used to plan a retried lane.
         let lane = |track, scene| {
             SessionTakePlan::new(session, track, scene, plan.rate, clock.position)
+                .map(|lane| lane.after_loops(clock.looped_frames))
                 .map_err(|error| error.to_string())
         };
         let others = others
@@ -799,10 +855,10 @@ impl Desktop {
                         phase: JoinPhase::Capturing(Box::new(capture)),
                     });
                 }
-                transport_position(&mut self.playback, session).and_then(|position| {
-                    let plan = next_quantum(session, plan, position)?;
+                recording_clock(&mut self.playback, session).and_then(|clock| {
+                    let plan = next_quantum(session, plan, &clock)?;
                     for slot in &mut joined {
-                        slot.active.plan = next_quantum(session, slot.active.plan, position)?;
+                        slot.active.plan = next_quantum(session, slot.active.plan, &clock)?;
                     }
                     let request = self.playback.queue_recording_boundaries(
                         session,
@@ -918,8 +974,7 @@ impl Desktop {
             ((clock.session_beat - beat).abs() <= 1e-4).then_some(clock)
         });
         if let Some(clock) = clock
-            && clock.position >= active.frame
-            && clock.sample_rate == f64::from(active.plan.rate)
+            && let Some(frame) = active.frame_at(&clock)
         {
             if clock.playing
                 && active
@@ -928,7 +983,7 @@ impl Desktop {
                     .is_none_or(|origin| origin.host_time().is_some())
             {
                 active.count_in_clock = None;
-                active.frame = clock.position;
+                active.frame = frame;
                 if let Some(boundary) = &active.retry_boundary
                     && let Some(outcome) =
                         self.playback.recording_boundary_outcome(boundary.request)
@@ -1042,7 +1097,7 @@ impl Desktop {
                     .iter_mut()
                     .map(|slot| &mut slot.active),
             ) {
-                lane.frame = lane.frame.max(clock.position);
+                lane.frame = lane.frame_at(&clock).unwrap_or(lane.frame);
             }
         }
         if target.is_none()
@@ -1062,12 +1117,8 @@ impl Desktop {
                     slots.push((slot.active.plan.track_index, slot.active.plan.scene));
                 }
             }
-            self.playback.cancel_recording_boundaries(
-                active.plan.stamp,
-                queued,
-                (!unplaced).then_some(active.plan.start_frame),
-                &slots,
-            );
+            self.playback
+                .cancel_recording_boundaries(active.plan, queued, !unplaced, &slots);
         }
         if let Some(active) = &mut self.recording.active_slot
             && matches_track(active.plan.track)
@@ -1098,6 +1149,7 @@ impl Desktop {
         journal: &std::path::Path,
     ) {
         if active.cancelled {
+            self.recording.take_settled(journal);
             self.recording.message =
                 Some("Session recording canceled. Its recovery journal was retained.".into());
             return;
@@ -1137,6 +1189,7 @@ impl Desktop {
                     active.plan.scene,
                 );
                 self.recording.previous_slot_landing = Some(stamp);
+                self.recording.take_settled(journal);
                 if let Some(primary) = &mut self.recording.active_slot {
                     primary.plan.stamp = stamp;
                 }
@@ -1161,6 +1214,9 @@ impl Desktop {
                 self.revision_changed_for_graph(ctx, crate::playback::GraphChange::SessionGates);
             }
             Err(error) => {
+                if matches!(error, RecordingError::Empty) {
+                    self.recording.take_settled(journal);
+                }
                 self.recording.message = Some(format!(
                     "Session take was not applied: {error}. Recovery journal: {}",
                     recording.directory().display(),
@@ -1203,7 +1259,7 @@ impl Desktop {
                         false
                     }
                 },
-                Some(frame) if clock.position > frame => {
+                Some(frame) if clock.position + clock.looped_frames > frame => {
                     if let Some(follow) = landing.follow
                         && let Err(error) = self
                             .playback
@@ -1606,13 +1662,22 @@ mod tests {
         opening: Vec<usize>,
         check: impl FnOnce(&mut Desktop, &Context, SteppedClock),
     ) {
+        retake_two_slots_in(json!({"bpm":120}), 1, opening, check);
+    }
+
+    fn retake_two_slots_in(
+        transport: serde_json::Value,
+        quantum: u32,
+        opening: Vec<usize>,
+        check: impl FnOnce(&mut Desktop, &Context, SteppedClock),
+    ) {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         let root = tempfile::tempdir().unwrap();
         let document = ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
-                "session":{"launchQuant":1},
+                "formatVersion":39,"transport":transport,"sceneCount":1,
+                "session":{"launchQuant":quantum},
                 "tracks":[
                     {"type":1,"armed":true,"instrument":{"kind":0}},
                     {"type":0,"armed":true,"inputFirst":1,"inputWidth":1}
@@ -1693,6 +1758,23 @@ mod tests {
         ] {
             retake_two_slots(opening, |app, ctx, clock| {
                 land_both_retakes(app, ctx, clock, start);
+            });
+        }
+    }
+
+    #[test]
+    fn f0152_retake_in_a_song_loop_records_from_the_next_seam() {
+        // The song wraps after 24,000 frames and never reaches the four-beat quantum.
+        // SessionPlayer.cpp:47 starts a waiting slot at the seam.
+        let transport = json!({"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1});
+        for (opening, laps) in [(vec![0, 0], 0), (vec![0, 50], 1), (vec![0, 100], 2)] {
+            // The inputs stay open, so the frames count on from the lap where they opened.
+            let seam = (laps + 1) * 24_000;
+            retake_two_slots_in(transport.clone(), 4, opening, |app, ctx, clock| {
+                for take in app.recording.live_slot_takes() {
+                    assert_eq!(take.plan.looped_frames, 0);
+                }
+                land_both_retakes(app, ctx, clock, seam);
             });
         }
     }
@@ -1924,6 +2006,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn f0885_an_audio_slot_records_at_once_while_a_midi_slot_waits_for_its_quantum() {
+        // EngineSession.cpp:491-513 opens the audio capture on the press and stops the playing
+        // slot at that moment. Only the MIDI branch at :586 goes through the quantized launch.
+        let ctx = Context::default();
+        for kind in [SessionTakeKind::Audio, SessionTakeKind::Midi] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({
+                        "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
+                        "session":{"launchQuant":4},
+                        "tracks":[
+                            {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                            {"type":1,"armed":true,"instrument":{"kind":0}}
+                        ]
+                    }))
+                    .unwrap(),
+                &ctx,
+                false,
+            ));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (stamp, index) = (session.stamp(), usize::from(kind == SessionTakeKind::Midi));
+            let track = session.track_id(index).unwrap();
+            let mut clock = SteppedClock::connect(&mut app);
+            app.playback.play_recording_test_clock();
+            clock.step();
+            let session = &app.workspace.as_ref().unwrap().session;
+            let pressed = app.playback.slot_recording_clock(session).unwrap().position;
+            assert!((1..96_000).contains(&pressed));
+            let (plan, count_in) = app.plan_slot(track, 0).unwrap();
+            assert!(count_in.is_none());
+            assert_eq!(plan.kind, kind);
+            let start = if kind == SessionTakeKind::Audio {
+                pressed
+            } else {
+                96_000
+            };
+            assert_eq!((plan.capture_frame, plan.start_frame), (pressed, start));
+            app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
+                .unwrap();
+            clock.step();
+            app.recording_tick(&ctx);
+            assert_eq!(
+                app.recording.slot_indicators().collect::<Vec<_>>(),
+                [(track, 0, kind == SessionTakeKind::Midi)]
+            );
+        }
+    }
+
     fn verify_take(revoke_midi: bool) {
         let ctx = Context::default();
         let root = tempfile::tempdir().unwrap();
@@ -2078,5 +2212,77 @@ mod tests {
         assert!(!session.can_undo());
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &recorded);
+    }
+
+    #[test]
+    fn f0885_a_slot_take_runs_on_while_the_song_loops() {
+        // EngineSession.cpp:442-587 records a slot whatever the song loop does: the take follows
+        // the slot's own clock, and SessionPlayer.cpp:47 starts a waiting MIDI slot at the seam.
+        for (kind, quantum) in [(0, 0.0), (1, 0.0), (0, 4.0), (1, 4.0)] {
+            let ctx = Context::default();
+            let root = tempfile::tempdir().unwrap();
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "sceneCount": 1,
+                    "transport": {"bpm": 120, "loopOn": true, "loopStart": 0.5, "loopEnd": 1.0},
+                    "session": {"launchQuant": quantum},
+                    "tracks": [{"type": kind, "armed": true, "inputFirst": 1, "inputWidth": 1}]
+                }))
+                .unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document, &ctx, false));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+            app.playback.connect_recording_test_clock(session);
+            app.playback.play_recording_test_clock();
+            let until = Instant::now() + Duration::from_secs(8);
+            let mut last = 0;
+            let mut laps = 0;
+            let mut step = |app: &mut Desktop| {
+                assert!(Instant::now() < until, "{:?}", app.recording.message);
+                app.recording_tick(&ctx);
+                let session = &app.workspace.as_ref().unwrap().session;
+                if let Some(clock) = app.playback.slot_recording_clock(session) {
+                    laps += usize::from(clock.position < last);
+                    last = clock.position;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                (laps, last)
+            };
+            // Start in the second lap, so the take cannot assume that nothing has looped yet.
+            while step(&mut app).0 < 1 {}
+            let (plan, count) = app.plan_slot(track, 0).unwrap();
+            assert!(count.is_none());
+            if quantum == 0.0 || plan.kind == SessionTakeKind::Audio {
+                assert_eq!(plan.start_frame, plan.capture_frame);
+            } else {
+                assert_eq!((plan.start_beat, plan.start_frame), (1.0, 24_000));
+            }
+            app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
+                .unwrap();
+            while step(&mut app).0 < 4 {
+                assert!(app.recording.capturing(), "{:?}", app.recording.message);
+            }
+            assert_eq!(app.recording.message, None);
+            assert_eq!(
+                app.recording.slot_indicators().collect::<Vec<_>>(),
+                [(track, 0, false)]
+            );
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            while app.recording.busy() {
+                step(&mut app);
+            }
+            let session = &app.workspace.as_ref().unwrap().session;
+            let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+            assert_eq!(slots.as_array().map(Vec::len), Some(1), "{slots}");
+            if kind == 0 {
+                let sample = Path::new(slots[0]["audio"]["sample"].as_str().unwrap());
+                let (wav, _) = ndms_media::Audio::read_with_channels(sample).unwrap();
+                assert_eq!(wav.frames, vec![[0.25; 2]; 2_048]);
+            } else {
+                assert_eq!(slots[0]["notes"].as_array().unwrap().len(), 1);
+            }
+        }
     }
 }

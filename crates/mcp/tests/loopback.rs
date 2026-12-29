@@ -129,6 +129,8 @@ fn owner_at<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    // An edit that arrives before the owner's first tick has no project to apply to.
+    server.poll(session);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
         while !handle.is_finished() {
@@ -908,6 +910,7 @@ fn user_tool_updates_keep_only_explicitly_retained_calls() {
         cancelled: bool,
     ) {
         let client = Client(server.local_addr());
+        server.poll(session);
         thread::scope(|scope| {
             let handle = scope.spawn(move || client.tool("user_a", json!({}), None));
             let mut invocation = None;
@@ -1358,10 +1361,13 @@ fn playback_controls_require_owner_opt_in_and_drive_transport() {
             let state = result(&client.tool("get_transport", json!({}), None));
             assert_eq!(state["playing"], true);
             assert_eq!(state["positionBeats"], 2.5);
+            // TransportTools.cs:46 seeks to Math.Max(0, beat).
             assert_eq!(
                 client.tool("seek", json!({"beat":-1}), None)["result"]["isError"],
-                true
+                false
             );
+            let state = result(&client.tool("get_transport", json!({}), None));
+            assert_eq!(state["positionBeats"], 0.0);
             result(&client.tool("stop", json!({}), None));
             assert_eq!(
                 result(&client.tool("get_transport", json!({}), None))["playing"],
@@ -2765,6 +2771,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let request = scope.spawn(|| {
             let launch = json!({"trackId":track,"scene":0});
@@ -2986,6 +2993,7 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
     ]);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    server.poll(&mut session);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let call = |name, args| result(&client.tool(name, args, None));

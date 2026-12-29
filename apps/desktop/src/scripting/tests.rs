@@ -1140,7 +1140,7 @@ fn source_share_requires_explicit_scripts_panel_run() {
         .result;
     assert_eq!(shared["source"], std::str::from_utf8(source).unwrap());
     assert_eq!(shared["name"], "Synthetic");
-    assert!(shared["draftSource"].is_null());
+    assert!(shared["draftSource"].is_null() && shared["draftRequest"].is_null());
     assert_eq!(run(Intent::Run).unwrap().unwrap().outcome.result, "hidden");
 }
 
@@ -1194,6 +1194,13 @@ fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
     panel
         .stage_mcp_javascript(&session, Some(own_id), draft, "draft request")
         .unwrap();
+    let sibling = ScriptHost::new(&installed_worker().unwrap())
+        .unwrap()
+        .check_javascript("// sibling draft".into(), &Cancellation::default())
+        .unwrap();
+    panel
+        .stage_mcp_javascript(&session, Some(other_id), sibling, "sibling request")
+        .unwrap();
 
     let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
         panel.handle(intent, session, &ctx, transport)?;
@@ -1224,7 +1231,8 @@ fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
     assert_eq!(outcome.log.len(), 1);
     let read = json!({
         "id": own_id, "name": "Synthetic", "source": source,
-        "draftSource": null, "draftRequest": null, "declarationJson": null,
+        "draftSource": "// draft text", "draftRequest": "draft request",
+        "declarationJson": null,
     });
     assert_eq!(
         serde_json::from_str::<Value>(&outcome.log[0]).unwrap(),
@@ -2178,7 +2186,7 @@ fn selected_plugin_state_is_only_readable_for_one_approved_local_run() {
 }
 
 #[test]
-fn local_draft_survives_disabled_mcp_and_server_stop_but_expires_with_revision() {
+fn local_draft_survives_disabled_mcp_server_stop_and_unrelated_edits() {
     let state = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
@@ -2213,7 +2221,7 @@ fn local_draft_survives_disabled_mcp_and_server_stop_but_expires_with_revision()
         .apply(session.stamp(), &[Command::SetTempo { bpm: 144.0 }])
         .unwrap();
     app.scripts.sync_project(session);
-    assert!(!app.scripts.has_mcp_draft(&id));
+    assert!(app.scripts.has_mcp_draft(&id));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2264,18 +2272,27 @@ fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
             run(&mut panel, &mut session, bad, Intent::Run).is_err(),
             "{bad}"
         );
-        assert!(panel.mcp_draft.is_none());
+        assert!(panel.first_draft().is_empty());
         assert_eq!(session.stamp(), stamp);
     }
     for scenario in ["new", "patch"] {
         let result = run(&mut panel, &mut session, scenario, Intent::Run).unwrap();
         let id = result.as_str().unwrap();
         assert!(authoring::valid_script_id(id) && panel.has_mcp_draft(id));
-        assert!(run(&mut panel, &mut session, "new", Intent::Run).is_err());
-        assert!(panel.has_mcp_draft(id));
-        panel
-            .handle(Intent::DiscardMcpDraft, &mut session, &ctx, transport)
-            .unwrap();
+        let next = run(&mut panel, &mut session, "new", Intent::Run).unwrap();
+        let next = next.as_str().unwrap();
+        assert_ne!(next, id);
+        for id in [id, next] {
+            assert!(panel.has_mcp_draft(id));
+            panel
+                .handle(
+                    Intent::DiscardMcpDraft(id.into()),
+                    &mut session,
+                    &ctx,
+                    transport,
+                )
+                .unwrap();
+        }
     }
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
@@ -2304,7 +2321,12 @@ fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
     assert_eq!(id, "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9");
     assert!(panel.has_mcp_draft(id.as_str().unwrap()));
     panel
-        .handle(Intent::ReviewMcpDraft, &mut session, &ctx, transport)
+        .handle(
+            Intent::ReviewMcpDraft(panel.first_draft()),
+            &mut session,
+            &ctx,
+            transport,
+        )
         .unwrap();
     assert!(host.is_approved(fingerprint));
     assert_eq!(session.stamp(), stamp);

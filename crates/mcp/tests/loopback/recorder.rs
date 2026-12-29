@@ -43,6 +43,7 @@ pub(super) fn wait_for_call<T: Send>(
     mut tick: impl FnMut(&mut McpServer, &mut ProjectSession),
 ) -> T {
     let client = Client(server.local_addr());
+    tick(server, session);
     thread::scope(|scope| {
         let worker = scope.spawn(move || call(client));
         while !worker.is_finished() {

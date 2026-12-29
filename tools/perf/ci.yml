@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Not active here. Copy it to .github/workflows/engine.yml to run it on GitHub.
+# See tools/perf/README.md for the same commands on a local machine.
+name: Engine checks
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.*"
+      - "apps/**"
+      - "crates/**"
+      - "tools/perf/**"
+      - "tools/package/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Engine smoke and idle CPU (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes libasound2-dev pkg-config
+          libgl1-mesa-dri libxkbcommon-x11-0 openbox x11-utils xauth xdotool xvfb
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: python3 -m unittest discover -s tools/perf -p "test_*.py"
+      - name: Build, then check the engine
+        run: python3 tools/perf/smoke.py --release
+      - run: cargo build --locked --release -p ndms-desktop
+      - name: Check idle CPU
+        shell: bash
+        run: python3 tools/perf/idle.py "target/release/ndms-desktop${{ runner.os == 'Windows' && '.exe' || '' }}"
+
+  gate:
+    name: Engine performance gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev pkg-config valgrind
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      # Exit status 2 means "not measured". It fails the job like a slower scenario does.
+      - name: Compare every scenario with the base branch
+        run: |
+          mkdir perf-report
+          python3 tools/perf/gate.py --base "$(git merge-base HEAD "$BASE")" --report perf-report
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+      - name: Show the table
+        if: always()
+        run: cat perf-report/report.md >> "$GITHUB_STEP_SUMMARY"

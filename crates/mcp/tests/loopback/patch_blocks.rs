@@ -94,6 +94,7 @@ fn patch_blocks_draft_requires_owner_and_preserves_original_json() {
         json!({"trackId":track,"deviceIndex":0,"source":GAIN_PATCH,"request":"Synthetic graph"});
     assert!(client.tool("draft_custom_device", args.clone(), None)["error"].is_object());
     server.set_script_drafts_enabled(true);
+    server.poll(&mut session);
     thread::scope(|scope| {
         let caller = scope.spawn(move || result(&client.tool("draft_custom_device", args, None)));
         let mut count = 0;

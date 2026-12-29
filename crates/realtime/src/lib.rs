@@ -160,12 +160,75 @@ pub struct Snapshot {
     pub session_event_loss: u64,
     /// Pass request and rendered frame with transport wraps accumulated.
     pub session_recording_position: Option<(SessionRequestId, u64)>,
+    /// Frames removed from `position` by song loop wraps since this output opened.
+    pub looped_frames: u64,
     pub hosted_insert_count: u64,
     pub hosted_unavailable: u64,
     pub hosted_underruns: u64,
     pub hosted_late_blocks: u64,
     pub hosted_pipeline_frames: u64,
     pub hosted_callback_exceeds_pipeline: bool,
+}
+
+/// The tempo and signature a launched scene gave the transport.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SceneClock {
+    pub bpm: Option<f64>,
+    pub meter: Option<SessionMeter>,
+}
+
+/// The last value of each kind with its count, so a late reader misses neither.
+#[derive(Clone, Copy, Default)]
+struct SceneClockReport {
+    generation: u64,
+    tempos: u64,
+    bpm: f64,
+    meters: u64,
+    meter: [u8; 2],
+}
+
+impl SceneClockReport {
+    fn add(&mut self, generation: u64, change: ndms_engine::SceneClockChange) {
+        self.generation = generation;
+        if let Some(bpm) = change.bpm {
+            self.tempos = self.tempos.wrapping_add(1);
+            self.bpm = bpm;
+        }
+        if let Some(meter) = change.meter {
+            self.meters = self.meters.wrapping_add(1);
+            self.meter = [meter.numerator, meter.denominator];
+        }
+    }
+
+    fn since(self, seen: Self) -> SceneClock {
+        SceneClock {
+            bpm: (self.tempos != seen.tempos).then_some(self.bpm),
+            meter: (self.meters != seen.meters).then_some(SessionMeter {
+                numerator: self.meter[0],
+                denominator: self.meter[1],
+            }),
+        }
+    }
+
+    fn words(self) -> [u64; 5] {
+        [
+            self.generation,
+            self.tempos,
+            self.bpm.to_bits(),
+            self.meters,
+            u16::from_le_bytes(self.meter).into(),
+        ]
+    }
+
+    fn from_words([generation, tempos, bpm, meters, meter]: [u64; 5]) -> Self {
+        Self {
+            generation,
+            tempos,
+            bpm: f64::from_bits(bpm),
+            meters,
+            meter: (meter as u16).to_le_bytes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -359,6 +422,7 @@ impl Graph {
             },
             session_event_loss: 0,
             session_recording_position: None,
+            looped_frames: 0,
             hosted_insert_count,
             hosted_unavailable,
             hosted_underruns,
@@ -401,7 +465,7 @@ impl Snapshot {
             .then_some(self.sample_rate as u32)
     }
 
-    fn words(self) -> [u64; 19] {
+    fn words(self) -> [u64; 20] {
         let (request, recorded_frame) = self
             .session_recording_position
             .map_or((0, 0), |(request, frame)| (request.0, frame));
@@ -442,10 +506,11 @@ impl Snapshot {
                 | (u64::from(self.master_controls[1].to_bits()) << 32),
             request,
             recorded_frame,
+            self.looped_frames,
         ]
     }
 
-    fn update_from_words(&mut self, words: [u64; 19]) {
+    fn update_from_words(&mut self, words: [u64; 20]) {
         let [
             generation,
             revision,
@@ -466,12 +531,14 @@ impl Snapshot {
             master_controls,
             request,
             recorded_frame,
+            looped_frames,
         ] = words;
         self.stamp = GraphStamp {
             generation,
             revision,
         };
         self.position = position;
+        self.looped_frames = looped_frames;
         self.session_recording_position =
             (request != 0).then_some((SessionRequestId(request), recorded_frame));
         self.peak = [f32::from_bits(left as u32), f32::from_bits(right as u32)];
@@ -646,7 +713,8 @@ impl Intent {
 struct Shared {
     workgroup: ndms_engine::workgroup::DeviceWorkgroup,
     intent: Mailbox<9>,
-    snapshot: Mailbox<19>,
+    snapshot: Mailbox<20>,
+    scene_clock: Mailbox<5>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
@@ -702,6 +770,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         workgroup: Default::default(),
         intent: Mailbox::new(intent.words()),
         snapshot: Mailbox::new(snapshot.words()),
+        scene_clock: Mailbox::new(SceneClockReport::default().words()),
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
         session_closed: AtomicBool::new(false),
@@ -731,6 +800,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
+            scene_clock_seen: SceneClockReport::default(),
         },
         AudioEndpoint {
             pending: Some(pending_in),
@@ -749,6 +819,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             stop_version: 0,
             playing: false,
             faulted: false,
+            scene_clock: SceneClockReport::default(),
         },
     )
 }
@@ -784,6 +855,7 @@ pub struct Control {
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
+    scene_clock_seen: SceneClockReport,
 }
 
 impl Control {
@@ -895,7 +967,7 @@ impl Control {
     pub fn preview_effect_parameters(
         &mut self,
         stamp: GraphStamp,
-        values: &[(ndms_engine::EffectId, u32, f32)],
+        values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
         if stamp != self.intent.stamp
@@ -1604,7 +1676,8 @@ impl Control {
     }
 
     /// Queue the empty recording slot at the next launch quantum, or at the next callback.
-    /// The callback picks the frame and reports it in the outcome.
+    /// The callback picks the frame and reports it in the outcome. The frame counts on
+    /// through song loops, like `position + looped_frames`.
     pub fn queue_recording_boundary(
         &mut self,
         stamp: GraphStamp,
@@ -2007,6 +2080,15 @@ impl Control {
         snapshot
     }
 
+    /// Read what launched scenes set since the last read. A scene takes effect at its launch
+    /// boundary, or at once on a stopped transport. A cancelled launch reports nothing.
+    pub fn take_scene_clock(&mut self) -> Option<SceneClock> {
+        let report = SceneClockReport::from_words(self.shared.scene_clock.read()?);
+        let clock = report.since(std::mem::replace(&mut self.scene_clock_seen, report));
+        (clock != SceneClock::default() && report.generation == self.intent.stamp.generation)
+            .then_some(clock)
+    }
+
     /// Destroy returned graphs on the control thread and report how many were dropped.
     pub fn reclaim(&mut self) -> usize {
         self.finish_hosted_attach();
@@ -2069,6 +2151,7 @@ pub struct AudioEndpoint {
     stop_version: u64,
     playing: bool,
     faulted: bool,
+    scene_clock: SceneClockReport,
 }
 
 impl AudioEndpoint {
@@ -3076,7 +3159,12 @@ impl AudioEndpoint {
         }
         let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
+        snapshot.looped_frames = self.session.looped_frames;
         self.shared.snapshot.write(snapshot.words());
+        if let Some(change) = graph.renderer.take_scene_clock_change() {
+            self.scene_clock.add(graph.stamp.generation, change);
+            self.shared.scene_clock.write(self.scene_clock.words());
+        }
         if let Some(applied) = &graph.listener_applied
             && !applied.load(std::sync::atomic::Ordering::Relaxed)
         {

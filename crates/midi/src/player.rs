@@ -405,7 +405,7 @@ impl MidiPlayer {
         } else {
             start
         };
-        Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
+        Some((slot.scene, clock.frames_since(cycle, position)))
     }
 
     /// Exchange just the edited notes. The same operation rolls back the preview.
@@ -2066,7 +2066,7 @@ impl MidiPlayer {
                     (
                         SessionAudioSource::Slot {
                             scene: slot.scene,
-                            local_frame: self.position.saturating_sub(clock.frame(from, 0.0)),
+                            local_frame: clock.frames_since(from, self.position),
                             local_beat: (beat - from).max(0.0),
                         },
                         gain,

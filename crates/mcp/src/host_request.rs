@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub use ndms_session::SessionAction;
 use ndms_session::{Stamp, TrackId};
@@ -410,6 +413,7 @@ pub enum HostRequestError {
     NoLevelMeasurement,
     PresetLibraryFull,
     TakeNotAdded,
+    LoopNotStored,
     Failed,
 }
 
@@ -428,6 +432,9 @@ impl HostRequestError {
             Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::TakeNotAdded => {
                 "Playback stopped, but the take was not added to the project. The owner can review its recovery journal."
+            }
+            Self::LoopNotStored => {
+                "Playback stopped, but the Strata loop was not stored in the project."
             }
             Self::Failed => "The project owner could not complete the request",
         }
@@ -461,6 +468,8 @@ pub(crate) struct InstrumentView {
 pub(crate) struct HostPublications {
     pub midi_effects: Option<MidiEffectView>,
     pub instruments: Option<InstrumentView>,
+    /// Files loaded and in total for the Mosaic whose graph is being prepared.
+    pub mosaic_loading: Option<(Stamp, TrackId, [usize; 2])>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
@@ -644,6 +653,41 @@ impl HostPublications {
     }
 }
 
+/// What the owner has done with a request so far, for the client that waits on it.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// The revision that the owner started the call from.
+    accepted: OnceLock<Option<Stamp>>,
+    reviewing: AtomicBool,
+    landing: AtomicBool,
+}
+
+impl Progress {
+    pub(crate) fn accept(&self, stamp: Option<Stamp>) {
+        let _ = self.accepted.set(stamp);
+    }
+
+    /// Whether the call still applies to the owner's project, once the owner has started it.
+    pub(crate) fn current(&self, owner: Option<Stamp>) -> bool {
+        self.accepted
+            .get()
+            .is_none_or(|accepted| self.applies(*accepted, owner))
+    }
+
+    pub(crate) fn reviewing(&self) -> bool {
+        self.reviewing.load(Ordering::Acquire)
+    }
+
+    /// Whether a request made at `expected` still applies to the owner's project.
+    pub(crate) fn applies(&self, expected: Option<Stamp>, owner: Option<Stamp>) -> bool {
+        expected == owner
+            || self.landing.load(Ordering::Acquire)
+                && expected
+                    .zip(owner)
+                    .is_some_and(|(expected, owner)| expected.generation == owner.generation)
+    }
+}
+
 pub struct HostRequest {
     pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
@@ -653,10 +697,22 @@ pub struct HostRequest {
     pub(crate) version: u64,
     pub(crate) publications: Arc<Mutex<LocalCatalogs>>,
     pub(crate) owner_stamp: Arc<Mutex<Option<Stamp>>>,
+    pub(crate) progress: Arc<Progress>,
     pub(crate) reply: oneshot::Sender<Value>,
 }
 
 impl HostRequest {
+    /// Give the owner the full approval time, even for a tool that normally answers at once.
+    pub fn begin_review(&self) {
+        self.progress.reviewing.store(true, Ordering::Release);
+    }
+
+    /// The approved work now moves the project itself, one revision or several. Until
+    /// `finish_at`, only another project or a withdrawn grant cancels the request.
+    pub fn begin_landing(&self) {
+        self.progress.landing.store(true, Ordering::Release);
+    }
+
     pub fn action(&self) -> &HostAction {
         &self.action
     }
@@ -676,7 +732,7 @@ impl HostRequest {
         !self.reply.is_closed()
             && published.version == self.version
             && published.enabled(self.tool)
-            && owner_stamp == Some(self.stamp)
+            && self.progress.applies(Some(self.stamp), owner_stamp)
     }
 
     /// Answer approved work that may have moved the project to a newer revision.

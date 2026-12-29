@@ -446,6 +446,8 @@ pub(crate) struct MidiRender {
     pub player: MidiPlayer,
     mode: Schedule,
     preview_capacity: bool,
+    /// A preview phrase can leave instruments at rest while the clock still advances.
+    pub(crate) instruments_idle: bool,
     preview_releases: Vec<MidiEvent>,
     dispatched_stops: bool,
     loop_releases: Option<Vec<MidiEvent>>,
@@ -520,6 +522,7 @@ impl MidiRender {
             player,
             mode: Schedule::Indexed,
             preview_capacity,
+            instruments_idle: false,
             preview_releases: allocated(
                 tracks
                     .len()
@@ -816,6 +819,7 @@ impl MidiRender {
         scene: usize,
         immediate: bool,
         arrangement_running: bool,
+        seam: Option<u64>,
     ) -> Result<u64, SceneError> {
         self.ensure_clock(frame, arrangement_running);
         let scheduled = self
@@ -823,7 +827,8 @@ impl MidiRender {
             .queue_empty_recording(&self.timeline, track, scene, immediate)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
-        Ok(scheduled)
+        // A song that wraps before the quantum starts every waiting slot at the seam.
+        Ok(seam.map_or(scheduled, |seam| scheduled.min(seam)))
     }
 
     pub fn queue_slot_immediate(
@@ -1653,7 +1658,8 @@ impl MidiRender {
             },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
-            stopped: self.live.preview,
+            stopped: self.live.preview || self.instruments_idle,
+            scene_meter: self.player.scene_meter(),
             ..keys
         };
         if keys.prepared.is_none() {
@@ -1747,7 +1753,11 @@ fn render_session(
             event.frame_offset -= clock.offset as u32;
         }
         let origin = start.saturating_add(clock.offset as u64);
-        let range = (&mut frames[clock.offset..end], keys.span(clock.offset, end));
+        let keys = InstrumentKeys {
+            scene_meter: clock.meter,
+            ..keys.span(clock.offset, end)
+        };
+        let range = (&mut frames[clock.offset..end], keys);
         let session = AutomationClock::Session {
             start: origin,
             beat: clock.beat,

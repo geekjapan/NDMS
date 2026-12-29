@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Color32, Sense, Stroke, Ui, vec2};
+use ndms_engine::RackControl;
 use ndms_racks::RackKind;
 use ndms_session::{RackEdit, Stamp};
 
@@ -43,6 +44,7 @@ impl RackControls {
                     },
                     Scale::SELECTOR,
                 );
+                bar.hold(edit.held(RackControl::Selector), 0);
                 bar.response.labelled_by(label.id).context_menu(|ui| {
                     self.macros.map_selector(ui, edit);
                 });
