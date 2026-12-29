@@ -186,7 +186,7 @@ fn automation_override_indicators_and_release_from_arrangement() {
             .collect::<Vec<_>>(),
         [1]
     );
-    assert!(marker(&resumed, 3., amber));
+    assert!(marker(&resumed, 3., line));
     assert!(node(&resumed, "Bass automation lane · 1 overridden").is_some());
 
     let compact = 650.;
