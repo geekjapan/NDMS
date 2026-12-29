@@ -127,14 +127,12 @@ impl BrowserState {
             return false;
         }
         ui.label("Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.");
-        let packs = self.pack_roots.iter().filter(|pack| {
-            !self
-                .preferences
-                .roots
-                .iter()
-                .any(|root| pack.starts_with(root))
-        });
-        for root in self.preferences.roots.iter().chain(packs) {
+        // A pack shared before registering its parent must still be revocable.
+        let mut seen = BTreeSet::new();
+        for root in self.preferences.roots.iter().chain(&self.pack_roots) {
+            if !seen.insert(root) {
+                continue;
+            }
             let mut selected = share.roots.contains_key(root);
             let label = folders::label(&self.preferences, root);
             if ui
@@ -163,6 +161,9 @@ impl BrowserState {
                 share.invalidate();
                 share.dirty = true;
             }
+        }
+        if !share.roots.is_empty() {
+            ui.small("Clear all folder checkboxes to share comparison candidates instead.");
         }
         if let Some(error) = share.error {
             ui.colored_label(theme::DANGER, error);

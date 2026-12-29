@@ -492,3 +492,35 @@ fn f2267_revoke_or_stop_while_loopback_is_waiting_for_a_file() {
         }
     }
 }
+
+#[test]
+fn f2267_pack_grants_stay_visible_when_their_parent_is_added_to_files() {
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let parent = root.join("Parent");
+    let pack = parent.join("Pack");
+    fs::create_dir_all(&pack).unwrap();
+    write(&pack.join("Hit.wav"), 480, 0.08);
+    write(&parent.join("Private.wav"), 480, 0.21);
+    let mut app = start(&ctx, &root);
+    app.browser.set_pack_roots(&ctx, vec![pack]);
+    finish(&mut app.browser, &ctx);
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    let search =
+        |app: &mut Desktop| read(app, &ctx, "search_samples", json!({}))["samples"].clone();
+    assert_eq!(search(&mut app)[0]["name"], "Hit.wav");
+    app.browser.approve_folder(&ctx, &parent).unwrap();
+    finish(&mut app.browser, &ctx);
+    let grant = search(&mut app);
+    assert_eq!(grant.as_array().unwrap().len(), 1);
+    assert_eq!(grant[0]["name"], "Hit.wav");
+    toggle(&mut app, &ctx, "Share folder · Parent");
+    assert_eq!(search(&mut app).as_array().unwrap().len(), 2);
+    toggle(&mut app, &ctx, "Share folder · Parent");
+    toggle(&mut app, &ctx, "Share folder · Pack");
+    assert_eq!(
+        call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
+        -32602
+    );
+}

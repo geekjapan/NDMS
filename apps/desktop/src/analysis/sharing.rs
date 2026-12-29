@@ -191,7 +191,7 @@ impl AnalysisPanel {
             }
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.samples == Grant::Published {
-                    ui.label("Candidates shared");
+                    ui.label("Candidates shared. Revoke them to share folders.");
                     if ui.button("Revoke candidates").clicked() {
                         self.revoke_sample_sharing();
                     }
