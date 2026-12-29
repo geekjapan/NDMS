@@ -5,7 +5,7 @@ use std::{fs, thread, time::Instant};
 use ndms_analysis::Cancellation;
 use ndms_mcp::{McpServer, Toolsets, TransportView};
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command};
+use ndms_session::Command;
 use serde_json::{Value, json};
 
 use super::*;
@@ -235,6 +235,8 @@ fn reviewed_audio_analysis_runs_pinned_models_and_commits_one_edit() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn f2262_unrelated_edits_do_not_discard_a_running_analysis() {
+    use ndms_session::ClipKind;
+
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("tone.wav");
     let pcm = tone(&path, 440.0, 1.0);
