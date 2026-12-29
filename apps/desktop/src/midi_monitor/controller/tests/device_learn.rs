@@ -1898,3 +1898,96 @@ fn one_cc_drives_two_devices_after_restart_and_rebinding_moves_only_one() {
         [b]
     );
 }
+
+#[test]
+fn f1037_a_learned_rack_macro_records_into_its_lane() {
+    use crate::{Action, Desktop, Workspace};
+    use ndms_racks::{RackKind, RackState};
+
+    for on_master in [false, true] {
+        let rack = RackState::empty(RackKind::Audio).encode().unwrap();
+        let (document, state) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&rack)
+            .unwrap();
+        let rack = json!([{"builtinKind": 5, "params": [], "state": state}]);
+        let (on_track, on_bus) = if on_master {
+            (json!([]), rack)
+        } else {
+            (rack, json!([]))
+        };
+        let document = document
+            .with_manifest(json!({
+                "formatVersion": 39, "uid": UID, "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "name": "Audio", "devices": on_track}],
+                "master": {"devices": on_bus},
+            }))
+            .unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.show_welcome = false;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let place = if on_master {
+            TrackId::MASTER
+        } else {
+            session.track_id(0).unwrap()
+        };
+        let (target, _) = device::choices(session, place)
+            .into_iter()
+            .find(|(_, label)| label.ends_with("1 Rack · Macro 3"))
+            .unwrap();
+        let controller = &mut app.midi_monitor.controller;
+        controller.test = Some(TestPort::default());
+        controller.preferences.source = Some(source());
+        controller.preferences.auto_mixer = true;
+        controller.sync_project(Some(session));
+        controller.learn_target(LearnTarget::Device(target));
+        assert!(poll(controller, session, None, &[[0xB2, 77, 0]], true).is_empty());
+        assert!(controller.pending.is_none());
+
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        app.poll_midi_controller(&ctx);
+        let port = app.midi_monitor.controller.test.as_mut().unwrap();
+        port.queued.push_back([0xB2, 77, 127]);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.finish_frame_input(ctx, false);
+            assert!(app.parameter_recording_pending());
+            app.dispatch(Action::Stop, ctx);
+        });
+
+        // IRackAccess.cs:142 names the lane. RackCard.Macros.cs:87 writes it.
+        let owner = |app: &Desktop| {
+            let manifest = document(&app.workspace.as_ref().unwrap().session);
+            if on_master {
+                manifest["master"].clone()
+            } else {
+                manifest["tracks"][0].clone()
+            }
+        };
+        let recorded = owner(&app);
+        let lane = &recorded["automation"][0];
+        assert_eq!(
+            [
+                &lane["target"],
+                &lane["deviceIndex"],
+                &lane["pluginParamId"]
+            ],
+            [&json!(3), &json!(0), &json!("macro3")],
+            "{recorded}"
+        );
+        let points = lane["points"].as_array().unwrap();
+        assert!(
+            points.contains(&json!({"beat": 2.0, "value": 1.0})),
+            "{lane}"
+        );
+        app.dispatch(Action::Undo, &ctx);
+        let undone = owner(&app);
+        assert!(
+            undone["automation"].as_array().is_none_or(Vec::is_empty),
+            "{undone}"
+        );
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    }
+}
