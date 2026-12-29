@@ -316,7 +316,7 @@ impl Entry {
     }
 
     pub(super) fn playable(&self) -> bool {
-        supported(&self.path) || is_midi(&self.path)
+        supported(&self.path) || is_midi(&self.path) || super::mosaic::supported(&self.path)
     }
 
     pub(super) fn matches(&self, terms: &[&str], tags: &[String]) -> bool {
@@ -433,7 +433,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let bytes = metadata
                 .filter(fs::Metadata::is_file)
                 .map(|info| info.len());
-            if supported(&path) || is_midi(&path) {
+            if supported(&path) || is_midi(&path) || super::mosaic::supported(&path) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()

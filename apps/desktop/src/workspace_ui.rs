@@ -422,6 +422,19 @@ impl Desktop {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
             }
+            if let Some(source) = crate::browser::mosaic::Instrument::take(ctx)
+                && self.pending_project_save.is_none()
+                && !self.recording.busy()
+                && (!source.from_library || self.browser.in_approved_folder(&source.path))
+                && self
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|w| w.session.stamp() == source.stamp)
+            {
+                self.browser.stop_sample_player();
+                self.mosaic_import
+                    .open_local(source.stamp, source.path, source.from_library);
+            }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
                 && !self.mosaic_import_window(ctx)
@@ -540,7 +553,7 @@ impl Desktop {
             Action::ImportAudio,
             actions,
         );
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             menu(
                 ui,
                 tr("Import SF2 or SFZ instrument…"),

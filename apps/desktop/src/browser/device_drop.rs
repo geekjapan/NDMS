@@ -787,6 +787,11 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
+    if matches!(target, Target::NewTrack { .. })
+        && super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp())
+    {
+        return true;
+    }
     if matches!(target, Target::Master) && TrackDrop::drop_on(ui, rect, session, TrackId::MASTER) {
         highlight(ui, rect, insert_at);
         return true;
@@ -816,6 +821,9 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
+    if super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp()) {
+        return true;
+    }
     if TrackDrop::drop_on(ui, rect, session, track) {
         highlight(ui, rect, None);
         return true;
