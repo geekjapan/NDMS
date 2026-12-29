@@ -504,3 +504,107 @@ fn rhythm_macros_show_and_edit_receivers_on_the_card() {
         macros
     );
 }
+
+#[test]
+fn rhythm_click_auditions_the_selected_pad_only_on_the_current_graph() {
+    let mut panel = Panel::new(248.);
+    let track = panel.session.track_id(0).unwrap();
+    let before = panel.session.stamp();
+    let stamp = ndms_realtime::GraphStamp {
+        generation: before.generation,
+        revision: before.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(panel.session.document(), 48_000).unwrap();
+    let mut editor = crate::devices_editor::DeviceEditor::default();
+    editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+    let (_control, mut audio) = ndms_realtime::connect(renderer, stamp);
+    let mut click = |panel: &Panel, label| {
+        let mut frame =
+            |at| tests::frame_at_height(&panel.ctx, &mut editor, &panel.session, track, at, 1050.);
+        let shapes = frame(None).0;
+        let pos = tests::text_position(&shapes, label);
+        frame(Some(pos)).1
+    };
+    assert!(click(&panel, "Rhythm").is_empty());
+    assert!(click(&panel, "Kick").is_empty());
+    assert_eq!(panel.session.stamp(), before);
+    let mut output = [[0.; 2]; 128];
+    for _ in 0..8 {
+        audio.process(&mut output);
+    }
+    assert!(output.iter().flatten().any(|s| s.abs() > 0.001));
+    panel.edit(RhythmEdit::SelectBank { bank: 1 });
+    for _ in 0..800 {
+        audio.process(&mut output);
+    }
+    assert!(click(&panel, "Kick").is_empty());
+    for _ in 0..8 {
+        audio.process(&mut output);
+        assert!(output.iter().flatten().all(|s| s.abs() < 0.001));
+    }
+}
+
+#[test]
+fn rhythm_map_all_replaces_only_matching_receivers_and_keeps_fx_slot_numbers() {
+    let mut panel = Panel::new(248.);
+    let track = panel.session.track_id(0).unwrap();
+    for voice in [0, 0, 3] {
+        panel.edit(RhythmEdit::AddVoiceFx { voice, kind: 4 });
+    }
+    panel.edit(RhythmEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.75),
+    });
+    let choose = |panel: &Panel, label| assert!(panel.click(label, Modifiers::NONE).is_empty());
+    let map = |panel: &mut Panel, label| {
+        choose(panel, "Add mapping");
+        let commands = panel.click(label, Modifiers::NONE);
+        assert!(!commands.is_empty());
+        panel
+            .session
+            .apply_manual(panel.session.stamp(), &commands)
+            .unwrap();
+    };
+    choose(&panel, "Macros");
+    map(&mut panel, "Utility 2 · Gain");
+    choose(&panel, "Voice · Kick");
+    choose(&panel, "All voices");
+    map(&mut panel, "Every Utility (2) · Gain");
+    let fx = panel.session.rhythm_voice_fx(track, 0).unwrap();
+    assert_eq!((fx[0].parameters[0], fx[1].parameters[0]), (12., 12.));
+    assert_eq!(
+        panel.session.rhythm_voice_fx(track, 3).unwrap()[0].parameters[0],
+        12.
+    );
+    let initial = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(initial[0].targets.len(), 3);
+    map(&mut panel, "Pan");
+    let after = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(after[0].targets.len(), 11);
+    for v in 0..8 {
+        assert_eq!(
+            panel.session.rhythm_state(track).unwrap().parameters[v * 7 + 6],
+            0.75
+        );
+    }
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), initial);
+    panel.session.redo(panel.session.stamp()).unwrap();
+    map(&mut panel, "Pan");
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), after);
+    choose(&panel, "Macro 2 · 0");
+    choose(&panel, "Voice · Kick");
+    choose(&panel, "Kit");
+    map(&mut panel, "Volume");
+    let macros = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(macros[1].targets[0].voice, -1);
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[59],
+        0.
+    );
+    panel.apply(panel.click("Clear mappings", Modifiers::NONE));
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), after);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), macros);
+}
