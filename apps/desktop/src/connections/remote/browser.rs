@@ -278,3 +278,153 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
         saved.manifest()
     );
 }
+
+#[test]
+#[ignore = "requires Node.js, Playwright and Chromium"]
+fn f0772_remote_chromium_learns_then_records_phone_automation_with_one_undo() {
+    use crate::{Action, Desktop, Workspace, record::parameters::read_latches};
+    use ndms_project::ProjectDocument;
+    use ndms_session::{AutomationTarget as Target, LaunchSource, ProjectSession};
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"uid":"3aa6cae5-65b2-4012-98ba-176117fdb288",
+            "transport":{"bpm":120,"masterVolume":1.0,"timeSigDenominator":4,"timeSigNumerator":4},
+            "tracks":[{"type":0,"name":"Synthetic filter","volume":0.75,"pan":0.0,
+                "devices":[{"builtinKind":7,"params":[0.3,0.4,0,0,0,0.5,0.15,0.45,0]}]}]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(doc, &ctx, false));
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    let device = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    let mut before = None;
+    let steps = exercise(&mut app, &ctx, "automation", |app, step| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        match step {
+            "grant" => {
+                let phone = app.remote.hub.active_clients().pop().unwrap();
+                assert_eq!(phone.device.access, Access::PlayNotes);
+                app.remote
+                    .handle(Intent::Access(phone.device.id, Access::Control))
+                    .unwrap();
+                app.tick_remote(&ctx, false);
+            }
+            "Gain" | "Pan" | "Master" => app.midi_monitor.learn_phone_for_test(session, step),
+            "write" => {
+                let sources: Vec<_> = session
+                    .song_midi_mappings()
+                    .map(|row| row.mapping.source)
+                    .collect();
+                assert_eq!(sources.len(), 3);
+                for (number, scope) in [(1, None), (20, Some(track)), (31, Some(track))] {
+                    assert!(
+                        sources.contains(&LaunchSource::Phone { number, scope }),
+                        "{sources:?}"
+                    );
+                }
+                let manifest = session.document().manifest();
+                assert_eq!(manifest["tracks"][0]["devices"][0]["params"][0], 0.3);
+                assert_eq!(manifest["tracks"][0]["volume"], 0.75);
+                before = Some(manifest.clone());
+                app.dispatch(Action::ToggleTempoRecording, &ctx);
+                app.playback.playing = true;
+                app.playback.beat = 2.0;
+                assert!(app.parameter_write_available());
+            }
+            sample => {
+                let (target, expected) = match sample {
+                    "pan" => (Target::Pan { track }, 0.5),
+                    "tilt" => (Target::MasterVolume, 0.45),
+                    "knob" => (Target::Volume { track }, 0.375),
+                    "return" => (Target::Volume { track }, 0.75),
+                    "filter" => (Target::Device { device, param: 1 }, 0.6),
+                    _ => panic!("unexpected browser step {sample}"),
+                };
+                let stamp = session.stamp();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    app.tick_remote(&ctx, false);
+                    app.publish_parameter_latches(&ctx);
+                    let held = read_latches(&ctx, stamp);
+                    if held
+                        .iter()
+                        .any(|(t, value)| *t == target && (value - expected).abs() < 1e-6)
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{sample} timed out, latched {held:?}"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                app.playback.beat += 1.0;
+            }
+        }
+    });
+    assert_eq!(steps.len(), 10);
+    let before = before.unwrap();
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    app.dispatch(Action::Stop, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let saved = session.document().manifest().clone();
+    let path = temp.path().join("gestures.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(reopened.song_midi_mappings().count(), 3);
+    let read = reopened.document().manifest();
+    let lanes = read["tracks"][0]["automation"].as_array().unwrap();
+    assert_eq!(lanes.len(), 3);
+    let points = |target| &lanes.iter().find(|l| l["target"] == target).unwrap()["points"];
+    let contains = |points: &serde_json::Value, beat: f64, value: f64| {
+        assert!(
+            points
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["beat"] == beat && (p["value"].as_f64().unwrap() - value).abs() < 1e-6),
+            "{beat} {value}: {points}"
+        );
+    };
+    contains(points(1), 2., 0.5);
+    contains(&read["masterVolumeAutomation"], 3., 0.45);
+    contains(points(0), 4., 0.375);
+    contains(points(0), 5., 0.75);
+    contains(points(2), 6., 0.6);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &saved
+    );
+}

@@ -34,6 +34,75 @@ async function exercise(browser) {
   assert.equal(new URL(page.url()).hash, '');
 
   const button = name => page.getByRole('button', { name, exact: true });
+  if (scenario === 'automation') {
+    const range = (selector, value) => page.locator(selector).evaluate((input, v) => {
+      input.value = String(v);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, value);
+    const knob = '[data-macro="0"]';
+    const tilt = () => button('Tilt').tap();
+    const orient = (beta, gamma) => page.evaluate(([beta, gamma]) => {
+      window.dispatchEvent(Object.assign(new Event('deviceorientation'), { beta, gamma }));
+    }, [beta, gamma]);
+    await page.evaluate(() => {
+      window.tiltRequests = 0;
+      window.DeviceOrientationEvent = { requestPermission() {
+        window.tiltRequests++;
+        return Promise.resolve('granted');
+      } };
+    });
+    await button('Macros').tap();
+    await page.locator(knob + ':disabled').waitFor();
+    await step('grant');
+    await page.locator(knob + ':enabled').waitFor();
+    await step('Gain');
+    await page.locator('.macro-status').filter({ hasText: 'Learn · Gain' }).waitFor();
+    await range(knob, .1);
+    await page.locator('.macro-row').filter({ hasText: 'Gain' }).waitFor();
+    await button('XY').tap();
+    const help = text => page.locator('.xy-help').filter({ hasText: text }).waitFor();
+    await page.locator('[data-xy-axis="0"]:enabled').waitFor();
+    await step('Pan');
+    await help('Learn · Pan');
+    const pad = page.getByRole('img', { name: 'XY pad' });
+    await pad.scrollIntoViewIfNeeded();
+    const box = await pad.boundingBox();
+    await page.mouse.move(box.x + box.width * .25, box.y + box.height * .5);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * .75, box.y + box.height * .52);
+    await page.mouse.up();
+    await page.getByRole('slider', { name: 'X · Pan' }).waitFor();
+    await step('Master');
+    await help('Learn · Master volume');
+    assert.equal(await page.evaluate(() => window.tiltRequests), 0);
+    await tilt();
+    await orient(10, 10);
+    await orient(20, 11);
+    await page.getByText('Tilt · Master volume', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.tiltRequests), 1);
+    await step('write');
+    await help('Recording automation');
+    await range('[data-xy-axis="0"]', 75);
+    await step('pan');
+    await tilt();
+    await orient(10, 10);
+    await orient(20, 25);
+    await tilt();
+    await step('tilt');
+    await button('Macros').tap();
+    await page.locator('.macro-status').filter({ hasText: 'Recording automation' }).waitFor();
+    await range(knob, .25);
+    await step('knob');
+    await range(knob, .5);
+    await step('return');
+    await button('XY').tap();
+    await help('Recording automation');
+    await range('[data-xy-axis="1"]', 60);
+    await step('filter');
+    assert.equal(await page.evaluate(() => window.tiltRequests), 2);
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (scenario === 'notes') {
     await step('record');
     for (const [index, screen] of ['Keys', 'Pads'].entries()) {
