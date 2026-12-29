@@ -427,7 +427,7 @@ impl DeviceEditor {
             .iter()
             .any(|member| member.value["builtinKind"] == 28);
         let notice = custom.then_some(
-            "Custom audio effects stay bypassed in racks. Ungroup to review and enable them.",
+            "Custom effects start bypassed. Review and approve each effect in its rack, then clear Bypass device.",
         );
         if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
             self.follow_edit(

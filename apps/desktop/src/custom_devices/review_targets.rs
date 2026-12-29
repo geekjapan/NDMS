@@ -248,3 +248,35 @@ fn collect_rack(
         }
     }
 }
+
+pub(crate) fn rack_targets(
+    session: &ProjectSession,
+    owner: RackOwner,
+    row: &Value,
+) -> Vec<ReviewTarget> {
+    let stage = match owner {
+        RackOwner::Track(device) => device.stage,
+        RackOwner::Master(_) => DeviceKind::Audio,
+    };
+    let mut targets = Vec::new();
+    let document = session.document();
+    if let Some((kind, state)) = rack_input(stage, row)
+        && let Ok(rack) = ndms_racks::read_state(document, kind, Some(state))
+    {
+        let title = match owner {
+            RackOwner::Track(Device {
+                stage: DeviceKind::Instrument,
+                ..
+            }) => "Instrument rack".into(),
+            RackOwner::Track(Device { id, .. }) => format!(
+                "Rack {}",
+                session
+                    .audio_device_slot(id)
+                    .map_or(1, |(_, index)| index + 1)
+            ),
+            RackOwner::Master(index) => format!("Rack {}", index + 1),
+        };
+        collect_rack(document, owner, &rack, None, &title, &mut targets);
+    }
+    targets
+}

@@ -37,11 +37,26 @@ impl Controls {
 struct Readback {
     pass: u64,
     stamp: Stamp,
+    playing: bool,
     telemetry: Weak<CustomTelemetry>,
 }
 
-fn readback_id(id: DeviceId) -> Id {
+fn readback_id(id: Target) -> Id {
     Id::new(("custom-parameter-readback", id))
+}
+
+impl Target {
+    pub(crate) fn readback(
+        self,
+        ctx: &Context,
+        stamp: Stamp,
+    ) -> Option<(Arc<CustomTelemetry>, bool)> {
+        let source = ctx.data(|data| data.get_temp::<Readback>(readback_id(self)))?;
+        if source.pass != ctx.cumulative_pass_nr() || source.stamp != stamp {
+            return None;
+        }
+        Some((source.telemetry.upgrade()?, source.playing))
+    }
 }
 
 impl Device {
@@ -51,11 +66,9 @@ impl Device {
         session: &ProjectSession,
         slot: u8,
     ) -> Option<f64> {
-        let source = ctx.data(|data| data.get_temp::<Readback>(readback_id(self.id)))?;
-        if source.pass != ctx.cumulative_pass_nr() || source.stamp != session.stamp() {
+        let (telemetry, true) = Target::from(self).readback(ctx, session.stamp())? else {
             return None;
-        }
-        let telemetry = source.telemetry.upgrade()?;
+        };
         if let Some(value) = telemetry.touched_parameter(slot) {
             return Some(f64::from(value));
         }
@@ -158,15 +171,16 @@ impl Review {
 
 impl Approvals {
     // An open card can follow playback even if its source inspector is closed.
-    pub(crate) fn publish_readbacks(&self, ctx: &Context) {
+    pub(crate) fn publish_readbacks(&self, ctx: &Context, playing: bool) {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|data| {
-            for (key, grant) in &self.active {
-                if let GrantKey::Track(id) = key {
+            for grant in self.active.values() {
+                if matches!(grant.review.target, Target::Rack { .. }) || playing {
                     data.insert_temp(
-                        readback_id(*id),
+                        readback_id(grant.review.target),
                         Readback {
                             pass,
+                            playing,
                             stamp: grant.source_stamp,
                             telemetry: Arc::downgrade(&grant.telemetry),
                         },
@@ -182,10 +196,28 @@ impl Approvals {
         commands: impl Iterator<Item = &'a ndms_session::Command> + Clone,
     ) {
         for (key, grant) in &self.active {
-            let GrantKey::Track(id) = key else { continue };
             grant
                 .telemetry
                 .preview_parameters(commands.clone().filter_map(|command| {
+                    if grant.source_stamp != stamp {
+                        return None;
+                    }
+                    if let GrantKey::RackTrack(id, path) = key {
+                        let (rack, control, value) = command.custom_rack_parameter()?;
+                        return (rack == *id
+                            && path.drum == control.outer_chain
+                            && path.chain == control.chain
+                            && path.slot == control.slot
+                            && grant
+                                .program
+                                .parameters()
+                                .iter()
+                                .any(|p| p.slot == control.parameter))
+                        .then_some((control.parameter, value));
+                    }
+                    let GrantKey::Track(id) = key else {
+                        return None;
+                    };
                     let ndms_session::Command::SetCustomDeviceParameter {
                         device,
                         parameter_id,
@@ -194,7 +226,7 @@ impl Approvals {
                     else {
                         return None;
                     };
-                    if id != device || grant.source_stamp != stamp {
+                    if id != device {
                         return None;
                     }
                     let p = grant
@@ -228,4 +260,38 @@ impl Approvals {
             && Review::controller_parameters(session, device)
                 .is_some_and(|controls| controls.binding == grant.key.binding)
     }
+}
+
+// This discriminator only exists in the picker. On disk each path component
+// is a separate field of a target-2 lane.
+pub(crate) const RACK_TARGET: i64 = -2;
+pub(crate) fn rack_key(host: i64, control: ndms_session::RackCustomParameter) -> AutomationLaneKey {
+    let host = control.outer_chain.map_or(host, |chain| {
+        i64::from(ndms_racks::grouping::DRUM_BASE) - chain as i64
+    });
+    AutomationLaneKey(
+        RACK_TARGET,
+        host,
+        ((control.chain as i64) << 24)
+            | ((control.slot as i64) << 8)
+            | i64::from(control.parameter),
+    )
+}
+
+pub(crate) fn rack_lane(lane: &serde_json::Value) -> Option<AutomationLaneKey> {
+    if lane["target"] != 2 || !lane["pluginParamId"].is_null() {
+        return None;
+    }
+    let chain = u16::try_from(lane["chain"].as_u64()?).ok()?;
+    let slot = u16::try_from(lane["slot"].as_u64()?).ok()?;
+    let parameter = u8::try_from(lane["paramIndex"].as_u64()?).ok()?;
+    Some(rack_key(
+        lane["deviceIndex"].as_i64().unwrap_or(-1),
+        ndms_session::RackCustomParameter {
+            outer_chain: None,
+            chain: chain.into(),
+            slot: slot.into(),
+            parameter,
+        },
+    ))
 }

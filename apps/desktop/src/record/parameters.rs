@@ -476,7 +476,9 @@ impl Desktop {
             .filter(|_| self.playback.playing && !clock_available && !cancelled)
             .and_then(|rows| {
                 rows.iter().find(|(_, command, released)| {
-                    !released && matches!(command, Command::SetCustomDeviceParameter { .. })
+                    !released
+                        && (matches!(command, Command::SetCustomDeviceParameter { .. })
+                            || command.custom_rack_parameter().is_some())
                 })
             })
             .map(|(stamp, command, _)| (*stamp, command.clone()));

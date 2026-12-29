@@ -13,6 +13,7 @@ use crate::{mixer, theme};
 use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
+mod custom;
 pub(super) mod drum;
 mod macros;
 mod zones;
@@ -101,6 +102,7 @@ pub(super) struct RackEditor<'a> {
     track: TrackId,
     commands: &'a mut Vec<Command>,
     confirmation: &'a mut Option<ConfirmRackEdit>,
+    custom_action: &'a mut Option<crate::custom_devices::Action>,
 }
 
 impl<'a> RackEditor<'a> {
@@ -190,6 +192,7 @@ impl<'a> RackEditor<'a> {
         track: TrackId,
         commands: &'a mut Vec<Command>,
         confirmation: &'a mut Option<ConfirmRackEdit>,
+        custom_action: &'a mut Option<crate::custom_devices::Action>,
         surface: &super::RackSurface<'a>,
     ) -> Self {
         Self {
@@ -218,6 +221,7 @@ impl<'a> RackEditor<'a> {
             track,
             commands,
             confirmation,
+            custom_action,
         }
     }
 
@@ -244,6 +248,7 @@ impl<'a> RackEditor<'a> {
             track: self.track,
             commands: self.commands,
             confirmation: self.confirmation,
+            custom_action: self.custom_action,
         }
     }
 
@@ -913,7 +918,7 @@ fn add_effect(
         kind,
         count < CHILD_LIMIT,
         |code| match kind {
-            DeviceKind::Audio => !matches!(code, 5 | 28),
+            DeviceKind::Audio => code != 5,
             DeviceKind::Midi => !matches!(code, 6 | 7),
             DeviceKind::Instrument => false,
         },

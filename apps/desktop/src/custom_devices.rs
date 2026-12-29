@@ -2,6 +2,7 @@
 
 mod bundle;
 mod controller;
+pub(crate) use controller::{RACK_TARGET, rack_key, rack_lane};
 mod diagnostics;
 pub(crate) use bundle::SOURCE_LIMIT;
 pub(crate) use diagnostics::fault_status;
@@ -14,7 +15,7 @@ mod review_targets;
 mod source_share;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
 pub(crate) use review_targets::{
-    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget,
+    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_targets,
 };
 pub(crate) use source_share::ReviewedAudioSource;
 

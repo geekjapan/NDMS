@@ -468,3 +468,49 @@ fn f2372_custom_picker_follows_named_instrument_and_numeric_effects_without_runn
         assert_eq!(owner.points(key).unwrap()[0]["value"], 0.75);
     }
 }
+
+#[test]
+fn f2372_rack_picker_preserves_the_owner_chain_and_slot_of_each_custom_curve() {
+    use ndms_session::RackEdit;
+    let mut session = session(json!({"type":0, "devices":[{"builtinKind":5}]}));
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 28,
+    });
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RackEdit::AddChain {
+                    instrument_kind: None,
+                }),
+                add.clone(),
+                add,
+            ],
+        )
+        .unwrap();
+    let before = song(&session);
+    let owner = Owner::new(&session, before.tracks.first());
+    let choices = owner
+        .controls(DeviceKind::Audio, 0)
+        .filter(|(_, control)| matches!(control.lane.target, AutomationTarget::RackCustom { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(choices.len(), 2);
+    assert_ne!(choices[0].0, choices[1].0);
+    let (address, control) = &choices[1];
+    assert!(control.name.contains("Custom Audio Effect 2"));
+    let target = control.lane.target;
+    assert_eq!(owner.address(target), Some(*address));
+    add_point(&mut session, target, 0.25);
+    let after = song(&session);
+    let owner = Owner::new(&session, after.tracks.first());
+    assert!(!owner.automated(choices[0].0));
+    let mut row = Row::default();
+    assert_eq!(row.parameter(&owner), Some(*address));
+    assert_eq!(row.resolve(&owner, *address).unwrap().lane.target, target);
+    assert_eq!(owner.points(*address).unwrap()[0]["value"], 0.25);
+}

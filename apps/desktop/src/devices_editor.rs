@@ -474,7 +474,15 @@ impl DeviceEditor {
     }
 
     pub(crate) fn poll_custom_action(&mut self) -> Option<crate::custom_devices::Action> {
-        self.custom.take_action()
+        self.racks
+            .pending_custom
+            .take()
+            .or_else(|| {
+                self.modular_racks
+                    .values_mut()
+                    .find_map(|rack| rack.pending_custom.take())
+            })
+            .or_else(|| self.custom.take_action())
     }
 
     pub(crate) fn receive_custom_notice(
