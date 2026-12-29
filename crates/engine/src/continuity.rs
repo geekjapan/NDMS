@@ -84,8 +84,13 @@ pub(crate) struct InsertLink {
     pub(crate) parked: bool,
 }
 
-/// These fields route audio or MIDI to a device. They are not part of the device.
-const ROUTING: [&str; 6] = [
+/// These fields route audio or MIDI to a device, or describe its card. They are not part of
+/// what it plays.
+const NOT_PLAYED: [&str; 10] = [
+    "folded",
+    "preview",
+    "preset",
+    "pluginName",
     "sidechainSource",
     "sidechainPart",
     "sidechainTapPre",
@@ -98,7 +103,7 @@ fn same_except(old: &Value, next: &Value, ignored: &[&str]) -> bool {
     let (Some(old), Some(next)) = (old.as_object(), next.as_object()) else {
         return old == next;
     };
-    let ignored = |key: &str| ROUTING.contains(&key) || ignored.contains(&key);
+    let ignored = |key: &str| NOT_PLAYED.contains(&key) || ignored.contains(&key);
     (old.iter()).all(|(key, value)| ignored(key) || next.get(key).unwrap_or(&Value::Null) == value)
         && (next.keys()).all(|key| ignored(key) || old.contains_key(key) || next[key].is_null())
 }
@@ -191,7 +196,8 @@ impl GraphMap {
         }
     }
 
-    pub(crate) fn scene_after(&self, scene: usize) -> Option<usize> {
+    /// The new row of a Session scene, or `None` for a deleted one.
+    pub fn scene_after(&self, scene: usize) -> Option<usize> {
         *self.scenes.get(scene)?
     }
 
@@ -290,6 +296,13 @@ impl GraphMap {
     /// The MIDI effects through which the notes held on this track still go.
     pub(crate) fn midi_link(&self, track: usize) -> Option<&MidiLink> {
         self.midi[track].as_ref()
+    }
+
+    /// Whether a note that the edit puts under the playhead starts at once. Nota waits for the
+    /// next onset, and so do an added track and a replaced instrument.
+    pub(crate) fn starts_notes(&self, track: usize) -> bool {
+        self.tracks.previous(track).is_some()
+            && !matches!(self.instruments[track].edit, InstrumentEdit::Fresh)
     }
 
     /// Where the held notes of a previous track continue. The notes of a changed MIDI chain
@@ -402,6 +415,10 @@ fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
         return rack.map_or(InstrumentEdit::Kept, |_| {
             InstrumentEdit::Rack(RackMap::Unchanged)
         });
+    }
+    // A destination belongs to its instance (devices/ExternalMidi.h 13-16).
+    if kind == 19 && before["externalMidi"] != after["externalMidi"] {
+        return InstrumentEdit::Fresh;
     }
     if let Some(kind) = rack {
         return match (old.rack(before, kind), next.rack(after, kind)) {

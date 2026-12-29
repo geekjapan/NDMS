@@ -393,6 +393,9 @@ fn deleted_devices_fall_silent_and_added_devices_start_empty() {
     assert!(peak(&expected[1]) > 1e-3, "the delay rings on");
     assert_eq!(peak(&play_through(&[&with, &without])[1]), 0.0);
     assert_eq!(peak(&play_through(&[&without, &with])[1]), 0.0);
+    // The look of the card is not part of the device.
+    let folded = track(json!([{"builtinKind":3,"testId":1,"folded":true,"preset":"Mine"}]));
+    assert_eq!(play_through(&[&with, &folded])[1], expected[1]);
     // Another device of the same kind in the same place is a new one
     // (devices/EngineDevices.cpp 602 and 654).
     let replaced = track(json!([{"builtinKind":3,"testId":2}]));
@@ -457,6 +460,28 @@ fn an_edit_that_moves_the_tempo_continues_nothing() {
     render(&mut audio, EDIT_AT);
     (control.publish(revision(1), Renderer::prepare(&next, RATE).unwrap())).unwrap();
     assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
+}
+
+/// Nota does not chase the held notes (render/RenderBlockLoop.cpp 477-499).
+#[test]
+fn a_replaced_instrument_waits_for_its_next_note() {
+    let track = |kind: u32, held: u8| {
+        with_tracks(json!([
+            {"type":1,"instrument":{"kind":kind,"testId":kind},"midiClips":[
+                {"startBeat":0.0,"lengthBeats":16.0,"notes":[
+                    {"pitch":held,"start":0.0,"length":16.0},
+                    {"pitch":67,"start":1.5,"length":0.5}]}]}
+        ]))
+    };
+    // One edit can also change the note that is held, as a new output channel does.
+    for held in [60, 62] {
+        let spans = play_through(&[&track(0, 60), &track(5, held)]);
+        assert!(peak(&spans[0]) > 1e-3);
+        let next = 36_000 - EDIT_AT;
+        let later = [&spans[1][..], &spans[2][..]].concat();
+        assert_eq!(peak(&later[..next]), 0.0);
+        assert!(peak(&later[next..]) > 1e-3);
+    }
 }
 
 #[test]

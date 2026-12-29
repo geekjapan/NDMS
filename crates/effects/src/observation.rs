@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 use crate::{CompressorObserver, Processor};
@@ -138,36 +138,46 @@ impl StrataStatus {
 pub struct EffectObserver(Source, Option<LayerWaves>, Arc<Connection>);
 
 struct Connection {
-    live: AtomicBool,
+    state: AtomicU8,
     previous: OnceLock<EffectObserver>,
 }
+
+const LIVE: u8 = 0;
+/// The device has not run yet. Its predecessor may still be playing.
+const WAITING: u8 = 1;
+/// Another observer went on with the running device.
+const RETIRED: u8 = 2;
 
 impl EffectObserver {
     fn new(source: Source, layers: Option<LayerWaves>) -> Self {
         let connection = Connection {
-            live: AtomicBool::new(true),
+            state: AtomicU8::new(LIVE),
             previous: OnceLock::new(),
         };
         Self(source, layers, Arc::new(connection))
     }
 
-    fn is_connected(&self) -> bool {
-        self.2.live.load(Ordering::Relaxed)
+    fn state(&self) -> u8 {
+        self.2.state.load(Ordering::Relaxed)
     }
 
-    /// Read the observer of the graph before when its device plays on with its own display
-    /// history. Call it on the control thread, before the new graph is published.
+    /// Read the observer of the graph before until this device runs, and after that if the
+    /// device plays on with its own display history. Call it on the control thread, before the
+    /// new graph is published.
     pub fn follow(&self, previous: &Self) {
-        let previous = previous.connected().unwrap_or(previous);
-        if !Arc::ptr_eq(&self.2, &previous.2) {
-            let _ = self.2.previous.set(previous.clone());
+        let previous = match previous.state() {
+            RETIRED => previous.connected().unwrap_or(previous),
+            _ => previous,
+        };
+        if !Arc::ptr_eq(&self.2, &previous.2) && self.2.previous.set(previous.clone()).is_ok() {
+            self.2.state.store(WAITING, Ordering::Relaxed);
         }
     }
 
     /// The observer that the running device writes to.
     fn connected(&self) -> Option<&Self> {
         let mut observer = self;
-        while !observer.is_connected() {
+        while observer.state() != LIVE {
             observer = observer.2.previous.get()?;
         }
         Some(observer)
@@ -403,7 +413,7 @@ impl Observation {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.readback.2.live.store(false, Ordering::Relaxed);
+        self.readback.2.state.store(RETIRED, Ordering::Relaxed);
     }
 
     pub(crate) fn tracks_processor(&self) -> bool {
@@ -411,6 +421,9 @@ impl Observation {
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {
+        if self.readback.state() == WAITING {
+            self.readback.2.state.store(LIVE, Ordering::Relaxed);
+        }
         if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0)
             && let Some((_, cpu)) = &shared.cpu
         {

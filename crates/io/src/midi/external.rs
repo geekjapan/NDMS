@@ -222,7 +222,15 @@ impl ExternalMidiSink {
         self.continue_routes(renderer, clock, routes);
     }
 
-    /// For a routing edit with unchanged track identities and the same render clock.
+    /// Keep the notes of tracks that an edit moved. Call it before `continue_routes`.
+    pub fn move_tracks(&mut self, next: impl Fn(usize) -> Option<usize>) {
+        self.tracks = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .filter_map(|(track, status)| Some((next(track)?, status)))
+            .collect();
+    }
+
+    /// For an edit on the same render clock. The tracks keep their numbers.
     pub fn continue_routes(
         &mut self,
         renderer: &mut Renderer,

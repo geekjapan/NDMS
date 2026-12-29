@@ -1780,7 +1780,10 @@ pub(super) mod tests {
             result,
             mosaic: Default::default(),
             target,
-            tracks: Vec::new(),
+            source: Arc::new(super::super::GraphSource::new(
+                session,
+                session.document().clone(),
+            )),
             destination: GraphDestination::Publish {
                 beat: 0.0,
                 change: GraphChange::Routing,
@@ -2135,6 +2138,7 @@ pub(super) mod tests {
             .unwrap();
         app.playback.connect_recording_test_clock(session);
         app.playback.play_recording_test_clock();
+        let source = app.playback.published.clone().unwrap();
         let stage_attach = |playback: &mut Playback, target| {
             let output = playback.output.as_mut().unwrap();
             let request = output.control().request_hosted_attach(target).unwrap();
@@ -2144,7 +2148,7 @@ pub(super) mod tests {
                 result,
                 mosaic: Default::default(),
                 target,
-                tracks: Vec::new(),
+                source: Arc::clone(&source),
                 destination: GraphDestination::Publish {
                     beat: 0.0,
                     change: GraphChange::Routing,

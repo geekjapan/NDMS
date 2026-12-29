@@ -704,6 +704,10 @@ mod tests {
                         route: route.clone(),
                         start_at: Some(2.0),
                     },
+                    source: std::sync::Arc::new(super::super::GraphSource::new(
+                        session,
+                        ProjectDocument::new(),
+                    )),
                     hosted_attach: None,
                     _cancel: super::super::CancelPreparation(Default::default()),
                 });

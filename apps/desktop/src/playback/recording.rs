@@ -314,7 +314,7 @@ impl Playback {
     /// Carry the running take through every graph published from now on, starting from the graph
     /// of this project. `None` lets the next publication end it.
     pub(crate) fn follow_take(&mut self, session: Option<&ndms_session::ProjectSession>) {
-        self.take_tracks = session.map(super::track_order);
+        self.carrying_take = session.is_some();
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
@@ -362,6 +362,7 @@ impl Playback {
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
         self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.published = Some(super::GraphSource::new(session, doc.into_owned()).into());
         self.graph_target = Some(stamp);
         self.unpublished_non_routing_edit = None;
     }
@@ -373,9 +374,12 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
+        let document = session.document().clone();
+        self.published = Some(super::GraphSource::new(session, document).into());
         self.graph_target = Some(stamp);
         clock
     }

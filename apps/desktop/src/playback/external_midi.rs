@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ndms_engine::{ExternalMidiClock, Renderer};
+use ndms_engine::{ExternalMidiClock, Renderer, TrackMap};
 use ndms_io::{ExternalMidiSink, MidiInventory, MidiPortInfo};
 use ndms_session::{ProjectSession, external_midi_route};
 use serde_json::Value;
@@ -11,11 +11,9 @@ use serde_json::Value;
 use super::{GraphChange, Playback};
 
 impl GraphChange {
-    pub(super) fn continues_midi_routes(self) -> bool {
-        matches!(
-            self,
-            Self::Routing | Self::SessionGates | Self::SessionSlotLength(_)
-        )
+    /// Whether what the edit leaves alone plays on. A new tempo starts from its beat.
+    pub(super) fn continues(self) -> bool {
+        !self.changes_tempo()
     }
 }
 
@@ -148,7 +146,7 @@ impl Output {
         &mut self,
         session: &ProjectSession,
         renderer: &mut Renderer,
-        continue_routes: bool,
+        continuing: Option<&TrackMap>,
     ) -> std::io::Result<()> {
         self.graph_dirty = false;
         let current = session.stamp().generation;
@@ -158,7 +156,7 @@ impl Output {
         if !self.enabled() {
             return Ok(());
         }
-        if !continue_routes {
+        if continuing.is_none() {
             self.clock = Arc::default();
         }
         let mut approved = self.local.clone();
@@ -186,7 +184,8 @@ impl Output {
                     entry.insert(sink)
                 }
             };
-            if continue_routes {
+            if let Some(tracks) = continuing {
+                sink.move_tracks(|track| tracks.next(track));
                 sink.continue_routes(renderer, self.clock.clone(), routes);
             } else {
                 sink.attach(renderer, self.clock.clone(), routes);

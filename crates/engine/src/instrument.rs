@@ -651,7 +651,7 @@ impl MidiRender {
                     phase,
                     (
                         |track| map.notes_after(track),
-                        |track| tracks.previous(track).is_some(),
+                        |track| map.starts_notes(track),
                     ),
                 ) {
                     return false;
