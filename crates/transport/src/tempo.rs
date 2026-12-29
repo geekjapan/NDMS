@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // TempoMap.h, AutomationTypes.h and TapTempo.cs at Nota ea4778c2.
 
-mod playback;
+mod table;
 
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::TimeError;
+use table::Table;
 
 pub(crate) const MIN_LANE_BPM: f64 = 20.0;
 pub(crate) const MAX_LANE_BPM: f64 = 300.0;
@@ -27,7 +28,9 @@ pub struct TempoMap {
     segments: Vec<Segment>,
     has_tempo_lane: bool,
     sample_phase: f64,
-    playback: Option<Arc<playback::Table>>,
+    /// Every conversion between beats and seconds reads this. Fixed tempo needs none, and a
+    /// lane beyond the node budget keeps the segments' own integrals.
+    table: Option<Arc<Table>>,
 }
 
 impl PartialEq for TempoMap {
@@ -126,7 +129,7 @@ impl TempoMap {
         Ok(Self {
             has_tempo_lane: false,
             sample_phase: 0.0,
-            playback: None,
+            table: None,
             segments: vec![Segment {
                 beat: 0.0,
                 seconds: 0.0,
@@ -183,9 +186,10 @@ impl TempoMap {
                 return Err(TimeError::Tempo);
             }
             point.beat = point.beat.max(0.0);
-            point.bpm = point.bpm.clamp(MIN_LANE_BPM, MAX_LANE_BPM);
+            // AutomationPoint stores BPM and curvature as floats in Nota.
+            point.bpm = f64::from(point.bpm as f32).clamp(MIN_LANE_BPM, MAX_LANE_BPM);
             point.curve = if point.curve.is_finite() {
-                point.curve.clamp(-1.0, 1.0)
+                f64::from(point.curve as f32).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
@@ -243,11 +247,12 @@ impl TempoMap {
                 change: Change::Flat,
             });
         }
+        let table = Table::compile(&mut segments).map(Arc::new);
         Ok(Self {
             segments,
             has_tempo_lane: true,
             sample_phase: 0.0,
-            playback: None,
+            table,
         })
     }
 
@@ -285,7 +290,40 @@ impl TempoMap {
         }
     }
 
+    /// Whether straight lines between `nodes_between` give every conversion exactly.
+    /// Only a lane beyond the table's node budget does not.
+    pub fn is_piecewise_linear(&self) -> bool {
+        self.table.is_some()
+            || self
+                .segments
+                .iter()
+                .all(|segment| segment.change == Change::Flat)
+    }
+
+    /// The (beat, seconds) nodes of the clock strictly between two beats.
+    pub fn nodes_between(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let table = self.table.iter().flat_map(|table| table.nodes());
+        let flat = self.segments.iter().filter(|_| self.table.is_none());
+        table
+            .map(|node| (node.beat, node.seconds))
+            .chain(flat.map(|segment| (segment.beat, segment.seconds)))
+            .skip_while(move |&(beat, _)| beat <= start)
+            .take_while(move |&(beat, _)| beat < end)
+    }
+
+    /// The tempo that plays at this beat: the average of its table interval, which on a curve
+    /// differs a little from `bpm_at` (`clockBpm`, TempoMap.h:195).
+    pub fn clock_bpm(&self, beat: f64) -> f64 {
+        self.table
+            .as_ref()
+            .and_then(|table| table.interval_bpm(beat))
+            .unwrap_or_else(|| self.bpm_at(beat))
+    }
+
     pub fn seconds_at(&self, beat: f64) -> f64 {
+        if let Some(table) = &self.table {
+            return table.seconds_at(beat);
+        }
         if beat <= 0.0 {
             return beat * (60.0 / self.segments[0].bpm);
         }
@@ -294,6 +332,9 @@ impl TempoMap {
     }
 
     pub fn beat_at_seconds(&self, seconds: f64) -> f64 {
+        if let Some(table) = &self.table {
+            return table.beat_at(seconds);
+        }
         if seconds <= 0.0 {
             return seconds * (self.segments[0].bpm / 60.0);
         }

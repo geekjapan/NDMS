@@ -32,11 +32,19 @@ struct Shared {
     supported: fn(u32, i32) -> bool,
 }
 
+/// Which action IDs and indices a device takes.
+pub(crate) type ActionFilter = fn(u32, i32) -> bool;
+
 /// A control-thread sender for a specific prepared processor.
 #[derive(Clone)]
 pub struct ActionSender(Arc<Shared>);
 
 impl ActionSender {
+    /// Whether both senders reach the same prepared processor.
+    pub fn same_queue(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Enqueues an action if the processor supports it and the queue has space.
     pub fn enqueue(&self, id: i32, index: i32, value: f32) -> bool {
         let Ok(id) = u32::try_from(id) else {
@@ -104,7 +112,7 @@ impl ActionQueue {
     }
 }
 
-pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
+pub(crate) fn effect_filter(effect: &str) -> Option<ActionFilter> {
     Some(match effect {
         "chorus" | "flanger" | "phaser" => |id, _| id <= 2,
         "utility" => |id, _| id == 1,
@@ -112,6 +120,17 @@ pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
         "shutter" => |id, index| matches!((id, index), (0, 0) | (1, 0..=2)),
         "auto-shift" => |id, index| id == 0 || (id == 1 && matches!(index, 1 | 2)),
         _ => return None,
+    })
+}
+
+/// Actions for an effect inside a rack or a Rhythm voice, which graph commands cannot address.
+pub(crate) fn nested_filter(effect: &str) -> Option<ActionFilter> {
+    Some(match effect {
+        "eq" | "vintage" | "crush" | "eq3" | "auto-gain" => |id, _| id == 0,
+        "ceiling" => |id, _| id <= 1,
+        "lens" => |id, _| id <= 2,
+        "strata" => |id, layer| id <= 5 || (id <= 7 && (0..8).contains(&layer)),
+        _ => return effect_filter(effect),
     })
 }
 

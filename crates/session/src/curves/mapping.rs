@@ -25,14 +25,14 @@ pub(crate) fn apply(
     }
     let meter = MeterMap::from_manifest(&edit.manifest)?;
     let next_bar = meter.beat_at_bar(meter.bar_at_beat(beat).saturating_add(1));
-    let mut original = TempoMap::from_manifest(&edit.manifest)?;
+    let original = TempoMap::from_manifest(&edit.manifest)?;
     let mapping = TempoMapping::new(&edit.manifest, beat, next_bar)?;
     let Some((_, candidate)) = mapping.preview(seconds, sample_rate) else {
         return Err(TimeError::Tempo.into());
     };
     edit.automation_resumes
         .insert(super::overrides::ManualTarget::Tempo);
-    let Some(mut candidate) = candidate else {
+    let Some(candidate) = candidate else {
         return Ok(());
     };
     validate_audio(&edit.manifest)?;
@@ -51,9 +51,6 @@ pub(crate) fn apply(
         source.as_ref(),
         true,
     )?;
-    // Clip and take positions use the same interpolation as the playback clock.
-    original.prepare_playback();
-    candidate.map.prepare_playback();
     let mut media = SessionMedia::new(&edit.document, original.clone());
     for track in edit
         .manifest
@@ -80,8 +77,8 @@ pub(crate) fn apply(
             let before = take["originBeat"]
                 .as_f64()
                 .ok_or(SessionError::MalformedField("originBeat"))?;
-            let seconds = original.playback_sample_at(before, 1.);
-            let after = candidate.map.playback_beat_at_sample(seconds, 1.);
+            let seconds = original.seconds_at(before);
+            let after = candidate.map.beat_at_seconds(seconds);
             validate_number(after, -1e8, 1e8, "invalid take position for tempo mapping")?;
             take["originBeat"] = json!(after);
         }
@@ -293,9 +290,9 @@ pub(super) fn edit_lane(
 
 pub(super) fn place_starts(
     manifest: &mut Value,
-    mut from: Option<TempoMap>,
+    from: Option<TempoMap>,
 ) -> Result<(), SessionError> {
-    let mut to = TempoMap::from_manifest(manifest)?;
+    let to = TempoMap::from_manifest(manifest)?;
     if from.as_ref() == Some(&to) {
         return Ok(());
     }
@@ -313,11 +310,6 @@ pub(super) fn place_starts(
     }) {
         return Ok(());
     }
-    // A unit sample rate expresses both directions of the playback table in seconds.
-    if let Some(clock) = &mut from {
-        clock.prepare_playback();
-    }
-    to.prepare_playback();
     for track in tracks {
         for clip in track
             .get_mut("audioClips")
@@ -333,11 +325,11 @@ pub(super) fn place_starts(
                 && keeps_time(clip)
                 && let Some(beat) = clip["startBeat"].as_f64()
             {
-                from.playback_sample_at(beat, 1.)
+                from.seconds_at(beat)
             } else {
                 continue;
             };
-            let beat = to.playback_beat_at_sample(seconds, 1.);
+            let beat = to.beat_at_seconds(seconds);
             validate_position(beat)?;
             set_number(clip, "startBeat", beat, 0.)?;
         }
@@ -351,7 +343,7 @@ pub(super) fn place_starts(
                 let Some(beat) = take["originBeat"].as_f64() else {
                     continue;
                 };
-                let updated = to.playback_beat_at_sample(from.playback_sample_at(beat, 1.), 1.);
+                let updated = to.beat_at_seconds(from.seconds_at(beat));
                 validate_number(updated, -1e8, 1e8, "invalid take position after tempo edit")?;
                 set_number(take, "originBeat", updated, 0.)?;
             }

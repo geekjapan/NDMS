@@ -18,6 +18,7 @@ mod audition;
 mod grain;
 mod held;
 mod keys;
+mod live;
 mod sampler;
 mod space;
 mod utility;

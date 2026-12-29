@@ -2,17 +2,58 @@
 // Based on Nota's BrowserView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Rect, Ui, vec2};
 
-use crate::theme;
+use crate::{settings::Translation, theme};
 
 pub(super) const NO_MATCHES: (&str, &str) =
     ("No matches", "Try a different search or clear the filters.");
 
 pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
+    let tr = Translation::shared(ui.ctx());
+    let kind = tr.text(kind);
     ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
         .on_hover_text(name);
     ui.separator();
+}
+
+/// The menu entry that shows a file or folder in the file manager of this system.
+pub(super) fn show_in(tr: &Translation) -> String {
+    let manager = tr.text(crate::file_reveal::manager_name());
+    tr.format("Show in {0}", &[manager])
+}
+
+/// The type at the right edge of a row, shortened to `width`. A row's name takes its room
+/// first, so there may be none left for even one letter (IndexRowPanel in BrowserView.cs).
+pub(super) fn type_tag(ui: &Ui, text: egui::RichText, width: f32) -> Option<Arc<egui::Galley>> {
+    let tag = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width.max(0.0),
+        egui::TextStyle::Button,
+    );
+    let letters = tag.rows.first()?.glyphs.len() - usize::from(tag.elided);
+    (letters > 0).then_some(tag)
+}
+
+/// The type, or the tempo and key, of a row in the room its name leaves.
+pub(super) fn row_tag(
+    ui: &Ui,
+    name: &egui::RichText,
+    tag: &str,
+    width: f32,
+) -> Option<Arc<egui::Galley>> {
+    let name = egui::WidgetText::from(name.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let spacing = ui.spacing();
+    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_spacing;
+    type_tag(ui, theme::secondary(tag), width - name.size().x - chrome)
 }
 
 const MENU_WIDTH: f32 = 44.0;
@@ -32,6 +73,8 @@ pub(super) fn search(
 }
 
 fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egui::Response) {
+    let tr = Translation::shared(ui.ctx());
+    let hint = tr.text(hint);
     let width = ui.available_width() - MENU_WIDTH;
     let stroke = ui.visuals().widgets.inactive.bg_stroke;
     let mut field = egui::Frame::new()
@@ -78,6 +121,8 @@ pub(super) fn focus_all(ui: &Ui, response: &egui::Response, text: &str) {
 }
 
 pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
+    let tr = Translation::shared(ui.ctx());
+    let description = tr.text(description);
     let response = ui
         .new_child(
             egui::UiBuilder::new()
@@ -99,9 +144,14 @@ pub(super) fn reserve_status(ui: &mut Ui) -> Ui {
     ui.new_child(egui::UiBuilder::new().max_rect(rect))
 }
 
-pub(super) fn status(ui: &mut Ui, count: usize, unit: &str, plural: &str, prefix: &str) {
-    let unit = if count == 1 { unit } else { plural };
-    ui.label(theme::secondary(format!("{prefix}{count} {unit}")));
+/// How many rows a tab lists, such as `("{0} samples", "{0} sample")`, after what it is doing.
+pub(super) fn status(ui: &mut Ui, count: usize, (many, one): (&str, &str), busy: Option<&str>) {
+    let tr = Translation::shared(ui.ctx());
+    let count = tr.count(many, one, count);
+    ui.label(theme::secondary(match busy {
+        Some(busy) => format!("{}  {count}", tr.text(busy)),
+        None => count,
+    }));
 }
 
 pub(super) fn height(ui: &Ui) -> f32 {
@@ -120,6 +170,8 @@ pub(super) fn controls(ui: &mut Ui, id: &str, show: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn empty(ui: &mut Ui, height: f32, (label, hint): (&str, &str)) {
+    let tr = Translation::shared(ui.ctx());
+    let (label, hint) = (tr.text(label), tr.text(hint));
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), height),
         egui::Layout::centered_and_justified(egui::Direction::TopDown).with_cross_justify(false),

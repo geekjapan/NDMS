@@ -52,14 +52,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if let Some((patch, tag)) = preset {
                 preset::apply_master(edit, *kind, &mut row, patch, tag)?;
             }
-            let master = object(&mut edit.manifest, "project")?
-                .entry("master")
-                .or_insert_with(|| json!({}));
-            if master.is_null() {
-                *master = json!({});
-            }
-            list(master, "devices")?.push(row);
-            edit.ids.master_audio_devices_mut().push(DeviceId::new());
+            append_master(edit, row)?;
         }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
@@ -466,6 +459,20 @@ fn set_sample_root(
     }
     object(sampler, "sampler")?.insert("rootNote".into(), json!(root));
     Ok(())
+}
+
+/// Add an audio effect at the end of the Master chain.
+fn append_master(edit: &mut Candidate<'_>, row: Value) -> Result<Location, SessionError> {
+    let master = object(&mut edit.manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    list(master, "devices")?.push(row);
+    let devices = edit.ids.master_audio_devices_mut();
+    devices.push(DeviceId::new());
+    Ok(Location::Master(devices.len() - 1))
 }
 
 /// Master inserts have stable identities but no row in the track array.

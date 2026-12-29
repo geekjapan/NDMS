@@ -482,14 +482,8 @@ impl Effects {
         node: NodeId,
         index: usize,
     ) -> Option<&ndms_racks::RackReadback> {
-        let strip = match node {
-            NodeId::Track(track) => self.tracks.get(track)?,
-            NodeId::Master => &self.master,
-        };
-        let Insert::Rack(rack) = strip.get(index)?.as_ref()? else {
-            return None;
-        };
-        rack.readback()
+        let slot = Some(index);
+        self.audio_rack(EffectId { node, slot })?.readback()
     }
 
     pub(crate) fn visit_effect_readbacks(
@@ -967,6 +961,22 @@ impl Effects {
             .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
     }
 
+    fn audio_rack(&self, id: EffectId) -> Option<&AudioRack> {
+        match self.insert(id)? {
+            Insert::Rack(rack) => Some(rack),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_strata(&self, id: EffectId) -> bool {
+        self.effect_kind_id(id) == Some("strata")
+            || self.audio_rack(id).is_some_and(AudioRack::has_strata)
+    }
+
+    pub(crate) fn continues_audio_rack(&self, id: EffectId) -> bool {
+        self.audio_rack(id).is_some_and(AudioRack::is_builtin)
+    }
+
     pub(crate) fn continue_strata(&mut self, previous: &mut Self, id: EffectId) {
         let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) =
             (self.insert_mut(id), previous.insert_mut(id))
@@ -983,6 +993,16 @@ impl Effects {
             matches!((next, old), (Some(Insert::Leaf(next)), Some(Insert::Leaf(old)))
                 if next.id() == Some("strata") && old.id() == Some("strata"))
         });
+        let old = previous.tracks.iter_mut().chain([&mut previous.master]);
+        let next = self.tracks.iter_mut().chain([&mut self.master]);
+        for (next, old) in next
+            .zip(old)
+            .flat_map(|(next, old)| next.iter_mut().zip(old))
+        {
+            if let (Some(Insert::Rack(next)), Some(Insert::Rack(old))) = (next, old) {
+                next.continue_strata_from(old);
+            }
+        }
     }
 
     pub(crate) fn replacement_count(&self) -> usize {
@@ -1162,8 +1182,10 @@ impl Effects {
             .chain(&mut self.master)
             .flatten()
         {
-            if let Insert::Leaf(effect) = insert {
-                effect.finish_capture();
+            match insert {
+                Insert::Leaf(effect) => effect.finish_capture(),
+                Insert::Rack(rack) => rack.finish_captures(),
+                _ => {}
             }
         }
     }
@@ -1562,7 +1584,7 @@ impl EffectClock {
             if end > beat {
                 60.0 * self.sample_rate * (end - beat) / span as f64
             } else {
-                self.tempo.bpm_at(beat)
+                self.tempo.clock_bpm(beat)
             }
         } else {
             self.tempo.bpm_at(beat)
@@ -1754,6 +1776,8 @@ fn prepare_insert(
         ));
     }
     let bytes = match device.get("state") {
+        // Not opened at all, so a missing file does not matter either.
+        _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
         Some(_) => {

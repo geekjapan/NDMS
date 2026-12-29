@@ -406,7 +406,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let rate = spec.sample_rate;
     let mut result = Prism {
         params: state
@@ -647,6 +646,10 @@ impl Processor for Prism {
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Fixed(20))
+    }
+
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
     }
 
     fn enable_scope_sampling(&mut self) {
