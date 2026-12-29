@@ -379,6 +379,21 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
     if view == WearView::Both {
         ui.label(format!("Flutter {:.0}%", flutter * 100.0));
     }
+    if let Some(&[wow, flutter, band, hiss]) = panel.scope.get(8..12) {
+        let band = match f64::from(band) {
+            hz if hz > 0.0 => format!("band {}", super::delay::graph::hz_label(hz)),
+            _ => "band open".into(),
+        };
+        let hiss = if hiss > -119.0 {
+            format!("hiss {hiss:.0} dB")
+        } else {
+            "no hiss".into()
+        };
+        ui.label(format!(
+            "Now ±{:.0} ¢ · {band} · {hiss}",
+            (wow + flutter).abs()
+        ));
+    }
     panel.pad_fields(ui, &plot, [depth, rate]);
 }
 
