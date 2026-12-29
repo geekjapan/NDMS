@@ -1135,7 +1135,7 @@ impl Renderer {
                                         .as_ref()
                                         .is_some_and(|cache| cache.read_clips(index, frame, output))
                                     {
-                                        for clip in clips {
+                                        for clip in clips.iter() {
                                             clip.mix_at(output, origin + offset as f64);
                                         }
                                     }
