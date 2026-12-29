@@ -87,7 +87,7 @@ impl Source {
         Ok(Some(preset))
     }
 
-    fn insert(
+    pub(super) fn insert(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -185,6 +185,27 @@ impl Target {
                 after: None,
             }
         }
+    }
+
+    pub(super) fn preset_activation(
+        browser: &super::BrowserTarget<'_>,
+        stage: DeviceKind,
+    ) -> Option<Self> {
+        if browser.blocked {
+            return None;
+        }
+        if stage == DeviceKind::Instrument {
+            return Some(Self::NewTrack {
+                beat: 0.,
+                after: None,
+            });
+        }
+        if browser.master_selected {
+            return (stage == DeviceKind::Audio).then_some(Self::Master);
+        }
+        let track = browser.selected_track?;
+        let node = unfrozen_track_node(browser.session, track)?;
+        (stage == DeviceKind::Audio || node["type"] == 1).then_some(Self::track(track))
     }
 
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
@@ -300,11 +321,13 @@ impl Request {
                 });
                 commands.push(self.source.insert(session, track, 0)?);
                 self.apply_preset(track, 0, &mut commands)?;
-                commands.push(Command::CreateMidiClip {
-                    track,
-                    start_beat: beat,
-                    length_beats: 4.0,
-                });
+                if !matches!(self.source, Source::Factory(_) | Source::User(..)) {
+                    commands.push(Command::CreateMidiClip {
+                        track,
+                        start_beat: beat,
+                        length_beats: 4.0,
+                    });
+                }
                 if let Some(after) = after {
                     let index = session
                         .track_index(after)

@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
+use ndms_session::DeviceKind;
 use ndms_session::preset::{FactoryPreset, factory_catalog};
-use ndms_session::{DeviceKind, Stamp};
 
 use super::{
     audition::{
@@ -181,13 +181,14 @@ impl DevicePresets {
         &self,
         ui: &mut Ui,
         terms: &[&str],
-        enabled: bool,
-        stamp: Option<Stamp>,
+        target: &super::BrowserTarget<'_>,
         preview_rows: &mut Rows,
-        mut select: impl FnMut(&Ui, &'static FactoryPreset),
     ) -> usize {
+        let stamp = (!target.blocked).then_some(target.session.stamp());
         let mut show_leaf = |ui: &mut Ui, preset: &'static FactoryPreset| {
             ui.horizontal(|ui| {
+                let destination =
+                    super::device_drop::Target::preset_activation(target, preset.kind);
                 let can_preview = DevicePreview::supports(preset.kind, preset.builtin_kind);
                 let width = if can_preview {
                     ui.available_width() - DevicePreview::BUTTON_WIDTH - ui.spacing().item_spacing.x
@@ -204,7 +205,7 @@ impl DevicePresets {
                         )
                     })
                     .inner
-                    .on_hover_text(if enabled {
+                    .on_hover_text(if destination.is_some() {
                         "Double-click to apply or drag to a track or device chain."
                     } else {
                         "Drag to a compatible track or device chain."
@@ -223,8 +224,14 @@ impl DevicePresets {
                     Item::Unavailable("This factory preset has no self-contained preview.")
                 };
                 preview_rows.record(&response, item, play);
-                if enabled && preview_rows.activation(&response).is_some() {
-                    select(ui, preset);
+                if let Some(destination) = destination
+                    && preview_rows.activation(&response).is_some()
+                {
+                    super::device_drop::Source::Factory(preset).queue(
+                        ui.ctx(),
+                        target.session.stamp(),
+                        destination,
+                    );
                 }
             });
         };

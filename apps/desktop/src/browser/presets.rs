@@ -615,12 +615,13 @@ impl PresetState {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        session: &ProjectSession,
-        track: Option<TrackId>,
+        browser: &super::BrowserTarget<'_>,
         preferences: &Preferences,
         storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,
     ) {
+        let session = browser.session;
+        let track = browser.selected_track;
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
@@ -895,6 +896,21 @@ impl PresetState {
                     }
                 });
                 preview_rows.record(&row, super::audition::rows::Item::Saved(index), play);
+                if row.clicked()
+                    && !ui.input(|input| {
+                        input.has_accesskit_action_request(row.id, egui::accesskit::Action::Click)
+                    })
+                    && let Some(destination) =
+                        super::device_drop::Target::preset_activation(browser, preset.family.kind())
+                    && let Some(patch) = preset.load_patch()
+                    && preview_rows.activation(&row).is_some()
+                {
+                    super::device_drop::Source::User(patch, preset.name.clone()).queue(
+                        ui.ctx(),
+                        session.stamp(),
+                        destination,
+                    );
+                }
             };
             ui.spacing_mut().indent = 12.0;
             ui.spacing_mut().item_spacing.y = 2.0;

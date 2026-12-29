@@ -40,8 +40,11 @@ fn factory_preset_folders_follow_the_device_and_reveal_search_hits() {
                 );
             });
         });
-        if !edits.is_empty() {
-            session.apply_manual(session.stamp(), &edits).unwrap();
+        assert!(edits.is_empty());
+        if let Some(request) = device_drop::Request::take(&ctx) {
+            let plan = request.plan(&session).unwrap();
+            assert!(plan.confirmation.is_none());
+            session.apply_manual(plan.stamp, &plan.commands).unwrap();
         }
         output
     };
