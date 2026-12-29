@@ -19,12 +19,16 @@ pub(crate) mod native;
 use adapters::Probe;
 pub(crate) use adapters::{PROBE, probe_adapters};
 
+#[cfg(windows)]
+const ANGLE_FALLBACK: &str = "NDMS_GRAPHICS_ANGLE_FALLBACK";
 const CPU_FALLBACK: &str = "NDMS_GRAPHICS_CPU_FALLBACK";
 #[cfg(target_os = "linux")]
 const X11_FALLBACK: &str = "NDMS_GRAPHICS_X11_FALLBACK";
 
 pub(crate) fn clear_restart_override(command: &mut std::process::Command) {
     command.env_remove(CPU_FALLBACK);
+    #[cfg(windows)]
+    command.env_remove(ANGLE_FALLBACK);
     #[cfg(target_os = "linux")]
     command.env_remove(X11_FALLBACK);
 }
@@ -50,8 +54,7 @@ fn relaunch(flag: &str) -> eframe::Result {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-mod mesa {
+mod glutin {
     pub(super) const EMPTY_CONFIG_PANIC: &str =
         "failed to find a matching configuration for creating glutin config";
 
@@ -123,7 +126,8 @@ enum Rendering {
     #[serde(rename = "opengl")]
     OpenGl,
     Wgl,
-    #[serde(rename = "dx12", alias = "angle")]
+    Angle,
+    #[serde(rename = "dx12")]
     Direct3D,
     #[serde(alias = "cpu")]
     Software,
@@ -141,13 +145,13 @@ enum Card {
 
 impl Rendering {
     fn allows_card(self) -> bool {
-        matches!(self, Self::Automatic | Self::Direct3D)
+        matches!(self, Self::Automatic | Self::Angle | Self::Direct3D)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
-pub(super) struct Options {
+pub(crate) struct Options {
     rendering: Rendering,
     card: Card,
     pub(super) presentation: Presentation,
@@ -195,7 +199,7 @@ impl Options {
             Rendering::Automatic | Rendering::Software => true,
             Rendering::Glx | Rendering::Egl => cfg!(target_os = "linux"),
             Rendering::Vulkan => cfg!(any(target_os = "linux", windows)),
-            Rendering::Wgl | Rendering::Direct3D => cfg!(windows),
+            Rendering::Wgl | Rendering::Angle | Rendering::Direct3D => cfg!(windows),
             Rendering::Metal | Rendering::HardwareAccelerated | Rendering::OpenGl => {
                 cfg!(target_os = "macos")
             }
@@ -323,12 +327,26 @@ impl Startup {
     }
 
     pub(crate) fn resume_fallback(&mut self) {
+        #[cfg(windows)]
+        if self.mode != Mode::Safe && std::env::var_os(ANGLE_FALLBACK).is_some_and(|v| v == "1") {
+            self.mode = Mode::Recovered;
+        }
         if self.mode != Mode::Safe && std::env::var_os(CPU_FALLBACK).is_some_and(|v| v == "1") {
             self.mode = Mode::SoftwareFallback;
         }
     }
 
-    pub(crate) fn uses_cpu(&self) -> bool {
+    pub(crate) fn native_method(&self) -> Option<native::Method> {
+        let options = self.effective();
+        match options.rendering {
+            Rendering::Software => Some(native::Method::Cpu),
+            #[cfg(windows)]
+            Rendering::Angle => Some(native::Method::Angle(options)),
+            _ => None,
+        }
+    }
+
+    fn uses_cpu(&self) -> bool {
         self.effective().rendering == Rendering::Software
     }
 
@@ -341,7 +359,7 @@ impl Startup {
             _ => eframe::HardwareAcceleration::Preferred,
         };
         #[cfg(target_os = "linux")]
-        if mesa::use_x11(effective.rendering) {
+        if glutin::use_x11(effective.rendering) {
             options.event_loop_builder = Some(Box::new(|builder| {
                 use winit::platform::x11::EventLoopBuilderExtX11;
                 builder.with_x11();
@@ -391,20 +409,21 @@ impl Startup {
         self.prepare_pending();
         let mut app_started = false;
         #[cfg(target_os = "linux")]
-        let result =
-            if self.effective().rendering == Rendering::Glx && !adapters::x11_available(true) {
-                Err(eframe::Error::OpenGL(
-                    "GLX requires an X11 display with GLX support"
-                        .to_owned()
-                        .into(),
-                ))
-            } else if self.effective().backend().is_none() {
-                mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
-            } else {
-                attempt(self.clone(), &mut app_started)
-            };
+        let missing_display =
+            self.effective().rendering == Rendering::Glx && !adapters::x11_available(true);
         #[cfg(not(target_os = "linux"))]
-        let result = attempt(self.clone(), &mut app_started);
+        let missing_display = false;
+        let result = if missing_display {
+            Err(eframe::Error::OpenGL(
+                "GLX requires an X11 display with GLX support"
+                    .to_owned()
+                    .into(),
+            ))
+        } else if self.effective().backend().is_none() && self.native_method().is_none() {
+            glutin::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
+        } else {
+            attempt(self.clone(), &mut app_started)
+        };
         #[cfg(target_os = "linux")]
         if !app_started
             && matches!(
@@ -413,12 +432,12 @@ impl Startup {
                     winit::error::EventLoopError::Os(_)
                 ))
             )
-            && !mesa::use_x11(self.effective().rendering)
+            && !glutin::use_x11(self.effective().rendering)
             && (std::env::var_os("WAYLAND_DISPLAY").is_some()
                 || std::env::var_os("WAYLAND_SOCKET").is_some())
             && adapters::x11_available(false)
         {
-            return mesa::retry_x11(&self);
+            return glutin::retry_x11(&self);
         }
         let Some(pending) = self.pending.take() else {
             if !app_started
@@ -454,6 +473,11 @@ impl Startup {
         drop(pending);
         if app_started || self.uses_cpu() {
             return Err(error);
+        }
+        #[cfg(windows)]
+        if self.saved.rendering == Rendering::Angle {
+            // The native ANGLE loop and eframe cannot share winit's event loop.
+            return relaunch(ANGLE_FALLBACK);
         }
         self.mode = Mode::Recovered;
         self.launch(attempt)
@@ -806,6 +830,7 @@ impl Graphics {
                 tr("Automatic"),
             );
             for (method, label) in [
+                (Rendering::Angle, "ANGLE (Direct3D)"),
                 (Rendering::Direct3D, "Direct3D 12"),
                 (Rendering::Metal, "Metal"),
                 (Rendering::Egl, "EGL"),
@@ -849,7 +874,7 @@ impl Graphics {
                 });
                 if !options.rendering.allows_card() {
                     ui.small(tr(
-                        "Graphics card selection requires Automatic or Direct3D 12.",
+                        "Graphics card selection requires Automatic, ANGLE or Direct3D 12.",
                     ));
                 }
             }
@@ -991,6 +1016,47 @@ mod tests {
             assert!(options.event_loop_builder.is_none());
         }
         assert_eq!(load("cpu").effective(), load("software").effective());
+    }
+
+    #[test]
+    fn f2119_angle_and_dx12_are_distinct_and_cpu_overrides_both() {
+        for (id, method) in [("angle", Rendering::Angle), ("dx12", Rendering::Direct3D)] {
+            let json = format!(
+                r#"{{"rendering":"{id}","card":"high-performance","presentation":"low-latency"}}"#
+            );
+            let saved: Options = serde_json::from_str(&json).unwrap();
+            assert_eq!(saved.rendering, method);
+            assert_eq!(serde_json::to_value(saved).unwrap()["rendering"], id);
+            let startup = Startup {
+                saved,
+                ..Startup::default()
+            };
+            assert_eq!(startup.effective().card, Card::HighPerformance);
+            assert_eq!(
+                startup.effective().backend().is_some(),
+                method == Rendering::Direct3D
+            );
+            assert_eq!(
+                startup.native_method().is_some(),
+                cfg!(windows) && method == Rendering::Angle
+            );
+            let (loaded, invalid) = Options::read(json.as_bytes());
+            assert_eq!(invalid, !cfg!(windows));
+            assert_eq!(
+                loaded.rendering,
+                if cfg!(windows) {
+                    method
+                } else {
+                    Rendering::Automatic
+                }
+            );
+            let safe = Startup {
+                mode: Mode::Safe,
+                ..startup
+            };
+            assert!(matches!(safe.native_method(), Some(native::Method::Cpu)));
+            assert_eq!(safe.effective().card, Card::Automatic);
+        }
     }
 
     #[test]
@@ -1265,7 +1331,9 @@ mod tests {
         Startup::load(Some(root.path()), true)
             .launch(|attempt, app_started| {
                 attempts.push(attempt.effective().rendering);
-                mesa::catch_empty_config(app_started, |_| panic!("{}", mesa::EMPTY_CONFIG_PANIC))
+                glutin::catch_empty_config(app_started, |_| {
+                    panic!("{}", glutin::EMPTY_CONFIG_PANIC)
+                })
             })
             .unwrap_err();
         assert_eq!(attempts, [Rendering::Software]);
@@ -1281,12 +1349,15 @@ mod tests {
     fn f2119_safe_software_does_not_retry_unrelated_or_post_creation_panics() {
         use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
-        for (started, message) in [(false, "unrelated panic"), (true, mesa::EMPTY_CONFIG_PANIC)] {
+        for (started, message) in [
+            (false, "unrelated panic"),
+            (true, glutin::EMPTY_CONFIG_PANIC),
+        ] {
             let mut attempts = 0;
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 Startup::load(None, true).launch(|_, app_started| {
                     attempts += 1;
-                    mesa::catch_empty_config(app_started, |app_started| {
+                    glutin::catch_empty_config(app_started, |app_started| {
                         *app_started = started;
                         panic_any(message);
                     })

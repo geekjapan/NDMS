@@ -235,9 +235,12 @@ pub(super) fn run_child() -> eframe::Result {
         .nth(2)
         .is_some_and(|value| value == "--safe-graphics")
     {
-        native::run(native.viewport.with_title(title), None, |ctx, _, _| {
-            Ok(create(ctx.clone()))
-        })
+        native::run(
+            native::Method::Cpu,
+            native.viewport.with_title(title),
+            None,
+            |ctx, _, _| Ok(create(ctx.clone())),
+        )
     } else {
         eframe::run_native(
             &title,

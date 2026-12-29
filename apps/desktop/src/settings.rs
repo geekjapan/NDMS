@@ -514,8 +514,8 @@ impl Language {
             "Graphics card" => "グラフィックスカード",
             "Power saving" => "省電力",
             "High performance" => "高パフォーマンス",
-            "Graphics card selection requires Automatic or Direct3D 12." => {
-                "カードを選ぶには「自動」または Direct3D 12 を選択してください。"
+            "Graphics card selection requires Automatic, ANGLE or Direct3D 12." => {
+                "カードを選ぶには「自動」、ANGLE または Direct3D 12 を選択してください。"
             }
             "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
             "Software rendering (CPU)" => "ソフトウェア描画（CPU）",

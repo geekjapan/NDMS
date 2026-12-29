@@ -102,7 +102,7 @@ fn main() -> eframe::Result {
             ..Default::default()
         };
         graphics.configure(&mut options);
-        let cpu = graphics.uses_cpu();
+        let native_method = graphics.native_method();
         let create = |ctx: &Context, storage: Option<&dyn eframe::Storage>, driver| {
             *app_started = true;
             let mut desktop = Desktop::new(
@@ -116,13 +116,14 @@ fn main() -> eframe::Result {
             desktop.restart = restart.clone();
             Ok::<_, std::io::Error>(desktop)
         };
-        if cpu {
+        if let Some(method) = native_method {
             #[cfg(target_os = "linux")]
             chooser::use_cpu();
             let file = options
                 .persistence_path
                 .or_else(|| graphics_root.as_ref().map(|root| root.join("app.ron")));
             graphics::native::run(
+                method,
                 options.viewport.with_title("NDMS"),
                 file,
                 |ctx, storage, driver| create(ctx, storage, Some(driver)),

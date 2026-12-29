@@ -57,6 +57,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+khronos-egl = { version = "6", features = ["dynamic"] }
+libloading = "0.8.9"
+windows = { version = "0.58", default-features = false, features = ["Win32_Graphics_Dxgi"] }
 wgpu = { version = "=27.0.1", default-features = false, features = ["dx12", "vulkan"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_OpenGL", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 

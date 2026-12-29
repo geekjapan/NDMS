@@ -31,6 +31,8 @@ use super::Driver;
 use crate::workspace_ui::Canvas;
 use storage::Preferences;
 
+#[cfg(windows)]
+mod angle;
 #[cfg_attr(target_os = "linux", path = "native/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "native/macos.rs")]
 #[cfg_attr(windows, path = "native/windows.rs")]
@@ -128,18 +130,133 @@ struct Children {
     frames: Vec<(ViewportId, FullOutput)>,
 }
 
-struct Painter {
-    canvas: Canvas,
-    pixels: Vec<u32>,
+pub(crate) enum Method {
+    Cpu,
+    #[cfg(windows)]
+    Angle(super::Options),
+}
+
+#[cfg(windows)]
+pub(super) fn angle_available() -> bool {
+    angle::Renderer::open(super::Options::default()).is_ok()
+}
+
+#[cfg(any(windows, test))]
+fn angle_attributes(
+    extensions: &str,
+    luid: Option<(u32, u32)>,
+    presentation: super::Presentation,
+) -> Option<Vec<usize>> {
+    use super::Presentation;
+    // EGL_ANGLE_platform_angle_d3d and its optional LUID / present extensions.
+    const TYPE: usize = 0x3203;
+    const D3D11: usize = 0x3208;
+    const LUID_HIGH: usize = 0x34A0;
+    const LUID_LOW: usize = 0x34A1;
+    const PRESENT_PATH: usize = 0x33A4;
+    const FAST: usize = 0x33A9;
+    const COPY: usize = 0x33AA;
+    const NONE: usize = 0x3038;
+    let supports = |name| extensions.split_ascii_whitespace().any(|ext| ext == name);
+    if !supports("EGL_ANGLE_platform_angle_d3d") {
+        return None;
+    }
+    let mut attrs = vec![TYPE, D3D11];
+    if supports("EGL_ANGLE_platform_angle_d3d_luid")
+        && let Some((high, low)) = luid
+    {
+        attrs.extend([LUID_HIGH, high as usize, LUID_LOW, low as usize]);
+    }
+    if supports("EGL_ANGLE_experimental_present_path") {
+        match presentation {
+            Presentation::LowLatency => attrs.extend([PRESENT_PATH, FAST]),
+            Presentation::Compatibility => attrs.extend([PRESENT_PATH, COPY]),
+            _ => {}
+        }
+    }
+    attrs.push(NONE);
+    Some(attrs)
+}
+
+#[test]
+fn f2119_angle_requests_d3d11_and_only_advertised_card_and_presentation_extensions() {
+    use super::Presentation::{Compatibility, LowLatency};
+    let card = Some((0x1234, 0xABCD));
+    let d3d = "EGL_ANGLE_platform_angle_d3d";
+    assert_eq!(
+        angle_attributes("EGL_ANGLE_platform_angle_d3d_luid", card, LowLatency),
+        None
+    );
+    assert_eq!(
+        angle_attributes(d3d, card, LowLatency).unwrap(),
+        [0x3203, 0x3208, 0x3038]
+    );
+    let all =
+        format!("{d3d} EGL_ANGLE_platform_angle_d3d_luid EGL_ANGLE_experimental_present_path");
+    for (mode, path) in [(LowLatency, 0x33A9), (Compatibility, 0x33AA)] {
+        assert_eq!(
+            angle_attributes(&all, card, mode).unwrap(),
+            [
+                0x3203, 0x3208, 0x34A0, 0x1234, 0x34A1, 0xABCD, 0x33A4, path, 0x3038
+            ]
+        );
+    }
+}
+
+enum Painter {
+    Cpu {
+        canvas: Canvas,
+        pixels: Vec<u32>,
+    },
+    #[cfg(windows)]
+    Angle(Box<angle::Renderer>),
+}
+
+#[cfg(windows)]
+fn angle_error(error: Box<dyn std::error::Error>) -> eframe::Error {
+    eframe::Error::OpenGL(format!("ANGLE: {error}").into())
 }
 
 impl Painter {
+    fn new(method: Method) -> eframe::Result<Self> {
+        Ok(match method {
+            Method::Cpu => Self::Cpu {
+                canvas: Canvas::new([0, 0], egui::Color32::BLACK),
+                pixels: Vec::new(),
+            },
+            #[cfg(windows)]
+            Method::Angle(options) => Self::Angle(Box::new(
+                angle::Renderer::open(options).map_err(angle_error)?,
+            )),
+        })
+    }
+
+    fn start(&mut self, _window: &Window) -> eframe::Result<Driver> {
+        match self {
+            Self::Cpu { .. } => Ok(Driver {
+                renderer: "CPU".into(),
+                vendor: "NDMS".into(),
+                version: "Software rasterizer".into(),
+            }),
+            #[cfg(windows)]
+            Self::Angle(renderer) => renderer.start(_window).map_err(angle_error),
+        }
+    }
+
     fn paint(&mut self, ctx: &Context, window: &Window, frame: FullOutput) -> eframe::Result {
         let size = window.inner_size();
         let scale = frame.pixels_per_point;
         let meshes = ctx.tessellate(frame.shapes, scale);
-        let rgb = self
-            .canvas
+        let (canvas, pixels) = match self {
+            Self::Cpu { canvas, pixels } => (canvas, pixels),
+            #[cfg(windows)]
+            Self::Angle(renderer) => {
+                return renderer
+                    .paint(window, scale, &meshes, &frame.textures_delta)
+                    .map_err(angle_error);
+            }
+        };
+        let rgb = canvas
             .desktop_frame(
                 [size.width as usize, size.height as usize],
                 scale,
@@ -150,16 +267,13 @@ impl Painter {
                 eframe::Error::AppCreation(format!("CPU rendering failed: {err:?}").into())
             })?;
         if !rgb.is_empty() {
-            self.pixels.clear();
-            self.pixels.extend(
+            pixels.clear();
+            pixels.extend(
                 rgb.chunks_exact(3)
                     .map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]])),
             );
-            assert_eq!(
-                self.pixels.len(),
-                size.width as usize * size.height as usize
-            );
-            platform::present(window, &mut self.pixels, size.into())
+            assert_eq!(pixels.len(), size.width as usize * size.height as usize);
+            platform::present(window, pixels, size.into())
                 .map_err(|e| eframe::Error::AppCreation(e.into()))?;
         }
         Ok(())
@@ -174,9 +288,10 @@ struct Runner<'a, A> {
     create: Option<Create<'a, A>>,
     app: Option<A>,
     root: ViewportBuilder,
+    // EGL surfaces must be released before their windows.
+    painter: Painter,
     views: BTreeMap<ViewportId, View>,
     children: Rc<RefCell<Children>>,
-    painter: Painter,
     storage: Option<Preferences>,
     start: Instant,
     saved: Instant,
@@ -186,10 +301,12 @@ struct Runner<'a, A> {
 }
 
 pub(crate) fn run<A: WindowApp>(
+    method: Method,
     root: ViewportBuilder,
     preferences: Option<PathBuf>,
     create: impl FnOnce(&Context, Option<&dyn Storage>, Driver) -> io::Result<A>,
 ) -> eframe::Result {
+    let painter = Painter::new(method)?;
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "linux")]
     {
@@ -237,10 +354,7 @@ pub(crate) fn run<A: WindowApp>(
         root,
         views: BTreeMap::new(),
         children,
-        painter: Painter {
-            canvas: Canvas::new([0, 0], egui::Color32::BLACK),
-            pixels: Vec::new(),
-        },
+        painter,
         storage: preferences.and_then(Preferences::open),
         start: Instant::now(),
         saved: Instant::now(),
@@ -258,11 +372,7 @@ impl<A: WindowApp> Runner<'_, A> {
             return Ok(());
         };
         let view = View::new(events, &self.proxy, &self.ctx, ROOT, self.root.clone())?;
-        let driver = Driver {
-            renderer: "CPU".into(),
-            vendor: "NDMS".into(),
-            version: "Software rasterizer".into(),
-        };
+        let driver = self.painter.start(&view.window)?;
         self.app = Some(
             create(
                 &self.ctx,
@@ -320,8 +430,14 @@ impl<A: WindowApp> Runner<'_, A> {
             return Ok(());
         }
         let mut frames = std::mem::take(&mut self.children.borrow_mut().frames);
-        self.views
-            .retain(|id, _| root.viewport_output.contains_key(id));
+        self.views.retain(|id, _view| {
+            let keep = root.viewport_output.contains_key(id);
+            #[cfg(windows)]
+            if !keep && let Painter::Angle(renderer) = &mut self.painter {
+                renderer.forget(_view.window.id());
+            }
+            keep
+        });
         for (&id, output) in &root.viewport_output {
             if id == ROOT {
                 continue;
