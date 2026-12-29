@@ -73,6 +73,7 @@ fn plugin(id: PluginId, name: &str, instrument: bool, category: Option<&str>) ->
         vendor: Some("Studio Fixture".into()),
         category: category.map(str::to_owned),
         version: 1,
+        sidechain: None,
     }
 }
 
