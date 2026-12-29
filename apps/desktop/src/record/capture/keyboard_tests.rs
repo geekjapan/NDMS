@@ -543,3 +543,45 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
         assert_eq!(notes[0]["start"], 0.);
     }
 }
+
+#[test]
+fn f0120_rolling_record_auto_arms_and_keeps_the_original_press_time() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"instrument":{"kind":0}}]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.seek(1.);
+    app.playback.play_recording_test_clock();
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+            && app.playback.beat > 1.
+    });
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(40));
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(&mut app, &ctx, vec![]);
+    until_audio(&mut app, &ctx, |app| app.recording.accepts_live_input());
+    frame(&mut app, &ctx, vec![]);
+    until_audio(
+        &mut app,
+        &ctx,
+        |app| matches!(&app.recording.phase,Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.02),
+    );
+    let Phase::Capturing(capture) = &app.recording.phase else {
+        panic!("missing take")
+    };
+    let boundary = capture.arrangement_beat().unwrap();
+    assert!(app.playback.playing);
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 60);
+    let start = clip["startBeat"].as_f64().unwrap() + notes[0]["start"].as_f64().unwrap();
+    assert!(
+        start < boundary,
+        "missing pickup {clip} starting at {boundary}"
+    );
+    assert!(start + notes[0]["length"].as_f64().unwrap() > boundary);
+}

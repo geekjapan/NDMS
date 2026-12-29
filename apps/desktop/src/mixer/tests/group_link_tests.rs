@@ -315,8 +315,13 @@ fn f0377_arm_during_a_take_keeps_the_other_tracks_armed() {
         &dock.ctx,
     );
     assert!(dock.app.recording.accepts_live_input());
+    dock.app.settings.current.arm_on_select = true;
     let start = dock.frame(vec![]);
-    dock.frame(vec![click(&start, "Arrangement arm Lead")]);
+    dock.frame(vec![click(&start, "Lead")]);
+    let selected = dock.frame(vec![]);
+    assert!(!checked(&selected, "Arrangement arm Lead"));
+    assert!(checked(&selected, "Arrangement arm Other"));
+    dock.frame(vec![click(&selected, "Arrangement arm Lead")]);
     let armed = dock.frame(vec![]);
     for name in ["Lead", "Double", "Other"] {
         assert!(
