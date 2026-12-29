@@ -573,3 +573,48 @@ fn f2337_denied_master_write_cannot_publish_a_partial_listener_mix() {
         s.session_beat > start.session_beat + 0.1 && audible(s) && s.session_bpm == 120.
     });
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_temporary_and_kept_clock_changes_preserve_a_sounding_session_slot() {
+    use crate::studio::StudioPlayback;
+    let (_root, mut app, ctx) = setup_with(
+        br#"
+        on("midiCc", () => nota.set_tempo({bpm:180}), {cc:1});
+        on("midiCc", () => nota.set_tempo({bpm:160}), {cc:2,onStop:"keep"});
+        "#,
+        1.,
+        |data| {
+            data["sceneCount"] = json!(1);
+            data["session"] = json!({"launchQuant":0});
+            data["tracks"][0]["midiClips"] = json!([]);
+            data["tracks"][0]["sessionSlots"] = json!([{"scene":0,"lengthBeats":128,
+                "notes":[{"pitch":60,"length":127,"velocity":0.8}]}]);
+        },
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    app.playback
+        .studio_action(session, StudioPlayback::LaunchSlot { track, scene: 0 })
+        .unwrap();
+    let slot = |s: Snapshot| audible(s) && s.session_slots_active;
+    wait_for(&mut app, &ctx, "slot launched", slot);
+    for (cc, bpm) in [(1, 180.), (2, 160.)] {
+        app.scripts.midi_event(&ctx, None, false, 0, cc, 1);
+        wait_for(&mut app, &ctx, "slot tempo", |s| {
+            slot(s) && s.session_bpm == bpm
+        });
+    }
+    app.scripts.stop_event_watch();
+    wait_for(&mut app, &ctx, "slot kept", |s| {
+        slot(s) && s.session_bpm == 160.
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo());
+    app.playback
+        .studio_action(session, StudioPlayback::StopAll)
+        .unwrap();
+    wait_for(&mut app, &ctx, "slot stopped", |s| {
+        !s.session_slots_active && s.peak == [0.; 2]
+    });
+}
