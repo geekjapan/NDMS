@@ -143,7 +143,8 @@ pub(super) fn show(
                         } else {
                             ui.label(theme::secondary(tr("Select a track to edit its routing.")));
                         }
-                        super::cv::show(ui, session, selected.map(|strip| strip.id), input);
+                        let ports = &cards.editor.cv_ports;
+                        super::cv::show(ui, session, ports, selected.map(|strip| strip.id), input);
                         cue_routes(ui, session, selected, cue_output, input);
                     });
             }

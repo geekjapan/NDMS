@@ -178,9 +178,13 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     card_learn::header(
                         ui,
+                        session.document(),
                         track,
-                        device,
-                        &document(&session)["tracks"][0]["midiEffects"][0],
+                        (
+                            device,
+                            DeviceKind::Midi,
+                            &document(&session)["tracks"][0]["midiEffects"][0],
+                        ),
                         false,
                     );
                     card_learn::button(ui, "Transport Learn", true);
@@ -437,6 +441,135 @@ fn midi_card_learn_selects_one_device_cancels_and_shows_only_its_own_assignments
 }
 
 #[test]
+fn instrument_cards_learn_their_controls_and_the_small_card_has_no_button() {
+    use egui::accesskit::{Action, ActionRequest};
+    for (kind, title, button) in [
+        (0, "Synth", true),
+        (16, "Keys", true),
+        (17, "Mosaic", true),
+        (6, "Volt", false),
+    ] {
+        let parameters = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .unwrap()
+            .parameters;
+        let view = parameters.iter().position(|p| p.id == "view").unwrap();
+        // A control at its highest value would not move when the controller sends 127.
+        let index = parameters
+            .iter()
+            .position(|p| p.id != "view" && p.default < 1.0)
+            .unwrap();
+        let mut session = ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "tracks": [{"type": 1, "name": "Lead", "instrument": {"kind": kind}}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let size = |session: &mut ProjectSession, value| {
+            let edit = Command::SetDeviceParameter {
+                device,
+                index: view,
+                value,
+            };
+            session.apply(session.stamp(), &[edit]).unwrap();
+        };
+        // Synth opens as the small card.
+        size(&mut session, 0.0);
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut editor = crate::devices_editor::DeviceEditor::default();
+        let mut monitor = crate::midi_monitor::Monitor::default();
+        monitor.controller.test = Some(TestPort::default());
+        monitor.controller.preferences.source = Some(source());
+        let mut frame = |monitor: &mut crate::midi_monitor::Monitor,
+                         session: &ProjectSession,
+                         events| {
+            monitor.prepare_hosted_card(&ctx, Some(session));
+            editor.refresh(session, Some(track));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720., 1800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.show(ui, session, Some(track), &mut Vec::new());
+                    });
+                },
+            );
+            monitor
+                .controller
+                .poll(&ctx, Some(session), Some(track), true, &mut |_, _, _, _| {});
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let mut click = |monitor: &mut crate::midi_monitor::Monitor, session: &_, label: &str| {
+            let tree = frame(monitor, session, vec![]);
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(Action::Click)
+                })
+                .map(|(id, _)| *id);
+            if let Some(target) = target {
+                frame(
+                    monitor,
+                    session,
+                    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target,
+                        data: None,
+                    })],
+                );
+            }
+            target.is_some()
+        };
+        assert!(click(&mut monitor, &session, title), "{title}");
+        assert_eq!(
+            click(&mut monitor, &session, "MIDI Learn"),
+            button,
+            "{kind}"
+        );
+        if !button {
+            continue;
+        }
+        assert!(
+            click(&mut monitor, &session, parameters[index].id),
+            "{kind}"
+        );
+        for value in [0, 127] {
+            let edits = poll(
+                &mut monitor.controller,
+                &session,
+                Some(track),
+                &[[0xb0, 31, value]],
+                true,
+            );
+            if value == 127 {
+                assert!(
+                    matches!(edits[..], [Command::SetDeviceParameter { device: id, index: at, value: 1.0 }]
+                        if id == device && at == index),
+                    "{kind}: {edits:?}"
+                );
+            }
+        }
+        assert!(click(&mut monitor, &session, "MIDI Learn"));
+        size(&mut session, 1.0);
+        assert!(!click(&mut monitor, &session, "MIDI Learn"), "small {kind}");
+    }
+}
+
+#[test]
 fn midi_card_learn_keeps_a_saved_assignment_when_replacement_needs_a_save() {
     let temp = tempfile::tempdir().unwrap();
     let mut session = project(&temp.path().join("conflict.nota"), &[], UID);
@@ -460,7 +593,7 @@ fn midi_card_learn_keeps_a_saved_assignment_when_replacement_needs_a_save() {
         .unwrap();
     controller.sync_project(Some(&session));
     controller.arm(Some(LearnOrigin::Local));
-    let target = device::Target::for_midi(&session, track, device, 2).unwrap();
+    let target = device::Target::for_card(&session, track, device, 2).unwrap();
     controller.learn_target(LearnTarget::Device(target));
     assert!(
         poll(

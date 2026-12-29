@@ -108,12 +108,14 @@ impl PluginInspector {
                     | Phase::Saving
                     | Phase::CaptureFailed,
                     _,
-                )
-                | (Phase::ParametersOpen | Phase::ParametersClosed, true) => {
+                ) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
                 }
-                (Phase::EditorOpen, true) => {
+                (Phase::EditorOpen | Phase::ParametersOpen | Phase::ParametersClosed, true) => {
+                    if editor.phase == Phase::ParametersClosed {
+                        editor.phase = Phase::ParametersOpen;
+                    }
                     request.finish(Ok(HostOutcome::PluginEditorDone), stamp);
                     return;
                 }
@@ -169,15 +171,13 @@ impl ActiveEditor {
     }
 }
 
+/// A plug-in without its own window opens on its parameters (PluginEditorWindow.cpp:398-406).
 fn editor_receipt(event: &HostEvent, open: bool) -> Option<Result<HostOutcome, HostRequestError>> {
     match (event, open) {
-        (HostEvent::Window { open: true }, true) | (HostEvent::Closed, false) => {
-            Some(Ok(HostOutcome::PluginEditorDone))
-        }
+        (HostEvent::Window { open: true } | HostEvent::EditorUnavailable, true)
+        | (HostEvent::Closed, false) => Some(Ok(HostOutcome::PluginEditorDone)),
         (HostEvent::Failed(_), _) => Some(Err(HostRequestError::Failed)),
-        (HostEvent::EditorUnavailable(_) | HostEvent::Closed, true) => {
-            Some(Err(HostRequestError::Unavailable))
-        }
+        (HostEvent::Closed, true) => Some(Err(HostRequestError::Unavailable)),
         _ => None,
     }
 }
@@ -187,7 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_plugin_editor_receipts_require_native_worker_acknowledgement() {
+    fn mcp_plugin_editor_receipts_require_worker_acknowledgement() {
         let parameters = HostEvent::Parameters(Vec::new());
         assert_eq!(editor_receipt(&parameters, true), None);
         assert_eq!(
@@ -202,8 +202,13 @@ mod tests {
             editor_receipt(&HostEvent::Window { open: true }, true),
             Some(Ok(HostOutcome::PluginEditorDone))
         );
+        // PluginEditorWindow.cpp:398-406 opens the generic parameter window instead.
         assert_eq!(
-            editor_receipt(&HostEvent::EditorUnavailable("fixture".into()), true),
+            editor_receipt(&HostEvent::EditorUnavailable, true),
+            Some(Ok(HostOutcome::PluginEditorDone))
+        );
+        assert_eq!(
+            editor_receipt(&HostEvent::Closed, true),
             Some(Err(HostRequestError::Unavailable))
         );
     }
