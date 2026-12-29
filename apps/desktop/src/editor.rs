@@ -465,6 +465,7 @@ impl Editor {
         song: &Song,
         assets: &Assets,
         (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+        pattern_position: Option<f64>,
     ) -> Vec<Command> {
         let Some(id) = session.session_clip_id(track, scene) else {
             return Vec::new();
@@ -486,13 +487,18 @@ impl Editor {
             song,
             session,
         };
+        let beat = if self.page == Page::Pattern {
+            pattern_position.unwrap_or(-1.)
+        } else {
+            -1.
+        };
         let (commands, _) = self.content(
             ui,
             session,
             song,
             assets,
             DetailSelection::Session(target),
-            &mut (-1.0).into(),
+            &mut beat.into(),
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
@@ -984,7 +990,7 @@ impl Editor {
                     self.pattern.show(
                         ui,
                         target,
-                        (self.pattern_playing && !session_slot).then_some(position),
+                        self.pattern_playing.then_some(position),
                         self.anchor,
                         pads.as_deref().map(Vec::as_slice),
                         &mut commands,

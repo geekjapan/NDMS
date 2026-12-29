@@ -3668,6 +3668,19 @@ impl Playback {
             })
     }
 
+    pub(crate) fn pattern_slot_position(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<f64> {
+        if !self.playing || !self.snapshot?.playing || !self.studio_ready(session) {
+            return None;
+        }
+        let slot = self.slots.get(&session.track_index(track)?)?;
+        (slot.active == Some(scene)).then_some(slot.position_millibeats? as f64 / 1000.)
+    }
+
     pub fn studio_action(
         &mut self,
         session: &ProjectSession,
