@@ -366,9 +366,25 @@ pub fn builtin_id(kind: u32) -> Option<&'static str> {
     DEVICE_IDS.get(kind as usize).copied()
 }
 
-/// An output is a CV source only, even when its processor is bypassed.
-pub fn builtin_cv_output(kind: u32, parameter: usize) -> bool {
-    builtin_id(kind) == Some("shutter") && parameter == rhythmic::PATTERN_OUT
+/// A read-only parameter produced by the DSP, identified even on a bypassed insert.
+#[derive(Clone, Copy)]
+pub enum CvOutput {
+    ShutterPattern,
+}
+
+impl CvOutput {
+    pub fn from_parameter(kind: u32, parameter: usize) -> Option<Self> {
+        match (builtin_id(kind)?, parameter) {
+            ("shutter", rhythmic::PATTERN_OUT) => Some(Self::ShutterPattern),
+            _ => None,
+        }
+    }
+
+    pub fn depends_on(self, parameter: usize) -> bool {
+        match self {
+            Self::ShutterPattern => matches!(parameter, 6 | 16..=24 | 28..=59),
+        }
+    }
 }
 
 pub fn builtin_is_supported(kind: u32) -> bool {

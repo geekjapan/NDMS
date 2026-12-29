@@ -1109,3 +1109,37 @@ fn shutter_output_reads_audio_and_instrument_rack_children() {
         assert!((value - 0.44769758).abs() < 1e-6, "{kind:?}: {value}");
     }
 }
+
+#[test]
+fn shutter_output_rejects_invalid_targets_and_feedback_during_prepare() {
+    let link = |src, from, dst, to| {
+        json!({
+            "sourceKind":1,"sourceDevice":src,"sourceParam":from,"device":dst,"param":to
+        })
+    };
+    let doc = ProjectDocument::new();
+    let prepare = |links: Vec<Value>| {
+        let input = doc
+            .with_manifest(json!({"formatVersion":39,"tracks":[{
+                "devices":[shutter_map(),{"builtinKind":4},shutter_map()],"cvLinks":links
+            }]}))
+            .unwrap();
+        Renderer::prepare(&input, RATE)
+    };
+    for links in [
+        vec![link(0, 27, 0, 18)],
+        vec![link(0, 27, 1, 0), link(1, 0, 2, 59), link(2, 27, 0, 17)],
+        vec![link(0, 27, 1, 0), link(1, 0, 0, 27)],
+        vec![link(1, 0, 0, 27)],
+        vec![link(0, 61, 1, 0)],
+        vec![link(3, 27, 1, 0)],
+    ] {
+        assert!(prepare(links).is_err());
+    }
+    prepare(vec![
+        link(0, 27, 0, 0),
+        link(0, 27, 2, 18),
+        link(2, 27, 0, 25),
+    ])
+    .unwrap();
+}
