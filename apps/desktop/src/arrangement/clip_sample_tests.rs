@@ -139,6 +139,71 @@ fn finish_sample(app: &mut Desktop, ctx: &Context) {
 }
 
 #[test]
+fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project_with(&ctx, |data| {
+        data["tracks"] = json!([
+            {"type":3, "editLink":true},
+            {"type":1,"groupId":0,"midiClips":[{"startBeat":1,"lengthBeats":2,"name":"A"}]},
+            {"type":1,"groupId":0,"midiClips":[{"startBeat":1,"lengthBeats":2,"name":"B"}]},
+            {"type":0},{"type":0},{"type":0},{"type":0},{"type":0},
+            {"type":2,"returnIndex":0}
+        ]);
+    });
+    let start = pos2(8. + HEADER + 2. * 28., 8. + OVERVIEW + RULER + ROW + 20.);
+    let end = pos2(start.x, 500. - 8. - ROW - 6.);
+    press(&mut app, &ctx, 0., start);
+    for i in 1..=90 {
+        frame(
+            &mut app,
+            &ctx,
+            0.02 * f64::from(i),
+            vec![Event::PointerMoved(end)],
+        );
+    }
+    assert_eq!(
+        session(&app).document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        9
+    );
+    frame(&mut app, &ctx, 2., vec![pointer(end, false)]);
+    let rows = &session(&app).document().manifest()["tracks"];
+    assert_eq!(rows.as_array().unwrap().len(), 10);
+    assert_eq!(rows[1]["midiClips"], json!([]));
+    assert_eq!(rows[2]["midiClips"][0]["name"], "B");
+    assert_eq!(rows[8]["midiClips"][0]["name"], "A");
+    assert_eq!(rows[9]["type"], 2);
+}
+
+#[test]
+fn audio_drop_below_tracks_keeps_the_trim_and_does_not_load_the_sampler() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project(&ctx);
+    let before = session(&app).document().manifest().clone();
+    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let end = clip + vec2(56., 4. * ROW);
+    press(&mut app, &ctx, 0., clip);
+    frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(end)]);
+    assert_eq!(session(&app).document().manifest(), &before);
+    frame(&mut app, &ctx, 0.1, vec![pointer(end, false)]);
+    let after = session(&app).document().manifest().clone();
+    let rows = &after["tracks"];
+    assert_eq!(rows.as_array().unwrap().len(), 5);
+    assert_eq!(rows[0]["audioClips"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[1], before["tracks"][1]);
+    assert_eq!(rows[4]["audioClips"][0]["startBeat"], 3.);
+    assert_eq!(rows[4]["audioClips"][0]["sourceOffsetFrames"], 6000);
+    assert_eq!(rows[4]["audioClips"][0]["reversed"], true);
+    assert!(app.card_job.is_none());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
 fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     let ctx = Context::default();
     let (temp, mut app) = project(&ctx);

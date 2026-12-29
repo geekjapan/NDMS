@@ -598,6 +598,82 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
 }
 
 #[test]
+fn dragging_below_the_last_row_previews_then_moves_in_source_order() {
+    let mut ui = Harness::new(48.);
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Phrase").1);
+    let b = bounds(control(&initial, "Alternate").1);
+    let before = ui.workspace().session.document().manifest().clone();
+    clip_press(&mut ui, a.center(), Modifiers::NONE);
+    ui.frame(vec![pointer(a.center(), false)]);
+    clip_press(&mut ui, b.center(), Modifiers::COMMAND);
+    ui.frame_with_modifiers(vec![pointer(b.center(), false)], Modifiers::COMMAND);
+    let end = b.center() + vec2(3.125 * 48., ROW);
+    clip_press(&mut ui, b.center(), Modifiers::NONE);
+    let preview = ui.frame_with_modifiers(vec![Event::PointerMoved(end)], Modifiers::ALT);
+    let landing = a.translate(vec2(3.125 * 48., end.y - a.center().y));
+    assert!(paints_text(&preview, "Phrase", landing));
+    assert!(paints_text(
+        &preview,
+        "Alternate",
+        landing.translate(vec2(0., ROW))
+    ));
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.frame_with_modifiers(vec![pointer(end, false)], Modifiers::ALT);
+    ui.frame(vec![]);
+    let workspace = ui.workspace();
+    assert_eq!(workspace.song.tracks.len(), 5);
+    assert_eq!(workspace.song.tracks[3].clips[0].title, "Phrase");
+    assert_eq!(workspace.song.tracks[4].clips[0].title, "Alternate");
+    let selected = workspace
+        .arrangement
+        .selected_scope(&workspace.session, &workspace.song);
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|s| s.clip.start == 4.125));
+    let after = workspace.session.document().manifest().clone();
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &after);
+}
+
+#[test]
+fn leaving_or_cancelling_a_new_track_preview_never_creates_rows() {
+    let mut ui = Harness::new(48.);
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Phrase").1).center();
+    let b = bounds(control(&initial, "Alternate").1).center();
+    let end = b + vec2(96., ROW);
+    let stamp = ui.workspace().session.stamp();
+    for cancel in [
+        Event::PointerGone,
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+        Event::PointerMoved(a),
+    ] {
+        clip_press(&mut ui, a, Modifiers::NONE);
+        ui.frame(vec![Event::PointerMoved(end)]);
+        let release = if matches!(cancel, Event::PointerMoved(_)) {
+            a
+        } else {
+            end
+        };
+        ui.frame(vec![cancel]);
+        ui.frame(vec![pointer(release, false)]);
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+    }
+    clip_press(&mut ui, a, Modifiers::COMMAND);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![pointer(end, false)]);
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+}
+
+#[test]
 fn copy_drag_uses_press_modifiers_and_live_snap_then_selects_only_the_new_clip() {
     for linked in [false, true] {
         let mut ui = Harness::new(48.);

@@ -31,6 +31,7 @@ pub(crate) mod add_track;
 mod automation;
 mod clip_fades;
 mod copy_drag;
+mod move_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod meter_track;
@@ -89,6 +90,23 @@ struct ClipTarget<'a> {
     partner: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ClipScene<'a> {
+    session: &'a ProjectSession,
+    song: &'a Song,
+    assets: &'a Assets,
+    scale: Scale<'a>,
+}
+
+struct ClipBody<'a> {
+    item: ClipTarget<'a>,
+    rect: Rect,
+    start_beat: f64,
+    selected: bool,
+    response: Option<&'a egui::Response>,
+    adsr_edit: Option<audio_view::AdsrInteraction>,
+}
+
 pub struct Arrangement {
     pub first_beat: f64,
     pub pixels_per_beat: f64,
@@ -112,6 +130,7 @@ pub struct Arrangement {
     selected_clip: Option<ClipId>,
     clip_press: Option<ClipPress>,
     pending_copy: Option<PendingCopy>,
+    reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
@@ -166,6 +185,7 @@ impl Default for Arrangement {
             selected_clip: None,
             clip_press: None,
             pending_copy: None,
+            reveal_moved_clip: None,
             drag: None,
             sample_hover: None,
             adsr_drag: None,
@@ -812,6 +832,15 @@ impl Arrangement {
             self.range_drag = None;
         }
 
+        if let Some((previous, id)) = self.reveal_moved_clip.take()
+            && previous.generation == session.stamp().generation
+            && previous.revision + 1 == session.stamp().revision
+            && let Some(track) = song.tracks.iter().find(|track| {
+                (0..track.clips.len()).any(|index| clip_id(session, track, index) == Some(id))
+            })
+        {
+            self.reveal_track(track.id);
+        }
         if let Some(copy) = self.pending_copy.take() {
             copy.reselect(self, session, song);
         }
@@ -1265,9 +1294,9 @@ impl Arrangement {
         );
         ui.painter().rect_filled(body_header, 0.0, themed(PANEL));
         let mut drag_preview = Vec::new();
-        let selected_partners: Vec<_> = self
-            .selected_scope(session, song)
-            .into_iter()
+        let selection = self.selected_scope(session, song);
+        let selected_partners: Vec<_> = selection
+            .iter()
             .skip(1)
             .map(|candidate| candidate.id)
             .collect();
@@ -1284,14 +1313,30 @@ impl Arrangement {
         let pending_height = pending_audio_track.as_ref().map_or(0.0, |_| ROW);
         let reveal_pending = pending_audio_track.is_some() && !self.revealing_pending_audio;
         self.revealing_pending_audio = pending_audio_track.is_some();
+        let ghost_height = if self.drag.is_some_and(ClipDrag::moving) {
+            let sources = selection
+                .iter()
+                .filter(|target| !target.partner)
+                .map(|target| target.track.id)
+                .collect::<std::collections::HashSet<_>>();
+            ROW * sources.len() as f32
+        } else {
+            0.
+        };
         let scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
                 .max_height((body.height() - master_height).max(0.0))
                 .auto_shrink([false, false]),
             ui,
-            pending_height,
+            pending_height + ghost_height,
             |ui, range, top| {
+                let mut canvas = body_canvas.intersect(ui.clip_rect());
+                canvas.max.y = canvas.bottom().min(footer.top());
+                let last = top + rows.bottom() + pending_height;
+                let over_new_rows = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|p| canvas.contains(p) && p.y >= last);
                 self.sizing.scroll_resize(ui);
                 if let Some(track) = self.reveal_track.take().and_then(|id| song.track(id)) {
                     let index = outline.position(track);
@@ -1555,6 +1600,7 @@ impl Arrangement {
                             &mut result,
                             &mut drag_preview,
                             &selected_partners,
+                            over_new_rows,
                         );
                     }
                     if let Some(take) = recording
@@ -1612,6 +1658,27 @@ impl Arrangement {
                             }
                         }
                     }
+                }
+                if let Some(drag) = self.drag.filter(|drag| drag.moving()) {
+                    self.move_drag(
+                        ui,
+                        ClipScene {
+                            session,
+                            song,
+                            assets,
+                            scale,
+                        },
+                        move_drag::Lanes {
+                            outline: &outline,
+                            rows: &rows,
+                            top,
+                            canvas,
+                            last,
+                        },
+                        drag,
+                        &mut drag_preview,
+                        &mut result.commands,
+                    );
                 }
                 if let Some(pending) = &pending_audio_track {
                     let top = top + rows.bottom();
@@ -2605,6 +2672,7 @@ impl Arrangement {
         input: &mut ArrangementInput,
         drag_preview: &mut Vec<DragPreview<'a>>,
         selected_partners: &[ClipId],
+        over_new_rows: bool,
     ) {
         let commands = &mut input.commands;
         let Some(id) = clip_id(session, track, index) else {
@@ -2629,21 +2697,7 @@ impl Arrangement {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
         let authored = clip_document(session, track, index);
-        let waveform_area = waveform_rect(rect);
-        let adsr_inset = ((rect.width() - audio_view::AdsrFrame::MIN_WIDTH) / 2.0).clamp(0.0, 6.0);
-        // Keep the fade handles away from the middle trim grip even on short rows.
-        let adsr_top = if waveform_area.height() > 8.0 {
-            (waveform_area.top() + 4.0).min(rect.center().y - 8.0)
-        } else {
-            waveform_area.top() + 4.0
-        };
-        let adsr_frame = audio_view::AdsrFrame {
-            rect: Rect::from_min_max(
-                pos2(rect.left() + adsr_inset, adsr_top),
-                pos2(rect.right() - adsr_inset, waveform_area.bottom() - 4.0),
-            ),
-            length: clip.end - clip.start,
-        };
+        let adsr_frame = clip_adsr_frame(rect, clip.end - clip.start);
         let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
             audio_view::adsr_interaction(
                 &response,
@@ -3013,8 +3067,10 @@ impl Arrangement {
                 egui::DragAndDrop::set_payload(ui.ctx(), ClipSample { stamp, clip: id });
             }
         }
-        if let Some(drag) = self.drag.filter(|drag| drag.id == id)
-            && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+        if let Some(drag) = self.drag.filter(|drag| {
+            drag.id == id
+                && (drag.edge.is_some() || matches!(drag.placement, Placement::Copy { .. }))
+        }) && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
         {
             let delta = scale.beat(pointer.x) - drag.anchor_beat;
             let original_beat = if drag.edge == Some(TrimEdge::End) {
@@ -3031,21 +3087,6 @@ impl Arrangement {
             let rows_top = lane.top() - rows.top(source_row);
             let target_row = rows.index_at(pointer.y - rows_top);
             let row_offset = target_row as isize - source_row as isize;
-            let mut sample_handoff = false;
-            if matches!(drag.placement, Placement::Move)
-                && drag.edge.is_none()
-                && matches!(clip.content, ClipContent::Audio { .. })
-            {
-                let outside = !ui.rect_contains_pointer(ui.clip_rect());
-                if outside && let Some(drag) = &mut self.drag {
-                    drag.sample_only = true;
-                }
-                sample_handoff = outside
-                    || drag.sample_only
-                    || outline.rows.get(target_row).is_some_and(|&index| {
-                        clip_sample_target(session, song.tracks[index].id).is_some()
-                    });
-            }
             let preview = |row: usize, start: f64, end: f64| {
                 let left = scale.x(start);
                 let right = scale.x(end).max(left + 1.0);
@@ -3133,31 +3174,13 @@ impl Arrangement {
                 } else {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 }
-            } else if !sample_handoff
-                && lane.x_range().contains(pointer.x)
-                && ui.clip_rect().contains(pointer)
-                && (row_offset != 0 || (target - clip.start).abs() > 1e-9)
-            {
-                edits = move_targets(
-                    song,
-                    outline,
-                    &scope,
-                    target - clip.start,
-                    row_offset,
-                    |row, start, end| {
-                        previews.push(DragPreview {
-                            rect: preview(row, start, end),
-                            audio: None,
-                        })
-                    },
-                );
             }
             if response.dragged() {
                 drag_preview.extend(previews);
             }
             if response.drag_stopped() {
                 self.drag = None;
-                if linked && !sample_handoff {
+                if linked {
                     self.clipboard_error = (edits.is_empty()
                         && (row_offset != 0 || (target - original_beat).abs() > 1e-9))
                         .then_some("The linked clips cannot all be edited at this position.");
@@ -3165,13 +3188,84 @@ impl Arrangement {
                 commands.extend(edits);
             }
         }
+        if over_new_rows
+            && self.drag.is_some_and(ClipDrag::moving)
+            && (self.selected_clip == Some(id)
+                || self.additional.iter().any(|&(selected, _)| selected == id))
+        {
+            return;
+        }
+        self.paint_clip(
+            ui,
+            painter,
+            lane,
+            ClipScene {
+                session,
+                song,
+                assets,
+                scale,
+            },
+            ClipBody {
+                item: ClipTarget {
+                    id,
+                    index,
+                    track,
+                    clip,
+                    partner,
+                },
+                rect,
+                start_beat: clip.start,
+                selected,
+                response: Some(&response),
+                adsr_edit,
+            },
+        );
+    }
+
+    fn paint_clip(
+        &self,
+        ui: &Ui,
+        painter: &Painter,
+        lane: Rect,
+        scene: ClipScene<'_>,
+        body: ClipBody<'_>,
+    ) {
+        let ClipScene {
+            session,
+            song,
+            assets,
+            scale,
+        } = scene;
+        let ClipBody {
+            item,
+            rect,
+            start_beat,
+            selected,
+            response,
+            adsr_edit,
+        } = body;
+        let ClipTarget {
+            id,
+            index,
+            track,
+            clip,
+            partner,
+        } = item;
+        let length = clip.end - clip.start;
+        let shown = rect.intersect(lane);
+        if !shown.is_positive() {
+            return;
+        }
+        let authored = clip_document(session, track, index);
+        let waveform_area = waveform_rect(rect);
+        let adsr_frame = clip_adsr_frame(rect, length);
         let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
             tone = mix(tone, canvas, 0.55);
         }
         let painter = painter.with_clip_rect(shown);
-        let outline = if response.has_focus() {
+        let outline = if response.is_some_and(egui::Response::has_focus) {
             themed(AMBER)
         } else if selected {
             themed(INK)
@@ -3185,7 +3279,15 @@ impl Arrangement {
             (tone, mix(tone, Color32::BLACK, 0.32), contrast_ink(tone))
         } else {
             (
-                mix(canvas, tone, if response.hovered() { 0.30 } else { 0.18 }),
+                mix(
+                    canvas,
+                    tone,
+                    if response.is_some_and(egui::Response::hovered) {
+                        0.30
+                    } else {
+                        0.18
+                    },
+                ),
                 tone,
                 tone,
             )
@@ -3238,13 +3340,13 @@ impl Arrangement {
                 let loop_region = midi_loop(authored);
                 for part in occurrences(
                     loop_region,
-                    clip.end - clip.start,
-                    scale.beat(inner.left()) - clip.start,
-                    scale.beat(inner.right()) - clip.start,
+                    length,
+                    scale.beat(inner.left()) - start_beat,
+                    scale.beat(inner.right()) - start_beat,
                 ) {
                     if part.offset > 0.0 {
                         painter.vline(
-                            scale.x(clip.start + part.offset),
+                            scale.x(start_beat + part.offset),
                             inner.y_range(),
                             Stroke::new(1.0, tone.gamma_multiply(0.55)),
                         );
@@ -3255,7 +3357,7 @@ impl Arrangement {
                         if end <= start {
                             continue;
                         }
-                        let origin = clip.start + part.offset - part.begin;
+                        let origin = start_beat + part.offset - part.begin;
                         let left = scale.x(origin + start).max(waveform_area.left());
                         let right = scale.x(origin + end).min(waveform_area.right());
                         if left < right {
@@ -3276,7 +3378,7 @@ impl Arrangement {
                 reverse,
             } => {
                 let Some(waveform) = assets.waveforms.get(reference) else {
-                    if clip.end <= clip.start {
+                    if length <= 0. {
                         painter.text(
                             inner.center(),
                             Align2::CENTER_CENTER,
@@ -3297,11 +3399,11 @@ impl Arrangement {
                     );
                     return;
                 };
-                if clip.end <= clip.start {
+                if length <= 0. {
                     return;
                 }
-                let begin = song.tempo.seconds_at(clip.start);
-                let duration = song.tempo.seconds_at(clip.end) - begin;
+                let begin = song.tempo.seconds_at(start_beat);
+                let duration = song.tempo.seconds_at(start_beat + length) - begin;
                 let frames_per_second = f64::from(waveform.sample_rate)
                     * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
                 let offset = authored["sourceOffsetFrames"]
@@ -3320,7 +3422,9 @@ impl Arrangement {
                 let trim = warp
                     .as_ref()
                     .map(|mapping| warp::play_window(authored, mapping.beats));
-                let mut edit = adsr_edit.expect("audio clips have an ADSR view");
+                let mut edit = adsr_edit.unwrap_or_else(|| {
+                    audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
+                });
                 if selected
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
@@ -3338,7 +3442,7 @@ impl Arrangement {
                     |x| {
                         let beat = scale.beat(x);
                         if let (Some(mapping), Some([low, high])) = (&warp, trim) {
-                            let elapsed = (beat - clip.start).clamp(0.0, high - low);
+                            let elapsed = (beat - start_beat).clamp(0.0, high - low);
                             let content = if *reverse {
                                 high - elapsed
                             } else {
@@ -3357,7 +3461,7 @@ impl Arrangement {
                         }
                     },
                     |x| {
-                        let beat = scale.beat(x) - clip.start;
+                        let beat = scale.beat(x) - start_beat;
                         *gain as f32
                             * audio_view::gain_at(edit.preview, beat, adsr_frame.length)
                             * audio_tools::volume_at(&volume, beat)
@@ -3366,7 +3470,7 @@ impl Arrangement {
                 adsr_frame.paint(
                     &painter,
                     &edit,
-                    selected || response.hovered(),
+                    selected || response.is_some_and(egui::Response::hovered),
                     detail,
                     song.tempo.bpm_at(self.playhead),
                 );
@@ -3728,6 +3832,24 @@ fn paint_pending_audio_track(
 
 fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {
     Rect::from_min_max(pos2(left, top + 8.0), pos2(right, top + height - 8.0))
+}
+
+fn clip_adsr_frame(rect: Rect, length: f64) -> audio_view::AdsrFrame {
+    let waveform_area = waveform_rect(rect);
+    let adsr_inset = ((rect.width() - audio_view::AdsrFrame::MIN_WIDTH) / 2.0).clamp(0.0, 6.0);
+    // Keep the fade handles away from the middle trim grip even on short rows.
+    let adsr_top = if waveform_area.height() > 8.0 {
+        (waveform_area.top() + 4.0).min(rect.center().y - 8.0)
+    } else {
+        waveform_area.top() + 4.0
+    };
+    audio_view::AdsrFrame {
+        rect: Rect::from_min_max(
+            pos2(rect.left() + adsr_inset, adsr_top),
+            pos2(rect.right() - adsr_inset, waveform_area.bottom() - 4.0),
+        ),
+        length,
+    }
 }
 
 fn waveform_rect(clip: Rect) -> Rect {
