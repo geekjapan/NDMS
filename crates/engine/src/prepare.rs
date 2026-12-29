@@ -221,7 +221,6 @@ pub(super) fn renderer(
                 Some(_) => SourceLatency::Frozen(latency).into(),
                 None => legacy_print_timing(track, sample_rate),
             };
-            duration = duration.max(audio.frames().len().saturating_sub(latency.frames()) as u64);
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -599,6 +598,27 @@ pub(super) fn renderer(
         },
         |id| effects.latency(id),
     )?;
+    // A legacy capture can be shorter than its retained chain delay. Subtract
+    // the baked delay from the route, never from the available PCM.
+    let timeline_overflow =
+        || RenderError::InvalidSetting("insert tail exceeds the timeline".into());
+    let output_latency = mixer.output_latency();
+    if duration > 0 {
+        duration = duration
+            .checked_add(output_latency as u64)
+            .ok_or_else(timeline_overflow)?;
+    }
+    for source in &prepared {
+        if let TrackSource::Frozen { audio, latency } = source
+            && !audio.frames().is_empty()
+        {
+            let remaining = output_latency.saturating_sub(latency.frames());
+            let end = (audio.frames().len() as u64)
+                .checked_add(remaining as u64)
+                .ok_or_else(timeline_overflow)?;
+            duration = duration.max(end);
+        }
+    }
     if duration > 0 {
         let tail = effects.tail_frames();
         duration = if tail == u64::MAX {
@@ -606,12 +626,7 @@ pub(super) fn renderer(
             // still rejects an unbounded timeline.
             u64::MAX
         } else {
-            duration
-                .checked_add(mixer.output_latency() as u64)
-                .and_then(|frames| frames.checked_add(tail))
-                .ok_or_else(|| {
-                    RenderError::InvalidSetting("insert tail exceeds the timeline".into())
-                })?
+            duration.checked_add(tail).ok_or_else(timeline_overflow)?
         };
     }
     let (streams, streaming_observer) = audio_by_path.start()?;

@@ -238,6 +238,26 @@ fn reads_staged_frozen_audio_before_bundle_save() {
 }
 
 #[test]
+fn a_short_legacy_print_keeps_its_last_sample_and_delayed_return() {
+    let doc = ProjectDocument::new();
+    let bytes = legacy(&[[0.0; 2], [0.25, 0.0]]);
+    let (doc, reference) = doc.with_plugin_state(&bytes).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"frozenState":reference, "pan":-1, "sends":[0.5],
+         "devices":[{"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]}]},
+        {"type":2, "returnIndex":0, "pan":-1}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.duration_frames(), 18);
+    let mut expected = [[0.0; 2]; 18];
+    expected[1] = [0.25, 0.0];
+    expected[17] = [0.125, 0.0];
+    assert_eq!(renderer.render(18, 7).unwrap().frames, expected);
+}
+
+#[test]
 fn refuses_missing_unrecognized_and_unsafe_frozen_state() {
     let root = tempfile::tempdir().unwrap();
     let bundle = root.path().join("project.nota");
