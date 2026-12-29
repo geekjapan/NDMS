@@ -523,3 +523,30 @@ fn hosted_chain_edit_rejects_effect_racks_non_instruments_and_serialized_command
         .is_err()
     );
 }
+
+#[test]
+fn confirmation_survives_ime_input_and_escape_returns_to_the_search() {
+    let ctx = Context::default();
+    let mut app = project(
+        &ctx,
+        json!({"type":1,"name":"Keys","instrument":{"kind":6}}),
+    );
+    let before = session(&app).stamp();
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("+synthetic prism".into())],
+    );
+    review(&mut app, &ctx, Modifiers::NONE);
+    app.ime_active = true;
+    click(&mut app, &ctx, "Replace");
+    app.ime_active = false;
+    let (nodes, actions) = frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    node(&nodes, "Replace");
+    assert!(actions.is_empty());
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "→ Keys · replace Volt");
+    assert_eq!(session(&app).stamp(), before);
+    assert!(!session(&app).can_undo());
+}

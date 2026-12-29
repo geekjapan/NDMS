@@ -1276,10 +1276,13 @@ impl Contents<'_> {
             if let Some((question, _)) = &palette.replacement {
                 ui.label(question);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    let enabled = !ime && ctx.input(input_focused);
+                    let cancel = ui.add_enabled(enabled, egui::Button::new("Cancel"));
+                    let replace = ui.add_enabled(enabled, egui::Button::new("Replace"));
+                    if cancel.clicked() {
                         palette.replacement = None;
                         palette.focus_search = true;
-                    } else if ui.button("Replace").clicked() {
+                    } else if replace.clicked() {
                         let (_, insert) = palette.replacement.take()?;
                         palette.focus_search = true;
                         return Some(Action::InsertPaletteItem(insert));
