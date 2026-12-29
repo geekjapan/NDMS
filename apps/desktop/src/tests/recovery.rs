@@ -155,7 +155,7 @@ fn f0089_an_opened_project_saves_in_its_place_and_keeps_owner_files() -> std::io
     set_volume(&mut app, &ctx, 0.75);
     app.dispatch(Action::Save, &ctx);
     assert_eq!(volume(&source), 0.75);
-    assert_eq!(copies(root.path()), [first.clone()]);
+    assert_eq!(copies(root.path()), std::slice::from_ref(&first));
     let notice = &app.notice.as_ref().unwrap().message;
     assert!(!notice.contains("Previous copy"), "{notice}");
 
@@ -267,7 +267,7 @@ fn f0089_save_as_replaces_another_project_only_after_the_answer() -> std::io::Re
     set_volume(&mut app, &ctx, 0.75);
     app.dispatch(Action::Save, &ctx);
     assert_eq!(volume(&other), 0.75);
-    assert_eq!(copies(root.path()), [replaced.clone()]);
+    assert_eq!(copies(root.path()), std::slice::from_ref(&replaced));
     let listed = ndms_history::retained_copies(&other).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, replaced);
