@@ -58,7 +58,16 @@ fn frame(
     let output = ctx.run(input, |ctx| {
         commands.clear();
         CentralPanel::default().show(ctx, |ui| {
-            show(ui, card, session.stamp(), &params, &mut commands, scope)
+            let tracks = super::super::array(&session.document().manifest()["tracks"]);
+            let chain = Chain {
+                session,
+                track,
+                tracks,
+                node: &tracks[0],
+                len: 1,
+                language: crate::settings::Language::English,
+            };
+            show(ui, card, chain, &params, &mut commands, scope)
         });
     });
     (output, commands)
@@ -532,4 +541,107 @@ fn f2014_envelope_resets_a_whole_decay_segment_in_one_edit() {
     assert_eq!(*song.document().manifest(), modified);
     song.redo(song.stamp()).unwrap();
     assert_eq!(*song.document().manifest(), reset);
+}
+
+#[test]
+fn f1121_curve_chips_edit_only_the_matching_envelope_and_survive_reload() {
+    for (kind, ids) in [
+        (1, &["envexp"][..]),
+        (2, &["noiseenvexp"]),
+        (5, &["envexp", "env2exp"]),
+        (6, &["envexp", "fenvexp"]),
+        (7, &["envexp", "fenvexp"]),
+        (9, &["aenvexp"]),
+        (13, &["fenvexp", "aenvexp"]),
+        (14, &["fenvexp", "aenvexp"]),
+        (15, &["fenvexp", "aenvexp"]),
+        (17, &["envexp"]),
+        (18, &["lo.a.fenvexp", "lo.a.aenvexp", "lo.a.menvexp"]),
+    ] {
+        let mut song = session(kind as u32);
+        let ctx = crate::devices_editor::tests::test_context();
+        let values = |s: &ProjectSession| {
+            ndms_instruments::read_parameter_values(s.document(), instrument(s)).unwrap()
+        };
+        let before = values(&song);
+        let mut expected = before.clone();
+        for (bank, id) in ids.iter().enumerate() {
+            let index = parameter_index(kind, id);
+            let (label, target) = if expected[index] >= 0.5 {
+                ("Lin", 0.)
+            } else {
+                ("Exp", 1.)
+            };
+            let (output, _) = frame(&ctx, &song, vec![], &[]);
+            let position = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .nth(bank)
+                .unwrap_or_else(|| panic!("missing {label} on {kind} {id}"));
+            let click = |pressed| vec![Event::PointerMoved(position), primary(position, pressed)];
+            assert!(frame(&ctx, &song, click(true), &[]).1.is_empty());
+            let commands = frame(&ctx, &song, click(false), &[]).1;
+            assert!(
+                matches!(commands.as_slice(),[Command::SetDeviceParameter{ index:i,value,.. }] if *i==index && *value==target),
+                "{kind} {id} {commands:?}"
+            );
+            song.apply(song.stamp(), &commands).unwrap();
+            expected[index] = target as f32;
+            assert_eq!(values(&song), expected);
+        }
+        for _ in ids {
+            song.undo(song.stamp()).unwrap();
+        }
+        assert_eq!(values(&song), before);
+        for _ in ids {
+            song.redo(song.stamp()).unwrap();
+        }
+        assert_eq!(values(&song), expected);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("curves.nota");
+        ndms_storage::save_as(song.document(), &path).unwrap();
+        let restored = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(values(&restored), expected);
+    }
+}
+
+#[test]
+fn f1121_segment_bar_spans_the_stages_and_lights_the_held_zone() {
+    let ctx = Context::default();
+    let song = session(2);
+    let segments = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 9. => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (idle, _) = frame(&ctx, &song, vec![], &[]);
+    let bars = segments(&idle);
+    assert_eq!(bars.len(), 4);
+    let handles = circles(&idle, 3.5);
+    for (i, x) in [(0, handles[0].x), (1, handles[1].x), (3, handles[2].x)] {
+        assert!((bars[i].0.right() + 0.5 - x).abs() < 0.01);
+    }
+    assert!((bars[2].0.width() + 1. - 448. * 0.18).abs() < 0.01);
+    let (hover, _) = frame(
+        &ctx,
+        &song,
+        vec![Event::PointerMoved(bars[2].0.center())],
+        &[],
+    );
+    let lit = segments(&hover);
+    assert_ne!(lit[2].1, bars[2].1);
+    for i in [0, 1, 3] {
+        assert_eq!(lit[i], bars[i]);
+    }
+    assert!(hover.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text().ends_with('%') && !t.galley.text().contains('·'))));
 }

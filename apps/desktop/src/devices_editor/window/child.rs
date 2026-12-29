@@ -387,12 +387,11 @@ impl Page {
                 bass::KIND => {
                     let mut scope = [0.0; 6];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
-                    let stamp = chain.session.stamp();
                     let wheel = rack
                         .and_then(|(rack, i)| rack.pitch_wheel(i))
                         .map(volt::wheel::Route::Rack);
                     bass::show(ui, card, chain, params, &mut edits, &scope[..n], wheel);
-                    envelope::show(ui, card, stamp, params, &mut edits, &scope[..n]);
+                    envelope::show(ui, card, chain, params, &mut edits, &scope[..n]);
                     filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
@@ -401,14 +400,7 @@ impl Page {
                     let mut scope = [0.0; 29];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
                     consort::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                    envelope::show(
-                        ui,
-                        card,
-                        chain.session.stamp(),
-                        params,
-                        &mut edits,
-                        &scope[..n],
-                    );
+                    envelope::show(ui, card, chain, params, &mut edits, &scope[..n]);
                 }
                 16 => keys::show(ui, card, chain, params, &mut edits, None),
                 _ => {}

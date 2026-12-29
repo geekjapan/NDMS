@@ -148,7 +148,7 @@ impl Editor {
                     panels::filters(ui, &mut controls);
                 }
                 2 => {
-                    envelope::show(ui, card, target.stamp, params, controls.commands, scope);
+                    envelope::show(ui, card, chain, params, controls.commands, scope);
                     panels::envelopes(ui, &mut controls);
                 }
                 3 => panels::lfos(ui, chain, &mut controls),

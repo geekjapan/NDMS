@@ -1876,11 +1876,10 @@ impl DeviceEditor {
                         instrument_kind,
                         Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
                     ) {
-                        let stamp = chain.session.stamp();
                         envelope::show(
                             ui,
                             card,
-                            stamp,
+                            chain,
                             &params,
                             commands,
                             live.map_or(&[][..], |(values, _, _)| values),

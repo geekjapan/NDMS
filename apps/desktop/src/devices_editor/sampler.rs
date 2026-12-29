@@ -248,7 +248,7 @@ impl Editor {
                     envelope::show(
                         ui,
                         card,
-                        stamp,
+                        chain,
                         params,
                         commands,
                         target.live().map_or(&[][..], |(scope, ..)| scope),
@@ -265,7 +265,6 @@ impl Editor {
                             ("Release curve", 28),
                         ],
                     );
-                    controls.flag(ui, commands, "Exponential envelope", 29);
                 }
                 Tab::Filter => {
                     filter_graph::show(
