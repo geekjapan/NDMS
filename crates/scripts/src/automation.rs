@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ndms_session::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, Command, DeviceKind,
     ProjectSession, RackReadBudget, TrackId, automation_targets_instrument_slot,
-    rack_layout::{RackAddress, automation_address, set_automation_address},
+    rack_layout::{GroupFamily, RackAddress, automation_address, set_automation_address},
     saved_lane_address,
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,44 @@ struct Lane {
 struct RackLane {
     range: (f64, f64),
     overridden: bool,
+}
+
+impl Lane {
+    /// Give the effect that the lane controls, itself or in its rack, another place.
+    fn renumber<T>(
+        &mut self,
+        family: GroupFamily,
+        place: impl Fn(usize) -> (usize, T),
+    ) -> Option<T> {
+        let Some([target, device, parameter, chain, slot]) = self.hidden else {
+            return renumber_key(self.key.as_mut()?, family, place);
+        };
+        let mut node = serde_json::json!({
+            "target": target, "deviceIndex": device, "paramIndex": parameter,
+            "chain": chain, "slot": slot,
+        });
+        let address = automation_address(&node).filter(|address| address.family == family)?;
+        let (index, result) = place(address.index);
+        set_automation_address(&mut node, RackAddress { index, ..address });
+        self.hidden = hidden_address(&node, None);
+        Some(result)
+    }
+}
+
+fn renumber_key<T>(
+    key: &mut AutomationLaneKey,
+    family: GroupFamily,
+    place: impl Fn(usize) -> (usize, T),
+) -> Option<T> {
+    let of_family = match family {
+        GroupFamily::Effect => matches!(key.0, 2 | 3),
+        GroupFamily::Midi => key.0 == 4,
+        GroupFamily::Instrument => false,
+    };
+    let index = usize::try_from(key.1).ok().filter(|_| of_family)?;
+    let (index, result) = place(index);
+    key.1 = index as i64;
+    Some(result)
 }
 
 /// What the commit has to find at the lane's index.
@@ -227,6 +265,7 @@ impl AutomationView {
         });
     }
 
+    /// The lanes of a moved effect and of its rack go along, as in EngineDeviceTransfer.cpp.
     pub(crate) fn transfer(
         &mut self,
         kind: DeviceKind,
@@ -235,81 +274,41 @@ impl AutomationView {
         copy: bool,
     ) -> Result<(), &'static str> {
         let family = match kind {
-            DeviceKind::Audio => ndms_session::rack_layout::GroupFamily::Effect,
-            DeviceKind::Midi => ndms_session::rack_layout::GroupFamily::Midi,
+            DeviceKind::Audio => GroupFamily::Effect,
+            DeviceKind::Midi => GroupFamily::Midi,
             DeviceKind::Instrument => return Err("effect transfer requires an effect chain"),
         };
-        let flat = |AutomationLaneKey(target, index, _)| {
-            let index = usize::try_from(index).ok()?;
-            matches!(
-                (kind, target),
-                (DeviceKind::Audio, 2 | 3) | (DeviceKind::Midi, 4)
-            )
-            .then_some(index)
-        };
-        let guard = |owner: &Owner, first| {
-            for lane in &owner.lanes {
-                let affected = if let Some([target, index, param, chain, slot]) = lane.hidden {
-                    automation_address(&serde_json::json!({
-                        "target": target, "deviceIndex": index, "paramIndex": param,
-                        "chain": chain, "slot": slot,
-                    }))
-                    .is_some_and(|address| address.family == family && address.index >= first)
-                } else {
-                    lane.key.and_then(flat).is_some_and(|index| index >= first)
-                };
-                if affected && (lane.hidden.is_some() || lane.concealed || lane.points.is_none()) {
-                    return Err("device transfer would affect hidden automation");
-                }
-            }
-            Ok(())
-        };
-        guard(self.owner(target)?, to)?;
-        let mut lanes = Vec::new();
-        let mut overrides = Vec::new();
+        self.owner(target)?;
+        let mut moved = Owner::default();
         if !copy {
-            guard(self.owner(source)?, from)?;
-            let owner = self
-                .owners
-                .get_mut(&source)
-                .and_then(Option::as_mut)
-                .unwrap();
-            let mut extract = |key: &mut AutomationLaneKey| {
-                let Some(index) = flat(*key) else {
-                    return false;
-                };
-                if index == from {
-                    key.1 = to as i64;
-                    true
-                } else {
-                    key.1 -= i64::from(index > from);
-                    false
-                }
+            self.owner(source)?;
+            let owner = self.owners.get_mut(&source).unwrap().as_mut().unwrap();
+            // The chain closes behind the effect that leaves.
+            let leaves = |index: usize| match index == from {
+                true => (to, true),
+                false => (index - usize::from(index > from), false),
             };
-            lanes.extend(
-                owner
-                    .lanes
-                    .extract_if(.., |lane| lane.key.as_mut().is_some_and(&mut extract)),
+            moved.lanes.extend(
+                (owner.lanes).extract_if(.., |lane| lane.renumber(family, leaves) == Some(true)),
             );
-            overrides.extend(owner.overridden.extract_if(.., extract));
-        }
-        let owner = self
-            .owners
-            .get_mut(&target)
-            .and_then(Option::as_mut)
-            .unwrap();
-        for key in owner
-            .lanes
-            .iter_mut()
-            .filter_map(|lane| lane.key.as_mut())
-            .chain(&mut owner.overridden)
-        {
-            if flat(*key).is_some_and(|index| index >= to) {
-                key.1 += 1;
+            moved.overridden.extend(
+                (owner.overridden)
+                    .extract_if(.., |key| renumber_key(key, family, leaves) == Some(true)),
+            );
+            for parameter in (moved.lanes.iter_mut()).filter_map(|l| l.hosted_parameter.as_mut()) {
+                parameter.suppressed = false;
             }
         }
-        owner.lanes.extend(lanes);
-        owner.overridden.extend(overrides);
+        let owner = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
+        let opens = |index: usize| (index + usize::from(index >= to), ());
+        for lane in &mut owner.lanes {
+            lane.renumber(family, opens);
+        }
+        for key in &mut owner.overridden {
+            renumber_key(key, family, opens);
+        }
+        owner.lanes.extend(moved.lanes);
+        owner.overridden.extend(moved.overridden);
         Ok(())
     }
 

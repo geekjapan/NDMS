@@ -19,6 +19,20 @@ pub(crate) struct InsertRack {
     pub(crate) controls: Option<InsertMacroControls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) restoration: Option<crate::rack_grouping::Restoration>,
+    /// Whether a plug-in was anywhere in the rack when the run started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) plugins: bool,
+}
+
+pub(crate) fn has_plugin(rack: &RackState) -> bool {
+    rack.chains.iter().any(|chain| {
+        let mut children = std::iter::once(&chain.instrument)
+            .chain(&chain.effects)
+            .chain(&chain.midi);
+        children.any(|child| {
+            !child.plugin_id.is_empty() || child.payload.rack().is_some_and(has_plugin)
+        })
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,6 +87,7 @@ impl InsertRack {
             layout: crate::rack_reads::capture(state, layout_budget),
             controls: InsertMacroControls::capture(state, family, macro_budget),
             restoration: None,
+            plugins: has_plugin(state),
         })
     }
 
@@ -98,7 +113,16 @@ impl InsertRack {
             controls: Some(InsertMacroControls::appended(family)),
             restoration: (family == DeviceKind::Midi)
                 .then(crate::rack_grouping::Restoration::default),
+            plugins: false,
         })
+    }
+
+    /// The rack went to another track, where no device in it has playback approval.
+    pub(crate) fn arrive(&mut self, keeps_identity: bool) {
+        self.id = self.id.filter(|_| keeps_identity);
+        if let Some(controls) = &mut self.controls {
+            controls.forget_plugins();
+        }
     }
 }
 

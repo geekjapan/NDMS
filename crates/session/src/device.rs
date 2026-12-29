@@ -131,6 +131,19 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 },
             )?;
         }
+        TransferApprovedDevice {
+            source,
+            kind,
+            slot,
+            track,
+            index,
+            copy,
+            approved,
+        } => {
+            let device = transfer::device_at(edit, *source, *kind, *slot)?;
+            let approved = |plugin, kind| approved.contains(&(plugin, kind));
+            transfer::transfer_approved(edit, device, *track, *index, *copy, &approved)?;
+        }
         RemoveDevice { device } => {
             let location = Location::resolve(&edit.ids, *device)?;
             let owner = location.owner();

@@ -178,7 +178,7 @@ impl InstrumentMacros {
         }
     }
 
-    /// The plug-ins of a copied rack or chain are new ones that nobody has approved.
+    /// The plug-ins of a transferred rack or copied chain are ones that nobody has approved.
     pub(crate) fn forget_plugins(&mut self) {
         self.chains.iter_mut().for_each(Targets::forget_plugins);
     }

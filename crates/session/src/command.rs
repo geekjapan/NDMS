@@ -1201,6 +1201,18 @@ pub enum Command {
         index: usize,
         copy: bool,
     },
+    /// A script's transfer, by position. The devices need new playback approval, and a
+    /// plug-in has to be in `approved`, the ones that the owner lets scripts place.
+    #[serde(skip)]
+    TransferApprovedDevice {
+        source: TrackId,
+        kind: DeviceKind,
+        slot: usize,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+        approved: std::sync::Arc<[(crate::PluginId, DeviceKind)]>,
+    },
     /// Local card transfer, including unavailable plug-ins and dormant Custom state.
     #[serde(skip)]
     TransferDeviceCard {

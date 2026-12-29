@@ -742,6 +742,9 @@ impl ScriptHost {
             &mut device_budget,
             |_| None,
         );
+        for (index, device) in master_devices.0.iter_mut().flatten().enumerate() {
+            device.id = session.master_audio_device_id(index);
+        }
         for (index, track) in tracks.into_iter().flatten().enumerate() {
             let id = session
                 .track_id(index)
@@ -1290,15 +1293,13 @@ impl ScriptHost {
             );
         plugin_catalog.mark_rack_plugins(&mut project);
         for (index, mut edit) in output.edits.into_iter().enumerate() {
-            let plugins = edit.maps_plugin(&mut project) || edit.regroups_plugin(&project);
-            if plugins
-                && (!direct_change
-                    || run.live_publication.is_none()
-                    || output
-                        .granted_edits
-                        .iter()
-                        .any(|grant| grant.index == index))
-            {
+            let plugins = edit.maps_plugin(&mut project)
+                || edit.regroups_plugin(&project)
+                || edit.transfers_plugin(&project);
+            let places_plugins = direct_change
+                && run.live_publication.is_some()
+                && (output.granted_edits.iter()).all(|grant| grant.index != index);
+            if plugins && !places_plugins {
                 return Err(ScriptError::Input("edits exceed the tool capability"));
             }
             if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
@@ -1647,7 +1648,11 @@ impl ScriptHost {
                 .stage_device_move(&mut project, &mut arrangement)
                 .map_err(ScriptError::Input)?
             {
-                commands.push(transfer.command(&ids)?);
+                let approved = match places_plugins {
+                    true => plugin_catalog.editable(),
+                    false => Default::default(),
+                };
+                commands.push(transfer.command(&ids, approved)?);
             } else if let Some((id, action)) = edit.automation_edit().map_err(ScriptError::Input)? {
                 let action =
                     action.ok_or(ScriptError::Input("unexpected no-op automation edit"))?;

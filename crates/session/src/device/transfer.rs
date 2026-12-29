@@ -92,50 +92,9 @@ impl ProjectSession {
         approved: impl Fn(PluginId, DeviceKind) -> bool,
     ) -> Result<DeviceTransferResult, SessionError> {
         self.check_stamp(expected)?;
-        let location = Location::resolve(&self.current.ids, device)?;
-        if (location.owner() == LinkOwner::Master || track == TrackId::MASTER)
-            && is_custom(location.node(self.document().manifest()), location.kind())
-        {
-            return Err(SessionError::InvalidEdit(
-                "use the desktop to move Custom devices to or from Master",
-            ));
-        }
-        let mut budget = RackReadBudget::default();
-        let mut check =
-            |position: Location| check_placement(self, position, &mut budget, &approved);
-        check(location)?;
-        if location.kind() == DeviceKind::Instrument {
-            let target = self
-                .track_index(track)
-                .ok_or(SessionError::UnknownTrack(track))?;
-            check(Location::Track(DevicePosition {
-                track: target,
-                kind: DeviceKind::Instrument,
-                index: 0,
-            }))?;
-            if !copy {
-                // An instrument move also removes all inserts on the source track.
-                let source = location.track()?.track;
-                for kind in [DeviceKind::Audio, DeviceKind::Midi] {
-                    for index in 0..self.current.ids.0[source].devices(kind).len() {
-                        check(Location::Track(DevicePosition {
-                            track: source,
-                            kind,
-                            index,
-                        }))?;
-                    }
-                }
-            }
-        }
         let preview = self.build_preview(
             expected,
-            |edit| {
-                if !copy {
-                    // Rack child IDs are local playback permissions, never project data.
-                    edit.ids.1.remove(&device);
-                }
-                transfer(edit, device, track, index, copy, Policy::Report)
-            },
+            |edit| transfer_approved(edit, device, track, index, copy, &approved),
             false,
         )?;
         self.commit_preview(preview)?;
@@ -150,15 +109,81 @@ impl ProjectSession {
     }
 }
 
+pub(super) fn device_at(
+    edit: &Candidate<'_>,
+    track: TrackId,
+    kind: DeviceKind,
+    slot: usize,
+) -> Result<DeviceId, SessionError> {
+    let device = match track {
+        TrackId::MASTER if kind == DeviceKind::Audio => edit.ids.master_audio_device_id(slot),
+        TrackId::MASTER => None,
+        _ => {
+            let devices = edit.ids.0[edit.track_index(track)?].devices(kind);
+            devices.get(slot).copied()
+        }
+    };
+    device.ok_or(SessionError::InvalidEdit("unknown source device index"))
+}
+
+/// A transfer for someone other than the owner. Every device arrives without playback
+/// approval, and `approved` decides about each plug-in that the transfer touches.
+pub(super) fn transfer_approved(
+    edit: &mut Candidate<'_>,
+    device: DeviceId,
+    track: TrackId,
+    index: usize,
+    copy: bool,
+    approved: &dyn Fn(PluginId, DeviceKind) -> bool,
+) -> Result<(), SessionError> {
+    let location = Location::resolve(&edit.ids, device)?;
+    if (location.owner() == LinkOwner::Master || track == TrackId::MASTER)
+        && is_custom(location.node(&edit.manifest), location.kind())
+    {
+        return Err(SessionError::InvalidEdit(
+            "use the desktop to move Custom devices to or from Master",
+        ));
+    }
+    let mut budget = RackReadBudget::default();
+    let mut check = |position: Location| check_placement(edit, position, &mut budget, approved);
+    check(location)?;
+    if location.kind() == DeviceKind::Instrument {
+        let target = edit.track_index(track)?;
+        check(Location::Track(DevicePosition {
+            track: target,
+            kind: DeviceKind::Instrument,
+            index: 0,
+        }))?;
+        if !copy {
+            // An instrument move also removes all inserts on the source track.
+            let source = location.track()?.track;
+            for kind in [DeviceKind::Audio, DeviceKind::Midi] {
+                for index in 0..edit.ids.0[source].devices(kind).len() {
+                    check(Location::Track(DevicePosition {
+                        track: source,
+                        kind,
+                        index,
+                    }))?;
+                }
+            }
+        }
+    }
+    if !copy {
+        // Rack child IDs are local playback permissions, never project data.
+        edit.ids.1.remove(&device);
+    }
+    transfer(edit, device, track, index, copy, Policy::Report)
+}
+
 fn check_placement(
-    session: &ProjectSession,
+    edit: &Candidate<'_>,
     location: Location,
     budget: &mut RackReadBudget,
     approved: &dyn Fn(PluginId, DeviceKind) -> bool,
 ) -> Result<(), SessionError> {
     let kind = location.kind();
-    let document = session.document();
-    let row = location.node(document.manifest());
+    let document = &*edit.document;
+    let row = location.node(&edit.manifest);
     if kind == DeviceKind::Instrument && !row.is_object() && !row.is_null() {
         return Err(SessionError::MalformedField("instrument"));
     }

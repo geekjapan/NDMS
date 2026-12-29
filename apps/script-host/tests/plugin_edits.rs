@@ -920,11 +920,11 @@ fn f1659_a_script_reaches_only_the_plug_in_parameters_that_the_owner_shares() {
     assert!(stage(&host, &session, &source, share, live(), &cancel).is_err());
 }
 
-/// Everything a script can read about the devices of the first track and Master.
+/// Everything a script can read about the devices of a track and Master.
 const READ_DEVICES: &str = r#"
     const read = trackId => {
         const attempt = get => { try { return get(); } catch { return null; } };
-        const track = nota.get_overview().tracks[0];
+        const track = nota.get_overview().tracks.find(t => t.id === trackId);
         return {
             instrument: [track.instrumentKind, track.instrumentOff],
             effects: nota.list_devices({trackId}), midi: nota.list_midi_fx({trackId}),
@@ -974,41 +974,46 @@ fn regroupable() -> (ScriptHost, ProjectSession) {
     (host, session)
 }
 
+/// Run a shared edit of the devices, and check that the script saw what the next one reads.
+fn edit_devices(host: &ScriptHost, session: &mut ProjectSession, body: &str) -> serde_json::Value {
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let source = format!(
+        r#"tool({{can:"destroy",run({{trackId}}) {{ {READ_DEVICES}
+            const last = nota.get_overview().tracks.at(-1).id;
+            const reply = {body};
+            return [reply, nota.get_overview().tracks.map(t => read(t.id))];
+        }}}})"#
+    );
+    let staged = stage(
+        host,
+        session,
+        &source,
+        Some(snapshot(true)),
+        live(),
+        &cancel,
+    )
+    .unwrap_or_else(|error| panic!("{body}: {error:?}"));
+    let result = if staged.destructive_operations().is_empty() {
+        host.commit(session, staged, &cancel)
+    } else {
+        host.commit_with_destroy_confirmation(session, staged, &cancel)
+    };
+    let result = result.unwrap().result;
+    let source = format!(
+        "tool({{run() {{ {READ_DEVICES} return nota.get_overview().tracks.map(t => read(t.id)); }}}})"
+    );
+    let staged = stage(host, session, &source, None, live(), &cancel).unwrap();
+    let owner = host.commit(session, staged, &cancel).unwrap().result;
+    assert_eq!(result[1], owner, "{body}");
+    result[0].clone()
+}
+
 #[test]
 fn f1647_scripts_group_and_ungroup_plug_ins_and_custom_effects() {
     // CatalogBridge.cs:84-87, DeviceTools.cs:99-125, EngineRackGrouping.cpp:290-304.
     let (host, mut session) = regroupable();
-    let cancel = Cancellation::default();
-    let live = || Arc::new(AtomicBool::new(true));
-    let edit = |session: &mut ProjectSession, body: &str| {
-        let source = format!(
-            r#"tool({{can:"change",run({{trackId}}) {{ {READ_DEVICES}
-                const reply = {body};
-                return [reply, read(trackId)];
-            }}}})"#
-        );
-        let shared = Some(snapshot(true));
-        let staged = stage(&host, session, &source, shared, live(), &cancel).unwrap();
-        let [reply, seen] = <[_; 2]>::try_from(
-            host.commit(session, staged, &cancel)
-                .unwrap()
-                .result
-                .as_array()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-        // The next run reads what the owner made of the edits.
-        let source =
-            format!("tool({{run({{trackId}}) {{ {READ_DEVICES} return read(trackId); }}}})");
-        let staged = stage(&host, session, &source, None, live(), &cancel).unwrap();
-        assert_eq!(
-            seen,
-            host.commit(session, staged, &cancel).unwrap().result,
-            "{body}"
-        );
-        reply
-    };
+    let edit = |session: &mut _, body: &str| edit_devices(&host, session, body);
     let original = session.document().manifest().clone();
     let track = session.track_id(0).unwrap();
     let device = |session: &ProjectSession, kind, index| session.device_id(track, kind, index);
@@ -1108,4 +1113,159 @@ fn f1647_script_grouping_of_plug_ins_needs_the_owners_edit_grant() {
     let source = tool("nota.group_devices({trackId,fxFirst:2,fxCount:2});");
     let staged = stage(&host, &session, &source, None, live(), &cancel).unwrap();
     host.commit(&mut session, staged, &cancel).unwrap();
+}
+
+/// The devices of `regroupable`, and another instrument track.
+fn movable() -> (ScriptHost, ProjectSession) {
+    let (host, session) = regroupable();
+    let mut manifest = session.document().manifest().clone();
+    let other = json!({"type":1,"instrument":{"kind":6},"devices":[{"builtinKind":4}]});
+    manifest["tracks"].as_array_mut().unwrap().push(other);
+    let document = session.document().with_manifest(manifest).unwrap();
+    (host, ProjectSession::new(document))
+}
+
+#[test]
+fn f2209_scripts_move_plug_ins_and_custom_effects_like_the_mcp_tool() {
+    // CatalogBridge.cs:124-171, DeviceTools.cs:72-95, EngineDeviceTransfer.cpp:79-232.
+    let (host, mut session) = movable();
+    let original = session.document().manifest().clone();
+    let [track, other] = [0, 1].map(|index| session.track_id(index).unwrap());
+    let ids = [1, 2].map(|index| session.device_id(track, DeviceKind::Audio, index).unwrap());
+    let move_to = |from: &str, index: usize, to: &str, rest: &str| {
+        format!(
+            "nota.move_device_to_track({{trackId:{from},chain:'audio',index:{index},targetTrackId:{to}{rest}}})"
+        )
+    };
+    let report = |index: usize| json!({"index":index,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":false});
+
+    // A plug-in, a copy of the Custom effect, and the plug-in of Master.
+    let body = format!(
+        "[{},{},{}]",
+        move_to("trackId", 1, "last", ""),
+        move_to("trackId", 1, "last", ",copy:true"),
+        move_to("0", 0, "last", ",atIndex:0"),
+    );
+    let reply = edit_devices(&host, &mut session, &body);
+    assert_eq!(reply, json!([report(1), report(2), report(0)]));
+    let rows = &session.document().manifest()["tracks"];
+    let placed = rows[1]["devices"].as_array().unwrap();
+    for index in [0, 2] {
+        assert_eq!(placed[index]["pluginName"], "Fixture Effect");
+        assert_eq!(placed[index]["bypassed"], true, "playback needs approval");
+    }
+    assert_eq!(placed[3]["builtinKind"], 28);
+    assert_eq!(rows[0]["devices"][1]["builtinKind"], 28);
+    assert_eq!(
+        session.document().manifest()["master"]["devices"],
+        json!([])
+    );
+    let kept = session.device_id(track, DeviceKind::Audio, 1);
+    assert_eq!(kept, Some(ids[1]), "a copy leaves the original as it was");
+    for index in [2, 3] {
+        let arrived = session.device_id(other, DeviceKind::Audio, index).unwrap();
+        assert!(!ids.contains(&arrived), "approval follows the identity");
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+
+    // The same plug-in twice in one run, in a rack the second time.
+    let body = format!(
+        "[{},{}]",
+        move_to("trackId", 1, "last", ",atIndex:0"),
+        move_to("last", 0, "0", ""),
+    );
+    let reply = edit_devices(&host, &mut session, &body);
+    assert_eq!(reply, json!([report(0), report(1)]));
+    session.undo(session.stamp()).unwrap();
+    edit_devices(
+        &host,
+        &mut session,
+        "nota.group_devices({trackId,fxFirst:1,fxCount:2})",
+    );
+    let grouped = session.document().manifest().clone();
+    edit_devices(&host, &mut session, &move_to("trackId", 1, "last", ""));
+    let rows = &session.document().manifest()["tracks"];
+    assert_eq!(rows[1]["devices"][1], grouped["tracks"][0]["devices"][1]);
+    session.undo(session.stamp()).unwrap();
+
+    // The instrument goes with its plug-in, and its track with every insert.
+    // The same run cannot list its lanes then, because plug-in parameter IDs decide the merge.
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:"destroy",run({trackId}) {
+        const last = nota.get_overview().tracks.at(-1).id;
+        const report = nota.move_device_to_track({trackId,chain:'instrument',index:0,targetTrackId:last});
+        const [track] = nota.get_overview().tracks;
+        return [report.sourceTrackRemoved, track.instrumentKind, track.instrumentOff];
+    }})"#;
+    let live = Arc::new(AtomicBool::new(true));
+    let staged = stage(&host, &session, source, Some(snapshot(true)), live, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(result.result, json!([true, -1, true]));
+    let rows = session.document().manifest()["tracks"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["instrument"]["pluginName"], "Fixture Keys");
+    assert_eq!(rows[0]["instrument"]["bypassed"], true);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &grouped);
+}
+
+#[test]
+fn f2209_script_moves_of_plug_ins_need_the_owners_edit_grant() {
+    let (host, mut session) = movable();
+    edit_devices(
+        &host,
+        &mut session,
+        "nota.group_devices({trackId,fxFirst:1,fxCount:2})",
+    );
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let tool = |call: &str| {
+        format!(
+            r#"tool({{can:"destroy",run({{trackId}}) {{
+                const last = nota.get_overview().tracks.at(-1).id;
+                try {{ nota.move_device_to_track({{{call}}}); }} catch {{}}
+            }}}})"#
+        )
+    };
+    let effect = "trackId:0,chain:'audio',index:0,targetTrackId:last";
+    let rack = "trackId,chain:'audio',index:1,targetTrackId:last";
+    let keys = "trackId,chain:'instrument',index:0,targetTrackId:last,copy:true";
+    // The source track takes its rack with the plug-in along, whatever the instrument is.
+    let replaced = "trackId:last,chain:'instrument',index:0,targetTrackId:trackId,copy:true";
+    let mut unlisted: serde_json::Value = serde_json::from_str(&snapshot(true)).unwrap();
+    unlisted["plugins"].as_array_mut().unwrap().remove(0);
+    let mut cases = vec![
+        (effect, Some(unlisted.to_string())),
+        (rack, Some(unlisted.to_string())),
+    ];
+    for call in [effect, rack, keys, replaced] {
+        cases.extend([(call, None), (call, Some(snapshot(false)))]);
+    }
+    for (call, shared) in cases {
+        let refused = match stage(&host, &session, &tool(call), shared, live(), &cancel) {
+            Err(_) => true,
+            Ok(staged) => host
+                .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+                .is_err(),
+        };
+        assert!(refused, "{call}");
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    // Master has no review for Custom sources, so the MCP tool refuses it there too.
+    session.undo(session.stamp()).unwrap();
+    let source = tool("trackId,chain:'audio',index:2,targetTrackId:0");
+    let staged = stage(
+        &host,
+        &session,
+        &source,
+        Some(snapshot(true)),
+        live(),
+        &cancel,
+    );
+    assert!(matches!(staged, Err(ScriptError::Rejected(_))));
 }

@@ -931,6 +931,7 @@ impl<'a> Candidate<'a> {
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
             | TransferDeviceCard { .. }
+            | TransferApprovedDevice { .. }
             | PasteDeviceClipboard { .. }
             | RemoveDevice { .. }
             | ApplyDevicePreset { .. }

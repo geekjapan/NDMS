@@ -419,6 +419,13 @@ impl Sidechains {
         }
     }
 
+    fn input_mut(&mut self, id: u32) -> Option<&mut Input> {
+        match id {
+            0 => self.master.as_mut(),
+            _ => self.tracks.get_mut(&id),
+        }
+    }
+
     pub(crate) fn transfer(
         &mut self,
         tracks: &[crate::project_view::Track],
@@ -440,7 +447,7 @@ impl Sidechains {
             DeviceKind::Midi => -1000 - index as i64,
             _ => index as i64,
         };
-        let source = self.tracks.get_mut(&source).ok_or("unknown trackId")?;
+        let source = self.input_mut(source).ok_or("unknown trackId")?;
         let mut effect = if kind == DeviceKind::Audio {
             let effect = source
                 .effects
@@ -479,10 +486,7 @@ impl Sidechains {
             cleared |= key.source == Some(target);
             key.remove_source(target);
         };
-        let destination = self
-            .tracks
-            .get_mut(&target)
-            .ok_or("unknown targetTrackId")?;
+        let destination = self.input_mut(target).ok_or("unknown targetTrackId")?;
         if let Some(ref mut effect) = effect {
             clear(&mut effect.key);
         }
@@ -535,7 +539,7 @@ impl Sidechains {
             cleared |= key.source == Some(target);
             key.remove_source(target);
         }
-        self.replace_instrument(target, i64::from(kind as u32), false);
+        self.replace_instrument(target, i64::from(kind), false);
         let destination = self.tracks.get_mut(&target).unwrap();
         destination.instrument = key;
         destination.bypassed = bypassed;

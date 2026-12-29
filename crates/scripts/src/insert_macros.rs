@@ -93,6 +93,15 @@ impl InsertMacroControls {
         !self.mappings.is_empty()
     }
 
+    /// The plug-ins of a transferred rack are ones that nobody has approved there.
+    pub(crate) fn forget_plugins(&mut self) {
+        for chain in &mut self.chains {
+            for child in chain.children.iter_mut().chain([&mut chain.source]) {
+                *child = child.copied();
+            }
+        }
+    }
+
     pub(crate) fn capture(
         rack: &RackState,
         family: DeviceKind,
