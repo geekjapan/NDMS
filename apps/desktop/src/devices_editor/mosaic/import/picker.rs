@@ -51,11 +51,17 @@ impl Controller {
         format!("{} {lo}–{hi}", self.title)
     }
 
-    fn current(&self) -> String {
+    fn active_range(&self) -> Option<(u8, u8)> {
         self.ranges
             .iter()
-            .find(|&&(lo, hi)| (lo..=hi).contains(&self.value))
-            .map(|&range| self.label(range))
+            .copied()
+            .filter(|&(lo, hi)| (lo..=hi).contains(&self.value))
+            .min_by_key(|&(lo, hi)| (self.value - lo, hi - lo))
+    }
+
+    fn current(&self) -> String {
+        self.active_range()
+            .map(|range| self.label(range))
             .unwrap_or_else(|| format!("cc{}={}", self.number, self.value))
     }
 }
@@ -205,10 +211,11 @@ impl Picker {
                             .width((ui.available_width() - 72.).clamp(80., 230.))
                             .truncate()
                             .show_ui(ui, |ui| {
+                                let selected = cc.active_range();
                                 for &(lo, hi) in &cc.ranges {
-                                    let active = (lo..=hi).contains(&cc.value);
+                                    let active = selected == Some((lo, hi));
                                     if ui.selectable_label(active, cc.label((lo, hi))).clicked()
-                                        && !active
+                                        && cc.value != lo
                                     {
                                         let mut next = values.clone();
                                         next.insert(cc.number, lo);
@@ -376,7 +383,7 @@ pub(super) fn prepare(
     }
     let mut opened = BTreeSet::new();
     let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut dependency = |name: &str| -> Result<File, String> {
+    let mut dependency = |name: &str, update: &mut dyn FnMut(Update)| -> Result<File, String> {
         check()?;
         let path = dependencies
             .get(name)
@@ -396,7 +403,7 @@ pub(super) fn prepare(
         let file = open(&path).map_err(|e| format!("{name} · {e}"))?;
         if opened.insert(path) {
             bytes = bytes.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
-            update(Update::Read(opened.len(), bytes));
+            update(Update::Read(opened.len() + 1, bytes));
         }
         Ok(file)
     };
@@ -408,12 +415,13 @@ pub(super) fn prepare(
         Ok(text.trim_start_matches('\u{feff}').to_owned())
     };
     let text = read_text(file)?;
+    update(Update::Read(1, text.len() as u64));
     let mut error = None;
     let import = convert_sfz(
         name,
         &text,
         &controllers,
-        |path| match dependency(path).and_then(&mut read_text) {
+        |path| match dependency(path, &mut update).and_then(&mut read_text) {
             Ok(text) => Some(text),
             Err(e) => {
                 error = Some(e);
@@ -452,46 +460,43 @@ pub(super) fn prepare(
             scope,
         },
     );
+    update(Update::Picker(picker.clone()));
+    if let Some(e) = error {
+        return Err(e);
+    }
+    update(Update::Remaining(import.sample_paths.len()));
     let mut samples = Vec::new();
     let mut frames = 16 * 1024 * 1024;
     let mut wav_bytes = 128 * 1024 * 1024u64;
-    let result = (|| -> Result<(), String> {
-        if let Some(e) = error {
-            return Err(e);
+    for path in import.sample_paths {
+        if !extension(Path::new(&path), "wav") {
+            return Err("SFZ needs WAV samples.".into());
         }
-        for path in import.sample_paths {
-            if !extension(Path::new(&path), "wav") {
-                return Err("SFZ needs WAV samples.".into());
-            }
-            let file = dependency(&path)?;
-            wav_bytes = wav_bytes
-                .checked_sub(file.metadata().map_err(|e| e.to_string())?.len())
-                .ok_or("SFZ exceeds the WAV size limit.")?;
-            let mut wav = WavReader::open(file).map_err(|e| e.to_string())?;
-            frames = usize::checked_sub(frames, wav.len())
-                .ok_or("SFZ exceeds the decoded frame limit.")?;
-            if wav.is_empty() {
-                return Err("Empty SFZ sample.".into());
-            }
-            let mut audio = ndms_media::Audio {
-                sample_rate: wav.sample_rate(),
-                frames: vec![[0.; 2]; wav.len()],
-            };
-            if wav
-                .read_frames(0, &mut audio.frames)
-                .map_err(|e| e.to_string())?
-                != wav.len()
-            {
-                return Err("Incomplete SFZ sample.".into());
-            }
-            samples.push(
-                PreparedAudio::stage(Arc::new(audio), wav.channels()).map_err(|e| e.to_string())?,
-            );
+        let file = dependency(&path, &mut update)?;
+        wav_bytes = wav_bytes
+            .checked_sub(file.metadata().map_err(|e| e.to_string())?.len())
+            .ok_or("SFZ exceeds the WAV size limit.")?;
+        let mut wav = WavReader::open(file).map_err(|e| e.to_string())?;
+        frames =
+            usize::checked_sub(frames, wav.len()).ok_or("SFZ exceeds the decoded frame limit.")?;
+        if wav.is_empty() {
+            return Err("Empty SFZ sample.".into());
         }
-        Ok(())
-    })();
-    update(Update::Picker(picker.clone()));
-    result?;
+        let mut audio = ndms_media::Audio {
+            sample_rate: wav.sample_rate(),
+            frames: vec![[0.; 2]; wav.len()],
+        };
+        if wav
+            .read_frames(0, &mut audio.frames)
+            .map_err(|e| e.to_string())?
+            != wav.len()
+        {
+            return Err("Incomplete SFZ sample.".into());
+        }
+        samples.push(
+            PreparedAudio::stage(Arc::new(audio), wav.channels()).map_err(|e| e.to_string())?,
+        );
+    }
     check()?;
     picker.stage(
         import.program,

@@ -26,6 +26,7 @@ type Prepared = (PreparedFactoryMosaicPreset, String);
 enum Update {
     Picker(Arc<Picker>),
     Read(usize, u64),
+    Remaining(usize),
     Finished(Result<Prepared, String>),
 }
 
@@ -154,9 +155,11 @@ impl<T> Import<T> {
                 match job.updates.try_recv() {
                     Ok(Update::Picker(picker)) => self.picker = Some(picker),
                     Ok(Update::Read(done, bytes)) => {
+                        job.total = job.total.max(done);
                         job.done = done;
                         job.bytes = bytes;
                     }
+                    Ok(Update::Remaining(count)) => job.total = job.done + count,
                     Ok(Update::Finished(result)) => {
                         self.phase = match result {
                             Ok(prepared) => Phase::Ready(prepared),

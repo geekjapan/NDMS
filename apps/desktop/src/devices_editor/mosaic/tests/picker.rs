@@ -388,3 +388,47 @@ fn f1273_browser_drag_replaces_only_the_confirmed_card_and_checks_the_stamp() {
     h.session.undo(h.session.stamp()).unwrap();
     assert_eq!(h.session.document().manifest(), &before);
 }
+
+#[test]
+fn f1273_overlapping_cc_layers_can_be_selected_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Layered.sfz");
+    let base = dir.path().join("Base.wav");
+    let layer = dir.path().join("Layer.wav");
+    fs::write(
+        &source,
+        "<control> label_cc12=Mix\n\
+         <region> key=60 locc12=0 hicc12=127 sample=Base.wav\n\
+         <region> key=60 locc12=64 hicc12=127 sample=Layer.wav",
+    )
+    .unwrap();
+    synthetic_wav(&base);
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.1; 2]; 2400],
+    }
+    .write_wav(&layer)
+    .unwrap();
+    let mut h = Harness::new();
+    h.import(vec![source, base, layer]);
+    h.wait_for("Replace program");
+    h.click_edit("Replace program");
+    let single = rendered_pcm(h.session.document());
+    assert_eq!(h.zones().len(), 1);
+    h.pick("Mix 0–127", "Mix 64–127");
+    h.click_edit("Replace program");
+    assert_eq!(h.zones().len(), 2);
+    let layered = rendered_pcm(h.session.document());
+    assert!(
+        layered
+            .iter()
+            .zip(&single)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.001)
+    );
+    h.pick("Mix 64–127", "Mix 0–127");
+    h.click_edit("Replace program");
+    assert_eq!(h.zones().len(), 1);
+    assert_eq!(rendered_pcm(h.session.document()), single);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), layered);
+}
