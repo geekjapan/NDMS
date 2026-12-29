@@ -123,6 +123,14 @@ enum CheckpointTarget {
         index: usize,
         parameter: usize,
     },
+    RackMidi {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
     RhythmBank {
         track: usize,
         bank: u8,
@@ -215,6 +223,22 @@ impl CheckpointTarget {
                 AutomationTarget::Pan { track } => Self::Pan { track: row(track)? },
                 AutomationTarget::MasterVolume => Self::MasterVolume,
                 AutomationTarget::MasterPan => Self::MasterPan,
+                AutomationTarget::RackMidi {
+                    rack,
+                    chain,
+                    slot,
+                    param,
+                } => {
+                    let pos = snapshot.ids.device_position(rack)?;
+                    Self::RackMidi {
+                        track: pos.track,
+                        kind: pos.kind,
+                        index: pos.index,
+                        chain,
+                        slot,
+                        param,
+                    }
+                }
                 AutomationTarget::Device { device, param } => {
                     let position = snapshot.ids.device_position(device)?;
                     Self::Device {
@@ -249,6 +273,21 @@ impl CheckpointTarget {
             } => Command::SetDeviceParameter {
                 device: session.device_id_at_track_index(track, kind, index)?,
                 index: parameter,
+                value,
+            },
+            Self::RackMidi {
+                track,
+                kind,
+                index,
+                chain,
+                slot,
+                param,
+            } => Command::SetRackDeviceParameter {
+                rack: session.device_id_at_track_index(track, kind, index)?,
+                chain,
+                slot,
+                kind: DeviceKind::Midi,
+                index: param,
                 value,
             },
             Self::RhythmBank { track, bank } => Command::EditRhythm {
@@ -362,6 +401,27 @@ impl CommandSnapshot {
 impl Snapshot {
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
         let (target, value) = match command {
+            &Command::SetRackDeviceParameter {
+                rack,
+                chain,
+                kind: DeviceKind::Midi,
+                slot,
+                index: param,
+                value,
+            } => {
+                if !super::RackMidiLane::recordable(self, rack, chain, slot, param) {
+                    return None;
+                }
+                (
+                    AutomationTarget::RackMidi {
+                        rack,
+                        chain,
+                        slot,
+                        param,
+                    },
+                    value,
+                )
+            }
             Command::EditRhythm { track, edit } => {
                 let (param, value) = device::rhythm::automation_value(edit)?;
                 let track = self.ids.track_index(*track)?;
@@ -475,6 +535,13 @@ fn record(
             .as_f64()
             .unwrap_or(1.0),
         MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+        RackMidi { .. } => {
+            address
+                .as_ref()
+                .and_then(|a| a.rack_midi.as_ref())
+                .ok_or(SessionError::InvalidEdit("unknown rack MIDI parameter"))?
+                .before
+        }
         Device { device, param } => {
             let position = device::position(edit, device)?;
             device::parameter_before_recording(edit, position, param)?

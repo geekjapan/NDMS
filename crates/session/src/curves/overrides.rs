@@ -20,6 +20,7 @@ pub(crate) enum ManualTarget {
     Pan(TrackId),
     MasterPan,
     Parameter(DeviceId, usize),
+    RackMidi(DeviceId, usize, usize, usize),
     HostedParameter(DeviceId, crate::PluginId, u32),
     RackHostedParameter {
         rack: DeviceId,
@@ -39,6 +40,14 @@ impl ManualTarget {
             Command::SetDeviceParameter { device, index, .. } => {
                 Some(Self::Parameter(device, index))
             }
+            Command::SetRackDeviceParameter {
+                rack,
+                chain,
+                kind: DeviceKind::Midi,
+                slot,
+                index,
+                ..
+            } => Some(Self::RackMidi(rack, chain, slot, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             _ => None,
         }
@@ -84,6 +93,16 @@ impl ManualTarget {
                 let track = Some(leaf.track);
                 return locate_lane(manifest, track, |lane| {
                     leaf.active_automation_parameter(lane, plugin) == Some(parameter)
+                });
+            }
+            Self::RackMidi(rack, chain, slot, param) => {
+                let pos = ids.device_position(rack)?;
+                let host = crate::rack_edit::host(pos).ok()?;
+                return locate_lane(manifest, Some(pos.track), |lane| {
+                    lane["target"] == 4
+                        && lane["deviceIndex"] == host
+                        && lane["paramIndex"] == param
+                        && super::RackMidiLane::matches(lane, chain, slot)
                 });
             }
             Self::Parameter(device, parameter) => {
