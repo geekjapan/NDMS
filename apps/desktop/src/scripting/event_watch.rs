@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::playback::cv_monitors::CvReadback;
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -13,11 +14,17 @@ mod values;
 
 const FAILURE_LIMIT: u8 = 3;
 
+pub(crate) struct ListenerPlayback<'a> {
+    pub(crate) scene: Option<&'a Snapshot>,
+    pub(crate) cv: Option<CvReadback<'a>>,
+}
+
 pub(super) struct EventWatch {
     pub(super) listener: ListenerSession,
     pub(super) stamp: Stamp,
     playback: Playback,
     values: values::Watches,
+    cv_stream: Option<Weak<()>>,
     pending: VecDeque<Invocation>,
     active: Option<usize>,
     selection: Option<Value>,
@@ -208,13 +215,16 @@ impl EventWatch {
         Ok(())
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         ctx: &Context,
         playing: bool,
         beat: f64,
         session_clock: Option<&Snapshot>,
     ) {
+        if !self.status.iter().all(ListenerStatus::disabled) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if self.playback.playing != playing {
             self.listener.clear_preview();
             // An accepted launch can start playback before its handler is dispatched.
@@ -295,8 +305,27 @@ impl EventWatch {
         );
     }
 
-    fn observe_values(&mut self, session: &ProjectSession, ctx: &Context) {
-        self.values.observe(session, |key, value| {
+    fn update_stream(&mut self, cv: Option<CvReadback<'_>>) {
+        let next = cv.map(|readback| Arc::downgrade(readback.stream()));
+        if let Some(previous) = self.cv_stream.take()
+            && next.as_ref().is_none_or(|stream| !stream.ptr_eq(&previous))
+        {
+            self.values.reset_modulation(|key, slots| {
+                self.pending.retain(|event| event.value_key != Some(key));
+                self.active = self.active.filter(|slot| !slots.contains(slot));
+            });
+        }
+        self.cv_stream = next;
+    }
+
+    fn observe_values(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+        beat: Option<f64>,
+        cv: Option<CvReadback<'_>>,
+    ) {
+        self.values.observe(session, beat, cv, |key, value| {
             if let Some(value) = value {
                 Self::enqueue(
                     &self.listener,
@@ -487,6 +516,14 @@ impl ScriptPanel {
         if self.busy() {
             return Err("A script or event watch is already running.".into());
         }
+        if self
+            .review
+            .as_ref()
+            .and_then(|review| review.inspection.as_ref())
+            .is_some_and(|inspection| !inspection.retains_tool_grants(&self.script_calls))
+        {
+            return Err("A tool grant ended. Inspect the script again.".into());
+        }
         let review = self.verified_review(session)?;
         let host = review
             .approval
@@ -503,6 +540,7 @@ impl ScriptPanel {
         self.watch = Some(EventWatch {
             playback: Playback::new(session, listener.listeners())?,
             values: values::Watches::new(session, listener.listeners()),
+            cv_stream: None,
             status: vec![ListenerStatus::default(); listener.listeners().len()],
             pending: VecDeque::new(),
             active: None,
@@ -526,22 +564,29 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
-        session_clock: Option<&Snapshot>,
+        playback: Option<ListenerPlayback<'_>>,
         server: Option<&ndms_mcp::McpServer>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) {
+        let cv = playback.as_ref().and_then(|p| p.cv);
         if let Some(watch) = &mut self.watch {
-            watch.observe(
-                ctx,
-                transport.playing,
-                transport.position_beats,
-                session_clock,
-            );
+            watch.update_stream(cv);
         }
-        self.poll_run(session, ctx, transport, devices);
+        self.poll_run(
+            session,
+            ctx,
+            transport,
+            playback.and_then(|p| p.scene),
+            devices,
+        );
         self.poll_midi_tools(session, ctx, transport, server);
         if let Some(watch) = &mut self.watch {
-            watch.observe_values(session, ctx);
+            watch.observe_values(
+                session,
+                ctx,
+                transport.playing.then_some(transport.position_beats),
+                cv,
+            );
         }
         if self.pending.is_none()
             && let Some(watch) = &mut self.watch
@@ -626,11 +671,17 @@ impl ScriptPanel {
                     .clone()
                     .ok_or("Script approval was revoked.")?;
                 let watch = self.watch.as_mut().ok_or("Event watch has stopped.")?;
+                let tempo = session.document().manifest()["transport"]["bpm"].as_f64();
                 let outcome = watch
                     .listener
                     .apply_event(&host, session, staged)
                     .map_err(|error| error.to_string())?;
                 watch.refresh(session)?;
+                let next = session.document().manifest()["transport"]["bpm"].as_f64();
+                if watch.listener.listeners()[slot].event == "tempo" && tempo != next {
+                    // A Keep handler's own tempo write is already accounted for.
+                    watch.playback.bpm = next;
+                }
                 Ok(Completion::run(outcome, session.stamp() != before))
             });
         if result.is_err() {

@@ -563,15 +563,11 @@ impl ScriptHost {
             review.fingerprint(),
             &inspection.approval,
         )?;
-        let tool_grants = if review.kind() == BundleScriptKind::ToolPatch {
-            inspection.tool_grants.check()?;
-            inspection.tool_grants.clone()
-        } else {
-            ToolGrants::default()
-        };
+        inspection.tool_grants.check()?;
         Ok(ListenerSession {
             review: review.clone(),
-            tool_grants,
+            tool_grants: inspection.tool_grants.clone(),
+            declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
             preview: None,
@@ -656,7 +652,6 @@ impl ScriptHost {
         }
         let grants = ToolGrants(tools.iter().map(Arc::downgrade).collect());
         grants.check()?;
-        let callable = matches!(mode, RunMode::Run | RunMode::Published { .. });
         let code = Self::lower(review, tools)?;
         let mut run = self.prepare_run(
             session,
@@ -669,7 +664,7 @@ impl ScriptHost {
             arguments,
             mode,
         )?;
-        if callable {
+        if run.request.mode.allows_user_tools() {
             run.request.user_tools = Self::lower_tools(Some(review), tools)?;
         }
         run.tool_grants = grants;
@@ -2142,9 +2137,16 @@ impl ScriptHost {
         for tool in &tools {
             tool.verify_session(session)?;
         }
+        enum Preview {
+            Project(EditPreview),
+            Listener(ndms_session::ListenerEdit),
+        }
         let preview = match staged.prepared.take() {
-            Some(preview) => preview,
-            None => session.preview(staged.stamp, &staged.commands)?,
+            None if matches!(staged.mode, RunMode::Event { .. }) => {
+                Preview::Listener(session.preview_listener_edit(staged.stamp, &staged.commands)?)
+            }
+            Some(preview) => Preview::Project(preview),
+            None => Preview::Project(session.preview(staged.stamp, &staged.commands)?),
         };
         let cancelled = cancel.0.lock().unwrap();
         if *cancelled {
@@ -2286,12 +2288,13 @@ impl ScriptHost {
         } else {
             None
         };
-        let stamp = if let CommitKind::Controller(previous) = kind {
-            session.commit_controller_preview(preview, previous, tempo)?
-        } else if tempo {
-            session.commit_tempo_preview(preview)?
-        } else {
-            session.commit_preview(preview)?
+        let stamp = match (preview, kind) {
+            (Preview::Listener(edit), _) => session.commit_listener_edit(edit)?,
+            (Preview::Project(edit), CommitKind::Controller(previous)) => {
+                session.commit_controller_preview(edit, previous, tempo)?
+            }
+            (Preview::Project(edit), _) if tempo => session.commit_tempo_preview(edit)?,
+            (Preview::Project(edit), _) => session.commit_preview(edit)?,
         };
         if let Some(keep) = keep_presets {
             keep();
@@ -2385,6 +2388,15 @@ fn validate_edit_access(
     let mut destructive = Vec::new();
     let mut validate_clip_edits = false;
     for (index, edit) in output.edits.iter().enumerate() {
+        if matches!(request.mode, RunMode::Event { .. })
+            && (!edit.listener_edit()
+                || output
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|tool| tool.can == ToolAccess::Read))
+        {
+            return Err(denied());
+        }
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);

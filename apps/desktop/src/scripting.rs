@@ -23,6 +23,7 @@ mod appearance;
 mod authoring;
 mod code_editor;
 mod event_watch;
+pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
 mod library;
 mod midi_runs;
@@ -1326,6 +1327,13 @@ impl ScriptPanel {
             && review.bundle.project_index().is_some()
         {
             review.validation_error = Review::patch_error(&review.bundle, &self.script_calls);
+            if review.inspection.as_ref().is_some_and(|inspection| {
+                !inspection.listeners.is_empty()
+                    && !inspection.retains_tool_grants(&self.script_calls)
+            }) {
+                review.inspection = None;
+                self.stop_event_watch();
+            }
         }
         if let Some(draft) = &mut self.draft {
             draft.tools_changed();
@@ -2189,7 +2197,7 @@ impl ScriptPanel {
                     intent = Some(Intent::StartWatch);
                 }
                 ui.label(theme::secondary(
-                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep listeners create undoable edits.",
+                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step.",
                 ));
             }
             if review.shareable_declaration().is_some()
@@ -2341,6 +2349,9 @@ impl ScriptPanel {
                         CompletionEffect::PreparingVoice { .. } => "Preparing Rhythm preview…",
                         CompletionEffect::AwaitingPlayback(_) => {
                             "Waiting for the audio graph to respond…"
+                        }
+                        CompletionEffect::ProjectEdit if self.watch.is_some() => {
+                            "Listener changes kept without an Undo step."
                         }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
@@ -3247,6 +3258,7 @@ impl ScriptPanel {
             session,
             ctx,
             ScriptTransport::default(),
+            None,
             &mut Default::default(),
         )
     }
@@ -3256,6 +3268,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+        session_clock: Option<&ndms_realtime::Snapshot>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) -> bool {
         self.sync_project(session);
@@ -3294,6 +3307,14 @@ impl ScriptPanel {
             self.stop_event_watch();
             self.feedback = Some(Err(error));
             ctx.request_repaint();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.observe(
+                ctx,
+                transport.playing,
+                transport.position_beats,
+                session_clock,
+            );
         }
         if let Some(confirmation) = &self.confirmation {
             let stale = if confirmation.run.stamp != stamp {

@@ -101,9 +101,21 @@ pub struct ScriptInspection {
     pub(crate) tool_grants: crate::ToolGrants,
 }
 
+impl ScriptInspection {
+    /// A saved reference held by another caller must not keep a withdrawn grant usable.
+    pub fn retains_tool_grants(&self, current: &[Arc<crate::CallableTool>]) -> bool {
+        self.tool_grants.0.iter().all(|grant| {
+            current
+                .iter()
+                .any(|tool| grant.ptr_eq(&Arc::downgrade(tool)))
+        })
+    }
+}
+
 /// One explicitly started listener. Its Restore edits are a disposable session preview.
 pub struct ListenerSession {
     pub(crate) review: BundleScript,
+    pub(crate) declaration: Option<ToolDeclaration>,
     pub(crate) tool_grants: crate::ToolGrants,
     pub(crate) generation: u64,
     pub(crate) cancel: Cancellation,
@@ -211,7 +223,6 @@ impl ListenerSession {
             return Ok(None);
         }
         let permit = EventPermit(self.in_flight.clone());
-        // Lowering also validates the On run branch, which may depend on published tools.
         let tools = self.tool_grants.upgrade()?;
         let mut run = host.prepare_reviewed(
             session,
@@ -248,6 +259,9 @@ impl ListenerSession {
         }
         self.review.verify_session(session)?;
         host.verify_staged(&staged, &self.cancel)?;
+        if staged.declaration != self.declaration || staged.listeners != self.listeners {
+            return Err(ScriptError::Input("listener changed since inspection"));
+        }
         // A read-only handler must not replace another listener's temporary edits.
         if staged.commands.is_empty() {
             if staged.stamp != session.stamp() {

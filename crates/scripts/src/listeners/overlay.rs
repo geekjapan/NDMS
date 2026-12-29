@@ -2,48 +2,10 @@
 // Temporary listener edits, adapted from Nota's per-script restore journal.
 
 use super::*;
-use ndms_session::{Command, TrackId};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Volume(TrackId),
-    Pan(TrackId),
-    Send(TrackId, u8),
-    Tempo,
-}
-
-impl Target {
-    fn of(command: &Command) -> Option<Self> {
-        match *command {
-            Command::SetVolume { track, .. } => Some(Self::Volume(track)),
-            Command::SetPan { track, .. } => Some(Self::Pan(track)),
-            Command::SetSend { track, bus, .. } => Some(Self::Send(track, bus)),
-            Command::SetTempo { .. } => Some(Self::Tempo),
-            _ => None,
-        }
-    }
-
-    fn value(self, session: &ProjectSession) -> Option<f64> {
-        let data = session.document().manifest();
-        let node = |track| {
-            session
-                .track_index(track)
-                .map(|index| &data["tracks"][index])
-        };
-        Some(match self {
-            Self::Volume(track) => node(track)?["volume"].as_f64().unwrap_or(1.),
-            Self::Pan(track) => node(track)?["pan"].as_f64().unwrap_or(0.),
-            Self::Send(track, bus) => node(track)?["sends"][usize::from(bus)]
-                .as_f64()
-                .unwrap_or(0.),
-            Self::Tempo => data["transport"]["bpm"].as_f64().unwrap_or(120.),
-        })
-    }
-}
+use ndms_session::{Command, CommandSnapshot, ListenerTarget as Target};
 
 struct Change {
     target: Target,
-    before: f64,
     command: Command,
 }
 
@@ -53,6 +15,7 @@ struct Batch {
 }
 
 pub(crate) struct Overlay {
+    before: CommandSnapshot,
     preview: EditPreview,
     batches: Vec<Batch>,
 }
@@ -70,30 +33,53 @@ impl Overlay {
 }
 
 impl ListenerSession {
-    // Only replay absolute fader writes. An edit to the underlying control takes precedence.
+    // Keep commands in invocation order. Solo can depend on an earlier mute.
+    // A manual edit to the underlying control always takes precedence.
     fn carry(
-        &mut self,
+        &self,
         session: &ProjectSession,
         overwritten: &[Target],
-    ) -> (Vec<Batch>, Vec<Command>) {
-        let Some(previous) = self.preview.take().filter(Overlay::shared) else {
+    ) -> (Vec<Target>, Vec<Command>) {
+        let Some(previous) = self.preview.as_ref().filter(|overlay| overlay.shared()) else {
             return Default::default();
         };
-        let mut batches = previous.batches;
-        let mut commands = Vec::new();
+        previous
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.changes)
+            .filter(|change| {
+                !overwritten.contains(&change.target)
+                    && change.target.unchanged_since(&previous.before, session)
+            })
+            .map(|change| (change.target, change.command.clone()))
+            .unzip()
+    }
+
+    // Release old input grants only after the new batch has passed validation.
+    fn replace_preview(
+        &mut self,
+        session: &ProjectSession,
+        preview: EditPreview,
+        retained: &[Target],
+        new: Option<Batch>,
+    ) {
+        let mut batches = self
+            .preview
+            .take()
+            .map(|old| old.batches)
+            .unwrap_or_default();
         batches.retain_mut(|batch| {
-            batch.changes.retain(|change| {
-                if overwritten.contains(&change.target)
-                    || change.target.value(session) != Some(change.before)
-                {
-                    return false;
-                }
-                commands.push(change.command.clone());
-                true
-            });
+            batch
+                .changes
+                .retain(|change| retained.contains(&change.target));
             !batch.changes.is_empty()
         });
-        (batches, commands)
+        batches.extend(new);
+        self.preview = Some(Overlay {
+            before: session.command_snapshot(),
+            preview,
+            batches,
+        });
     }
 
     pub(super) fn restore(
@@ -102,41 +88,40 @@ impl ListenerSession {
         session: &ProjectSession,
         staged: &mut StagedRun,
     ) -> Result<(), ScriptError> {
-        let targets: Vec<_> = staged.commands.iter().filter_map(Target::of).collect();
-        let (mut batches, mut commands) = self.carry(session, &targets);
+        let targets = staged
+            .commands
+            .iter()
+            .map(Target::of)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ScriptError::Input("unsupported listener edit"))?;
+        let (retained, mut commands) = self.carry(session, &targets);
         if commands.len() + staged.commands.len() > crate::wire::MAX_EDITS {
             return Err(ScriptError::Input("too many simultaneous listener edits"));
         }
         commands.extend_from_slice(&staged.commands);
         let preview = session.preview(staged.stamp, &commands)?;
         host.verify_staged(staged, &self.cancel)?;
-        let mut changes = Vec::<Change>::new();
-        for command in staged.commands.iter().rev() {
-            if let Some(target) = Target::of(command)
-                && !changes.iter().any(|change| change.target == target)
-                && let Some(before) = target.value(session)
-            {
-                changes.push(Change {
-                    target,
-                    before,
-                    command: command.clone(),
-                });
-            }
-        }
-        batches.push(Batch {
+        let changes = targets
+            .into_iter()
+            .zip(commands.into_iter().skip(retained.len()))
+            .map(|(target, command)| Change { target, command })
+            .collect();
+        let batch = Batch {
             changes,
             samples: staged.sample_publication.take(),
-        });
-        self.preview = Some(Overlay { preview, batches });
+        };
+        self.replace_preview(session, preview, &retained, Some(batch));
         Ok(())
     }
 
     fn after_keep(&mut self, session: &ProjectSession, targets: &[Target]) {
-        let (batches, commands) = self.carry(session, targets);
+        let (retained, commands) = self.carry(session, targets);
         if !commands.is_empty()
             && let Ok(preview) = session.preview(session.stamp(), &commands)
         {
-            self.preview = Some(Overlay { preview, batches });
+            self.replace_preview(session, preview, &retained, None);
+        } else {
+            self.clear_preview();
         }
     }
 

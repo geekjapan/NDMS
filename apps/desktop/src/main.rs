@@ -4379,6 +4379,12 @@ impl Desktop {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
+        let playback = scripting::ListenerPlayback {
+            scene: self.playback.listener_session_clock(),
+            cv: self
+                .playback
+                .cv_readback(&workspace.session, &workspace.song.tempo),
+        };
         self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -4388,7 +4394,7 @@ impl Desktop {
                 loop_record_replace: self.recording.loop_record_replace(),
                 session_selection: None,
             },
-            self.playback.listener_session_clock(),
+            Some(playback),
             self.mcp.server.as_ref(),
             &mut self.device_editor,
         );

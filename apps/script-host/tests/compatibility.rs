@@ -297,7 +297,11 @@ fn listener_mixer_preview_restores_on_stop() {
             const [{bus}] = nota.list_returns();
             nota.set_send({trackId, returnBus: bus, level: 0.5});
             nota.set_track_color({trackId, colorIndex: 4});
+            nota.rename_track({trackId, name: "Watching"});
+            nota.set_track_mute({trackId, mute:true});
+            nota.set_track_solo({trackId, solo:true});
         });
+        on("bar", () => nota.set_tempo({bpm:135}));
         "#,
     );
     let stamp = session
@@ -330,11 +334,48 @@ fn listener_mixer_preview_restores_on_stop() {
     let preview = listener.preview(&session).unwrap().manifest();
     assert_eq!(preview["tracks"][0]["sends"][0], 0.5);
     assert_eq!(preview["tracks"][0]["colorIndex"], 4);
+    let run = listener
+        .prepare_event(&host, &session, "bar", json!({"bar": 2}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.apply_event(&host, &mut session, staged).unwrap();
+    let preview = listener.preview(&session).unwrap().manifest();
+    assert_eq!(preview["transport"]["bpm"], 135.);
+    assert_eq!(preview["tracks"][0]["sends"][0], 0.5);
+    assert_eq!(preview["tracks"][0]["colorIndex"], 4);
+    assert_eq!(preview["tracks"][0]["name"], "Watching");
+    assert_eq!(preview["tracks"][0]["solo"], true);
+    assert_eq!(preview["tracks"][0]["muteBeforeSolo"], true);
+    assert_eq!(session.stamp(), stamp);
+
+    let track = session.track_id(0).unwrap();
+    let stamp = session
+        .apply(
+            stamp,
+            &[Command::SetTrackColor {
+                track,
+                color_index: 9,
+            }],
+        )
+        .unwrap();
+    listener.refresh_preview(&session).unwrap();
+    let preview = listener.preview(&session).unwrap().manifest();
+    assert_eq!(preview["tracks"][0]["colorIndex"], 9);
+    assert_eq!(preview["tracks"][0]["name"], "Watching");
     listener.stop();
     assert!(listener.preview(&session).is_none());
     assert_eq!(session.stamp(), stamp);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Synthetic"
+    );
+    assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], 9);
     assert_eq!(session.document().manifest()["tracks"][0]["sends"][0], 0);
+    let stamp = session.undo(stamp).unwrap();
     assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], -1);
+    session.redo(stamp).unwrap();
+    assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], 9);
 }
 
 #[cfg(unix)]

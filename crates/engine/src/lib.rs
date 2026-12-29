@@ -38,6 +38,7 @@ pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
 pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
+pub use modulation::CvParameterObserver;
 pub use ndms_transport::ClickAccent;
 pub mod system_usage;
 mod thread_clock;
@@ -1361,6 +1362,12 @@ impl Renderer {
             .map_or_else(Vec::new, |modulation| {
                 modulation.observers(self.tracks.len())
             })
+    }
+
+    pub fn cv_parameter_observers(&self) -> impl Iterator<Item = &CvParameterObserver> {
+        self.modulation
+            .iter()
+            .flat_map(|modulation| modulation.targets.iter().map(|(_, target)| target))
     }
 
     /// Rebind a Scope before graph installation. The previous graph must stop writing before
