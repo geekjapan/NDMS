@@ -75,10 +75,12 @@ impl FrozenTrack {
 
     /// Replays the captured samples through the original fader, pan and routing.
     pub fn prepare(&self, sample_rate: u32) -> Result<Renderer, RenderError> {
+        let (audio, latency) =
+            ndms_engine::freeze_blob::capture_at_rate(&self.audio, self.latency, sample_rate)?;
         Renderer::prepare_frozen_tracks_with_latency(
             &self.original,
             sample_rate,
-            [(self.track, Arc::clone(&self.audio), self.latency)],
+            [(self.track, audio, latency)],
         )
     }
 

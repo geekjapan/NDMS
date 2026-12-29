@@ -32,6 +32,99 @@ fn legacy(frames: &[[f32; 2]]) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn renderer_entry_points_accept_integer_print_latencies() {
+    use ndms_engine::{StreamingPolicy, WarpCacheProvider, WarpClipId};
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    struct NoWarp;
+    impl WarpCacheProvider for NoWarp {
+        fn cache(
+            &mut self,
+            _: WarpClipId,
+            _: &Path,
+            _: ndms_clip::WarpRequest,
+        ) -> Result<Option<ndms_clip::WarpCache>, ndms_clip::ClipError> {
+            unreachable!("both tracks are frozen")
+        }
+    }
+
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"pan":-1}, {"pan":-1}]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let prints = [0_usize, 16].map(|delay| {
+        let mut frames = vec![[0.0; 2]; 64];
+        frames[3 + delay] = [0.125, 0.0];
+        let audio = Arc::new(Audio {
+            sample_rate: f64::from(RATE),
+            frames,
+        });
+        (usize::from(delay != 0), audio, delay)
+    });
+    let custom = Default::default();
+    let policy = StreamingPolicy::Memory;
+    let mut expected = [[0.0; 2]; 64];
+    expected[19] = [0.25, 0.0];
+    let mut live = Renderer::prepare_with_warp(
+        &doc,
+        RATE,
+        prints.clone(),
+        &custom,
+        policy,
+        &Default::default(),
+        &mut NoWarp,
+    )
+    .unwrap();
+    assert_eq!(live.render(64, 7).unwrap().frames, expected);
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    {
+        use ndms_engine::HostedOfflineRenderer;
+        let mut live = Renderer::prepare_with_hosted_and_frozen(
+            &doc,
+            RATE,
+            vec![],
+            &custom,
+            policy,
+            prints.clone().into_iter(),
+        )
+        .unwrap();
+        assert_eq!(live.render(64, 13).unwrap().frames, expected);
+        for mut offline in [
+            HostedOfflineRenderer::prepare_with_frozen(
+                &doc,
+                RATE,
+                vec![],
+                Default::default(),
+                &custom,
+                policy,
+                prints.to_vec(),
+            )
+            .unwrap(),
+            HostedOfflineRenderer::prepare_with_frozen_in_mode(
+                &doc,
+                RATE,
+                vec![],
+                Default::default(),
+                &custom,
+                policy,
+                prints,
+                false,
+            )
+            .unwrap(),
+        ] {
+            let mut output = [[0.0; 2]; 64];
+            offline.process(&mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+}
+
 fn mapped_print() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(-12_000_f64).to_ne_bytes());
@@ -142,6 +235,26 @@ fn reads_staged_frozen_audio_before_bundle_save() {
             ]
         );
     }
+}
+
+#[test]
+fn a_short_legacy_print_keeps_its_last_sample_and_delayed_return() {
+    let doc = ProjectDocument::new();
+    let bytes = legacy(&[[0.0; 2], [0.25, 0.0]]);
+    let (doc, reference) = doc.with_plugin_state(&bytes).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"frozenState":reference, "pan":-1, "sends":[0.5],
+         "devices":[{"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]}]},
+        {"type":2, "returnIndex":0, "pan":-1}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.duration_frames(), 18);
+    let mut expected = [[0.0; 2]; 18];
+    expected[1] = [0.25, 0.0];
+    expected[17] = [0.125, 0.0];
+    assert_eq!(renderer.render(18, 7).unwrap().frames, expected);
 }
 
 #[test]

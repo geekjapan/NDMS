@@ -153,8 +153,14 @@ impl Harness {
         assert!(levels[1 + channel].unwrap().peak[channel] > 0.01);
         assert!(main.unwrap().peak[1 - channel] < 0.0001);
         assert_eq!(levels[2 - channel].unwrap().peak, [0.0; 2]);
-        let rails = mixer_rects(&frame, &[theme::WELL]);
-        let fills = mixer_rects(&frame, &[theme::GREEN, theme::WARNING, theme::DANGER]);
+        let well = theme::role_color("Well", theme::color(theme::WELL));
+        let zones = [
+            theme::role_color("MeterSafe", theme::GREEN),
+            theme::role_color("MeterHot", theme::WARNING),
+            theme::role_color("MeterOver", theme::DANGER),
+        ];
+        let rails = mixer_rects(&frame, &[well]);
+        let fills = mixer_rects(&frame, &zones);
         assert_eq!(rails.len(), 6);
         for (rail, peak) in rails
             .iter()

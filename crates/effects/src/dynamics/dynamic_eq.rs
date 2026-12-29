@@ -724,7 +724,7 @@ impl Processor for DynamicEq {
         let meter = self
             .meter
             .get_or_insert_with(|| Meter::new(self.rate, latency));
-        meter.set_controls(self.params[125], self.params[127], self.params[129]);
+        meter.set_controls(&self.params);
     }
 
     fn observed_layers(&self) -> Option<crate::LayerWaves> {
@@ -780,7 +780,7 @@ impl Processor for DynamicEq {
                 self.dirty = true;
                 self.quiet = 0;
                 if let Some(meter) = &self.meter {
-                    meter.set_controls(self.params[125], self.params[127], self.params[129]);
+                    meter.set_controls(&self.params);
                 }
             }
         }

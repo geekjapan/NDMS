@@ -42,14 +42,14 @@ impl Editor {
             ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
         let canvas = Rect::from_min_max(pos2(grid.canvas.left(), lane.top()), lane.max);
         let painter = ui.painter().with_clip_rect(canvas);
-        painter.rect_filled(canvas, 0.0, WELL);
+        painter.rect_filled(canvas, 0.0, themed(WELL));
         clips.paint_gaps(&painter, grid, canvas);
         ui.painter().text(
             lane.left_center(),
             Align2::LEFT_CENTER,
             "Velocity",
             numeric(10.0),
-            MUTED,
+            themed(MUTED),
         );
         let mut stems = Vec::new();
         let stamp = clips.active.target.session.stamp();
@@ -64,7 +64,7 @@ impl Editor {
         {
             let active = clip.target.id == clips.active.target.id;
             let colour = mix(
-                WELL,
+                themed(WELL),
                 track_color(clip.target.track.color),
                 if active { 0.8 } else { 0.25 },
             );
@@ -78,7 +78,7 @@ impl Editor {
                         continue;
                     };
                     let colour = if !clip.locked && self.selected_notes.contains(&note.id) {
-                        AMBER
+                        themed(AMBER)
                     } else {
                         colour
                     };
@@ -254,8 +254,11 @@ impl Editor {
                 if let Command::SetNoteVelocity { note, velocity } = edit {
                     for (_, cap) in stems.iter().filter(|(n, _)| n.id == *note) {
                         let tip = pos2(cap.x, bottom - height * *velocity as f32);
-                        painter.line_segment([tip, pos2(cap.x, bottom)], Stroke::new(2., AMBER));
-                        painter.circle_filled(tip, 3., AMBER);
+                        painter.line_segment(
+                            [tip, pos2(cap.x, bottom)],
+                            Stroke::new(2., themed(AMBER)),
+                        );
+                        painter.circle_filled(tip, 3., themed(AMBER));
                     }
                 }
             }

@@ -212,7 +212,7 @@ pub(super) fn plot(output: &FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == WELL => Some(r.rect),
+            Shape::Rect(r) if r.fill == crate::theme::color(WELL) => Some(r.rect),
             _ => None,
         })
         .expect("effect graph")
@@ -269,6 +269,54 @@ pub(super) fn drag(
         assert!(edits.is_empty(), "{edits:?}");
     }
     frame(ctx, session, vec![button(end, false)]).1
+}
+
+#[test]
+fn f1898_light_crush_dial_follows_the_accent_through_drag_undo_and_reopen() {
+    use crate::theme::{self, Accent, Appearance, ColorMode};
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let original = song.document().manifest().clone();
+    let appearance = Appearance {
+        color_mode: ColorMode::Light,
+        accent: Accent::Violet,
+        ..Default::default()
+    };
+    theme::apply_appearance(&ctx, false, appearance);
+    let first = frame(&ctx, &song, vec![]).0;
+    let title = editor::text_position(&first.shapes, "Bits");
+    let field = editor::text_position(&first.shapes, "13.7 bit");
+    let knob = title.lerp(field, 0.5);
+    let accent = ctx.style().visuals.selection.stroke.color;
+    let live = |frame: &FullOutput| {
+        frame.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Path(path)
+                if path.stroke.width == 2.5 && path.stroke.color == egui::epaint::ColorMode::Solid(accent)
+                    && path.visual_bounding_rect().expand(16.).contains(knob))
+        })
+    };
+    assert!(!live(&first));
+    assert!(live(&frame(&ctx, &song, vec![Event::PointerMoved(knob)]).0));
+    frame(&ctx, &song, vec![button(knob, true)]);
+    let end = knob - egui::vec2(0., 35.);
+    let (dragging, commands) = frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    assert!(commands.is_empty());
+    assert!(live(&dragging));
+    let commands = frame(&ctx, &song, vec![button(end, false)]).1;
+    assert_eq!(commands.len(), 1);
+    song.apply(song.stamp(), &commands).unwrap();
+    let edited = song.document().manifest().clone();
+    assert_ne!(edited, original);
+    theme::apply(&ctx, true);
+    assert!(!live(&frame(&ctx, &song, vec![]).0));
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &edited);
+    assert_eq!(
+        reopen(&song).document().manifest()["tracks"],
+        edited["tracks"]
+    );
 }
 
 #[test]
@@ -1473,3 +1521,5 @@ fn reentering_a_dial_after_enter_replaces_the_text_and_tab_preserves_other_value
     let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
     assert!((params[0].as_f64().unwrap() - 4. / 23.).abs() < 1e-6);
 }
+
+pub(super) mod eq_pcm;

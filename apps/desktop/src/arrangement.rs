@@ -118,7 +118,10 @@ struct ClipBody<'a> {
     start_beat: f64,
     selected: bool,
     response: Option<&'a egui::Response>,
-    adsr_edit: Option<audio_view::AdsrInteraction>,
+    adsr_edit: Option<(
+        audio_view::AdsrInteraction,
+        Option<audio_tools::RetainedTime>,
+    )>,
 }
 
 pub struct Arrangement {
@@ -2054,6 +2057,7 @@ impl Arrangement {
                             scale,
                         },
                         self.waveform_detail(ui, audio.id, true),
+                        None,
                     );
                 }
             }
@@ -2599,31 +2603,55 @@ impl Arrangement {
         let key = Some(track.id);
         let show_key = self.automation_mode
             || self.automation.shows(false, key)
-            || !crate::song::array(&tracks[track.number - 1]["automation"]).is_empty();
-        if show_key && !compact {
-            let rect = Rect::from_min_size(rect.left_top() + vec2(7.0, 36.0), vec2(23.0, 20.0));
-            self.lane_switch(ui, key, rect, session, &track.title);
-        }
-        let title_y = if compact {
-            if frozen {
-                6.0
-            } else {
-                (content_bottom - rect.top()) / 2.0
-            }
-        } else {
-            23.0
-        };
+            || crate::song::array(&route["automation"])
+                .iter()
+                .any(|lane| !crate::song::array(&lane["points"]).is_empty());
         let picker = Rect::from_min_max(
-            rect.min + vec2(33., 35.),
+            rect.min
+                + if compact {
+                    vec2(6., 24.)
+                } else {
+                    vec2(33., 35.)
+                },
             pos2(target.right() - 3., content_bottom),
         );
-        let show_picker = !compact
-            && !frozen
+        let title_center = if picker.height() >= 20. || frozen {
+            12.
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
+        if show_key {
+            let offset = if compact {
+                // The fold mark leads a group's title row, so its key sits after the mark.
+                vec2(
+                    if track.kind == "Group" { 28. } else { 6. },
+                    title_center - 10.,
+                )
+            } else {
+                vec2(7., 36.)
+            };
+            let size = vec2(if compact { 20. } else { 23. }, 20.);
+            let button = Rect::from_min_size(rect.min + offset, size);
+            self.lane_switch(ui, key, button, session, &track.title);
+        }
+        let show_picker = !frozen
             && picker.width() >= 44.
+            && picker.height() >= 20.
             && self.automation.shows(self.automation_mode, key);
+        let title_y = if !compact {
+            23.
+        } else if frozen {
+            6.
+        } else if show_picker {
+            title_center
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
         let link_on_title = group_link.is_some() && (compact || show_picker);
-        let short_title =
-            processing_audio || compact && frozen || link_on_title || target.width() < 66.0;
+        let short_title = processing_audio
+            || compact && (frozen || show_key)
+            || link_on_title
+            || target.width() < 66.0;
         if track.kind == "Group" {
             let area = Rect::from_center_size(
                 pos2(rect.left() + 17., rect.top() + title_y),
@@ -2655,7 +2683,9 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if track.kind == "Group" {
+        let title_x = if track.kind == "Group" && compact && show_key {
+            51.0
+        } else if track.kind == "Group" || compact && show_key {
             29.0
         } else if short_title {
             6.0
@@ -2746,6 +2776,8 @@ impl Arrangement {
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            picker_ui.spacing_mut().interact_size.y =
+                ui.spacing().interact_size.y.min(picker.height());
             self.lanes.picker(
                 &mut picker_ui,
                 session,
@@ -2775,7 +2807,7 @@ impl Arrangement {
         }
         if frozen {
             let (x, y, height, size) = if compact {
-                (6.0, 12.0, 12.0, 10.0)
+                (title_x, 12.0, 12.0, 10.0)
             } else {
                 (title_x, 50.0, 16.0, 11.0)
             };
@@ -2795,7 +2827,7 @@ impl Arrangement {
             );
         }
         let link_rect = if let Some(linked) = group_link {
-            let (y, height) = if show_picker {
+            let (y, height) = if show_picker && !compact {
                 let height = ui.spacing().interact_size.y.max(20.0);
                 (picker.top() - height - 2.0, height)
             } else if compact {
@@ -2978,7 +3010,11 @@ impl Arrangement {
             )
         });
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, clip.end - clip.start);
+        let retained = audio_tools::RetainedTime::read(authored);
+        let shape_length = retained.as_ref().map_or(clip.end - clip.start, |time| {
+            time.local(&song.tempo, clip.end)
+        });
+        let adsr_frame = clip_adsr_frame(rect, shape_length);
         let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
             audio_view::adsr_interaction(
                 &response,
@@ -3537,7 +3573,7 @@ impl Arrangement {
                 start_beat: clip.start,
                 selected,
                 response: Some(&response),
-                adsr_edit,
+                adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
     }
@@ -3588,7 +3624,6 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, length);
         let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
@@ -3738,14 +3773,24 @@ impl Arrangement {
                     return;
                 }
                 let mut audio = AudioWaveform::read(item, waveform, authored, start_beat, length);
-                let mut edit = adsr_edit.unwrap_or_else(|| {
-                    audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
+                let (mut edit, retained) = adsr_edit.unwrap_or_else(|| {
+                    (
+                        audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored)),
+                        audio_tools::RetainedTime::read(authored),
+                    )
                 });
+                let shape_length = retained
+                    .as_ref()
+                    .map_or(length, |time| time.local(&song.tempo, clip.end));
+                let adsr_frame = clip_adsr_frame(rect, shape_length);
                 if selected
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
                 {
-                    edit.preview = preview;
+                    match preview {
+                        audio_view::EditorShape::Adsr(adsr) => edit.preview = adsr,
+                        audio_view::EditorShape::Volume(points) => audio.volume = points.to_vec(),
+                    }
                 }
                 audio.adsr = edit.preview;
                 audio.paint(
@@ -3754,6 +3799,7 @@ impl Arrangement {
                     detail,
                     scene,
                     self.waveform_detail(ui, id, response.is_none()),
+                    retained.as_ref(),
                 );
                 adsr_frame.paint(
                     &painter,

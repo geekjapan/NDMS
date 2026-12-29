@@ -99,7 +99,7 @@ impl VisibleNote<'_> {
             let mut shade = Mesh::default();
             shade.reserve_vertices(pressure.len() * 2);
             shade.reserve_triangles((pressure.len() - 1) * 2);
-            let color = WELL.gamma_multiply(0.4);
+            let color = themed(WELL).gamma_multiply(0.4);
             for top in pressure {
                 let i = shade.vertices.len() as u32;
                 shade.colored_vertex(top, color);
@@ -118,10 +118,12 @@ impl VisibleNote<'_> {
         if bend.len() > 1 {
             let line = |points, color| Shape::line(points, Stroke::new(1.25, color));
             if selected {
-                painter.add(line(bend.clone(), AMBER));
-                painter.with_clip_rect(self.rect).add(line(bend, BASE));
+                painter.add(line(bend.clone(), themed(AMBER)));
+                painter
+                    .with_clip_rect(self.rect)
+                    .add(line(bend, themed(BASE)));
             } else {
-                painter.add(line(bend, INK));
+                painter.add(line(bend, themed(INK)));
             }
         }
     }

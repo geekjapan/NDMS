@@ -49,7 +49,7 @@ use crate::arrangement::{
 };
 use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
-use crate::theme::*;
+use crate::theme::{color as themed, *};
 
 const PIANO_GUTTER: f32 = 44.0;
 const PITCH_ROW: f32 = 13.0;
@@ -497,7 +497,7 @@ impl Editor {
             audio_view::publish_editor_preview(ui.ctx(), None);
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         commands
     }
 
@@ -545,10 +545,10 @@ impl Editor {
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
             commands.into_iter().partition(|command| {
                 matches!(
@@ -643,7 +643,7 @@ impl Editor {
             if chain_height > 8.0 {
                 let chain = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
                 ui.painter()
-                    .hline(chain.x_range(), split, Stroke::new(1.0, LINE));
+                    .hline(chain.x_range(), split, Stroke::new(1.0, themed(LINE)));
                 let mut chain_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt("devices")
@@ -653,7 +653,7 @@ impl Editor {
                 show_chain(&mut chain_ui, track, &mut commands);
             }
             ui.advance_cursor_after_rect(bounds);
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
         };
         if class == egui::ViewportClass::Embedded {
             egui::Window::new("Clip editor")
@@ -677,9 +677,14 @@ impl Editor {
         (commands, displayed_track)
     }
 
-    fn publish_adsr_preview(&self, ctx: &Context) {
-        let draft = self.adsr_drag.and_then(audio_view::AdsrDrag::draft);
-        audio_view::publish_editor_preview(ctx, draft.or(self.adsr_value_preview));
+    fn publish_shape_preview(&self, ctx: &Context) {
+        let draft = self
+            .adsr_drag
+            .and_then(audio_view::AdsrDrag::draft)
+            .or(self.adsr_value_preview)
+            .map(|(id, stamp, adsr)| (id, stamp, audio_view::EditorShape::Adsr(adsr)))
+            .or_else(|| self.audio_tools.volume_preview());
+        audio_view::publish_editor_preview(ctx, draft);
     }
 
     fn content(
@@ -1833,9 +1838,13 @@ impl Editor {
         grid.first = self.first;
         grid.zoom = self.zoom;
         let painter = ui.painter().with_clip_rect(area);
-        painter.rect_filled(area, 3.0, WELL);
+        painter.rect_filled(area, 3.0, themed(WELL));
         let body = painter.with_clip_rect(canvas);
         let key_painter = painter.with_clip_rect(keys);
+        let key_black = role_color("KeyBlack", themed(WELL));
+        let key_white = role_color("KeyWhite", themed(SELECTED));
+        let accent = themed(AMBER);
+        let pressed_ink = role_color("TextOnAccent", contrast_ink(accent));
         for row in grid.visible_rows() {
             let pitch = pitches.pitch(row);
             let top = grid.y(pitch);
@@ -1848,11 +1857,11 @@ impl Editor {
             );
             let held = self.pressed_pitches & (1 << pitch) != 0;
             let key_fill = if held {
-                AMBER
+                accent
             } else if black {
-                CONTROL
+                key_black
             } else {
-                SELECTED
+                key_white
             };
             key_painter.rect_filled(key, 0.0, key_fill);
             if held
@@ -1873,17 +1882,17 @@ impl Editor {
                     Align2::LEFT_CENTER,
                     name,
                     numeric((grid.row_height - 2.0).clamp(6.0, 9.0)),
-                    if held { BASE } else { MUTED },
+                    if held { pressed_ink } else { themed(MUTED) },
                 );
             }
             let tone = if in_scale && usize::from(pitch) % 12 == self.scale.root {
-                mix(PANEL, SELECTED, 0.5)
+                mix(themed(PANEL), themed(SELECTED), 0.5)
             } else if in_scale {
-                PANEL
+                themed(PANEL)
             } else if black {
-                WELL
+                key_black
             } else {
-                CANVAS
+                themed(CANVAS)
             };
             body.rect_filled(
                 Rect::from_min_size(
@@ -1891,10 +1900,10 @@ impl Editor {
                     vec2(canvas.width(), grid.row_height - 1.0),
                 ),
                 0.0,
-                if held { mix(tone, AMBER, 0.19) } else { tone },
+                if held { mix(tone, accent, 0.19) } else { tone },
             );
             if pitch.is_multiple_of(12) {
-                body.hline(canvas.x_range(), top, Stroke::new(1.0, SUBTLE));
+                body.hline(canvas.x_range(), top, Stroke::new(1.0, themed(SUBTLE)));
             }
         }
         draw_time_grid(
@@ -1942,11 +1951,11 @@ impl Editor {
         if let Some(beat) = self.seek.map(|beat| beat - clips.origin).or(cursor) {
             let x = grid.x(beat);
             if canvas.x_range().contains(x) {
-                body.vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+                body.vline(x, canvas.y_range(), Stroke::new(1.0, themed(AMBER)));
                 painter.vline(
                     x,
                     area.top()..=area.top() + TIME_HEADER,
-                    Stroke::new(1.0, AMBER),
+                    Stroke::new(1.0, themed(AMBER)),
                 );
             }
         }
@@ -2181,9 +2190,9 @@ impl Editor {
                 rect,
                 2.0,
                 if selected {
-                    AMBER
+                    themed(AMBER)
                 } else if note_mutes.get(index) == Some(&true) {
-                    MUTED
+                    themed(MUTED)
                 } else if self.clip_panel.articulation_colours {
                     articulation.map_or(color, |entry| articulation::swatch(entry))
                 } else {
@@ -2202,10 +2211,10 @@ impl Editor {
                 shown.paint_expression(&body, grid, selected, expression_preview.get(&note.id));
             }
             if art_id != 0 && articulation.is_none() {
-                body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
+                body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, themed(DANGER));
             }
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
-                body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
+                body.rect_stroke(rect, 2.0, Stroke::new(1.0, themed(INK)), StrokeKind::Inside);
             }
         }
         if let Some(point) = handle_hover
@@ -2474,7 +2483,12 @@ impl Editor {
             return;
         }
         if grid_focused {
-            painter.rect_stroke(area, 3.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            painter.rect_stroke(
+                area,
+                3.0,
+                Stroke::new(1.0, themed(SUBTLE)),
+                StrokeKind::Inside,
+            );
             if gesture || escape {
                 return;
             }
@@ -3189,11 +3203,18 @@ impl Editor {
             .and_then(|source| warp::Timing::read(target, source, true, 0.));
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
-        let anchor = target.clip.start - number(&target.data["loopTiming"]["offset"], 0.);
-        let begin = tempo.seconds_at(anchor);
+        let retained = audio_tools::RetainedTime::read(target.data);
+        let (clock, anchor) = retained.as_ref().map_or(
+            (
+                tempo,
+                target.clip.start - number(&target.data["loopTiming"]["offset"], 0.),
+            ),
+            |time| (&time.clock, time.anchor),
+        );
+        let begin = clock.seconds_at(anchor);
         let source_length = |frames: f64| {
             wave.map_or(0., |wave| {
-                tempo.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
+                clock.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
                     - anchor
             })
         };
@@ -3202,6 +3223,7 @@ impl Editor {
             mapping
                 .as_ref()
                 .map_or_else(|| source_length(length as f64), warp::Timing::length),
+            retained.as_ref(),
         );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
@@ -3266,15 +3288,20 @@ impl Editor {
             (Section::EnvelopeShapes, 7.0),
             (Section::EnvelopeCleanUp, 6.0),
         ];
-        let keep_envelope_section = self.audio_tools.envelope();
-        let mut adsr_handles = false;
+        let show_point_sections = self.audio_tools.envelope();
+        let adsr_length = if retained.is_some() {
+            material.shape_length
+        } else {
+            target.clip.end - target.clip.start
+        };
+        let mut inline_adsr = false;
         let mut value_preview = None;
         let bounds = if panel.shown {
             side_panel::show(
                 ui,
                 self.clip_panel_side,
                 &mut panel,
-                if keep_envelope_section {
+                if show_point_sections {
                     &sample_sections
                 } else {
                     &sample_sections[..4]
@@ -3292,8 +3319,7 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_handles = picked;
-                        adsr_control(ui, target, out, true, &mut value_preview);
+                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3314,7 +3340,7 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
+            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(ui, target, wave, source, material.length, out);
             }
@@ -3324,18 +3350,16 @@ impl Editor {
         self.adsr_value_preview =
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
-        self.audio_tools.bar(ui, target, material, out);
-        if keep_envelope_section != self.audio_tools.envelope() {
-            self.clip_panel.audio.envelope(self.audio_tools.envelope());
-        }
-        let adsr_handles = adsr_handles && !self.audio_tools.envelope();
+        self.audio_tools
+            .bar(ui, target, material, &mut self.clip_panel.audio, out);
+        let adsr_handles = self.audio_tools.adsr() || inline_adsr && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;
         }
         let Some(wave) = wave else {
             self.audio_tools.cancel();
             if wave_result.is_some() {
-                ui.colored_label(DANGER, "Source audio is missing or unreadable.");
+                ui.colored_label(themed(DANGER), "Source audio is missing or unreadable.");
             } else {
                 ui.label(secondary("Reading source audio…"));
             }
@@ -3343,7 +3367,10 @@ impl Editor {
         };
         if length == 0 {
             self.audio_tools.cancel();
-            ui.colored_label(DANGER, "No audio frames in the selected source range.");
+            ui.colored_label(
+                themed(DANGER),
+                "No audio frames in the selected source range.",
+            );
             return;
         }
         if let Some(mapping) = mapping {
@@ -3351,7 +3378,7 @@ impl Editor {
                 ui,
                 target,
                 wave,
-                mapping,
+                (mapping, retained.as_ref()),
                 (position, &mut self.seek),
                 &mut self.grid_settings,
                 self.show_time,
@@ -3414,11 +3441,11 @@ impl Editor {
         }
         let rate = f64::from(wave.sample_rate) * ratio;
         let shown_length = source_length(played);
-        let material = audio_tools::Material::new(target, shown_length);
+        let material = audio_tools::Material::new(target, shown_length, retained.as_ref());
         let played_at = |x| axis.at(x) - window.played_start();
         let x_at = |frames| axis.x(frames + window.played_start());
-        let beat_at =
-            |x| material.origin + (tempo.beat_at_seconds(begin + played_at(x) / rate) - anchor);
+        let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
+        let beat_at = |x| material.song_beat(local_at(x));
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
                 pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
@@ -3445,7 +3472,7 @@ impl Editor {
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
-            clock: Some((tempo, anchor)),
+            clock: Some((clock, anchor)),
         };
         self.seek = self.audio_tools.scrub_waveform(
             &response,
@@ -3482,13 +3509,15 @@ impl Editor {
             self.anchor = 0.0;
         }
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 4.0, WELL);
-        let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+        painter.rect_filled(rect, 4.0, themed(WELL));
+        let shown = self
+            .audio_tools
+            .envelopes(&response, target, edit_frame, position, out);
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
         painter.hline(
             wave_area.x_range(),
             wave_area.center().y,
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, themed(GRID)),
         );
         if envelope {
             edit_frame.paint_grid(&painter);
@@ -3503,16 +3532,16 @@ impl Editor {
             wave_area,
             detail,
             (WaveformStyle::Smooth, track_color(target.track.color)),
-            edit.preview != ClipAdsr::default() || !volume.is_empty(),
+            edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
             |x| source_at(x) - base,
             |x| {
-                let beat = beat_at(x) - material.origin;
+                let beat = local_at(x);
                 if !(0. ..=shown_length).contains(&beat) {
                     return *gain as f32;
                 }
                 *gain as f32
                     * material.gain(edit.preview, beat, adsr_handles)
-                    * audio_tools::volume_at(&volume, beat)
+                    * audio_tools::volume_at(&shown.volume, beat)
             },
         );
         material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
@@ -3522,7 +3551,7 @@ impl Editor {
             target.song,
             self.show_time,
             [beat_at(rect.left()), beat_at(rect.right())],
-            |beat| x_at((tempo.seconds_at(anchor + (beat - material.origin)) - begin) * rate),
+            |beat| x_at((clock.seconds_at(anchor + material.local_beat(beat)) - begin) * rate),
         );
         if brackets {
             window.paint(&painter, wave_area, axis);
@@ -3531,26 +3560,28 @@ impl Editor {
             painter.vline(
                 edit_frame.x(local),
                 rect.y_range(),
-                Stroke::new(1.0, SUBTLE),
+                Stroke::new(1.0, themed(SUBTLE)),
             );
         }
         if self.anchor > 0.0 && (1..length).contains(&split_frame) {
             let x = x_at(split_frame as f64);
-            painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
+            painter.vline(x, rect.y_range(), Stroke::new(1.0, themed(AMBER)));
             painter.text(
                 pos2(x + 5.0, rect.top() + 3.0),
                 Align2::LEFT_TOP,
                 format!("{split_frame} fr"),
                 numeric(10.0),
-                AMBER,
+                themed(AMBER),
             );
         }
-        if envelope {
-            self.audio_tools
-                .interact(&response, target, edit_frame, position, out);
-        }
+        self.audio_tools.paint(&response, edit_frame, &shown);
         if response.has_focus() {
-            painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(1.0, themed(SUBTLE)),
+                StrokeKind::Inside,
+            );
         }
     }
 }
@@ -3585,13 +3616,13 @@ fn paint_audio_ruler(
         if !ruler.x_range().contains(x) {
             continue;
         }
-        painter.vline(x, ruler.y_range(), Stroke::new(1.0, SUBTLE));
+        painter.vline(x, ruler.y_range(), Stroke::new(1.0, themed(SUBTLE)));
         painter.text(
             pos2(x + 4.0, ruler.top() + 1.0),
             Align2::LEFT_TOP,
             bar.saturating_add(1).to_string(),
             numeric(10.0),
-            MUTED,
+            themed(MUTED),
         );
     }
 }
@@ -3678,12 +3709,12 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
+    displayed_length: f64,
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
     let current = audio_view::read_adsr(target.data);
-    let displayed_length = target.clip.end - target.clip.start;
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);
@@ -4005,14 +4036,14 @@ fn roll_scrollbar(
     }
     let x = bar.left() + ((*first - min) * scale) as f32;
     let painter = ui.painter();
-    painter.rect_filled(bar, 2., WELL);
+    painter.rect_filled(bar, 2., themed(WELL));
     painter.rect_filled(
         Rect::from_min_size(pos2(x, bar.top() + 1.), vec2(thumb, bar.height() - 2.)),
         3.,
         if response.hovered() || manual {
-            MUTED
+            themed(MUTED)
         } else {
-            SUBTLE
+            themed(SUBTLE)
         },
     );
     manual
@@ -4047,20 +4078,20 @@ fn draw_time_grid(
         painter.vline(
             grid.x(beat - origin),
             grid.canvas.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, themed(GRID)),
         );
     }
     let mut last_label = f32::NEG_INFINITY;
     for (bar, beat) in lines.bars {
         let x = grid.x(beat - origin);
-        painter.vline(x, area.y_range(), Stroke::new(1.0, LINE));
+        painter.vline(x, area.y_range(), Stroke::new(1.0, themed(LINE)));
         if !show_time && x >= grid.canvas.left() && x > last_label + 29.0 {
             painter.text(
                 pos2(x + 4.0, area.top() + 2.0),
                 Align2::LEFT_TOP,
                 bar.to_string(),
                 numeric(10.0),
-                MUTED,
+                themed(MUTED),
             );
             last_label = x;
         }
@@ -4069,7 +4100,7 @@ fn draw_time_grid(
         painter.vline(
             grid.x(beat - origin),
             grid.canvas.y_range(),
-            Stroke::new(2.0, GRID),
+            Stroke::new(2.0, role_color("BorderStrong", themed(SUBTLE))),
         );
     }
     if show_time {
@@ -4089,7 +4120,7 @@ fn draw_time_grid(
     painter.vline(
         grid.x(clips.length),
         area.y_range(),
-        Stroke::new(1.0, SUBTLE),
+        Stroke::new(1.0, themed(SUBTLE)),
     );
 }
 
@@ -4180,8 +4211,13 @@ fn take_key_input(
 }
 
 fn paint_note_preview(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, 2.0, AMBER_WELL);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+    painter.rect_filled(rect, 2.0, themed(AMBER_WELL));
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0, themed(AMBER)),
+        StrokeKind::Inside,
+    );
 }
 
 fn group_note_delta(
@@ -5061,7 +5097,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.fill == WELL && rect.rect.width() > 800.0 => {
+                Shape::Rect(rect) if rect.fill == themed(WELL) && rect.rect.width() > 800.0 => {
                     Some(rect.rect.center())
                 }
                 _ => None,
@@ -5946,7 +5982,7 @@ mod tests {
         assert!(commands.is_empty());
         let ghost = |frame: &egui::FullOutput| {
             frame.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == AMBER_WELL && rect.rect.contains(moved))
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == themed(AMBER_WELL) && rect.rect.contains(moved))
         })
         };
         assert!(ghost(&preview));
@@ -5954,7 +5990,7 @@ mod tests {
         assert!(commands.is_empty());
         assert!(!ghost(&cancelled));
         assert!(cancelled.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == AMBER && rect.rect == note_rect)
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == themed(AMBER) && rect.rect == note_rect)
         }));
         assert!(frame(vec![click(moved, false)]).1.is_empty());
         assert!(!session.can_undo());

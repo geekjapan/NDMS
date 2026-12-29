@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    Client, McpServer, ProjectDocument, ProjectSession, Value, json, owner, recent, result,
+    Client, McpServer, ProjectDocument, ProjectSession, Value, json, owner, owner_at, recent,
+    result,
 };
 
 fn with_keys(scenario: impl FnOnce(Client, Value) + Send) {
@@ -354,5 +355,102 @@ fn f2204_keys_rates_and_effect_switches_follow_the_requested_units() {
         }
         assert_eq!(param(&off, "tremrate"), param(&patch, "tremrate"));
         assert_eq!(param(&off, "volume"), 0.17235477);
+    });
+}
+
+#[test]
+fn f1264_keys_live_values_need_current_diagnostics_transport_and_instrument() {
+    let clip = |pitch| {
+        json!([{"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+            {"pitch":pitch,"start":0,"length":4,"velocity":0.8}]}])
+    };
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":16},"midiClips":clip(61)},
+            {"type":1,"instrument":{"kind":11},"midiClips":clip(72)}
+        ]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let device = json!({"track":track,"chain":"instrument"});
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let running = renderer.observe_instruments().unwrap().unwrap();
+    renderer.process(&mut [[0.; 2]; 2048]);
+    let mut scope = [0.; 9];
+    assert_eq!(running.scope(0, &mut scope), 9);
+    let peak = f64::from(scope[6].max(scope[7]));
+    let sounding = json!([1, 1, "C#4", (200. * peak.log10()).round_ties_even() / 10.]);
+    let silent = json!([0, 0, "", -120.0]);
+
+    let mut server = McpServer::start(0).unwrap();
+    let diagnose = |server: &mut McpServer| {
+        let view = ndms_mcp::EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48_000,
+            xruns: 0,
+            cpu_load: None,
+        };
+        server.set_engine_diagnostics(Some(view)).unwrap();
+    };
+    let share = |server: &mut McpServer, playing, graph_track| {
+        let running = running.clone();
+        server.set_instrument_reader(stamp, playing, move |_, id| {
+            assert_eq!(id, track);
+            running.instrument_scope(graph_track).cloned()
+        });
+    };
+    let values = |state: &Value| {
+        let r = &state["readouts"];
+        json!([
+            r["activeVoices"],
+            r["heldNotes"],
+            r["lastNote"],
+            r["outputPeakDb"]
+        ])
+    };
+    let read = |server: &mut McpServer, session: &mut ProjectSession, playing| {
+        owner_at(server, session, playing, |client| {
+            values(&result(&client.tool(
+                "get_device_state",
+                json!({"device":device}),
+                None,
+            )))
+        })
+    };
+
+    share(&mut server, true, 0);
+    assert_eq!(read(&mut server, &mut session, true), silent);
+    diagnose(&mut server);
+    assert_eq!(read(&mut server, &mut session, true), silent);
+    share(&mut server, true, 0);
+    assert_eq!(read(&mut server, &mut session, true), sounding);
+    assert_eq!(read(&mut server, &mut session, false), silent);
+    share(&mut server, false, 0);
+    assert_eq!(read(&mut server, &mut session, false), sounding);
+    assert_eq!(read(&mut server, &mut session, true), silent);
+    // Flux is running with the same number of scope values.
+    share(&mut server, true, 1);
+    assert_eq!(read(&mut server, &mut session, true), silent);
+    share(&mut server, true, 0);
+    server.set_engine_diagnostics(None).unwrap();
+    assert_eq!(read(&mut server, &mut session, true), silent);
+
+    diagnose(&mut server);
+    share(&mut server, true, 0);
+    owner(&mut server, &mut session, |client| {
+        let edit = |args: Value| {
+            let mut args = args;
+            args["device"] = device.clone();
+            result(&client.tool("set_device_params", args, None))
+        };
+        assert_eq!(values(&edit(json!({"raw":[]}))), silent);
+        let state = client.tool("get_device_state", json!({"device":device}), None);
+        assert_eq!(values(&result(&state)), sounding);
+        let edited = edit(json!({"values":{"pedal":true}}));
+        assert_eq!(values(&edited), silent);
+        assert_eq!(edited["readouts"]["pedalDown"], false);
+        let state = client.tool("get_device_state", json!({"device":device}), None);
+        assert_eq!(values(&result(&state)), silent);
     });
 }

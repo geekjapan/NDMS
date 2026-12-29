@@ -199,6 +199,7 @@ impl SnapshotScope {
 }
 
 struct ScopeState {
+    kind: Option<i32>,
     operator: Option<Box<crate::operator::Readback>>,
     cpu: Option<(usize, CpuReadback)>,
     length: usize,
@@ -212,6 +213,11 @@ struct ScopeState {
 pub struct InstrumentScope(Arc<ScopeState>);
 
 impl InstrumentScope {
+    /// Registered kind of the instrument publishing here. Several kinds share a scope length.
+    pub fn kind(&self) -> Option<i32> {
+        self.0.kind
+    }
+
     /// The Sampler's phase and held value belong to the same voice and block.
     /// Reading them separately keeps the ten-value scope and its peak latch intact.
     pub fn sampler_lfo(&self) -> Option<LfoPlayback> {
@@ -262,7 +268,7 @@ pub(crate) struct ScopeTiming {
 }
 
 impl ScopeTiming {
-    pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
+    pub(crate) fn new(kind: Option<i32>, scope: SynthScope, device: &dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
             SynthScope::Physical(values) => (values.len(), None),
@@ -279,6 +285,7 @@ impl ScopeTiming {
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {
+            kind,
             operator: match scope {
                 SynthScope::Operator(rate) => Some(Box::new(crate::operator::Readback::new(rate))),
                 _ => None,

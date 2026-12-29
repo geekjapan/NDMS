@@ -373,7 +373,7 @@ static TOOLS: &[Tool] = &[
         "get_midi_activity",
         ["controllers"],
         ControllerView,
-        "Read note and CC activity on the owner-shared controller inputs."
+        "Read note and CC activity on shared inputs. Performance input rows include their device uid."
     ),
     tool!(
         "clear_midi_activity",
@@ -400,9 +400,9 @@ static TOOLS: &[Tool] = &[
         "list_midi_devices",
         ["controllers"],
         ControllerView,
-        "List only the owner-selected controller input and approved test ports."
+        "List explicitly shared performance inputs, the selected controller and approved test ports. Use uid for listening and routeUid, when separately shared, for track MIDI input."
     ),
-    tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop monitoring an already connected, owner-shared input or an approved test port.", "uid":"string","enabled":"boolean"),
+    tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop listening to a shared MIDI device by uid. Performance input changes affect playback and recording.", "uid":"string","enabled":"boolean"),
     tool!(
         "list_controllers",
         ["controllers"],
@@ -666,7 +666,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and the owner-shared input handles in selectedInputs.", "trackId":"integer"),
     tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs, one owner-shared handle and channel (0 means all channels), or inputs containing distinct owner-shared handles with channels per input. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
-    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved MIDI routes, internal MIDI sources, and availability of the owner-selected output. Filter source by all, an input handle, or track:<id>.", "source":"string?", "destination":"string?"),
+    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved MIDI routes, internal MIDI sources, and availability of shared outputs. Filter source by all, an input handle, or track:<id>.", "source":"string?", "destination":"string?"),
     tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
         "list_midi_output_roles",
@@ -678,10 +678,10 @@ static TOOLS: &[Tool] = &[
         "list_midi_outputs",
         ["arrangement"],
         MidiOutputRead,
-        "List the owner-selected MIDI output's scoped uid and display name."
+        "List the scoped uid and display name of each shared MIDI output."
     ),
-    tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to the owner-selected port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?" = false),
-    tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to the owner-selected port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?" = "1"),
+    tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to an approved port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?" = false),
+    tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to an approved port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?" = "1"),
     tool!("set_external_midi_role", ["arrangement"], MidiOutputEdit, "Set an External MIDI track to follow an output role and keep its channel.", "trackId":"integer", "role":"string"),
     tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
     tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
