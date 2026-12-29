@@ -615,20 +615,14 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             }
         }
     }
-    let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for peer in core.connections.values() {
-        if let Some(device) = peer
-            .device
-            .as_deref()
-            .and_then(|id| core.pairing.device(id))
-            && let Some(track) = peer.selection.track
-        {
-            who.entry(json!(track).to_string())
-                .or_default()
-                .push(short_name(&device.name));
-        }
-    }
-    let who = json!({"t":"who","p":who});
+    let players = core
+        .connections
+        .iter()
+        .filter_map(|(&id, peer)| {
+            let device = core.pairing.device(peer.device.as_deref()?)?;
+            Some((id, peer.selection.track?, short_name(&device.name)))
+        })
+        .collect::<Vec<_>>();
     if core.connections.values().any(|peer| {
         peer.selection.screen == "CC"
             && peer
@@ -660,12 +654,19 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             "scenes":core.catalog.scenes,"sections":sections,"you":track.map_or(json!(0), |track| json!(track)),
             "follow":peer.selection.follow,"g":stamp.generation,"rev":stamp.revision,
             "access":if device.access == Access::Control { "control" } else { "play" }});
+        // Each phone sees the other players, including those on its own track.
+        let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &(id, track, name) in &players {
+            if id != connection {
+                who.entry(json!(track).to_string()).or_default().push(name);
+            }
+        }
         let mut packets = vec![
             project,
             focus_packet.clone(),
             tp.clone(),
             mix.clone(),
-            who.clone(),
+            json!({"t":"who","p":who}),
             json!({"t":"lit","id":track,"n":lit}),
         ];
         if presentation_session.is_none() {
@@ -695,11 +696,23 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                 }),
         );
         let mut macro_frame = None;
+        let phone = core
+            .phone
+            .as_ref()
+            .filter(|_| device.access == Access::Control);
+        if core.phone.is_some() {
+            let pending = phone.and_then(|p| p.pending.as_ref());
+            packets.push(json!({"t":"learn","on":pending.is_some(),"pend":pending}));
+        }
         if core.controls.stamp == Some(stamp) {
             match peer.selection.screen.as_str() {
                 "Macros" => {
                     let paged = peer.selection.macro_pages != 0;
-                    packets.push(peer.control_cursor.macros(&core.controls, track, paged));
+                    let mut packet = peer.control_cursor.macros(&core.controls, track, paged);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
                     if paged {
                         macro_frame = Some(peer.control_cursor.display(
                             &core.controls,
@@ -710,7 +723,13 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                         ));
                     }
                 }
-                "XY" => packets.push(crate::controls::xy(&core.controls, track)),
+                "XY" => {
+                    let mut packet = crate::controls::xy(&core.controls, track);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
+                }
                 _ => {}
             }
         }

@@ -345,7 +345,7 @@ impl ParameterRecording {
 }
 
 impl Desktop {
-    fn parameter_write_available(&self) -> bool {
+    pub(crate) fn parameter_write_available(&self) -> bool {
         self.modal.is_none()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()

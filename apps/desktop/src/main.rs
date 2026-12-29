@@ -4504,7 +4504,8 @@ impl Desktop {
         self.playback.clear_mix_previews();
         if let Some(workspace) = &self.workspace {
             for event in releases {
-                self.playback.remote_input(&workspace.session, &event);
+                self.playback
+                    .remote_input(&workspace.session, &event, &mut self.recording);
             }
         }
     }
@@ -4521,31 +4522,44 @@ impl Desktop {
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
         let draining = draining || self.remote.poll_network();
         if !draining && !self.remote.running() {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            self.midi_monitor.set_phone_connected(false);
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
-        let recording = !draining && (self.recording.capturing() || self.strata_busy());
+        let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
                 || self.after_export.is_some()
-                || recording)
+                || self.strata_busy()
+                || (recording
+                    && !self.recording.arrangement_captures_parameters()
+                    && self.recording.slot_indicator().is_none()))
         {
             self.suspend_remote();
-            if !recording
-                || self.modal.is_some()
-                || self.pending_project_save.is_some()
-                || self.after_export.is_some()
-                || self.recording.slot_indicator().is_none()
-            {
-                return;
-            }
+            return;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let writing = self.parameter_write_available();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
-        self.remote
-            .set_host_capabilities(self.playback.remote_capabilities(&workspace.session));
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.remote.prepare_phone(
+            &mut self.midi_monitor,
+            &workspace.session,
+            writing,
+            !recording && !draining,
+        );
+        let mut capabilities = self.playback.remote_capabilities(&workspace.session);
+        if recording {
+            capabilities.performance_only = true;
+            capabilities.notes = true;
+            capabilities.expression = true;
+            capabilities.cc = true;
+        }
+        self.remote.set_host_capabilities(capabilities);
         let before = workspace.session.stamp();
         let selected = workspace.selected_track();
         let sample_rate = self
@@ -4598,11 +4612,8 @@ impl Desktop {
                 },
             );
         }
-        if recording {
-            self.remote.refresh_suspended(&workspace.session, clock);
-            return;
-        }
-        let notes = if has_clients
+        let notes = if !recording
+            && has_clients
             && !self.exit_approved
             && (self.editor_visible || workspace.editor.is_floating())
         {
@@ -4636,9 +4647,29 @@ impl Desktop {
                     | HostAction::ControlChange { .. }
             ) {
                 if let Some(workspace) = &self.workspace {
-                    self.playback.remote_input(&workspace.session, &event);
+                    self.playback
+                        .remote_input(&workspace.session, &event, &mut self.recording);
                 }
             } else if !draining {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if let HostAction::PhoneControls { moves, learning } = event.action {
+                    // A preceding transport command in this batch may have closed the pass.
+                    if writing == self.parameter_write_available()
+                        && let Some(workspace) = &self.workspace
+                    {
+                        let commands = self.midi_monitor.phone_commands(
+                            &workspace.session,
+                            moves,
+                            learning,
+                            event.host_time,
+                            writing,
+                        );
+                        if !commands.is_empty() {
+                            self.dispatch(Action::ControllerCommands(commands), ctx);
+                        }
+                    }
+                    continue;
+                }
                 self.remote_event(ctx, event.action);
             }
         }
@@ -4826,8 +4857,9 @@ impl Desktop {
             self.finish_transport_automation(ctx);
         }
         self.recording.sync_asio_input(self.playback.asio_input());
-        // A gamepad can still have timestamped input waiting in the desktop poll.
-        let recording_after_typing = self.recording.gamepad_take().is_some();
+        // Drain timestamped input before closing the take at its stop frame.
+        let recording_after_typing = self.recording.gamepad_take().is_some()
+            || (self.recording.capturing() && self.remote.running());
         if !recording_after_typing {
             self.recording_tick(ctx);
         }

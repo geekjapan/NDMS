@@ -4,11 +4,93 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{Command, DeviceId, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, LaunchSource, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::{Value, json};
 
 mod display;
 pub(crate) use display::MacroFrame;
+
+/// A validated movement on a phone. Mapped controls replace the default parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneMove {
+    pub source: LaunchSource,
+    pub value: f64,
+    pub default: Option<ControlBinding>,
+}
+
+#[derive(Default)]
+pub struct PhoneControls {
+    pub pending: Option<String>,
+    pub writing: bool,
+    pub names: BTreeMap<(u8, Option<TrackId>), String>,
+}
+
+impl PhoneControls {
+    fn mapped(&self, number: u8, track: Option<TrackId>) -> Option<(LaunchSource, &str)> {
+        [track, None].into_iter().find_map(|scope| {
+            let name = self.names.get(&(number, scope))?;
+            Some((LaunchSource::Phone { number, scope }, name.as_str()))
+        })
+    }
+
+    pub(crate) fn moves(
+        &self,
+        track: TrackId,
+        kind: GestureKind,
+        bindings: [Option<ControlBinding>; 2],
+        values: [f64; 2],
+    ) -> Vec<PhoneMove> {
+        bindings
+            .into_iter()
+            .zip(values)
+            .enumerate()
+            .filter_map(|(i, (default, value))| {
+                let (number, scope) = match kind {
+                    GestureKind::Macro(index) if i == 0 => (index + 1, None),
+                    GestureKind::Xy { axis, tilt } if axis == 0 || axis == i as u8 + 1 => {
+                        (if tilt { 30 } else { 20 } + i as u8, Some(track))
+                    }
+                    _ => return None,
+                };
+                let mapped = self.mapped(number, scope).or_else(|| {
+                    // An unassigned tilt axis drives the corresponding XY mapping.
+                    (number >= 30)
+                        .then(|| self.mapped(number - 10, scope))
+                        .flatten()
+                });
+                let (source, default) = match mapped {
+                    Some((source, _)) if self.pending.is_none() => (source, None),
+                    _ => (LaunchSource::Phone { number, scope }, default),
+                };
+                Some(PhoneMove {
+                    source,
+                    default,
+                    value: value.clamp(0.0, 1.0),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn decorate(&self, packet: &mut Value, track: Option<TrackId>) {
+        packet["auto"] = json!(self.writing);
+        if packet["t"] == "mac" {
+            let Some(knobs) = packet["k"].as_array_mut() else {
+                return;
+            };
+            for number in 1..=8 {
+                if let Some((_, name)) = self.mapped(number, None) {
+                    knobs.resize_with(8, || json!({"map":null}));
+                    knobs[usize::from(number - 1)]["map"] = json!(name);
+                }
+            }
+        } else {
+            for (i, key) in [(0, "x"), (1, "y")] {
+                packet[key]["map"] = json!(self.mapped(20 + i, track).map(|(_, n)| n));
+                packet[key]["tilt"] = json!(self.mapped(30 + i, track).map(|(_, n)| n));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlBinding {
@@ -31,7 +113,7 @@ impl ControlBinding {
         }
     }
 
-    fn command(&self, normalized: f64) -> Command {
+    pub fn command(&self, normalized: f64) -> Command {
         let value = normalized.clamp(0.0, 1.0);
         match *self {
             Self::DeviceParameter {
@@ -321,22 +403,17 @@ impl Cursor {
         MacroFrame::new(track, generation, current, page)
     }
 
-    pub(crate) fn knob(
+    pub(crate) fn matches_page(
         self,
         controls: &TrackControls,
-        index: u8,
         expected: (Option<usize>, Option<usize>),
         paged: bool,
-    ) -> Option<&ControlKnob> {
+    ) -> bool {
         let cursor = self.valid(controls);
-        if expected
+        expected
             .0
-            .is_some_and(|device| device != cursor.wire_index(controls, paged))
-            || (paged && expected.1.is_some_and(|page| page != cursor.page))
-        {
-            return None;
-        }
-        cursor.page(controls)?.knobs.get(usize::from(index))
+            .is_none_or(|device| device == cursor.wire_index(controls, paged))
+            && (!paged || expected.1.is_none_or(|page| page == cursor.page))
     }
 }
 
@@ -394,10 +471,13 @@ impl Gesture {
         kind: GestureKind,
         bindings: &[Option<ControlBinding>; 2],
         value: f64,
-    ) {
-        if (self.stamp, self.track, self.kind, &self.bindings) == (stamp, track, kind, bindings) {
+    ) -> bool {
+        let valid =
+            (self.stamp, self.track, self.kind, &self.bindings) == (stamp, track, kind, bindings);
+        if valid {
             self.live_value = value;
         }
+        valid
     }
 
     fn overlay(&self, stamp: Stamp, track: TrackId, page: &ControlPage) -> Option<String> {
@@ -516,7 +596,10 @@ mod tests {
             [
                 Some(
                     cursor
-                        .knob(controls, 0, (Some(0), Some(0)), true)
+                        .page(controls)
+                        .unwrap()
+                        .knobs
+                        .first()
                         .unwrap()
                         .binding
                         .clone(),
