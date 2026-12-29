@@ -2622,9 +2622,13 @@ impl Playback {
                     }
                 )
             });
-        let notes_only = change == GraphChange::MidiNotes
-            && self.unpublished_non_routing_edit == Some(GraphChange::MidiNotes);
-        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending && !notes_only
+        let same_schedule = matches!(
+            change,
+            GraphChange::MidiNotes | GraphChange::SessionSlotLength(_)
+        ) && self.unpublished_non_routing_edit == Some(change);
+        if self.unpublished_non_routing_edit.is_some()
+            && !only_session_gates_pending
+            && !same_schedule
             || routing_pending
                 && matches!(
                     change,

@@ -20,6 +20,7 @@ pub struct MidiPreview {
 
 enum PreviewEdit {
     Midi(Box<MidiSchedule>),
+    Slot(ndms_midi::SlotNotes),
     Clip {
         target: WarpClipId,
         curves: ClipEnvelopes,
@@ -127,6 +128,21 @@ impl MidiPreview {
             })),
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+        })
+    }
+
+    pub fn prepare_slot_notes(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        track: usize,
+        scene: usize,
+    ) -> Result<Self, RenderError> {
+        let tempo = TempoMap::from_manifest(document.manifest())?;
+        let notes = ndms_midi::SlotNotes::prepare(document, &tempo, sample_rate, track, scene)?;
+        Ok(Self {
+            edit: PreviewEdit::Slot(notes),
+            sample_rate,
+            tracks: document.manifest()["tracks"].as_array().map_or(0, Vec::len),
         })
     }
 
@@ -239,6 +255,7 @@ impl MidiPreview {
     /// A replacement may keep the rollback data only when it edits the same part of the graph.
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
+            (PreviewEdit::Slot(next), PreviewEdit::Slot(old)) => next.target() == old.target(),
             (PreviewEdit::Midi(next), PreviewEdit::Midi(old)) => {
                 next.chase_controllers == old.chase_controllers
             }
@@ -282,6 +299,10 @@ impl Renderer {
             return false;
         }
         match &mut prepared.edit {
+            PreviewEdit::Slot(notes) => self
+                .midi
+                .as_mut()
+                .is_some_and(|midi| midi.player.swap_slot_notes(&mut midi.timeline, notes)),
             PreviewEdit::Midi(prepared) => {
                 let Some(midi) = &mut self.midi else {
                     return false;

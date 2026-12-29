@@ -415,6 +415,41 @@ impl MidiPlayer {
         Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
     }
 
+    /// Exchange just the edited notes. The same operation rolls back the preview.
+    pub fn swap_slot_notes(
+        &mut self,
+        timeline: &mut MidiTimeline,
+        edit: &mut crate::SlotNotes,
+    ) -> bool {
+        use std::mem::swap;
+
+        if self.timeline_identity != timeline.identity {
+            return false;
+        }
+        let (track, scene) = edit.target();
+        let Some(row) = timeline.tracks.get_mut(track) else {
+            return false;
+        };
+        let Some(index) = slot_index(row, scene) else {
+            return false;
+        };
+        let SlotContent::Midi(clip) = &mut row.slots[index].content else {
+            return false;
+        };
+        if clip.length != edit.length || clip.loop_region.is_some() != edit.looped {
+            return false;
+        }
+        if matches!(self.sources[track], Source::Slot { index: active, .. } if index == active) {
+            self.edited_channels[track] |= row.channels;
+            self.chase[track] = true;
+        }
+        swap(&mut clip.notes, &mut edit.notes);
+        swap(&mut clip.max_shift_ms, &mut edit.max_shift_ms);
+        swap(&mut clip.tail, &mut edit.tail);
+        swap(&mut row.channels, &mut edit.channels);
+        true
+    }
+
     /// Rebind after editing one Session slot's length or MIDI notes.
     pub fn rebind_resized_slot(
         &mut self,

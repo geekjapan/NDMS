@@ -266,7 +266,10 @@ impl RoutingEdit {
                     Some(1) => old["audio"].is_null(),
                     _ => false,
                 };
-                if resized.is_some() || !playable_kind || !same_except(old, next, &["lengthBeats"])
+                let note_edit = track_kind == Some(1) && same_except(old, next, &["notes"]);
+                if resized.is_some()
+                    || !playable_kind
+                    || !(note_edit || same_except(old, next, &["lengthBeats"]))
                 {
                     return false;
                 }
