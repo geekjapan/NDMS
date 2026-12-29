@@ -50,8 +50,10 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
         (6, 16_384 + 512),
         (7, 16_384),
         (13, 16_384),
+        (14, 16_384),
         (16, 16_384),
         (17, 16_384 + 1024),
+        (18, 16_384),
         (19, 16_384 + 290),
         (21, 16_384),
         (25, 17_247),
@@ -102,4 +104,40 @@ fn spectral_processors_sleep_after_a_hit_and_can_be_reused() {
         assert!(fx.is_idle(), "{:?}", fx.id());
         hit(&mut fx);
     }
+}
+
+#[test]
+fn ceiling_and_level_keep_processing_an_external_key() {
+    let key = [[0.2, -0.1]; BLOCK];
+    for kind in [14, 18] {
+        let mut fx = effect(kind);
+        silence(&mut fx, 16_385);
+        assert!(fx.is_idle());
+        fx.process(
+            &mut [[0.0; 2]; BLOCK],
+            ProcessContext {
+                sidechain: Some(ndms_effects::Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                }),
+                ..STOPPED
+            },
+        );
+        assert!(!fx.is_idle());
+        silence(&mut fx, 16_384);
+        assert!(!fx.is_idle());
+        silence(&mut fx, 1);
+        assert!(fx.is_idle());
+    }
+}
+
+#[test]
+fn level_waits_for_momentary_loudness_to_decay() {
+    let mut fx = effect(18);
+    hit(&mut fx);
+    silence(&mut fx, 32_768);
+    assert!(!fx.is_idle());
+    silence(&mut fx, 5 * RATE as usize);
+    assert!(fx.is_idle());
 }
