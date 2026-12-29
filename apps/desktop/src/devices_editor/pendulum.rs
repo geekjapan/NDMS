@@ -54,6 +54,7 @@ pub(super) fn show(
         ui.data_mut(|data| data.insert_temp(tab_id, tab));
         let mut controls = Controls {
             card,
+            chain,
             params,
             commands,
         };
@@ -208,6 +209,7 @@ pub(super) fn show(
 
 struct Controls<'a, 'b> {
     card: Card<'a>,
+    chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'b mut Vec<Command>,
 }
@@ -276,8 +278,19 @@ impl Controls<'_, '_> {
         let width = max - min;
         let value = min + width * self.value(index);
         ui.horizontal_wrapped(|ui| {
-            if let Some(value) = mixer::number(ui, value, min..=max, width / 250.0, 1, label) {
-                self.set(index, (value - min) / width);
+            let (edit, response, touch) =
+                mixer::number_response_with_touch(ui, value, min..=max, width / 250.0, 1, label);
+            let normalize = |value: f64| ((value - min) / width).clamp(0., 1.);
+            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            super::parameters::record_touch(
+                ui,
+                self.card,
+                self.chain,
+                index,
+                touch.map(|(value, up)| (normalize(value), up)),
+            );
+            if let Some(value) = edit {
+                self.set(index, normalize(value));
             }
             ui.label(label);
         });
@@ -287,8 +300,19 @@ impl Controls<'_, '_> {
         let ratio = max / min;
         let value = min * ratio.powf(self.value(index));
         ui.horizontal_wrapped(|ui| {
-            if let Some(value) = mixer::number(ui, value, min..=max, 0.01 * value, 3, label) {
-                self.set(index, (value / min).ln() / ratio.ln());
+            let (edit, response, touch) =
+                mixer::number_response_with_touch(ui, value, min..=max, 0.01 * value, 3, label);
+            let normalize = |value: f64| ((value / min).ln() / ratio.ln()).clamp(0., 1.);
+            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            super::parameters::record_touch(
+                ui,
+                self.card,
+                self.chain,
+                index,
+                touch.map(|(value, up)| (normalize(value), up)),
+            );
+            if let Some(value) = edit {
+                self.set(index, normalize(value));
             }
             ui.label(label);
         });

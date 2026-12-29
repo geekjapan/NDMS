@@ -163,6 +163,9 @@ pub(super) fn show(
                 fraction(point.x, plot.left(), plot.width()),
                 fraction(point.y, plot.top(), plot.height()),
             ];
+            for (index, value) in [sym, dist].into_iter().zip(next) {
+                super::parameters::record_touch(ui, card, chain, index, Some((value, released)));
+            }
             if released {
                 for ((index, current), value) in
                     [(sym, symmetry), (dist, distance)].into_iter().zip(next)
@@ -209,9 +212,8 @@ pub(super) fn show(
                 (sym, symmetry, "Pickup symmetry"),
                 (dist, distance, "Pickup distance"),
             ] {
-                let (changed, control) =
-                    mixer::number_response(ui, value, 0.0..=1.0, 0.004, 3, label);
-                super::parameters::cv_control(ui, &control, index);
+                let changed =
+                    super::parameters::instrument_number(ui, card, chain, index, value, label);
                 let caption = ui.label(label);
                 super::parameters::cv_control(ui, &caption, index);
                 if let Some(value) = changed {

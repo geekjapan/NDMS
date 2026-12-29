@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_session::{Command, Stamp};
 
 use super::{Card, Chain, filter_graph, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 #[cfg(test)]
 mod tests;
@@ -77,7 +77,7 @@ pub(super) fn show(
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(32));
             }
-            filter_graph::show(ui, card, stamp, params, commands, spectrum);
+            filter_graph::show(ui, card, chain, params, commands, spectrum);
             return;
         }
 
@@ -93,7 +93,14 @@ pub(super) fn show(
         if let Some((feedback_index, feedback)) = parameter("feedback") {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Feedback");
-                if let Some(value) = mixer::number(ui, feedback, 0.0..=1.0, 0.004, 3, "Feedback") {
+                if let Some(value) = super::parameters::instrument_number(
+                    ui,
+                    card,
+                    chain,
+                    feedback_index,
+                    feedback,
+                    "Feedback",
+                ) {
                     commands.push(edit(feedback_index, value));
                 }
             });

@@ -140,7 +140,7 @@ impl Editor {
                     filter_graph::show(
                         ui,
                         card,
-                        target.stamp,
+                        chain,
                         params,
                         controls.commands,
                         live.map(|(_, rate, audio)| (rate, audio)),

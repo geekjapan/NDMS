@@ -9,7 +9,7 @@ use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
     Card, Chain, kind,
-    parameters::{Parameter, instrument_control},
+    parameters::{Parameter, instrument_control, record_touch},
 };
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
 
@@ -29,12 +29,12 @@ const FLOOR_DB: f64 = -48.0;
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
-    stamp: Stamp,
+    chain: Chain<'_>,
     parameters: &[Parameter],
     commands: &mut Vec<Command>,
     spectrum: Option<(f64, &[f32])>,
 ) {
-    show_inner(ui, card, stamp, parameters, commands, spectrum, None);
+    show_inner(ui, card, chain, parameters, commands, spectrum, None);
 }
 
 pub(super) fn show_volt(
@@ -49,23 +49,24 @@ pub(super) fn show_volt(
     show_inner(
         ui,
         card,
-        chain.session.stamp(),
+        chain,
         parameters,
         commands,
         spectrum,
-        Some((chain, selected, height)),
+        Some((selected, height)),
     );
 }
 
 fn show_inner(
     ui: &mut Ui,
     card: Card<'_>,
-    stamp: Stamp,
+    chain: Chain<'_>,
     parameters: &[Parameter],
     commands: &mut Vec<Command>,
     spectrum: Option<(f64, &[f32])>,
-    target: Option<(Chain<'_>, usize, f32)>,
+    target: Option<(usize, f32)>,
 ) {
+    let stamp = chain.session.stamp();
     if card.stage != DeviceKind::Instrument {
         return;
     }
@@ -83,7 +84,7 @@ fn show_inner(
     ui.push_id(("filter-graph", card.id), |ui| {
         let selection = ui.id().with("filter");
         let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
-        if let Some((_, index, _)) = target {
+        if let Some((index, _)) = target {
             selected = index;
         } else if choices.len() > 1 {
             ui.horizontal_wrapped(|ui| {
@@ -105,16 +106,13 @@ fn show_inner(
             return;
         };
         ui.push_id(selected, |ui| {
-            let height = target.map_or(HEIGHT, |(_, _, height)| height);
+            let height = target.map_or(HEIGHT, |(_, height)| height);
             let (_, outer) = ui.allocate_space(egui::vec2(ui.available_width(), height + AXIS));
             let plot =
                 Rect::from_min_max(outer.min, egui::pos2(outer.right(), outer.bottom() - AXIS));
             let response = ui.interact(plot, ui.id().with("plot"), Sense::click_and_drag());
             if !ui.is_rect_visible(outer) || plot.width() < 16.0 {
                 return;
-            }
-            if let Some((chain, _, _)) = target {
-                instrument_control(ui, &response, card, chain, filter.cutoff.0);
             }
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
@@ -133,6 +131,7 @@ fn show_inner(
                 let x = f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
                 let y = f64::from(((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0));
                 for ((index, value), next) in [(filter.cutoff, x), (filter.resonance, y)] {
+                    record_touch(ui, card, chain, index, Some((next, committed)));
                     if committed && (value - next).abs() > f64::from(f32::EPSILON) {
                         commands.push(Command::SetDeviceParameter {
                             device: card.id,
@@ -152,6 +151,7 @@ fn show_inner(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             draw(ui, plot, &filter, hover, spectrum);
+            instrument_control(ui, &response, card, chain, filter.cutoff.0);
         });
     });
 }

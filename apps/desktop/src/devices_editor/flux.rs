@@ -11,7 +11,7 @@ use ndms_session::{
 };
 
 use super::{Card, Chain, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 mod react;
 mod vector;
@@ -65,7 +65,9 @@ pub(super) fn show(
     let defaults = [x.2, y.2];
     let next = vector::show(
         ui,
-        chain.session.stamp(),
+        card,
+        chain,
+        [x.0, y.0],
         origin,
         defaults,
         live.map(|snapshot| snapshot.vector),
@@ -81,7 +83,9 @@ pub(super) fn show(
     let number = |ui: &mut Ui, id, label, edit: &mut dyn FnMut(usize, f64)| {
         if let Some((index, original, _)) = parameter(id) {
             ui.horizontal_wrapped(|ui| {
-                if let Some(value) = mixer::number(ui, original, 0.0..=1.0, 0.004, 3, label) {
+                if let Some(value) =
+                    super::parameters::instrument_number(ui, card, chain, index, original, label)
+                {
                     edit(index, value);
                 }
                 ui.label(theme::secondary(label));

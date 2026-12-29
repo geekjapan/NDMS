@@ -311,9 +311,6 @@ impl Flux {
             tune,
             gain,
         ] = parameters.map(f64::from);
-        let lerp = |from: f64, to: f64| from + (to - from) * env;
-        let rate = |seconds: f64| (1.0 / (seconds * sample_rate)) as f32;
-
         Ok(Self {
             sample_rate,
             vector: [x, y],
@@ -321,13 +318,7 @@ impl Flux {
             motion,
             motion_beats: MOTION_BEATS[steps(motion_rate as f32, 5.0)],
             cutoff: filter,
-            amp: Adsr {
-                attack: rate(lerp(0.60, 0.002)),
-                decay: rate(lerp(0.30, 0.16)),
-                sustain: lerp(0.85, 0.0) as f32,
-                release: rate(lerp(1.20, 0.22)),
-                bends: [0.0; 3],
-            },
+            amp: flux_envelope(env, sample_rate),
             space_amount: space as f32,
             react: React::default(),
             react_vector: [x as f32, y as f32],
@@ -456,7 +447,36 @@ fn morph(phase: f64, increment: f64, mix: f64) -> f64 {
     saw + (square - saw) * mix
 }
 
+fn flux_envelope(env: f64, sample_rate: f64) -> Adsr {
+    let lerp = |from: f64, to: f64| from + (to - from) * env;
+    let rate = |seconds: f64| (1.0 / (seconds * sample_rate)) as f32;
+    Adsr {
+        attack: rate(lerp(0.60, 0.002)),
+        decay: rate(lerp(0.30, 0.16)),
+        sustain: lerp(0.85, 0.0) as f32,
+        release: rate(lerp(1.20, 0.22)),
+        bends: [0.0; 3],
+    }
+}
+
 impl VoiceEngine for Flux {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let v = f64::from(value);
+        match index {
+            0 | 1 => self.vector[index] = v,
+            2 => self.listen = value,
+            4 => self.age = v,
+            5 => self.motion = v,
+            7 => self.cutoff = v,
+            8 => self.amp = flux_envelope(v, self.sample_rate),
+            9 => self.space_amount = value,
+            10 => self.glide = glide(value, self.sample_rate),
+            11 => self.tuning = ((v - 0.5) * 100. / 1200.).exp2(),
+            12 => self.gain = value * 0.5,
+            _ => {}
+        }
+    }
+
     // Nota keeps Flux's Motion, drift and RNG clocks running through silence.
     fn needs_stopped_idle_render(&self) -> bool {
         true

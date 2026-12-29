@@ -28,6 +28,8 @@ struct Lane {
 
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
+    release: u64,
+    additive_tail: bool,
     lanes: Vec<Lane>,
 }
 
@@ -36,10 +38,13 @@ impl InstrumentAutomation {
         document: &ProjectDocument,
         track: &Value,
         instrument: &TrackInstrument,
+        sample_rate: f64,
         location: &str,
     ) -> Result<Self, RenderError> {
         let mut prepared = Self {
             owns_lanes: false,
+            release: 0,
+            additive_tail: false,
             lanes: Vec::new(),
         };
         if !matches!(
@@ -48,7 +53,9 @@ impl InstrumentAutomation {
         ) {
             return Ok(prepared);
         }
-        let kind = track["instrument"]["kind"].as_i64().unwrap_or(-1);
+        let kind = track["instrument"]["kind"].as_i64().unwrap_or(0);
+        // A rack or Aurora can have delay/reverb after the amplitude envelope.
+        prepared.additive_tail = matches!(instrument, TrackInstrument::Rack(..)) || kind == 5;
         let lanes = track["automation"]
             .as_array()
             .into_iter()
@@ -80,21 +87,21 @@ impl InstrumentAutomation {
                 }
                 _ => return Err(error("invalid instrument automation parameter ID")),
             };
+            if rack.is_none() && matches!(instrument, TrackInstrument::Rack(..)) {
+                let rack_kind = if kind == 3 {
+                    RackKind::Instrument
+                } else {
+                    RackKind::Drum
+                };
+                rack = Some(crate::rack::load(
+                    document,
+                    &track["instrument"],
+                    rack_kind,
+                    location,
+                )?);
+            }
             let address = if let Some(chain) = lane["chain"].as_u64() {
                 let chain = chain as usize;
-                if rack.is_none() {
-                    let rack_kind = match kind {
-                        3 => RackKind::Instrument,
-                        4 => RackKind::Drum,
-                        _ => continue,
-                    };
-                    rack = Some(crate::rack::load(
-                        document,
-                        &track["instrument"],
-                        rack_kind,
-                        location,
-                    )?);
-                }
                 let Some(branch) = rack.as_ref().and_then(|rack| rack.chains.get(chain)) else {
                     continue;
                 };
@@ -154,6 +161,40 @@ impl InstrumentAutomation {
             if prepared.lanes.iter().any(|lane| lane.address == address) {
                 return Err(error("duplicate built-in instrument automation parameter"));
             }
+            let peak = curve.points().iter().map(|p| p.value).fold(0.0, f32::max);
+            let mut include = |kind, index, value| {
+                prepared.release =
+                    prepared
+                        .release
+                        .max(ndms_instruments::automation_release_frames(
+                            kind,
+                            index,
+                            value,
+                            sample_rate,
+                        ));
+            };
+            match (address, &rack) {
+                (Address::Instrument(index), _) => include(kind as i32, index, peak),
+                (Address::ChainInstrument(chain, index), Some(rack)) => {
+                    include(rack.chains[chain].instrument.kind, index, peak);
+                }
+                (Address::Macro(index), Some(rack)) => {
+                    let low = curve.points().iter().map(|p| p.value).fold(1.0, f32::min);
+                    for mapping in &rack.mappings {
+                        if mapping.macro_index == index as i32
+                            && mapping.device == -1
+                            && let Some(branch) = rack.chains.get(mapping.chain as usize)
+                        {
+                            include(
+                                branch.instrument.kind,
+                                mapping.parameter as usize,
+                                mapping.value(low).max(mapping.value(peak)),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
             prepared.lanes.push(Lane {
                 address,
                 curve,
@@ -161,6 +202,19 @@ impl InstrumentAutomation {
             });
         }
         Ok(prepared)
+    }
+
+    pub(crate) fn tail_frames(
+        &self,
+        instrument: &TrackInstrument,
+        max_note_beats: f64,
+    ) -> Option<u64> {
+        let base = instrument.tail_frames(max_note_beats)?;
+        if self.additive_tail {
+            base.checked_add(self.release)
+        } else {
+            Some(base.max(self.release))
+        }
     }
 
     pub(crate) fn driven_by_cv(&mut self, parameter: usize) {

@@ -254,3 +254,96 @@ fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
     let silent = spectrum_frame(&ctx, &session, &audio, vec![]);
     assert!(spectrum(&silent).is_none());
 }
+
+#[test]
+fn filter_plot_can_show_a_named_lane_and_picker_excludes_routing() {
+    use crate::control_automation::{Request, take};
+    let ctx = editor::test_context();
+    let session = project();
+    let doc = session.document();
+    let node = &doc.manifest()["tracks"][0]["instrument"];
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let index = |id| ndms_session::builtin_instrument_parameter_index(9, id).unwrap();
+    let indices = parameters::automation_parameters(doc, DeviceKind::Instrument, node)
+        .map(|(i, ..)| i)
+        .collect::<Vec<_>>();
+    for id in ["filfreq", "filreso", "feedback", "drel", "adcurve"] {
+        assert!(indices.contains(&index(id)), "{id}");
+    }
+    assert!(!indices.contains(&index("algo")));
+    let frame = |events| spectrum_frame(&ctx, &session, &[], events);
+    let click = |pos| {
+        vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]
+    };
+    let filter = editor::text_position(&frame(vec![]).shapes, "Filter · Amp");
+    frame(click(filter));
+    let graph = frame(vec![]);
+    let pos = graph
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == theme::WELL && (r.rect.height() - 104.).abs() < 0.1 => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let secondary = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![
+        Event::PointerMoved(pos),
+        secondary(true),
+        secondary(false),
+    ]);
+    let show = editor::text_position(&frame(vec![]).shapes, "Show automation");
+    frame(click(show));
+    assert!(
+        matches!(take(&ctx),Some((stamp,Request::Show(Some(t),ndms_session::AutomationTarget::Device{device:id,param}))) if stamp == session.stamp() && t == track && id == device && param == index("filfreq"))
+    );
+}
+
+#[test]
+fn instrument_lane_picker_and_engine_agree_on_every_continuous_control() {
+    let session = project();
+    for kind in [0, 1, 2, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17] {
+        let row = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap();
+        let mut available = parameters::automation_parameters(
+            session.document(),
+            DeviceKind::Instrument,
+            &json!({"kind":kind}),
+        )
+        .map(|(i, ..)| i)
+        .collect::<Vec<_>>();
+        available.sort_unstable();
+        let named = (0..row.parameters.len())
+            .filter(|&i| ndms_instruments::named_automation_parameter(kind, i).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(available, named, "{}", row.slug);
+    }
+}
+
+#[test]
+fn implicit_synth_exposes_the_same_lanes_as_an_explicit_synth() {
+    let session = project();
+    let controls = |node| {
+        parameters::automation_parameters(session.document(), DeviceKind::Instrument, &node)
+            .collect::<Vec<_>>()
+    };
+    let explicit = controls(json!({"kind":0}));
+    assert!(!explicit.is_empty());
+    assert_eq!(controls(json!(null)), explicit);
+    assert_eq!(controls(json!({})), explicit);
+    assert!(controls(json!({"pluginId":"external"})).is_empty());
+}

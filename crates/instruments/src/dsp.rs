@@ -186,6 +186,9 @@ impl Envelope {
             if TRACK && self.stage != self.previous && params.bends != [0.0; 3] {
                 self.previous = self.stage;
                 self.from = self.level;
+            }
+            if TRACK {
+                // A bend reintroduced after a straight span starts at the current level.
                 self.progress = -1.0;
             }
             self.level += rate;
@@ -199,7 +202,11 @@ impl Envelope {
                 self.progress = 0.0;
                 self.from = self.level;
             }
-            let distance = (target - self.from).abs();
+            let distance = if rate > 0.0 {
+                target - self.from
+            } else {
+                self.from - target
+            };
             if distance > 1e-6 {
                 self.progress += rate.abs() / distance;
                 if self.progress < 1.0 {
@@ -228,11 +235,36 @@ pub struct Adsr {
 }
 
 impl Adsr {
-    pub fn tail_frames(&self) -> u64 {
-        // Near a level of 1, rounding a subtraction can lose half of one f32 step.
-        let minimum_step = (f64::from(self.release) - f64::from(f32::EPSILON) * 0.25).max(0.0);
-        ((1.0 / minimum_step).ceil() as u64).saturating_add(1)
+    pub fn set_subtractive(&mut self, stage: usize, value: f32, sample_rate: f64) {
+        match stage {
+            0 => self.attack = rate(value, 0.001, 2.0, sample_rate),
+            1 => self.decay = rate(value, 0.002, 4.0, sample_rate),
+            2 => self.sustain = value,
+            3 => self.release = rate(value, 0.002, 5.0, sample_rate),
+            4 | 5 => self.bends[stage - 3] = ((value - 0.5) * 2.0 + self.bends[0]).clamp(-1.0, 1.0),
+            _ => {}
+        }
     }
+
+    pub fn set_sample_stage(&mut self, stage: usize, value: f32, sr: f64) {
+        match stage {
+            0 => self.attack = rate(value, 0.0005, 4., sr),
+            1 => self.decay = rate(value, 0.002, 6., sr),
+            2 => self.sustain = value,
+            3 => self.release = rate(value, 0.002, 6., sr),
+            4 | 5 => self.set_subtractive(stage, value, sr),
+            _ => {}
+        }
+    }
+    pub fn tail_frames(&self) -> u64 {
+        release_frames(self.release)
+    }
+}
+
+pub(crate) fn release_frames(release: f32) -> u64 {
+    // Near a level of 1, rounding a subtraction can lose half of one f32 step.
+    let minimum_step = (f64::from(release) - f64::from(f32::EPSILON) * 0.25).max(0.0);
+    ((1.0 / minimum_step).ceil() as u64).saturating_add(1)
 }
 
 pub fn exp_map(value: f32, lo: f64, hi: f64) -> f64 {

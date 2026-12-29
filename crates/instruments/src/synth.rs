@@ -156,6 +156,8 @@ pub struct Synth {
     tuning: f64,
     unison: usize,
     stereo_unison: bool,
+    detune: f32,
+    spread: f32,
     oscillators: [Oscillator; OSCILLATORS],
     unison_norm: f64,
     glide: f64,
@@ -168,6 +170,49 @@ pub struct Synth {
     pending: [Option<Key>; VOICES],
     pedal: u16,
     global: [f32; 3],
+}
+
+fn unison_oscillators(unison: usize, detune: f32, spread: f32) -> [Oscillator; OSCILLATORS] {
+    let mut oscillators = [Oscillator::default(); OSCILLATORS];
+    for (index, oscillator) in oscillators[..unison].iter_mut().enumerate() {
+        let t = if unison == 1 {
+            1.0
+        } else {
+            2.0 * index as f64 / (unison - 1) as f64 - 1.0
+        };
+        let cents = (f64::from(detune) - 0.5) * 100.0;
+        let position = if unison == 1 {
+            0.0
+        } else {
+            t * f64::from(spread)
+        };
+        *oscillator = Oscillator {
+            ratio: 2.0_f64.powf(cents * t / 1200.0),
+            pan: [
+                (0.5 * (1.0 - position)).sqrt(),
+                (0.5 * (1.0 + position)).sqrt(),
+            ],
+        };
+    }
+
+    oscillators
+}
+
+fn pan_gains(pan: f32) -> [f64; 2] {
+    let position = 2.0 * (f64::from(pan) - 0.5);
+    [
+        (0.5 * (1.0 - position)).sqrt() * SQRT_2,
+        (0.5 * (1.0 + position)).sqrt() * SQRT_2,
+    ]
+}
+
+fn glide_coefficient(glide: f32, sample_rate: f64) -> f64 {
+    let glide = f64::from(glide);
+    if glide <= 1e-4 {
+        0.0
+    } else {
+        1.0 - (-1.0 / (glide * glide * 0.5 * sample_rate)).exp()
+    }
 }
 
 impl Synth {
@@ -205,35 +250,7 @@ impl Synth {
         ] = values;
 
         let unison = [1, 2, 4, 7][steps(unison, 3.0)];
-        let mut oscillators = [Oscillator::default(); OSCILLATORS];
-        for (index, oscillator) in oscillators[..unison].iter_mut().enumerate() {
-            let t = if unison == 1 {
-                1.0
-            } else {
-                2.0 * index as f64 / (unison - 1) as f64 - 1.0
-            };
-            let cents = (f64::from(detune) - 0.5) * 100.0;
-            let position = if unison == 1 {
-                0.0
-            } else {
-                t * f64::from(spread)
-            };
-            *oscillator = Oscillator {
-                ratio: 2.0_f64.powf(cents * t / 1200.0),
-                pan: [
-                    (0.5 * (1.0 - position)).sqrt(),
-                    (0.5 * (1.0 + position)).sqrt(),
-                ],
-            };
-        }
-
-        let position = 2.0 * (f64::from(pan) - 0.5);
-        let glide = f64::from(glide);
-        let glide = if glide <= 1e-4 {
-            0.0
-        } else {
-            1.0 - (-1.0 / (glide * glide * 0.5 * sample_rate)).exp()
-        };
+        let oscillators = unison_oscillators(unison, detune, spread);
         Ok(Self {
             sample_rate,
             wave: steps(wave, 3.0),
@@ -254,13 +271,12 @@ impl Synth {
             unison,
             stereo_unison: unison > 1 && spread > 0.0,
             oscillators,
+            detune,
+            spread,
             unison_norm: 1.0 / (unison as f64).sqrt(),
-            glide,
+            glide: glide_coefficient(glide, sample_rate),
             velocity_gain,
-            pan: [
-                (0.5 * (1.0 - position)).sqrt() * SQRT_2,
-                (0.5 * (1.0 + position)).sqrt() * SQRT_2,
-            ],
+            pan: pan_gains(pan),
             mode: steps(voice_mode, 2.0),
             expression_coeff: expression_coeff(sample_rate),
             voices: [Voice::default(); VOICES],
@@ -403,6 +419,33 @@ impl Synth {
 }
 
 impl crate::VoiceEngine for Synth {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        match index {
+            1 => self.env.attack = rate(value, 0.001, 2.0, self.sample_rate),
+            2 => self.env.decay = rate(value, 0.002, 2.0, self.sample_rate),
+            3 => self.env.sustain = value,
+            4 => self.env.release = rate(value, 0.002, 3.0, self.sample_rate),
+            5 => self.cutoff = exp_map(value, 20.0, 18000.0),
+            6 => self.resonance = value.into(),
+            7 => self.gain = value,
+            9 => self.filter_env = (value - 0.5) * 2.0,
+            10 => self.pulse_width = 0.05 + f64::from(value) * 0.90,
+            11 | 14 => {
+                if index == 11 {
+                    self.detune = value;
+                } else {
+                    self.spread = value;
+                    self.stereo_unison = self.unison > 1 && value > 0.0;
+                }
+                self.oscillators = unison_oscillators(self.unison, self.detune, self.spread);
+            }
+            15 => self.glide = glide_coefficient(value, self.sample_rate),
+            16 => self.velocity_gain = value,
+            17 => self.pan = pan_gains(value),
+            _ => {}
+        }
+    }
+
     fn reset(&mut self) {
         self.voices.fill(Voice::default());
         self.held = Held::default();

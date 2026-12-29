@@ -287,3 +287,61 @@ fn routing_handoff_keeps_mosaic_sound_and_replacement_readback() {
         next_zone
     ));
 }
+
+#[test]
+fn mosaic_continuous_controls_keep_the_zone_playing_and_match_saved_settings() {
+    use ndms_instruments::named_automation_parameter;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    sample(&root.join("fixture.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let program = "mosaic 1\nfile fixture.wav\nzone f=0 lm=1 pan=0.2\n";
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 17).unwrap();
+    let mut values: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
+    values[8] = 1. / 3.;
+    let prepare = |values: &[f32]| {
+        let doc = open(root, &instrument, &state(values, program));
+        Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap()
+    };
+    assert_eq!(named_automation_parameter(17, 9), Some("cutoff"));
+    assert_eq!(named_automation_parameter(17, 19), None);
+    let mut count = 0;
+    for (index, param) in row.parameters.iter().enumerate() {
+        if named_automation_parameter(17, index).is_none() {
+            continue;
+        }
+        let value = if param.default < 0.5 { 0.73 } else { 0.23 };
+        let mut changed = values.clone();
+        changed[index] = value;
+        let mut actual = prepare(&values);
+        let mut expected = prepare(&changed);
+        let mut a = [[0.; 2]; 1024];
+        let mut b = a;
+        without_allocations(|| {
+            actual.set_automated_parameter(index, value);
+            actual.process(&mut a, &[note_on(60)]);
+            expected.process(&mut b, &[note_on(60)]);
+        });
+        let error = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0_f32, f32::max);
+        assert!(error < 2e-6, "{}: {error}", param.id);
+        count += 1;
+    }
+    let mut playing = prepare(&values);
+    let mut a = [[0.; 2]; 512];
+    without_allocations(|| {
+        playing.process(&mut a, &[note_on(60)]);
+        assert!(a.iter().flatten().any(|x| x.abs() > 0.0001));
+        playing.set_automated_parameter(0, 0.);
+        playing.process(&mut a, &[]);
+        assert!(a.iter().flatten().all(|x| *x == 0.));
+        playing.set_automated_parameter(0, 1.);
+        playing.process(&mut a, &[]);
+        assert!(a.iter().flatten().any(|x| x.abs() > 0.0001));
+    });
+    eprintln!("mosaic: {count} controls");
+}

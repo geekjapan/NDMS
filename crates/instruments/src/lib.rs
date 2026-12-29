@@ -121,7 +121,7 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
-        _ => false,
+        _ => named_automation_parameter(kind, index).is_some(),
     }
 }
 
@@ -134,18 +134,70 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
-        (5, "bend" | "cutoff")
-        | (6, "fil1freq")
+        (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
+        (1, _) if sampler::automatable(index) => Some(id),
+        (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
+        (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
+        (6, _) if volt::automatable(index) => Some(id),
+        (7, _) if bass::automatable(index) => Some(id),
+        (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
+        (9, _) if operator::automatable(index) => Some(id),
+        (13, _) if monolith::automatable(index) => Some(id),
+        (14, _) if pentad::automatable(index) => Some(id),
+        (15, _) if consort::automatable(index) => Some(id),
+        (
+            5,
+            "gain" | "outpan" | "bend" | "cutoff" | "resonance" | "fil1env" | "fil1lfo" | "fil1key"
+            | "fil2freq" | "fil2reso" | "fil2env" | "fil2lfo" | "fil2key" | "attack" | "decay"
+            | "sustain" | "release" | "dcurve" | "rcurve" | "env2attack" | "env2decay"
+            | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
+        )
         | (12, "bank" | "bank_switch" | "volume")
-        | (16, "sym" | "dist" | "tremdepth" | "pedal") => Some(id),
+        | (
+            16,
+            "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
+            | "drive" | "tremrate" | "phaserrate" | "phaserdepth" | "chorusmix",
+        ) => Some(id),
+        (17, _) if mosaic::automatable(index) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
 }
 
+/// Upper bound for the part of a voice release controlled by a normalized lane.
+pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
+    let (min, max) = match (kind, named_automation_parameter(kind, index)) {
+        (0, Some("release")) => (0.002, 3.0),
+        (1 | 17, Some("release")) => (0.002, 6.),
+        (5, Some("release")) => (0.002, 4.),
+        // Flux's single envelope control shortens the release as its value rises.
+        // Listen and Space can open the three-second reverb even on a dry preset.
+        (11, Some("env" | "listen" | "space")) => {
+            return dsp::release_frames((1. / (1.2 * sample_rate)) as f32)
+                .saturating_add((3. * sample_rate).ceil() as u64);
+        }
+        (6 | 7, Some("release")) => (0.002, 5.0),
+        (13, Some("adecay")) => (0.004, 20.),
+        (14, Some("arelease")) => {
+            return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
+        }
+        (9, Some("arel" | "brel" | "crel" | "drel")) => (0.002, 8.0),
+        _ => return 0,
+    };
+    dsp::release_frames(dsp::rate(peak.clamp(0.0, 1.0), min, max, sample_rate))
+}
+
 /// Normalized CV targets with a voice-safe setter and a fixed render tail.
 pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
-    named_automation_parameter(kind, index).filter(|id| (kind, *id) != (16, "pedal"))
+    named_automation_parameter(kind, index).filter(|id| {
+        matches!(
+            (kind, *id),
+            (5, "bend" | "cutoff")
+                | (6, "fil1freq")
+                | (12 | 18, _)
+                | (16, "sym" | "dist" | "tremdepth")
+        )
+    })
 }
 
 pub(crate) trait VoiceEngine: Send {
@@ -168,7 +220,9 @@ pub(crate) trait VoiceEngine: Send {
     fn can_continue_midi_routing(&self) -> bool {
         true
     }
-    fn set_live_parameter(&mut self, _: usize, _: f32) {}
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.set_automated_parameter(index, value);
+    }
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
 
@@ -304,6 +358,9 @@ register_instruments! {
 
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
+    // Initially authored values, then the last values applied by the timeline. A graph
+    // arriving without a former lane must restore its authored value on the held voice.
+    control_values: Box<[f32]>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
@@ -337,6 +394,7 @@ impl Instrument {
             .cloned();
         Self {
             device,
+            control_values: Box::default(),
             actions: None,
             pitch_wheel: None,
             sleep_inhibition: None,
@@ -472,7 +530,18 @@ impl Instrument {
         } else {
             PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?
         };
-        Ok(Self::with_device(Some(device)))
+        let node = instrument;
+        let mut instrument = Self::with_device(Some(device));
+        if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
+        {
+            instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
+                sampler::read_parameter_values(&node["sampler"], state)?
+            } else {
+                parameter_values(registration.kind, state)?
+            }
+            .into_boxed_slice();
+        }
+        Ok(instrument)
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -626,10 +695,24 @@ impl Instrument {
     }
 
     /// Move voices while leaving both graphs' readback and action readers attached.
-    /// The caller must check both instruments and verify their prepared configurations match.
+    /// The caller must validate that only supported controls changed.
     pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
         if let (Some(device), Some(actions)) = (&mut previous.device, &mut previous.actions) {
             actions.drain(|action| device.apply_action(action));
+        }
+        // Repeated gestures may supersede a prepared graph before audio receives it.
+        // Compare against the graph actually playing and leave MIDI-driven values alone.
+        if let Some(device) = &mut previous.device {
+            for (index, (&next, &old)) in self
+                .control_values
+                .iter()
+                .zip(&previous.control_values)
+                .enumerate()
+            {
+                if next != old {
+                    device.set_live_parameter(index, next);
+                }
+            }
         }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
@@ -640,7 +723,11 @@ impl Instrument {
         if value.is_finite()
             && let Some(device) = &mut self.device
         {
-            device.set_automated_parameter(index, value.clamp(0.0, 1.0));
+            let value = value.clamp(0., 1.);
+            if let Some(current) = self.control_values.get_mut(index) {
+                *current = value;
+            }
+            device.set_automated_parameter(index, value);
         }
     }
 
@@ -1003,6 +1090,53 @@ pub fn instrument_mod_fx_preview(
         loaded.as_deref()
     };
     twin::mod_fx_preview(state, part, side, output)
+}
+
+/// True if prepared graphs can transfer held voices for compatible control edits.
+pub fn supports_control_edits(kind: i32) -> bool {
+    matches!(kind, 0..=2 | 5..=9 | 11 | 13..=17)
+}
+
+/// Validate the state portion of an otherwise identical track instrument on the control thread.
+pub fn compatible_control_edit(
+    kind: i32,
+    before: (&ProjectDocument, &Value),
+    after: (&ProjectDocument, &Value),
+) -> Result<bool, InstrumentError> {
+    if !supports_control_edits(kind) {
+        return Ok(false);
+    }
+    let old = load_state(before.0, before.1)?;
+    let next = load_state(after.0, after.1)?;
+    let (old, next) = if kind == sampler::REGISTRATION.kind {
+        let sampler = |node: &Value, bytes: Option<&[u8]>| {
+            let data = &node["sampler"];
+            sampler::read_program(
+                data,
+                bytes,
+                data["sample"].as_str().is_some_and(|path| !path.is_empty()),
+            )
+        };
+        let (program, values) = sampler(before.1, old.as_deref())?;
+        let (new_program, new_values) = sampler(after.1, next.as_deref())?;
+        if program != new_program {
+            return Ok(false);
+        }
+        (values.to_vec(), new_values.to_vec())
+    } else {
+        if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
+            return Ok(false);
+        }
+        (
+            parameter_values(kind, old.as_deref())?,
+            parameter_values(kind, next.as_deref())?,
+        )
+    };
+    Ok(old
+        .iter()
+        .zip(next)
+        .enumerate()
+        .all(|(index, (&a, b))| a == b || named_automation_parameter(kind, index).is_some()))
 }
 
 /// Resolves a project's instrument state and reads its normalized controls.

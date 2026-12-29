@@ -532,6 +532,49 @@ const fn registrations() -> [Parameter; PARAM_COUNT] {
 
 const PARAMETERS: [Parameter; PARAM_COUNT] = registrations();
 
+fn control(index: usize) -> Option<fn(&mut Params) -> &mut f32> {
+    Some(match index {
+        0 => |p| &mut p.tune,
+        5 => |p| &mut p.volume,
+        11 => |p| &mut p.drift,
+        12 => |p| &mut p.glide,
+        20 => |p| &mut p.o2freq,
+        24 => |p| &mut p.o3freq,
+        27 => |p| &mut p.o4freq,
+        30 => |p| &mut p.pw,
+        31 => |p| &mut p.mix1,
+        32 => |p| &mut p.mix2,
+        33 => |p| &mut p.mix3,
+        34 => |p| &mut p.mix4,
+        35 => |p| &mut p.mixnoise,
+        36 => |p| &mut p.mixext,
+        40 => |p| &mut p.cutoff,
+        41 => |p| &mut p.reso,
+        42 => |p| &mut p.spacing,
+        43 => |p| &mut p.fenvamt,
+        44 => |p| &mut p.kbdtrk,
+        46 => |p| &mut p.fattack,
+        47 => |p| &mut p.fdecay,
+        48 => |p| &mut p.fsustain,
+        49 => |p| &mut p.frelease,
+        50 => |p| &mut p.aattack,
+        51 => |p| &mut p.adecay,
+        52 => |p| &mut p.asustain,
+        55 => |p| &mut p.lforate,
+        57 => |p| &mut p.lfopitch,
+        58 => |p| &mut p.lfocut,
+        59 => |p| &mut p.lfopwm,
+        145 => |p| &mut p.fdcurve,
+        146 => |p| &mut p.frcurve,
+        _ => return None,
+    })
+}
+pub(super) fn automatable(index: usize) -> bool {
+    control(index).is_some()
+        || matches!(index, 107 | 108)
+        || (111..=144).contains(&index) && (index - 111).is_multiple_of(3)
+}
+
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 15,
@@ -541,9 +584,18 @@ pub(crate) const REGISTRATION: Registration = Registration {
 
 #[derive(Clone, Copy)]
 struct Cable {
+    slot: usize,
+    scale: f32,
     source: usize,
     destination: usize,
     depth: f32,
+}
+
+impl Cable {
+    fn set_depth(&mut self, value: f32) {
+        let amount = (value - 0.5) * 2.;
+        self.depth = amount * amount.abs() * self.scale;
+    }
 }
 
 struct Patch {
@@ -562,7 +614,7 @@ impl Patch {
             patched: [false; DESTINATIONS],
             atten: [depth(values[0]), depth(values[1])],
         };
-        for cable in values[2..].chunks_exact(3) {
+        for (slot, cable) in values[2..].chunks_exact(3).enumerate() {
             let source = steps(cable[0], 63.0);
             let destination = steps(cable[1], 63.0);
             if source == 0 || destination == 0 {
@@ -579,12 +631,14 @@ impl Patch {
                 DST_DELAY => 2.0,
                 _ => 1.0,
             };
-            let depth = depth(cable[2]);
-            let entry = Cable {
+            let mut entry = Cable {
+                slot,
+                scale,
                 source,
                 destination,
-                depth: depth * depth.abs() * scale,
+                depth: 0.,
             };
+            entry.set_depth(cable[2]);
             result.patched[destination] = true;
             if destination == DST_LFO_RATE || (DST_DELAY..DST_DELAY + 3).contains(&destination) {
                 result.global.push(entry);
@@ -990,6 +1044,41 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        match index {
+            107 | 108 => self.patch.atten[index - 107] = (value - 0.5) * 2.,
+            111..=144 if (index - 111).is_multiple_of(3) => {
+                let slot = (index - 111) / 3;
+                if let Some(cable) = self
+                    .patch
+                    .local
+                    .iter_mut()
+                    .chain(&mut self.patch.global)
+                    .find(|c| c.slot == slot)
+                {
+                    cable.set_depth(value);
+                }
+            }
+            _ => {
+                let Some(control) = control(index) else {
+                    return;
+                };
+                let field = control(&mut self.params);
+                if *field == value {
+                    return;
+                }
+                *field = value;
+                // Refresh coefficients only. Voices, cables, delay buffers and sequencer stay put.
+                if matches!(
+                    index,
+                    11 | 12 | 20 | 24 | 27 | 30 | 44 | 46..=52 | 145 | 146
+                ) {
+                    self.circuit = voice::Circuit::new(&self.params, self.circuit.sample_rate);
+                }
+            }
+        }
+    }
+
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         // Native Consort.h scope through both ScEnvTele pairs. ScopeTiming supplies peaks and CPU.
         let rate = self.circuit.sample_rate;

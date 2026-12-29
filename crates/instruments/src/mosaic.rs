@@ -353,6 +353,7 @@ struct Settings {
     sample_rate: f64,
     envelope: Adsr,
     volume: f32,
+    output: f32,
     pan: f64,
     pitch_shift: f64,
     pitch_track: f64,
@@ -373,6 +374,7 @@ struct Settings {
     cutoff: f64,
     filter_type: usize,
     filter_key_track: f64,
+    filter_env_enabled: bool,
     filter_env: f64,
     filter_k: f64,
 }
@@ -431,7 +433,8 @@ impl Settings {
                     ((rcurve - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
                 ],
             },
-            volume: volume * output,
+            volume,
+            output,
             pan: f64::from(pan) * 2.0 - 1.0,
             pitch_shift: (f64::from(transpose) - 0.5) * 48.0 + (f64::from(detune) - 0.5),
             pitch_track: f64::from(pitch_track),
@@ -456,6 +459,7 @@ impl Settings {
             cutoff: exp_map(cutoff, 20.0, 20000.0),
             filter_type: steps(filter_type, 3.0),
             filter_key_track: f64::from(key_track),
+            filter_env_enabled: env_cutoff > 0.5,
             filter_env: if env_cutoff > 0.5 {
                 (f64::from(env_amount) - 0.5) * 12.0
             } else {
@@ -910,7 +914,41 @@ impl Mosaic {
     }
 }
 
+pub(super) fn automatable(index: usize) -> bool {
+    matches!(index, 0|1|4..=7|9|10|12..=14|17|18|28|29|31|32)
+}
+
 impl VoiceEngine for Mosaic {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let s = &mut self.settings;
+        match index {
+            0 => s.volume = value,
+            // Nota folds the master pan into the zone pan at note-on.
+            1 => s.pan = f64::from(value) * 2. - 1.,
+            4..=7 => s.envelope.set_sample_stage(index - 4, value, s.sample_rate),
+            9 => s.cutoff = exp_map(value, 20., 20000.),
+            10 => s.filter_k = 2. - 1.9 * f64::from(value),
+            12 => s.filter_key_track = f64::from(value),
+            13 => s.vel_amount = f64::from(value),
+            14 => {
+                s.glide = if value <= 0.001 {
+                    1.
+                } else {
+                    1. - (-(CONTROL_FRAMES as f64) / (exp_map(value, 0.001, 2.) * s.sample_rate))
+                        .exp()
+                }
+            }
+            17 if s.filter_env_enabled => s.filter_env = (f64::from(value) - 0.5) * 12.,
+            18 => s.output = value,
+            28 => s.pressure = value,
+            29 => s.slide = (f64::from(value) - 0.5) * 8.,
+            31 | 32 => s
+                .envelope
+                .set_sample_stage(index - 27, value, s.sample_rate),
+            _ => {}
+        }
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(self.voices.iter().filter(|voice| voice.active).count())
     }
@@ -1118,7 +1156,11 @@ impl VoiceEngine for Mosaic {
                     }
                 }
                 let pressure = 1.0 + voice.expression.pressure() * (config.pressure * 2.0);
-                let amp = voice.env.level * voice.level * config.volume * fade * pressure;
+                let amp = voice.env.level
+                    * voice.level
+                    * (config.volume * config.output)
+                    * fade
+                    * pressure;
                 for channel in 0..2 {
                     frame[channel] += sample[channel] * amp * voice.pan[channel];
                 }

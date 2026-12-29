@@ -124,6 +124,42 @@ fn staged_automation_reads_same_run_targets_and_undo_restores_every_lane() {
 }
 
 #[test]
+fn a_saved_instrument_lane_keeps_its_id_and_skips_hidden_neighbors() {
+    let host = host();
+    let mut session = project(json!([{
+        "type":1, "instrument":{"kind":6}, "automation":[
+            {"target":3,"deviceIndex":-1,"pluginParamId":"unknown","points":[]},
+            {"target":3,"deviceIndex":-1,"pluginParamId":"volume","points":[{"beat":1,"value":0.25}]},
+            {"target":3,"deviceIndex":-1,"pluginParamId":"volume","chain":0,"slot":0,"points":[]},
+            {"target":3,"deviceIndex":-1,"pluginParamId":"volume","suppressRead":true,"points":[]}
+        ]
+    }]));
+    let cancel = Cancellation::default();
+    let read = stage(
+        &host,
+        &session,
+        r#"
+        tool({can:"read",run() {
+            const trackId=nota.get_overview().tracks[0].id;
+            const visible=nota.list_automation({trackId});
+            const hidden=[0,2,3].every(laneIndex=>{
+                try { nota.get_automation_points({trackId,laneIndex}); return false; }
+                catch (e) { return e.tool==="get_automation_points"; }
+            });
+            return [hidden,visible.map(r=>[r.index,r.target,r.deviceIndex,r.paramIndex]),
+                nota.get_automation_points({trackId,laneIndex:1})];
+        }})
+    "#,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit(&mut session, read, &cancel).unwrap().result,
+        json!([true,[[1,"device_param",-1,42]],[{"beat":1,"value":0.25,"curve":0}]])
+    );
+}
+
+#[test]
 fn unsupported_lanes_keep_their_slots_and_caught_edit_errors_reject_the_batch() {
     let host = host();
     let mut session = project(json!([{

@@ -414,9 +414,9 @@ impl AutomationView {
                     let key = hosted_parameter
                         .as_ref()
                         .map(|(key, _)| *key)
-                        .or_else(|| AutomationLaneKey::from_lane(lane));
+                        .or_else(|| AutomationLaneKey::builtin(node, lane));
                     let hidden = hidden_address(lane, key);
-                    let concealed = AutomationLaneKey::concealed(lane)
+                    let concealed = !AutomationLaneKey::editable(node, lane)
                         || key.is_some_and(|key| key.owner_range(node, id == 0).is_err());
                     let count = lane["points"].as_array().map_or(0, Vec::len);
                     let points = if key.is_some() && !concealed {

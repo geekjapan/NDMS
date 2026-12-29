@@ -954,3 +954,234 @@ fn cv_reaches_volt_cutoff_in_an_instrument_chain_and_a_nested_pad() {
         assert_eq!(filtered, tap(&wet, 0, 1024, 128));
     }
 }
+
+#[test]
+fn operator_curves_reach_held_notes_in_song_and_rack_exports() {
+    let folder = tempfile::tempdir().unwrap();
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 9,
+            payload: Payload::Bytes(init.to_vec()),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let states = [("op.bin", init.as_slice()), ("rack.bin", bytes.as_slice())];
+    let notes = json!([note(69, 127, 0, 5800)]);
+    for (kind, file) in [(9, "op.bin"), (3, "rack.bin")] {
+        let mut track = instrument(kind, file, notes.clone());
+        let make = |track: &Value| project(folder.path(), json!([track]), &states);
+        let original = make(&track);
+        let plain = tap(&original, 0, 8192, 128);
+        let mut lane = json!({"target":3,"deviceIndex":-1,"pluginParamId":"filfreq",
+            "points":[{"beat":0,"value":0.0},{"beat":0.2,"value":1.0}]});
+        if kind == 3 {
+            lane["chain"] = json!(0);
+            lane["slot"] = json!(-1);
+        }
+        track["automation"] = json!([lane]);
+        let doc = make(&track);
+        let signal = tap(&doc, 0, 8192, 128);
+        assert!(
+            signal
+                .iter()
+                .zip(&plain)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.1),
+            "kind {kind} ignored filfreq"
+        );
+        assert_eq!(signal, tap(&doc, 0, 8192, 73));
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut main = vec![[0.0; 2]; 8192];
+        let mut offline = main.clone();
+        for (main, out) in main.chunks_mut(97).zip(offline.chunks_mut(97)) {
+            renderer.process_offline_track_tap(main, 0, out).unwrap();
+        }
+        assert_eq!(signal, offline);
+        track["automation"][0]["suppressRead"] = json!(true);
+        assert_eq!(plain, tap(&make(&track), 0, 8192, 128));
+    }
+}
+
+#[test]
+fn automated_operator_release_is_audible_past_the_preset_tail() {
+    let folder = tempfile::tempdir().unwrap();
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 9,
+            payload: Payload::Bytes(init.to_vec()),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    rack.mappings.push(ndms_racks::MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -1,
+        parameter: 33,
+        min: 1.0,
+        max: 0.0,
+        curve: 0,
+    });
+    rack.macro_values[0] = 0.65;
+    let bytes = rack.encode().unwrap();
+    let states = [("op.bin", init.as_slice()), ("rack.bin", bytes.as_slice())];
+    for (kind, file, id) in [
+        (9, "op.bin", "drel"),
+        (3, "rack.bin", "drel"),
+        (3, "rack.bin", "macro1"),
+    ] {
+        let mut track = instrument(kind, file, json!([note(69, 127, 0, 5700)]));
+        let make = |track: &Value| {
+            Renderer::prepare(&project(folder.path(), json!([track]), &states), RATE).unwrap()
+        };
+        let plain_end = make(&track).duration_frames();
+        let mut lane = json!({"target":3, "deviceIndex":-1, "pluginParamId":id,
+            "points":[{"beat":0,"value":if id == "macro1" {0.25} else {0.75}}]});
+        if kind == 3 && id == "drel" {
+            lane["chain"] = json!(0);
+            lane["slot"] = json!(-1);
+        }
+        track["automation"] = json!([lane]);
+        let mut renderer = make(&track);
+        let end = renderer.duration_frames();
+        assert!(
+            end > plain_end + 8000,
+            "kind {kind} {id}: {end} vs {plain_end}"
+        );
+        let audio = renderer.render(end as usize, 127).unwrap();
+        assert!(
+            audio.frames[plain_end as usize..]
+                .iter()
+                .any(|x| x[0].abs() > 0.001)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.0; 2]));
+    }
+}
+
+#[test]
+fn coalesced_operator_gesture_keeps_phase_and_note_off_across_graph_install() {
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let make = |state: &[u8], automation: Value| {
+        let (doc, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
+        let doc = doc.with_manifest(json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":9,"state":reference},"automation":automation,
+            "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[note(69,127,0,5000)]}]}]
+        })).unwrap();
+        Renderer::prepare(&doc, RATE).unwrap()
+    };
+    let mut old = make(init, json!([]));
+    let mut changed = *init;
+    changed[35 * 4..36 * 4].copy_from_slice(&0.15_f32.to_le_bytes());
+    changed[36 * 4..37 * 4].copy_from_slice(&0.87_f32.to_le_bytes());
+    let mut new = make(&changed, json!([]));
+    let step = |id: &str, from: f32, to: f32| {
+        json!({
+            "target":3,"deviceIndex":-1,"pluginParamId":id,"points":[
+                {"beat":0,"value":from}, {"beat":2048.0/FPB,"value":from},
+                {"beat":2048.0/FPB,"value":to}]
+        })
+    };
+    let mut reference = make(
+        init,
+        json!([step("filfreq", 0.85, 0.15), step("filreso", 0.1, 0.87)]),
+    );
+    let mut expected = vec![[0.0; 2]; 8192];
+    reference.process(&mut expected);
+    let mut actual = vec![[0.0; 2]; 8192];
+    HEAP_OPS.set(Some(0));
+    old.process(&mut actual[..2048]);
+    assert!(new.continue_routing_from(&mut old));
+    new.continue_session_wires(&mut old, true);
+    new.process(&mut actual[2048..]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(expected[2048..5000].iter().any(|x| x[0].abs() > 0.001));
+    assert_eq!(expected.last(), Some(&[0.0; 2]));
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert!((a[0] - b[0]).abs() < 2e-6, "frame {i}: {a:?} vs {b:?}");
+    }
+}
+
+#[test]
+fn named_instrument_level_lanes_change_song_audio_without_allocations() {
+    for kind in [0, 2, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16] {
+        let id = if matches!(kind, 0 | 5 | 11) {
+            "gain"
+        } else {
+            "volume"
+        };
+        let settings = if kind == 0 {
+            json!({})
+        } else {
+            json!({"kind":kind})
+        };
+        let frames = if kind == 8 { 32_768 } else { 4096 };
+        let sound = |suppressed: bool| {
+            let project=ProjectDocument::new().with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":settings,
+                "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[note(63,110,0,36000)]}],
+                "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":id,"suppressRead":suppressed,
+                    "points":[{"beat":0,"value":0.0}]}]}]
+            })).unwrap();
+            tap(&project, 0, frames, 127)
+        };
+        let plain = sound(true);
+        let muted = sound(false);
+        let peak = |frames: &[[f32; 2]]| {
+            frames
+                .iter()
+                .flatten()
+                .map(|x| x.abs())
+                .fold(0_f32, f32::max)
+        };
+        assert!(peak(&plain) > 1e-4, "kind {kind} silent before automation");
+        assert!(
+            peak(&muted) < peak(&plain) * 0.01,
+            "kind {kind} ignored {id} ({} / {})",
+            peak(&muted),
+            peak(&plain)
+        );
+    }
+}
+
+#[test]
+fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
+    let make =
+        |lanes: Value| {
+            let doc=ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":9},"automation":lanes,
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[note(69,115,0,16000)]}]}]
+        })).unwrap();
+            Renderer::prepare(&doc, RATE).unwrap()
+        };
+    let mut muted = make(
+        json!([{"target":3,"pluginParamId":"volume","deviceIndex":-1,"points":[{"beat":0,"value":0.0}]}]),
+    );
+    let mut restored = make(json!([]));
+    let mut reference = make(json!([]));
+    let mut initial = [[0.; 2]; 1024];
+    let mut a = initial;
+    let mut b = a;
+    reference.process(&mut b);
+    reference.process(&mut b);
+    assert!(b.iter().flatten().any(|x| x.abs() > 0.001));
+    HEAP_OPS.set(Some(0));
+    muted.process(&mut initial);
+    assert!(restored.continue_routing_from(&mut muted));
+    restored.continue_session_wires(&mut muted, true);
+    restored.process(&mut a);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(initial.iter().flatten().all(|x| *x == 0.));
+    let peak = a
+        .iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0_f32, f32::max);
+    assert!(peak < 2e-6, "error after lane removal: {peak}");
+}

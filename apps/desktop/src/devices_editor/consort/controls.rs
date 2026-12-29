@@ -63,13 +63,20 @@ impl Controls<'_, '_> {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(name);
-                let (edit, response) = crate::mixer::number_response(
+                let (edit, response, touch) = crate::mixer::number_response_with_touch(
                     ui,
                     low + p.value() * span,
                     low..=high,
                     speed,
                     decimals,
                     name,
+                );
+                crate::devices_editor::parameters::record_touch(
+                    ui,
+                    self.card,
+                    self.chain,
+                    p.index,
+                    touch.map(|(value, up)| (((value - low) / span).clamp(0., 1.), up)),
                 );
                 instrument_control(ui, &response, self.card, self.chain, p.index);
                 if let Some(value) = edit {

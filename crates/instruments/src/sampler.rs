@@ -446,9 +446,7 @@ impl Sampler {
         )?;
         let crossfade =
             (f64::from(params.loopxfade) * 0.2 * sample_rate).min((loop_end - loop_start) * 0.5);
-        let gain = params.volume
-            * 10.0_f64.powf((f64::from(params.gain) - 0.5) * 48.0 / 20.0) as f32
-            * params.output;
+        let gain = params.level();
         let bend = if params.envexp >= 0.5 { 0.6 } else { 0.0 };
         let envelope = |attack, decay, sustain, release| Adsr {
             attack: rate(attack, 0.0005, 4.0, sample_rate),
@@ -753,7 +751,73 @@ impl Sampler {
     }
 }
 
+impl Params {
+    fn level(&self) -> f32 {
+        self.volume * 10.0_f64.powf((f64::from(self.gain) - 0.5) * 48. / 20.) as f32 * self.output
+    }
+}
+
+pub(super) fn automatable(index: usize) -> bool {
+    matches!(index, 0|1|10..=13|15|16|19..=21|25..=28|30|35..=37|41..=43|46..=48|50..=56|59)
+}
+
 impl crate::VoiceEngine for Sampler {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let p = &mut self.params;
+        match index {
+            0 | 21 | 26 => {
+                match index {
+                    0 => p.volume = value,
+                    21 => p.gain = value,
+                    _ => p.output = value,
+                }
+                self.gain = p.level();
+            }
+            1 => self.pan = f64::from(value) * 2. - 1.,
+            10..=13 => self
+                .envelope
+                .set_sample_stage(index - 10, value, self.sample_rate),
+            15 => self.filter_cutoff = exp_map(value, 20., 20000.),
+            16 => self.filter_k = 2. - 1.9 * f64::from(value),
+            19 => p.keytrack = value,
+            20 => p.velamount = value,
+            25 => p.envamount = value,
+            27 | 28 => {
+                self.envelope
+                    .set_sample_stage(index - 23, value, self.sample_rate);
+                self.filter_env
+                    .set_sample_stage(index - 23, value, self.sample_rate);
+            }
+            30 => p.lforate = value,
+            35 => p.lfocutoff = value,
+            36 => p.lfovol = value,
+            37 => p.lfopan = value,
+            41 => {
+                self.drive = if value > 0.001 {
+                    10.0_f64.powf(f64::from(value) * 24. / 20.) as f32
+                } else {
+                    1.
+                }
+            }
+            42 => p.spread = value,
+            43 => p.panrandom = value,
+            46 => {
+                p.modwheel = value;
+                self.mod_wheel = value;
+            }
+            47 => p.wheellfo = value,
+            48 => p.wheelcutoff = value,
+            50 => p.mpepressure = value,
+            51 => p.pressurelevel = value,
+            52 => p.mpeslide = value,
+            53..=56 => self
+                .filter_env
+                .set_sample_stage(index - 53, value, self.sample_rate),
+            59 => p.velfilter = value,
+            _ => {}
+        }
+    }
+
     fn sampler_mut(&mut self) -> Option<&mut Self> {
         Some(self)
     }

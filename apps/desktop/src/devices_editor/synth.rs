@@ -9,7 +9,7 @@ use ndms_session::{
 };
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 #[cfg(test)]
 mod tests;
@@ -126,7 +126,9 @@ pub(super) fn show(
                     size,
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if let Some(value) = mixer::number(ui, value, 0.0..=1.0, 0.004, 3, label) {
+                        if let Some(value) = super::parameters::instrument_number(
+                            ui, card, chain, index, value, label,
+                        ) {
                             commands.push(edit(index, value));
                         }
                         ui.add(egui::Label::new(label).truncate())
@@ -165,7 +167,7 @@ pub(super) fn show(
             filter_graph::show(
                 ui,
                 card,
-                stamp,
+                chain,
                 params,
                 commands,
                 live.map(|(_, rate, audio)| (rate, audio)),

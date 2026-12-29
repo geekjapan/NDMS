@@ -559,3 +559,107 @@ fn launch_mapping_edits_and_history_keep_the_live_scene_and_next_boundary() {
         );
     }
 }
+
+#[test]
+fn operator_gestures_preserve_the_running_session_and_follow_undo() {
+    use ndms_session::{Command, DeviceKind};
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":1, "session":{"launchQuant":0.0625},
+            "tracks":[{"type":1,"instrument":{"kind":9},
+                "sessionSlots":[{"scene":0,"lengthBeats":32,"launchMode":1,
+                "notes":[{"pitch":69,"start":0,"length":30,"velocity":1.0}]}]}]
+        }))
+        .unwrap();
+    let mut ui = Harness::from_document(doc);
+    let track = ui.session().track_id(0).unwrap();
+    let device = ui
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    ui.start_software_clock(None);
+    ui.app.dispatch(
+        Action::Studio(studio::StudioPlayback::LaunchScene(0)),
+        &ui.ctx,
+    );
+    let playing = |ui: &Harness| {
+        ui.app
+            .playback
+            .studio_runtime(ui.session(), false)
+            .launch
+            .is_ok_and(|scene| scene.active_scene == Some(0))
+    };
+    ui.await_frame("Operator scene", playing);
+    let level = |ui: &mut Harness| {
+        ui.capture_master()
+            .iter()
+            .map(|x| x[0].abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let before = level(&mut ui);
+    assert!(before > 0.01);
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    for (action, closed) in [
+        (Action::Commands(vec![set(35, 0.0), set(36, 0.4)]), true),
+        (Action::Undo, false),
+        (Action::Redo, true),
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+        ui.await_frame("edited Operator", |ui| {
+            ui.app.playback.studio_ready(ui.session())
+        });
+        assert!(playing(&ui));
+        let _ = level(&mut ui);
+        let peak = level(&mut ui);
+        assert!(peak > 0.00001);
+        assert_eq!(peak < before * 0.2, closed, "peak {peak}, initial {before}");
+    }
+
+    // Splicing a recorded gesture also changes the automation list. Keep the launch
+    // through recording, takeover, resume, lane deletion and both history directions.
+    ui.app.edit(&ui.ctx, |session| {
+        let sample = |beat, value| ndms_session::AutomationBreakpoint {
+            beat,
+            value,
+            curve: 0.,
+        };
+        let (stamp, _) = session.apply_recorded_parameters(
+            session.stamp(),
+            &[(set(35, 0.5), vec![sample(0., 0.2), sample(1., 0.5)])],
+        )?;
+        Ok(stamp)
+    });
+    let check = |ui: &mut Harness| {
+        ui.await_frame("edited instrument lane", |ui| {
+            ui.app.playback.studio_ready(ui.session())
+        });
+        assert!(playing(ui));
+    };
+    check(&mut ui);
+    ui.app.edit(&ui.ctx, |session| {
+        session.apply_manual(session.stamp(), &[set(35, 0.875)])
+    });
+    check(&mut ui);
+    assert!(ui.session().has_automation_overrides());
+    ui.app.edit(&ui.ctx, |session| {
+        session.reenable_automation(session.stamp(), Some(track), Some(0))?;
+        Ok(session.stamp())
+    });
+    check(&mut ui);
+    assert!(!ui.session().has_automation_overrides());
+    for action in [
+        Action::Commands(vec![Command::RemoveAutomationLane {
+            track: Some(track),
+            index: 0,
+        }]),
+        Action::Undo,
+        Action::Redo,
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+        check(&mut ui);
+    }
+}

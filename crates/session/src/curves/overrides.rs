@@ -159,8 +159,8 @@ impl crate::edit::Candidate<'_> {
                             return false;
                         }
                         let lane = &lanes[lane_index];
-                        !AutomationLaneKey::concealed(lane)
-                            && AutomationLaneKey::from_lane(lane)
+                        AutomationLaneKey::editable(owner, lane)
+                            && AutomationLaneKey::builtin(owner, lane)
                                 .is_some_and(|key| key.owner_range(owner, track.is_none()).is_ok())
                     }),
             );

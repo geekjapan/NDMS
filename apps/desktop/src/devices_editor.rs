@@ -1891,7 +1891,7 @@ impl DeviceEditor {
                             filter_graph::show(
                                 ui,
                                 card,
-                                stamp,
+                                chain,
                                 &params,
                                 commands,
                                 live.map(|(_, rate, audio)| (rate, audio)),
@@ -2134,6 +2134,17 @@ fn is_plugin(card: Card<'_>) -> bool {
 
 fn kind(card: Card<'_>) -> Option<i32> {
     builtin_kind(card.stage, card.value)
+}
+
+/// ProjectSession and the renderer treat an omitted instrument as the default Synth.
+pub(crate) fn instrument_control_kind(node: &Value) -> Option<i32> {
+    if !node["pluginId"].is_null() || !(node.is_object() || node.is_null()) {
+        return None;
+    }
+    if node["kind"].is_null() {
+        return Some(0);
+    }
+    builtin_kind(DeviceKind::Instrument, node)
 }
 
 pub(crate) fn builtin_kind(stage: DeviceKind, value: &Value) -> Option<i32> {

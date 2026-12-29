@@ -61,6 +61,14 @@ pub(super) struct Effects {
 }
 
 impl Effects {
+    pub(super) fn set_gain(&mut self, value: f32) {
+        self.gain = value;
+    }
+    pub(super) fn set_pan(&mut self, value: f32) {
+        let angle = value * std::f32::consts::FRAC_PI_2;
+        self.pan = [angle.cos(), angle.sin()];
+    }
+
     pub(super) fn new(p: &Params, drive_modifier: f64, sample_rate: f64) -> Self {
         let pan = (p[OutPan] - 0.5) * 2.0;
         let pan_angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;

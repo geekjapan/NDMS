@@ -379,7 +379,12 @@ fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable
     let lanes = harness.session.document().manifest()["tracks"][0]["automation"]
         .as_array()
         .unwrap();
-    assert_eq!(AutomationLaneKey::from_lane(&lanes[0]), Some(expected));
+    assert_eq!(lanes[0]["pluginParamId"], "c1amt");
+    let owner = &harness.session.document().manifest()["tracks"][0];
+    assert_eq!(
+        AutomationLaneKey::named_instrument(owner, &lanes[0]),
+        Some(expected)
+    );
 }
 
 #[test]

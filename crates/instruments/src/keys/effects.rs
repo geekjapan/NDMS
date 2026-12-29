@@ -112,7 +112,43 @@ pub(super) struct Effects {
     pan: [f32; 2],
 }
 
+fn level(value: f32) -> f32 {
+    if value <= 0.001 {
+        0.
+    } else if value >= 0.8 {
+        10.0_f32.powf((value - 0.8) * 1.5)
+    } else {
+        (value / 0.8).powi(3)
+    }
+}
+
+fn stereo_pan(value: f32) -> [f32; 2] {
+    let angle = value * FRAC_PI_2;
+    [angle.cos() * SQRT_2, angle.sin() * SQRT_2]
+}
+
 impl Effects {
+    pub(super) fn set_control(&mut self, id: &str, value: f32, p: &Params) {
+        match id {
+            "volume" => self.volume = level(value),
+            "pan" => self.pan = stereo_pan(value),
+            "drive" => {
+                if let Some((gain, normalization, _)) = &mut self.preamp {
+                    *gain = exp_map(value, 1., 14.) as f32;
+                    *normalization = 1. / gain.powf(0.6);
+                }
+            }
+            "tremrate" => {
+                self.trem_increment = exp_map(value, 0.5, 15.) / self.sample_rate;
+                self.trem_sync = (p.tremsync >= 0.5).then_some(CYCLES_PER_BEAT[steps(value, 7.)]);
+            }
+            "phaserrate" => self.phaser_increment = exp_map(value, 0.05, 5.) / self.sample_rate,
+            "phaserdepth" => self.phaser_depth = value,
+            "chorusmix" if p.choruson >= 0.5 => self.chorus_mix = value,
+            _ => {}
+        }
+    }
+
     pub(super) fn set_trem_depth(&mut self, depth: f32) {
         self.trem_depth = depth;
     }
@@ -150,14 +186,6 @@ impl Effects {
                 ],
             )
         });
-        let volume = if p.volume <= 0.001 {
-            0.0
-        } else if p.volume >= 0.8 {
-            10.0_f32.powf((p.volume - 0.8) * 1.5)
-        } else {
-            (p.volume / 0.8).powi(3)
-        };
-        let pan = p.pan * FRAC_PI_2;
         Self {
             sample_rate: sr,
             peaks: [0.0; 2],
@@ -181,8 +209,8 @@ impl Effects {
             chorus_mix: if p.choruson >= 0.5 { p.chorusmix } else { 0.0 },
             smooth: [0.0; 4],
             smoothing: 1.0 - (-1.0 / (0.01 * sr as f32)).exp(),
-            volume,
-            pan: [pan.cos() * SQRT_2, pan.sin() * SQRT_2],
+            volume: level(p.volume),
+            pan: stereo_pan(p.pan),
         }
     }
 
