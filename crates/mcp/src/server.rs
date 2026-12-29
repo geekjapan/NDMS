@@ -1389,7 +1389,7 @@ impl McpServer {
         );
     }
 
-    /// Answer reads, Play and Stop while a Strata loop records or is being stored. The owner
+    /// Answer reads, Play, Stop and Seek while a Strata loop records or is being stored. The owner
     /// reviews a stop that would end the loop, so `open` says whether it still records.
     pub fn poll_during_loop_recording(
         &mut self,
@@ -1738,7 +1738,8 @@ impl McpServer {
 
 const SESSION_RECORDING: &str =
     "Only reads, Session playback and recording controls are available during an active take";
-const LOOP_RECORDING: &str = "Only reads, play and stop are available while Strata records a loop";
+const LOOP_RECORDING: &str =
+    "Only reads, play, stop and seek are available while Strata records a loop";
 
 fn stops_transport(target: &Target) -> bool {
     matches!(target, Target::Builtin(tool)
@@ -1749,7 +1750,7 @@ fn allowed_during_loop_recording(target: &Target, open: bool) -> bool {
     reads(target)
         || match target {
             Target::Builtin(tool) if tool.access == crate::tools::Access::Transport => {
-                tool.name == "play" || tool.name == "stop" && !open
+                matches!(tool.name, "play" | "seek") || tool.name == "stop" && !open
             }
             Target::Host {
                 action:

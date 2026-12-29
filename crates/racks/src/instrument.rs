@@ -805,7 +805,7 @@ impl InstrumentRack {
                 midi.reset();
             }
             for effect in &mut branch.effects {
-                effect.reset();
+                effect.seek();
             }
         }
     }

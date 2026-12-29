@@ -145,10 +145,11 @@ impl Insert {
         }
     }
 
-    fn reset(&mut self) {
+    /// Start over for a move of the playhead.
+    fn seek(&mut self) {
         match self {
             Self::OnWorker { reset, .. } => *reset = true,
-            Self::Leaf(leaf) => leaf.reset(),
+            Self::Leaf(leaf) => leaf.seek(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
             #[cfg(any(
@@ -1168,7 +1169,7 @@ impl Effects {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn seek(&mut self) {
         for tail in self.tails.iter_mut().flatten() {
             if !matches!(tail, Tail::Untracked) {
                 *tail = Tail::Idle;
@@ -1185,7 +1186,7 @@ impl Effects {
             .chain(&mut self.master)
             .flatten()
         {
-            effect.reset();
+            effect.seek();
         }
     }
 

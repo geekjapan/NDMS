@@ -371,6 +371,17 @@ pub(crate) struct Request {
     reviewed: Option<(u64, u64)>,
 }
 
+impl Request {
+    /// Whether the transport moved after this request. Devices keep no playhead
+    /// (Nota's EngineDeviceParams.cpp:151-153), so only a stop withdraws their commands.
+    pub fn moved_past(self, seek: u64, stop: u64) -> bool {
+        match self.command {
+            Command::DeviceAction(_) => stop.wrapping_sub(self.seek_version) as i64 > 0,
+            _ => self.seek_version != seek,
+        }
+    }
+}
+
 pub(crate) struct SessionControl {
     requests: Producer<Request>,
     receipts: Consumer<SessionReceipt>,

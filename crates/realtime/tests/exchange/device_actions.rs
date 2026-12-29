@@ -346,6 +346,90 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     assert_eq!(control.reclaim(), 1);
 }
 
+/// Nota's Strata takes the tempo from the transport and nothing else (Strata.cpp:61-63).
+#[test]
+fn strata_records_and_plays_on_while_the_playhead_moves() {
+    let ramp = |frame: usize| frame as f32 / RATE as f32;
+    let mut pcm = silent().render(RATE as usize, 128).unwrap();
+    for (frame, sample) in pcm.frames.iter_mut().enumerate() {
+        *sample = [ramp(frame), -ramp(frame)];
+    }
+    let asset = ndms_project::PreparedAudio::stage(pcm.into(), 2).unwrap();
+    let manifest = json!({"formatVersion":39, "transport":{"bpm":120}, "tracks":[{
+        "type":0,
+        "audioClips":[{"sample":asset.path(),"startBeat":0}],
+        "devices":[{"builtinKind":15,"params":[100,0,1,0,0,0,0,0]}]
+    }]});
+    let doc = ProjectDocument::new()
+        .with_prepared_audio_asset(asset)
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let observer = renderer.observe_effects().remove(0).observer.unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let press = |control: &mut ndms_realtime::Control, id| {
+        let action = BuiltinDeviceAction::Audio {
+            effect: EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0),
+            },
+            kind: 15,
+            action: DeviceAction {
+                id,
+                index: 0,
+                value: 0.0,
+            },
+        };
+        control.submit_device_action(FIRST, action).unwrap()
+    };
+    let mut run = |frames| {
+        let mut block = vec![[0.0; 2]; frames];
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        block
+    };
+    let applied = |control: &mut ndms_realtime::Control, id| {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert!(matches!(
+            receipt.outcome,
+            SessionOutcome::DeviceAction { live: true, .. }
+        ));
+    };
+    // A press reaches the processor even when the playhead moves before the next callback.
+    control.play();
+    let record = press(&mut control, 0);
+    control.seek(1_000);
+    run(100);
+    applied(&mut control, record);
+    control.seek(5_000);
+    run(60);
+    assert!(observer.strata_status().unwrap().recording);
+    control.seek(200);
+    run(40);
+    let close = press(&mut control, 2);
+    control.seek(300);
+    run(50);
+    applied(&mut control, close);
+
+    let bytes = observer.read_strata_loop(usize::MAX).unwrap();
+    let samples = bytes[bytes.len() - 200 * 8..]
+        .chunks_exact(8)
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let taken = (1_000..1_100).chain(5_000..5_060).chain(200..240);
+    assert_eq!(samples, taken.map(ramp).collect::<Vec<_>>());
+
+    // The closed loop keeps its phase and stays audible past the end of the clip.
+    let mut scope = [0.0; 35];
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[0], scope[2]), (2.0, 50.0 / 200.0));
+    control.seek(u64::from(RATE) + 9_000);
+    assert!(run(30).iter().all(|frame| frame[0] > 0.0));
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[0], scope[2]), (2.0, 80.0 / 200.0));
+}
+
 #[test]
 fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
     let mut state = Vec::new();

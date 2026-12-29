@@ -917,11 +917,12 @@ impl AudioChild {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    /// Start over for a move of the playhead.
+    pub(crate) fn seek(&mut self) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
             Self::Custom(effect) => effect.reset(),
-            Self::Effect(effect) => effect.reset(),
+            Self::Effect(effect) => effect.seek(),
             Self::Hosted(host) => host.reset(),
         }
     }
@@ -1031,7 +1032,7 @@ impl Processor for AudioRack {
         self.dry_delay.invalidate();
         for chain in &mut self.chains {
             chain.delay.invalidate();
-            chain.devices.iter_mut().for_each(AudioChild::reset);
+            chain.devices.iter_mut().for_each(AudioChild::seek);
         }
     }
 

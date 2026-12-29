@@ -11,7 +11,7 @@ use ndms_session::{DeviceId, DeviceKind};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const BLOCKED: &str = "Only reads, play and stop are available while Strata records a loop";
+const BLOCKED: &str = "Only reads, play, stop and seek are available while Strata records a loop";
 
 fn tick(app: &mut Desktop, ctx: &Context) {
     let workspace = app.workspace.as_mut().unwrap();
@@ -82,8 +82,8 @@ fn stored(app: &Desktop) -> bool {
     session.strata_state(strata(app)).unwrap().is_some()
 }
 
-/// Play a held note into Strata and record it as the first loop.
-fn record_loop(ctx: &Context) -> Desktop {
+/// Play a held note into an empty Strata.
+fn play(ctx: &Context) -> Desktop {
     crate::theme::install_offscreen(ctx, false);
     ctx.enable_accesskit();
     let document = ProjectDocument::new()
@@ -108,6 +108,12 @@ fn record_loop(ctx: &Context) -> Desktop {
     until(&mut app, ctx, |app| {
         app.playback.playing && app.playback.beat > 0.0 && settled(app)
     });
+    app
+}
+
+/// Play a held note into Strata and record it as the first loop.
+fn record_loop(ctx: &Context) -> Desktop {
+    let mut app = play(ctx);
     press(&mut app, ctx, 0);
     until(&mut app, ctx, looping);
     app
@@ -137,13 +143,14 @@ fn f2195_local_clients_read_and_play_while_strata_records_but_cannot_break_the_l
         ("get_overview", json!({})),
         ("get_transport", json!({})),
         ("play", json!({})),
+        // Nota's Strata ignores the playhead (Strata.cpp:61-63).
+        ("seek", json!({"beat":8})),
     ] {
         let reply = at_once(&mut app, &ctx, tool, args);
         result(&reply);
         assert_eq!(*reply_stamp(&reply), before, "{tool}");
     }
     for (tool, args) in [
-        ("seek", json!({"beat":8})),
         ("set_tempo", json!({"bpm":90})),
         ("undo", json!({})),
         ("retry_take", json!({})),
@@ -157,6 +164,52 @@ fn f2195_local_clients_read_and_play_while_strata_records_but_cannot_break_the_l
     until(&mut app, &ctx, settled);
     assert!(stored(&app));
     result(&at_once(&mut app, &ctx, "set_tempo", json!({"bpm":90})));
+}
+
+#[test]
+fn the_playhead_moves_on_screen_and_over_mcp_while_strata_records_one_loop() {
+    let ctx = Context::default();
+    let mut app = record_loop(&ctx);
+    let recorded = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let meters = app.playback.device_meters(session).unwrap();
+        let track = session.track_id(0).unwrap();
+        let (_, observer) = meters.effect(session, track, 0).unwrap();
+        observer.strata_status().unwrap()
+    };
+    let (before, take) = (stamp(&app), recorded(&app).take);
+    app.dispatch(Action::Seek(20.0), &ctx);
+    until(&mut app, &ctx, |app| app.playback.beat >= 20.0);
+    assert!(looping(&app) && app.playback.playing);
+    result(&at_once(&mut app, &ctx, "seek", json!({"beat":4})));
+    until(&mut app, &ctx, |app| {
+        (4.0..20.0).contains(&app.playback.beat)
+    });
+    assert!(looping(&app) && app.playback.playing);
+    assert_eq!((stamp(&app), recorded(&app).take), (before, take));
+    press(&mut app, &ctx, 2);
+    until(&mut app, &ctx, settled);
+    assert!(stored(&app));
+}
+
+/// A seek ends an automation pass, and storing that pass would replace the graph under the loop.
+#[test]
+fn a_seek_that_would_write_automation_waits_for_the_strata_loop() {
+    let ctx = Context::default();
+    let mut app = play(&ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    let gain = ndms_session::Command::SetVolume { track, value: 0.5 };
+    app.dispatch(Action::ControllerCommands(vec![gain]), &ctx);
+    press(&mut app, &ctx, 0);
+    until(&mut app, &ctx, looping);
+    let before = stamp(&app);
+    assert!(app.parameter_recording_pending());
+    app.dispatch(Action::Seek(20.0), &ctx);
+    let reply = at_once(&mut app, &ctx, "seek", json!({"beat":20}));
+    assert_eq!(text(&reply), crate::FINISH_STRATA);
+    assert!(app.playback.beat < 20.0 && looping(&app));
+    assert_eq!(stamp(&app), before);
 }
 
 #[test]

@@ -241,6 +241,10 @@ pub trait Processor: Send + std::any::Any {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
+    /// Whether a move of the playhead starts this effect over.
+    fn follows_playhead(&self) -> bool {
+        true
+    }
     fn capture_active(&self) -> bool {
         false
     }
@@ -1017,6 +1021,17 @@ impl Effect {
             .processor
             .as_deref()
             .is_some_and(Processor::capture_active)
+        {
+            self.reset();
+        }
+    }
+
+    /// Start over for a move of the playhead. A looper keeps its own time.
+    pub fn seek(&mut self) {
+        if self
+            .processor
+            .as_deref()
+            .is_none_or(Processor::follows_playhead)
         {
             self.reset();
         }

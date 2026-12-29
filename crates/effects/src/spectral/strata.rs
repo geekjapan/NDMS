@@ -463,6 +463,11 @@ impl Processor for Strata {
         }
     }
 
+    /// Nota's Strata reads the tempo and ignores the rest of the transport (Strata.cpp:61-63).
+    fn follows_playhead(&self) -> bool {
+        false
+    }
+
     fn capture_active(&self) -> bool {
         self.recording() || matches!(self.command, Some(Command::Record | Command::Overdub))
     }

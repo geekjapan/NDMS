@@ -1729,7 +1729,7 @@ impl Renderer {
             self.effects.midi_keys.reset();
         } else {
             self.preview_frame = None;
-            self.effects.reset();
+            self.effects.seek();
             if let Some(waves) = &mut self.insert_waves {
                 waves.reset();
             }

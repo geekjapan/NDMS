@@ -676,9 +676,11 @@ impl State {
             unreachable!("exclusive processor")
         };
         let mut effect = job.effect.take().unwrap();
-        if reset || job.failed {
+        if job.failed {
             effect.reset();
             job.failed = false;
+        } else if reset {
+            effect.seek();
         }
         for &index in &effects.active_parameter_previews {
             let preview = &effects.parameter_previews[index];

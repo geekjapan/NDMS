@@ -63,6 +63,7 @@ use song::{Assets, Song};
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const FINISH_RECORDING: &str = "Finish recording before changing the project or transport.";
+const FINISH_STRATA: &str = "Finish the Strata recording before changing the project.";
 
 fn main() -> eframe::Result {
     #[cfg(windows)]
@@ -2631,6 +2632,9 @@ impl Desktop {
                     TransportCommand::Play => {
                         playback.request_play(ctx, session, tempo, end_beat, can_play)?
                     }
+                    TransportCommand::Seek { .. } if strata && automation_recording => {
+                        return Err(FINISH_STRATA.into());
+                    }
                     TransportCommand::Stop | TransportCommand::Seek { .. } => {
                         let tempo = tempo_recording.finish_transport_drag(session, playback.beat);
                         tempo_changed |= matches!(tempo, Ok(true));
@@ -3209,8 +3213,10 @@ impl Desktop {
                 return;
             }
         }
-        // The running processor owns the take until its complete loop has been copied.
+        // The running processor owns the take until its complete loop has been copied. It keeps its
+        // own time, so the playhead may move unless that would write automation.
         if self.strata_busy()
+            && !(matches!(action, Action::Seek(_)) && !self.parameter_recording_pending())
             && !matches!(
                 action,
                 Action::Stop
@@ -3232,7 +3238,7 @@ impl Desktop {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
-            self.status("Finish the Strata recording before changing the project.");
+            self.status(FINISH_STRATA);
             return;
         }
         if self.mixer_history_during_take(&action, ctx) {
