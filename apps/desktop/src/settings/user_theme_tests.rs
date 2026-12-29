@@ -458,8 +458,18 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     click(&mut settings, "Aqua");
     let before = settings.preview().appearance;
     let saved = ctx.style().visuals.selection.stroke.color;
+    let has_hex = |page: &FullOutput, hex: &str| {
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(hex))
+    };
     click(&mut settings, "Custom colour");
-    draw(&mut settings, vec![]);
+    let page = draw(&mut settings, vec![]);
+    assert!(has_hex(&page, "#39BBAA"), "start on the current accent");
     assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
     type_hex(&mut settings, "#a3f");
     assert_eq!(settings.preview().appearance.custom_accent, [170, 51, 255]);
@@ -501,6 +511,34 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     assert!(saved.classic);
     assert_eq!(saved.appearance.accent, theme::Accent::Custom);
     assert_eq!(saved.appearance.custom_accent, [170, 51, 255]);
+    let mut settings = Settings::default();
+    settings.current = saved;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    click(&mut settings, "Aqua");
+    click(&mut settings, "Custom colour");
+    let page = draw(&mut settings, vec![]);
+    assert!(has_hex(&page, "#AA33FF"), "remember the accepted colour");
+    let swatches = page
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.rect.size() == egui::vec2(50., 14.) => Some(r.fill),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(swatches.len(), 4);
+    assert_eq!(
+        swatches[0], live,
+        "show the custom colour on Studio Dark before accepting it"
+    );
+    assert_eq!(
+        ctx.style().visuals.selection.stroke.color,
+        Color32::from_rgb(0x39, 0xBB, 0xAA)
+    );
+    draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(settings.preview().appearance.accent, theme::Accent::Custom);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
 }
 
 #[test]

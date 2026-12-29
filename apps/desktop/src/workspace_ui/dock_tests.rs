@@ -382,6 +382,8 @@ fn f2112_tab_and_arrows_move_the_highlight_and_commit_the_four_choices() {
     let page = app.frame(vec![]);
     let preview = rect(&page, "Layout preview").unwrap();
     let first = layout_card(&page, "Browser", "Left");
+    let parked = rect(&page, "Bottom").unwrap().center();
+    app.frame(vec![Event::PointerMoved(parked)]);
     app.frame(vec![Event::AccessKitActionRequest(
         accesskit::ActionRequest {
             action: accesskit::Action::Focus,
