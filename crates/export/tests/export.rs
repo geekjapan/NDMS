@@ -425,6 +425,71 @@ fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
     assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
 }
 
+/// One LFO drives a synth control, the pitch of an arpeggio that Hold keeps without an end and
+/// Note Length's gate. The song has no length of its own, so the caller chooses the range.
+#[test]
+fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio() {
+    use ndms_export::{bounce_range, freeze_track};
+
+    let root = TempDir::new().unwrap();
+    let link = |[kind, device, param]: [i32; 3], base: f32| json!({"source":3,"targetKind":kind,"device":device,"param":param,"base":base,"depth":0.25});
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{
+        "type": 1,
+        "instrument": {"kind": 6},
+        "midiClips": [{"startBeat": 0, "lengthBeats": 0.5, "notes": [
+            {"pitch": 57, "start": 0.0, "length": 0.2, "velocity": 0.8},
+            {"pitch": 64, "start": 0.0, "length": 0.2, "velocity": 0.7}
+        ]}],
+        "midiEffects": [{"kind": 0, "params": [5, 1, 8, 0.6, 1, 0, 0, 0, 1]}, {"kind": 3}],
+        "modulators": [{"id": 3, "kind": 0, "waveform": 3, "tempoSync": false, "rateHz": 9.0}],
+        "cvLinks": [link([1, -1, 42], 0.5), link([2, 0, 10], 0.0), link([2, 1, 1], 1.0)]
+    }]);
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut playback = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(playback.duration_frames(), u64::MAX);
+    let range = 4079..47_791;
+    let mut main = vec![[0.0; 2]; range.end];
+    let mut tap = main.clone();
+    for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
+    assert!(
+        main[range.end - 6000..].iter().any(|f| f[0].abs() > 0.01),
+        "the arpeggio goes on after its keys are up"
+    );
+    for index in 0..3 {
+        let mut manifest = doc.manifest().clone();
+        let links = manifest["tracks"][0]["cvLinks"].as_array_mut().unwrap();
+        links.remove(index);
+        let without = doc.with_manifest(manifest).unwrap();
+        let mut without = Renderer::prepare(&without, RATE).unwrap();
+        let mut frames = vec![[0.0; 2]; range.end];
+        without.process(&mut frames);
+        assert!(frames != main, "cable {index}");
+    }
+
+    let cancel = AtomicBool::new(false);
+    let out = root.path().join("cables.wav");
+    let options = ExportOptions {
+        range: Some(range.start as u64..range.end as u64),
+        ..Default::default()
+    };
+    export_mix(&doc, &out, &options, &cancel).unwrap();
+    let mixed = Audio::read(&out).unwrap().frames;
+    assert_pcm(&mixed, &main[range.clone()], ExportFormat::WavF32, "mix");
+    let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
+    assert_pcm(
+        &frozen.audio().frames[..range.end],
+        &tap,
+        ExportFormat::WavF32,
+        "freeze",
+    );
+    let bounce =
+        bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
+    assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
+}
+
 #[test]
 fn bounce_renders_streamed_wav_pages_or_reports_a_read_failure() {
     use std::sync::Arc;
