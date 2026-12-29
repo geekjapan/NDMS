@@ -8,8 +8,9 @@ use ndms_racks::{Chain, HostedEffectAddress, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
+use crate::mixer::{self, Scale};
 use crate::settings::plugin_visibility::{Format, Visibility};
-use crate::{mixer, theme};
+use crate::theme;
 
 use super::super::{Audition, Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
@@ -579,7 +580,8 @@ impl RackControls {
             }
             if self.kind != RackKind::Midi {
                 let held = edit.held(RackControl::Volume);
-                scalar(ui, "Rack gain", self.gain, 0.0..=4.0, held, |volume| {
+                let gain = Scaled::gain("Rack gain", self.gain);
+                gain.show(ui, held, |volume| {
                     edit.apply(RackEdit::SetRackGain { volume });
                 });
             }
@@ -878,15 +880,20 @@ impl ChainControls {
     fn mix(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
         let midi = kind == RackKind::Midi;
         let mut mix = Mix::default();
-        let (label, value, max, control) = if midi {
-            let control = RackControl::VelocityScale(chain);
-            ("Velocity scale", self.velocity_scale, 2.0, control)
+        let (volume, control) = if midi {
+            let scale = Scaled {
+                label: "Velocity scale",
+                value: self.velocity_scale,
+                range: 0.0..=2.0,
+                scale: Scale::Send,
+                reset: 1.0,
+            };
+            (scale, RackControl::VelocityScale(chain))
         } else {
-            ("Chain gain", self.gain, 4.0, RackControl::Gain(chain))
+            let gain = Scaled::gain("Chain gain", self.gain);
+            (gain, RackControl::Gain(chain))
         };
-        scalar(ui, label, value, 0.0..=max, edit.held(control), |volume| {
-            mix.volume = Some(volume)
-        });
+        volume.show(ui, edit.held(control), |volume| mix.volume = Some(volume));
         if midi {
             let held = Some(edit.held(RackControl::Transpose(chain)));
             integer(
@@ -899,9 +906,19 @@ impl ChainControls {
             );
         } else {
             let held = edit.held(RackControl::Pan(chain));
-            scalar(ui, "Chain pan", self.pan, -1.0..=1.0, held, |pan| {
-                mix.pan = Some(pan)
-            });
+            let pan = Scaled {
+                label: "Chain pan",
+                value: self.pan,
+                range: -1.0..=1.0,
+                // RackCardView.Drum.cs 880 and RackCard.RightPanel.cs 60-61.
+                scale: if kind == RackKind::Drum {
+                    Scale::PadPan
+                } else {
+                    Scale::Pan
+                },
+                reset: 0.0,
+            };
+            pan.show(ui, held, |pan| mix.pan = Some(pan));
         }
         ui.horizontal_wrapped(|ui| {
             for (solo, label, value, change) in [
@@ -962,7 +979,14 @@ impl ChainControls {
             });
         });
         let held = edit.held(RackControl::Decay(chain));
-        scalar(ui, "Pad decay", self.decay, 0.0..=1.0, held, |decay| {
+        let decay = Scaled {
+            label: "Pad decay",
+            value: self.decay,
+            range: 0.0..=1.0,
+            scale: Scale::PadDecay,
+            reset: 1.0,
+        };
+        decay.show(ui, held, |decay| {
             edit.apply(RackEdit::SetChainPad {
                 chain,
                 choke: None,
@@ -1195,6 +1219,52 @@ fn indexed_scalar(
             set(value);
         }
     });
+}
+
+/// The top of a volume in Nota's racks, +6 dB (RackCardView.Drum.cs 877-878).
+const LOUDEST: f64 = 1.995_262_314_968_879_5;
+
+/// A value that is written and typed on a scale of its own. A double-click on its name resets it.
+struct Scaled {
+    label: &'static str,
+    value: f32,
+    range: RangeInclusive<f64>,
+    scale: Scale,
+    reset: f64,
+}
+
+impl Scaled {
+    fn gain(label: &'static str, value: f32) -> Self {
+        Self {
+            label,
+            value,
+            range: 0.0..=LOUDEST,
+            scale: Scale::Gain,
+            reset: 1.0,
+        }
+    }
+
+    fn show(self, ui: &mut Ui, held: Audition, set: impl FnOnce(f64)) -> egui::Response {
+        let value = f64::from(self.value);
+        ui.horizontal_wrapped(|ui| {
+            let name = egui::Label::new(theme::secondary(self.label)).sense(egui::Sense::click());
+            let reset = crate::workspace_ui::pointer_double_click(&ui.add(name));
+            let (range, scale) = (self.range, self.scale);
+            let (changed, response, touch) =
+                mixer::scaled_response_with_touch(ui, value, range, scale, self.label);
+            let changed = if held.follow(&response, 0, touch) {
+                changed
+            } else {
+                None
+            };
+            let reset = (reset && value != self.reset).then_some(self.reset);
+            if let Some(value) = changed.or(reset) {
+                set(value);
+            }
+            response
+        })
+        .inner
+    }
 }
 
 fn integer(

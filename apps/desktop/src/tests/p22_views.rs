@@ -159,7 +159,8 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
     ui.frame(Some(widget_action(&session, "Sends for Lead", None)));
     let (mut session, _) = ui.frame(None);
     assert_mixer_send(&session, MIXER_SEND, 0.1);
-    assert_number(&session, MIXER_GAIN, 1.0, "+0.0 dB");
+    // NotaNum.cs 52 writes no sign at 0 dB.
+    assert_number(&session, MIXER_GAIN, 1.0, "0.0 dB");
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN);
     let inspector = screen.with_min_x(SCREEN.x - 254.0);
     let mut timings = std::array::from_fn(|_| Vec::with_capacity(samples));

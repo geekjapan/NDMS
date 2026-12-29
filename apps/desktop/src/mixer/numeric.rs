@@ -5,19 +5,44 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum Scale {
+pub(crate) enum Scale {
     Gain,
     Pan,
+    /// A pad's pan, which Nota counts to 50 on each side.
+    PadPan,
+    /// A pad's decay: 20 ms to 2 s, and no decay at the top.
+    PadDecay,
     Send,
 }
 
 impl Scale {
-    fn format(self, value: f64) -> String {
+    pub(super) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
-            Self::Gain => format!("{:+.1} dB", 20.0 * value.log10()).replace('-', "−"),
-            Self::Pan => {
-                let amount = (100.0 * value.abs()).round();
+            Self::Gain => {
+                let text = format!("{:+.1} dB", 20.0 * value.log10());
+                // Nothing to add or take away has no sign (NotaNum.cs 52).
+                match text.as_str() {
+                    "+0.0 dB" | "-0.0 dB" => "0.0 dB".into(),
+                    _ => text.replace('-', "−"),
+                }
+            }
+            Self::PadDecay if value >= 0.999 => "hold".into(),
+            Self::PadDecay => {
+                let seconds = 0.02 * 100.0_f64.powf(value);
+                if seconds < 0.9995 {
+                    format!("{:.0} ms", seconds * 1000.0)
+                } else {
+                    format!("{seconds:.2} s")
+                }
+            }
+            Self::Pan | Self::PadPan => {
+                let full = if matches!(self, Self::Pan) {
+                    100.0
+                } else {
+                    50.0
+                };
+                let amount = (full * value.abs()).round();
                 if amount == 0.0 {
                     "C".into()
                 } else {
@@ -28,10 +53,24 @@ impl Scale {
         }
     }
 
-    fn parse(self, text: &str, max: f64) -> Option<f64> {
+    pub(super) fn parse(self, text: &str, max: f64) -> Option<f64> {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
+            Self::PadPan => Some((2.0 * parse_pan(text, 100.0)?).clamp(-1.0, 1.0)),
+            Self::PadDecay => {
+                let text = clean(text);
+                if text == "hold" {
+                    return Some(1.0);
+                }
+                // A bare number is in the unit that it fits.
+                let seconds = match quantity(&text) {
+                    Some(seconds) if (0.02..=2.0).contains(&seconds) => seconds,
+                    Some(milliseconds) => milliseconds / 1000.0,
+                    None => parse_parameter_quantity(&text, "s")?,
+                };
+                Some((seconds.max(0.02) / 0.02).log(100.0).min(1.0))
+            }
             Self::Send => {
                 let text = clean(text);
                 let text = text.strip_prefix("send ").unwrap_or(&text).trim();

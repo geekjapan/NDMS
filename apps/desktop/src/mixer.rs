@@ -30,6 +30,7 @@ mod midi_routes;
 mod numeric;
 mod sections;
 pub(crate) use numeric::parse_parameter_quantity;
+pub(crate) use numeric::Scale;
 mod stereo_map;
 mod track_faders;
 
@@ -1182,17 +1183,50 @@ pub(crate) fn number_response_with_unit(
     unit: Option<&str>,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     ui.push_id(name, |ui| {
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let reading = unit.map(Reading::Unit);
+    number_response_as(ui, original, range, speed, decimals, name, reading)
+}
+
+/// A number that is written and typed on a scale of its own, such as a linear gain in dB.
+pub(crate) fn scaled_response_with_touch(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    scale: Scale,
+    name: &str,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let reading = Some(Reading::Scale(scale));
+    number_response_as(ui, original, range, 0.01, 3, name, reading)
+}
+
+#[derive(Clone, Copy)]
+enum Reading<'a> {
+    Unit(&'a str),
+    Scale(Scale),
+}
+
+fn number_response_as(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    speed: f64,
+    decimals: usize,
+    name: &str,
+    reading: Option<Reading<'_>>,
         let key = ui.id().with("number-value");
         let mut value = ui
             .data(|data| data.get_temp::<f64>(key))
             .unwrap_or(original);
         let id = ui.next_auto_id();
-        let entering = unit.is_some()
+        let entering = reading.is_some()
             || ui.memory(|memory| memory.has_focus(id) || memory.had_focus_last_frame(id));
-        let entry = entering.then(|| {
-            ui.style()
+        let entry = entering.then(|| match reading {
+            Some(Reading::Scale(scale)) => scale.format(value),
+            _ => ui
+                .style()
                 .number_formatter
-                .format(value, decimals..=decimals)
+                .format(value, decimals..=decimals),
         });
         let mut field = egui::DragValue::new(&mut value)
             .range(range.clone())
@@ -1202,11 +1236,15 @@ pub(crate) fn number_response_with_unit(
             .update_while_editing(false);
         if let Some(initial) = entry.as_ref() {
             // DragValue parses its rounded label on blur, even when Tab was the only input.
+        if let Some(Reading::Scale(scale)) = reading {
+            field = field.custom_formatter(move |value, _| scale.format(value));
+        }
             let typed = numeric::typed_text(ui, id);
             let formatter = ui.style().number_formatter.clone();
             // A field can read "off" or "−∞" at an end of its range. Typing that word sets the end.
             let named_end = move |text: &str| {
                 [*range.start(), *range.end()].into_iter().find(|&end| {
+            let top = *range.end();
                     formatter
                         .format(end, decimals..=decimals)
                         .eq_ignore_ascii_case(text.trim())
@@ -1216,19 +1254,22 @@ pub(crate) fn number_response_with_unit(
                 if !typed && text == initial {
                     return None;
                 }
-                if let Some(unit) = unit {
-                    numeric::parse_parameter_quantity(text, unit).or_else(|| named_end(text))
-                } else {
-                    text.replace(char::is_whitespace, "")
+                match reading {
+                    Some(Reading::Unit(unit)) => {
+                        numeric::parse_parameter_quantity(text, unit).or_else(|| named_end(text))
+                    }
+                    Some(Reading::Scale(scale)) => scale.parse(text, top),
+                    None => text
+                        .replace(char::is_whitespace, "")
                         .replace('−', "-")
                         .parse::<f64>()
                         .ok()
-                        .filter(|value| value.is_finite())
+                        .filter(|value| value.is_finite()),
                 }
             });
         }
         let response = ui.add(field).on_hover_text(format!("Edit {name}"));
-        if unit.is_some()
+        if reading.is_some()
             && let Some(initial) = entry
         {
             let id = response.id;
