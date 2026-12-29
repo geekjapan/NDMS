@@ -656,3 +656,103 @@ fn failed_device_workers_fall_back_until_a_fresh_graph_replaces_them() {
     assert!(!observer.stats(true).active);
     assert_eq!(observer.failed_workers(), 1);
 }
+
+#[test]
+#[ignore = "requires measured sustained load and a release build"]
+fn measured_overruns_activate_insert_workers_during_monitored_recording() {
+    const WIDTH: usize = 192;
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let mut row = manifest["tracks"][0].clone();
+    row["armed"] = json!(true);
+    row["volume"] = json!(0.5 / WIDTH as f32);
+    row["devices"] = json!([{
+        "builtinKind":1, "params":[-35,8,0.1,20,0,0,100,1],
+        "sidechainSource":WIDTH
+    }]);
+    let mut rows = vec![row; WIDTH];
+    rows[0]["cue"] = json!(true);
+    rows.push(json!({"type":0, "mainOutput":-1}));
+    manifest["tracks"] = json!(rows);
+    let doc = source.with_manifest(manifest).unwrap();
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let mut capture = control
+        .start_bus_capture(FIRST, NodeId::Track(0), 32768)
+        .unwrap();
+    let mut reference_capture = reference
+        .start_bus_capture(FIRST, NodeId::Track(0), 32768)
+        .unwrap();
+    // Four tiny buffers expose scheduler overhead without injecting fake timings.
+    // Then measure normal device blocks and check the same stereo impulse and key.
+    let mut times = [[Duration::ZERO; 64]; 2];
+    let mut actual = [0.0; 1024];
+    let mut expected = actual;
+    let mut nonzero = 0;
+    let mut peak = 0;
+    let mut recorded = [[0.0; 2]; 256];
+    let mut reference_bus = recorded;
+    for i in 0..68 {
+        if i % 8 == 4 {
+            reference.seek(0);
+            control.seek(0);
+        }
+        let count = if i < 4 { 1 } else { 256 };
+        let input = if i % 16 < 8 { 0.9 } else { 0.3 };
+        let mut run = |index: usize, endpoint: &mut AudioEndpoint, pcm: &mut [f32]| {
+            let began = Instant::now();
+            assert_eq!(
+                memory_operations(|| callback(endpoint, &mut pcm[..count * 4], input)),
+                (0, 0)
+            );
+            if i >= 4 {
+                times[index][i - 4] = began.elapsed();
+            }
+        };
+        if i % 2 == 0 {
+            run(0, &mut serial, &mut expected);
+            run(1, &mut audio, &mut actual);
+        } else {
+            run(1, &mut audio, &mut actual);
+            run(0, &mut serial, &mut expected);
+        }
+        peak = peak.max(observer.insert_helpers());
+        assert_eq!(control.snapshot(), reference.snapshot());
+        assert_eq!(capture.read(&mut recorded), count);
+        assert_eq!(reference_capture.read(&mut reference_bus), count);
+        assert!(
+            recorded
+                .iter()
+                .flatten()
+                .zip(reference_bus.iter().flatten())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "block {i}, late={}",
+            observer.late_inserts()
+        );
+        nonzero += actual.iter().filter(|&&v| v != 0.).count();
+    }
+    for series in &mut times {
+        series.sort_unstable();
+    }
+    println!(
+        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} late={} failures={} nonzero={nonzero}",
+        times[0][32].as_nanos(),
+        times[1][32].as_nanos(),
+        times[0][63].as_nanos(),
+        times[1][63].as_nanos(),
+        observer.callback_worker_inserts(),
+        observer.late_inserts(),
+        observer.failed_workers()
+    );
+    assert!(nonzero > 0);
+    assert!(peak > 0 && observer.callback_worker_inserts() > 0);
+    assert_eq!(observer.failed_workers(), 0);
+    assert_eq!(observer.late_inserts(), 0);
+}

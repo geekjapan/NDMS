@@ -658,6 +658,7 @@ fn run_worker_with_instruments(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
         let mut budget = LaneBudget::default();
+        let mut last_insert = None;
         let reads_disk = tracks.iter().any(|track| track.disk);
         let mut worker = crate::workgroup::Worker::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
@@ -667,7 +668,7 @@ fn run_worker_with_instruments(
             {
                 worker.follow(device);
             }
-            if mailbox.is_some_and(Mailbox::assist) {
+            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert)) {
                 continue;
             }
             let mut worked = shared.callback.assist(shared, tracks);

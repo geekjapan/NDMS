@@ -76,15 +76,34 @@ impl Mailbox {
         self.listening.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn assist(&self) -> bool {
+    pub(crate) fn assist(&self, last: &mut Option<Instant>) -> bool {
         let Some(mut job) = self.request.take() else {
             return false;
         };
+        // AudioThreadPool.h:127-138,200-201. Only the worker lingers, and
+        // only between closely spaced jobs. Device callbacks can be far apart.
+        let linger = last
+            .map(|end| end.elapsed())
+            .filter(|&gap| gap < Duration::from_micros(200))
+            .map_or(Duration::ZERO, |gap| {
+                (2 * gap).min(Duration::from_micros(40))
+            });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
         job.failed = result.is_err();
         self.response.put(job);
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
+        }
+        let end = Instant::now();
+        *last = Some(end);
+        // AudioThreadPool.cpp:291-351 checks the clock every 16 pauses.
+        let mut pauses = 0;
+        while self.listening() && self.request.0.load(Ordering::Relaxed).is_null() {
+            if pauses >= 64 && pauses % 16 == 0 && end.elapsed() >= linger {
+                break;
+            }
+            std::hint::spin_loop();
+            pauses += 1;
         }
         true
     }
