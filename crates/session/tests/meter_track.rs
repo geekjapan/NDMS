@@ -228,3 +228,58 @@ fn initial_marker_edit_keeps_the_base_signature_and_imported_meter_can_move() {
     assert_eq!(map.beat_at_bar(3), 15.0);
     assert_eq!(map.at_beat(15.0).marker.denominator, 6);
 }
+
+#[test]
+fn marker_edits_with_unknown_fields_save_and_reopen() {
+    let marker = |bar: u32, numerator: u32, tag: &str| json!({"bar": bar, "numerator": numerator, "denominator": 4, "extension": {"tag": tag}});
+    let first = marker(0, 4, "first");
+    let cases = [
+        (
+            "change",
+            vec![set(Some(2), 2, 5, 4)],
+            json!([first, marker(2, 5, "a"), marker(5, 2, "b")]),
+        ),
+        (
+            "move",
+            vec![set(Some(2), 3, 3, 4)],
+            json!([first, marker(3, 3, "a"), marker(5, 2, "b")]),
+        ),
+        (
+            "move past a changed marker",
+            vec![set(Some(2), 7, 6, 4), set(Some(5), 5, 7, 4)],
+            json!([first, marker(5, 7, "b"), marker(7, 6, "a")]),
+        ),
+        (
+            "delete",
+            vec![Command::DeleteMeterMarker { bar: 2 }],
+            json!([first, marker(5, 2, "b")]),
+        ),
+        (
+            "delete and change the next one",
+            vec![Command::DeleteMeterMarker { bar: 2 }, set(Some(5), 5, 7, 4)],
+            json!([first, marker(5, 7, "b")]),
+        ),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let draft = document(json!([first, marker(2, 3, "a"), marker(5, 2, "b")]));
+    let source = ndms_storage::save_as(&draft, &root.path().join("source.nota")).unwrap();
+    for (name, commands, expected) in cases {
+        let mut session = ProjectSession::new(source.clone());
+        for command in commands {
+            session.apply(session.stamp(), &[command]).unwrap();
+        }
+        let copy = root.path().join(format!("{name}.nota"));
+        ndms_storage::save_as(session.document(), &copy)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let reopened = ProjectDocument::open(&copy).unwrap();
+        assert_eq!(
+            reopened.manifest()["transport"]["meterMarkers"],
+            expected,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        ProjectDocument::open(source.root()).unwrap().manifest(),
+        source.manifest()
+    );
+}

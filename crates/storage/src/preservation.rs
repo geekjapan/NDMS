@@ -61,6 +61,11 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
     {
         return Ok(());
     }
+    if let (Shape::Array("MeterMarkerDto"), Some(old), Some(new)) =
+        (shape, before.as_array(), after.as_array())
+    {
+        return preserve_meter_markers(old, new, path);
+    }
     match shape {
         Shape::Object(record) if before.is_object() && after.is_object() => {
             for (key, value) in before.as_object().expect("object") {
@@ -90,6 +95,53 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
         _ => return Err(SaveError::Metadata(path.to_owned())),
     }
     Ok(())
+}
+
+/// A marker keeps its bar through every edit but a move, and a move carries the
+/// whole row. A marker found neither way was deleted, unless its bar still has one.
+fn preserve_meter_markers(old: &[Value], new: &[Value], path: &str) -> Result<(), SaveError> {
+    const RECORD: &str = "MeterMarkerDto";
+    let bar = |row: &Value| row["bar"].as_u64().unwrap_or(0);
+    let keeps_unknown = |old: &Value, new: &Value| {
+        old.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .filter(|(key, value)| contains_opaque(value, field(RECORD, key)))
+                .all(|(key, value)| new.get(key) == Some(value))
+        })
+    };
+    let Pairing {
+        exact,
+        mut new_matched,
+        ..
+    } = Pairing::new(old, new);
+    let mut open: Vec<_> = old
+        .iter()
+        .enumerate()
+        .filter(|&(index, row)| {
+            exact[index].is_none() && contains_opaque(row, Shape::Object(RECORD))
+        })
+        .collect();
+    for same_bar in [true, false] {
+        open.retain(|(_, row)| {
+            let found = new.iter().enumerate().position(|(index, updated)| {
+                !new_matched[index]
+                    && (!same_bar || bar(row) == bar(updated))
+                    && keeps_unknown(row, updated)
+            });
+            if let Some(index) = found {
+                new_matched[index] = true;
+            }
+            found.is_none()
+        });
+    }
+    match open
+        .into_iter()
+        .find(|(_, row)| new.iter().any(|updated| bar(row) == bar(updated)))
+    {
+        Some((index, _)) => Err(SaveError::Metadata(format!("{path}/{index}"))),
+        None => Ok(()),
+    }
 }
 
 fn contains_opaque(value: &Value, shape: Shape) -> bool {
