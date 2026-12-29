@@ -377,3 +377,31 @@ fn f2082_denial_expiry_invalid_login_and_redirect_never_persist() {
 }
 
 mod submission;
+
+#[test]
+fn f2082_wrong_or_missing_scope_and_oversized_responses_stop_before_identity() {
+    let store = Arc::new(Memory::default());
+    let mut screen = Screen::new(Some(store.clone()));
+    screen.click("Connections");
+    for reply in [
+        json!({"access_token":DUMMY, "scope":"repo"}),
+        json!({"access_token":DUMMY}),
+        json!({"access_token":DUMMY, "scope":"public_repo", "padding":"x".repeat(4*1024*1024)}),
+    ] {
+        screen.server.reply(200, challenge());
+        screen.server.reply(200, reply);
+        screen.click("Connect to GitHub");
+        screen.until("GitHub request failed. Try again.");
+        assert!(
+            screen
+                .server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.headers().contains_key("authorization"))
+        );
+    }
+    assert_eq!(screen.server.count(), 6);
+    assert_eq!(store.writes.load(SeqCst), 0);
+}

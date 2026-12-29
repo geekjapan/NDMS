@@ -161,7 +161,7 @@ impl JobContext {
                 "client_id={id}&device_code={device}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
             ))?;
             if let Some(value) = response["access_token"].as_str() {
-                if response.get("scope").is_some_and(|v| v != "public_repo") {
+                if response["scope"] != "public_repo" {
                     return Err(Error::Failed);
                 }
                 let account = self.identify(Token::parse(value.to_owned())?)?;
