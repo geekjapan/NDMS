@@ -568,3 +568,32 @@ fn a_note_edit_keeps_pending_multi_channel_taps_and_pedal_up_in_order() {
     assert_eq!(control.delivered_controller(0, 64), Some(0.0));
     assert_eq!(control.live_midi_stats().stale_batches, 0);
 }
+
+#[test]
+fn consecutive_presses_retrigger_once_per_block_before_the_release() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let (mut reference, mut plain) = connect(renderer(), stamp);
+    let presses = [0.4, 0.9, 0.6, 0.0].map(|velocity| {
+        event(MidiEventKind::NoteOn {
+            note_id: u64::MAX,
+            pitch: 64,
+            velocity,
+        })
+    });
+    control.enqueue_live_midi(stamp, &presses).unwrap();
+    for block in 0..64 {
+        if let Some(press) = presses.get(block) {
+            reference.enqueue_live_midi(stamp, &[*press]).unwrap();
+        }
+        let mut expected = [[0.0; 2]; 128];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        check_callback(|| audio.process(&mut actual));
+        assert!(actual == expected, "retrigger block {block}");
+    }
+    assert_eq!(control.pressed_pitches(stamp, 0), 0);
+}

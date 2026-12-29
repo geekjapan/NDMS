@@ -348,3 +348,75 @@ fn inserting_an_earlier_note_and_undoing_it_keeps_the_attack_and_release() {
         nota_engine_destroy(engine);
     }
 }
+
+#[test]
+fn two_input_channels_record_one_note_until_the_last_owner_releases() {
+    use crate::{history::*, recording::*, track_clip::nota_track_set_armed};
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_track(engine);
+    assert_eq!(nota_track_set_armed(engine, track, 1), NotaResult::Ok);
+    nota_engine_clear_undo_history(engine);
+    assert_eq!(nota_engine_set_recording(engine, 1), NotaResult::Ok);
+    let key = |channel, velocity| {
+        nota_engine_push_midi_for_test(engine, 0, 0x90, channel, 60, velocity);
+    };
+    key(0, 96);
+    assert!(peak(&render(engine, 1)) > 0.001);
+    key(15, 48);
+    render(engine, 1);
+    key(0, 0);
+    render(engine, 1);
+    assert_eq!(
+        access(engine, None, None, |e| e.rendered_keys(track)),
+        Some(1 << 60)
+    );
+    let end = access(engine, 0.0, 0.0, |e| e.position());
+    key(15, 0);
+    render(engine, 1);
+    assert_eq!(
+        access(engine, None, None, |e| e.rendered_keys(track)),
+        Some(0)
+    );
+    assert_eq!(crate::nota_transport_stop(engine), NotaResult::Ok);
+    assert_eq!(nota_clip_note_count(engine, track, 0), 1);
+    let mut recorded = note(0, 0.0, 0.0);
+    assert_eq!(
+        unsafe { nota_clip_get_notes(engine, track, 0, &mut recorded, 1) },
+        1
+    );
+    assert_eq!(recorded.pitch, 60);
+    assert_eq!(recorded.velocity, 96.0 / 127.0);
+    assert!((recorded.length_beats - end).abs() < 1e-9);
+    assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+    assert_eq!(nota_clip_note_count(engine, track, 0), 0);
+    assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+    assert_eq!(nota_clip_note_count(engine, track, 0), 1);
+    nota_engine_destroy(engine);
+}
+
+#[test]
+fn repeated_note_ons_in_one_burst_record_each_retrigger() {
+    use crate::{recording::*, track_clip::nota_track_set_armed};
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_track(engine);
+    assert_eq!(nota_track_set_armed(engine, track, 1), NotaResult::Ok);
+    assert_eq!(nota_engine_set_recording(engine, 1), NotaResult::Ok);
+    for velocity in [48, 72, 96, 0] {
+        nota_engine_push_midi_for_test(engine, 0, 0x90, 3, 60, velocity);
+    }
+    render(engine, 1);
+    let block = access(engine, 0.0, 0.0, |e| e.position());
+    render(engine, 5);
+    assert_eq!(crate::nota_transport_stop(engine), NotaResult::Ok);
+    let mut notes = [note(0, 0.0, 0.0); 3];
+    assert_eq!(
+        unsafe { nota_clip_get_notes(engine, track, 0, notes.as_mut_ptr(), 3) },
+        3
+    );
+    for (index, note) in notes.iter().enumerate() {
+        assert_eq!(note.velocity, (48 + 24 * index) as f32 / 127.0);
+        assert!((note.start_beat - index as f64 * block).abs() < 1e-9);
+        assert!((note.length_beats - block).abs() < 1e-9);
+    }
+    nota_engine_destroy(engine);
+}
