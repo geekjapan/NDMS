@@ -1736,10 +1736,17 @@ fn unsaved_freeze_uses_the_same_routing_delay_as_its_saved_print_at_a_new_rate()
     let mut manifest = saved.manifest().clone();
     manifest["tracks"][0]["frozenState"] = json!(state);
     let mut saved = Renderer::prepare(&saved.with_manifest(manifest).unwrap(), 96_000).unwrap();
+    let mut expected = [[0.0; 2]; 768];
+    for (at, gain) in [(546, 0.125), (578, 0.0625)] {
+        expected[at - 1..=at + 1].copy_from_slice(&[
+            [gain / 2.0, 0.0],
+            [gain, 0.0],
+            [gain / 2.0, 0.0],
+        ]);
+    }
     for renderer in [&mut saved, &mut replay] {
         let pcm = renderer.render(768, 53).unwrap().frames;
-        assert_eq!(pcm[546], [0.125, 0.0]);
-        assert_eq!(pcm[578], [0.0625, 0.0]);
+        assert_pcm(&pcm, &expected, ExportFormat::WavF32, "double rate");
         assert_eq!(renderer.track_tap_latency(0), Some(32));
     }
 }
