@@ -286,3 +286,54 @@ fn soundfont_cache_checks_the_grant_and_the_sample_extent_before_reuse() {
     fs::write(&path, b"changed").unwrap();
     assert_eq!(read_mosaic_program(&approved, &text).unwrap().missing, 1);
 }
+
+#[test]
+fn missing_nota_sources_leave_other_zones_playable_and_waveforms_available() {
+    use ndms_instruments::read_mosaic_zone_sample;
+
+    let bundle = tempfile::tempdir().unwrap();
+    sample(&bundle.path().join("tone.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    for (kind, path, fields) in [
+        ("sf2", r"C:\My%20Fonts\Brass.sf2", "sf2=5 pre=1 post=4"),
+        ("sf2", r"\\studio\packs\Brass.sf2", "sf2=5"),
+        ("sf2", "samples:Brass.sf2", "sf2=5"),
+        ("sf2", "Brass.sf2", "sf2=5"),
+        ("sfz", r"D:\Kit\Tone.wav", ""),
+        ("sfz", "samples:Kit/Tone.wav", ""),
+    ] {
+        let text = format!(
+            "mosaic 1\nsource {kind} {path}\nfile {path} {fields}\nfile tone.wav\nzone f=0\nzone f=1\n"
+        );
+        let doc = open(bundle.path(), &instrument, &state(&[], &text));
+        let mut device = Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap();
+        let assets = device.mosaic_readback().unwrap();
+        assert_eq!(assets.missing, 1, "{path}");
+        assert!(assets.zone(0).is_none());
+        assert!(assets.zone(1).is_some());
+        for index in 0..2 {
+            let sample = read_mosaic_zone_sample(&doc, &text, &json!(null), index).unwrap();
+            assert_eq!(sample.is_some(), index == 1);
+        }
+        let mut audio = [[0.0; 2]; 128];
+        device.process(&mut audio, &[super::fixtures::note_on(60)]);
+        assert!(audio.iter().flatten().any(|v| v.abs() > 0.001));
+    }
+    for path in [
+        r"C:\..\bad.sf2",
+        r"\\share\..\bad.sf2",
+        "samples:../bad.sf2",
+        "C:bad.sf2",
+        "bad%00.sf2",
+    ] {
+        let text = format!("mosaic 1\nfile {path} sf2=0\nzone f=0\n");
+        let doc = open(bundle.path(), &instrument, &state(&[], &text));
+        assert!(
+            matches!(
+                read_mosaic_program(&doc, &text),
+                Err(InstrumentError::Asset(_))
+            ),
+            "{path}"
+        );
+    }
+}
