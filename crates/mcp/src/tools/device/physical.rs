@@ -9,6 +9,12 @@ use ndms_instruments::units::{
     selection,
 };
 
+use super::{
+    Value,
+    instrument::{Profile, rounded, seconds, value},
+    json,
+};
+
 const READ_GUIDE: &str = concat!(
     "Read a Nota Physical track (built-in instrument kind 2 — modal percussion: a mallet and/or filtered noise burst ",
     "strikes one or two tuned resonator banks). Returns a one-line summary of the patch, a guide to what each 0..1 ",
@@ -57,11 +63,6 @@ const READOUTS: &[(&str, &str)] = &[
     ("res2", "object[]"),
 ];
 
-use super::{
-    Value,
-    instrument::{Profile, rounded, seconds, value},
-    json,
-};
 pub(super) fn profile() -> Value {
     Profile::Physical.info(READ_GUIDE, None, json!([]), READOUTS, json!([]))
 }

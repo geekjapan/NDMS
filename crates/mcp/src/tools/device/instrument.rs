@@ -2,11 +2,12 @@
 // Instrument profile contract adapted from Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{DeviceKind, Resolved, Value, json, keys, physical};
+use super::{DeviceKind, Resolved, Value, json, keys, pendulum, physical};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Profile {
     Physical,
+    Pendulum,
     Keys,
     Twin,
 }
@@ -18,6 +19,7 @@ impl Resolved<'_> {
         }
         match self.kind {
             2 => Some(Profile::Physical),
+            8 => Some(Profile::Pendulum),
             16 => Some(Profile::Keys),
             18 => Some(Profile::Twin),
             _ => None,
@@ -29,6 +31,7 @@ impl Profile {
     pub(super) fn slug(self) -> &'static str {
         match self {
             Self::Physical => "nota-physical",
+            Self::Pendulum => "nota-pendulum",
             Self::Keys => "nota-keys",
             Self::Twin => "nota-twin",
         }
@@ -37,6 +40,7 @@ impl Profile {
     pub(super) fn describe(self) -> Value {
         match self {
             Self::Physical => physical::profile(),
+            Self::Pendulum => pendulum::profile(),
             Self::Keys => keys::profile(),
             Self::Twin => self.info(
                 super::twin::READ_GUIDE,

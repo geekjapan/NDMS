@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Toolsets, catalog, items, session_error, track_at};
 
-const NAMES: [&str; 12] = [
+pub(super) const NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 const TIE: u8 = 101;
@@ -48,7 +48,7 @@ fn note_number(text: &str) -> Option<u8> {
         .filter(|pitch| *pitch < 128)
 }
 
-fn note_name(note: u8) -> String {
+pub(super) fn note_name(note: u8) -> String {
     format!(
         "{}{}",
         NAMES[usize::from(note) % 12],

@@ -21,6 +21,7 @@ mod eq3;
 mod eq8;
 mod instrument;
 mod keys;
+mod pendulum;
 mod physical;
 mod raw;
 mod sampler;
@@ -311,6 +312,7 @@ impl Resolved<'_> {
                 view["readouts"] = match profile {
                     Profile::Keys => keys::readouts(parameters, None),
                     Profile::Physical => physical::readouts(parameters, &[], 0.),
+                    Profile::Pendulum => pendulum::readouts(parameters, None),
                     // A raw edit previews the staged lower part, including any changed routes.
                     Profile::Twin => {
                         use ndms_instruments::twin_authoring::{TwinPart, TwinProgram};

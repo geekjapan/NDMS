@@ -114,3 +114,33 @@ fn f2204_twin_counts_sounding_voices_independently_of_the_limit_and_part() {
         );
     });
 }
+
+#[test]
+fn f2204_pendulum_without_scope_matches_the_empty_managed_snapshot() {
+    with_instrument(8, |client, device| {
+        let profile = describe(client, &device, "nota-pendulum");
+        assert_eq!(profile["readouts"].as_array().unwrap().len(), 13);
+        let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+        assert!(state["parameters"].is_null());
+        let r = &state["readouts"];
+        assert_eq!(
+            r["summary"],
+            "4 balls · sync 1/2 · pendulum · rate +44 % · spread 25 % · sort up · quantize 1/16 → keys warm · bright 40 % · env 3 ms / 109 ms / 148 ms, note 195 ms · detune 4 c · pan 35 % · humanize 20 % · vol 80 %"
+        );
+        assert_eq!(r["live"], false);
+        assert_eq!(r["activeVoices"], 0);
+        assert_eq!(r["maxVoices"], 24);
+        assert_eq!(r["heldChord"], json!([]));
+        assert_eq!(r["lastNote"], "—");
+        assert_eq!(r["balls"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            r["balls"][0],
+            json!({"index":0,"phase":0.,"position":0.,"direction":"still","note":"C-1","secondsToWall":0.,"ratePercent":0.,"justFired":true})
+        );
+        assert_eq!(r["barNotes"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            r["barNotes"][15],
+            json!({"step":15,"note":"C-1","bar":"this"})
+        );
+    });
+}
