@@ -350,7 +350,12 @@ impl Frozen {
                 compile(&playback.points)?.map_or_else(|| TempoMap::constant(playback.bpm), Ok)
             })
             .transpose()?;
-        let playback_clock = retained_clock.as_ref().unwrap_or(tempo);
+        // Nota reads every clock from the playback table (Transport.h 90-91).
+        let playback_clock = &retained_clock.unwrap_or_else(|| {
+            let mut clock = tempo.clone();
+            clock.prepare_playback();
+            clock
+        });
         if source_clock.is_none()
             && start == 0.0
             && self.audio.frames.len() <= max_frames
