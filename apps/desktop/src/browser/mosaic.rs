@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 pub(crate) fn supported(path: &Path) -> bool {
     path.extension()
@@ -80,7 +81,7 @@ impl Instrument {
 impl BrowserState {
     pub(super) fn show_mosaic_files(&mut self, ui: &mut Ui, stamp: Stamp, blocked: bool) {
         let mut select = None;
-        ui.collapsing("Mosaic · SF2 / SFZ", |ui| {
+        ui.collapsing(loc("Mosaic · SF2 / SFZ"), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("mosaic-files")
                 .max_height(140.)

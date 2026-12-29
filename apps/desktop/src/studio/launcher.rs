@@ -10,7 +10,7 @@ use crate::arrangement::add_track::TrackMenu;
 use crate::browser::device_drop;
 use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
-use crate::settings::{Language, SessionGridOrientation, Shortcut, shown_key};
+use crate::settings::{Language, SessionGridOrientation, Shortcut, Translation, loc, shown_key};
 use crate::song::{Assets, array, track_palette_index};
 use crate::theme::menu::{self, Glyph};
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
@@ -510,6 +510,7 @@ impl SessionGrid {
         }
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
+        let shared = &Translation::shared(ui.ctx());
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
         let meter = self.slot_meter(launch);
@@ -622,11 +623,8 @@ impl SessionGrid {
                     ui.add_enabled_ui(!runtime.session_recording, |ui| {
                         egui::ComboBox::from_id_salt("session-take-length")
                             .selected_text(if self.record_length > 0.0 {
-                                let length = RECORD_METER.label(self.record_length, language);
-                                match language {
-                                    Language::English => format!("Record · {length}"),
-                                    Language::Japanese => format!("録音 · {length}"),
-                                }
+                                let length = RECORD_METER.label(self.record_length, shared);
+                                format!("{} · {length}", tr("Record"))
                             } else {
                                 tr("Record · open").into()
                             })
@@ -637,7 +635,7 @@ impl SessionGrid {
                                     let label = if bars == 0. {
                                         tr("Off").to_owned()
                                     } else {
-                                        RECORD_METER.label(beats, language)
+                                        RECORD_METER.label(beats, shared)
                                     };
                                     if ui
                                         .selectable_label(beats == self.record_length, label)
@@ -1340,7 +1338,7 @@ impl SessionGrid {
         let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
         for cell in [&response, &body] {
             cell.context_menu(|ui| {
-                if queued && ui.button("Cancel launch").clicked() {
+                if queued && ui.button(loc("Cancel launch")).clicked() {
                     cancel = true;
                     ui.close();
                 }
@@ -1423,12 +1421,11 @@ impl SessionGrid {
     /// What a scene is doing, then the tempo and time signature it sets.
     fn scene_detail(&self, scene: usize, launch: Option<&StudioLaunch>) -> String {
         let state = match scene_state(scene, launch) {
-            LaunchState::Queued => Some(
-                launch
-                    .and_then(queue_time)
-                    .map_or_else(|| "Queued".to_owned(), |seconds| format!("{seconds:.1}s")),
-            ),
-            LaunchState::Active => Some("Active".to_owned()),
+            LaunchState::Queued => Some(launch.and_then(queue_time).map_or_else(
+                || loc("Queued").to_owned(),
+                |seconds| format!("{seconds:.1}s"),
+            )),
+            LaunchState::Active => Some(loc("Active").to_owned()),
             LaunchState::Ready => None,
         };
         let detail = self.scenes.get(&scene);
@@ -1462,7 +1459,7 @@ impl SessionGrid {
             || launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
         let queued = state == LaunchState::Queued;
         let tooltip = if queued {
-            format!("Launch {title}{QUEUED_HINT}")
+            format!("Launch {title}{}", queued_hint())
         } else if has_unsupported_audio {
             "The current audio graph cannot launch this scene's audio clips.".to_owned()
         } else if let Some(error) = scene_error {
@@ -1495,7 +1492,9 @@ impl SessionGrid {
 }
 
 /// A plain click keeps a queued launch (SessionView.cs:476-477).
-const QUEUED_HINT: &str = " (Queued · Alt-click to cancel)";
+fn queued_hint() -> String {
+    format!(" ({})", loc("Queued · Alt-click to cancel"))
+}
 
 fn scene_state(scene: usize, launch: Option<&StudioLaunch>) -> LaunchState {
     state(
@@ -1736,7 +1735,7 @@ impl GridControls<'_> {
                 }
                 let length = grid
                     .slot_meter(self.launch)
-                    .label(slot.length, self.track_menu.language);
+                    .label(slot.length, &Translation::shared(ui.ctx()));
                 ui.ctx()
                     .accesskit_node_builder(response.id, |node| node.set_description(&*length));
                 let name = ui
@@ -1912,10 +1911,7 @@ impl GridControls<'_> {
             }
             let capture = tr("Capture playing clips below");
             if menu::item(ui, Glyph::Copy, capture, room && !active.is_empty(), "") {
-                let name = match language {
-                    Language::English => "Captured",
-                    Language::Japanese => "キャプチャ",
-                };
+                let name = language.text("Captured");
                 self.input.commands.extend([
                     Command::CaptureSessionScene {
                         at: scene + 1,
@@ -2375,9 +2371,13 @@ impl GridControls<'_> {
         let response = ui
             .add_sized(
                 [RETURN_WIDTH, 28.0],
-                Button::new(theme::secondary("ARR").size(9.0).color(theme::color(AMBER)))
-                    .stroke(Stroke::new(1.0, theme::color(AMBER)))
-                    .truncate(),
+                Button::new(
+                    theme::secondary(loc("ARR"))
+                        .size(9.0)
+                        .color(theme::color(AMBER)),
+                )
+                .stroke(Stroke::new(1.0, theme::color(AMBER)))
+                .truncate(),
             )
             .on_hover_text(name);
         response.widget_info(|| {
@@ -2733,7 +2733,10 @@ fn show_slot(
             ("Stop track", None)
         }
         None => {
-            return ui.add_sized(size, Label::new(theme::secondary("Empty").color(MUTED)));
+            return ui.add_sized(
+                size,
+                Label::new(theme::secondary(loc("Empty")).color(MUTED)),
+            );
         }
     };
     let can_launch = live.is_some() || slot.is_some() && runtime.opens_output();
@@ -2755,7 +2758,7 @@ fn show_slot(
         format!("Queue a stop on {place}")
     };
     if queued {
-        tooltip.push_str(QUEUED_HINT);
+        tooltip.push_str(&queued_hint());
     }
     let suffix = match slot_state {
         LaunchState::Queued => " · Queued",
@@ -2970,6 +2973,12 @@ fn show_track(
     mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
+    }
+    if crate::workspace_ui::pointer_double_click(&header) && track.kind != TrackKind::Return {
+        input.track_navigation = Some((
+            track.id,
+            crate::arrangement::add_track::TrackNavigation::Rename,
+        ));
     }
     TrackMenu::context(&header, |ui| {
         let kind = language.text(match track.kind {

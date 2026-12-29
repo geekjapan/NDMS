@@ -3,6 +3,7 @@
 
 use super::super::{NOTES, scale::MODES};
 use super::{DEFAULT_RESOLUTION, Hit, RESOLUTIONS, Resolution, RowMenu, TOLERANCE, note_name};
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, Ui};
 use ndms_session::{Command, PatternRow, PatternRowEdit, PatternScale, PatternTrack, TrackId};
 use std::collections::BTreeMap;
@@ -120,7 +121,7 @@ impl Rows {
                 .chain(0..start)
                 .find(|&p| !self.used(p) && self.visible(p));
             if ui
-                .add_enabled(free.is_some(), egui::Button::new("+ Row"))
+                .add_enabled(free.is_some(), egui::Button::new(loc("+ Row")))
                 .clicked()
                 && let Some(pitch) = free
             {
@@ -134,7 +135,7 @@ impl Rows {
                 .scale
                 .or(*last_scale)
                 .unwrap_or(PatternScale { root: 0, mode: 0 });
-            ui.toggle_value(&mut enabled, "Scale");
+            ui.toggle_value(&mut enabled, loc("Scale"));
             if enabled {
                 let mut root = usize::from(scale.root);
                 let mut mode = usize::from(scale.mode);
@@ -168,7 +169,7 @@ impl Rows {
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
-            if !self.pads && ui.button("Add unmapped rows").clicked() {
+            if !self.pads && ui.button(loc("Add unmapped rows")).clicked() {
                 for pitch in unmapped {
                     self.edit(
                         PatternRowEdit::AddRow(PatternRow { pitch, name: None }),
@@ -193,7 +194,7 @@ impl Rows {
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let label = ui.label(format!("Row name · {}", note_name(pitch)));
         let mut input = egui::TextEdit::singleline(&mut menu.name)
-            .hint_text("New name")
+            .hint_text(loc("New name"))
             .desired_width(144.0)
             .show(ui);
         input.response = input.response.labelled_by(label.id);
@@ -208,7 +209,7 @@ impl Rows {
         }
         let current = row.name.clone().unwrap_or_else(|| note_name(pitch));
         let changed = menu.name.trim() != current;
-        if ui.button("Rename").clicked()
+        if ui.button(loc("Rename")).clicked()
             || enter && input.response.has_focus()
             || input.response.lost_focus() && (enter || changed)
         {
@@ -225,11 +226,11 @@ impl Rows {
             ui.close();
             return None;
         }
-        if ui.button("Detect from notes").clicked() {
+        if ui.button(loc("Detect from notes")).clicked() {
             self.set_step(pitch, choose(hits, length, None, Some(current_step)), out);
             ui.close();
         }
-        if ui.button("Apply step size to all rows").clicked() {
+        if ui.button(loc("Apply step size to all rows")).clicked() {
             ui.close();
             return Some(current_step);
         }

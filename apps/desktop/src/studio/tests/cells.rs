@@ -197,7 +197,7 @@ fn cells_show_each_clips_name_length_and_content() {
     );
     assert_eq!(texts(&shapes, cell), ["Keys", "1 bar"]);
     let next = bounds(&tree, "Next · Bass · Scene 2");
-    assert_eq!(texts(&shapes, next), ["Next", "2 bars 2"]);
+    assert_eq!(texts(&shapes, next), ["Next", "2.2 bars"]);
 
     // Peaks: 44 bars of the trimmed part, scaled to its loudest (SessionView.Grid.cs:752-764).
     let cell = bounds(&tree, LOOP);

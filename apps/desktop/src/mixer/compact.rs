@@ -9,6 +9,7 @@ use eframe::egui::{Pos2, Vec2};
 
 use super::*;
 use crate::control_automation::Control;
+use crate::settings::loc;
 use ndms_remote::Fader;
 use ndms_session::{AutomationLaneKey, AutomationTarget};
 
@@ -335,11 +336,11 @@ pub(crate) fn show(
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         crate::midi_monitor::marks::send(ui, &response, _track, _bus.into());
         response.context_menu(|ui| {
-            if ui.button("Type value…").clicked() {
+            if ui.button(loc("Type value…")).clicked() {
                 ui.memory_mut(|memory| memory.request_focus(entry));
                 ui.close();
             }
-            if ui.button("Reset to default").clicked() {
+            if ui.button(loc("Reset to default")).clicked() {
                 if reading != level.default() {
                     commands.push(level.command(level.default()));
                 }

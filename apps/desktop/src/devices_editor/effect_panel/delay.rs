@@ -2,6 +2,7 @@
 // Delay's repeat and filter plots follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale, cell};
@@ -58,8 +59,8 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         }
         if panel.value(FREEZE) >= 0.5 {
             cell(ui, |ui| {
-                ui.label("Feedback");
-                ui.label("HOLD");
+                ui.label(loc("Feedback"));
+                ui.label(loc("HOLD"));
             });
         } else {
             controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
@@ -182,7 +183,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 }
                 _ => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Stereo");
+                        ui.label(loc("Stereo"));
                         tap_tempo(ui, panel);
                     });
                     panel.dials(
@@ -542,7 +543,7 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
         if repeats.frozen {
-            ui.label("Loop held · no decay");
+            ui.label(loc("Loop held · no decay"));
         } else {
             ui.label(format!("Feedback {:.0}%", repeats.feedback * 100.0));
         }

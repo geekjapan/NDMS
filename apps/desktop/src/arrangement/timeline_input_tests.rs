@@ -416,6 +416,8 @@ mod track_order_tests;
 
 #[path = "loop_outline_tests.rs"]
 mod loop_outline_tests;
+#[path = "overview_tests.rs"]
+mod overview_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
 

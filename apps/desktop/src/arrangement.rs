@@ -2,6 +2,7 @@
 // Consolidation selection and playhead navigation follow Nota ArrangementView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
@@ -51,6 +52,7 @@ mod loop_outline;
 mod meter_track;
 mod modular;
 pub(crate) use modular::ModularHeaders;
+mod overview;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;
@@ -1253,7 +1255,10 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        if !tempo_mapping.active() && self.clip_press.is_none() && ui.rect_contains_pointer(bounds)
+        if !tempo_mapping.active()
+            && self.clip_press.is_none()
+            && ui.rect_contains_pointer(bounds)
+            && !ui.input(|input| self.sizing.takes_wheel(input))
         {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
@@ -1364,8 +1369,8 @@ impl Arrangement {
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
-                .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Master tempo automation lane"));
+                .on_hover_text(loc("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead."));
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, loc("Master tempo automation lane")));
             response
         });
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -1834,7 +1839,7 @@ impl Arrangement {
                             ui.id().with(("recording-midi", track.id)),
                             Sense::click(),
                         )
-                        .on_hover_text("Show recording in piano roll");
+                        .on_hover_text(loc("Show recording in piano roll"));
                     recording.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
@@ -1939,7 +1944,7 @@ impl Arrangement {
                 );
             }
         };
-        let scroll = rows.show(
+        let mut scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
                 .max_height((returns.top() - body.top()).max(0.0))
@@ -2221,6 +2226,10 @@ impl Arrangement {
         );
         self.sizing.column_handle(ui, body, columns);
         self.sizing.advance(ui, scroll.inner);
+        if ui.rect_contains_pointer(bounds) {
+            let header = columns.split(body).0;
+            self.wheel_rows(ui, session, song, (&outline, &rows), header, &mut scroll);
+        }
         // The desktop dispatches the edit first. A failed batch keeps its error notice.
         let mut scenes = result.commands.iter().filter_map(|edit| match edit {
             Command::ArrangementClipToSession { scene, .. } => Some(*scene + 1),
@@ -2341,37 +2350,6 @@ impl Arrangement {
             })
             .min_by(|a, b| (*a - beat).abs().total_cmp(&(*b - beat).abs()))
             .unwrap_or(snapped)
-    }
-
-    fn navigate_overview(&mut self, ui: &Ui, rect: Rect, song: &Song, width: f32) {
-        if !rect.is_positive() {
-            return;
-        }
-        let response = ui.interact(
-            rect,
-            ui.id().with("overview-scroll"),
-            Sense::click_and_drag(),
-        );
-        response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, true, "Scroll arrangement overview")
-        });
-        let response = response.on_hover_text("Drag to scroll the arrangement");
-        if let Some(pointer) = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked() || response.dragged())
-        {
-            let length = self
-                .content_end(song)
-                .max(self.follow_end)
-                .max(self.scale(0.0, song).beat(width));
-            let fraction = f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let at_pointer = Scale::new(0.0, fraction * length, self.pixels_per_beat, &song.tempo);
-            let next = at_pointer.beat(-width * 0.5).max(0.0);
-            if (next - self.first_beat).abs() > 1e-9 {
-                self.suspend_follow();
-                self.first_beat = next;
-            }
-        }
     }
 
     fn overview(
@@ -2966,10 +2944,10 @@ impl Arrangement {
                 Some(status) => status,
                 None if players.is_some() => "",
                 None if linked => {
-                    linked_kind = format!("{} · Linked", track.kind);
+                    linked_kind = format!("{} · {}", loc(track.kind), loc("Linked"));
                     &linked_kind
                 }
-                None => track.kind,
+                None => loc(track.kind),
             };
             let ink = themed(if status_line.is_none() && status.is_some() {
                 SOLO
@@ -3147,7 +3125,7 @@ impl Arrangement {
                 mute,
                 state_button("M", track.mute, WARNING).corner_radius(cell),
             )
-            .on_hover_text("Mute")
+            .on_hover_text(loc("Mute"))
             .clicked()
         {
             commands.push(Command::SetMute {
@@ -3160,7 +3138,7 @@ impl Arrangement {
                 solo,
                 state_button("S", track.solo, SOLO).corner_radius(cell),
             )
-            .on_hover_text("Solo")
+            .on_hover_text(loc("Solo"))
             .clicked()
         {
             commands.push(Command::SetSolo {
@@ -3595,7 +3573,7 @@ impl Arrangement {
                 };
                 menu::submenu(ui, Glyph::Arrow, "Convert", |ui| {
                     if self.can_transcribe {
-                        ui.strong("Melody and harmony · Basic Pitch");
+                        ui.strong(loc("Melody and harmony · Basic Pitch"));
                         action(
                             ui,
                             "Melody to new MIDI track",
@@ -3620,16 +3598,16 @@ impl Arrangement {
                     );
                     if !self.can_transcribe {
                         ui.separator();
-                        ui.label("Melody and harmony require Basic Pitch.");
-                        if ui.button("Set up Basic Pitch…").clicked() {
+                        ui.label(loc("Melody and harmony require Basic Pitch."));
+                        if ui.button(loc("Set up Basic Pitch…")).clicked() {
                             input.setup_transcription = true;
                             ui.close();
                         }
                     }
                 });
                 menu::submenu(ui, Glyph::Arrow, "Estimate MIDI (local DSP)", |ui| {
-                    ui.label("Playback timing · Up to 30 seconds");
-                    ui.label("Lower accuracy · No model required");
+                    ui.label(loc("Playback timing · Up to 30 seconds"));
+                    ui.label(loc("Lower accuracy · No model required"));
                     action(
                         ui,
                         "Estimate melody (YIN)",
@@ -4201,10 +4179,7 @@ pub(crate) fn clipboard_shortcut(input: &mut egui::InputState) -> Option<ClipCli
 }
 
 pub(crate) fn delete_pressed(ui: &Ui) -> bool {
-    ui.input_mut(|i| {
-        i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-    })
+    crate::settings::pressed(ui.ctx(), &[Shortcut::EditDelete]).is_some()
 }
 
 impl TimeRange {

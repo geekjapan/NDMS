@@ -6,7 +6,7 @@ use eframe::egui::{self, Key, Modifiers, PointerButton, Ui};
 
 use ndms_session::{Stamp, TrackId};
 
-use crate::settings::Language;
+use crate::settings::{Language, Translation};
 
 const MIN_BEATS: f64 = 0.25;
 const MAX_BARS: f64 = 256.;
@@ -45,7 +45,7 @@ impl Meter {
     }
 
     /// A clip's length as its cell shows it (SessionView.cs:835-842).
-    pub(super) fn label(self, beats: f64, language: Language) -> String {
+    pub(super) fn label(self, beats: f64, tr: &Translation) -> String {
         let bar = f64::from(self.0);
         let number = |value: f64| ((value * 100.).round() / 100.).to_string();
         if !beats.is_finite() || beats <= 0. {
@@ -53,18 +53,15 @@ impl Meter {
         }
         let rest = beats % bar;
         let whole = rest < 1e-6 || bar - rest < 1e-6;
-        let count = if whole { (beats / bar).round() } else { beats };
-        match language {
-            Language::Japanese if whole => format!("{count} 小節"),
-            Language::Japanese if beats < bar => format!("{} 拍", number(beats)),
-            Language::Japanese => {
-                format!("{} 小節 {}", (beats / bar).floor(), number(rest))
-            }
-            Language::English if count == 1. && whole => "1 bar".into(),
-            Language::English if whole => format!("{count} bars"),
-            Language::English if (beats - 1.).abs() < 1e-6 => "1 beat".into(),
-            Language::English if beats < bar => format!("{} beats", number(beats)),
-            Language::English => format!("{} bars {}", (beats / bar).floor(), number(rest)),
+        if whole {
+            tr.count("{0} bars", "{0} bar", (beats / bar).round() as usize)
+        } else if (beats - 1.).abs() < 1e-6 {
+            tr.text("1 beat").to_owned()
+        } else if beats < bar {
+            tr.format("{0} beats", &[&number(beats)])
+        } else {
+            let bars = (beats / bar).floor().to_string();
+            tr.format("{0}.{1} bars", &[&bars, &number(rest)])
         }
     }
 

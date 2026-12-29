@@ -8,6 +8,7 @@ pub(crate) use commands::ArrangementCommand;
 mod rename;
 
 use super::*;
+use crate::settings::loc;
 use ndms_session::Section;
 
 pub(super) const HEIGHT: f32 = 22.;
@@ -221,8 +222,8 @@ impl Lane {
     pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect, result: &mut ArrangementInput) {
         let button = Rect::from_center_size(header.right_center() - vec2(42., 0.), vec2(72., 20.));
         if ui
-            .place(button, Button::new("Sections").selected(!self.hidden))
-            .on_hover_text("Toggle sections")
+            .place(button, Button::new(loc("Sections")).selected(!self.hidden))
+            .on_hover_text(loc("Toggle sections"))
             .clicked()
         {
             let show = self.hidden;
@@ -268,8 +269,9 @@ impl Arrangement {
             ui.id().with("arrangement-sections"),
             Sense::click_and_drag(),
         );
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Arrangement sections"));
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, loc("Arrangement sections"))
+        });
         let primary = egui::PointerButton::Primary;
         let (pointer, pressed, released, alt, cancelled) = ui.input(|i| {
             (

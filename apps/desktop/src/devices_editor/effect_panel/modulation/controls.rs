@@ -7,6 +7,7 @@ use super::super::{
     physical::Dial,
 };
 use super::{Panel, Ui, scope, selector};
+use crate::settings::loc;
 
 pub(in crate::devices_editor::effect_panel) struct Lfo<const N: usize> {
     pub sync: usize,
@@ -86,7 +87,7 @@ impl<const N: usize> Lfo<N> {
         controls: &Controls,
         mut dials: Vec<Dial>,
     ) {
-        ui.strong("LFO");
+        ui.strong(loc("LFO"));
         controls.segments(ui, panel, self.sync, "Rate mode", &["Hz", "Sync"]);
         if panel.value(self.sync) >= 0.5 {
             ui.label(format!("Rate · {:.2} BPM", self.bpm(panel)));
@@ -187,7 +188,7 @@ pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: O
             } else {
                 let feedback = (panel.value(3) - 0.5) * 1.9;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Snap");
+                    ui.label(loc("Snap"));
                     for (label, fb) in [("−", -0.7), ("0", 0.), ("+", 0.7)] {
                         let response = ui
                             .selectable_label((feedback - fb).abs() < 0.005, label)

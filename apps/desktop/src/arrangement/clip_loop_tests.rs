@@ -93,21 +93,21 @@ fn f0170_loop_settings_take_a_range_an_offset_and_a_number_of_repeats() {
     ui.fill("Source end (beats)", "3");
     ui.fill("Offset (beats)", "-0.5");
     // Seven repeats of two beats would run over the clip at beat 12.
-    ui.fill("Repeats", "7");
+    ui.fill("Repeat count", "7");
     ui.enter();
     assert!(shows(
         &ui.frame(vec![]),
         "The loop does not fit before the next clip."
     ));
     assert_eq!(ui.manifest(), &before);
-    ui.fill("Repeats", "1.5");
+    ui.fill("Repeat count", "1.5");
     ui.enter();
     assert!(shows(
         &ui.frame(vec![]),
         "Enter a start before the end and a whole number of repeats."
     ));
     assert_eq!(ui.manifest(), &before);
-    ui.fill("Repeats", "5");
+    ui.fill("Repeat count", "5");
     ui.enter();
     let clip = &ui.manifest()["tracks"][0]["midiClips"][0];
     assert_eq!(clip["lengthBeats"], 10.);

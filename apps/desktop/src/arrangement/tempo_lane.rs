@@ -2,6 +2,7 @@
 // Tempo gestures follow Nota ArrangementView.AutoEditor.cs and SegmentBend.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use ndms_session::{AutomationBreakpoint as Point, AutomationLaneKey, BuiltinAutomationEdit};
 
 use super::*;
@@ -269,7 +270,7 @@ impl Arrangement {
                         inner: selected,
                         response: line,
                     } = ui.horizontal(|ui| {
-                        let master = ui.selectable_label(self.master_selected, "Master");
+                        let master = ui.selectable_label(self.master_selected, loc("Master"));
                         master.context_menu(|ui| self.track_height_presets(ui, None, language));
                         let selected = master.clicked();
                         let (_, toggle) = ui.allocate_space(vec2(21., 20.));
@@ -293,11 +294,11 @@ impl Arrangement {
                                 ui.horizontal(|ui| {
                                     let low_edit = ui
                                         .add(tempo_bound(&mut low, 20.0..=(high - 1.0)))
-                                        .on_hover_text("Tempo lane minimum BPM");
+                                        .on_hover_text(loc("Tempo lane minimum BPM"));
                                     let high_edit = ui
                                         .add(tempo_bound(&mut high, (low + 1.0)..=300.0))
-                                        .on_hover_text("Tempo lane maximum BPM");
-                                    ui.label("BPM");
+                                        .on_hover_text(loc("Tempo lane maximum BPM"));
+                                    ui.label(loc("BPM"));
                                     if low_edit.changed() || high_edit.changed() {
                                         self.tempo_lane.range = Some([low, high]);
                                         self.sizing.changed = true;

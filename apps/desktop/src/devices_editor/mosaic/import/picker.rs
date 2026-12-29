@@ -151,7 +151,7 @@ impl Picker {
                     let mut selected = current;
                     if ui
                         .small_button("‹")
-                        .on_hover_text("Previous preset")
+                        .on_hover_text(crate::settings::loc("Previous preset"))
                         .clicked()
                     {
                         selected = (selected + presets.len() - 1) % presets.len();
@@ -169,7 +169,7 @@ impl Picker {
                                 query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut query)
-                                        .hint_text("Search presets")
+                                        .hint_text(crate::settings::loc("Search presets"))
                                         .desired_width(180.)
                                         .char_limit(100),
                                 );
@@ -201,7 +201,11 @@ impl Picker {
                     if popup.inner.is_none() {
                         ui.data_mut(|d| d.remove::<String>(id));
                     }
-                    if ui.small_button("›").on_hover_text("Next preset").clicked() {
+                    if ui
+                        .small_button("›")
+                        .on_hover_text(crate::settings::loc("Next preset"))
+                        .clicked()
+                    {
                         selected = (selected + 1) % presets.len();
                     }
                     (selected != current).then(|| Choice::Preset(presets[selected].index))

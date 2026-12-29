@@ -569,6 +569,72 @@ fn header_copy_cut_paste_keep_focus_and_leave_clip_delete_on_its_own_path() {
     assert_eq!(manifest(&ui)["tracks"][1]["midiClips"], json!([]));
 }
 
+/// Track headers take the edit keys as they are bound (Nota MainWindow.Input.cs 436–444).
+#[test]
+fn f2154_focused_track_headers_take_rebound_edit_keys() {
+    let mut ui = project(json!([
+        {"type":1,"name":"Lead"}, {"type":0,"name":"Anchor"}
+    ]));
+    let keys = [
+        ("edit.copy", egui::Key::F5),
+        ("edit.cut", egui::Key::F6),
+        ("edit.paste", egui::Key::F7),
+        ("edit.duplicate", egui::Key::F8),
+        ("edit.delete", egui::Key::F9),
+        ("edit.selectAll", egui::Key::F3),
+    ];
+    let shortcuts: serde_json::Map<_, _> = keys
+        .iter()
+        .map(|&(id, key)| {
+            let binding = egui::KeyboardShortcut::new(Modifiers::NONE, key);
+            (id.to_owned(), json!(binding))
+        })
+        .collect();
+    ui.app.settings.current = serde_json::from_value(json!({"shortcuts":shortcuts})).unwrap();
+    let output = ui.frame(vec![]);
+    // The menu shows the keys as they are bound (MenuKit.cs 42-65).
+    let menu = right_click(&mut ui, title(row(&output, "Lead")));
+    let nodes = menu.platform_output.accesskit_update.unwrap().nodes;
+    for (label, key) in [
+        ("Copy tracks", "F5"),
+        ("Cut tracks", "F6"),
+        ("Paste tracks", "F7"),
+        ("Duplicate tracks", "F8"),
+        // The second key, Delete, is the one shown and stays as it was.
+        ("Delete tracks", "Delete"),
+    ] {
+        let item = nodes.iter().find(|(_, node)| node.label() == Some(label));
+        assert_eq!(item.unwrap().1.keyboard_shortcut(), Some(key), "{label}");
+    }
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+    click(&mut ui, title(row(&output, "Lead")), Modifiers::NONE);
+
+    for (default, modifiers) in [
+        (egui::Key::D, command()),
+        (egui::Key::X, command()),
+        // The second key, Delete, stays as it was.
+        (egui::Key::Backspace, Modifiers::NONE),
+    ] {
+        track_key(&mut ui, default, modifiers);
+        assert_eq!(names(&ui), ["Lead", "Anchor"], "{default:?}");
+    }
+    track_key(&mut ui, egui::Key::F8, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Lead", "Lead", "Anchor"]);
+    track_key(&mut ui, egui::Key::F9, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Lead", "Anchor"]);
+
+    let output = ui.frame(vec![]);
+    click(&mut ui, title(row(&output, "Lead")), Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F6, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Anchor"]);
+    track_key(&mut ui, egui::Key::F7, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Anchor", "Lead"]);
+    track_key(&mut ui, egui::Key::F3, Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F5, Modifiers::NONE);
+    track_key(&mut ui, egui::Key::F9, Modifiers::NONE);
+    assert_eq!(names(&ui), [""; 0]);
+}
+
 fn right_click(ui: &mut Harness, pos: Pos2) -> FullOutput {
     for pressed in [true, false] {
         ui.frame(vec![

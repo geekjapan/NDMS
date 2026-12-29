@@ -29,7 +29,7 @@ const LOOP_FIELDS: [&str; 4] = [
     "Source start (beats)",
     "Source end (beats)",
     "Offset (beats)",
-    "Repeats",
+    "Repeat count",
 ];
 
 /// Whether a loop plays more than one stretch of its source (HasMultipleLoopOccurrences).
