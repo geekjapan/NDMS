@@ -13,7 +13,7 @@ use ndms_instruments::{mosaic_program_text, with_mosaic_program};
 use ndms_media::Audio;
 use ndms_plugins::{PluginDescriptor, PluginId, PluginState};
 use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAddress};
-use ndms_racks::{Child, Payload, RackKind, RackState, links};
+use ndms_racks::{Child, Payload, RackKind, RackState, grouping::DRUM_BASE, links};
 use serde_json::{Value, json};
 
 use crate::device::{self, Location};
@@ -21,7 +21,9 @@ use crate::hosted::{NotaPlugin, STATE_LIMIT};
 use crate::{
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
 };
-use crate::{edit::Candidate, identity::DevicePosition, rack_edit};
+use crate::{
+    edit::Candidate, identity::DevicePosition, mosaic_authoring::MAX_PROGRAM_FILES, rack_edit,
+};
 
 use super::PresetTarget;
 use super::mosaic::{Samples, is_complete, renumber};
@@ -485,32 +487,7 @@ fn apply_preset(
         mut remaining,
         grains: grain_slots,
     } = preset.contents(rack_kind, reviewed)?;
-    let mut samples = Vec::with_capacity(preset.samples.len());
-    let mut grains = Vec::with_capacity(preset.grain_samples.len());
-    for (index, wav) in preset.samples.iter().enumerate() {
-        if wav.len() > remaining {
-            return Err(LIMIT);
-        }
-        let (audio, channels) = Audio::read_wav_bytes_with_decoded_limit(wav, remaining as u64)?;
-        let size = audio
-            .frames
-            .len()
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(44))
-            .ok_or(LIMIT)?;
-        remaining = remaining.checked_sub(size.max(wav.len())).ok_or(LIMIT)?;
-        let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
-        let path = asset.path().to_str().ok_or(EXTERNAL_MOSAIC)?.to_owned();
-        if let Some(bindings) = grain_slots.get(&index) {
-            grain::restore(&mut grains, bindings, &asset)?;
-        } else {
-            samples.push(json!({"sample": path}));
-        }
-        edit.document =
-            std::borrow::Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
-        edit.sample_prune_candidates.insert(path);
-        edit.prepared_samples.push(asset);
-    }
+    let (samples, grains) = stage_samples(edit, preset, &mut remaining, &grain_slots)?;
 
     let position = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
@@ -578,11 +555,7 @@ fn apply_preset(
         }
         _ => return Err(UNSUPPORTED),
     };
-    for (digest, source) in &preset.custom_sources {
-        if !source.is_empty() {
-            custom::stage(edit, digest, source)?;
-        }
-    }
+    stage_scripts(edit, preset)?;
     if let Placement::Reviewed(rack) = placement {
         rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
     } else {
@@ -602,6 +575,110 @@ fn apply_preset(
     } else {
         row.insert("mosaicSamples".into(), Value::Array(samples));
     }
+    Ok(())
+}
+
+/// Bring the samples of a preset into the project. Returns the rows of the Mosaic and Grain tables.
+fn stage_samples(
+    edit: &mut Candidate<'_>,
+    preset: &RackPreset,
+    remaining: &mut usize,
+    grain_slots: &BTreeMap<usize, Vec<&RackGrainSample>>,
+) -> Result<(Vec<Value>, Vec<Value>), SessionError> {
+    let mut samples = Vec::with_capacity(preset.samples.len());
+    let mut grains = Vec::with_capacity(preset.grain_samples.len());
+    for (index, wav) in preset.samples.iter().enumerate() {
+        if wav.len() > *remaining {
+            return Err(LIMIT);
+        }
+        let (audio, channels) = Audio::read_wav_bytes_with_decoded_limit(wav, *remaining as u64)?;
+        let size = audio
+            .frames
+            .len()
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(44))
+            .ok_or(LIMIT)?;
+        *remaining = remaining.checked_sub(size.max(wav.len())).ok_or(LIMIT)?;
+        let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
+        let path = asset.path().to_str().ok_or(EXTERNAL_MOSAIC)?.to_owned();
+        if let Some(bindings) = grain_slots.get(&index) {
+            grain::restore(&mut grains, bindings, &asset)?;
+        } else {
+            samples.push(json!({"sample": path}));
+        }
+        edit.document =
+            std::borrow::Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
+        edit.sample_prune_candidates.insert(path);
+        edit.prepared_samples.push(asset);
+    }
+    Ok((samples, grains))
+}
+
+fn stage_scripts(edit: &mut Candidate<'_>, preset: &RackPreset) -> Result<(), SessionError> {
+    for (digest, source) in &preset.custom_sources {
+        if !source.is_empty() {
+            custom::stage(edit, digest, source)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill the new Drum Rack on a chain of an Instrument Rack (PresetService.cs:166-184).
+/// A preset without rack contents leaves it empty.
+pub(crate) fn fill_nested_drum(
+    edit: &mut Candidate<'_>,
+    position: DevicePosition,
+    root: &mut RackState,
+    chain: usize,
+    preset: &RackPreset,
+) -> Result<(), SessionError> {
+    if preset.macro_values().is_some() {
+        return Ok(());
+    }
+    let Contents {
+        mut state,
+        mut remaining,
+        grains: slots,
+    } = preset.contents(RackKind::Drum, false)?;
+    let (samples, mut grains) = stage_samples(edit, preset, &mut remaining, &slots)?;
+    stage_scripts(edit, preset)?;
+    let host = DRUM_BASE - i32::try_from(chain).map_err(|_| UNSUPPORTED)?;
+    for row in &mut grains {
+        row["deviceIndex"] = json!(host);
+    }
+    // The chains of a rack share the sample tables of their track.
+    let node = device::get_mut(edit, position)?;
+    let mut append = |field: &'static str, rows: Vec<Value>| {
+        if rows.is_empty() {
+            return Ok::<_, SessionError>(0);
+        }
+        if node[field].is_null() {
+            node[field] = json!([]);
+        }
+        let table = node[field]
+            .as_array_mut()
+            .ok_or(SessionError::MalformedField(field))?;
+        let offset = table.len();
+        table.extend(rows);
+        Ok(offset)
+    };
+    append("rackGrainSamples", grains)?;
+    let count = samples.len();
+    let offset = append("mosaicSamples", samples)?;
+    if offset + count > MAX_PROGRAM_FILES {
+        return Err(SessionError::InvalidEdit("Mosaic sample table is full"));
+    }
+    visit_mosaic(&mut state, &mut |program| {
+        renumber(program, &mut |slot| Ok(offset + slot))
+    })?;
+    let child = root
+        .chains
+        .get_mut(chain)
+        .map(|chain| &mut chain.instrument)
+        .filter(|child| child.kind == 4 && child.plugin_id.is_empty())
+        .ok_or(UNSUPPORTED)?;
+    child.bypassed = preset.bypassed;
+    child.payload = Payload::Rack(Box::new(state));
     Ok(())
 }
 

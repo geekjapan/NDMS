@@ -27,7 +27,7 @@ pub use preset_load::{PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram};
 
 pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PROGRAM_FILES: usize = 4096;
+pub(crate) const MAX_PROGRAM_FILES: usize = 4096;
 
 /// One sample of a Mosaic import, decoded in memory or kept only as a private WAV file.
 #[derive(Clone, Debug)]

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use ndms_custom::{
     Kind, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Parameter, ProgramDigest, SavedState,
 };
+use ndms_racks::{Child, Payload};
 use serde_json::json;
 
 use super::{PresetTarget, TAG, UNSUPPORTED, read_node};
@@ -339,6 +340,23 @@ pub(in crate::device) fn apply(
         row.remove(field);
     }
     Ok(())
+}
+
+/// Add the device to a rack chain. It passes the sound on until the user approves its script
+/// there. A preset without a state has no script to add.
+pub(crate) fn rack_child(
+    edit: &mut Candidate<'_>,
+    preset: &CustomPreset,
+) -> Result<Child, SessionError> {
+    let kind = DeviceKind::Audio;
+    preset.check(kind)?;
+    let saved = preset.saved()?.ok_or(MISSING)?;
+    preset.assets(&saved, preset.source(&saved))?.stage(edit)?;
+    Ok(Child {
+        kind: custom_preset_kind(kind),
+        payload: Payload::Bytes(saved.to_bytes()),
+        ..Child::default()
+    })
 }
 
 /// Set the knobs that the running script has. A device without a script has none
