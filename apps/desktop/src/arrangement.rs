@@ -7,7 +7,7 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_session::{
-    AudioRegion, AudioSource, ClipId, ClipKind, ClipSnapshot, Command, DeviceKind,
+    AudioRegion, AudioSource, ClipId, ClipKind, ClipLoop, ClipSnapshot, Command, DeviceKind,
     PreparedSampleTarget, ProjectSession, SampleInstrumentKind, Stamp, TrackId,
 };
 use ndms_transport::{MeterMap, TempoMap};
@@ -37,6 +37,7 @@ pub(crate) use automation::automation_notice;
 mod clip_edits;
 pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
+mod clip_loop;
 mod copy_drag;
 mod move_drag;
 mod resize_drag;
@@ -201,6 +202,7 @@ pub struct Arrangement {
     paste_cursor: f64,
     playhead: f64,
     pending_unique: Option<(TrackId, f64, f64, Stamp)>,
+    clip_popup: Option<clip_loop::ClipPopup>,
     tempo_lane: tempo_lane::TempoLane,
     tempo_mapping: tempo_mapping::MappingState,
 }
@@ -269,6 +271,7 @@ impl Default for Arrangement {
             paste_cursor: 0.0,
             playhead: 0.0,
             pending_unique: None,
+            clip_popup: None,
             tempo_lane: tempo_lane::TempoLane::default(),
             tempo_mapping: tempo_mapping::MappingState::default(),
         }
@@ -2117,6 +2120,7 @@ impl Arrangement {
         );
         tempo_mapping.finish_frame();
         self.tempo_mapping = tempo_mapping;
+        self.show_clip_popup(ui, session, song, track_menu.language, &mut result.commands);
         self.lanes.end();
         let frame = ui.ctx().cumulative_frame_nr();
         self.waveform_details.retain(|_, (seen, _)| *seen == frame);
@@ -3233,23 +3237,21 @@ impl Arrangement {
                 menu::header(ui, name, Some(chip), language.text(kind));
             }
             drop(picked);
+            let clicked = ClipTarget {
+                id,
+                track,
+                index,
+                clip,
+                partner: false,
+            };
+            self.rename_item(ui, session.stamp(), &clicked, language);
             let at = self.snap_beat(song, self.paste_cursor);
-            let split = self.split_linked(
-                session,
-                song,
-                &[ClipTarget {
-                    id,
-                    track,
-                    index,
-                    clip,
-                    partner: false,
-                }],
-                at,
-            );
+            let split = self.split_linked(session, song, &[clicked], at);
             let key = shown_key(ui.ctx(), Shortcut::EditSplit);
             if menu::item(ui, Glyph::Split, "Split here", !split.is_empty(), &key) {
                 commands.extend(split);
             }
+            self.loop_items(ui, (session, song), &clicked, language, commands);
             if let ClipContent::Audio { reverse, .. } = clip.content {
                 let mut targets = self.selected_scope(session, song);
                 if self.time_range.is_some() || !targets.iter().any(|target| target.id == id) {
@@ -3403,17 +3405,6 @@ impl Arrangement {
                                 linked: true,
                             }),
                     );
-                }
-                if midi_loop(authored).is_some()
-                    && menu::item(ui, Glyph::ChainLink, "Make this repeat unique", true, "")
-                {
-                    let at_beat = self.paste_cursor.clamp(clip.start, clip.end.next_down());
-                    self.pending_unique =
-                        Some((track.id, at_beat, clip.end - clip.start, session.stamp()));
-                    commands.push(Command::MakeMidiLoopOccurrenceUnique { clip: id, at_beat });
-                }
-                if menu::item(ui, Glyph::ChainLink, "Make unique", true, "") {
-                    commands.push(Command::MakeClipUnique { clip: id });
                 }
             }
             self.clip_menu_edits(ui, session, song, track.id, true, commands);

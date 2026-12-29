@@ -804,6 +804,23 @@ impl Language {
             "Delete clip" => "クリップを削除",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
+            "Clip name" => "クリップの名前",
+            "Loop settings…" => "ループの設定…",
+            "Reset loop offset" => "ループの開始位置をリセット",
+            "Loop from time range" => "時間範囲からループを作成",
+            "Make this repeat unique" => "この繰り返しだけを独立させる",
+            "Select linked clips" => "リンクしたクリップをすべて選択",
+            "Make linked clips unique" => "リンクしたクリップをすべて独立させる",
+            "Make unique" => "リンクを解除して独立させる",
+            "Source start (beats)" => "ソースの開始(拍)",
+            "Source end (beats)" => "ソースの終了(拍)",
+            "Offset (beats)" => "開始位置(拍)",
+            "Repeats" => "繰り返し回数",
+            "Keep length" => "長さを保つ",
+            "Enter a start before the end and a whole number of repeats." => {
+                "開始は終了より前に、繰り返し回数は整数で入力してください。"
+            }
+            "The loop does not fit before the next clip." => "次のクリップまでにループが収まりません。",
             "{count} clips" => "{count} 個のクリップ",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
