@@ -866,11 +866,23 @@ fn cancel_count_in_with(stop: &str) {
         "pause" => ui.app.dispatch(Action::PlayPause, &ui.ctx),
         button => {
             let label = if button == "record" { "Record" } else { "Stop" };
-            ui.click(bounds(node(&recording, label).1).center());
+            let pos = bounds(node(&recording, label).1).center();
+            let window = ui
+                .ctx
+                .memory(|memory| memory.area_rect(egui::Id::new("ndms recording")));
+            assert!(
+                !window.is_some_and(|rect| rect.contains(pos)),
+                "{label} at {pos:?} covered by {window:?}"
+            );
+            ui.click(pos);
         }
     }
     let stopped = ui.frame(vec![]);
-    assert_eq!(node(&stopped, "Record").1.toggled(), Some(Toggled::False));
+    assert_eq!(
+        node(&stopped, "Record").1.toggled(),
+        Some(Toggled::False),
+        "stop via {stop}"
+    );
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
     while ui.app.recording.capturing() {
         ui.app.recording_tick(&ui.ctx);
