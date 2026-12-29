@@ -286,7 +286,11 @@ fn f1490_lens_sizes_keep_the_saved_graph_and_restore_the_docked_analyzer() {
     let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
     let mut dock = Dock::new();
     dock.editor.select_one(Some(device));
-    for mode in [0., 0.5, 1.] {
+    for (mode, control, index, value) in [
+        (0., "Peak hold", 11, 0.),
+        (0.5, "Single", 17, 1.),
+        (1., "60 s", 29, 1.),
+    ] {
         if mode != 0. {
             song.apply(
                 song.stamp(),
@@ -303,13 +307,14 @@ fn f1490_lens_sizes_keep_the_saved_graph_and_restore_the_docked_analyzer() {
         let graph = plots(&large)[0];
         let (_, edits) = dock.draw(&song, track, vec![click(&large, "XL device view")]);
         song.apply(song.stamp(), &edits).unwrap();
-        let xl = reopen(&song);
+        let mut xl = reopen(&song);
         assert_eq!(
             xl.document().manifest()["tracks"][0]["devices"][0]["params"][42],
             2.
         );
         let mut restored = Dock::new();
-        let (expanded, edits) = restored.draw(&xl, xl.track_id(0).unwrap(), vec![]);
+        let xl_track = xl.track_id(0).unwrap();
+        let (expanded, edits) = restored.draw(&xl, xl_track, vec![]);
         assert!(edits.is_empty());
         let [plot] = plots(&expanded)[..] else {
             panic!("expected one XL plot")
@@ -317,6 +322,39 @@ fn f1490_lens_sizes_keep_the_saved_graph_and_restore_the_docked_analyzer() {
         assert!(plot.height() > graph.height() + 50. && plot.width() > graph.width() + 100.);
         assert!(plot.bottom() < editor::text_position(&expanded.shapes, "Audio Effects").y);
         editor::text_position(&expanded.shapes, "Show XL editor above");
+        let pop_out = click_above(
+            &expanded,
+            "Open this device in a separate window",
+            plot.top().into(),
+        );
+        let (_, edits) = restored.draw(&xl, xl_track, vec![pop_out]);
+        assert!(matches!(
+            edits[..],
+            [Command::SetDeviceParameter {
+                index: 42,
+                value: 0.,
+                ..
+            }]
+        ));
+        xl.apply(xl.stamp(), &edits).unwrap();
+        restored.draw(&xl, xl_track, vec![]);
+        let (detached, edits) = restored.draw(&xl, xl_track, vec![]);
+        assert!(edits.is_empty());
+        assert!(editor::find_text_position(&detached.shapes, "Show XL editor above").is_none());
+        editor::text_position(&detached.shapes, "Dock device editor");
+        let (_, edits) = restored.draw(&xl, xl_track, vec![click(&detached, control)]);
+        assert!(
+            matches!(edits[..], [Command::SetDeviceParameter { index: i, value: v, .. }]
+            if i == index && v == value),
+            "{control}: {edits:?}"
+        );
+        xl.apply(xl.stamp(), &edits).unwrap();
+        xl.undo(xl.stamp()).unwrap();
+        assert_eq!(
+            xl.document().manifest()["tracks"][0]["devices"][0]["params"][0],
+            mode
+        );
+
         let (expanded, _) = dock.draw(&song, track, vec![]);
         let (_, edits) = dock.draw(
             &song,
