@@ -516,6 +516,7 @@ impl CustomTelemetry {
     /// `CustomDeviceCore::clearFault` in Nota DAW does.
     pub fn request_clear(&self) {
         self.reset.fetch_add(1, Ordering::Relaxed);
+        self.overrun_ms.store(0, Ordering::Relaxed);
         let _ = self
             .fault
             .fetch_update(Ordering::Release, Ordering::Relaxed, |code| {
