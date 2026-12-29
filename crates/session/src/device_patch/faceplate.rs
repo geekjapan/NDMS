@@ -113,8 +113,8 @@ impl Control {
 
     pub fn place(&mut self, x: f32, y: f32) {
         let [w, h] = self.extent();
-        self.x = x.clamp(0.0, WIDTH - w);
-        self.y = y.clamp(0.0, HEIGHT - h);
+        self.x = x.clamp(0.0, (WIDTH - w).max(0.0));
+        self.y = y.clamp(0.0, (HEIGHT - h).max(0.0));
     }
 
     pub fn size_to(&mut self, width: f32, height: f32) {
@@ -142,10 +142,7 @@ impl Control {
     pub fn snapped(&self, x: f32, y: f32) -> [f32; 2] {
         let [w, h] = self.extent();
         let snap = |value: f32, limit: f32| {
-            (value / GRID)
-                .round()
-                .clamp(0.0, (limit / GRID).floor().max(0.0))
-                * GRID
+            ((value / GRID).round_ties_even() * GRID).clamp(0.0, limit.max(0.0))
         };
         [snap(x, WIDTH - w), snap(y, HEIGHT - h)]
     }

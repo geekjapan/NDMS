@@ -236,3 +236,69 @@ fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
     assert_eq!(scope["w"], 680.0);
     assert_eq!(scope["h"], 104.0);
 }
+
+impl Card {
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        self.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    modifiers,
+                    pressed,
+                    repeat: false,
+                })
+                .into(),
+        );
+    }
+}
+
+#[test]
+fn custom_faceplate_keyboard_nudges_delete_and_deselection_are_local_to_card() {
+    use egui::{Key, Modifiers};
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Title","x":10,"y":5,"w":80,"h":24},
+        {"type":"label","text":"Subtitle","x":106,"y":40,"w":72,"h":24}
+    ]));
+    card.click("Edit card");
+    card.click("Title");
+    let start = card.bounds("Title");
+    card.key(Key::ArrowRight, Modifiers::NONE);
+    card.key(Key::ArrowDown, Modifiers::SHIFT);
+    card.key(Key::ArrowLeft, Modifiers::SHIFT);
+    card.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(card.bounds("Title"), start.translate(vec2(7.0, -5.0)));
+    let before = source(&card.session);
+    let mut after = before.clone();
+    after["card"]["controls"].as_array_mut().unwrap().remove(0);
+    card.key(Key::Delete, Modifiers::NONE);
+    card.check_history(&before, &after);
+    card.click("Subtitle");
+    let empty = start.center();
+    card.frame(vec![
+        Event::PointerMoved(empty),
+        button(empty, true),
+        button(empty, false),
+    ]);
+    card.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(source(&card.session), after);
+}
+
+#[test]
+fn custom_faceplate_drag_aligns_centers_and_right_edges_after_grid_snap() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Title","x":8,"y":8,"w":72,"h":24},
+        {"type":"label","text":"Ref","x":69,"y":55,"w":47,"h":32}
+    ]));
+    card.click("Edit card");
+    let start = card.bounds("Title");
+    card.drag(start.center(), vec2(32.0, 48.0));
+    assert_eq!(card.bounds("Title").right(), card.bounds("Ref").right());
+    assert_eq!(card.bounds("Title").top(), card.bounds("Ref").top());
+    let pos = card.bounds("Title").left_center() + vec2(6.0, 0.0);
+    card.drag(pos, vec2(10.0, 40.0));
+    assert_eq!(
+        card.bounds("Title").center().x,
+        card.bounds("Ref").center().x
+    );
+}

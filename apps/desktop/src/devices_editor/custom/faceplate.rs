@@ -287,6 +287,87 @@ fn control_order(controls: &[Control]) -> impl Iterator<Item = (usize, &Control)
         .chain(numbered.filter(|(_, c)| c.kind != ControlKind::Section))
 }
 
+fn aligned(
+    controls: &[Control],
+    index: usize,
+    delta: egui::Vec2,
+    painter: &egui::Painter,
+    canvas: Rect,
+    accent: Stroke,
+) -> Control {
+    let mut next = controls[index].clone();
+    [next.x, next.y] = next.snapped(next.x + delta.x, next.y + delta.y);
+    let [w, h] = next.extent();
+    let align = |pos: &mut f32, size: f32, other: f32, length: f32, limit: f32| {
+        for fraction in [0.0, 0.5, 1.0] {
+            let edge = other + length * fraction;
+            let start = edge - size * fraction;
+            if (start - *pos).abs() <= 4.0 && (0.0..=limit - size).contains(&start) {
+                *pos = start;
+                return Some(edge);
+            }
+        }
+        None
+    };
+    for (i, other) in controls.iter().enumerate() {
+        if i == index {
+            continue;
+        }
+        let [ow, oh] = other.extent();
+        if let Some(x) = align(&mut next.x, w, other.x, ow, WIDTH) {
+            painter.vline(canvas.left() + x, canvas.y_range(), accent);
+        }
+        if let Some(y) = align(&mut next.y, h, other.y, oh, HEIGHT) {
+            painter.hline(canvas.x_range(), canvas.top() + y, accent);
+        }
+    }
+    next
+}
+
+fn keyboard(
+    ui: &Ui,
+    board: &egui::Response,
+    selected: &mut Option<usize>,
+    controls: &[Control],
+) -> Option<Change> {
+    use egui::{Key, Modifiers};
+    let i = (*selected)?;
+    if !board.has_focus() || egui::Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            board.id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    ui.input_mut(|input| {
+        if input.consume_key(Modifiers::NONE, Key::Delete)
+            || input.consume_key(Modifiers::NONE, Key::Backspace)
+        {
+            *selected = None;
+            return Some(Change::Remove(i));
+        }
+        let mut step = |key| {
+            let pixels = input.count_and_consume_key(Modifiers::SHIFT, key);
+            let cells = input.count_and_consume_key(Modifiers::NONE, key);
+            pixels as f32 + cells as f32 * GRID
+        };
+        let dx = step(Key::ArrowRight) - step(Key::ArrowLeft);
+        let dy = step(Key::ArrowDown) - step(Key::ArrowUp);
+        if dx == 0.0 && dy == 0.0 {
+            return None;
+        }
+        let mut next = controls[i].clone();
+        next.place(next.x + dx, next.y + dy);
+        Some(Change::Update(i, next))
+    })
+}
+
 fn design(
     ui: &mut Ui,
     controls: &[Control],
@@ -302,6 +383,14 @@ fn design(
         for y in (0..HEIGHT as usize).step_by(GRID as usize) {
             painter.hline(canvas.x_range(), canvas.top() + y as f32, stroke);
         }
+        let board = ui.interact(
+            canvas,
+            ui.make_persistent_id("faceplate-board"),
+            Sense::click(),
+        );
+        if board.clicked() {
+            *selected = None;
+        }
         let mut preview = None;
         let mut commit = false;
         for (i, control) in control_order(controls) {
@@ -314,11 +403,17 @@ fn design(
             });
             if response.clicked() || response.drag_started() {
                 *selected = Some(i);
-                response.request_focus();
+                board.request_focus();
             }
             if let Some(delta) = drag_displacement(&response) {
-                let mut next = control.clone();
-                [next.x, next.y] = control.snapped(control.x + delta.x, control.y + delta.y);
+                let next = aligned(
+                    controls,
+                    i,
+                    delta,
+                    painter,
+                    canvas,
+                    ui.visuals().selection.stroke,
+                );
                 preview = Some((i, next));
                 commit = response.drag_stopped();
             }
@@ -335,6 +430,7 @@ fn design(
                 )
                 .on_hover_and_drag_cursor(egui::CursorIcon::ResizeNwSe);
             if let Some(delta) = drag_displacement(&response) {
+                board.request_focus();
                 preview = Some((i, resized(control, delta)));
                 commit = response.drag_stopped();
             }
@@ -373,9 +469,10 @@ fn design(
                 accent.color,
             );
         }
-        preview
-            .filter(|_| commit)
-            .map(|(i, next)| Change::Update(i, next))
+        match preview {
+            Some((i, next)) => commit.then_some(Change::Update(i, next)),
+            None => keyboard(ui, &board, selected, controls),
+        }
     });
     change.or_else(|| {
         let i = (*selected)?;
@@ -388,12 +485,12 @@ fn design(
                 ("Move up", 0.0, -GRID),
                 ("Move down", 0.0, GRID),
             ] {
-                let pos = control.snapped(control.x + x, control.y + y);
+                let mut next = control.clone();
+                next.place(control.x + x, control.y + y);
+                let pos = [next.x, next.y];
                 let response =
                     ui.add_enabled(pos != [control.x, control.y], egui::Button::new(label));
                 if project_focus(ui, response).clicked() {
-                    let mut next = control.clone();
-                    [next.x, next.y] = pos;
                     return Some(Change::Update(i, next));
                 }
             }
