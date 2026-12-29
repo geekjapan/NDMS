@@ -2066,3 +2066,142 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         );
     }
 }
+
+#[test]
+fn f0495_marquee_copy_cut_and_paste_are_local_and_preserve_linked_expression() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let selection = [roll.at(0.3, 61), roll.at(2.35, 57)];
+    assert!(roll.stroke(&selection).is_empty());
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    assert!(roll.frame(vec![Event::Copy]).1.is_empty());
+    let edits = roll.frame(vec![Event::Paste(String::new())]).1;
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    for i in [0, 1] {
+        assert_eq!(&roll.notes(i)[3..], &roll.notes(i)[..2]);
+    }
+    assert_eq!(
+        roll.editor.selected_notes,
+        roll.ids(0)[3..].iter().copied().collect()
+    );
+    let edits = key(&mut roll, Key::ArrowUp, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["pitch"], 61);
+    assert_eq!(roll.notes(0)[4]["pitch"], 59);
+    let moved = roll.session.document().manifest().clone();
+    let edits = key(&mut roll, Key::X, Modifiers::COMMAND);
+    roll.apply(&edits);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        before["tracks"]
+    );
+    assert!(roll.editor.selected_notes.is_empty());
+    let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+    roll.apply(&edits);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        moved["tracks"]
+    );
+    for _ in 0..4 {
+        roll.session.undo(roll.session.stamp()).unwrap();
+    }
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        before["tracks"]
+    );
+    for _ in 0..4 {
+        roll.session.redo(roll.session.stamp()).unwrap();
+    }
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        moved["tracks"]
+    );
+}
+
+#[test]
+fn f0495_cut_restores_each_source_clip_or_uses_the_active_clip_and_trims() {
+    for fallback in [false, true] {
+        let mut roll = roll_with_clips(false, false, |m| {
+            m["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
+            m["tracks"][0]["midiClips"][1]["lengthBeats"] = json!(3.75);
+            [(0, 1), (1, 0)]
+        });
+        let before = roll.session.document().manifest().clone();
+        let (canvas, _) = grid(&mut roll);
+        roll.click(at(canvas, 5.625, 62), Modifiers::NONE);
+        roll.click(at(canvas, 8.375, 63), Modifiers::SHIFT);
+        let cut = roll.frame(vec![Event::Cut]).1;
+        assert_eq!(cut.len(), 2);
+        roll.apply(&cut);
+        if fallback {
+            roll.editor.tool_clips.clear();
+            roll.selection.clip = Some(1);
+            let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+                .gamma_multiply(0.8);
+            let point = roll
+                .frame(vec![])
+                .0
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
+                    _ => None,
+                })
+                .unwrap();
+            roll.click(point, Modifiers::NONE);
+        }
+        let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+        assert!(
+            !edits.is_empty(),
+            "fallback={fallback}, selected={:?}",
+            roll.editor.selected_notes
+        );
+        roll.apply(&edits);
+        assert_eq!(roll.editor.selected_notes.len(), 2);
+        if fallback {
+            assert_eq!(roll.notes(1)[1]["length"], 0.25);
+            assert_eq!(roll.notes(1)[1]["mpe"]["pressure"], json!([0.125, 0.5]));
+            assert_eq!(roll.notes(1)[2]["start"], 0.25);
+        } else {
+            assert_eq!(
+                roll.notes(0)[1],
+                before["tracks"][0]["midiClips"][0]["notes"][1]
+            );
+            assert_eq!(roll.notes(1).len(), 1);
+            assert_eq!(
+                roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][1]["pitch"],
+                63
+            );
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"][0]["midiClips"][0]["controllers"],
+            before["tracks"][0]["midiClips"][0]["controllers"]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        roll.undo();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            before["tracks"]
+        );
+    }
+}
+
+#[test]
+fn f0495_q_ignores_pointer_snap_and_bounds_the_grid_to_the_source() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[1]["start"] = json!(0.71);
+        notes[2]["start"] = json!(3.37);
+        notes[2]["length"] = json!(0.6);
+    });
+    roll.editor.grid_settings.snap = false;
+    roll.click(roll.at(1., 58), Modifiers::NONE);
+    roll.click(roll.at(3.5, 62), Modifiers::SHIFT);
+    let changes = key(&mut roll, Key::Q, Modifiers::NONE);
+    assert_eq!(changes.len(), 2);
+    roll.apply(&changes);
+    assert_eq!(roll.notes(0)[1]["start"], 0.75);
+    assert_eq!(roll.notes(0)[2]["start"], 3.25);
+    roll.undo();
+}

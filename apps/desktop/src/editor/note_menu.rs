@@ -22,15 +22,21 @@ impl Editor {
                 && let Some(hit) = ClipSet::hit(&clips.visible(grid), pos)
             {
                 self.pick_roll_note(clips, hit.note, false);
-                self.note_menu = Some((stamp, hit.note.id));
+                let beat = grid.beat(pos.x);
+                let beat = if response.ctx.input(|i| i.modifiers.alt) {
+                    beat
+                } else {
+                    self.snap_roll(clips, beat)
+                };
+                self.note_menu = Some((stamp, hit.note.id, beat));
             }
             Some(egui::SetOpenCommand::Bool(self.note_menu.is_some()))
         } else {
             None
         };
-        let Some((_, hit)) = self
+        let Some((_, hit, beat)) = self
             .note_menu
-            .filter(|(before, id)| *before == stamp && self.selected_notes.contains(id))
+            .filter(|(before, id, _)| *before == stamp && self.selected_notes.contains(id))
         else {
             return;
         };
@@ -51,6 +57,27 @@ impl Editor {
                             .filter(|n| tools::is_muted(n.data()) != muted)
                             .map(|n| Command::SetNoteMute { note: n.id, muted }),
                     );
+                    ui.close();
+                }
+                let can_split = clips.local_in_clip(note.clip, beat).is_some_and(|at| {
+                    at - note.note.start >= 1. / 1024. && note.note.end - at >= 1. / 1024.
+                });
+                if ui
+                    .add_enabled(can_split, egui::Button::new("Split note"))
+                    .clicked()
+                {
+                    self.split_selection(clips, Some(hit), beat, out);
+                    ui.close();
+                }
+                let join = self.join_selection(clips);
+                if ui
+                    .add_enabled(
+                        join.is_some(),
+                        egui::Button::new("Join notes").shortcut_text("N"),
+                    )
+                    .clicked()
+                {
+                    out.extend(join.into_iter().flatten());
                     ui.close();
                 }
                 if !target.track_data["articulationMap"].is_null() {

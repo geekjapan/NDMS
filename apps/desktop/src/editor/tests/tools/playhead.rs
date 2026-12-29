@@ -328,3 +328,36 @@ fn ruler_stops_at_the_last_note_and_does_not_snap_a_stationary_click() {
     let (seek, edits) = roll.transport_frame(1., vec![click(edge, false)]);
     assert!(edits.is_empty() && seek.is_none());
 }
+
+#[test]
+fn f0495_i_splits_on_the_playhead_and_n_joins_only_compatible_notes() {
+    for (pitch, join) in [(60, false), (58, true)] {
+        let mut roll = Roll::new();
+        roll.click(roll.at(1., pitch), Modifiers::NONE);
+        let before = roll.session.document().manifest().clone();
+        let (seek, edits) = roll.transport_frame(1., vec![press(Key::I)]);
+        assert!(seek.is_none());
+        assert_eq!(edits.len(), 1);
+        roll.apply(&edits);
+        assert_eq!(roll.notes(0)[3]["start"], 1.);
+        assert_eq!(roll.editor.selected_notes.len(), 2);
+        let (_, edits) = roll.transport_frame(1., vec![press(Key::N)]);
+        if join {
+            assert!(!edits.is_empty());
+            roll.apply(&edits);
+            assert_eq!(roll.editor.selected_notes.len(), 1);
+            assert_eq!(
+                roll.session.document().manifest()["tracks"],
+                before["tracks"]
+            );
+            roll.session.undo(roll.session.stamp()).unwrap();
+        } else {
+            assert!(edits.is_empty());
+            assert_eq!(
+                roll.notes(0)[3]["mpe"]["pressure"],
+                json!([0.0, 0.5, 0.25, 0.6])
+            );
+        }
+        roll.undo();
+    }
+}

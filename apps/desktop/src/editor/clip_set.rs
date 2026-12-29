@@ -60,7 +60,7 @@ impl<'a> OpenClip<'a> {
             .map(move |part| (clip.start + part.offset - part.begin, part.begin..part.end))
     }
 
-    fn arrangement_onset(self, note: &Note) -> Option<f64> {
+    pub(super) fn arrangement_onset(self, note: &Note) -> Option<f64> {
         self.arrangement_windows().find_map(|(offset, source)| {
             source.contains(&note.start).then_some(note.start + offset)
         })
@@ -1492,20 +1492,6 @@ impl Editor {
                     .map(|note| Command::DeleteNote { note: note.id }),
             );
             self.clear_notes();
-            return;
-        }
-        if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
-            for member in members {
-                let Some(beat) = member.clip.arrangement_onset(member.note) else {
-                    continue;
-                };
-                let delta = self.tools.quantized_start(beat) - beat;
-                if delta.abs() > EPS
-                    && let Some((clip, start)) = clips.move_target(member, delta)
-                {
-                    shift_note(out, member, clip, start);
-                }
-            }
             return;
         }
         let absolute = focus.clip.target.clip.start + focus.note.start;

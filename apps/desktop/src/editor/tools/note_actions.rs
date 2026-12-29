@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Note clipboard and quantize behavior follow Nota PianoRollView.cs at ea4778c2,
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+use crate::arrangement::{ClipClipboardAction, clipboard_shortcut};
+use ndms_session::NoteSnapshot;
+
+#[derive(Default)]
+pub(in crate::editor) struct Clipboard {
+    notes: Vec<(ClipId, NoteSnapshot)>,
+    cut: bool,
+}
+
+impl Editor {
+    pub(in crate::editor) fn note_shortcuts(
+        &mut self,
+        ui: &Ui,
+        clips: &ClipSet<'_>,
+        cursor: Option<f64>,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        if let Some(action) = ui.input_mut(clipboard_shortcut) {
+            // A platform event and its physical key can arrive in the same frame.
+            for key in [Key::C, Key::X, Key::V] {
+                shortcut_pressed(ui, Modifiers::COMMAND, key);
+            }
+            match action {
+                ClipClipboardAction::Copy | ClipClipboardAction::Cut => {
+                    let members = self.selected_roll_notes(clips, None);
+                    if members.is_empty() {
+                        return true;
+                    }
+                    let notes = members
+                        .iter()
+                        .map(|n| Ok((n.clip.target.id, n.clip.target.session.copy_note(n.id)?)))
+                        .collect::<Result<Vec<_>, ndms_session::SessionError>>();
+                    let Ok(notes) = notes else {
+                        self.duplicate_feedback = Some(
+                            "Cannot copy this selection. Check MIDI note data and linked clips.",
+                        );
+                        return true;
+                    };
+                    let cut = action == ClipClipboardAction::Cut;
+                    self.note_clipboard = Clipboard { notes, cut };
+                    if cut {
+                        out.extend(members.iter().map(|n| Command::DeleteNote { note: n.id }));
+                        self.clear_notes();
+                    }
+                }
+                ClipClipboardAction::Paste => self.paste_notes(clips, out),
+                ClipClipboardAction::PasteLinked => {}
+            }
+            return true;
+        }
+        if shortcut_pressed(ui, Modifiers::NONE, Key::I) {
+            if let Some(beat) = cursor {
+                self.split_selection(clips, None, beat, out);
+            }
+            return true;
+        }
+        if shortcut_pressed(ui, Modifiers::NONE, Key::N) {
+            if let Some(commands) = self.join_selection(clips) {
+                out.extend(commands);
+            }
+            return true;
+        }
+        if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
+            self.quantize_notes(clips, true, out);
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::editor) fn split_selection(
+        &mut self,
+        clips: &ClipSet<'_>,
+        only: Option<NoteId>,
+        beat: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let mut pending = BTreeMap::new();
+        for member in self.selected_roll_notes(clips, only) {
+            if only.is_some_and(|id| id != member.id) {
+                continue;
+            }
+            let clip = member.clip;
+            let Some(local) = clips.local_in_clip(clip, beat) else {
+                continue;
+            };
+            if local - member.note.start < 1. / 1024. || member.note.end - local < 1. / 1024. {
+                continue;
+            }
+            out.push(Command::SplitNote {
+                note: member.id,
+                beat: local,
+            });
+            let additions = pending
+                .entry(clip.target.id)
+                .or_insert_with(|| AppendedNotes::new(clip));
+            additions.originals.push(member.id);
+            additions.count += 1;
+        }
+        if !pending.is_empty() {
+            self.tools.pending = Some(PendingSelection {
+                stamp: clips.active.target.session.stamp(),
+                clips: pending,
+            });
+        }
+    }
+
+    pub(in crate::editor) fn join_selection(&self, clips: &ClipSet<'_>) -> Option<Vec<Command>> {
+        let mut members = self.selected_roll_notes(clips, None);
+        if members.len() < 2 || members.len() != self.selected_notes.len() {
+            return None;
+        }
+        members.sort_by(|a, b| a.note.start.total_cmp(&b.note.start));
+        let first = members[0];
+        let mut end = first.note.end;
+        for n in &members {
+            if n.clip.target.id != first.clip.target.id
+                || n.note.pitch != first.note.pitch
+                || n.note.start > end + 1e-8
+                || number(&n.data()["velocity"], 1.) != number(&first.data()["velocity"], 1.)
+                || n.data()["articulation"].as_u64().unwrap_or(0)
+                    != first.data()["articulation"].as_u64().unwrap_or(0)
+                || is_muted(n.data()) != is_muted(first.data())
+                || !n.data()["mpe"].is_null()
+                || n.data()["ndmsAbiExprId"].as_u64().unwrap_or(0) != 0
+            {
+                return None;
+            }
+            end = end.max(n.note.end);
+        }
+        let mut changes = Vec::new();
+        if end > first.note.end {
+            changes.push(Command::SetNoteLength {
+                note: first.id,
+                length: end - first.note.start,
+            });
+        }
+        changes.extend(
+            members[1..]
+                .iter()
+                .map(|member| Command::DeleteNote { note: member.id }),
+        );
+        Some(changes)
+    }
+
+    fn paste_notes(&mut self, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
+        let mut batches = BTreeMap::new();
+        for (id, original) in &self.note_clipboard.notes {
+            let dest = clips
+                .clips
+                .iter()
+                .copied()
+                .find(|c| c.target.id == *id && !c.locked)
+                .unwrap_or(clips.active);
+            let mut note = original.clone();
+            let end = source_length(dest.target);
+            if note.start >= end - 1e-9 {
+                continue;
+            }
+            note.length = note.length.min(end - note.start);
+            let dest = clips.source_representative(dest);
+            batches
+                .entry(dest.target.id)
+                .or_insert_with(|| (dest, Vec::new()))
+                .1
+                .push(note);
+        }
+        if batches.is_empty() {
+            if !self.note_clipboard.notes.is_empty() {
+                self.duplicate_feedback = Some("The copied notes start past the end of this clip.");
+            }
+            return;
+        }
+        self.insert_copies(clips, batches, !self.note_clipboard.cut, out);
+        self.note_clipboard.cut = false;
+    }
+
+    pub(in crate::editor) fn insert_copies(
+        &mut self,
+        clips: &ClipSet<'_>,
+        batches: BTreeMap<ClipId, (OpenClip<'_>, Vec<NoteSnapshot>)>,
+        duplicate: bool,
+        out: &mut Vec<Command>,
+    ) {
+        let mut pending = BTreeMap::new();
+        for (clip, (target, notes)) in batches {
+            let mut appended = AppendedNotes::new(target);
+            appended.count = notes.len();
+            pending.insert(clip, appended);
+            out.push(Command::PasteNotes {
+                clip,
+                notes,
+                duplicate,
+            });
+        }
+        self.tools.pending = Some(PendingSelection {
+            stamp: clips.active.target.session.stamp(),
+            clips: pending,
+        });
+    }
+
+    pub(in crate::editor) fn quantize_menu(
+        &mut self,
+        ui: &mut Ui,
+        clips: &ClipSet<'_>,
+        out: &mut Vec<Command>,
+    ) {
+        ui.menu_button("Quantize", |ui| {
+            let prefs = &mut self.clip_panel;
+            ui.label("Note starts · Q snaps fully");
+            ui.horizontal(|ui| {
+                for (index, (_, label)) in STEPS.iter().enumerate() {
+                    ui.selectable_value(&mut prefs.quantize_step, index, *label);
+                }
+            });
+            ui.checkbox(&mut prefs.quantize_triplet, "Triplets");
+            ui.add(egui::Slider::new(&mut prefs.quantize_strength, 0..=100).text("Strength %"));
+            if ui.button("Quantize notes").clicked() {
+                self.quantize_notes(clips, false, out);
+                ui.close();
+            }
+        });
+    }
+
+    fn quantize_notes(&self, clips: &ClipSet<'_>, selected_only: bool, out: &mut Vec<Command>) {
+        let prefs = self.clip_panel;
+        let step = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
+            * if prefs.quantize_triplet { 2. / 3. } else { 1. };
+        let strength = if selected_only {
+            1.
+        } else {
+            f64::from(prefs.quantize_strength.min(100)) / 100.
+        };
+        let members = if !selected_only && self.selected_notes.is_empty() {
+            (0..clips.active.notes.len())
+                .filter_map(|i| clips.active.note(i))
+                .collect()
+        } else {
+            self.selected_roll_notes(clips, None)
+        };
+        let bar = clips
+            .active
+            .target
+            .song
+            .meter
+            .at_beat(clips.origin)
+            .marker
+            .beats_per_bar();
+        for n in members {
+            let (at, lo, hi) = if clips.multi() {
+                let Some(onset) = n.clip.arrangement_onset(n.note) else {
+                    continue;
+                };
+                let bounds = n.clip.source_bounds();
+                let offset = onset - clips.origin - n.note.start;
+                (
+                    onset - clips.origin,
+                    (offset + bounds.start).max(n.clip.target.clip.start - clips.origin),
+                    (offset + bounds.end).min(n.clip.target.clip.end - clips.origin),
+                )
+            } else {
+                (n.note.start, 0., clips.length)
+            };
+            let hi = hi - (n.note.end - n.note.start);
+            if at < lo || at > hi {
+                continue;
+            }
+            let start = if step >= bar {
+                0.
+            } else {
+                (at / bar).floor() * bar
+            };
+            let end = if step >= bar {
+                f64::INFINITY
+            } else {
+                start + bar
+            };
+            let index = (at - start) / step;
+            let mut q = (start + index.round_ties_even() * step).min(end);
+            if selected_only && !(lo..=hi).contains(&q) {
+                q = [
+                    start + index.floor() * step,
+                    (start + index.ceil() * step).min(end),
+                ]
+                .into_iter()
+                .filter(|b| (lo..=hi).contains(b))
+                .min_by(|a, b| (at - a).abs().total_cmp(&(at - b).abs()))
+                .unwrap_or(at);
+            }
+            let delta = (at + (q - at) * strength).clamp(lo, hi) - at;
+            if delta.abs() > 1e-9 {
+                out.push(Command::MoveNote {
+                    note: n.id,
+                    start: (n.note.start + delta).max(0.),
+                });
+            }
+        }
+    }
+}

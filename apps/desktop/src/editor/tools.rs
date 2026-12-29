@@ -2,6 +2,7 @@
 // Note-tool behavior adapted from Nota's PianoRollView.Tools, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod generate;
+pub(super) mod note_actions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -339,10 +340,6 @@ impl Tools {
         }
         Some(result)
     }
-
-    pub(super) fn quantized_start(&self, beat: f64) -> f64 {
-        self.generate.quantized_start(beat)
-    }
 }
 
 impl Editor {
@@ -644,7 +641,7 @@ impl Editor {
         true
     }
 
-    fn snap_roll(&self, clips: &ClipSet<'_>, beat: f64) -> f64 {
+    pub(super) fn snap_roll(&self, clips: &ClipSet<'_>, beat: f64) -> f64 {
         if self.grid_settings.snap {
             self.edit_grid(clips.active.target)
                 .snap(clips.origin + beat)

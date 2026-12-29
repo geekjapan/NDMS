@@ -116,7 +116,8 @@ pub(crate) struct Editor {
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_available: bool,
     scale: scale::Scale,
-    note_menu: Option<(Stamp, NoteId)>,
+    note_clipboard: tools::note_actions::Clipboard,
+    note_menu: Option<(Stamp, NoteId, f64)>,
     pattern: pattern::Pattern,
     pattern_playing: bool,
     pitch_expression: pitch_expression::Controls,
@@ -660,6 +661,7 @@ impl Editor {
             .replace(generation)
             .is_some_and(|old| old != generation)
         {
+            self.note_clipboard = Default::default();
             self.target = None;
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
@@ -1236,6 +1238,7 @@ impl Editor {
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
             if !editor.clip_panel.midi.shown {
+                editor.quantize_menu(ui, clips, out);
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
                         ui.checkbox(
@@ -1883,6 +1886,19 @@ impl Editor {
                     tools::Tool::Select | tools::Tool::Draw
                 )
         });
+        if response.has_focus()
+            && controls_available
+            && !escape
+            && !input_taken
+            && !previewing
+            && !self.dragging_notes()
+            && self.note_press.is_none()
+            && !self.tools.active()
+            && out.is_empty()
+            && self.note_shortcuts(ui, clips, cursor, out)
+        {
+            return;
+        }
         if !input_taken
             && !previewing
             && !self.tools.active()
@@ -2665,6 +2681,7 @@ impl Editor {
             |ui, section, _| match section {
                 Section::Clip => self.midi_properties(ui, target, out, true),
                 Section::Notes => {
+                    self.quantize_menu(ui, clips, out);
                     if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {
