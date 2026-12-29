@@ -7,14 +7,23 @@ use ndms_session::{Command, TrackKind};
 
 const FIXTURE: PluginId = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
 
-fn project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
+const NOTE: PluginId = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+
+fn project(source: &[u8], instrument: bool) -> (tempfile::TempDir, Context, Desktop) {
     let (root, _, mut session) = super::super::super::tests::fixture(source);
     session
         .apply(
             session.stamp(),
-            &[Command::CreateTrack {
-                kind: TrackKind::Audio,
-                name: "Synthetic".into(),
+            &[if instrument {
+                Command::CreateHostedInstrumentTrack {
+                    name: "Synthetic".into(),
+                    plugin_id: NOTE,
+                }
+            } else {
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Synthetic".into(),
+                }
             }],
         )
         .unwrap();
@@ -47,11 +56,9 @@ fn project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
     (root, ctx, app)
 }
 
-fn approve_fixture(app: &mut Desktop, ctx: &Context) {
+fn approve_fixture(app: &mut Desktop, ctx: &Context, key: &str) {
     use egui::accesskit::Role;
-    let path = std::path::PathBuf::from(
-        std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built gain fixture"),
-    );
+    let path = std::path::PathBuf::from(std::env::var_os(key).expect("self-built fixture"));
     let session = &app.workspace.as_ref().unwrap().session;
     let generation = session.stamp().generation;
     let editor = &mut app.device_editor;
@@ -94,12 +101,13 @@ fn f2315_script_native_editor_waits_for_real_window_and_close() {
             return nota[op]({trackId,deviceIndex:slot});
         }});
     "#,
+        false,
     );
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     let open = json!({"op":"open_plugin_editor","slot":0});
     assert!(run(&mut app, &ctx, open.clone()).is_none());
     assert!(!app.device_editor.has_plugin_editor());
-    approve_fixture(&mut app, &ctx);
+    approve_fixture(&mut app, &ctx, "NDMS_TEST_VST3_EDITOR");
     grant(&mut app, "open_plugin_editor");
     grant(&mut app, "close_plugin_editor");
     submit(&mut app, &ctx, json!({"op":"open_plugin_editor","slot":1}));
@@ -142,8 +150,9 @@ fn f2315_script_saved_state_is_bound_to_one_approved_device_and_restores_with_un
             return nota.set_plugin_state({trackId,deviceIndex:slot,base64State});
         }});
     "#,
+        false,
     );
-    approve_fixture(&mut app, &ctx);
+    approve_fixture(&mut app, &ctx, "NDMS_TEST_VST3_EDITOR");
     let session = &mut app.workspace.as_mut().unwrap().session;
     let track = session.track_id(0).unwrap();
     let device = session
@@ -230,5 +239,66 @@ fn f2315_script_saved_state_is_bound_to_one_approved_device_and_restores_with_un
     assert_eq!(
         state(app.workspace.as_ref().unwrap().session.document()),
         second
+    );
+}
+
+#[test]
+#[ignore = "requires self-built instrument, scanner and script worker"]
+fn f2315_script_saved_state_uses_minus_one_for_the_selected_instrument() {
+    let (_root, ctx, mut app) = project(
+        br#"
+        tool({can:"change",run({base64State}) {
+            const trackId=nota.get_overview().tracks[0].id;
+            if (nota.get_plugin_state) {
+                const field=nota.describe("get_plugin_state").properties.deviceIndex;
+                if (field.minimum!==-1 || field.maximum!==-1) throw Error("not the selected instrument");
+                return nota.get_plugin_state({trackId,deviceIndex:-1});
+            }
+            return nota.set_plugin_state({trackId,deviceIndex:-1,base64State});
+        }});
+    "#, true,
+    );
+    approve_fixture(&mut app, &ctx, "NDMS_TEST_VST3_INSTRUMENT");
+    app.share_script_plugin_fixture(PluginPermissions {
+        saved_state: true,
+        ..Default::default()
+    });
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let device = session
+        .device_id(track, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    session
+        .set_plugin_state(session.stamp(), device, &0.25_f64.to_le_bytes())
+        .unwrap();
+    let original = session.document().manifest().clone();
+    app.device_editor
+        .select_palette_device(session.stamp(), track, device);
+    app.tick_mcp(&ctx);
+    grant(&mut app, "set_plugin_state");
+    assert!(run_intent(&mut app, &ctx, Intent::RunWithPluginState(device)).is_none());
+    let state = result(&app).clone();
+    assert_eq!(state, "AAAAAAAA0D8=");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .set_plugin_state(session.stamp(), device, &0.75_f64.to_le_bytes())
+        .unwrap();
+    app.tick_mcp(&ctx);
+    let id = run(&mut app, &ctx, json!({"base64State":state})).unwrap();
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(result(&app).is_null());
+    let session = &app.workspace.as_ref().unwrap().session;
+    let reference = session.document().manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ndms_session::read_hosted_plugin_state(session.document(), NOTE, reference)
+            .unwrap()
+            .as_bytes(),
+        &0.25_f64.to_le_bytes()
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"],
+        original["tracks"][0]["devices"]
     );
 }

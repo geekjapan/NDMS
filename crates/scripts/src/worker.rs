@@ -2327,6 +2327,9 @@ fn install_bridge<'js>(
     })?;
     let live_names: Vec<_> = live_reads.map(|(name, _)| *name).collect();
     let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
+    let selected_instrument = source_snapshot
+        .as_ref()
+        .is_some_and(|s| s.shares_instrument());
     let tool_state = state.clone();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if let Some(tool) = catalog.get(&name) {
@@ -2386,6 +2389,13 @@ fn install_bridge<'js>(
             script_definition(&catalog, &name)
         }
         .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "get_plugin_state" && selected_instrument {
+            tool["description"] = "Read the project-saved base64 state of the selected instrument shared for this local run.".into();
+            let index = &mut tool["inputSchema"]["properties"]["deviceIndex"];
+            index["minimum"] = (-1).into();
+            index["maximum"] = (-1).into();
+            index["description"] = "Use -1 for the shared instrument on this track.".into();
+        }
         if name == "create_midi_output_role" && !midi_output_edit {
             tool["description"] =
                 "Create an unbound project MIDI output role and return its id.".into();

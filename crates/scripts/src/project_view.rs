@@ -112,6 +112,8 @@ pub(crate) struct Track {
     pub(crate) can_audition_rhythm: bool,
     pub(crate) editable_instrument: bool,
     pub(crate) parameter_instrument: Option<Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hosted_instrument: Option<DeviceId>,
     pub(crate) groupable_instrument: bool,
     pub(crate) midi_effects: DeviceChain,
     pub(crate) audio_devices: DeviceChain,
@@ -229,6 +231,7 @@ impl Track {
                         })
             }),
             parameter_instrument: None,
+            hosted_instrument: None,
             groupable_instrument: instrument.is_some_and(|node| {
                 node.is_object() && ndms_session::rack_layout::can_group_instrument(node)
             }),
@@ -320,6 +323,9 @@ impl Track {
                     });
                 }
             }
+        }
+        if self.kind == "instrument" && !track["instrument"]["pluginId"].is_null() {
+            self.hosted_instrument = session.device_id(track_id, DeviceKind::Instrument, 0);
         }
         if self.kind == "instrument" && self.editable_instrument {
             let node = &track["instrument"];
