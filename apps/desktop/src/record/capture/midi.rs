@@ -768,6 +768,7 @@ impl Source {
         if let Some(pad) = self.gamepad_drained_to {
             reached = reached.min(pad.cast_signed());
         }
+        let gamepad = Some(&self.gamepad).filter(|gamepad| !gamepad.tracks.is_empty());
         let hardware = self.hardware.iter().map(|(_, routes)| routes);
         Ok(Some(routed::Window {
             generation,
@@ -775,7 +776,7 @@ impl Source {
             first: punch_in.unwrap_or(clock.frame).max(clock.frame),
             now: reached,
             end: capture.stop,
-            seeded: (hardware.chain(self.virtual_routes.values()))
+            seeded: (hardware.chain(self.virtual_routes.values()).chain(gamepad))
                 .all(|routes| routes.before.is_none()),
         }))
     }
