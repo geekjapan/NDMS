@@ -55,7 +55,14 @@ impl Desktop {
         let layer = action.index as usize;
         let bypassed = session.document().manifest()["tracks"][track]["devices"][target.slot]["bypassed"]
             == true;
-        if !self.playback.playing || bypassed {
+        // Strata keeps its own clock, so a connected graph runs the loop while the song is stopped.
+        let meters = (!bypassed)
+            .then(|| self.playback.device_meters(session))
+            .flatten();
+        if meters.is_none() && !bypassed && (self.playback.playing || self.playback.preparing) {
+            return Err("Waiting for audio.".into());
+        }
+        let Some(meters) = meters else {
             if self.strata_capture.is_some() || action.id < 5 {
                 return Err("Start playback with Strata enabled to use the loop transport.".into());
             }
@@ -82,12 +89,8 @@ impl Desktop {
                     edit: Box::new(edit),
                 })
             });
-        }
+        };
 
-        let meters = self
-            .playback
-            .device_meters(session)
-            .ok_or("Waiting for audio.")?;
         let observer = meters
             .effect(session, target.track, target.slot)
             .map(|(_, o)| o.clone())
@@ -157,9 +160,8 @@ impl Desktop {
         let Some(status) = status
             .filter(|s| !pending && !s.recording && !s.queued && s.take != capture.before.take)
         else {
-            // A take or a quantized command can outlast the transport's final callback.
-            if self.playback.playing && !pending && status.is_some_and(|s| s.recording || s.queued)
-            {
+            // A take ends on a Strata command, even after the transport stops.
+            if !pending && status.is_some_and(|s| s.recording || s.queued) {
                 capture.stalled_since = None;
             } else if capture
                 .stalled_since

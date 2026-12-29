@@ -341,6 +341,14 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Strata keeps its own clock, so a queued loop command still runs after play, seek or stop.
+    pub(crate) fn outlives_transport(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceAction(ndms_engine::BuiltinDeviceAction::Audio { kind: 15, .. })
+        )
+    }
+
     pub(crate) fn interrupts_midi_preview(self) -> bool {
         match self {
             Self::Playback(action) => !matches!(
@@ -727,16 +735,11 @@ impl SessionAudio {
     ) -> SessionOutcome {
         match request.command {
             Command::DeviceAction(action) => {
-                // A simultaneous transport stop wins over a queued Strata take.
-                let stopped_take = !playing
-                    && matches!(action,
-                        ndms_engine::BuiltinDeviceAction::Audio { kind: 15, action, .. } if action.id <= 1
-                    );
                 let allowed = self
                     .device_action
                     .compare_exchange(request.id.0, 0, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok();
-                if !allowed || stopped_take {
+                if !allowed {
                     SessionOutcome::Superseded
                 } else {
                     SessionOutcome::DeviceAction {

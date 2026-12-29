@@ -428,6 +428,15 @@ impl InstrumentRack {
         })
     }
 
+    /// Whether a chain insert keeps sounding after every voice has ended.
+    pub fn sounds_without_input(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.sounds_without_input())
+                || (branch.processes_inserts()
+                    && branch.effects.iter().any(AudioChild::sounds_without_input))
+        })
+    }
+
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
         if let Some(AudioChild::Effect(next)) = self
             .branches

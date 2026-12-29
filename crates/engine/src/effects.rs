@@ -86,6 +86,14 @@ impl Insert {
         }
     }
 
+    fn sounds_without_input(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.sounds_without_input(),
+            Self::Rack(rack) => rack.sounds_without_input(),
+            _ => false,
+        }
+    }
+
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
             Self::OnWorker { .. } => false,
@@ -133,7 +141,7 @@ impl Insert {
     fn reset(&mut self) {
         match self {
             Self::OnWorker { reset, .. } => *reset = true,
-            Self::Leaf(leaf) => leaf.reset(),
+            Self::Leaf(leaf) => leaf.reset_for_seek(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
             #[cfg(any(
@@ -874,6 +882,13 @@ impl Effects {
             .iter()
             .flatten()
             .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
+            || self
+                .tracks
+                .iter()
+                .chain([&self.master])
+                .flatten()
+                .flatten()
+                .any(Insert::sounds_without_input)
     }
 
     pub(crate) fn continue_strata(&mut self, previous: &mut Self, id: EffectId) {
@@ -1063,20 +1078,6 @@ impl Effects {
         }
     }
 
-    pub(crate) fn finish_captures(&mut self) {
-        for insert in self
-            .tracks
-            .iter_mut()
-            .flatten()
-            .chain(&mut self.master)
-            .flatten()
-        {
-            if let Insert::Leaf(effect) = insert {
-                effect.finish_capture();
-            }
-        }
-    }
-
     pub(crate) fn reset(&mut self) {
         for tail in self.tails.iter_mut().flatten() {
             if !matches!(tail, Tail::Untracked) {
@@ -1187,7 +1188,7 @@ impl Effects {
         };
         let tail = &mut self.tails[tail_index][slot];
         if !matches!(tail, Tail::Untracked) && (preview || !matches!(tail, Tail::Fed)) {
-            if frames.iter().any(|frame| *frame != [0.0; 2]) {
+            if effect.sounds_without_input() || frames.iter().any(|frame| *frame != [0.0; 2]) {
                 *tail = Tail::Fed;
             } else if preview {
                 let remaining = match *tail {

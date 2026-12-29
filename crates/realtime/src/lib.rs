@@ -2714,7 +2714,8 @@ impl AudioEndpoint {
             };
             let outcome = if active != intent.stamp || !intent.renders(request.stamp) {
                 SessionOutcome::Stale
-            } else if request.seek_version != intent.seek_version
+            } else if (request.seek_version != intent.seek_version
+                && !request.command.outlives_transport())
                 || self.session.superseded(request)
             {
                 SessionOutcome::Superseded

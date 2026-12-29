@@ -212,6 +212,23 @@ impl AudioRack {
         })
     }
 
+    fn any_effect_heard_in_silence(&self, test: fn(&Effect) -> bool) -> bool {
+        let selector = if self.selector_follow {
+            0.0
+        } else {
+            self.selector
+        };
+        self.chains.iter().any(|chain| {
+            chain.active
+                && (self.mode != Mode::Select
+                    || (chain.zone[0]..=chain.zone[1]).contains(&selector))
+                && chain
+                    .devices
+                    .iter()
+                    .any(|child| matches!(child, AudioChild::Effect(effect) if test(effect)))
+        })
+    }
+
     pub fn readback(&self) -> Option<&RackReadback> {
         self.readback.as_ref()
     }
@@ -623,6 +640,10 @@ impl AudioChild {
         matches!(self, Self::Effect(effect) if effect.needs_stopped_idle_render())
     }
 
+    pub(crate) fn sounds_without_input(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.sounds_without_input())
+    }
+
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
@@ -747,7 +768,7 @@ impl AudioChild {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
             Self::Custom(effect) => effect.reset(),
-            Self::Effect(effect) => effect.reset(),
+            Self::Effect(effect) => effect.reset_for_seek(),
             Self::Hosted(host) => host.reset(),
         }
     }
@@ -820,18 +841,11 @@ fn level_selector(input: &[Frame]) -> f32 {
 
 impl Processor for AudioRack {
     fn has_pending_update(&self) -> bool {
-        let selector = if self.selector_follow {
-            0.0
-        } else {
-            self.selector
-        };
-        self.chains.iter().any(|chain| {
-            chain.active
-                && (self.mode != Mode::Select || (chain.zone[0]..=chain.zone[1]).contains(&selector))
-                && chain.devices.iter().any(|child| {
-                    matches!(child, AudioChild::Effect(effect) if effect.has_pending_update())
-                })
-        })
+        self.any_effect_heard_in_silence(Effect::has_pending_update)
+    }
+
+    fn sounds_without_input(&self) -> bool {
+        self.any_effect_heard_in_silence(Effect::sounds_without_input)
     }
 
     fn prepare_offline_span(&mut self, span: &mut usize) {

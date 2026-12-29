@@ -450,8 +450,16 @@ impl Processor for Strata {
         }
     }
 
-    fn capture_active(&self) -> bool {
-        self.recording() || matches!(self.command, Some(Command::Record | Command::Overdub))
+    fn free_running(&self) -> bool {
+        true
+    }
+
+    fn has_pending_update(&self) -> bool {
+        self.command.is_some() || self.recording()
+    }
+
+    fn sounds_without_input(&self) -> bool {
+        self.length > 0 && matches!(self.mode, Mode::Playing | Mode::Overdub)
     }
 
     fn reset(&mut self) {
