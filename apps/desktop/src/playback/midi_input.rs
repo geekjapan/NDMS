@@ -408,6 +408,12 @@ impl Desktop {
         self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
+    /// Read the selected ports without looking for real devices.
+    #[cfg(test)]
+    pub(crate) fn play_selected_ports(&mut self, ctx: &Context) {
+        self.poll_performance_midi(ctx, Subscription::open_musical);
+    }
+
     fn poll_performance_midi(
         &mut self,
         ctx: &Context,
@@ -422,7 +428,6 @@ impl Desktop {
                 settings.approved_midi_ports().next().is_some()
                     && !self.exit_approved
                     && !self.show_welcome
-                    && !self.recording.capturing()
                     && self.playback.studio_ready(session)
                     && self
                         .playback

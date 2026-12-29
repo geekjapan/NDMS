@@ -360,7 +360,8 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let document = Self::live_recording_document(session).unwrap();
+        let renderer = ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);

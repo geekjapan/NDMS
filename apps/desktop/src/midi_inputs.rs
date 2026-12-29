@@ -55,11 +55,16 @@ impl Source {
         event
     }
 
-    fn drain_before_claim_change(&mut self) {
-        let connected = self.native.is_some();
+    fn connected(&self) -> bool {
         #[cfg(test)]
-        let connected = connected || self.synthetic.is_some();
-        if !connected {
+        if self.synthetic.is_some() {
+            return true;
+        }
+        self.native.is_some()
+    }
+
+    fn drain_before_claim_change(&mut self) {
+        if !self.connected() {
             return;
         }
         // The backend reports queue loss without a timestamp, so resolve pending input
@@ -179,7 +184,7 @@ impl Subscription {
             let source = sources
                 .get(&id)
                 .and_then(Weak::upgrade)
-                .filter(|source| source.borrow().native.is_some());
+                .filter(|source| source.borrow().connected());
             let source = match source {
                 Some(source) => source,
                 None => {
@@ -252,6 +257,14 @@ impl Subscription {
             0,
             false,
         )
+    }
+
+    /// While the returned port lives, everything that opens `id` reads from it.
+    #[cfg(test)]
+    pub(crate) fn port_for_test(id: i32) -> Self {
+        let port = Self::synthetic_for_test();
+        SOURCES.with_borrow_mut(|sources| sources.insert(id, Rc::downgrade(&port.source)));
+        port
     }
 
     #[cfg(test)]
