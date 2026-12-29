@@ -4,7 +4,7 @@ use super::*;
 use crate::{Desktop, Workspace};
 use ndms_realtime::Snapshot;
 
-fn setup(source: &[u8], volume: f64) -> (tempfile::TempDir, Desktop, Context) {
+pub(super) fn setup(source: &[u8], volume: f64) -> (tempfile::TempDir, Desktop, Context) {
     setup_with(source, volume, |_| {})
 }
 
@@ -63,7 +63,7 @@ fn wait_for(
             .apply_mix_previews(session, app.scripts.mix_previews(session), None);
         let clock = app.playback.slot_start_clock(session);
         if !app.playback.preparing
-            && app.scripts.pending.is_none()
+            && !app.scripts.handlers_busy()
             && let Some(snapshot) = clock.filter(|s| ready(*s))
         {
             eprintln!(
@@ -263,7 +263,7 @@ fn f2337_starting_a_take_restores_the_saved_clock_before_capture() {
     });
     app.scripts.midi_event(&ctx, None, false, 0, 1, 2);
     app.poll_panels(&ctx);
-    assert!(app.scripts.pending.is_some());
+    assert!(app.scripts.handlers_busy());
     app.recording_action(RecordingAction::Start, &ctx);
     let deadline = Instant::now() + Duration::from_secs(4);
     while app.recording.gamepad_take().is_none() {
@@ -288,7 +288,8 @@ fn f2337_starting_a_take_restores_the_saved_clock_before_capture() {
     let session = &app.workspace.as_ref().unwrap().session;
     let start = app.playback.slot_recording_clock(session).unwrap();
     assert_eq!(start.session_bpm, 120.);
-    assert!(app.scripts.watch.is_none());
+    // Nota.App/MainWindow.Scripts.cs 245-247 leaves the listeners on while it records.
+    assert!(app.scripts.listens());
     assert_eq!(session.document().manifest()["transport"]["bpm"], 120);
     assert!(!session.can_undo());
     app.recording_action(RecordingAction::Stop, &ctx);
@@ -542,7 +543,8 @@ fn f2337_failed_restoration_does_not_arm_or_leave_recording_waiting() {
     app.recording_tick(&ctx);
     assert!(app.recording.gamepad_take().is_none());
     assert!(!app.recording.capturing());
-    assert!(app.scripts.watch.is_none());
+    // Nota.App/MainWindow.Scripts.cs 245-247 leaves the listeners on while it records.
+    assert!(app.scripts.listens());
 }
 
 #[test]

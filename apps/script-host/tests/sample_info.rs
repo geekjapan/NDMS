@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, io::Write, path::Path};
 
 use ndms_project::{PreparedAudio, ProjectDocument, StreamedAudio};
@@ -757,8 +760,9 @@ fn nested_sample_assignment_rejects_unapproved_references_and_stale_targets_atom
             try {{ {invalid} }} catch {{}}
         }}}});"#
         );
-        let run = approved_import(&host, &session, &source, || true);
-        assert!(host.execute(run, &cancel).is_err(), "{invalid}");
+        let stage =
+            |source: &str| host.execute(approved_import(&host, &session, source, || true), &cancel);
+        refused(&source, stage);
         assert!(!session.can_undo());
     }
 }
@@ -817,8 +821,9 @@ fn script_sample_loading_requires_current_per_run_audio_approval_and_valid_desti
         let body = format!(
             "tool({{can:'change',run(){{const path='ndms-sample:a1'; const id=nota.add_sampler_track({{path}});try{{{extra}}}catch{{}}}}}});"
         );
-        let run = approved_import(&host, &session, &body, || true);
-        assert!(host.execute(run, &cancel).is_err(), "{extra}");
+        let stage =
+            |source: &str| host.execute(approved_import(&host, &session, source, || true), &cancel);
+        refused(&body, stage);
     }
     let current = Arc::new(AtomicBool::new(true));
     let lease = current.clone();
@@ -1324,8 +1329,9 @@ fn chamber_impulse_response_rejects_invalid_or_unapproved_calls_atomically() {
                 const path='ndms-sample:a1'; nota.add_device({{trackId,kind:20}});\
                 try{{nota.load_device_file({args})}}catch{{}}}}}});"
         );
-        let run = chamber_import(&host, &session, &source, || true);
-        assert!(host.execute(run, &cancel).is_err(), "{args}");
+        let stage =
+            |source: &str| host.execute(chamber_import(&host, &session, source, || true), &cancel);
+        refused(&source, stage);
         assert_eq!(session.stamp(), stamp);
     }
     assert!(!session.can_undo());

@@ -37,7 +37,7 @@ struct ControllerLane {
     curves: Vec<f64>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
@@ -56,7 +56,7 @@ pub(crate) struct Arrangement {
     slots_need_refresh: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct ClipTrack {
     order: usize,
     slots: Option<BTreeMap<usize, Clip>>,
@@ -864,7 +864,7 @@ impl Arrangement {
         start: f64,
         end: f64,
     ) -> Result<EditResult, &'static str> {
-        if track_ids.len() > crate::wire::MAX_EDITS {
+        if track_ids.len() > crate::wire::MAX_BATCH_ITEMS {
             return Err("too many tracks to consolidate");
         }
         if end <= start + 1e-9 || track_ids.is_empty() {

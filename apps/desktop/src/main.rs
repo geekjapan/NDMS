@@ -371,6 +371,27 @@ enum Modal {
     Versions(Box<workspace_ui::history::HistoryBrowser>),
 }
 
+impl Modal {
+    /// Whether the dialog acts on the revision that was current when it opened.
+    fn holds_revision(&self) -> bool {
+        match self {
+            Self::BrowserDeviceDrop { .. }
+            | Self::FlattenTrack(..)
+            | Self::LegacyFreeze(_)
+            | Self::Changes(_)
+            | Self::ExportBeforeTransition(_)
+            | Self::VersionNote { .. }
+            | Self::Versions(_) => true,
+            Self::TrashBrowserProject(_)
+            | Self::Help(_)
+            | Self::Export(_)
+            | Self::ExportFailed { .. }
+            | Self::Recovery
+            | Self::Rename { .. } => false,
+        }
+    }
+}
+
 enum Action {
     BrowserDeviceDrop(browser::device_drop::Request, bool),
     Transition(Transition),
@@ -4843,7 +4864,14 @@ impl Desktop {
             self.browser.stop_audition();
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if !self.controller_launch_available() || self.recording.busy() {
+        // Settings and dialogs leave mapped tools alone. A take keeps its revision.
+        if self.workspace.is_none()
+            || self.show_welcome
+            || self.exit_approved
+            || self.strata_busy()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
             self.scripts.cancel_midi_tools();
         }
         // A collapsed Assistant skips its egui body when recording starts.
@@ -4931,7 +4959,17 @@ impl Desktop {
         if self.recording.capturing() {
             return;
         }
-        let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
+        // Dialogs leave the listeners alone, as in Nota. Saving and closing wait for the project.
+        if browser.is_none()
+            && (self.pending_project_save.is_some() || self.exit_approved || self.strata_busy())
+        {
+            return;
+        }
+        // An open dialog and a finished take act on the revision they started from.
+        self.scripts.hold_listener_edits(
+            self.recording.busy() || self.modal.as_ref().is_some_and(Modal::holds_revision),
+        );
+        let Some(workspace) = &mut self.workspace else {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
@@ -4941,16 +4979,26 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
+        let transport = ScriptTransport {
+            playing: self.playback.playing,
+            position_beats: self.playback.beat,
+            loop_record_replace: self.recording.loop_record_replace(),
+            session_selection: None,
+        };
         let before_script = workspace.session.stamp();
+        let Some((previous, import)) = browser else {
+            let change =
+                self.scripts
+                    .poll_listeners(&mut workspace.session, ctx, transport, Some(playback));
+            if workspace.session.stamp() != before_script {
+                self.revision_changed_for_graph(ctx, change);
+            }
+            return;
+        };
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
-            ScriptTransport {
-                playing: self.playback.playing,
-                position_beats: self.playback.beat,
-                loop_record_replace: self.recording.loop_record_replace(),
-                session_selection: None,
-            },
+            transport,
             Some(playback),
             self.mcp.server.as_ref(),
             &mut self.device_editor,

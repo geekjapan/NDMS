@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -326,10 +329,10 @@ fn mixer_edits_obey_read_capability_cancellation_and_routing_validation() {
     "#;
     host.approve(Fingerprint::of(edit).unwrap());
     let run = host.prepare(&session, edit, json!({})).unwrap();
-    let staged = host.execute(run, &cancel).unwrap();
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.stamp(), stamp);
     assert!(!session.is_dirty());
@@ -366,7 +369,7 @@ fn rejected_runs_and_stale_results_leave_history_intact() {
     let cancel = Cancellation::default();
     for script in [
         "nota.set_tempo({bpm: 140}); throw new Error('synthetic error');",
-        "nota.set_tempo({bpm: 140}); try { nota.set_tempo({bpm: null}); } catch (_) {}",
+        "nota.set_tempo({bpm: 140}); nota.set_tempo({bpm: null});",
         "on('not-a-nota-event', () => {}); nota.set_tempo({bpm: 140});",
         "tool({can: 'read', run() {try {nota.set_tempo({bpm: 140})} catch (_) {}}});",
         "nota.set_tempo({bpm: 140}); tool({can: 'read', run() {}});",
@@ -388,14 +391,12 @@ fn rejected_runs_and_stale_results_leave_history_intact() {
         assert_eq!(session.stamp(), before);
         assert!(!session.is_dirty());
     }
+    // The script can handle this error (CatalogBridge.cs 176-186).
     let script = "nota.set_tempo({bpm: 999});";
     host.approve(Fingerprint::of(script).unwrap());
-    let staged = host
-        .execute(host.prepare(&session, script, json!({})).unwrap(), &cancel)
-        .unwrap();
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        host.execute(host.prepare(&session, script, json!({})).unwrap(), &cancel),
+        Err(ScriptError::Rejected(_))
     ));
     assert_eq!(session.stamp(), before);
 
@@ -844,7 +845,6 @@ fn script_controller_validation_rolls_back_the_whole_batch() {
         "{ctl:'sustain',points:[{beat:NaN,value:1}]}",
         "{ctl:'sustain',points:(()=>{ const p=[]; p.push(p); return p; })()}",
         "{ctl:'sustain',points:[{beat:0,value:1,curve:0.5}]}",
-        "{ctl:'sustain',points:Array.from({length:4097},(_,beat)=>({beat,value:1}))}",
         "{ctl:'sustain',points:[],clipIndex:9}",
         "{ctl:'sustain',points:[],trackId:tracks[1].id}",
     ] {
@@ -859,13 +859,10 @@ fn script_controller_validation_rolls_back_the_whole_batch() {
         "#
         );
         host.approve(Fingerprint::of(&source).unwrap());
-        assert!(
-            matches!(
-                host.execute(host.prepare(&session, &source, json!({})).unwrap(), &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{args}"
-        );
+        refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            host.execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        });
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
@@ -1051,13 +1048,13 @@ fn failed_or_cancelled_track_creation_preserves_project_and_redo() {
         assert!(session.can_redo());
     }
 
+    // The script can handle this error (CatalogBridge.cs 176-186).
     let source = "nota.add_audio_track(); nota.set_loop({enabled:true,startBeat:5,endBeat:4});";
     host.approve(Fingerprint::of(source).unwrap());
     let run = host.prepare(&session, source, json!({})).unwrap();
-    let staged = host.execute(run, &cancel).unwrap();
     assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(_))
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
     ));
 
     let source = "nota.add_audio_track();";

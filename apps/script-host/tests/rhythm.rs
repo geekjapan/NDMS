@@ -9,6 +9,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -214,13 +217,7 @@ fn invalid_or_unauthorized_edits_poison_the_batch_even_when_caught() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                execute(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| execute(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), start);
         assert!(!session.can_undo());
     }

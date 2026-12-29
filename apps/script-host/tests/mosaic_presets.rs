@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -190,6 +193,10 @@ fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
             for (let i = 0; i < 3; i++) nota.load_mosaic_preset({name:'Warm Pad'});
         }});"#,
     ] {
+        if source.contains("try") {
+            refused(source, |source| stage(&host, &session, source, &cancel));
+            continue;
+        }
         assert!(matches!(
             stage(&host, &session, source, &cancel),
             Err(ScriptError::Rejected(_))
@@ -199,9 +206,10 @@ fn mosaic_factory_errors_cancellation_and_stale_runs_leave_no_partial_edit() {
         nota.load_mosaic_preset({name:'Warm Pad'});
         nota.set_loop({enabled:true,startBeat:5,endBeat:4});
     }});"#;
+    // The script can handle this error (CatalogBridge.cs 176-186).
     assert!(matches!(
         stage(&host, &session, mixed, &cancel),
-        Err(ScriptError::Session(_))
+        Err(ScriptError::Rejected(_))
     ));
 
     const LOAD: &str =

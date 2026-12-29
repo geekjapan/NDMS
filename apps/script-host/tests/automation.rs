@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -177,13 +180,7 @@ fn reject_display_parameters_before_a_script_observes_a_new_lane() {
             }}
         }}}})"#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
     }
 }
@@ -244,13 +241,7 @@ fn unsupported_lanes_keep_their_slots_and_caught_edit_errors_reject_the_batch() 
             }}}})
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{bad}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
     }

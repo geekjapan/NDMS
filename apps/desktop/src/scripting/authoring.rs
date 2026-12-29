@@ -1787,7 +1787,7 @@ mod tests {
         );
         approve_and_inspect(&mut panel, &mut session, 1);
         dispatch(&mut panel, &mut session, Intent::StartWatch);
-        assert!(panel.watch.is_some());
+        assert!(panel.listens());
         let ctx = Context::default();
         let frame = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
             panel.poll_with_transport(
@@ -1805,14 +1805,14 @@ mod tests {
         };
         let drain = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
             let limit = Instant::now() + Duration::from_secs(5);
-            while panel.pending.is_some() {
+            while panel.handlers_busy() {
                 assert!(Instant::now() < limit);
                 frame(panel, session, beat);
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
         frame(&mut panel, &mut session, 0.);
-        assert!(panel.pending.is_some());
+        assert!(panel.handlers_busy());
         drain(&mut panel, &mut session, 0.);
         assert_eq!(session.document().manifest()["transport"]["bpm"], 144.);
         let stamp = session
@@ -1822,16 +1822,16 @@ mod tests {
             )
             .unwrap();
         frame(&mut panel, &mut session, 1.);
-        assert!(panel.pending.is_some());
+        assert!(panel.handlers_busy());
         let other_run = panel.script_calls[0].clone();
         dispatch(&mut panel, &mut session, Intent::SetCallable(tool, false));
         assert!(panel.script_calls.is_empty());
-        assert!(panel.watch.is_none());
+        assert!(!panel.listens());
         drain(&mut panel, &mut session, 1.);
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest()["transport"]["bpm"], 130.);
         dispatch(&mut panel, &mut session, Intent::StartWatch);
-        assert!(panel.watch.is_none());
+        assert!(!panel.listens());
         drop(other_run);
     }
 

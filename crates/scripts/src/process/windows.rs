@@ -49,7 +49,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{ScriptError, wire::MAX_RESPONSE};
+use crate::{ScriptError, wire::MAX_OUTPUT};
 
 const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const POLL_MS: u32 = 5;
@@ -75,7 +75,7 @@ pub(super) fn run_worker(
     // Leave the pipe open until the response. Closing the server can discard unread bytes.
     input.write_all(&(request.len() as u32).to_le_bytes(), &check, &terminate)?;
     input.write_all(request, &check, &terminate)?;
-    let response = output.read_bounded(MAX_RESPONSE, &check, &terminate)?;
+    let response = output.read_bounded(MAX_OUTPUT, &check, &terminate)?;
 
     let process = worker.process.as_raw_handle();
     loop {
@@ -145,7 +145,7 @@ impl Listening {
         let terminate = || worker.terminate();
         input.write_all(&(request.len() as u32).to_le_bytes(), &check, &terminate)?;
         input.write_all(request, &check, &terminate)?;
-        output.read_frame(MAX_RESPONSE, &check, &terminate)
+        output.read_frame(MAX_OUTPUT, &check, &terminate)
     }
 }
 
@@ -505,7 +505,7 @@ mod tests {
         let polling = Cell::new(false);
         let cancelled_at = Cell::new(None);
         let result = output.read_bounded(
-            MAX_RESPONSE,
+            MAX_OUTPUT,
             &|| {
                 if polling.replace(true) {
                     cancelled_at.set(Some(Instant::now()));

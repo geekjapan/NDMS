@@ -97,7 +97,7 @@ impl ScriptRun {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Descriptor {
     reference: String,
     name: String,
@@ -169,7 +169,7 @@ impl Grant {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Args {
     path: String,

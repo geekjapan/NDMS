@@ -22,8 +22,8 @@ use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
     DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, GrantedEdit, MAX_ARGUMENTS,
-    MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request,
-    RunMode, UserTool,
+    MAX_BATCH_ITEMS, MAX_EDIT_BYTES, MAX_EDITS, MAX_OUTPUT, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS,
+    Outcome, Output, READ_OPERATIONS, Request, RunMode, UserTool,
 };
 use crate::{Fingerprint, ListenerSpec, PlaybackAction, StopMode, ToolAccess, ToolDeclaration};
 
@@ -34,12 +34,13 @@ mod user_tools;
 
 const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
-const MAX_LOG_BYTES: usize = 16 * 1024;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_LOG_LINES: usize = 4096;
+const LOG_FULL: &str = "The log is full. Later lines are not shown.";
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
-const MAX_RHYTHM_OPERATION_BYTES: usize = 4 * 1024;
-const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
+const MAX_EDIT_OPERATION_BYTES: usize = 64 * 1024;
 
 // Array edits share the run's reply budget. Leave room for JSON field names,
 // decimal values and (for sections) escaped UTF-8 names.
@@ -59,13 +60,14 @@ fn batch_limit(operation: &str) -> Option<BatchLimit> {
         "set_clip_controller" => ("points", MAX_CONTROLLER_POINTS_PER_CLIP, MAX_RESPONSE),
         "set_automation_points" => (
             "points",
-            ndms_session::MAX_BUILTIN_AUTOMATION_POINTS,
-            32 * 1024,
+            ndms_session::MAX_AUTOMATION_EDIT_POINTS,
+            MAX_RESPONSE,
         ),
-        "set_sections" => ("sections", MAX_EDITS, 256 * 1024),
-        "set_device_params" => ("raw", MAX_EDITS, 64 * 1024),
-        "group_tracks" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 16),
-        "consolidate_clips" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 128),
+        "set_sections" => ("sections", MAX_BATCH_ITEMS, MAX_RESPONSE),
+        "set_device_params" => ("raw", MAX_BATCH_ITEMS, MAX_EDIT_OPERATION_BYTES),
+        "group_tracks" | "consolidate_clips" => {
+            ("trackIds", MAX_BATCH_ITEMS, MAX_EDIT_OPERATION_BYTES)
+        }
         _ => return None,
     };
     Some(BatchLimit {
@@ -119,7 +121,7 @@ pub fn serve_listener(
 
 fn reply(outcome: Outcome<Failure>) -> io::Result<Vec<u8>> {
     let response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
-    if response.len() > MAX_RESPONSE {
+    if response.len() > MAX_OUTPUT {
         return Ok(serde_json::to_vec(&Outcome::<Failure>::Err(
             "response size limit reached".into(),
         ))?);
@@ -334,6 +336,20 @@ fn collect(
         }
         return Err(reason.into());
     }
+    if let Some((message, reason)) = &state.refusal
+        && let Err(failure) = &result
+        && failure.message() == message
+    {
+        // The script did not catch it.
+        if state.local_run
+            && state.project.patch_diagnostics
+            && let Err(Failure::Source(mut diagnostic)) = result
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+            return Err(Failure::Source(diagnostic));
+        }
+        return Err((*reason).into());
+    }
     if (state.history.is_some() || state.transport_action.is_some())
         && (!state.edits.is_empty()
             || state.version_request.is_some()
@@ -495,6 +511,13 @@ struct Staging {
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
     log_bytes: usize,
+    log_full: bool,
+    base: Option<Box<Checkpoint>>,
+    calls: Vec<StagedCall>,
+    /// The caller of an accepted edit while it is staged again.
+    replayed: Option<Caller>,
+    /// The last refusal a script could catch, with the reason to report if it did not.
+    refusal: Option<(String, &'static str)>,
     rejected: Option<&'static str>,
     allow_edits: bool,
     staged_kit_pads: usize,
@@ -512,10 +535,201 @@ struct Staging {
 }
 
 impl Staging {
-    fn reject<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
+    /// A limit or a missing permission. It ends the run even if the script catches the error.
+    fn deny<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
         self.rejected = Some(reason);
         Exception::throw_type(ctx, reason)
     }
+
+    /// An operation that cannot work. The script may catch this error and go on, as with the
+    /// NotaError of Nota's CatalogBridge.cs 176-186.
+    fn reject<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
+        if OWNER_DECISIONS.contains(&reason) {
+            return self.deny(ctx, reason);
+        }
+        self.refuse(ctx, reason, reason)
+    }
+
+    fn access(&self) -> Option<ToolAccess> {
+        match self.replayed {
+            Some(caller) => caller.access,
+            None => self.declaration.as_ref().map(|tool| tool.can),
+        }
+    }
+
+    fn caller(&self, tool: Option<[u8; 16]>) -> Caller {
+        Caller {
+            tool,
+            access: self.access(),
+            allow_edits: self.allow_edits,
+            local_run: self.local_run,
+            accepting_declarations: self.accepting_declarations,
+        }
+    }
+
+    /// Act for another caller, or for the current one again.
+    fn act_as(&mut self, caller: Caller, replayed: bool) {
+        self.allow_edits = caller.allow_edits;
+        self.local_run = caller.local_run;
+        self.accepting_declarations = caller.accepting_declarations;
+        self.replayed = replayed.then_some(caller);
+    }
+
+    fn refuse<'js>(&mut self, ctx: &Ctx<'js>, message: &str, reason: &'static str) -> Error {
+        self.refusal = Some((message.into(), reason));
+        Exception::throw_type(ctx, message)
+    }
+}
+
+/// Refusals that come from what the owner allowed for this run, and not from the project.
+const OWNER_DECISIONS: &[&str] = &[
+    "MIDI output role assignment requires a stopped local tool run",
+    "sample is not approved for this local run",
+    "sampleFile is unavailable in scripts",
+    "track input edits require a local change tool run",
+    "unknown or unapproved MIDI output for stopped local tool",
+    "unknown shared instrument plug-in index",
+];
+
+/// What the script or user tool that stages an edit may do.
+#[derive(Clone, Copy)]
+struct Caller {
+    tool: Option<[u8; 16]>,
+    access: Option<ToolAccess>,
+    allow_edits: bool,
+    local_run: bool,
+    accepting_declarations: bool,
+}
+
+/// An accepted edit, kept to build the staged project again without a refused one.
+struct StagedCall {
+    caller: Caller,
+    operation: String,
+    arguments: String,
+}
+
+/// The staged project before the calls that may have to be undone.
+#[derive(Clone)]
+struct Checkpoint {
+    edits: Vec<Edit>,
+    edit_argument_bytes: usize,
+    granted_edits: Vec<GrantedEdit>,
+    arrangement: Arrangement,
+    project: ProjectView,
+    plugin_catalog: crate::plugin_edits::Catalog,
+    new_track_ids: Option<std::vec::IntoIter<u32>>,
+    staged_kit_pads: usize,
+    sample_frames: usize,
+    staged_mosaic_programs: usize,
+}
+
+impl Checkpoint {
+    fn take(state: &Staging) -> Self {
+        Self {
+            edits: state.edits.clone(),
+            edit_argument_bytes: state.edit_argument_bytes,
+            granted_edits: state.granted_edits.clone(),
+            arrangement: state.arrangement.clone(),
+            project: state.project.clone(),
+            plugin_catalog: state.plugin_catalog.clone(),
+            new_track_ids: state.new_track_ids.clone(),
+            staged_kit_pads: state.staged_kit_pads,
+            sample_frames: state.sample_frames,
+            staged_mosaic_programs: state.staged_mosaic_programs,
+        }
+    }
+
+    fn restore(self, state: &mut Staging) {
+        state.edits = self.edits;
+        state.edit_argument_bytes = self.edit_argument_bytes;
+        state.granted_edits = self.granted_edits;
+        state.arrangement = self.arrangement;
+        state.project = self.project;
+        state.plugin_catalog = self.plugin_catalog;
+        state.new_track_ids = self.new_track_ids;
+        state.staged_kit_pads = self.staged_kit_pads;
+        state.sample_frames = self.sample_frames;
+        state.staged_mosaic_programs = self.staged_mosaic_programs;
+    }
+}
+
+/// Stage one edit. A refused edit leaves nothing behind.
+#[inline(never)]
+fn stage_call<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    call: StagedCall,
+) -> rquickjs::Result<Value<'js>> {
+    if state.base.is_none() {
+        state.base = Some(Box::new(Checkpoint::take(state)));
+    }
+    let result = apply_call(ctx.clone(), state, &call);
+    if result.is_ok() {
+        state.calls.push(call);
+    } else {
+        undo_calls(&ctx, state, state.calls.len())?;
+    }
+    result
+}
+
+/// Keep the first `kept` accepted edits of this run and drop whatever came after them.
+#[inline(never)]
+fn undo_calls(ctx: &Ctx<'_>, state: &mut Staging, kept: usize) -> rquickjs::Result<()> {
+    if state.rejected.is_some() {
+        return Ok(());
+    }
+    let Some(base) = state.base.take() else {
+        return Ok(());
+    };
+    // The refusal waits in the interpreter while the kept edits produce their replies again.
+    let refusal = ctx.catch();
+    let mut calls = std::mem::take(&mut state.calls);
+    calls.truncate(kept);
+    let nested = state.user_tools.is_running();
+    let again = nested.then(|| base.clone());
+    base.restore(state);
+    let current = state.caller(None);
+    for call in &calls {
+        state.act_as(call.caller, true);
+        let staged = apply_call(ctx.clone(), state, call);
+        state.act_as(current, false);
+        if staged.is_err() {
+            let _ = ctx.catch();
+            return Err(state.deny(ctx, "accepted edits could not be staged again"));
+        }
+    }
+    if let Some(base) = again {
+        // An outer tool may still fail and take these edits back too.
+        state.base = Some(base);
+        state.calls = calls;
+    }
+    ctx.throw(refusal);
+    Ok(())
+}
+
+fn apply_call<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    call: &StagedCall,
+) -> rquickjs::Result<Value<'js>> {
+    let start = state.edits.len();
+    let value = stage_operation(ctx, state, call.operation.clone(), &call.arguments)?;
+    if let Some(tool_id) = call.caller.tool {
+        let Staging {
+            edits,
+            granted_edits,
+            ..
+        } = state;
+        granted_edits.extend(
+            edits
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter(|(_, edit)| edit.requires_change_tool())
+                .map(|(index, _)| GrantedEdit { index, tool_id }),
+        );
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -607,24 +821,24 @@ fn stage_edit<'js>(
     if edit.destructive_operation().is_some()
         && (state.listener
             || state.accepting_declarations
-            || state.declaration.as_ref().map(|tool| tool.can) != Some(ToolAccess::Destroy))
+            || state.access() != Some(ToolAccess::Destroy))
     {
-        return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+        return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
     }
     if edit.requires_change_tool()
         && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
     {
-        return Err(state.reject(&ctx, "this edit requires a change tool run"));
+        return Err(state.deny(&ctx, "this edit requires a change tool run"));
     }
     if state.listener && !edit.listener_edit() {
-        return Err(state.reject(&ctx, "listeners can only change restorable values"));
+        return Err(state.deny(&ctx, "listeners can only change restorable values"));
     }
     if let Some(output) = output {
         let serde_json::Value::String(output_uid) = output else {
-            return Err(state.reject(&ctx, "expected an approved MIDI output handle"));
+            return Err(state.deny(&ctx, "expected an approved MIDI output handle"));
         };
         if state.edits.len() + 2 > MAX_EDITS {
-            return Err(state.reject(&ctx, "edit size or count limit reached"));
+            return Err(state.deny(&ctx, "edit size or count limit reached"));
         }
         let Some(serde_json::Value::String(role)) =
             stage_project_edit(state, edit).map_err(|reason| state.reject(&ctx, reason))?
@@ -647,8 +861,7 @@ fn stage_edit<'js>(
             .project
             .stage_device_parameters(*device, &values, raw)
             .map_err(|reason| {
-                state.rejected = Some("invalid built-in device parameter edit");
-                Exception::throw_type(&ctx, &reason)
+                state.refuse(&ctx, &reason, "invalid built-in device parameter edit")
             })?;
         state
             .project
@@ -691,11 +904,11 @@ fn stage_other_edit<'js>(
     if (assignment.is_some() || destination.is_some())
         && (!state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             ))
     {
-        return Err(state.reject(&ctx, "sample import requires a local change tool"));
+        return Err(state.deny(&ctx, "sample import requires a local change tool"));
     }
     if destination.is_some() {
         state.edits.push(edit);
@@ -707,7 +920,7 @@ fn stage_other_edit<'js>(
             .track
             .or_else(|| state.new_track_ids.as_mut().and_then(Iterator::next))
         else {
-            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+            return Err(state.deny(&ctx, "track creation exceeds its limit"));
         };
         assignment
             .stage(
@@ -727,11 +940,11 @@ fn stage_other_edit<'js>(
     if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "factory kits require a local change tool run"));
+            return Err(state.deny(&ctx, "factory kits require a local change tool run"));
         }
         use crate::factory_kits::Destination;
         let kit = match kit {
@@ -750,7 +963,7 @@ fn stage_other_edit<'js>(
                 .new_track_ids
                 .as_mut()
                 .and_then(Iterator::next)
-                .ok_or_else(|| state.reject(&ctx, "track creation exceeds its limit"))?,
+                .ok_or_else(|| state.deny(&ctx, "track creation exceeds its limit"))?,
             Destination::Existing(track) => track,
         };
         let pads = kit
@@ -769,11 +982,11 @@ fn stage_other_edit<'js>(
     if matches!(edit, Edit::AddPluginParamAutomation { .. }) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+            return Err(state.deny(&ctx, "plug-in edits require a local change tool run"));
         }
         let grant = state
             .plugin_catalog
@@ -796,11 +1009,11 @@ fn stage_other_edit<'js>(
     if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+            return Err(state.deny(&ctx, "plug-in edits require a local change tool run"));
         }
         let staged = action
             .stage(
@@ -832,7 +1045,7 @@ fn stage_other_edit<'js>(
     {
         let local_change = state.local_run
             && matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             );
         change
@@ -843,7 +1056,7 @@ fn stage_other_edit<'js>(
     }
     if let Edit::GroupTracks { ref track_ids } = edit {
         let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-            return Err(state.reject(&ctx, "group creation exceeds its limit"));
+            return Err(state.deny(&ctx, "group creation exceeds its limit"));
         };
         let Staging {
             project,
@@ -857,13 +1070,13 @@ fn stage_other_edit<'js>(
     }
     if let Some((kind, name)) = edit.new_track() {
         if state.new_track_ids.is_none() {
-            return Err(state.reject(&ctx, "track creation requires a tool run"));
+            return Err(state.deny(&ctx, "track creation requires a tool run"));
         }
         if kind == TrackKind::Return && !state.project.has_return_slot() {
             return 0_u32.into_js(&ctx);
         }
         let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+            return Err(state.deny(&ctx, "track creation exceeds its limit"));
         };
         let instrument = match edit {
             Edit::AddInstrumentTrack { kind } => Some(kind),
@@ -904,13 +1117,13 @@ fn stage_mosaic_load<'js>(
     state: &mut Staging,
     edit: Edit,
 ) -> rquickjs::Result<Value<'js>> {
-    let allowed = match state.declaration.as_ref().map(|tool| tool.can) {
+    let allowed = match state.access() {
         None => edit.mosaic_import().is_some(),
         Some(ToolAccess::Change | ToolAccess::Destroy) => !state.accepting_declarations,
         Some(ToolAccess::Read) => false,
     };
     if !state.local_run || !allowed {
-        return Err(state.reject(&ctx, "Mosaic loads require local change permission"));
+        return Err(state.deny(&ctx, "Mosaic loads require local change permission"));
     }
     if let Some(args) = edit.multisample_args() {
         let catalog = state
@@ -920,13 +1133,10 @@ fn stage_mosaic_load<'js>(
             .and_then(|snapshot| {
                 serde_json::from_str::<ndms_mcp::ScriptMultisampleCatalog>(snapshot).ok()
             })
-            .ok_or_else(|| {
-                state.reject(&ctx, "select a published sample collection for this run")
-            })?;
-        let (report, program) = catalog.project(args).map_err(|reason| {
-            state.rejected = Some("invalid multisample request");
-            Exception::throw_type(&ctx, &reason)
-        })?;
+            .ok_or_else(|| state.deny(&ctx, "select a published sample collection for this run"))?;
+        let (report, program) = catalog
+            .project(args)
+            .map_err(|reason| state.refuse(&ctx, &reason, "invalid multisample request"))?;
         let Some(program) = program else {
             return ctx.json_parse(serialize(&report)?);
         };
@@ -935,7 +1145,7 @@ fn stage_mosaic_load<'js>(
             .iter()
             .any(|edit| matches!(edit, Edit::CreateMultisample { .. }))
         {
-            return Err(state.reject(
+            return Err(state.deny(
                 &ctx,
                 "only one multisample apply is permitted per reviewed run",
             ));
@@ -978,11 +1188,11 @@ fn stage_preset<'js>(
         && (!state.local_run
             || state.user_presets.is_none()
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             ))
     {
-        return Err(state.reject(
+        return Err(state.deny(
             &ctx,
             "user preset edits require an approved local change tool run",
         ));
@@ -1117,6 +1327,7 @@ fn stage_project_edit(
             serde_json::Value::Null
         }));
     }
+    state.project.check(&edit)?;
     let result = state.arrangement.stage(&edit)?;
     let (changed, reply) = result.into_reply();
     if changed {
@@ -1136,7 +1347,7 @@ fn stage_operation<'js>(
     arguments: &str,
 ) -> rquickjs::Result<Value<'js>> {
     if !state.allow_edits {
-        return Err(state.reject(&ctx, "edit needs change capability"));
+        return Err(state.deny(&ctx, "edit needs change capability"));
     }
     let twin = matches!(
         operation.as_str(),
@@ -1149,23 +1360,17 @@ fn stage_operation<'js>(
     );
     let rhythm = crate::rhythm::is_edit(&operation);
     let batch = batch_limit(&operation);
-    let max_bytes = if twin {
-        MAX_TWIN_OPERATION_BYTES
-    } else if rhythm {
-        MAX_RHYTHM_OPERATION_BYTES
-    } else {
-        batch
-            .as_ref()
-            .map_or(MAX_OPERATION_BYTES, |limit| limit.bytes)
-    };
+    let max_bytes = batch
+        .as_ref()
+        .map_or(MAX_EDIT_OPERATION_BYTES, |limit| limit.bytes);
     if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
-        return Err(state.reject(&ctx, "edit size or count limit reached"));
+        return Err(state.deny(&ctx, "edit size or count limit reached"));
     }
     // All nested tools use the same staging area. Charge after any getters
     // have finished and before allocating a second copy in the JSON parser.
     state.edit_argument_bytes += arguments.len();
-    if state.edit_argument_bytes > MAX_RESPONSE {
-        return Err(state.reject(&ctx, "total edit argument size limit reached"));
+    if state.edit_argument_bytes > MAX_EDIT_BYTES {
+        return Err(state.deny(&ctx, "total edit argument size limit reached"));
     }
     let Ok(mut fields) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
@@ -1178,45 +1383,39 @@ fn stage_operation<'js>(
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| items.len() > limit.items)
     {
-        return Err(state.reject(&ctx, "edit item count limit reached"));
+        return Err(state.deny(&ctx, "edit item count limit reached"));
     }
     if crate::mosaic::is_edit(&operation) {
         if state.listener || state.accepting_declarations {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
         let (track_id, edit) = crate::mosaic::parse(&operation, fields)
             .map_err(|reason| state.reject(&ctx, reason))?;
         let summary = state
             .project
             .stage_mosaic(track_id, &edit)
-            .map_err(|reason| {
-                state.rejected = Some("invalid Mosaic edit");
-                Exception::throw_type(&ctx, &reason.to_string())
-            })?;
+            .map_err(|reason| state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit"))?;
         state.edits.push(Edit::Mosaic { track_id, edit });
         return summary.into_js(&ctx);
     }
     if rhythm {
-        let access = state.declaration.as_ref().map(|tool| tool.can);
+        let access = state.access();
         if state.listener
             || state.accepting_declarations
             || !matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy))
         {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
         if crate::rhythm::is_control(&operation) {
             if operation == "remove_rhythm_voice_fx" && access != Some(ToolAccess::Destroy) {
-                return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+                return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
             }
             let (track_id, edit, mut result, voice) = ndms_mcp::parse_script_rhythm_control(
                 &operation,
                 serde_json::Value::Object(fields),
                 |id| state.project.rhythm_controls(id),
             )
-            .map_err(|reason| {
-                state.rejected = Some("invalid Rhythm control edit");
-                Exception::throw_type(&ctx, &reason)
-            })?;
+            .map_err(|reason| state.refuse(&ctx, &reason, "invalid Rhythm control edit"))?;
             if let Some(edit) = edit {
                 let staged = state
                     .project
@@ -1230,8 +1429,7 @@ fn stage_operation<'js>(
                         .project
                         .rhythm_control_summary(track_id, voice)
                         .map_err(|reason| {
-                            state.rejected = Some("invalid Rhythm control result");
-                            Exception::throw_type(&ctx, &reason)
+                            state.refuse(&ctx, &reason, "invalid Rhythm control result")
                         })?;
                 } else if result.is_null() {
                     result = staged;
@@ -1242,17 +1440,14 @@ fn stage_operation<'js>(
         }
         let (track_id, edit, result) =
             ndms_mcp::parse_script_rhythm_edit(&operation, serde_json::Value::Object(fields))
-                .map_err(|reason| {
-                    state.rejected = Some("invalid Rhythm edit");
-                    Exception::throw_type(&ctx, &reason)
-                })?;
+                .map_err(|reason| state.refuse(&ctx, &reason, "invalid Rhythm edit"))?;
         if matches!(
             edit,
             ndms_session::RhythmEdit::ClearBank { .. }
                 | ndms_session::RhythmEdit::ClearVoice { .. }
         ) && access != Some(ToolAccess::Destroy)
         {
-            return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+            return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
         }
         state
             .project
@@ -1267,18 +1462,15 @@ fn stage_operation<'js>(
         if state.listener
             || state.accepting_declarations
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
         let Some((track_id, edit, result)) =
             ndms_mcp::parse_script_twin_edit(&operation, serde_json::Value::Object(fields))
-                .map_err(|reason| {
-                    state.rejected = Some("invalid Twin edit");
-                    Exception::throw_type(&ctx, &reason)
-                })?
+                .map_err(|reason| state.refuse(&ctx, &reason, "invalid Twin edit"))?
         else {
             return (-1_i32).into_js(&ctx);
         };
@@ -1330,14 +1522,14 @@ fn stage_tool_draft<'js>(
     if !can_draft
         || state.accepting_declarations
         || !matches!(
-            state.declaration.as_ref().map(|tool| tool.can),
+            state.access(),
             Some(ToolAccess::Change | ToolAccess::Destroy)
         )
     {
-        return Err(state.reject(&ctx, "a draft requires a direct change tool run"));
+        return Err(state.deny(&ctx, "a draft requires a direct change tool run"));
     }
     if !state.edits.is_empty() || state.draft.is_some() || state.version_request.is_some() {
-        return Err(state.reject(&ctx, "a draft must be the only edit in a run"));
+        return Err(state.deny(&ctx, "a draft must be the only edit in a run"));
     }
     let draft = crate::tool_draft::Proposal::parse(operation, args)
         .ok_or_else(|| state.reject(&ctx, "invalid draft arguments"))?;
@@ -1359,14 +1551,14 @@ fn stage_version_request<'js>(
     if !can_annotate
         || state.accepting_declarations
         || !matches!(
-            state.declaration.as_ref().map(|tool| tool.can),
+            state.access(),
             Some(ToolAccess::Change | ToolAccess::Destroy)
         )
     {
-        return Err(state.reject(&ctx, "version review requires a direct change tool run"));
+        return Err(state.deny(&ctx, "version review requires a direct change tool run"));
     }
     if state.version_request.is_some() || !state.edits.is_empty() {
-        return Err(state.reject(&ctx, "a version request must be the only edit in a run"));
+        return Err(state.deny(&ctx, "a version request must be the only edit in a run"));
     }
     let arguments: serde_json::Value =
         serde_json::from_str(args).map_err(|_| state.reject(&ctx, "invalid history arguments"))?;
@@ -1378,7 +1570,7 @@ fn stage_version_request<'js>(
         .shared_versions
         .as_deref()
         .and_then(|snapshot| serde_json::from_str(snapshot).ok())
-        .ok_or_else(|| state.reject(&ctx, "version history is not shared"))?;
+        .ok_or_else(|| state.deny(&ctx, "version history is not shared"))?;
     let result = request
         .project(
             &mut history,
@@ -1388,10 +1580,7 @@ fn stage_version_request<'js>(
                 .as_ref()
                 .is_some_and(|tool| tool.can == ToolAccess::Destroy),
         )
-        .map_err(|error| {
-            state.rejected = Some("invalid version request");
-            Exception::throw_type(&ctx, &error.to_string())
-        })?;
+        .map_err(|error| state.refuse(&ctx, &error.to_string(), "invalid version request"))?;
     state.project.shared_versions = Some(history.to_string());
     state.version_request = Some(request);
     ctx.json_parse(serialize(&result)?)
@@ -1495,7 +1684,7 @@ fn install_bridge<'js>(
             if recorder_only && !recorder_control {
                 return Err(state
                     .borrow_mut()
-                    .reject(&ctx, "only recorder controls are available during capture"));
+                    .deny(&ctx, "only recorder controls are available during capture"));
             }
             let transport_control = crate::playback::is_transport_control(&operation);
             if !value.is_object()
@@ -1519,13 +1708,16 @@ fn install_bridge<'js>(
                     .as_object()
                     .expect("object checked")
                     .get("sampleFile")
-                    .inspect_err(|_| {
-                        state.borrow_mut().rejected = Some("expected plain edit arguments");
+                    .map_err(|_| {
+                        let _ = ctx.catch();
+                        state
+                            .borrow_mut()
+                            .reject(&ctx, "expected plain edit arguments")
                     })?;
                 if !sample.is_null() && !sample.is_undefined() {
                     return Err(state
                         .borrow_mut()
-                        .reject(&ctx, "sampleFile is unavailable in scripts"));
+                        .deny(&ctx, "sampleFile is unavailable in scripts"));
                 }
             }
             let is_draft = crate::tool_draft::OPERATIONS
@@ -1572,12 +1764,14 @@ fn install_bridge<'js>(
             } else {
                 encoded_json(&ctx, value)
             }
-            .inspect_err(|_| {
-                state.borrow_mut().rejected = Some(if operation == "set_device_params" {
+            .map_err(|_| {
+                let _ = ctx.catch();
+                let message = if operation == "set_device_params" {
                     "invalid built-in device parameter edit"
                 } else {
                     "expected plain edit arguments"
-                });
+                };
+                state.borrow_mut().reject(&ctx, message)
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
@@ -1587,7 +1781,7 @@ fn install_bridge<'js>(
                     || state.host_request.is_some()
                     || arguments.len() > crate::host_tools::argument_limit(&operation)
                 {
-                    return Err(state.reject(&ctx, "expected one direct host request"));
+                    return Err(state.deny(&ctx, "expected one direct host request"));
                 }
                 let Ok(mut arguments) = serde_json::from_str(&arguments) else {
                     return Err(state.reject(&ctx, "invalid host arguments"));
@@ -1601,32 +1795,27 @@ fn install_bridge<'js>(
                     name: operation,
                     arguments,
                 };
-                if !request.permitted(
-                    &state.project.host_tools,
-                    state.declaration.as_ref().map(|tool| tool.can),
-                ) {
-                    return Err(state.reject(&ctx, "unapproved script host operation"));
+                if !request.permitted(&state.project.host_tools, state.access()) {
+                    return Err(state.deny(&ctx, "unapproved script host operation"));
                 }
                 if let Some(receipt) = state.project.host_replies.get(state.answered.len()) {
                     if receipt.request != request || !request.needs_result() {
-                        return Err(
-                            state.reject(&ctx, "host request differs from the approved call")
-                        );
+                        return Err(state.deny(&ctx, "host request differs from the approved call"));
                     }
                     let value = ctx.json_parse(serialize(&receipt.value)?)?;
                     state.answered.push(request);
                     return Ok(value);
                 }
                 if state.answered.len() >= crate::MAX_HOST_REQUESTS {
-                    return Err(state.reject(&ctx, "host request limit reached"));
+                    return Err(state.deny(&ctx, "host request limit reached"));
                 }
                 if !state.answered.is_empty() && !request.needs_result() {
-                    return Err(state.reject(&ctx, "plug-in requests must run separately"));
+                    return Err(state.deny(&ctx, "plug-in requests must run separately"));
                 }
                 let result = if request.needs_result() {
                     let marker = pending
                         .0
-                        .ok_or_else(|| state.reject(&ctx, "missing host review"))?;
+                        .ok_or_else(|| state.deny(&ctx, "missing host review"))?;
                     Err(ctx.throw(marker))
                 } else {
                     Ok(Value::new_null(ctx))
@@ -1635,13 +1824,13 @@ fn install_bridge<'js>(
                 return result;
             }
             if theme_action {
-                let access = state.declaration.as_ref().map(|tool| tool.can);
+                let access = state.access();
                 if !theme_offer.permits(&operation, access)
                     || (state.accepting_declarations && state.declaration.is_some())
                     || state.theme_action.is_some()
                     || arguments.len() > MAX_RESPONSE
                 {
-                    return Err(state.reject(&ctx, "expected one permitted direct theme request"));
+                    return Err(state.deny(&ctx, "expected one permitted direct theme request"));
                 }
                 let Ok(mut arguments) = serde_json::from_str(&arguments) else {
                     return Err(state.reject(&ctx, "invalid theme arguments"));
@@ -1660,7 +1849,7 @@ fn install_bridge<'js>(
                 return Ok(Value::new_null(ctx));
             }
             if midi_control {
-                let access = state.declaration.as_ref().map(|tool| tool.can);
+                let access = state.access();
                 if can_midi_control
                     && state.allow_edits
                     && !state.accepting_declarations
@@ -1674,9 +1863,7 @@ fn install_bridge<'js>(
                         return Ok(Value::new_bool(ctx, false));
                     }
                     if state.midi_controller.is_some() {
-                        return Err(
-                            state.reject(&ctx, "only one MIDI controller request is allowed")
-                        );
+                        return Err(state.deny(&ctx, "only one MIDI controller request is allowed"));
                     }
                     let result = if action.mapping_index().is_some() {
                         Value::new_bool(ctx, true)
@@ -1686,7 +1873,7 @@ fn install_bridge<'js>(
                     state.midi_controller = Some(action);
                     return Ok(result);
                 }
-                return Err(state.reject(&ctx, "invalid or unapproved MIDI controller request"));
+                return Err(state.deny(&ctx, "invalid or unapproved MIDI controller request"));
             }
             if session_control
                 || transport_control
@@ -1696,7 +1883,7 @@ fn install_bridge<'js>(
                 if !state.allow_edits
                     || state.accepting_declarations
                     || !matches!(
-                        state.declaration.as_ref().map(|tool| tool.can),
+                        state.access(),
                         Some(ToolAccess::Change | ToolAccess::Destroy)
                     )
                     || state.history.is_some()
@@ -1707,7 +1894,7 @@ fn install_bridge<'js>(
                         && arguments != "{}")
                 {
                     return Err(
-                        state.reject(&ctx, "expected a single direct history or playback request")
+                        state.deny(&ctx, "expected a single direct history or playback request")
                     );
                 }
                 if session_control || transport_control || recorder_control {
@@ -1716,7 +1903,7 @@ fn install_bridge<'js>(
                     } else {
                         can_control
                     }) {
-                        return Err(state.reject(&ctx, "live controls are unavailable"));
+                        return Err(state.deny(&ctx, "live controls are unavailable"));
                     }
                     let action = if recorder_control {
                         if !arguments.starts_with('{') || arguments.len() > 512 {
@@ -1769,7 +1956,7 @@ fn install_bridge<'js>(
                     });
                 }
                 if !can_history {
-                    return Err(state.reject(&ctx, "history controls are unavailable"));
+                    return Err(state.deny(&ctx, "history controls are unavailable"));
                 }
                 let action = if operation == "undo" {
                     crate::HistoryAction::Undo
@@ -1805,38 +1992,26 @@ fn install_bridge<'js>(
                     &arguments,
                 );
             }
-            let start = state.edits.len();
-            let result = stage_operation(ctx, &mut state, operation, &arguments);
-            if let Some(tool_id) = tool_id
-                && result.is_ok()
-            {
-                let Staging {
-                    edits,
-                    granted_edits,
-                    ..
-                } = &mut *state;
-                granted_edits.extend(
-                    edits
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .filter(|(_, edit)| edit.requires_change_tool())
-                        .map(|(index, _)| GrantedEdit { index, tool_id }),
-                );
-            }
-            result
+            let call = StagedCall {
+                caller: state.caller(tool_id),
+                operation,
+                arguments,
+            };
+            stage_call(ctx, &mut state, call)
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>, line: String| {
+        move |line: String| {
             let mut state = state.borrow_mut();
-            if state.log_bytes + line.len() > MAX_LOG_BYTES || state.log.len() >= 256 {
-                return Err(state.reject(&ctx, "log size limit reached"));
+            // A long log loses its last lines. The run goes on, as with Nota's console.
+            state.log_bytes = state.log_bytes.saturating_add(line.len());
+            if state.log_bytes <= MAX_LOG_BYTES && state.log.len() < MAX_LOG_LINES {
+                state.log.push(line);
+            } else if !state.log_full {
+                state.log_full = true;
+                state.log.push(LOG_FULL.into());
             }
-            state.log_bytes += line.len();
-            state.log.push(line);
-            Ok(())
         }
     })?;
     let declare = Function::new(ctx.clone(), {
@@ -1845,23 +2020,23 @@ fn install_bridge<'js>(
             let encoded = encoded_json(&ctx, value.clone())?;
             let mut state = state.borrow_mut();
             if !state.accepting_declarations || state.declaration.is_some() {
-                return Err(state.reject(&ctx, "only one top-level tool declaration is allowed"));
+                return Err(state.deny(&ctx, "only one top-level tool declaration is allowed"));
             }
             if encoded.len() > MAX_METADATA_BYTES {
-                return Err(state.reject(&ctx, "tool declaration exceeds its size limit"));
+                return Err(state.deny(&ctx, "tool declaration exceeds its size limit"));
             }
             if state.theme_action.is_some() {
-                return Err(state.reject(&ctx, "stage the theme request inside the declared tool"));
+                return Err(state.deny(&ctx, "stage the theme request inside the declared tool"));
             }
             let Ok(mut declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
-                return Err(state.reject(&ctx, "invalid tool declaration"));
+                return Err(state.deny(&ctx, "invalid tool declaration"));
             };
             if let Err(reason) = declaration.validate(false) {
-                return Err(state.reject(&ctx, reason));
+                return Err(state.deny(&ctx, reason));
             }
             if declaration.can == ToolAccess::Read {
                 if state.local_run && !state.edits.is_empty() {
-                    return Err(state.reject(&ctx, "edit needs change capability"));
+                    return Err(state.deny(&ctx, "edit needs change capability"));
                 }
                 state.allow_edits = false;
             }
@@ -1896,24 +2071,24 @@ fn install_bridge<'js>(
             let encoded = encoded_json(&ctx, value)?;
             let mut state = state.borrow_mut();
             if !state.accepting_declarations || state.listeners.len() >= MAX_LISTENERS {
-                return Err(state.reject(
+                return Err(state.deny(
                     &ctx,
                     "listener registrations exceed their scope or count limit",
                 ));
             }
             if encoded.len() > MAX_METADATA_BYTES {
-                return Err(state.reject(&ctx, "listener options exceed their size limit"));
+                return Err(state.deny(&ctx, "listener options exceed their size limit"));
             }
             let Ok(mut filter) =
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&encoded)
             else {
-                return Err(state.reject(&ctx, "expected listener options object"));
+                return Err(state.deny(&ctx, "expected listener options object"));
             };
             let on_stop = match filter.remove("onStop") {
                 None => StopMode::Restore,
                 Some(word) if word.as_str() == Some("restore") => StopMode::Restore,
                 Some(word) if word.as_str() == Some("keep") => StopMode::Keep,
-                _ => return Err(state.reject(&ctx, "invalid listener stop mode")),
+                _ => return Err(state.deny(&ctx, "invalid listener stop mode")),
             };
             let listener = ListenerSpec {
                 event,
@@ -1921,7 +2096,7 @@ fn install_bridge<'js>(
                 on_stop,
             };
             if let Err(reason) = listener.validate() {
-                return Err(state.reject(&ctx, reason));
+                return Err(state.deny(&ctx, reason));
             }
             state.listeners.push(listener);
             Ok(())
@@ -3137,7 +3312,7 @@ fn execute<'js>(
         if state.borrow().listener {
             // The handler gets its own budget (Nota ScriptHost.Listeners.cs 145 and 206).
             if let Some(reason) = budget.failure() {
-                return Err(state.borrow_mut().reject(ctx, reason));
+                return Err(state.borrow_mut().deny(ctx, reason));
             }
             budget.restart();
             *loaded = Some(Persistent::save(ctx, finish.clone()));
@@ -3155,9 +3330,7 @@ fn execute<'js>(
                 if expected.can == ToolAccess::Destroy
                     || state.declaration.as_ref() != Some(&expected)
                 {
-                    return Err(
-                        state.reject(ctx, "published tool declaration or capability changed")
-                    );
+                    return Err(state.deny(ctx, "published tool declaration or capability changed"));
                 }
                 state.allow_edits = expected.can == ToolAccess::Change;
                 None
@@ -3168,7 +3341,7 @@ fn execute<'js>(
                     && (state.listeners.get(*index) != Some(expected)
                         || !expected.matches(&event, given))
                 {
-                    return Err(state.reject(ctx, "listener changed since inspection"));
+                    return Err(state.deny(ctx, "listener changed since inspection"));
                 }
                 let matching: Vec<_> = state
                     .listeners
@@ -3185,7 +3358,7 @@ fn execute<'js>(
                     .is_some_and(|(_, first)| matching.iter().any(|(_, mode)| mode != first))
                 {
                     return Err(
-                        state.reject(ctx, "listeners for this event have conflicting stop modes")
+                        state.deny(ctx, "listeners for this event have conflicting stop modes")
                     );
                 }
                 state.stop_mode = matching.first().map(|(_, mode)| *mode);
@@ -3209,7 +3382,7 @@ fn execute<'js>(
             && !declaration.params.is_empty()
             && let Err(reason) = declaration.validate_arguments(given)
         {
-            return Err(state.reject(ctx, reason));
+            return Err(state.deny(ctx, reason));
         }
         let mut arguments = serde_json::Map::new();
         if handlers.is_none()

@@ -50,6 +50,18 @@ impl Console {
         self.displayed = true;
     }
 
+    /// What an event handler logged. A quiet handler leaves no line.
+    pub(super) fn event(&mut self, name: &str, log: &[String], error: Option<&str>) {
+        let mut lines: Vec<_> = log.iter().map(|line| format!("{name}: {line}")).collect();
+        let failed = error.is_some();
+        lines.extend(error.map(|error| format!("{name}: {error}")));
+        if let Some(last) = lines.pop() {
+            let displayed = self.displayed;
+            self.record(&lines, &last, failed);
+            self.displayed = displayed;
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         if self.rows.is_empty() {
             return;

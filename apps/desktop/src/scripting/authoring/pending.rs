@@ -320,8 +320,9 @@ impl ScriptPanel {
         Ok(before != session.stamp())
     }
 
-    /// Reviews end with a save. Proposals that this copy does not hold go on waiting, and an
-    /// editor stays open on the script it was editing.
+    /// Approvals stay with the scripts that this copy holds unchanged. What was shared with a run
+    /// or an MCP client ends. Proposals that this copy does not hold go on waiting, and an editor
+    /// stays open on the script it was editing.
     pub(crate) fn reset_for_saved_copy(&mut self, session: &ProjectSession) {
         let editor = self
             .draft
@@ -333,8 +334,14 @@ impl ScriptPanel {
             .filter(|draft| !draft.saved)
             .collect();
         let decided = std::mem::take(&mut self.mcp_drafts.decided);
+        let trust = std::mem::take(&mut self.project_trust);
+        let listening = std::mem::take(&mut self.listening);
+        let review = self.review.take();
         self.reset();
         self.sync_project(session);
+        self.project_trust = trust.after_save(session);
+        self.listening = listening.after_save(session);
+        self.review = review.and_then(|review| review.after_save(session));
         for id in decided {
             if self.mcp_drafts.take(&id).is_some() {
                 self.mcp_drafts.decided.push(id);

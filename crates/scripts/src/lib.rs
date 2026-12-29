@@ -59,7 +59,7 @@ pub use bundle::{
 };
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
-pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use listeners::{ListenerOverlay, ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolDraft, SharedUserToolSource,
@@ -567,7 +567,7 @@ impl ScriptHost {
         inspection: &ScriptInspection,
     ) -> Result<ListenerSession, ScriptError> {
         review.verify_session(session)?;
-        if inspection.stamp != session.stamp()
+        if inspection.stamp.generation != session.stamp().generation
             || inspection.fingerprint != review.fingerprint()
             || inspection.listeners.is_empty()
         {
@@ -587,7 +587,7 @@ impl ScriptHost {
             declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
-            preview: None,
+            overlay: ListenerOverlay::default(),
             listeners: inspection.listeners.clone(),
             approval: inspection.approval.clone(),
             in_flight: Arc::default(),
@@ -633,7 +633,7 @@ impl ScriptHost {
         request.user_tools = Self::lower_tools(None, tools)?;
         // Leave room for a caller, its arguments and track IDs without reserving session IDs.
         request.source.clear();
-        request.new_track_ids = Some(vec![u32::MAX; MAX_EDITS]);
+        request.new_track_ids = Some(vec![u32::MAX; MAX_TRACKS]);
         // A control byte in a valid JS comment can become six JSON bytes (\\u00xx).
         if serde_json::to_vec(&request)?.len() + 6 * MAX_SOURCE + MAX_ARGUMENTS > wire::MAX_REQUEST
         {
@@ -865,7 +865,7 @@ impl ScriptHost {
         let mut reserved = Vec::new();
         let new_track_ids = matches!(mode, RunMode::Run | RunMode::Published { .. }).then(|| {
             let mut public_ids = Vec::new();
-            for _ in 0..MAX_EDITS.min(MAX_TRACKS - count) {
+            for _ in count..MAX_TRACKS {
                 let reservation = session.reserve_track();
                 let Some(public_id) = script_track_id(reservation.id()) else {
                     break;
@@ -2770,6 +2770,16 @@ pub struct StagedRun {
 }
 
 impl StagedRun {
+    /// The edits that a commit applies as one undo step.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Whether an event handler left edits that stay in the project.
+    pub fn keeps_edits(&self) -> bool {
+        self.stop_mode == Some(StopMode::Keep) && !self.commands.is_empty()
+    }
+
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
     }

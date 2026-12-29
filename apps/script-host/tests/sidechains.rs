@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -149,13 +152,7 @@ fn sidechain_edits_reject_feedback_and_invalid_targets_atomically() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{edit}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let source = r#"
         tool({can:'read',run() {

@@ -287,7 +287,9 @@ fn patch_loops_scope_item_and_index_and_bound_total_work() {
         validate_tool_patch(&scoped.to_string()),
         Err(ScriptError::Rejected(_))
     ));
-    patch["blocks"][1]["params"]["count"] = json!(1_000_000);
+    // A patch has no count of its own to stop at (ToolPatchCompiler.cs 207). The run's own limits
+    // stop it (ScriptLimits.cs 10-22).
+    patch["blocks"][1]["params"]["count"] = json!(100_000_000);
     assert!(matches!(
         run_patch(patch.clone()),
         Err(ScriptError::Rejected(_))
@@ -297,25 +299,31 @@ fn patch_loops_scope_item_and_index_and_bound_total_work() {
         .as_array_mut()
         .unwrap()
         .retain(|w| w["from"] != "repeat.each");
-    assert!(matches!(run_patch(patch), Err(ScriptError::Rejected(_))));
+    patch["blocks"][3]["params"]["times"] = json!(100_000_000);
+    assert!(matches!(
+        run_patch(patch),
+        Err(ScriptError::Rejected(_) | ScriptError::Timeout)
+    ));
 }
 
 #[test]
 fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() {
     let host = host();
     let cancel = Cancellation::default();
-    for count in [3, 257] {
+    for count in [3, 257, 16 * 1024 + 1] {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
         "blocks":[
             {"id":"run","type":"event.run"},
             {"id":"loop","type":"logic.repeat","params":{"times":count}},
+            {"id":"index","type":"logic.math","params":{"op":"mod","b":128}},
             {"id":"bpm","type":"logic.math","params":{"a":105}},
             {"id":"edit","type":"op.set_tempo"}
         ],"wires":[
             {"from":"run.fired","to":"loop.run"},
             {"from":"loop.each","to":"edit.run"},
-            {"from":"loop.index","to":"bpm.b"},
+            {"from":"loop.index","to":"index.a"},
+            {"from":"index.out","to":"bpm.b"},
             {"from":"bpm.out","to":"edit.bpm"}
         ]});
         let review = put_patch(&mut session, patch.to_string());
@@ -324,18 +332,20 @@ fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() 
         host.approve(review.fingerprint());
         let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
         let result = host.execute(run, &cancel);
-        if count == 257 {
+        if count > 257 {
             assert!(matches!(result, Err(ScriptError::Rejected(_))));
             assert_eq!(session.stamp(), stamp);
             assert_eq!(&original, session.document().manifest());
             continue;
         }
         host.commit(&mut session, result.unwrap(), &cancel).unwrap();
-        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+        // Nota repeats as often as the box says (ToolPatchCompiler.cs 207).
+        let last = f64::from(105 + (count - 1) % 128);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], last);
         session.undo(session.stamp()).unwrap();
         assert_eq!(&original, session.document().manifest());
         session.redo(session.stamp()).unwrap();
-        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], last);
     }
 }
 

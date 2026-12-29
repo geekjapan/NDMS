@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -196,14 +199,12 @@ fn invalid_device_edits_reject_the_full_run_even_if_caught() {
         "#
         );
         host.approve(Fingerprint::of(&source).unwrap());
-        let run = host.prepare(&session, &source, json!({})).unwrap();
-        assert!(
-            matches!(
-                host.execute(run, &Cancellation::default()),
-                Err(ScriptError::Rejected(message)) if message == reason
-            ),
-            "{operation}({args})"
-        );
+        let refusal = refused(&source, |source| {
+            host.approve(Fingerprint::of(source).unwrap());
+            let run = host.prepare(&session, source, json!({})).unwrap();
+            host.execute(run, &Cancellation::default())
+        });
+        assert_eq!(refusal, reason, "{operation}({args})");
         assert_eq!(session.document().manifest(), &original);
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());

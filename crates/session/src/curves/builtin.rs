@@ -9,7 +9,10 @@ use crate::edit::{Candidate, list, validate_position};
 use crate::identity::items;
 use crate::{AutomationPoint, AutomationTarget, DeviceKind, SessionError, TrackId, device};
 
+/// Points that one recorded pass keeps in a lane.
 pub const MAX_BUILTIN_AUTOMATION_POINTS: usize = 256;
+/// Points that one explicit edit may put in a lane. Nota's lanes have no limit of their own.
+pub const MAX_AUTOMATION_EDIT_POINTS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutomationLaneKey(pub i64, pub i64, pub i64);
@@ -225,7 +228,7 @@ impl AutomationLaneKey {
         points: &[AutomationBreakpoint],
         range: (f64, f64),
     ) -> Result<Vec<AutomationBreakpoint>, SessionError> {
-        if points.len() > MAX_BUILTIN_AUTOMATION_POINTS {
+        if points.len() > MAX_AUTOMATION_EDIT_POINTS {
             return Err(SessionError::InvalidEdit("automation point limit reached"));
         }
         for point in points {
@@ -405,7 +408,7 @@ pub(crate) fn apply(
             if !lane["points"].is_null() && !lane["points"].is_array() {
                 return Err(SessionError::MalformedField("automation points"));
             }
-            if items(&lane["points"]).len() > MAX_BUILTIN_AUTOMATION_POINTS {
+            if items(&lane["points"]).len() > MAX_AUTOMATION_EDIT_POINTS {
                 return Err(SessionError::InvalidEdit(
                     "existing automation point limit reached",
                 ));

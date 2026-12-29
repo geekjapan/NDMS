@@ -17,7 +17,7 @@ use crate::SessionError;
 const MAX_MAPPINGS: usize = 64;
 
 /// Bounded state for script planning. Contains no device attachments or sample references.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptRhythmControls {
     parameters: Vec<f32>,

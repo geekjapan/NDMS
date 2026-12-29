@@ -9,6 +9,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -229,13 +232,7 @@ fn invalid_controls_reject_the_entire_batch() {
             }}}});
             "#
         );
-        assert!(
-            matches!(
-                execute(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{call}"
-        );
+        refused(&source, |source| execute(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp, "{call}");
         assert!(!session.can_undo());
     }

@@ -13,13 +13,14 @@ use serde_json::{Map, Value};
 
 use crate::{
     BundleScript, Cancellation, Fingerprint, RunResult, ScriptError, ScriptHost, ScriptRun,
-    StagedRun, ToolDeclaration,
+    ScriptTransport, StagedRun, ToolDeclaration,
 };
 use crate::{sample_info::publication, wire::RunMode};
 
 pub(crate) const MAX_LISTENERS: usize = 16;
 
 mod overlay;
+pub use overlay::ListenerOverlay;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,14 +113,22 @@ impl ScriptInspection {
     }
 }
 
-/// One explicitly started listener. Its Restore edits are a disposable session preview.
+struct Call<'a> {
+    event: &'a str,
+    payload: Value,
+    target: Option<(usize, ListenerSpec)>,
+    transport: Option<ScriptTransport>,
+}
+
+/// One listening script. Its Restore edits go to a [`ListenerOverlay`], not to the project.
 pub struct ListenerSession {
     pub(crate) review: BundleScript,
     pub(crate) declaration: Option<ToolDeclaration>,
     pub(crate) tool_grants: crate::ToolGrants,
     pub(crate) generation: u64,
     pub(crate) cancel: Cancellation,
-    pub(crate) preview: Option<overlay::Overlay>,
+    /// The edits of a script that listens alone. Several scripts share the caller's overlay.
+    pub(crate) overlay: ListenerOverlay,
     pub(crate) listeners: Vec<ListenerSpec>,
     pub(crate) approval: Arc<crate::Approval>,
     pub(crate) in_flight: Arc<AtomicBool>,
@@ -140,16 +149,37 @@ impl ListenerSession {
         &self.cancel
     }
 
-    /// The caller renders this overlay while the review, project and input grants are current.
-    pub fn preview<'a>(&'a self, session: &ProjectSession) -> Option<&'a ProjectDocument> {
-        self.preview
-            .as_ref()
-            .filter(|_| {
-                !self.cancel.is_cancelled()
-                    && !self.approval.revoked()
-                    && self.tool_grants.check().is_ok()
-            })
-            .and_then(|overlay| overlay.document(session))
+    pub fn bundle(&self) -> &BundleScript {
+        &self.review
+    }
+
+    /// Go on listening after the open project was written with the same script.
+    pub fn follow_save(&mut self, session: &ProjectSession) -> Result<(), ScriptError> {
+        self.review = self.review.after_save(session)?;
+        Ok(())
+    }
+
+    /// Whether the approval and the tool grants still allow another event.
+    pub fn is_current(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.approval.revoked() && self.tool_grants.check().is_ok()
+    }
+
+    pub fn preview(&self, session: &ProjectSession) -> Option<&ProjectDocument> {
+        self.overlay.document(session)
+    }
+
+    pub fn refresh_preview(&mut self, session: &ProjectSession) -> Result<(), ScriptError> {
+        self.verify(session)?;
+        self.overlay.refresh(session);
+        Ok(())
+    }
+
+    /// Check that this listener may continue on the current revision of its project.
+    pub fn verify(&self, session: &ProjectSession) -> Result<(), ScriptError> {
+        if !self.is_current() || session.stamp().generation != self.generation {
+            return Err(ScriptError::Cancelled);
+        }
+        self.review.verify_session(session)
     }
 
     pub fn listeners(&self) -> &[ListenerSpec] {
@@ -164,17 +194,30 @@ impl ListenerSession {
         index: usize,
         payload: Value,
     ) -> Result<Option<ScriptRun>, ScriptError> {
+        self.prepare_shared_listener(&self.overlay, host, session, index, payload, None)
+    }
+
+    /// Run one handler of a script that shares the project with other listening scripts.
+    pub fn prepare_shared_listener(
+        &self,
+        overlay: &ListenerOverlay,
+        host: &ScriptHost,
+        session: &ProjectSession,
+        index: usize,
+        payload: Value,
+        transport: Option<ScriptTransport>,
+    ) -> Result<Option<ScriptRun>, ScriptError> {
         let listener = self
             .listeners
             .get(index)
             .ok_or(ScriptError::Input("unknown listener"))?;
-        self.prepare(
-            host,
-            session,
-            &listener.event,
+        let call = Call {
+            event: &listener.event,
             payload,
-            Some((index, listener.clone())),
-        )
+            target: Some((index, listener.clone())),
+            transport,
+        };
+        self.prepare(overlay, host, session, call)
     }
 
     pub fn prepare_event(
@@ -184,17 +227,28 @@ impl ListenerSession {
         event: &str,
         payload: Value,
     ) -> Result<Option<ScriptRun>, ScriptError> {
-        self.prepare(host, session, event, payload, None)
+        let call = Call {
+            event,
+            payload,
+            target: None,
+            transport: None,
+        };
+        self.prepare(&self.overlay, host, session, call)
     }
 
     fn prepare(
         &self,
+        overlay: &ListenerOverlay,
         host: &ScriptHost,
         session: &ProjectSession,
-        event: &str,
-        payload: Value,
-        target: Option<(usize, ListenerSpec)>,
+        call: Call<'_>,
     ) -> Result<Option<ScriptRun>, ScriptError> {
+        let Call {
+            event,
+            payload,
+            target,
+            transport,
+        } = call;
         if self.approval.revoked() {
             return Err(ScriptError::Revoked(self.review.fingerprint()));
         }
@@ -226,6 +280,9 @@ impl ListenerSession {
         }
         let permit = EventPermit(self.in_flight.clone());
         let tools = self.tool_grants.upgrade()?;
+        // A handler reads what the handlers before it left, as it would in Nota's live project.
+        let view = overlay.view(session);
+        let session = view.as_ref().unwrap_or(session);
         let mut run = host.prepare_reviewed(
             session,
             &self.review,
@@ -241,11 +298,30 @@ impl ListenerSession {
         }
         run.event_permit = Some(permit);
         run.listener_worker = Some(self.worker.clone());
+        if let Some(transport) = transport {
+            run = run.with_transport(session, transport)?;
+        }
         Ok(Some(run))
     }
 
+    /// Apply a finished handler of a script that listens alone.
     pub fn apply_event(
         &mut self,
+        host: &ScriptHost,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+    ) -> Result<RunResult, ScriptError> {
+        let mut overlay = std::mem::take(&mut self.overlay);
+        let result = self.apply_shared_event(&mut overlay, host, session, staged);
+        self.overlay = overlay;
+        result
+    }
+
+    /// Apply a finished handler to the current project. An unrelated edit made while the handler
+    /// ran does not discard it: each command names one control and the value it leaves there.
+    pub fn apply_shared_event(
+        &self,
+        overlay: &mut ListenerOverlay,
         host: &ScriptHost,
         session: &mut ProjectSession,
         mut staged: StagedRun,
@@ -265,34 +341,23 @@ impl ListenerSession {
         if staged.declaration != self.declaration || staged.listeners != self.listeners {
             return Err(ScriptError::Input("listener changed since inspection"));
         }
+        staged.stamp = session.stamp();
         // A read-only handler must not replace another listener's temporary edits.
         if staged.commands.is_empty() {
-            if staged.stamp != session.stamp() {
-                return Err(ndms_session::SessionError::Stale {
-                    expected: staged.stamp,
-                    current: session.stamp(),
-                }
-                .into());
-            }
             return Ok(staged.into_result(session.stamp()));
         }
         match staged.stop_mode {
             Some(StopMode::Restore) => {
-                self.restore(host, session, &mut staged)?;
+                self.restore(overlay, host, session, &mut staged)?;
                 Ok(staged.into_result(session.stamp()))
             }
-            Some(StopMode::Keep) => self.keep(host, session, staged),
+            Some(StopMode::Keep) => self.keep(overlay, host, session, staged),
             None => Err(ScriptError::Input("event edits have no stop mode")),
         }
     }
 
-    pub fn clear_preview(&mut self) {
-        self.preview = None;
-    }
-
     pub fn stop(&mut self) {
         self.cancel.cancel();
-        self.clear_preview();
     }
 }
 

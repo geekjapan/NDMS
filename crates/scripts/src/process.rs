@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::ScriptError;
 #[cfg(not(windows))]
-use crate::wire::MAX_RESPONSE;
+use crate::wire::MAX_OUTPUT;
 use crate::wire::{Failure, MAX_REQUEST, Outcome, Request};
 
 /// Set for a worker that answers a listening script's events until its pipe closes.
@@ -142,7 +142,7 @@ impl Listening {
                 thread::Builder::new()
                     .spawn_scoped(scope, move || write_frame(input, request).ok())?;
                 thread::Builder::new().spawn_scoped(scope, move || {
-                    send.send(read_frame(output, MAX_RESPONSE)).ok()
+                    send.send(read_frame(output, MAX_OUTPUT)).ok()
                 })?;
                 loop {
                     check()?;
@@ -186,7 +186,7 @@ fn run_worker(
         let write =
             thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(&request))?;
         let read = match thread::Builder::new()
-            .spawn_scoped(scope, move || read_bounded(stdout, MAX_RESPONSE))
+            .spawn_scoped(scope, move || read_bounded(stdout, MAX_OUTPUT))
         {
             Ok(read) => read,
             Err(error) => {

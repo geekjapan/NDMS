@@ -27,7 +27,7 @@ fn start(session: &mut ProjectSession) -> (ScriptPanel, Context) {
         std::thread::sleep(Duration::from_millis(1));
     }
     send(&mut panel, session, Intent::StartWatch);
-    assert!(panel.watch.is_some());
+    assert!(panel.listens());
     (panel, ctx)
 }
 
@@ -43,11 +43,12 @@ fn poll(
         position_beats,
         ..Default::default()
     };
+    panel.take_event_feedback();
     panel.feedback = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         panel.poll_with_transport(session, ctx, transport, None, None, &mut Default::default());
-        if panel.pending.is_none() {
+        if !panel.handlers_busy() {
             break;
         }
         assert!(Instant::now() < deadline);
@@ -55,8 +56,7 @@ fn poll(
     }
 
     panel
-        .feedback
-        .take()
+        .take_event_feedback()
         .map(|r| r.map(|c| c.outcome.log))
         .transpose()
         .map(Option::unwrap_or_default)
@@ -122,7 +122,7 @@ fn approved_event_watch_disables_only_the_repeatedly_failing_listener() {
     }
     assert!(at(6.0).unwrap().is_empty());
     assert_eq!(at(8.0).unwrap(), ["3"]);
-    assert!(panel.watch.is_some());
+    assert!(panel.listens());
     assert!(!session.can_undo());
 }
 
@@ -142,25 +142,9 @@ fn stopped_transport_clears_a_preview_even_when_all_handlers_are_disabled() {
     for beat in [1., 2., 3.] {
         assert!(poll(&mut panel, &mut session, &ctx, true, beat).is_err());
     }
-    assert!(
-        panel
-            .watch
-            .as_ref()
-            .unwrap()
-            .listener
-            .preview(&session)
-            .is_some()
-    );
+    assert!(panel.listener_preview(&session).is_some());
     poll(&mut panel, &mut session, &ctx, false, 3.).unwrap();
-    assert!(
-        panel
-            .watch
-            .as_ref()
-            .unwrap()
-            .listener
-            .preview(&session)
-            .is_none()
-    );
+    assert!(panel.listener_preview(&session).is_none());
     assert!(!session.can_undo());
 }
 
@@ -189,7 +173,7 @@ fn tempo_watch_dispatches_in_the_edit_frame_without_triggering_itself() {
             None,
             &mut Default::default(),
         );
-        assert!(panel.pending.is_some());
+        assert!(panel.handlers_busy());
         assert_eq!(
             poll(&mut panel, &mut session, &ctx, false, 0.).unwrap(),
             [bpm.to_string()]
@@ -232,21 +216,12 @@ fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
         ["135"]
     );
     assert_eq!(session.document().manifest()["transport"]["bpm"], 135.);
-    let watch = panel.watch.as_ref().unwrap();
     assert_eq!(
-        watch.listener.preview(&session).unwrap().manifest()["transport"]["bpm"],
+        panel.listener_preview(&session).unwrap().manifest()["transport"]["bpm"],
         145.
     );
     poll(&mut panel, &mut session, &ctx, false, 2.).unwrap();
-    assert!(
-        panel
-            .watch
-            .as_ref()
-            .unwrap()
-            .listener
-            .preview(&session)
-            .is_none()
-    );
+    assert!(panel.listener_preview(&session).is_none());
     assert_eq!(session.document().manifest()["transport"]["bpm"], 135.);
     assert!(!session.can_undo());
     assert!(session.is_dirty());
@@ -483,7 +458,7 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 150. }])
         .unwrap();
@@ -499,7 +474,7 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
         None,
         &mut Default::default(),
     );
-    assert!(panel.pending.is_some());
+    assert!(panel.handlers_busy());
     poll(&mut panel, &mut session, &ctx, true, 0.).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 83.);
     session.undo(session.stamp()).unwrap();
@@ -541,13 +516,17 @@ fn transport_stop_restores_playback_before_previewing_the_stop_handler() {
     poll(&mut panel, &mut session, &ctx, false, 2.).unwrap();
     assert_eq!(panel.mix_previews(&session), &[(Fader::Pan(track), 0.75)]);
     poll(&mut panel, &mut session, &ctx, true, 3.).unwrap();
+    // Nota.Scripting/Runtime/ScriptHost.Listeners.cs 189 only forgets the edits at a start.
+    let mut kept = original;
+    kept["tracks"][0]["pan"] = json!(0.75);
+    assert_eq!(&kept, session.document().manifest());
     assert_eq!(
         panel.mix_previews(&session),
         &[(Fader::Volume(track), 0.25)]
     );
     panel.stop_event_watch();
     assert!(panel.mix_previews(&session).is_empty());
-    assert_eq!(&original, session.document().manifest());
+    assert_eq!(&kept, session.document().manifest());
     assert!(!session.can_undo());
 }
 
@@ -670,13 +649,7 @@ fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
     );
 
     advance(&mut panel, &mut session, 4.0);
-    let cancellation = panel
-        .watch
-        .as_ref()
-        .unwrap()
-        .listener
-        .cancellation()
-        .clone();
+    let cancellation = panel.listener_cancellation();
     let output = frame(&mut panel, &mut session, None);
     assert!(labels(&output).iter().any(|text| text == "Running"));
     let stop = output
@@ -702,7 +675,7 @@ fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
         })),
     );
     assert!(cancellation.is_cancelled());
-    assert!(panel.watch.is_none());
+    assert!(!panel.listens());
     assert!(
         poll(&mut panel, &mut session, &ctx, true, 4.0)
             .unwrap()
@@ -713,18 +686,16 @@ fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
 
     panel.start_event_watch(&session).unwrap();
     advance(&mut panel, &mut session, 4.0);
-    let pending = &panel.pending.as_ref().unwrap().cancel;
-    assert!(!pending.is_cancelled());
-    let cancellation = pending.clone();
-    panel.suspend_interaction();
-    assert!(cancellation.is_cancelled());
-    assert!(panel.watch.is_none());
-    assert!(
-        poll(&mut panel, &mut session, &ctx, true, 4.0)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(panel.handlers_busy());
     assert_eq!(session.stamp(), stamp);
+    // Nota.App/MainWindow.Scripts.cs 74-84 leaves the listeners on behind a hidden panel.
+    panel.suspend_interaction();
+    assert!(!panel.listener_cancellation().is_cancelled());
+    assert_eq!(
+        poll(&mut panel, &mut session, &ctx, true, 4.0).unwrap(),
+        ["remaining"]
+    );
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 135.);
     assert!(!session.can_undo());
 }
 
@@ -762,3 +733,6 @@ fn watching_during_playback_dispatches_one_start_on_the_first_poll() {
 
 #[path = "listener_playback.rs"]
 mod listener_playback;
+
+#[path = "listening.rs"]
+mod listening;

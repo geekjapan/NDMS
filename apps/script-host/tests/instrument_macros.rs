@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -230,13 +233,9 @@ fn invalid_targets_and_arguments_reject_the_run_and_keep_rack_guards() {
     ] {
         let arguments =
             json!({"trackId":session.track_id(index).unwrap(),"operation":operation,"args":args});
-        assert!(
-            matches!(
-                execute(&host, &session, source, arguments, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{operation} on track {index}"
-        );
+        refused(source, |source| {
+            execute(&host, &session, source, arguments.clone(), &cancel)
+        });
     }
     assert!(!session.can_undo());
 

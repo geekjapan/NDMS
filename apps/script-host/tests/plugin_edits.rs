@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{
     path::Path,
     sync::{
@@ -251,19 +254,18 @@ fn hosted_replacement_rejects_existing_part_listeners_during_script_execution() 
         let session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
         let before = session.document().manifest().clone();
         let stamp = session.stamp();
-        let result = stage(
-            &host,
-            &session,
-            source,
-            Some(snapshot(true)),
-            Arc::new(AtomicBool::new(true)),
-            &cancel,
-        );
-        assert!(
-            matches!(result, Err(ScriptError::Rejected(ref detail)) if detail.contains(reason)),
-            "{:?}",
-            result.err()
-        );
+        let detail = refused(source, |source| {
+            let shared = Some(snapshot(true));
+            stage(
+                &host,
+                &session,
+                source,
+                shared,
+                Arc::new(AtomicBool::new(true)),
+                &cancel,
+            )
+        });
+        assert!(detail.contains(reason), "{detail}");
         assert_eq!(session.document().manifest(), &before);
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
@@ -295,7 +297,7 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
     for attempt in [
         r#"nota.add_plugin_effect({trackId,catalogIndex:70,pluginId:"vst2:FFFFFFFF",path:"fixture.vst3"})"#,
         r#"nota.set_track_instrument_plugin({trackId,catalogIndex:69})"#,
-        r#"nota.set_device_bypass({trackId,deviceIndex:nota.add_plugin_effect({trackId,catalogIndex:70}),bypassed:false})"#,
+        r#"const deviceIndex=nota.add_plugin_effect({trackId,catalogIndex:70}); nota.set_device_bypass({trackId,deviceIndex,bypassed:false})"#,
     ] {
         let source = format!(
             r#"tool({{can:"change",run({{trackId}}) {{
@@ -303,17 +305,16 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
                 try {{{attempt}}} catch {{}}
             }}}})"#
         );
-        assert!(
+        refused(&source, |source| {
             stage(
                 &host,
                 &session,
-                &source,
+                source,
                 Some(snapshot(true)),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
         assert_eq!(session.document().manifest(), &before);
     }
 
@@ -543,17 +544,16 @@ fn hosted_automation_refuses_missing_revoked_stale_and_tampered_access() {
         let script = format!(
             "tool({{can:'change',run({{trackId}}){{ nota.set_tempo({{bpm:144}}); try {{nota.add_plugin_param_automation({bad});}} catch {{}} }}}})"
         );
-        assert!(
+        refused(&script, |source| {
             stage(
                 &host,
                 &session,
-                &script,
+                source,
                 Some(shared.to_string()),
                 live(),
-                &cancel
+                &cancel,
             )
-            .is_err()
-        );
+        });
     }
     let read_only = r#"tool({can:"read",run({trackId}){
         nota.add_plugin_param_automation({trackId,deviceIndex:1,paramId:"vst2-p41"});

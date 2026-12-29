@@ -8,13 +8,13 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::wire::{
-    DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations,
-};
+use crate::wire::{DESTROY_OPERATIONS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations};
 use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
 
 pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
 pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
+/// Box visits while one patch is lowered. A box can be reached along many paths.
+const MAX_VISITS: usize = 4 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct ToolPatchPorts {
@@ -456,7 +456,7 @@ fn lower(
         tools: BTreeMap::new(),
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
-        visit_budget: MAX_EDITS * 4,
+        visit_budget: MAX_VISITS,
         destructive: false,
         origins: line.map(|_| Vec::new()),
     };
@@ -574,16 +574,6 @@ fn lower(
         return Ok((None, patch.meta, None));
     }
     let mut output = String::new();
-    let mut limits = String::new();
-    if patch.blocks.iter().any(|block| {
-        matches!(
-            block.kind.as_str(),
-            "logic.repeat" | "logic.forEach" | "list.range"
-        )
-    }) {
-        writeln!(limits, "let remaining = {MAX_EDITS};").unwrap();
-        writeln!(limits, "function bounded(n) {{ if (!Number.isFinite(n) || n > {MAX_EDITS}) throw Error('Patch count limit exceeded'); return Math.max(0,n); }}").unwrap();
-    }
     if let Some(run) = run {
         let name = if patch.meta.name.is_empty() {
             "Patch tool"
@@ -605,7 +595,6 @@ fn lower(
             Value::Object(parameters)
         )
         .unwrap();
-        output.push_str(&limits);
         if let Some(map) = &mut graph.origins {
             for (offset, _) in map {
                 *offset += output.len();
@@ -617,7 +606,6 @@ fn lower(
     for event in events {
         let kind = event.kind.strip_prefix("event.").unwrap();
         writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
-        output.push_str(&limits);
         graph.follow(
             (&event.id, "fired"),
             &mut FlowScope::new(&event.id),
@@ -696,7 +684,8 @@ impl<'a> Graph<'a> {
                         format!("list_{name}.length")
                     } else {
                         let times = self.expr(id, "times", scope, &mut Vec::new(), json!(4))?;
-                        writeln!(out, "{{ const n_{name} = bounded(Math.floor({times}));").unwrap();
+                        writeln!(out, "{{ const n_{name} = Math.max(0,Math.floor({times}));")
+                            .unwrap();
                         format!("n_{name}")
                     };
                     writeln!(
@@ -704,12 +693,6 @@ impl<'a> Graph<'a> {
                         "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
                     )
                     .unwrap();
-                    if let Some(map) = &mut self.origins {
-                        map.push((out.len(), id));
-                    }
-                    out.push_str(
-                        "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
-                    );
                     let mut inner = scope.clone();
                     inner.loops.insert(id);
                     self.follow((id, "each"), &mut inner, out)?;
@@ -1112,7 +1095,7 @@ impl<'a> Graph<'a> {
             }
             "list.range" => {
                 let count = self.expr(id, "count", scope, path, json!(4))?;
-                format!("Array.from({{length:bounded(Math.ceil({count}))}},(_,i)=>i)")
+                format!("(n=>{{const r=[];for(let i=0;i<n;i++)r.push(i);return r;}})({count})")
             }
             "list.length" | "list.get" => {
                 let list = self.expr(id, "list", scope, path, Value::Null)?;
