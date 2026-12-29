@@ -373,6 +373,13 @@ impl Song {
                 .unwrap()
                 .push(json!({"kind":0}))
         });
+        on_track("MIDI effect parameter", |t| {
+            t["midiEffects"][0]["params"] = json!([30.0])
+        });
+        on_track("delete a MIDI effect", |t| t["midiEffects"] = json!([]));
+        on_track("add a modulator", |t| {
+            t["modulators"] = json!([{"id":9,"kind":1}])
+        });
         on_track("bypass a MIDI effect", |t| {
             t["midiEffects"][0]["bypassed"] = json!(true)
         });
@@ -384,6 +391,9 @@ impl Song {
         });
         on_track("move a clip", |t| {
             t["midiClips"][1]["startBeat"] = json!(3.0)
+        });
+        on_track("delete a clip", |t| {
+            t["midiClips"].as_array_mut().unwrap().remove(1);
         });
         on_track("split a clip", |t| {
             t["midiClips"][1]["lengthBeats"] = json!(1.0);
@@ -401,12 +411,33 @@ impl Song {
         on_track("volume automation", |t| {
             t["automation"] = json!([{"kind":0,"points":[{"beat":0.0,"value":0.0}]}])
         });
+        on_track("effect automation", |t| {
+            t["automation"] = json!([{"target":2,"deviceIndex":0,"paramIndex":0,
+                "points":[{"beat":0.0,"value":0.25},{"beat":8.0,"value":0.5}]}])
+        });
         on_track("volume and pan", |t| t["pan"] = json!(0.5));
         on_track("mute", |t| t["mute"] = json!(true));
         on_track("main output", |t| t["mainOutput"] = json!(-1));
         let mut on_audio = |name, edit: Box<dyn Fn(&mut Value)>| {
             edits.push((name, Box::new(move |tracks| edit(&mut tracks[1]))));
         };
+        on_audio(
+            "warp an audio clip",
+            Box::new(|t| {
+                t["audioClips"][0]["warpEnabled"] = json!(1);
+                t["audioClips"][0]["warpBeats"] = json!(12.0);
+            }),
+        );
+        on_audio(
+            "split an audio clip",
+            Box::new(|t| {
+                let clips = t["audioClips"].as_array_mut().unwrap();
+                clips.push(clips[0].clone());
+                clips[0]["lengthFrames"] = json!(48_000);
+                clips[1]["startBeat"] = json!(2.0);
+                clips[1]["sourceOffsetFrames"] = json!(48_000);
+            }),
+        );
         on_audio(
             "add an audio clip",
             Box::new(move |t| {
@@ -418,6 +449,7 @@ impl Song {
         );
         for (name, key, value) in [
             ("move an audio clip", "startBeat", json!(1.5)),
+            ("audio clip length", "lengthFrames", json!(120_000)),
             ("audio clip gain", "gain", json!(0.5)),
             ("audio clip fade", "fadeInBeats", json!(3.0)),
         ] {

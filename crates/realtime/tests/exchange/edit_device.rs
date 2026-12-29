@@ -441,10 +441,12 @@ fn a_key_input_hears_the_notes_that_its_source_holds() {
 #[test]
 fn writing_out_the_default_synth_keeps_its_notes() {
     let song = |instrument| with_track(&ProjectDocument::new(), held(instrument));
-    let (implicit, explicit) = (song(json!({})), song(json!({"kind":0})));
-    let plain = play_through(&[&implicit, &implicit]);
-    let edited = play_through(&[&implicit, &explicit]);
-    assert_same(&edited[1], &plain[1], "the default synth");
+    let explicit = song(json!({"kind":0}));
+    for implicit in [song(json!({})), song(Value::Null)] {
+        let plain = play_through(&[&implicit, &implicit]);
+        let edited = play_through(&[&implicit, &explicit, &implicit]);
+        assert_same(&edited[1], &plain[1], "the default synth");
+    }
 }
 
 #[test]
@@ -961,5 +963,43 @@ fn a_live_key_follows_its_track_to_another_place() {
         let actual = play(true, released_before_edit);
         assert_same(&actual, &play(false, released_before_edit), "live key");
         assert_eq!(peak(&actual[actual.len() - BLOCK..]), 0.0, "the key hangs");
+    }
+}
+
+#[test]
+fn a_scene_signature_lasts_until_the_song_gets_another_one() {
+    // A scene and a hand edit set the same field, and the last one counts
+    // (session/EngineSessionScenes.cpp 379 and core/EngineTransport.cpp 184).
+    let song = |numerator: u8, volume: f64| {
+        let notes = json!([{"pitch":60,"length":16.0}]);
+        let manifest = json!({
+            "formatVersion":39,"sceneCount":1,
+            "transport":{"bpm":120,"timeSigNumerator":numerator,"timeSigDenominator":4},
+            "session":{"launchQuant":0.0,"scenes":[{"index":0,"sigNum":7,"sigDen":8}]},
+            "tracks":[{"type":1,"volume":volume,"instrument":{"kind":0},
+                "sessionSlots":[{"scene":0,"lengthBeats":16.0,"notes":notes}]}]
+        });
+        ProjectDocument::new().with_manifest(manifest).unwrap()
+    };
+    let songs = [song(4, 1.0), song(4, 0.5), song(5, 0.5), song(4, 0.5)];
+    let (mut control, mut audio) = connect(Renderer::prepare(&songs[0], RATE).unwrap(), FIRST);
+    control.play();
+    control.queue_scene(FIRST, 0).unwrap();
+    render(&mut audio, 8 * BLOCK);
+    let heard = |control: &ndms_realtime::Control| {
+        let meter = control.snapshot().session_meter?;
+        Some((meter.numerator, meter.denominator))
+    };
+    assert_eq!(heard(&control), Some((7, 8)));
+    for (index, expected) in [(1, Some((7, 8))), (2, None), (3, None)] {
+        let next = Renderer::prepare(&songs[index], RATE).unwrap();
+        let map = map(&songs[index - 1], &songs[index]);
+        control
+            .publish_edit(revision(index as u64), next, map)
+            .unwrap();
+        let pcm = render(&mut audio, 8 * BLOCK);
+        assert_eq!(heard(&control), expected, "edit {index}");
+        assert!(peak(&pcm) > 1e-3, "the slot plays on");
+        control.reclaim();
     }
 }

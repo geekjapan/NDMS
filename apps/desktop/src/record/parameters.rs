@@ -933,7 +933,7 @@ impl Desktop {
                 self.playback.release_recorded_tempo();
                 crate::playback::GraphChange::Tempo
             } else {
-                crate::playback::GraphChange::Replace
+                crate::playback::GraphChange::Edit
             };
             self.revision_changed_for_graph(ctx, change);
         }

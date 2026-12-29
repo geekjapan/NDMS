@@ -15,7 +15,7 @@ use ndms_racks::{
     grouping::{Family, same_devices},
     match_rows,
 };
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMarker, TempoMap};
 use serde_json::Value;
 
 use crate::{RackAddress, Renderer, TrackMap, TrackSource, rack::load as load_rack};
@@ -73,7 +73,9 @@ pub struct GraphMap {
     scenes: Box<[Option<usize>]>,
     /// The schedules of two tempo maps do not line up at a frame.
     same_tempo: bool,
-    pub(crate) same_signature: bool,
+    /// A scene and a hand edit set the same signature, and the last one counts
+    /// (session/EngineSessionScenes.cpp 379 and core/EngineTransport.cpp 184).
+    same_signature: bool,
 }
 
 /// Where the voices of a track come from.
@@ -158,7 +160,12 @@ const NOT_PLAYED: [&str; 10] = [
 ];
 
 fn same_except(old: &Value, next: &Value, ignored: &[&str]) -> bool {
-    let (Some(old), Some(next)) = (old.as_object(), next.as_object()) else {
+    // A project can leave out a device that has only default values.
+    let empty = serde_json::Map::new();
+    let [Some(old), Some(next)] = [old, next].map(|value| match value {
+        Value::Null => Some(&empty),
+        value => value.as_object(),
+    }) else {
         return old == next;
     };
     let ignored = |key: &str| NOT_PLAYED.contains(&key) || ignored.contains(&key);
@@ -341,7 +348,7 @@ impl GraphMap {
             regrouped: regrouped.into(),
             scenes: scene_rows(previous, next, &tracks),
             same_tempo: same_tempo(previous.document, next.document),
-            same_signature: signature(previous.document) == signature(next.document),
+            same_signature: base_signature(previous.document) == base_signature(next.document),
             tracks,
         }
     }
@@ -467,14 +474,13 @@ impl GraphMap {
     }
 }
 
+fn base_signature(document: &ProjectDocument) -> MeterMarker {
+    MeterMarker::base(document.manifest())
+}
+
 fn same_tempo(old: &ProjectDocument, next: &ProjectDocument) -> bool {
     let tempo = |document: &ProjectDocument| TempoMap::from_manifest(document.manifest()).ok();
     tempo(old).is_some_and(|map| tempo(next) == Some(map))
-}
-
-fn signature(document: &ProjectDocument) -> [&Value; 2] {
-    let transport = &document.manifest()["transport"];
-    ["timeSigNumerator", "timeSigDenominator"].map(|key| &transport[key])
 }
 
 /// Match the scenes, which have no ID, by what they hold on the tracks that both graphs have.
@@ -694,7 +700,16 @@ fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
     }
     // The controls of a Sampler or Grain are also part of its sampler.
     let compatible = same_except(before, after, &["state", "params", "kind", "sampler"])
-        && same_except(&before["sampler"], &after["sampler"], &["params"])
+        // A Grain reads its root while it plays (devices/EngineDevices.cpp 497-504).
+        && same_except(
+            &before["sampler"],
+            &after["sampler"],
+            if kind == 10 {
+                &["params", "rootNote"]
+            } else {
+                &["params"]
+            },
+        )
         && ndms_instruments::compatible_control_edit(
             kind as i32,
             (old.document, before),
@@ -824,9 +839,11 @@ impl Renderer {
         let (frame, phase) = (previous.position, previous.tempo.sample_phase());
         if let Some(next) = &mut self.midi {
             if let Some(old) = &mut previous.midi {
+                let scene = old.player.scene_meter().filter(|_| map.same_signature);
                 if !next.continue_edit(old, map, frame, phase) {
                     return false;
                 }
+                next.player.set_scene_meter(scene);
             } else {
                 next.seek(frame, phase, false, false);
             }

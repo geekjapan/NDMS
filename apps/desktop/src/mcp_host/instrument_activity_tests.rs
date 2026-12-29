@@ -357,7 +357,7 @@ fn a_mosaic_reports_its_files_while_they_load() {
         )
         .unwrap();
     session.commit_preview(preview).unwrap();
-    app.revision_changed_for_graph(&ctx, crate::GraphChange::Replace);
+    app.revision_changed_for_graph(&ctx, crate::GraphChange::Edit);
 
     // Samples already in memory report nothing, so stand in for a graph at its first file.
     let latest = std::sync::Arc::clone(&app.playback.pending_mosaic().latest);
