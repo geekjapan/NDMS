@@ -613,7 +613,10 @@ impl Entry {
             if let Some(key) = summary.key {
                 parts.push(key.short().into());
             }
-            parts.push(time_text(summary.seconds, 0));
+            if summary.length_beats > 0.0 {
+                let seconds = summary.length_beats * 60.0 / summary.bpm;
+                parts.push(time_text(seconds.round_ties_even(), 0));
+            }
             parts.push(if summary.tracks == 1 {
                 "1 track".into()
             } else {
@@ -630,7 +633,8 @@ impl Entry {
 struct Summary {
     bpm: f64,
     key: Option<ProjectKey>,
-    seconds: f64,
+    // End of the last arrangement clip at the project's own tempo, as Nota counts it.
+    length_beats: f64,
     tracks: usize,
 }
 
@@ -719,7 +723,7 @@ fn read_summary(
         return None;
     }
     let key = transport["key"].as_str().and_then(ProjectKey::parse);
-    let tempo = TempoMap::from_manifest(&manifest).ok()?;
+    let tempo = TempoMap::constant(bpm).ok()?;
     let mut geometry = BTreeMap::new();
     let mut end = 0.0_f64;
     let mut tracks = 0;
@@ -767,11 +771,10 @@ fn read_summary(
             }
         }
     }
-    let seconds = tempo.seconds_at(end);
-    seconds.is_finite().then_some(Summary {
+    end.is_finite().then_some(Summary {
         bpm,
         key,
-        seconds,
+        length_beats: end,
         tracks,
     })
 }
