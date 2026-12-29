@@ -551,6 +551,8 @@ impl Connections {
                     solo[target] = true;
                 }
             }
+            // Bus effects can still ring out. This exemption must not propagate solo.
+            solo[source] |= matches!(strips[source].kind, Kind::Group | Kind::Return);
         }
         Ok(Self {
             ancestors,
