@@ -1028,12 +1028,13 @@ impl Effect {
     }
 
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.
-    pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) {
+    /// Returns whether the DSP moved.
+    pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) -> bool {
         if self.id != previous.id
             || self.latency_frames() != previous.latency_frames()
             || self.observation.is_some() && previous.observation.is_none()
         {
-            return;
+            return false;
         }
         if let (Some(processor), Some(actions)) = (&mut previous.processor, &mut previous.actions) {
             actions.drain(|action| {
@@ -1051,13 +1052,14 @@ impl Effect {
                 &mut previous.processor,
                 &self.observation,
             ) else {
-                return;
+                return false;
             };
             if !next.swap_prepared_observation(old.as_mut()) {
-                return;
+                return false;
             }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
+        true
     }
 
     /// Take over the state of the same device after an edit. Call it on the audio thread.
@@ -1103,14 +1105,6 @@ impl Effect {
             });
         }
         std::mem::swap(next, old);
-    }
-
-    /// This running device replaced a prepared one. Keep its own reader, and send the readers
-    /// of the prepared device to it.
-    pub fn adopt_observer_from(&mut self, prepared: &Self) {
-        if let Some(observation) = &prepared.observation {
-            observation.disconnect();
-        }
     }
 
     /// Attach an observer on the control thread before this effect runs.

@@ -8,6 +8,7 @@ use std::{
 };
 
 use eframe::egui::{Context, Grid, Ui};
+use ndms_engine::TrackMap;
 use ndms_io::gamepad::{self, ButtonEdge, Device, Event, Gamepad, PadId, Poll};
 use ndms_midi::MidiEventKind;
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
@@ -86,8 +87,7 @@ impl Route {
         self.project.generation == other.project.generation
             && self.tracks == other.tracks
             && self.take == other.take
-            && (self.take.is_some()
-                || (self.project == other.project && self.live.is_some() == other.live.is_some()))
+            && (self.take.is_some() || self.live.is_some() == other.live.is_some())
     }
 }
 
@@ -111,20 +111,21 @@ pub(super) fn host_time() -> u64 {
 }
 
 impl Gamepads {
-    pub(super) fn advance_fold(&mut self, previous: GraphStamp, next: GraphStamp) {
-        self.continue_route(previous, next);
+    pub(super) fn follow(
+        &mut self,
+        previous: GraphStamp,
+        next: GraphStamp,
+        tracks: Option<&TrackMap>,
+    ) {
         if let Some(route) = &mut self.route
             && route.live == Some(previous)
         {
             route.live = Some(next);
-        }
-    }
-
-    pub(super) fn continue_route(&mut self, previous: GraphStamp, next: GraphStamp) {
-        if let Some(route) = &mut self.route
-            && route.project == previous
-        {
-            route.project = next;
+            if let Some(tracks) = tracks {
+                route.tracks = (route.tracks.iter())
+                    .filter_map(|&track| tracks.next(track))
+                    .collect();
+            }
         }
     }
 
@@ -458,43 +459,6 @@ impl Typing {
 }
 
 impl super::super::Playback {
-    pub(super) fn gamepad_graph(
-        &self,
-        session: &ndms_session::ProjectSession,
-    ) -> Option<GraphStamp> {
-        let target = super::stamp(session);
-        if self.studio_ready(session) {
-            Some(target)
-        } else if self
-            .routing_release
-            .as_ref()
-            .is_some_and(|release| release.target == target)
-        {
-            // Compatible routing keeps the old track indexes until the prepared graph arrives.
-            self.snapshot
-                .filter(|snapshot| {
-                    snapshot.stamp.generation == target.generation
-                        && !snapshot.closed
-                        && !snapshot.faulted
-                        && !snapshot.render_faulted
-                })
-                .map(|snapshot| snapshot.stamp)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn continue_gamepad_route(&mut self, previous: GraphStamp, next: GraphStamp) {
-        if self.output.is_none()
-            || self
-                .routing_release
-                .as_ref()
-                .is_some_and(|release| release.target == next)
-        {
-            self.typing.gamepads.continue_route(previous, next);
-        }
-    }
-
     pub(crate) fn show_gamepads(&self, ui: &mut Ui, language: Language) {
         self.typing.gamepads.show(ui, language);
     }

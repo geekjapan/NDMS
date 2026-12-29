@@ -2,7 +2,7 @@
 
 //! What keeps playing while the project is edited, from the action to the rendered blocks.
 
-use eframe::egui::Context;
+use eframe::egui::{Context, Event, Key, RawInput};
 use ndms_project::ProjectDocument;
 use ndms_session::{
     AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, TrackId, TrackKind,
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Playback, SlotState, stamp};
 use crate::arrangement::TrackEdit;
+use crate::midi_inputs::Subscription;
 use crate::studio::StudioPlayback;
 use crate::{Action, Desktop};
 
@@ -374,4 +375,243 @@ fn another_project_takes_nothing_over() {
     run.app.replace(document, &run.ctx);
     let next = super::GraphSource::new(run.session(), run.session().document().clone());
     assert!(next.after(&old).is_none());
+}
+
+/// A player at the keyboard of the computer, a gamepad or a MIDI keyboard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hands {
+    Computer,
+    Gamepad,
+    Midi,
+}
+
+const PORT: i32 = -35;
+
+/// The armed track plays only what the hands hold.
+struct Player {
+    run: Run,
+    hands: Hands,
+    port: Subscription,
+    held: [bool; 2],
+}
+
+impl Player {
+    fn new(hands: Hands) -> Self {
+        let mut song = song();
+        song["tracks"][1]["midiClips"] = json!([]);
+        song["tracks"][1]["midiEffects"] = json!([]);
+        song["tracks"][1]["armed"] = json!(true);
+        let mut run = Run::new(song);
+        run.app.settings.current.synthetic_gamepads = true;
+        run.app.settings.current.gamepad_enabled = hands == Hands::Gamepad;
+        run.app
+            .settings
+            .current
+            .set_performance_midi_input(PORT, hands == Hands::Midi);
+        let mut player = Self {
+            run,
+            hands,
+            port: Subscription::synthetic_for_test(),
+            held: [false; 2],
+        };
+        player.play(2);
+        player
+    }
+
+    /// One frame of the interface, then one block of the callback.
+    fn play(&mut self, blocks: usize) {
+        for _ in 0..blocks {
+            self.frame(vec![]);
+            self.run.play(1);
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        let app = &mut self.run.app;
+        let ctx = &self.run.ctx;
+        if self.hands == Hands::Gamepad {
+            let sample = ndms_io::gamepad::Sample {
+                token: 1,
+                name: c"Synthetic pad",
+                buttons: std::array::from_fn(|button| self.held.get(button) == Some(&true)),
+                axes: [0.0; 6],
+            };
+            app.playback
+                .sample_gamepads(&[sample], ndms_io::midi_host_time());
+        }
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.typing_input(ctx));
+        let port = &self.port;
+        app.poll_performance_midi(ctx, |_| Ok(port.musical_peer_for_test()));
+        assert_eq!(app.playback.error, None);
+    }
+
+    fn midi(&mut self, bytes: [u8; 3]) {
+        let [status, first, second] = bytes;
+        let word = u32::from_be_bytes([0x20, status, first, second]);
+        let packet = ndms_io::MidiEvent::new(ndms_io::midi_host_time(), &[word]).unwrap();
+        self.port.queue_packet_for_test(packet);
+    }
+
+    fn hold(&mut self, key: usize, down: bool) {
+        self.held[key] = down;
+        let mut events = vec![];
+        match self.hands {
+            Hands::Computer => events.push(Event::Key {
+                key: [Key::A, Key::D][key],
+                physical_key: None,
+                pressed: down,
+                repeat: false,
+                modifiers: Default::default(),
+            }),
+            Hands::Gamepad => {}
+            Hands::Midi => self.midi([0x90, [60, 64][key], if down { 96 } else { 0 }]),
+        }
+        self.frame(events);
+    }
+
+    /// Hold a key through the edit, and press another one while its graph is prepared.
+    fn play_through(mut self, edit: Option<&dyn Fn(&Run) -> Action>) -> Vec<f32> {
+        self.hold(0, true);
+        self.play(BEFORE);
+        if let Some(edit) = edit {
+            let action = edit(&self.run);
+            self.run.app.dispatch(action, &self.run.ctx);
+            assert!(self.run.playback().pending.is_some());
+        }
+        self.hold(1, true);
+        self.run.app.playback.wait_for_prepared_graph();
+        self.run.tick();
+        self.play(AFTER);
+        if self.hands == Hands::Midi {
+            self.midi([0xb0, 64, 127]);
+        }
+        self.hold(1, false);
+        self.play(AFTER);
+        if edit.is_some() {
+            self.run.edit(Action::Undo);
+        }
+        self.play(AFTER);
+        if self.hands == Hands::Midi {
+            self.midi([0xb0, 64, 0]);
+        }
+        self.hold(0, false);
+        self.play(2 * AFTER);
+        self.run.audio
+    }
+}
+
+/// An edit never drops a key press (recording/EngineRecordingMidi.cpp 62-80).
+#[test]
+fn held_keys_outlast_edits_elsewhere_and_a_press_during_an_edit_sounds() {
+    let first = |run: &Run| run.track(0);
+    let one = |command| Action::Commands(vec![command]);
+    type Edit<'a> = (&'a str, Box<dyn Fn(&Run) -> Action + 'a>);
+    let edits: Vec<Edit> = vec![
+        (
+            "move the armed track",
+            Box::new(|run| {
+                one(Command::MoveTrack {
+                    track: first(run),
+                    index: 1,
+                })
+            }),
+        ),
+        (
+            "delete the track above",
+            Box::new(|run| one(Command::DeleteTrack { track: first(run) })),
+        ),
+        (
+            "group the track above",
+            Box::new(|run| {
+                one(Command::GroupTracks {
+                    tracks: vec![first(run)],
+                })
+            }),
+        ),
+        (
+            "add an effect",
+            Box::new(|run| {
+                one(Command::InsertDevice {
+                    track: first(run),
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 2,
+                    index: 0,
+                })
+            }),
+        ),
+        (
+            "change a volume",
+            Box::new(|run| {
+                one(Command::SetVolume {
+                    track: first(run),
+                    value: 0.5,
+                })
+            }),
+        ),
+    ];
+    for hands in [Hands::Computer, Hands::Gamepad, Hands::Midi] {
+        let plain = Player::new(hands).play_through(None);
+        let block = |n: usize| peak(&plain[n * 1024..(n + 1) * 1024]);
+        assert!(block(BEFORE) > 1e-3, "{hands:?}: the held key is silent");
+        for (name, edit) in &edits {
+            let audio = Player::new(hands).play_through(Some(edit));
+            let differs = audio.iter().zip(&plain).position(|(a, b)| a != b);
+            assert_eq!(
+                differs.map(|sample| sample / 1024),
+                None,
+                "{hands:?}, {name}: first changed block"
+            );
+        }
+    }
+}
+
+/// Nota launches on the running tracks at once (session/EngineSession.cpp 187-228).
+#[test]
+fn a_clip_launched_around_an_edit_starts_where_its_scene_is_now() {
+    let edits: [fn(&Run) -> Command; 3] = [
+        |run| Command::DeleteTrack {
+            track: run.track(0),
+        },
+        |_| Command::InsertSessionScene { scene: 0 },
+        |run| Command::SetVolume {
+            track: run.track(0),
+            value: 0.5,
+        },
+    ];
+    for edit in edits {
+        for launched_first in [true, false] {
+            let mut run = Run::new(song());
+            run.play(BEFORE);
+            let track = run.track(1);
+            let command = edit(&run);
+            let name = format!("{command:?}, launched first: {launched_first}");
+            let launch = |scene| Action::Studio(StudioPlayback::LaunchSlot { track, scene });
+            if launched_first {
+                // The callback has not run since the launch when the edit is published.
+                run.app.dispatch(launch(1), &run.ctx);
+                run.app
+                    .dispatch(Action::Commands(vec![command.clone()]), &run.ctx);
+            } else {
+                run.app
+                    .dispatch(Action::Commands(vec![command.clone()]), &run.ctx);
+                let moved = matches!(command, Command::InsertSessionScene { .. });
+                run.app.dispatch(launch(1 + usize::from(moved)), &run.ctx);
+            }
+            assert!(run.playback().pending.is_some(), "{name}");
+            run.app.playback.wait_for_prepared_graph();
+            run.tick();
+            run.play(8);
+            let row = run.session().track_index(track).unwrap();
+            let scene = match command {
+                Command::InsertSessionScene { .. } => 2,
+                _ => 1,
+            };
+            assert_eq!(run.slots(), [(row, Some(scene))], "{name}");
+            assert!(run.app.modal.is_none(), "{name}");
+        }
+    }
 }
