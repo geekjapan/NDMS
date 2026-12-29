@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{Command, ProjectSession, Section, Stamp};
+use ndms_session::{Command, ProjectSession, Section, SessionError, Stamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,6 +15,61 @@ struct WireSection {
     name: String,
     #[serde(default)]
     automatic: bool,
+}
+
+/// Say which section cannot take its content along, and why (ProjectTools.cs:93-110). None when
+/// the reason lies in the content.
+fn section_refusal(name: &str, args: &Value, session: &ProjectSession) -> Option<String> {
+    let what = match name {
+        "move_section" => "move with its content",
+        "duplicate_section_with_content" => "be duplicated with its content",
+        "delete_section_with_content" => "be deleted with its content",
+        _ => return None,
+    };
+    let index = super::index(args, "index").ok()?;
+    let boundary = (name == "move_section")
+        .then(|| super::index(args, "toBoundary").ok())
+        .flatten();
+    if let Some(boundary) = boundary.filter(|&at| at == index || at == index + 1) {
+        return Some(format!(
+            "Section {index} is already at boundary {boundary}."
+        ));
+    }
+    let listed = arrangement::query("list_sections", &json!({}), session).ok()?;
+    let sections: Vec<Section> = listed
+        .as_array()?
+        .iter()
+        .map(|row| Section {
+            start_beat: row["startBeat"].as_f64().unwrap_or(0.0),
+            length_beats: row["lengthBeats"].as_f64().unwrap_or(0.0),
+            name: String::new(),
+            automatic: true,
+        })
+        .collect();
+    let count = sections.len();
+    let Some(section) = sections.get(index) else {
+        return Some(format!(
+            "There is no section {index} (list_sections has {count})."
+        ));
+    };
+    let mut others = sections.iter().enumerate().filter(|(at, _)| *at != index);
+    if others.any(|(_, other)| section.overlaps(other)) {
+        return Some(format!(
+            "Section {index} overlaps another section, so it can't {what}; separate them first with set_sections."
+        ));
+    }
+    let cut = |boundary: usize| {
+        boundary > count
+            || sections.get(boundary).is_some_and(|at| {
+                let start = at.start_beat;
+                sections
+                    .iter()
+                    .any(|s| start > s.start_beat + 1e-6 && start < s.end_beat() - 1e-6)
+            })
+    };
+    boundary
+        .is_some_and(cut)
+        .then(|| format!("Section {index} can't {what} there."))
 }
 
 pub(super) fn edit(
@@ -100,7 +155,14 @@ pub(super) fn edit(
         },
         _ => return Err("Unsupported project setting".into()),
     };
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    session
+        .apply(stamp, &[command])
+        .map_err(|error| match error {
+            SessionError::InvalidEdit(_) => {
+                section_refusal(name, args, session).unwrap_or_else(|| session_error(error))
+            }
+            error => session_error(error),
+        })?;
     match name {
         "set_sections"
         | "move_section"

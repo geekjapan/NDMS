@@ -126,17 +126,17 @@ fn owner_at<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    let transport = TransportView {
+        playing,
+        position_beats: 2.5,
+    };
+    // The first call is refused until the owner has published a revision.
+    server.poll_with_transport(session, transport);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
         let deadline = Instant::now() + TIMEOUT;
         while !handle.is_finished() && Instant::now() < deadline {
-            server.poll_with_transport(
-                session,
-                TransportView {
-                    playing,
-                    position_beats: 2.5,
-                },
-            );
+            server.poll_with_transport(session, transport);
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()
@@ -2480,6 +2480,69 @@ fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
                 .any(|row| row == &json!({"scene":3,"trackId":audio}))
         );
     });
+}
+
+#[test]
+fn f2213_a_refused_section_edit_names_the_section_and_the_reason() {
+    // ProjectTools.cs:93-110.
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let refused = |name, args| {
+            let reply = client.tool(name, args, None);
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            refused("delete_section_with_content", json!({"index":0})),
+            "There is no section 0 (list_sections has 0)."
+        );
+        let sections = json!({"sections":[
+            {"startBeat":0,"lengthBeats":4,"name":"Intro"},
+            {"startBeat":4,"lengthBeats":4,"name":"Verse"},
+            {"startBeat":6,"lengthBeats":4,"name":"Chorus"},
+            {"startBeat":12,"lengthBeats":4,"name":"Outro"},
+        ]});
+        result(&client.tool("set_sections", sections, None));
+        for (name, args, reason) in [
+            (
+                "move_section",
+                json!({"index":1,"toBoundary":2}),
+                "Section 1 is already at boundary 2.",
+            ),
+            (
+                "move_section",
+                json!({"index":1,"toBoundary":0}),
+                "Section 1 overlaps another section, so it can't move with its content; separate them first with set_sections.",
+            ),
+            (
+                "duplicate_section_with_content",
+                json!({"index":2}),
+                "Section 2 overlaps another section, so it can't be duplicated with its content; separate them first with set_sections.",
+            ),
+            (
+                "delete_section_with_content",
+                json!({"index":4}),
+                "There is no section 4 (list_sections has 4).",
+            ),
+            (
+                "move_section",
+                json!({"index":0,"toBoundary":2}),
+                "Section 0 can't move with its content there.",
+            ),
+            (
+                "move_section",
+                json!({"index":0,"toBoundary":9}),
+                "Section 0 can't move with its content there.",
+            ),
+        ] {
+            assert_eq!(refused(name, args), reason);
+        }
+    });
+    assert!(session.document().manifest()["sections"].is_array());
 }
 
 #[test]
