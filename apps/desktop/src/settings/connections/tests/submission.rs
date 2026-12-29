@@ -64,6 +64,8 @@ fn f2082_only_local_cards_offer_submission_and_require_separate_approval() {
     assert!(node(&review, "Open pull request").unwrap().1.is_disabled());
     assert!(node(&review, "GitHub · @mock-user").is_some());
     assert!(node(&review, "Synthetic Night").is_some());
+    screen.click("Open pull request");
+    assert_eq!(screen.server.count(), 3);
     screen.click("I own this theme and agree to publish it.");
     let review = screen.until("Open pull request");
     assert!(!node(&review, "Open pull request").unwrap().1.is_disabled());
@@ -394,4 +396,64 @@ fn f2082_cancelling_during_fork_creation_stops_before_a_commit() {
         screen.server.calls.lock().unwrap()[8].uri().path(),
         format!("{UPSTREAM}/forks")
     );
+}
+
+#[test]
+fn f2082_keyboard_opens_japanese_review_of_light_theme_fonts_and_radii() {
+    let mut screen = Screen::new(None);
+    screen.settings.current.language = crate::settings::Language::Japanese;
+    let path = screen.theme();
+    let mut data = theme::templates().studio.data().clone();
+    data["formatVersion"] = json!(3);
+    data["id"] = json!("synthetic-light");
+    data["name"] = json!("合成テーマ");
+    data["kind"] = json!("light");
+    data["font"] = json!({"family":"  Fixture Sans ", "values":"Fixture Mono"});
+    data["radius"] = json!({"scale":1, "steps":{"field":3}});
+    fs::write(path, data.to_string()).unwrap();
+    screen.click("テーマを再読み込み");
+    let frame = screen.until("合成テーマ");
+    let target = node(&frame, "合成テーマ").unwrap().0;
+    screen.draw(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            target,
+            action: accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    screen.draw(vec![Event::Key {
+        key: egui::Key::F10,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    }]);
+    screen.click("テーマを投稿…");
+    screen.server.grant();
+    screen.click("GitHub に接続");
+    screen.until("テーマの投稿内容を確認");
+    screen.click("公開する JSON を確認");
+    let frame = screen.draw(vec![]);
+    let doc = frame
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.value())
+        .find_map(|s| {
+            serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)
+        })
+        .unwrap();
+    assert_eq!(doc["formatVersion"], 3);
+    assert_eq!(doc["kind"], "light");
+    assert_eq!(
+        doc["font"],
+        json!({"family":"Fixture Sans","values":"Fixture Mono"})
+    );
+    assert_eq!(doc["radius"], json!({"steps":{"field":3}}));
+    screen.click("投稿をキャンセル");
+    assert_eq!(screen.server.count(), 3);
 }
