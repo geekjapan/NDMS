@@ -1233,6 +1233,55 @@ fn chamber_impulse_response_keeps_the_approved_four_channels() {
 }
 
 #[test]
+fn multichannel_impulse_responses_load_only_into_a_chamber() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (channels, kept, quad) in [(3, 2, false), (6, 4, true)] {
+        let mut session = ProjectSession::new(document(json!([
+            {"type":0,"devices":[{"builtinKind":20}]}
+        ])));
+        let prepare = |session: &ProjectSession, call: &str| {
+            let source = format!(
+                "tool({{can:'change',run() {{ const trackId = nota.get_overview().tracks[0].id;
+                const {{path}} = nota.search_samples({{}}).samples[0]; return {call}; }}}});"
+            );
+            host.approve(Fingerprint::of(&source).unwrap());
+            host.prepare(session, &source, json!({}))
+                .unwrap()
+                .with_shared_samples(shared_catalog(), || true)
+                .unwrap()
+                .with_sample_import("ndms-sample:a1".into(), None, move || {
+                    let left = pcm_audio(2, 48_000, 64, &[16_384, -8192]);
+                    let right = quad.then(|| pcm_audio(2, 48_000, 64, &[-24_576, 32_767]));
+                    Ok(PreparedAudio::stage_chamber_ir(
+                        left.audio().clone(),
+                        channels,
+                        right.map(|right| right.audio().clone()),
+                    )
+                    .unwrap())
+                })
+                .unwrap()
+        };
+        let run = prepare(&session, "nota.add_sampler_track({path})");
+        assert!(host.execute(run, &cancel).is_err());
+        let run = prepare(
+            &session,
+            "nota.load_device_file({trackId,deviceIndex:0,path})",
+        );
+        let edit = host.execute(run, &cancel).unwrap();
+        let committed = host.commit(&mut session, edit, &cancel).unwrap();
+        assert_eq!(committed.result, true);
+        let row = &session.document().manifest()["tracks"][0]["devices"][0];
+        let state = session
+            .document()
+            .resolve_bundle_file(row["state"].as_str().unwrap())
+            .unwrap();
+        let bytes = fs::read(state).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), kept);
+    }
+}
+
+#[test]
 fn chamber_impulse_response_rejects_invalid_or_unapproved_calls_atomically() {
     let host = host();
     let cancel = Cancellation::default();

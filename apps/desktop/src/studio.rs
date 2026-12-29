@@ -12,6 +12,7 @@ use crate::workspace_ui::dock::TrackHeadersSide;
 mod authoring;
 mod cell_edit;
 mod cv;
+pub(crate) use cv::{CvPort, CvPorts};
 mod launcher;
 mod routing;
 pub(crate) use routing::{Activity, RoutingMeters};

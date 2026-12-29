@@ -44,6 +44,17 @@ enum Mode {
     },
 }
 
+/// Beats to scroll in a frame for a drag at `x`, from 0.3 to 2 by how deep it is in the 40 points
+/// at either side.
+pub(super) fn edge_scroll(ui: &Ui, x: f32, rect: Rect) -> f64 {
+    let depth = (x - (rect.right() - 40.)).max(0.) - (rect.left() + 40. - x).max(0.);
+    if depth == 0. {
+        return 0.;
+    }
+    ui.ctx().request_repaint();
+    f64::from(depth.signum()) * f64::from(depth.abs() / 40.).clamp(0.15, 1.) * 2.
+}
+
 fn display_name(section: &Section, index: usize) -> String {
     if section.automatic {
         format!("Section {}", index + 1)
@@ -191,10 +202,8 @@ impl Lane {
         }) else {
             return 0.;
         };
-        let depth = (x - (rect.right() - 40.)).max(0.) - (rect.left() + 40. - x).max(0.);
-        if start == stamp && depth != 0. {
-            ui.ctx().request_repaint();
-            f64::from(depth.signum()) * f64::from(depth.abs() / 40.).clamp(0.15, 1.) * 2.
+        if start == stamp {
+            edge_scroll(ui, x, rect)
         } else {
             0.
         }

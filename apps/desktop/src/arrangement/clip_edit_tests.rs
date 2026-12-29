@@ -180,6 +180,33 @@ fn f0170_shift_click_and_duplicate_keep_spacing_and_reselect_the_whole_copy() {
 }
 
 #[test]
+fn f0170_each_shift_click_selects_the_rectangle_from_the_last_clicked_clip() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1, "midiClips":[{"startBeat":1,"lengthBeats":1,"name":"First"},
+            {"startBeat":5,"lengthBeats":1,"name":"Second"}]},
+        {"type":1, "midiClips":[{"startBeat":1,"lengthBeats":1,"name":"Below"},
+            {"startBeat":8,"lengthBeats":1,"name":"Third"}]}
+    ]));
+    let initial = ui.frame(vec![]);
+    let center = |name| bounds(control(&initial, name).1).center();
+    let shift_click = |ui: &mut Harness, name| {
+        let at = center(name);
+        clip_press(ui, at, Modifiers::SHIFT);
+        ui.frame_with_modifiers(vec![pointer(at, false)], Modifiers::SHIFT);
+        let mut titles: Vec<_> = ui.selected_titles().iter().map(|t| t.to_string()).collect();
+        titles.sort();
+        titles
+    };
+    click_control(&mut ui, &initial, "First");
+    assert_eq!(shift_click(&mut ui, "Second"), ["First", "Second"]);
+    assert_eq!(shift_click(&mut ui, "Third"), ["Second", "Third"]);
+    assert_eq!(
+        shift_click(&mut ui, "First"),
+        ["Below", "First", "Second", "Third"]
+    );
+}
+
+#[test]
 fn f0170_nudges_use_a_grid_step_and_alt_moves_skip_incompatible_tracks() {
     let mut ui = Harness::new(48.);
     let initial = ui.frame(vec![]);
@@ -1160,3 +1187,15 @@ fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
     assert_eq!(spans(&ui, 2), [(1., 6.)]);
     ui.history_and_save(&before);
 }
+
+#[path = "clip_loop_tests.rs"]
+mod clip_loop_tests;
+
+#[path = "header_mix_tests.rs"]
+mod header_mix_tests;
+
+#[path = "footer_tests.rs"]
+mod footer_tests;
+
+#[path = "drag_scroll_tests.rs"]
+mod drag_scroll_tests;

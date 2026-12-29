@@ -653,6 +653,83 @@ fn f1880_drum_kits_search_both_surfaces_commit_once_and_follow_the_original_targ
     }
 }
 
+/// Rhythm waits for its default kit, then comes back through the frame as one device request.
+fn wait_for_rhythm(app: &mut Desktop, ctx: &Context, previous: Stamp, track: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while session(app).stamp() == previous {
+        let (_, actions) = frame(app, ctx, vec![]);
+        for action in actions {
+            app.dispatch(action, ctx);
+        }
+        assert!(std::time::Instant::now() < deadline, "kit did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert_eq!(session(app).stamp().revision, previous.revision + 1);
+    let track = session(app).track_id(track).unwrap();
+    assert_eq!(
+        session(app)
+            .rhythm_state(track)
+            .unwrap()
+            .factory_kit_id
+            .as_deref(),
+        Some(crate::browser::DEFAULT_RHYTHM_KIT)
+    );
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(track)
+    );
+}
+
+#[test]
+fn rhythm_from_the_palette_has_its_default_kit_in_one_undo() {
+    for (instrument, modifiers, row, tracks) in [
+        (json!({"kind":-2}), Modifiers::NONE, 0, 1),
+        (json!({"kind":6}), Modifiers::NONE, 0, 1),
+        (json!({"kind":6}), Modifiers::SHIFT, 0, 1),
+        (json!({"kind":6}), Modifiers::COMMAND, 1, 2),
+    ] {
+        let ctx = Context::default();
+        let mut app = project(
+            &ctx,
+            json!({"type":1,"name":"Keys","instrument":instrument}),
+        );
+        let before = session(&app).document().manifest().clone();
+        let start = session(&app).stamp();
+        open(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![egui::Event::Text("+rhythm".into())]);
+        if instrument["kind"] == 6 && row == 0 {
+            review(&mut app, &ctx, modifiers);
+            click(&mut app, &ctx, "Replace");
+        } else {
+            activate_device(&mut app, &ctx, modifiers);
+        }
+        assert_eq!(app.palette.is_some(), modifiers == Modifiers::SHIFT);
+        wait_for_rhythm(&mut app, &ctx, start, row);
+        let after = session(&app).document().manifest().clone();
+        assert_eq!(after["tracks"].as_array().unwrap().len(), tracks);
+        if row == 1 {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert_eq!(after["tracks"][1]["name"], "Rhythm");
+            assert_eq!(after["tracks"][1]["midiClips"][0]["lengthBeats"], 4.);
+        }
+        assert_eq!(
+            app.palette_undo.as_ref().unwrap().stamp,
+            session(&app).stamp()
+        );
+        assert!(app.palette_kit.is_none());
+        assert!(matches!(
+            app.palette_usage.recent.as_slice(),
+            [UsageKey::Builtin(ndms_session::DeviceKind::Instrument, 12)]
+        ));
+        if app.palette.is_some() {
+            app.toggle_palette(&ctx);
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+    }
+}
+
 #[test]
 fn f1880_kit_replacement_is_confirmed_and_new_track_override_preserves_the_original() {
     let ctx = Context::default();

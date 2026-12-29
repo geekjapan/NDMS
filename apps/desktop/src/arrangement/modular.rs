@@ -38,7 +38,15 @@ impl ModularHeaders<'_> {
                 arrangement.sync_selection(session, song);
                 let outline = Outline::new(session, song);
                 let links = GroupLinks::read(session);
-                let rows = Rows::new(&arrangement.sizing, &outline, song, |_| 0.);
+                let rows = Rows::new(&arrangement.sizing, &outline.rows, song, |_| 0.);
+                let mix = header_mix::HeaderMix::read(
+                    ui,
+                    session,
+                    song,
+                    arrangement.playhead,
+                    None,
+                    false,
+                );
                 ui.spacing_mut().item_spacing.y = 0.;
                 let scroll = rows.show(
                     egui::ScrollArea::vertical()
@@ -47,7 +55,7 @@ impl ModularHeaders<'_> {
                     ui,
                     0.,
                     |ui, range, top| {
-                        arrangement.sizing.scroll_resize(ui);
+                        arrangement.sizing.scroll_resize(ui, false);
                         for index in range {
                             let track = &song.tracks[outline.rows[index]];
                             let (rect, _) = ui.allocate_exact_size(
@@ -62,6 +70,7 @@ impl ModularHeaders<'_> {
                                 song,
                                 &outline,
                                 &links,
+                                &mix,
                                 self.menu,
                                 self.show_cue,
                                 self.processing.contains(&track.id),
@@ -96,6 +105,7 @@ impl ModularHeaders<'_> {
                                 song,
                                 &outline,
                                 top,
+                                false,
                             );
                         }
                     },

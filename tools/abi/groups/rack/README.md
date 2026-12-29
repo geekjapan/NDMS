@@ -7,8 +7,8 @@ metadata. It creates its own mono impulse WAV. The managed probe uses the origin
 `Nota.Engine.dll` to edit a rack and renders two isolated notes on opposite sides
 of its key-zone boundary.
 
-`crates/ffi/src/rack/instrument-names.tsv`, `effect-names.tsv`, and
-`sampler-init.bin` come from that revision's built-in DeviceRegistry. The name
+`crates/instruments/src/instrument-names.tsv`, `crates/ffi/src/rack/effect-names.tsv`,
+and `sampler-init.bin` come from that revision's built-in DeviceRegistry. The name
 tables contain instrument display names, positional instrument parameter names,
 and effect display names. The Sampler fixture contains its factory parameter and
 program state with no audio assets.
