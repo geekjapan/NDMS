@@ -72,6 +72,24 @@ pub(crate) fn results(ui: &mut Ui, settings_only: bool) -> egui::ScrollArea {
         .max_height(height)
 }
 
+/// The name of a group with a line to the right edge (Nota CommandPaletteView.Header).
+pub(crate) fn heading(ui: &mut Ui, label: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let text = egui::RichText::new(label)
+            .font(super::readable(9.0))
+            .color(role_color("TextTertiary", color(SUBTLE)));
+        ui.label(text);
+        let (_, line) = ui.allocate_space(egui::vec2(ui.available_width(), 1.0));
+        ui.painter().hline(
+            line.x_range(),
+            line.center().y,
+            Stroke::new(1.0, role_color("GraphBorder", color(LINE))),
+        );
+    });
+}
+
 pub(crate) fn selection_edge(ui: &Ui, rect: egui::Rect) {
     let mut edge = rect.shrink2(egui::vec2(0.0, 3.0));
     edge.set_width(2.0);

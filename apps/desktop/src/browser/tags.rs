@@ -66,6 +66,16 @@ impl Library {
         self.tags.get(key).is_some_and(|ids| ids.contains(id))
     }
 
+    pub(super) fn tagged(&self) -> impl Iterator<Item = &str> {
+        self.tags.keys().map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tag_fixture(&mut self, key: &str, title: &str) {
+        let id = self.save_tag(None, title, PALETTE[0].1).unwrap();
+        self.change_assignment(key, &id);
+    }
+
     pub(super) fn assigned_tags(&self, key: &str) -> impl Iterator<Item = (&str, Color32)> {
         self.tags
             .get(key)

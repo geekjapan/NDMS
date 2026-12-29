@@ -2,6 +2,7 @@
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
@@ -259,7 +260,8 @@ pub(crate) struct ModularTarget {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suggestions {
-    Effects,
+    /// The part of the window that the palette was opened from.
+    Effects(&'static str),
     Session,
     Piano,
     Browser,
@@ -309,6 +311,7 @@ pub(crate) struct Contents<'a> {
     can_insert: bool,
     plugins: Vec<devices::Entry>,
     user_presets: Vec<devices::Entry>,
+    marks: HashMap<String, (bool, semantic::Terms)>,
     tools: Vec<PaletteTool>,
     commands: Vec<ResultItem<'a>>,
     roll: Option<(Stamp, ClipId)>,
@@ -389,9 +392,14 @@ impl ResultItem<'_> {
         }
     }
 
-    fn score(&self, query: &str, semantic: &semantic::Query) -> Option<semantic::Match> {
+    fn score(
+        &self,
+        query: &str,
+        semantic: &semantic::Query,
+        tags: semantic::Terms,
+    ) -> Option<semantic::Match> {
         if let Self::Device(device) = self {
-            return device.score(semantic);
+            return device.score(semantic, tags);
         }
         let (name, description, category) = self.text();
         let search = match self {
@@ -721,10 +729,16 @@ impl Desktop {
                                 workspace.selected_track(),
                             ),
                         });
-                    (target, modular, from_chain)
+                    (target, modular, from_chain.then_some("Devices"))
                 }
                 PaletteOrigin::Detached(target, origin) => {
-                    (target, None, !matches!(origin, DetachedOrigin::Clip))
+                    let origin = match origin {
+                        DetachedOrigin::Clip => None,
+                        DetachedOrigin::Chain => Some("Devices"),
+                        DetachedOrigin::Mixer => Some("Mixer"),
+                        DetachedOrigin::Device => Some("Device window"),
+                    };
+                    (target, None, origin)
                 }
                 PaletteOrigin::Modular(target) => (
                     devices::Target {
@@ -732,14 +746,14 @@ impl Desktop {
                         anchor: None,
                     },
                     Some(target),
-                    false,
+                    None,
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
             let suggestions = if self.settings.is_open() || modular.is_some() {
                 Suggestions::Other
-            } else if suggest_effects {
-                Suggestions::Effects
+            } else if let Some(origin) = suggest_effects {
+                Suggestions::Effects(origin)
             } else if !from_clip && self.browser_visible && self.browser.files_have_focus(ctx) {
                 Suggestions::Browser
             } else if from_clip
@@ -913,6 +927,14 @@ impl Desktop {
             can_insert,
             plugins,
             user_presets,
+            marks: self
+                .browser
+                .palette_marks()
+                .map(|(key, favorite, tags)| {
+                    let terms = semantic::tag_terms(tags.into_iter());
+                    (key.to_owned(), (favorite, terms))
+                })
+                .collect(),
             tools,
             roll: self.roll_target(),
             commands: standard_commands
@@ -1375,42 +1397,45 @@ impl Palette {
                 } else {
                     search::Group::Results
                 };
-                let direct = item.score(query, &meaning);
+                if empty && !self.settings_only && group >= search::Group::Results {
+                    return None;
+                }
+                let (favorite, tags) = match &item {
+                    ResultItem::Device(entry) if !contents.marks.is_empty() => entry
+                        .browser_key()
+                        .and_then(|key| contents.marks.get(&key).copied())
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                };
+                let direct = item.score(query, &meaning, tags);
                 let alternate = alternate_meaning.as_ref().and_then(|meaning| {
-                    let mut hit = item.score(&corrected, meaning)?;
+                    let mut hit = item.score(&corrected, meaning, tags)?;
                     hit.rank += 1;
                     Some(hit)
                 });
                 let layout_won =
                     alternate.is_some_and(|alt| direct.is_none_or(|hit| alt.rank < hit.rank));
                 let hit = if layout_won { alternate? } else { direct? };
-                Some((group, hit, usage.score(key.as_ref()), layout_won, item))
+                // The weights of PaletteSearch.cs 19-20.
+                let weight = 0.3 * usage.score(key.as_ref()) + if favorite { 0.2 } else { 0.0 };
+                Some(search::Hit {
+                    group,
+                    found: hit,
+                    weight,
+                    layout: layout_won,
+                    item,
+                })
             })
             .collect();
-        hits.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.rank.cmp(&b.1.rank))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| match (&a.4, &b.4) {
-                    (ResultItem::Device(left), ResultItem::Device(right)) => {
-                        left.name.cmp(&right.name)
-                    }
-                    (ResultItem::Device(_), _) => std::cmp::Ordering::Greater,
-                    (_, ResultItem::Device(_)) => std::cmp::Ordering::Less,
-                    _ => std::cmp::Ordering::Equal,
-                })
-        });
-        if hits.first().is_some_and(|hit| hit.3) {
+        let by_kind = prefix.is_none() && !empty && !self.settings_only;
+        let headings = search::arrange(&mut hits, by_kind, self.origin());
+        if hits.first().is_some_and(|hit| hit.layout) {
             ui.label(format!("Keyboard layout · {corrected}"));
         }
-        let recent_count = hits
-            .iter()
-            .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
-            .count();
         if prefix != Some('>') {
             hits.truncate(60);
         }
-        let results = hits.iter().map(|hit| &hit.4);
+        let results = hits.iter().map(|hit| &hit.item);
 
         if hits.is_empty() {
             self.selected_tool = None;
@@ -1450,7 +1475,7 @@ impl Palette {
             .index
             .saturating_add_signed(movement)
             .min(hits.len() - 1);
-        let selected = &hits[self.index].4;
+        let selected = &hits[self.index].item;
         let selected_tool = match *selected {
             ResultItem::Tool(tool) => Some(tool),
             _ => None,
@@ -1522,12 +1547,16 @@ impl Palette {
             ui.label(text);
         }
         theme::palette::results(ui, self.settings_only).show(ui, |ui| {
-            for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
-                if recent_count > 0 && index == 0 {
-                    ui.strong("Recent");
-                } else if recent_count > 0 && index == recent_count {
-                    ui.separator();
+            for (index, row) in hits.iter().enumerate() {
+                if let Some((_, heading)) = headings.iter().find(|(row, _)| *row == index) {
+                    theme::palette::heading(ui, heading);
                 }
+                let search::Hit {
+                    found: hit,
+                    layout,
+                    item,
+                    ..
+                } = row;
                 let (name, description, category) = item.text();
                 let query = if *layout {
                     alternate_meaning.as_ref().unwrap()
@@ -1595,7 +1624,7 @@ impl Palette {
                 }
             }
         });
-        let item = &hits.get(picked?)?.4;
+        let item = &hits.get(picked?)?.item;
         if ime || !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx())
         {
             return None;

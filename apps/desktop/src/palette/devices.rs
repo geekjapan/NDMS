@@ -107,7 +107,21 @@ impl Entry {
         }
     }
 
-    pub(super) fn score(&self, query: &semantic::Query) -> Option<semantic::Match> {
+    pub(super) fn preset(&self) -> bool {
+        !matches!(self.source, Source::Builtin | Source::Plugin(..))
+    }
+
+    /// The browser's key of a device. Presets have no favorite and no tags of their own.
+    pub(super) fn browser_key(&self) -> Option<String> {
+        (!self.preset())
+            .then(|| crate::browser::device_key(self.stage, self.builtin, self.source.plugin()))?
+    }
+
+    pub(super) fn score(
+        &self,
+        query: &semantic::Query,
+        tags: semantic::Terms,
+    ) -> Option<semantic::Match> {
         let lexical =
             score(&query.text, &self.name_key, &self.search).map(semantic::Match::lexical);
         if lexical.is_some_and(|hit| hit.rank <= 20) {
@@ -118,7 +132,7 @@ impl Entry {
         } else {
             score(&query.lexical, &self.name_key, &self.search)
         };
-        let meaning = self.descriptor.score(query, leftover);
+        let meaning = self.descriptor.score(query, tags, leftover);
         meaning
             .filter(|hit| lexical.is_none_or(|lexical| hit.rank < lexical.rank))
             .or(lexical)

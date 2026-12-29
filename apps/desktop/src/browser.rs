@@ -423,6 +423,8 @@ pub(crate) struct BrowserState {
     projects: projects::Projects,
 }
 
+pub(crate) use devices::device_key;
+
 pub(crate) fn palette_builtins(
     stage: ndms_session::DeviceKind,
 ) -> impl Iterator<Item = (i32, String, &'static str, &'static str)> {
@@ -515,6 +517,18 @@ impl BrowserState {
             .presets
             .iter()
             .filter_map(|preset| Some((preset.name(), preset.load_patch()?)))
+    }
+
+    /// The favorite star and the tags of the devices that have any, by [`device_key`].
+    pub(crate) fn palette_marks(&self) -> impl Iterator<Item = (&str, bool, Vec<&str>)> {
+        self.preferences.devices.marks()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_mark_fixture(&mut self, favorite: &str, tagged: &str, title: &str) {
+        self.preferences
+            .devices
+            .mark_fixture(favorite, tagged, title);
     }
 
     /// Saved racks, Custom devices and plug-ins, which bring their whole device.

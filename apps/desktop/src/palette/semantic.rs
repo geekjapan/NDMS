@@ -10,7 +10,7 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use catalog::VOCABULARY;
 
-type Terms = u128;
+pub(super) type Terms = u128;
 const ROLE_ONLY: u8 = 1;
 const SOUND_OR_SOURCE: u8 = 2;
 const CHARACTER: u8 = 4;
@@ -110,6 +110,16 @@ impl Vocabulary {
                     .flatten()
             })
     }
+}
+
+/// The meaning of the user tags on a device: a title counts when it is a word of the vocabulary
+/// (Nota PaletteItem.cs 105).
+pub(super) fn tag_terms<'a>(titles: impl Iterator<Item = &'a str>) -> Terms {
+    let words = &Vocabulary::get().words;
+    titles.fold(0, |terms, title| {
+        let index = words.get(&compact(&normalize(title)));
+        terms | index.map_or(0, |index| 1 << index)
+    })
 }
 
 pub(super) fn normalize(text: &str) -> String {
@@ -417,8 +427,8 @@ impl Descriptor {
         )
     }
 
-    pub(super) fn score(&self, query: &Query, leftover: Option<u8>) -> Option<Match> {
-        let matched = self.terms & query.mask;
+    pub(super) fn score(&self, query: &Query, tags: Terms, leftover: Option<u8>) -> Option<Match> {
+        let matched = (self.terms | tags) & query.mask;
         if matched == 0 {
             return None;
         }
