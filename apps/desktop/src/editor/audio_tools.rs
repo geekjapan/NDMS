@@ -12,6 +12,7 @@ mod controls;
 mod detail;
 mod edits;
 mod material;
+mod palette;
 mod picker;
 mod points;
 mod trim;
@@ -24,14 +25,6 @@ pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use controls::{Action, Controls, Handle};
 use edits::{Bounds, Item, TimeRange, Transform};
 use picker::Kind;
-
-const TOOLS: [(Tool, Key, &str); 5] = [
-    (Tool::Select, Key::Num1, "Select"),
-    (Tool::Draw, Key::Num2, "Draw"),
-    (Tool::Line, Key::Num4, "Line"),
-    (Tool::Erase, Key::Num5, "Erase"),
-    (Tool::Split, Key::Num6, "Split"),
-];
 
 const GRAB: f32 = 7.0;
 
@@ -47,7 +40,7 @@ enum Line {
 pub(super) struct AudioTools {
     pub(super) detail: detail::Detail,
     pub(super) view: view::WaveView,
-    primary: Tool,
+    palette: palette::Palette,
     kind: Option<Kind>,
     last_kind: Option<Kind>,
     selected: BTreeSet<usize>,
@@ -124,6 +117,7 @@ impl AudioTools {
     }
 
     pub(super) fn clear_target(&mut self) {
+        self.palette.release();
         self.cancel();
         self.selected.clear();
         self.selection_points.clear();
@@ -246,9 +240,6 @@ impl AudioTools {
         out: &mut Vec<Command>,
     ) {
         let owner = (target.id, target.session.stamp());
-        if target.session_slot.is_some() && self.primary == Tool::Split {
-            self.primary = Tool::Select;
-        }
         ui.horizontal_wrapped(|ui| {
             self.picker(ui, target, panel, out);
             if let Some(lane) = self.lane() {
@@ -270,39 +261,8 @@ impl AudioTools {
                         });
                 });
             }
-            let mut palette = |ui: &mut Ui| {
-                for (tool, key, label) in TOOLS {
-                    if target.session_slot.is_some() && tool == Tool::Split {
-                        continue;
-                    }
-                    let active = self.active_tool();
-                    let enabled = !self.adsr() || tool == Tool::Select;
-                    let response = ui
-                        .add_enabled(enabled, egui::Button::selectable(active == tool, label))
-                        .on_hover_text(format!("{label} ({})", key.name()));
-                    response.widget_info(|| {
-                        WidgetInfo::selected(
-                            WidgetType::SelectableLabel,
-                            enabled,
-                            active == tool,
-                            format!("{label} tool"),
-                        )
-                    });
-                    if response.clicked() && active != tool {
-                        self.primary = tool;
-                        self.cancel();
-                        if egui::containers::menu::is_in_menu(ui) {
-                            ui.close();
-                        }
-                    }
-                }
-            };
-            if ui.max_rect().width() < 345.0 {
-                ui.menu_button("Audio tools", palette);
-            } else {
-                palette(ui);
-            }
-            if self.primary == Tool::Line && self.lane().is_some() {
+            self.palette(ui, target.session_slot.is_some());
+            if self.active_tool() == Tool::Line && self.lane().is_some() {
                 egui::ComboBox::from_id_salt("clip-envelope-line-shape")
                     .selected_text(match self.line {
                         Line::Straight => "Straight",
@@ -316,26 +276,6 @@ impl AudioTools {
                     });
             }
         });
-    }
-
-    fn active_tool(&self) -> Tool {
-        if self.adsr() {
-            Tool::Select
-        } else {
-            self.primary
-        }
-    }
-
-    pub(super) fn tool(&mut self, ui: &Ui, response: &Response) -> Tool {
-        if response.has_focus() && !self.adsr() {
-            for (tool, key, _) in TOOLS {
-                if shortcut_pressed(ui, Modifiers::NONE, key) {
-                    self.primary = tool;
-                    self.cancel();
-                }
-            }
-        }
-        self.active_tool()
     }
 
     pub(super) fn envelope(&self) -> bool {
@@ -393,7 +333,7 @@ impl AudioTools {
                     return None;
                 }
                 if let Some(lane) = self.lane() {
-                    if self.primary == Tool::Line && frame.fade_edge(pointer.x).is_some() {
+                    if self.active_tool() == Tool::Line && frame.fade_edge(pointer.x).is_some() {
                         return None;
                     }
                     let points = read_points(target.data, lane);
@@ -543,20 +483,20 @@ impl AudioTools {
             self.controls.cancel();
             let at = frame.point(lane, pointer, mods.alt);
             let toggle = mods.command || mods.ctrl;
-            if self.primary == Tool::Split {
+            if self.active_tool() == Tool::Split {
                 split(target, frame.material.origin + at.beat, out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
                 let (nearest, curve) = frame.hits(authored, bounds, pointer);
                 let range = self.controls.range;
-                let handle = if range.is_none() && self.primary == Tool::Select {
+                let handle = if range.is_none() && self.active_tool() == Tool::Select {
                     controls::selection_frame(frame, lane, &items)
                         .and_then(|rect| Handle::hit(rect, pointer))
                 } else {
                     None
                 };
                 let mut draft = authored.to_vec();
-                let kind = match self.primary {
+                let kind = match self.active_tool() {
                     Tool::Erase => {
                         self.controls.range = None;
                         Grab::Erase
@@ -1076,7 +1016,7 @@ impl AudioTools {
             paint_curve(&painter, frame, lane, guide, Stroke::new(2.0, SUBTLE));
         }
         if self.controls.range.is_none()
-            && self.primary == Tool::Select
+            && self.active_tool() == Tool::Select
             && let Some(rect) = controls::selection_frame(
                 frame,
                 lane,

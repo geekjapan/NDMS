@@ -258,3 +258,115 @@ fn f0915_pick_adsr_with_a_tool_active_keep_handles_and_reset_all_in_one_step() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &reset);
 }
+
+fn key_up(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn f0961_secondary_tools_follow_tab_and_keep_the_gesture_until_release() {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat":0, "lengthFrames":96_000,
+        "volumeEnvelope":[{"beat":2., "value":0.5}]
+    }));
+    let mut view = EnvelopeView::new();
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    let (out, _) = view.click(&session, 0, 0., &out, "Envelope");
+    let point = envelope_path(&out)[1];
+    let select = vec![
+        Event::PointerMoved(point),
+        button(point, true),
+        button(point, false),
+    ];
+    assert!(view.draw(&session, 0, 0., select).1.is_empty());
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Num5, Modifiers::SHIFT), key_up(Key::Num5)],
+    );
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Tab, Modifiers::NONE)],
+    );
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(point), button(point, true)],
+    );
+    let stamp = session.stamp();
+    assert!(matches!(view.editor.clip_envelope_preview(stamp),
+        Some((_,_,Command::SetClipEnvelope{points,..})) if points.is_empty()));
+    view.draw(&session, 0, 0., vec![key_up(Key::Tab)]);
+    let (_, edits) = view.draw(&session, 0, 0., vec![button(point, false)]);
+    assert_eq!(edits.len(), 1);
+    session.apply(stamp, &edits).unwrap();
+    assert!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].is_null()
+    );
+    session.undo(session.stamp()).unwrap();
+    let (screen, _) = view.draw(&session, 0, 0., vec![]);
+    let to = point + vec2(0., 30.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(point), button(point, true)],
+    );
+    let (_, move_edit) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(to), button(to, false)],
+    );
+    assert!(
+        matches!(move_edit.as_slice(), [Command::SetClipEnvelope{points,..}] if points.len()==1 && points[0].value<0.5)
+    );
+    let mut choose = click_tool(&screen, "Line");
+    for event in &mut choose {
+        if let Event::PointerButton { button, .. } = event {
+            *button = PointerButton::Secondary;
+        }
+    }
+    view.draw(&session, 0, 0., choose);
+    let from = pos2(envelope_path(&screen)[0].x + 2., point.y + 35.);
+    let to = point - vec2(10., 30.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Tab, Modifiers::NONE)],
+    );
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(from), button(from, true)],
+    );
+    view.draw(&session, 0, 0., vec![Event::PointerMoved(to)]);
+    assert!(
+        matches!(view.editor.clip_envelope_preview(session.stamp()), Some((_,_,Command::SetClipEnvelope {points,..})) if points.len()==3 && points[0].value==0.)
+    );
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Escape, Modifiers::NONE)],
+    );
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
+    assert!(
+        view.draw(&session, 0, 0., vec![button(to, false), key_up(Key::Tab)])
+            .1
+            .is_empty()
+    );
+    assert!(!session.can_undo());
+}
