@@ -524,7 +524,9 @@ impl Controller {
     }
 
     pub(super) fn set_device_knobs(&mut self, knobs: Vec<surface::DeviceKnob>) {
+        // Mixer modes intentionally pass an empty list. Check the device on return.
         if let Some(layout) = &self.remote_pages
+            && self.needs_device_knobs()
             && !layout.matches(&knobs)
         {
             self.remote_pages = None;

@@ -202,6 +202,7 @@ mod tests {
             assert_eq!(focus.target, expected);
         }
     }
+
     #[test]
     fn remote_navigation_keeps_the_session_row_and_moves_only_the_lead_bank() {
         use crate::studio::SessionSelection;
@@ -296,6 +297,7 @@ mod tests {
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
     }
+
     #[test]
     fn the_first_mcu_knob_on_auto_filter_mod_edits_env_attack_and_undo_restores_it() {
         use ndms_remote::HostAction;
@@ -330,6 +332,11 @@ mod tests {
                 page: 1,
             },
         );
+        app.midi_monitor.controller.profile.set_mode(Mode::Pan);
+        poll_hardware_for_test(&mut app, &ctx, &[], false);
+        app.midi_monitor.controller.profile.set_mode(Mode::Device);
+        poll_hardware_for_test(&mut app, &ctx, &[], false);
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 1);
         poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 16, 4]], false);
         let session = &mut app.workspace.as_mut().unwrap().session;
         let after = session.document().manifest().clone();
