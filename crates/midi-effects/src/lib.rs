@@ -461,6 +461,19 @@ impl MidiChain {
         self.devices.is_empty()
     }
 
+    /// Generated pairs can reuse their source ID without retaining its clip duration.
+    pub fn preserves_note_lengths(&self) -> bool {
+        self.devices.iter().all(|device| {
+            device.settings.bypassed
+                || !matches!(
+                    device.settings.kind,
+                    MidiEffectKind::Arpeggiator
+                        | MidiEffectKind::NoteLength
+                        | MidiEffectKind::Chord
+                )
+        })
+    }
+
     /// Conservative post-roll after the last input note-off. Pass an upper bound on
     /// authored note duration in beats. Arp Hold can keep playing until transport stops.
     pub fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {

@@ -333,6 +333,14 @@ impl MidiRack {
         }
     }
 
+    pub fn preserves_note_lengths(&self) -> bool {
+        self.bypassed
+            || self
+                .branches
+                .iter()
+                .all(|branch| branch.effects.preserves_note_lengths())
+    }
+
     pub fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         self.tail_with_automation(MidiTail::new(max_note_beats), |_, _, _| None)
             .map(|tail| tail.frames)

@@ -5,7 +5,7 @@
 use ndms_effects::{Frame, PrepareSpec, ProcessContext, Sidechain};
 use ndms_instruments::Instrument;
 use ndms_media::Audio;
-use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
 use ndms_transport::TempoMap;
@@ -1062,13 +1062,33 @@ impl InstrumentRack {
         output: &mut [Frame],
         events: &[MidiEvent],
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        admit: impl Fn(usize, &MidiEvent) -> bool,
+        pool: Option<&ThreadPool>,
+    ) {
+        self.process_routed_with_timeline(output, (events, None), context, sidechain, admit, pool);
+    }
+
+    /// Supply the clip timeline only while note IDs still carry their original durations.
+    pub fn process_routed_with_timeline<'a>(
+        &mut self,
+        output: &mut [Frame],
+        (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
         pool: Option<&ThreadPool>,
     ) {
         let cap = self.scratch.len();
         if output.len() <= cap {
-            self.block(output, events, context, &mut sidechain, &admit, pool);
+            self.block(
+                output,
+                (events, timeline),
+                context,
+                &mut sidechain,
+                &admit,
+                pool,
+            );
             return;
         }
         let mut remaining = events;
@@ -1100,7 +1120,7 @@ impl InstrumentRack {
             };
             self.block(
                 chunk,
-                &staged,
+                (&staged, timeline),
                 sub,
                 &mut |path| {
                     sidechain(path).and_then(|source| {
@@ -1124,7 +1144,7 @@ impl InstrumentRack {
     fn block<'a>(
         &mut self,
         output: &mut [Frame],
-        events: &[MidiEvent],
+        (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
         admit: &dyn Fn(usize, &MidiEvent) -> bool,
@@ -1159,6 +1179,7 @@ impl InstrumentRack {
                 .map_or(0, |pad| pad.group)
         });
         let routing = BlockRouting {
+            timeline,
             events,
             plain_events,
             pads: &self.pad_groups,
@@ -1231,6 +1252,7 @@ impl InstrumentRack {
 }
 
 struct BlockRouting<'a> {
+    timeline: Option<&'a MidiTimeline>,
     events: &'a [MidiEvent],
     plain_events: &'a [MidiEvent],
     pads: &'a [u128; 128],
@@ -1287,11 +1309,17 @@ impl BlockRouting<'_> {
         }
         if let Some(midi) = &mut branch.midi {
             played.clear();
-            midi.process(start_frame, frames as u32, routed, |event| {
-                if played.len() < EVENT_CAPACITY {
-                    played.push(event);
-                }
-            });
+            midi.process_with_note_lengths(
+                start_frame,
+                frames as u32,
+                routed,
+                |id| self.timeline?.arrangement_note_length_beats(id),
+                |event| {
+                    if played.len() < EVENT_CAPACITY {
+                        played.push(event);
+                    }
+                },
+            );
             played
         } else {
             routed

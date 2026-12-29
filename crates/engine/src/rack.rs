@@ -472,9 +472,9 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed_offline(
+                rack.process_routed_with_timeline(
                     frames,
-                    events,
+                    (events, keys.timeline),
                     ProcessContext {
                         start_frame: start,
                         beat,
@@ -890,7 +890,11 @@ impl TrackMidi {
         self.stages.len() > 1
     }
 
-    pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
+    pub(crate) fn preserves_note_lengths(&self) -> bool {
+        self.stages.iter().all(MidiStage::preserves_note_lengths)
+    }
+
+    pub(crate) fn tail(&self, max_note_beats: f64) -> Option<ndms_midi_effects::MidiTail> {
         let mut tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         for stage in &self.stages {
             match stage {
@@ -910,7 +914,7 @@ impl TrackMidi {
                 }
             }
         }
-        Some(tail.frames)
+        Some(tail)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -944,6 +948,7 @@ impl TrackMidi {
         (input, replays): (&mut [MidiEvent], &[crate::LiveMidiEvent]),
         (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
     ) -> bool {
+        let mut clip_lengths = true;
         for (index, stage) in self.stages.iter_mut().enumerate() {
             if index != 0 {
                 std::mem::swap(output, intermediate);
@@ -991,7 +996,13 @@ impl TrackMidi {
                     (span, track, activity),
                     (piece, note_limit, track_panic),
                     (
-                        |note| timeline.arrangement_note_length_beats(note),
+                        |note| {
+                            if clip_lengths {
+                                timeline.arrangement_note_length_beats(note)
+                            } else {
+                                None
+                            }
+                        },
                         |event| replays.iter().any(|queued| queued.replays_note(event)),
                     ),
                     |mut event| {
@@ -1015,6 +1026,7 @@ impl TrackMidi {
                 source = remaining;
                 offset += span;
             }
+            clip_lengths &= stage.preserves_note_lengths();
             if let (Some(activity), MidiStage::Rack(slot, _)) = (activity, stage)
                 && output.iter().any(crate::instrument::is_activity_event)
             {
@@ -1026,6 +1038,14 @@ impl TrackMidi {
 }
 
 impl MidiStage {
+    fn preserves_note_lengths(&self) -> bool {
+        match self {
+            Self::Leaf(_, chain) => chain.preserves_note_lengths(),
+            Self::Rack(_, rack) => rack.preserves_note_lengths(),
+            Self::Custom(..) => false,
+        }
+    }
+
     fn set_automated(
         &mut self,
         device: usize,

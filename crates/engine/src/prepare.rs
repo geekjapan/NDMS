@@ -475,33 +475,39 @@ pub(super) fn renderer(
         let timeline_end = timeline.duration_frames();
         let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
         let mut tail = 0;
+        let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
             .iter()
             .map(|track| match track {
                 TrackSource::Instrument(source) => source
                     .chain
-                    .tail_frames(max_note_beats)
-                    .or_else(|| bounded_audition.then_some(0))
+                    .tail(max_note_beats)
+                    .or_else(|| bounded_audition.then_some(input_tail))
                     .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail")),
-                _ => Ok(0),
+                _ => Ok(input_tail),
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (track, source) in prepared.iter().enumerate() {
             if let TrackSource::Instrument(source) = source {
-                let midi_tail = midi_sources[track]
-                    .iter()
-                    .fold(note_tails[track], |tail, &source| {
-                        tail.max(note_tails[source])
-                    });
+                let midi_tail =
+                    midi_sources[track]
+                        .iter()
+                        .fold(note_tails[track], |tail, &source| {
+                            ndms_midi_effects::MidiTail {
+                                frames: tail.frames.max(note_tails[source].frames),
+                                note_beats: tail.note_beats.max(note_tails[source].note_beats),
+                            }
+                        });
                 tail = tail.max(
                     midi_tail
+                        .frames
                         .checked_add(
                             source
                                 .automation
                                 .tail_frames(
                                     &source.instrument,
-                                    max_note_beats,
-                                    timeline_end.saturating_add(midi_tail),
+                                    midi_tail.note_beats,
+                                    timeline_end.saturating_add(midi_tail.frames),
                                     &tempo,
                                     sample_rate,
                                 )

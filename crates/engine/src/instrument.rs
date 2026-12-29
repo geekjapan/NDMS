@@ -1501,6 +1501,12 @@ impl MidiRender {
             &[crate::midi_effects::CcRoute],
         ),
     ) -> Option<&[MidiEvent]> {
+        let clip_lengths = matches!(instrument.instrument, TrackInstrument::Rack(..))
+            && instrument.chain.preserves_note_lengths()
+            && !self
+                .routes
+                .as_ref()
+                .is_some_and(|routes| routes.is_receiver(track));
         let events = if let Some((pcm, events)) = keys.prepared {
             frames.copy_from_slice(pcm);
             self.input.clear();
@@ -1599,6 +1605,7 @@ impl MidiRender {
         }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
+            timeline: clip_lengths.then_some(&self.timeline),
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,
