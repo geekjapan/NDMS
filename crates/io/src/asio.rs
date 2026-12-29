@@ -202,7 +202,9 @@ impl Device {
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut driver = match self {
             Self::System(device) => {
-                let (stream, config) = device.start(config, endpoint, counters, monitor)?;
+                let (stream, config) = device
+                    .start(config, endpoint, counters, monitor)
+                    .map_err(|(error, _)| error)?;
                 return Ok((Stream::System(stream), config));
             }
             Self::WasapiExclusive(device) => {

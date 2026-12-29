@@ -3841,10 +3841,9 @@ impl Playback {
             .name("ndms-output-discovery".into())
             .spawn(move || {
                 // ALSA advertises virtual plugins even when there is no default PCM.
-                if matches!(
-                    Output::negotiate(&OutputSettings::default()),
-                    Err(ndms_io::IoError::NoDefaultOutput)
-                ) {
+                if Output::negotiate_playback(&OutputSettings::default())
+                    .is_ok_and(|plan| plan.config().is_silent())
+                {
                     missing.store(true, Ordering::Relaxed);
                     ctx.request_repaint();
                 }

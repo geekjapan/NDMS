@@ -250,7 +250,11 @@ impl Playback {
             return Err("Synthetic playback uses only its test output.".into());
         }
         let pairs_device = self.restore_output_pairs(&mut route);
-        let negotiated = Output::negotiate(&route.settings).map_err(|error| error.to_string())?;
+        let negotiated =
+            Output::negotiate_playback(&route.settings).map_err(|error| error.to_string())?;
+        if negotiated.config().is_silent() {
+            return Err("No audio output detected.".into());
+        }
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiated)?;
         Ok((route, negotiated))
     }
@@ -999,4 +1003,110 @@ mod tests {
         assert_eq!(automatic.device_id, None);
         assert_eq!(OutputPairs::from(&automatic), updated);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
+    const CHILD: &str = "NDMS_VIRTUAL_OUTPUT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("alsa.conf");
+        std::fs::write(&config, "# No default PCM\n").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, "1")
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("ALSA_CONFIG_PATH", &config)
+            .env("PULSE_SERVER", "unix:/nonexistent/ndms-no-pulse")
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+    let config = std::env::current_dir().unwrap().join("alsa.conf");
+    assert_eq!(
+        std::env::var_os("ALSA_CONFIG_PATH").unwrap(),
+        config.as_os_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "# No default PCM\n"
+    );
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let original = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetMasterVolume { volume: 0.625 }],
+        )
+        .unwrap();
+    let edited = session.document().manifest().clone();
+    let tempo = session.playback_tempo().unwrap();
+    let mut playback = Playback::default();
+    let wait = |playback: &mut Playback| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            playback.poll_graph(&ctx, &session, &tempo, false);
+            if !playback.preparing
+                && playback.output.as_ref().is_some_and(|output| {
+                    output.snapshot().playing && output.snapshot().position > 0
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                playback
+                    .error
+                    .as_deref()
+                    .unwrap_or("playback did not start")
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    playback.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut playback);
+    assert!(playback.silent_output_message().is_some());
+    assert!(playback.record_monitor_rate().is_none());
+    playback.pause(&tempo);
+    let beat = playback.beat;
+    assert!(beat > 0.0);
+    std::fs::write(&config, "pcm.!default { type null }\n").unwrap();
+    playback.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut playback);
+    let output = playback.output.as_ref().unwrap();
+    assert!(
+        playback.silent_output_message().is_none(),
+        "{}",
+        playback.summary()
+    );
+    assert!(
+        output
+            .config()
+            .device_id
+            .to_lowercase()
+            .starts_with("alsa:")
+    );
+    assert!(output.snapshot().position >= tempo.beat_to_frame(beat, output.sample_rate()));
+    playback.stop();
+    assert_eq!(session.document().manifest(), &edited);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
 }

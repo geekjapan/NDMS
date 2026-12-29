@@ -528,18 +528,26 @@ impl Output {
         settings.validate()?;
         #[cfg(all(windows, target_pointer_width = "64"))]
         wasapi::check_released(settings.device_id.as_deref())?;
-        let (device, config) = audio::Device::prepare(settings)?;
+        let (device, config) = match audio::Device::prepare(settings) {
+            Err(IoError::ChannelOutOfRange { channels: 1, .. })
+                if settings.pair == ChannelPair::default() && settings.cue_pair.is_none() =>
+            {
+                let mut mono = settings.clone();
+                mono.pair.right = 0;
+                audio::Device::prepare(&mono)?
+            }
+            result => result?,
+        };
         Ok(OutputNegotiation { device, config })
     }
 
-    /// Negotiate project playback, allowing a software clock if Linux has no default output.
+    /// Negotiate project playback, allowing a software clock if Linux has no usable default PCM output.
     /// Explicit device selections still require the selected native output.
     pub fn negotiate_playback(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
-        let negotiated = Self::negotiate(settings);
         #[cfg(target_os = "linux")]
-        return audio::fallback(settings, negotiated);
+        return audio::playback(settings, Self::negotiate);
         #[cfg(not(target_os = "linux"))]
-        negotiated
+        Self::negotiate(settings)
     }
 
     /// Prepare an explicit buffer change without writing device properties until stream start.
