@@ -294,7 +294,8 @@ fn show_table<'a>(
                 .show(ui, |ui| {
                     for (row, line) in rows.enumerate() {
                         for cell in cells(line) {
-                            ui.allocate_ui(egui::vec2(cell_width, 0.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(cell_width);
                                 target = inline(ui, cell, row == 0).or(target.take());
                             });
                         }
