@@ -83,6 +83,11 @@ impl Default for Program {
 }
 
 impl Program {
+    /// Strict check for incoming edits and callers that access the binary header directly.
+    pub fn validate_state(bytes: &[u8]) -> Result<(), InstrumentError> {
+        Self::decode(bytes, &mut [0.; crate::sampler::PARAMETERS.len()]).map(drop)
+    }
+
     pub fn decode(bytes: &[u8], parameters: &mut [f32]) -> Result<(Self, usize), InstrumentError> {
         let header = match bytes.get(..4) {
             Some(b"SLC1") => 24,
@@ -127,14 +132,13 @@ impl Program {
             let fade_in = f32::from_bits(u32_at(32));
             let fade_out = f32::from_bits(u32_at(36));
             let formant = f32::from_bits(u32_at(40));
-            if flags >> 11 != 0
-                || (flags >> 7) & 7 > 4
+            // Both Nota decoders ignore unused flag bits and the reserved word at offset 44.
+            if (flags >> 7) & 7 > 4
                 || voice_limit as usize > VOICES
                 || warp_count > 64
                 || !(0.0..=0.5).contains(&fade_in)
                 || !(0.0..=0.5).contains(&fade_out)
                 || !(-12.0..=12.0).contains(&formant)
-                || u32_at(44) != 0
             {
                 return Err(InstrumentError::Invalid("sampler v2 program bounds"));
             }

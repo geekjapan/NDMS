@@ -624,7 +624,7 @@ fn draw(
             if let Some(value) = value
                 && value as f32 != envelope.values[slot] as f32
             {
-                edit(envelope.indices[slot], value);
+                edit(slot, value, true);
                 return true;
             }
             false

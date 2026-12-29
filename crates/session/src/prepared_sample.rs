@@ -473,7 +473,7 @@ pub(crate) fn assign(
             let audio = asset.audio();
             let channels = asset.channels();
             if !program.is_empty() {
-                edit_sampler_program(&candidate.document, program, true)?;
+                edit_sampler_program(program, true);
             }
             ndms_instruments::Instrument::prepare_embedded_sampler(
                 audio.as_ref().clone(),
@@ -682,7 +682,7 @@ fn assign_top(
         && let Some(state) = &mut state
         && !state.is_empty()
     {
-        edit_sampler_program(&candidate.document, state, false)?
+        edit_sampler_program(state, false)
     } else {
         (false, None)
     };
@@ -893,7 +893,7 @@ impl crate::CommandSnapshot {
         // SLC2 has a fixed header, at most 63 cuts and 64 warp markers, then normalized controls.
         if let Some(mut state) = device::read_native_state_with_limit(document, instrument, 4096)?
             && !state.is_empty()
-            && let (_, Some(enabled)) = edit_sampler_program(document, &mut state, false)?
+            && let (_, Some(enabled)) = edit_sampler_program(&mut state, false)
         {
             return Ok((enabled, false));
         }
@@ -904,18 +904,11 @@ impl crate::CommandSnapshot {
     }
 }
 
-pub(crate) fn edit_sampler_program(
-    document: &ProjectDocument,
-    bytes: &mut Vec<u8>,
-    reset_loop: bool,
-) -> Result<(bool, Option<bool>), SessionError> {
-    // Validate the old state through the native decoder before removing sample-relative fields.
-    ndms_instruments::Instrument::prepare_with_state(
-        document,
-        &json!({"kind": 1}),
-        Some(bytes),
-        48_000,
-    )?;
+pub(crate) fn edit_sampler_program(bytes: &mut Vec<u8>, reset_loop: bool) -> (bool, Option<bool>) {
+    // An unreadable program contributes no timing or loop state. Keep its bytes untouched.
+    if ndms_instruments::SamplerProgram::validate_state(bytes).is_err() {
+        return (false, None);
+    }
     let header = if &bytes[..4] == b"SLC1" { 24 } else { 48 };
     let read = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
     let cuts = read(12) as usize;
@@ -936,16 +929,16 @@ pub(crate) fn edit_sampler_program(
         bytes.drain(header..end);
     }
     if bytes.len() == header {
-        return Ok((changed, None));
+        return (changed, None);
     }
     let loop_mode = bytes.get_mut(header + 7 * 4..header + 8 * 4);
     let Some(loop_mode) = loop_mode else {
-        return Ok((changed, Some(false)));
+        return (changed, Some(false));
     };
     let loop_enabled = f32::from_le_bytes((&*loop_mode).try_into().unwrap()) >= 0.25;
     if reset_loop && loop_enabled {
         loop_mode.fill(0);
         changed = true;
     }
-    Ok((changed, Some(loop_enabled && !reset_loop)))
+    (changed, Some(loop_enabled && !reset_loop))
 }

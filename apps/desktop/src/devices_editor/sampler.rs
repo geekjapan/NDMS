@@ -11,6 +11,8 @@ use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
 
+mod modulation;
+mod slicing;
 pub(super) mod source;
 #[cfg(test)]
 mod tests;
@@ -270,26 +272,35 @@ impl Editor {
                     );
                 }
                 Tab::Mod => {
-                    controls.choice(
-                        ui,
-                        commands,
-                        "LFO shape",
-                        32,
-                        &["Sine", "Tri", "Saw", "Sqr", "S&H"],
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        controls.flag(ui, commands, "Tempo sync", 31);
-                        controls.flag(ui, commands, "Retrigger", 33);
-                    });
+                    modulation::show(ui, chain, controls);
                     controls.sliders(
                         ui,
                         commands,
                         &[
-                            ("LFO rate", 30),
+                            ("Pitch attack", 38),
+                            ("Pitch decay", 39),
+                            ("Pitch envelope", 40),
+                        ],
+                    );
+                    controls.choice(ui, commands, "LFO shape", 32, &modulation::SHAPES);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.flag(ui, commands, "Tempo sync", 31);
+                        controls.flag(ui, commands, "Retrigger", 33);
+                    });
+                    if controls.value(31) >= 0.5 {
+                        controls.choice(ui, commands, "LFO division", 30, &modulation::DIVISIONS);
+                    } else {
+                        controls.sliders(ui, commands, &[("LFO rate", 30)]);
+                    }
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
                             ("LFO → Pitch", 34),
                             ("LFO → Cutoff", 35),
                             ("LFO → Volume", 36),
                             ("LFO → Pan", 37),
+                            ("Wheel → LFO", 47),
                             ("Pressure → Level", 51),
                             ("Spread", 42),
                             ("Pan random", 43),
@@ -552,12 +563,20 @@ fn number(
 fn sample_page(
     ui: &mut Ui,
     chain: Chain<'_>,
-    sample: &Sample,
+    sample: &mut Sample,
     program: &mut SamplerProgram,
     controls: Controls<'_>,
     commands: &mut Vec<Command>,
     target: Target<'_>,
 ) {
+    let stamp = chain.session.stamp();
+    if let Some(job) = &sample.pending {
+        if job.matches(ui, stamp) {
+            ui.disable();
+        } else {
+            sample.pending = None;
+        }
+    }
     let tempo = chain.session.document().manifest()["transport"]["bpm"]
         .as_f64()
         .unwrap_or(120.0);
@@ -568,7 +587,7 @@ fn sample_page(
     let looping = !program.sliced && !warped && controls.value(7) >= 0.25;
     if let Some(change) = wave::show(
         ui,
-        chain.session.stamp(),
+        stamp,
         Wave {
             sample,
             bounds,
@@ -578,8 +597,7 @@ fn sample_page(
             } else {
                 0.0
             },
-            sliced: program.sliced,
-            cuts: if program.sliced { program.cuts() } else { &[] },
+            slices: program.sliced.then_some(program),
             warps: warped.then_some(program.warp_markers()),
             playhead: target.position(),
         },
@@ -629,77 +647,40 @@ fn sample_page(
             }
         }
     });
+    controls.flag(ui, commands, "Reverse", 6);
+    next = slicing::show(ui, stamp, sample, program, bounds, next);
     controls.set_bounds(commands, bounds, next, n);
-
-    let mode = if program.sliced {
-        3
-    } else {
-        program.playback as usize
-    };
-    let mut mode_edit = mode;
-    if choose(
-        ui,
-        "Playback",
-        &mut mode_edit,
-        &["Repitch", "Stretch", "Sync", "Slice"],
-    ) {
-        program.sliced = mode_edit == 3;
-        if let Some(playback) = [
-            SamplerPlayback::Repitch,
-            SamplerPlayback::Stretch,
-            SamplerPlayback::Sync,
-        ]
-        .get(mode_edit)
-        {
-            program.playback = *playback;
-        } else {
-            program.playback = SamplerPlayback::Repitch;
-        }
-        if program.playback == SamplerPlayback::Sync && program.source_bpm == 0.0 {
-            program.source_bpm = tempo.clamp(20.0, 400.0);
-        }
+    if program.playback != SamplerPlayback::Repitch {
+        warp_editor(ui, program, n, sample.rate(), tempo);
     }
-    match mode {
-        0 => {
-            let reverse = controls.value(6) >= 0.5;
-            let loop_mode = (controls.value(7) * 2.0).round() as usize;
-            let mut choice = if loop_mode == 1 && reverse {
-                3
-            } else {
-                loop_mode
-            };
-            if choose(ui, "Loop", &mut choice, &["Off", "Fwd", "Ping", "Rev"]) {
-                let normalized = [0.0, 0.5, 1.0, 0.5][choice];
-                controls.set(commands, 7, normalized);
-                if choice != 0 {
-                    controls.set(commands, 6, f64::from(choice == 3));
-                }
-                if choice != 0 {
-                    for (i, &(_, index)) in MARKERS.iter().enumerate() {
-                        controls.set(commands, index, next.0[i] as f64 / n as f64);
-                    }
+    if program.sliced {
+        if matches!(target, Target::Track { .. }) {
+            slice_export(ui, chain, commands, sample, program, next);
+        }
+        slice_editor(ui, program, next);
+    } else if program.playback == SamplerPlayback::Repitch {
+        let reverse = controls.value(6) >= 0.5;
+        let loop_mode = (controls.value(7) * 2.0).round() as usize;
+        let mut choice = if loop_mode == 1 && reverse {
+            3
+        } else {
+            loop_mode
+        };
+        if choose(ui, "Loop", &mut choice, &["Off", "Fwd", "Ping", "Rev"]) {
+            let normalized = [0.0, 0.5, 1.0, 0.5][choice];
+            controls.set(commands, 7, normalized);
+            if choice != 0 {
+                controls.set(commands, 6, f64::from(choice == 3));
+                for (i, &(_, index)) in MARKERS.iter().enumerate() {
+                    controls.set(commands, index, next.0[i] as f64 / n as f64);
                 }
             }
-            controls.flag(ui, commands, "Reverse", 6);
-            controls.sliders(ui, commands, &[("Crossfade", 18)]);
         }
-        3 => {
-            slice_editor(ui, sample, program, next, tempo);
-            if matches!(target, Target::Track { .. }) {
-                slice_export(ui, chain, commands, sample, program, next);
-            }
-        }
-        _ => warp_editor(ui, program, n, sample.rate(), tempo),
+        controls.sliders(ui, commands, &[("Crossfade", 18)]);
     }
 }
 
-fn slice_editor(
-    ui: &mut Ui,
-    sample: &Sample,
-    program: &mut SamplerProgram,
-    bounds: Bounds,
-    tempo: f64,
-) {
+fn slice_editor(ui: &mut Ui, program: &mut SamplerProgram, bounds: Bounds) {
     let [a, b, _, _] = bounds.0;
     let mut policy = program.policy as usize;
     if choose(
@@ -729,65 +710,6 @@ fn slice_editor(
     if integer(ui, "First MIDI note", &mut note, 0..=max_note) {
         program.first_note = note as u8;
     }
-    let id = ui.id().with("sampler-slice-count");
-    let mut regions = ui.data(|data| data.get_temp::<usize>(id).unwrap_or(8));
-    let mut bpm = if program.source_bpm > 0.0 {
-        program.source_bpm
-    } else {
-        tempo.clamp(20.0, 400.0)
-    };
-    if number(ui, "Source BPM", &mut bpm, 20.0..=400.0, " BPM") {
-        program.source_bpm = bpm;
-    }
-    integer(ui, "Regions", &mut regions, 2..=64);
-    let division_id = ui.id().with("sampler-beat-division");
-    let mut division = ui.data(|data| data.get_temp::<usize>(division_id).unwrap_or(16));
-    const DIVISIONS: [usize; 11] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64];
-    ComboBox::from_id_salt(division_id)
-        .selected_text(format!("1/{division}"))
-        .show_ui(ui, |ui| {
-            for value in DIVISIONS {
-                ui.selectable_value(&mut division, value, format!("1/{value}"));
-            }
-        })
-        .response
-        .on_hover_text("Beat division");
-    ui.data_mut(|data| data.insert_temp(division_id, division));
-    ui.horizontal_wrapped(|ui| {
-        let generate = |ui: &mut Ui, label: &str| {
-            ui.button(label).on_hover_text(
-                "Replaces generated cuts. Older NDMS projects may flag hand-placed cuts as generated. Undo restores them.",
-            ).clicked()
-        };
-        if generate(ui, "Transient cuts") {
-            generate_cuts(program, bounds, sample.transient_cuts(a, b));
-        }
-        if generate(ui, "Equal regions") {
-            let count = regions.min(b - a);
-            generate_cuts(
-                program,
-                bounds,
-                (1..count).map(|i| {
-                    a as i64 + (i as f64 * (b - a) as f64 / count as f64).round_ties_even() as i64
-                }),
-            );
-        }
-        if generate(ui, "Beat cuts") {
-            let step = sample.rate() * (60.0 / bpm) * (4.0 / division as f64);
-            generate_cuts(
-                program,
-                bounds,
-                (1..64)
-                    .map(|beat| a + (beat as f64 * step).round_ties_even() as usize)
-                    .take_while(|&frame| frame < b)
-                    .map(|frame| frame as i64),
-            );
-        }
-        if ui.button("Clear cuts").clicked() {
-            program.set_cuts(Vec::new());
-        }
-    });
-    ui.data_mut(|data| data.insert_temp(id, regions));
     ui.small(
         "Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.",
     );
@@ -978,14 +900,14 @@ fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f
             program.formant = formant as f32;
         }
     }
-    let mut bpm = if program.source_bpm > 0.0 {
+    if program.sliced {
+        return;
+    }
+    let bpm = if program.source_bpm > 0.0 {
         program.source_bpm
     } else {
         tempo.clamp(20.0, 400.0)
     };
-    if number(ui, "Source BPM", &mut bpm, 20.0..=400.0, " BPM") {
-        program.source_bpm = bpm;
-    }
     ui.collapsing("Warp markers", |ui| {
         let markers = program.warp_markers().to_vec();
         let id = ui.id().with("new-warp-marker");

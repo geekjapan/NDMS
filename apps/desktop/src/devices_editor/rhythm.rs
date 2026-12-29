@@ -380,7 +380,7 @@ fn sound(
             sound_graph(
                 ui,
                 sample,
-                waveform,
+                waveform.as_deref(),
                 live.scope.get(13 + usize::from(voice)).copied(),
                 stamp,
                 lookup,

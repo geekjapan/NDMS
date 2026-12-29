@@ -154,7 +154,11 @@ pub(super) fn read_program(
     let mut values = legacy_parameter_values(sampler, has_sample)?;
     let program = if let Some(state) = state.filter(|state| !state.is_empty()) {
         let mut defaults = PARAMETERS.map(|parameter| parameter.default);
-        let (program, count) = Program::decode(state, &mut defaults)?;
+        // ProjectService applies JSON controls first. Sampler::setState ignores a
+        // malformed blob in its entirety, including any partially decoded controls.
+        let Ok((program, count)) = Program::decode(state, &mut defaults) else {
+            return Ok((Program::default(), values));
+        };
         if count > 0 {
             if count <= 53 {
                 let (source, filter) = defaults.split_at_mut(53);
@@ -189,12 +193,17 @@ pub(super) fn parameter_state(
     let (_, mut params) = read_program(sampler, state, has_sample)?;
     let header = if let Some(bytes) = incoming.or(state).filter(|bytes| !bytes.is_empty()) {
         let mut decoded = PARAMETERS.map(|parameter| parameter.default);
-        let (_, count) = Program::decode(bytes, &mut decoded)?;
-        if count > 0 {
-            copy_legacy_filter_envelope(&mut decoded, count);
-            params = decoded;
+        match Program::decode(bytes, &mut decoded) {
+            Ok((_, count)) => {
+                if count > 0 {
+                    copy_legacy_filter_envelope(&mut decoded, count);
+                    params = decoded;
+                }
+                &bytes[..bytes.len() - count * 4]
+            }
+            Err(_) if incoming.is_none() => &[][..],
+            Err(error) => return Err(error),
         }
-        &bytes[..bytes.len() - count * 4]
     } else {
         &[]
     };
@@ -1268,14 +1277,7 @@ pub(super) fn lfo_preview(
     live: Option<crate::LfoPlayback>,
     output: &mut [f32],
 ) -> Result<usize, InstrumentError> {
-    let mut values = legacy_parameter_values(sampler, false)?;
-    if let Some(state) = state.filter(|bytes| !bytes.is_empty()) {
-        let mut defaults = PARAMETERS.map(|parameter| parameter.default);
-        let (_, count) = Program::decode(state, &mut defaults)?;
-        if count > 0 {
-            values = defaults;
-        }
-    }
+    let (_, values) = read_program(sampler, state, false)?;
     let shape = steps(Params::read(values).lfoshape, 4.0);
     let hold = live.filter(|playhead| playhead.phase >= 0.0).map_or_else(
         || random_signed(&mut { RANDOM_SEED }),

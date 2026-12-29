@@ -322,7 +322,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 edit.document.resolve_sample(sample)?;
                 let mut state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
                 if let Some(bytes) = state.as_mut().filter(|bytes| !bytes.is_empty())
-                    && crate::prepared_sample::edit_sampler_program(&edit.document, bytes, false)?.0
+                    && crate::prepared_sample::edit_sampler_program(bytes, false).0
                 {
                     store_sampler_state(edit, pos, bytes)?;
                 }
@@ -1549,7 +1549,11 @@ pub(crate) fn set_native_state(
     bytes: &[u8],
 ) -> Result<(), SessionError> {
     let kind = code(get(edit, pos), pos.kind)?;
-    ndms_instruments::parameter_values(kind, Some(bytes))?;
+    if kind == 1 && !bytes.is_empty() {
+        ndms_instruments::SamplerProgram::validate_state(bytes)?;
+    } else {
+        ndms_instruments::parameter_values(kind, Some(bytes))?;
+    }
     let original = read_native_state(edit, pos)?;
     if original.as_deref() == Some(bytes) {
         return Ok(());

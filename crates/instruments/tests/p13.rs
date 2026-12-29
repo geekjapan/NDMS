@@ -365,10 +365,23 @@ fn rejects_unknown_instruments_and_invalid_assets() {
         "sampler": {"sample": "samples/impulses.wav"}}),
         b"SLC1",
     );
-    assert!(matches!(
-        Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE),
-        Err(InstrumentError::Invalid(_))
-    ));
+    let check_fallback = || {
+        let mut actual = Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE).unwrap();
+        let mut expected = Instrument::prepare(
+            &doc,
+            &json!({"instrument": {"kind": 1,
+            "sampler": {"sample": "samples/impulses.wav"}}}),
+            RATE,
+        )
+        .unwrap();
+        let mut frames = [[0.; 2]; 96];
+        let mut reference = frames;
+        actual.process(&mut frames, &[note_on(0, 1, 60, 127)]);
+        expected.process(&mut reference, &[note_on(0, 1, 60, 127)]);
+        assert!(reference.iter().any(|frame| *frame != [0.; 2]));
+        assert_eq!(frames, reference);
+    };
+    check_fallback();
     assert!(matches!(
         Instrument::prepare(
             &doc,
@@ -386,10 +399,7 @@ fn rejects_unknown_instruments_and_invalid_assets() {
         invalid_playback,
     )
     .unwrap();
-    assert!(matches!(
-        Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE),
-        Err(InstrumentError::Invalid(_))
-    ));
+    check_fallback();
 }
 
 #[test]
