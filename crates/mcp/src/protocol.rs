@@ -133,7 +133,9 @@ pub(crate) fn dispatch(
             Access::Models => catalogs.models_visible(),
             Access::SessionView => catalogs.session.is_some(),
             Access::DspSource => !catalogs.dsp_sources.is_empty(),
-            Access::ScriptView => catalogs.script_source.is_some(),
+            Access::ScriptView => {
+                catalogs.script_source.is_some() || !catalogs.script_drafts.is_empty()
+            }
             Access::Meters => catalogs.meters.is_some(),
             Access::AudioInputs => catalogs.audio_inputs.is_some(),
             Access::MidiRoutes => catalogs.midi_routes.is_some(),
@@ -678,11 +680,13 @@ impl Call {
                 crate::sample_load::info(tool.name, &self.arguments, session, &published.host)
             }
             Access::SampleInstrumentInfo => Err("Sample instrument metadata is not shared".into()),
-            Access::ScriptView => published
-                .script_source
-                .as_ref()
-                .ok_or_else(|| "User tool source is not shared".into())
-                .and_then(|view| view.query(tool.name, &self.arguments, session.stamp())),
+            Access::ScriptView => crate::script_tools::query(
+                published.script_source.as_deref(),
+                &published.script_drafts,
+                tool.name,
+                &self.arguments,
+                session.stamp(),
+            ),
             Access::DspSource => {
                 tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
             }
@@ -724,9 +728,10 @@ fn transport_command(name: &str, args: &Value) -> Result<TransportCommand, Strin
         "stop" => Ok(TransportCommand::Stop),
         "seek" => args["beat"]
             .as_f64()
-            .filter(|beat| (0.0..=1e8).contains(beat))
+            .map(|beat| beat.max(0.0))
+            .filter(|beat| *beat <= 1e8)
             .map(|beat| TransportCommand::Seek { beat })
-            .ok_or_else(|| "Beat must be between 0 and 100000000".into()),
+            .ok_or_else(|| "Beat must be at most 100000000".into()),
         _ => Err("Unknown transport command".into()),
     }
 }
@@ -1055,7 +1060,8 @@ mod tests {
 
         for denied in [
             call("stop", json!({}), stale),
-            call("seek", json!({"beat":-1}), before),
+            // Only the NDMS upper limit refuses a seek. TransportTools.cs:46 clamps a negative beat.
+            call("seek", json!({"beat":1e9}), before),
             call("undo", json!({}), before),
         ] {
             assert_eq!(denied["result"]["isError"], true, "{denied}");

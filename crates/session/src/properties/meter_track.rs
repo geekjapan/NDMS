@@ -71,7 +71,8 @@ pub(super) fn set(
     Ok(())
 }
 
-pub(super) fn delete(manifest: &mut Value, bar: u32) -> Result<(), SessionError> {
+/// Returns the deleted row, so that the save can tell it from one that was lost.
+pub(super) fn delete(manifest: &mut Value, bar: u32) -> Result<Value, SessionError> {
     if bar == 0 {
         return Err(SessionError::InvalidEdit(
             "cannot delete the first meter marker",
@@ -83,9 +84,9 @@ pub(super) fn delete(manifest: &mut Value, bar: u32) -> Result<(), SessionError>
         .and_then(|transport| transport.get_mut("meterMarkers"))
         .and_then(Value::as_array_mut)
         .ok_or(SessionError::InvalidEdit("missing meter marker"))?;
-    markers.remove(index(markers, bar)?);
+    let deleted = markers.remove(index(markers, bar)?);
     MeterMap::stored(manifest)?;
-    Ok(())
+    Ok(deleted)
 }
 
 fn row_bar(row: &Value) -> u32 {

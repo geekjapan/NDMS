@@ -76,11 +76,13 @@ impl Unit {
             value
                 .as_i64()
                 .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| value.as_str()?.parse().ok())
                 .ok_or("expected an integer")
         };
         let number = || {
             value
                 .as_f64()
+                .or_else(|| value.as_str()?.parse().ok())
                 .filter(|n| n.is_finite())
                 .ok_or("expected a finite number")
         };
@@ -296,8 +298,23 @@ pub(super) fn state(
         _ => "",
     };
     let preset = match (source, layout.source_preset) {
-        ("sf2", Some((bank, program))) => format!("{bank:03}:{program:03}"),
+        ("sf2", Some((bank, program))) => {
+            let address = format!("{bank:03}:{program:03}");
+            // The name is known only when the import kept it. Reading it from the font would
+            // reopen a file outside the grant for that import.
+            let name = layout
+                .import
+                .as_ref()
+                .and_then(|info| info.label.strip_prefix(&address)?.strip_prefix(' '))
+                .map_or("", label);
+            format!("{address} {name}").trim_end().into()
+        }
         _ => String::new(),
+    };
+    let loading = match target.mosaic_loading {
+        _ if layout.file_slots.is_empty() => "empty".into(),
+        Some([done, total]) => format!("loading {done}/{total}"),
+        None => "ready".into(),
     };
     let mut missing = 0;
     let mut bytes = 0u64;
@@ -324,7 +341,7 @@ pub(super) fn state(
     let mut view = super::state(target.identity(), raw.then_some(parameters), live);
     view["readouts"] = json!({
         "summary":summary,"guide":GUIDE,"name":name,"source":source,"pack":label(&layout.pack_id),
-        "loading":if layout.file_slots.is_empty() {"empty"} else {"ready"},
+        "loading":loading,
         "files":layout.file_slots.len(),"missingFiles":missing,
         "ramMb":(bytes as f64 * 10.0 / 1048576.0).round_ties_even()/10.0,
         "zones":layout.zones.len(),"roots":layout.summary.roots,"velocityLayers":layout.summary.velocity_layers,

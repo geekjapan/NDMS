@@ -310,6 +310,29 @@ fn damaged_and_missing_files_are_counted_while_the_other_zones_play() {
 }
 
 #[test]
+fn peeking_at_a_scope_leaves_the_peak_for_the_reader_that_holds_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    sample(&root.join("fixture.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let program = "mosaic 1\nfile fixture.wav\nzone f=0\n";
+    let doc = open(root, &instrument, &state(&[], program));
+    let mut device = Instrument::prepare(&doc, &track(instrument), RATE).unwrap();
+    let screen = device.observe_synth_scope().unwrap();
+    let other = screen.clone();
+    device.process(&mut [[0.0; 2]; 128], &[note_on(60)]);
+
+    let (mut seen, mut again, mut shown) = ([f32::NAN; 138], [f32::NAN; 138], [f32::NAN; 138]);
+    assert_eq!(other.peek(&mut seen), 138);
+    assert_eq!(other.peek(&mut again), 138);
+    assert_eq!(screen.read(&mut shown), 138);
+    assert!(shown[6] > 0.0);
+    assert_eq!([seen, again], [shown; 2]);
+    screen.read(&mut shown);
+    assert_eq!(shown[6], 0.0);
+}
+
+#[test]
 fn mosaic_rejects_malformed_or_unavailable_state() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

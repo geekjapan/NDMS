@@ -26,8 +26,6 @@ impl Fixture {
                 "edits":[{"name":"set_tempo","arguments":{"bpm":bpm}}]
             }),
         );
-        self.wait_for("Preview tool edit");
-        self.click("Preview tool edit");
         self.wait_for("Apply as one edit");
     }
 
@@ -67,13 +65,12 @@ fn one_request_groups_reviewed_mix_and_device_edits_across_a_read() {
     f.click("Continue with result");
     let (stream, _) = read_model_request(&listener);
     suggest(stream, "read", "get_transport", json!({}));
-    f.wait_for("Run tool");
-    f.click("Run tool");
-    f.settle();
+    f.wait_for("Continue with result");
+    assert_no_request(&listener);
     f.click("Continue with result");
     let (stream, read) = read_model_request(&listener);
     let transport: Value =
-        serde_json::from_str(read["messages"][4]["content"].as_str().unwrap()).unwrap();
+        serde_json::from_str(read["messages"][5]["content"].as_str().unwrap()).unwrap();
     assert_eq!(transport["bpm"], 141.);
     suggest(
         stream,
@@ -83,8 +80,6 @@ fn one_request_groups_reviewed_mix_and_device_edits_across_a_read() {
             "device":{"track":track,"chain":"audio","index":1}, "raw":[{"index":0,"value":4}]
         }),
     );
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Apply as one edit");
     assert_eq!(f.session.document().manifest()["tracks"], before["tracks"]);
     assert!(
@@ -191,9 +186,9 @@ fn stopping_does_not_roll_back_approved_steps_or_join_the_next_request() {
         if !f.panel.local.offer_tools {
             f.click("Offer tools");
         }
-        f.click("Send to local model");
+        f.click("Send request");
         let (stream, next) = read_model_request(&listener);
-        assert_eq!(next["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(next["messages"].as_array().unwrap().len(), 2);
         f.preview_tempo(stream, 145);
         f.approve();
         for bpm in [132., 120.] {
@@ -298,9 +293,9 @@ fn approved_user_tool_joins_the_request_and_reports_an_empty_success_as_ok() {
     f.click("Audio 1 · Utility");
     let listener = f.prepare_connection("Set tempo, then raise it again");
     f.click("Offer user_raise_tempo");
-    f.click("Send to local model");
+    f.click("Send request");
     let (stream, first) = read_model_request(&listener);
-    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    let prompt = first["messages"][1]["content"].as_str().unwrap();
     let address = json!({"track":f.session.track_id(0),"chain":"audio","index":0});
     assert!(prompt.contains(id) && prompt.contains(&address.to_string()));
     assert!(!first.to_string().contains("nota.set_tempo"));
@@ -313,6 +308,7 @@ fn approved_user_tool_joins_the_request_and_reports_an_empty_success_as_ok() {
     f.click("Continue with result");
     let (stream, next) = read_model_request(&listener);
     assert_eq!(next["messages"][0], first["messages"][0]);
+    assert_eq!(next["messages"][1], first["messages"][1]);
     suggest(stream, "raise", "user_raise_tempo", json!({}));
     f.wait_for("Run and apply approved tool");
     assert_eq!(f.tempo(), 138.);
@@ -322,8 +318,8 @@ fn approved_user_tool_joins_the_request_and_reports_an_empty_success_as_ok() {
     assert_no_request(&listener);
     f.click("Continue with result");
     let (stream, last) = read_model_request(&listener);
-    assert_eq!(last["messages"][4]["tool_call_id"], "raise");
-    assert_eq!(last["messages"][4]["content"], r#""ok""#);
+    assert_eq!(last["messages"][5]["tool_call_id"], "raise");
+    assert_eq!(last["messages"][5]["content"], r#""ok""#);
     reply(stream, json!({"content":"Approved both changes"}));
     f.wait_for("Approved both changes");
     f.session.undo(f.session.stamp()).unwrap();
@@ -345,7 +341,7 @@ fn a_changed_patch_or_device_at_dispatch_retires_the_approved_call() {
         f.click("Target device");
         f.click("Audio 1 · Utility");
         let (listener, stream, first) = f.start("Set tempo");
-        let prompt = first["messages"][0]["content"].as_str().unwrap();
+        let prompt = first["messages"][1]["content"].as_str().unwrap();
         assert!(prompt.contains("JSON tool patch") && prompt.contains(&id));
         assert!(!first.to_string().contains("Private original"));
         f.preview_tempo(stream, 141);
@@ -398,7 +394,7 @@ fn f2331_plain_act_previews_only_visible_script_metadata_and_retires_a_stale_rep
     assert!(message.contains(&id) && message.contains("JSON tool patch"));
     assert!(!message.contains("Private original"));
     assert_no_request(&listener);
-    f.click("Send to local model");
+    f.click("Send request");
     let (stream, request) = read_model_request(&listener);
     assert_eq!(request["messages"][0]["content"], message);
     assert!(request.get("tools").is_none());

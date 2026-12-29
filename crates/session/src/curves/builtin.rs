@@ -116,26 +116,47 @@ impl AutomationLaneKey {
 
     pub fn instrument_key(kind: i32, id: &str) -> Option<Self> {
         let index = builtin_instrument_parameter_index(kind, id)?;
-        ndms_instruments::named_automation_parameter(kind, index)?;
+        device::automation_id(DeviceKind::Instrument, kind, index)?;
         Some(Self(2, -1, index as i64))
+    }
+
+    /// The macro of an effect rack on a track or on the Master.
+    fn effect_rack_macro(owner: &Value, lane: &Value) -> Option<Self> {
+        if lane["target"] != 3
+            || !lane["chain"].is_null()
+            || !(lane["slot"].is_null() || lane["slot"] == -1)
+        {
+            return None;
+        }
+        let slot = usize::try_from(lane["deviceIndex"].as_i64()?).ok()?;
+        let code = device::code(owner["devices"].get(slot)?, DeviceKind::Audio).ok()?;
+        let id = lane["pluginParamId"].as_str()?;
+        let index = ndms_racks::MACRO_IDS.iter().position(|name| *name == id)?;
+        device::rack_macro_id(DeviceKind::Audio, code, index)?;
+        Some(Self(2, slot as i64, index as i64))
+    }
+
+    /// The numeric key of a lane that is saved under a stable ID.
+    pub fn named_control(owner: &Value, lane: &Value) -> Option<Self> {
+        Self::named_instrument(owner, lane).or_else(|| Self::effect_rack_macro(owner, lane))
     }
 
     pub fn instrument_parameter_id(self, kind: i32) -> Option<&'static str> {
         let Self(2, -1, index) = self else {
             return None;
         };
-        ndms_instruments::named_automation_parameter(kind, usize::try_from(index).ok()?)
+        device::automation_id(DeviceKind::Instrument, kind, usize::try_from(index).ok()?)
     }
 
     /// Resolve the saved lane address to the numeric key used by built-in editors.
     pub fn builtin(owner: &Value, lane: &Value) -> Option<Self> {
-        Self::named_instrument(owner, lane).or_else(|| Self::from_lane(lane))
+        Self::named_control(owner, lane).or_else(|| Self::from_lane(lane))
     }
 
     /// A stable built-in instrument ID is visible unless the lane suppresses playback.
     pub fn editable(owner: &Value, lane: &Value) -> bool {
         !Self::concealed(lane)
-            || (lane["suppressRead"] != true && Self::named_instrument(owner, lane).is_some())
+            || (lane["suppressRead"] != true && Self::named_control(owner, lane).is_some())
     }
 
     pub fn owner_range(self, owner: &Value, master: bool) -> Result<(f64, f64), SessionError> {
@@ -196,7 +217,7 @@ impl AutomationLaneKey {
                 "device configuration cannot be automated",
             ));
         }
-        device::parameter_range_for_code(kind, code, parameter)
+        device::automation_range(kind, code, parameter)
     }
 
     pub fn sorted_points(
@@ -235,6 +256,9 @@ impl AutomationLaneKey {
 }
 
 pub fn builtin_instrument_parameter_index(kind: i32, id: &str) -> Option<usize> {
+    if device::is_rack(DeviceKind::Instrument, kind) {
+        return ndms_racks::MACRO_IDS.iter().position(|name| *name == id);
+    }
     ndms_instruments::REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == kind)?

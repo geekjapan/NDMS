@@ -5,7 +5,10 @@ use ndms_effects::{Effect, EffectObserver, ProcessContext, Sidechain};
 use ndms_session::{Command, DeviceKind, ProjectSession};
 
 use super::*;
-use crate::devices_editor::effect_panel::tests::{button, drag, frame, plot, session};
+use crate::devices_editor::effect_panel::{
+    take_effect_previews,
+    tests::{button, drag, frame, plot, session},
+};
 use crate::devices_editor::{parameters::parameters, tests as editor};
 
 const ALT: Modifiers = Modifiers {
@@ -62,6 +65,10 @@ fn custom_frame(
                     Scope::Partial(samples) => show(
                         ui,
                         &mut Panel {
+                            audition:
+                                crate::devices_editor::effect_panel::preview::Audition::insert(
+                                    song, card.id,
+                                ),
                             ctx: ui.ctx().clone(),
                             card,
                             stamp: song.stamp(),
@@ -549,7 +556,16 @@ fn spectrum_grab_drag_clamps_gain_and_respects_band_capacity() {
             .is_empty()
     );
     assert!(drive(&song, vec![Event::PointerMoved(end)]).1.is_empty());
+    let held = take_effect_previews(&ctx, &song);
     let (_, edits) = drive(&song, vec![button(end, false)]);
+    assert!(take_effect_previews(&ctx, &song).is_empty());
+    for edit in &edits {
+        let Command::SetDeviceParameter { index, value, .. } = edit else {
+            panic!("{edit:?}");
+        };
+        let heard = held.iter().rfind(|touch| touch.1 as usize == *index);
+        assert_eq!(heard.map(|touch| touch.2), Some(*value as f32), "{index}");
+    }
     assert_eq!(changed(&edits, 0), 1.0);
     assert!((changed(&edits, 2) - 2_000.0).abs() < 0.01);
     assert_eq!(changed(&edits, 3), 30.0);

@@ -58,7 +58,7 @@ pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
-    SharedUserToolSource,
+    SharedUserToolDraft, SharedUserToolSource,
 };
 mod live;
 pub use live::MAX_SHARED_LIVE_SNAPSHOT_BYTES;

@@ -33,9 +33,17 @@ pub struct SharedUserToolSource {
     pub id: String,
     pub name: String,
     pub patch: bool,
-    pub has_draft: bool,
+    pub draft: Option<SharedUserToolDraft>,
     pub source: String,
     pub declaration: Option<SharedUserToolDeclaration>,
+}
+
+/// The proposal that waits beside the selected script.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedUserToolDraft {
+    pub source: String,
+    pub request: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -52,6 +60,9 @@ impl SharedUserToolSource {
             && uuid::Uuid::parse_str(&self.id).is_ok()
             && (1..=256).contains(&self.name.len())
             && Fingerprint::of(&self.source).is_ok()
+            && self.draft.as_ref().is_none_or(|draft| {
+                draft.request.len() <= 4 * 1024 && Fingerprint::of(&draft.source).is_ok()
+            })
             && match &self.declaration {
                 Some(declaration) => declaration.valid(),
                 None => !self.patch,
@@ -116,7 +127,7 @@ impl SourceSnapshot {
     pub(crate) fn draft_target(&self, id: &str, patch: bool) -> bool {
         self.tool
             .as_ref()
-            .is_some_and(|item| item.id == id && item.patch == patch && !item.has_draft)
+            .is_some_and(|item| item.id == id && item.patch == patch && item.draft.is_none())
     }
 
     pub(crate) fn device_draft_target(
@@ -330,7 +341,7 @@ impl SourceSnapshot {
                         "id": tool.id, "name": tool.name, "slug": declaration.map(|item| &item.slug),
                         "kind": if tool.patch { "toolPatch" } else { "script" },
                         "can": declaration.map(|item| item.can),
-                        "enabled": true, "trust": "allowed", "hasDraft": tool.has_draft,
+                        "enabled": true, "trust": "allowed", "hasDraft": tool.draft.is_some(),
                     }]));
                 }
                 #[derive(Deserialize)]
@@ -349,7 +360,8 @@ impl SourceSnapshot {
                 }
                 Ok(json!({
                     "id": tool.id, "name": tool.name, "source": tool.source,
-                    "draftSource": null, "draftRequest": null,
+                    "draftSource": tool.draft.as_ref().map(|draft| &draft.source),
+                    "draftRequest": tool.draft.as_ref().map(|draft| &draft.request),
                     "declarationJson": declaration.map(|item| &item.json),
                 }))
             }

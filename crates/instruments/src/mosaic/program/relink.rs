@@ -88,10 +88,8 @@ impl MosaicLayout {
         };
         check()?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > crate::soundfont::MAX_SF2_INPUT_BYTES as u64 {
-            return Err(InstrumentError::Invalid(
-                "Mosaic SoundFont input exceeds limit",
-            ));
+        if !metadata.is_file() {
+            return Err(InstrumentError::Invalid("Mosaic SoundFont is not a file"));
         }
         let key = source.samples[0].disk_key(path.to_owned(), &metadata);
         let mut font = SoundFont::read(file)?;

@@ -5,6 +5,11 @@ mod external;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use external::{ExternalMidiPort, ExternalMidiSink};
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod sysex;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use sysex::{MidiIdentity, MidiIdentityReader};
+
 use crate::IoError;
 use serde::Serialize;
 
@@ -88,18 +93,6 @@ impl MidiEvent {
 
     pub fn words(&self) -> &[u32] {
         &self.words[..usize::from(self.len)]
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-fn sysex_payload(message: &[u8]) -> Result<&[u8], IoError> {
-    match message {
-        [0xf0, payload @ .., 0xf7]
-            if payload.len() <= 62 && payload.iter().all(|&byte| byte < 0x80) =>
-        {
-            Ok(payload)
-        }
-        _ => Err(IoError::InvalidMidiEvent),
     }
 }
 
