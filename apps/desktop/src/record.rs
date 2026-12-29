@@ -13,7 +13,7 @@ pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
 mod slot;
 pub(crate) mod tempo;
-pub(crate) use slot::RemoteSlotTake;
+pub(crate) use slot::{RemoteSlotTake, elapsed};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionClipPreview {

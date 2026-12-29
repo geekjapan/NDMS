@@ -570,7 +570,10 @@ impl Playback {
         {
             return Ok(false);
         }
-        if plan.start_frame > plan.capture_frame && snapshot.position >= plan.start_frame {
+        if plan.start_frame > plan.capture_frame
+            && crate::record::elapsed(&plan, &snapshot)
+                .is_none_or(|frame| frame >= plan.start_frame)
+        {
             return Err(
                 "The Session boundary passed while the input opened. Record the slot again.".into(),
             );
@@ -596,7 +599,9 @@ impl Playback {
             .slot_recording_clock(session)
             .filter(|snapshot| snapshot.device_rate() == Some(plan.rate))
             .ok_or("Playback changed before the Session recording boundary.")?;
-        if quantized && snapshot.position > plan.start_frame {
+        if quantized
+            && crate::record::elapsed(&plan, &snapshot).is_none_or(|frame| frame > plan.start_frame)
+        {
             return Err("The Session recording boundary passed while opening the input.".into());
         }
         let request = self
@@ -644,7 +649,8 @@ impl Playback {
             let snapshot = control.snapshot();
             // Sibling commits keep the same track order while the replacement graph is in flight.
             let target = control.requested_stamp();
-            if snapshot.position <= plan.start_frame
+            if crate::record::elapsed(&plan, &snapshot)
+                .is_some_and(|frame| frame <= plan.start_frame)
                 && snapshot.stamp.generation == plan.stamp.generation
                 && queued.generation == plan.stamp.generation
                 && target.generation == plan.stamp.generation
@@ -678,7 +684,7 @@ impl Playback {
             .map_err(|error| error.to_string())?;
         self.transport_changed();
         self.studio_requests.insert(request, None);
-        Ok(snapshot.position)
+        Ok(snapshot.position + snapshot.looped_frames)
     }
 
     pub(crate) fn follow_recorded_slot(
