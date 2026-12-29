@@ -410,3 +410,48 @@ fn voice_cells_follow_rendered_oscillators_and_clear_with_stale_meters() {
     let (stale, _) = h.frame(vec![]);
     assert!(editor::find_text_position(&stale.shapes, "C4").is_none());
 }
+
+#[test]
+fn step_brush_paints_one_undoable_stroke_and_alt_erases_at_narrow_width() {
+    let mut h = Harness::new(248.0);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Sequencer");
+    let (seq, _) = h.frame(vec![]);
+    let (_, edits) = h.click(&seq, "Seq");
+    h.apply(&edits);
+    let (seq, _) = h.frame(vec![]);
+    let (_, edits) = h.click(&seq, "×4");
+    h.apply(&edits);
+    let (seq, _) = h.frame(vec![]);
+    h.click(&seq, "Ratchet");
+    let (seq, _) = h.frame(vec![]);
+    let first = position(&seq, "1");
+    let second = position(&seq, "2");
+    let initial = instrument_values(&h.session);
+    let edits = h.drag(first, second);
+    assert_eq!(edits.len(), 2);
+    h.apply(&edits);
+    let values = instrument_values(&h.session);
+    assert_eq!(values[parameter_index("seqmode")], 0.5);
+    assert_eq!(values[parameter_index("seqratchet")], 1.0);
+    assert_eq!(
+        values[parameter_index("st1")..=parameter_index("st2")],
+        [1.0 / 3.0; 2]
+    );
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), initial);
+    for (brush, value) in [("Tie", 2.0 / 3.0), ("Rest", 1.0), ("Note", 0.0)] {
+        let (seq, _) = h.frame(vec![]);
+        h.click(&seq, brush);
+        let (_, edits) = h.frame(vec![
+            Event::PointerMoved(first),
+            pointer(first, true),
+            pointer(first, false),
+        ]);
+        h.apply(&edits);
+        assert_eq!(instrument_values(&h.session)[parameter_index("st1")], value);
+    }
+    let (_, edits) = h.frame(alt_click(first));
+    h.apply(&edits);
+    assert_eq!(instrument_values(&h.session)[parameter_index("st1")], 1.0);
+}

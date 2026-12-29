@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Consort patch-bay behavior follows Nota at ea4778c2.
+// Consort panel behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use eframe::egui::{self, Button, Color32, Pos2, Response, RichText, Sense, Stroke, Ui};
@@ -8,6 +8,7 @@ use ndms_session::{Command, DeviceId, Stamp};
 use super::{Card, Chain, parameters::Parameter};
 use crate::theme;
 
+mod sequence;
 #[cfg(test)]
 mod tests;
 
@@ -342,11 +343,14 @@ struct Interaction {
     wire_drag: bool,
     depth_drag: Option<DepthDrag>,
     entry: Option<Entry>,
+    paint: Option<[Option<sequence::Step>; 16]>,
 }
 
 #[derive(Clone)]
 struct State {
     view: View,
+    sequencer: bool,
+    brush: sequence::Step,
     rows: [usize; 5],
     columns: [usize; 5],
     interaction: Interaction,
@@ -357,6 +361,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             view: View::Summary,
+            sequencer: false,
+            brush: sequence::Step::Note,
             rows: [1, 2, 10, 6, 15],
             columns: [4, 9, 16, 10, 14],
             interaction: Interaction::default(),
@@ -458,6 +464,20 @@ pub(super) fn show(
         }
         let scope = live.map_or(&[][..], |(values, _, _)| values);
         voices(ui, scope);
+        ui.toggle_value(&mut state.sequencer, "Sequencer");
+        if state.sequencer {
+            sequence::show(
+                ui,
+                card,
+                chain,
+                params,
+                &mut state,
+                scope.get(7).copied(),
+                commands,
+            );
+        } else {
+            state.interaction.paint = None;
+        }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {
             ui.strong("Patch bay");
