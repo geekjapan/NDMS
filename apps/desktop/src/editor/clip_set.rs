@@ -882,9 +882,49 @@ impl Editor {
     }
 
     pub(super) fn clip_picker(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
-        ui.menu_button("Open clips", |ui| {
-            self.reference_menu(ui, clips, clips.strip_tracks());
-            ui.separator();
+        let target = clips.active.target;
+        let title = format!("{} / {}", target.track.title, target.clip.title);
+        let swatch = ui.id().with("clip-color");
+        let arrow = ui.id().with("clip-arrow");
+        let picker = ui
+            .scope(|ui| {
+                ui.set_max_width(if ui.available_width() < 640. {
+                    114.
+                } else {
+                    178.
+                });
+                egui::Button::new((
+                    egui::Atom::custom(swatch, [4., 18.]),
+                    secondary(&title),
+                    egui::Atom::custom(arrow, [8., 5.]),
+                ))
+                .frame(false)
+                .truncate()
+                .atom_ui(ui)
+            })
+            .inner;
+        if let Some(rect) = picker.rect(swatch) {
+            ui.painter()
+                .rect_filled(rect, 1., track_color(target.track.color));
+        }
+        if let Some(rect) = picker.rect(arrow) {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![rect.left_top(), rect.center_bottom(), rect.right_top()],
+                MUTED,
+                Stroke::NONE,
+            ));
+        }
+        let button = picker.response.on_hover_text(&title);
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Open clips"));
+        ui.ctx().accesskit_node_builder(button.id, |node| {
+            node.set_value(title);
+            node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        });
+        egui::Popup::menu(&button).show(|ui| {
+            if clips.strip_height() > 0.0 {
+                self.reference_menu(ui, clips, clips.strip_tracks());
+                ui.separator();
+            }
             self.open_clip_menu(ui, clips);
         });
     }
@@ -1777,6 +1817,7 @@ impl Editor {
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
         visible: &[VisibleNote<'_>],
+        preview: Option<&lanes::ExpressionPreview>,
     ) {
         for clip in &clips.clips {
             let target = clip.target;
@@ -1835,6 +1876,14 @@ impl Editor {
                 } else {
                     tone
                 },
+            );
+            shown.paint_expression(
+                painter,
+                grid,
+                selected,
+                preview.filter(|draft| {
+                    draft.note == note.id || source.ids.get(note.index) == Some(&draft.note)
+                }),
             );
             if !clip.locked && art_id != 0 && entry.is_none() {
                 painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);

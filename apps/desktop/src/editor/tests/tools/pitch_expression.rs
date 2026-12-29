@@ -485,3 +485,348 @@ fn notes_lilt_discards_a_pending_result_after_a_note_edit() {
     roll.undo();
     assert_eq!(roll.notes(0)[0], before);
 }
+
+#[test]
+fn mpe_bend_and_pressure_are_drawn_in_note_time_and_semitones() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[0]["mpe"]["bend"] = json!([0.25, -1., 0.75, 2.]);
+    });
+    let note = roll.reference;
+    let expected = [
+        roll.at(0.5, 59),
+        roll.at(0.75, 59),
+        roll.at(1.25, 62),
+        roll.at(1.5, 62),
+    ];
+    for selected in [false, true] {
+        if selected {
+            roll.click(note.center(), Modifiers::NONE);
+            roll.click(roll.at(3., 62), Modifiers::SHIFT);
+        }
+        let frame = roll.frame(Vec::new()).0;
+        for color in if selected {
+            vec![AMBER, BASE]
+        } else {
+            vec![INK]
+        } {
+            assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color)
+                    && path.points.len() == expected.len()
+                    && path.points.iter().zip(expected).all(|(actual, point)| actual.distance(point) < 0.1)
+                    && (color != BASE || shape.clip_rect == note)
+            )), "missing bend over note, selected = {selected}");
+        }
+        let shade = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.calc_bounds().intersects(note) => Some(mesh),
+                _ => None,
+            })
+            .expect("pressure shade");
+        for (beat, value) in [(0.5, 0.4), (0.75, 0.4), (1.25, 0.6), (1.5, 0.6)] {
+            let top = pos2(
+                roll.at(beat, 60).x,
+                note.bottom() - value * (note.height() - 1.),
+            );
+            assert!(shade.vertices.iter().any(|v| v.pos.distance(top) < 0.1));
+        }
+    }
+}
+
+#[test]
+fn mpe_short_notes_hold_a_single_value_across_the_visible_note_width_under_load() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = Value::Array(
+            (0..10_000)
+                .map(|i| {
+                    json!({
+                        "pitch": 60 - i % 6, "start": (i / 6) as f64 * 0.002, "length": 0.001,
+                        "velocity": 0.7, "mpe": {"bend": [0.0005, 0.25], "pressure": [0., 0.6]}
+                    })
+                })
+                .collect(),
+        );
+    });
+    let (frame, edits) = roll.frame(vec![]);
+    assert!(edits.is_empty());
+    let bends = frame
+        .shapes
+        .iter()
+        .filter(|shape| {
+            matches!(&shape.shape,
+                Shape::Path(line) if line.stroke.color == egui::epaint::ColorMode::Solid(INK)
+                    && (line.points.last().unwrap().x - line.points[0].x - 3.).abs() < 0.01
+                    && line.points.iter().all(|point| point.y == line.points[0].y)
+            )
+        })
+        .count();
+    assert_eq!(bends, 10_000);
+    let primitives = roll.ctx.tessellate(frame.shapes, frame.pixels_per_point);
+    assert!(primitives.iter().all(|p| match &p.primitive {
+        egui::epaint::Primitive::Mesh(mesh) =>
+            mesh.is_valid() && mesh.vertices.iter().all(|v| v.pos.is_finite()),
+        _ => true,
+    }));
+}
+
+fn selected_expression_note(frame: &egui::FullOutput) -> Rect {
+    frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == AMBER && r.rect.width() > 100. => Some(r.rect),
+            _ => None,
+        })
+        .expect("selected note")
+}
+
+#[test]
+fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(3., 62), Modifiers::NONE);
+    roll.click(roll.at(1., 60), Modifiers::SHIFT);
+    let selection = roll.editor.selected_notes.clone();
+    assert_eq!(selection.len(), 2);
+    for label in ["Lanes", "MPE", "Pressure"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let frame = roll.frame(vec![]).0;
+    let note = selected_expression_note(&frame);
+    let graph = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill == WELL && r.rect.height() > 20. && r.rect.top() > note.bottom() =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("expression lane")
+        .shrink2(vec2(6., 4.));
+    let at = |time: f32, value: f32| {
+        pos2(
+            graph.left() + time * graph.width(),
+            graph.bottom() - value * graph.height(),
+        )
+    };
+    let start = at(0.25, 0.4);
+    let point = at(0.5, 0.9);
+    let pressure = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.calc_bounds().intersects(note) => {
+                    Some(mesh.calc_bounds().top())
+                }
+                _ => None,
+            })
+            .expect("pressure on note")
+    };
+    let expected = note.bottom() - 0.9 * (note.height() - 1.);
+    for cancel in [true, false] {
+        assert!(
+            roll.button(start, PointerButton::Primary, true, Modifiers::NONE)
+                .is_empty()
+        );
+        let (draft, commands) = roll.frame(vec![Event::PointerMoved(point)]);
+        assert!(commands.is_empty());
+        assert!((pressure(&draft) - expected).abs() < 0.01);
+        assert_eq!(roll.session.document().manifest(), &before);
+        if cancel {
+            let (cancelled, edits) = roll.frame(vec![press(Key::Escape)]);
+            assert!(edits.is_empty());
+            assert_eq!(pressure(&cancelled), pressure(&frame));
+        }
+        let commands = roll.button(point, PointerButton::Primary, false, Modifiers::NONE);
+        if cancel {
+            assert!(commands.is_empty());
+            continue;
+        }
+        assert_eq!(commands.len(), 1);
+        roll.apply(&commands);
+    }
+    assert_eq!(roll.editor.selected_notes, selection);
+    assert_eq!(roll.notes(0)[0]["mpe"]["pressure"][0], 0.5);
+    assert_eq!(roll.notes(0)[0]["mpe"], roll.notes(1)[0]["mpe"]);
+    assert_eq!(
+        roll.notes(0)[2],
+        before["tracks"][0]["midiClips"][0]["notes"][2]
+    );
+    let after = roll.session.document().manifest().clone();
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(roll.session.document(), &dir.path().join("curve.nota")).unwrap();
+    roll.session = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    roll.selection.track = roll.session.track_id(0).unwrap();
+    let reopened = roll.frame(vec![]).0;
+    let restored = reopened
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if mesh.calc_bounds().width() > 100. => Some(mesh.calc_bounds()),
+            _ => None,
+        })
+        .expect("saved pressure after reopening without a selection");
+    assert!((restored.height() - 0.9 * (note.height() - 1.)).abs() < 0.01);
+}
+
+#[test]
+fn bend_lane_fits_the_focused_curve_and_offers_a_wider_drawing_range() {
+    let mut roll =
+        Roll::with_note_fixture(false, |notes| notes[2]["mpe"] = json!({"bend":[0.,-15.]}));
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    for label in ["Lanes", "MPE", "±2 st", "±12 st"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let text = |frame: &egui::FullOutput, label: &str| {
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+    };
+    let frame = roll.frame(vec![]).0;
+    assert!(text(&frame, "±12 st"));
+    let tone =
+        track_color(Song::read(&roll.session, &roll.assets).tracks[0].color).gamma_multiply(0.8);
+    let note = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
+            _ => None,
+        })
+        .unwrap();
+    roll.click(note, Modifiers::NONE);
+    assert!(text(&roll.frame(vec![]).0, "±24 st"));
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn draw_bends_on_the_pressed_note_of_a_selection_without_moving_the_chord() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    roll.click(roll.at(3., 62), Modifiers::SHIFT);
+    let selection = roll.editor.selected_notes.clone();
+    roll.choose(Key::Num2);
+    for label in ["Lanes", "MPE"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let note = selected_expression_note(&roll.frame(vec![]).0);
+    let at = |t: f32, pitch: f32| {
+        pos2(
+            note.left() + note.width() * t,
+            note.center().y - pitch * PITCH_ROW,
+        )
+    };
+    let a = at(0.25, 0.);
+    let b = at(0.5, 2.);
+    let c = at(0.75, -1.);
+    for cancel in [true, false] {
+        assert!(
+            roll.button(a, PointerButton::Primary, true, Modifiers::NONE)
+                .is_empty()
+        );
+        let (preview, edits) = roll.frame(vec![Event::PointerMoved(b), Event::PointerMoved(c)]);
+        assert!(edits.is_empty());
+        let follows_stroke = |points: &[Pos2]| {
+            points
+                .iter()
+                .zip([a, b, c])
+                .all(|(p, q)| p.distance(q) < 0.1)
+        };
+        assert!(
+            preview.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Path(path) if path.points.windows(3).any(follows_stroke))
+            }),
+            "missing live bend"
+        );
+        assert_eq!(roll.session.document().manifest(), &before);
+        if cancel {
+            roll.choose(Key::Escape);
+        }
+        let commands = roll.button(c, PointerButton::Primary, false, Modifiers::NONE);
+        assert_eq!(roll.editor.selected_notes, selection);
+        if cancel {
+            assert!(commands.is_empty());
+            continue;
+        }
+        assert!(
+            matches!(commands.as_slice(), [Command::SetNoteExpression {note, ..}] if *note == roll.ids(0)[0])
+        );
+        roll.apply(&commands);
+    }
+    let mpe = &roll.notes(0)[0]["mpe"];
+    let bend = array(&mpe["bend"]);
+    assert_eq!(bend[0], 0.);
+    assert_eq!(bend[bend.len() - 1], 0.8);
+    assert!(
+        bend.windows(6)
+            .any(|p| p == array(&json!([0.25, 0., 0.5, 2., 0.75, -1.])))
+    );
+    assert_eq!(mpe, &roll.notes(1)[0]["mpe"]);
+    assert_eq!(
+        mpe["pressure"],
+        before["tracks"][0]["midiClips"][0]["notes"][0]["mpe"]["pressure"]
+    );
+    assert_eq!(
+        roll.notes(0)[2],
+        before["tracks"][0]["midiClips"][0]["notes"][2]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn inline_bend_replaces_swept_samples_or_draws_a_straight_line_with_alt() {
+    for straight in [false, true] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            notes[0].as_object_mut().unwrap().remove("mpe");
+        });
+        roll.click(roll.at(1., 60), Modifiers::NONE);
+        roll.choose(Key::Num2);
+        for label in ["Lanes", "MPE"] {
+            roll.control(label);
+        }
+        let note = selected_expression_note(&roll.frame(vec![]).0);
+        let a = note.center() - vec2(note.width() / 4., 0.);
+        let b = note.center() + vec2(note.width() / 4., PITCH_ROW);
+        let c = note.center() - vec2(note.width() / 8., 2. * PITCH_ROW);
+        let modifiers = if straight {
+            Modifiers::ALT
+        } else {
+            Modifiers::NONE
+        };
+        assert!(
+            roll.button(a, PointerButton::Primary, true, modifiers)
+                .is_empty()
+        );
+        let (_, edits) = roll.frame(vec![
+            Event::PointerMoved(note.center()),
+            Event::PointerMoved(b),
+            Event::PointerMoved(c),
+        ]);
+        assert!(edits.is_empty());
+        let (_, edits) = roll.frame(vec![
+            click(c, false),
+            Event::PointerMoved(note.right_center()),
+        ]);
+        let [Command::SetNoteExpression { points, .. }] = edits.as_slice() else {
+            panic!("one bend edit")
+        };
+        let mut expected = vec![[0.249, 0.], [0.25, 0.], [0.375, 2.]];
+        if !straight {
+            expected.push([0.75, -1.]);
+        }
+        assert_eq!(*points, expected);
+    }
+}

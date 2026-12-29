@@ -833,7 +833,13 @@ impl Editor {
             let mut page = self.page;
             let compact_header = ui.available_width() < 700.0;
             ui.horizontal_wrapped(|ui| {
-                ui.label(secondary(format!("{} / {}", track.title, clip.title)));
+                if let Some(clips) = &clips
+                    && !session_slot
+                {
+                    self.clip_picker(ui, clips);
+                } else {
+                    ui.label(secondary(format!("{} / {}", track.title, clip.title)));
+                }
                 ui.separator();
                 if midi && page == Page::Clip && !session_slot {
                     for (on, text, name) in
@@ -876,6 +882,17 @@ impl Editor {
                     && ui
                         .toggle_value(&mut self.controller_lanes.roll_open, "Lanes")
                         .on_hover_text("Show or hide the controller lanes")
+                        .changed()
+                {
+                    self.lanes.cancel_gestures();
+                }
+                if midi
+                    && !session_slot
+                    && self.page == Page::Clip
+                    && self.controller_lanes.roll_open
+                    && ui
+                        .toggle_value(&mut self.lanes.roll_expression, "MPE")
+                        .on_hover_text("Edit the focused note’s expression below the piano roll")
                         .changed()
                 {
                     self.lanes.cancel_gestures();
@@ -976,7 +993,13 @@ impl Editor {
                     let note = self
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
-                    self.lanes.expression(ui, target, note, &mut commands);
+                    self.lanes.expression(
+                        ui,
+                        target,
+                        note,
+                        lanes::ExpressionView::Panel,
+                        &mut commands,
+                    );
                     let controls = lanes::controller::gesture::Controls {
                         grid: self.edit_grid(target),
                         tool: tools::Tool::Select,
@@ -1144,9 +1167,11 @@ impl Editor {
         let mut add_note = false;
         let mut duplicate = false;
         let aligned_lanes = clips.inline_lanes_aligned();
-        let show_lanes = self.controller_lanes.roll_open && aligned_lanes;
-        let show_velocity = self.controller_lanes.roll_open && clips.strip_height() > 0.0;
-        if self.controller_lanes.roll_open && !aligned_lanes {
+        let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
+        let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
+        let show_velocity =
+            self.controller_lanes.roll_open && !show_mpe && clips.strip_height() > 0.0;
+        if self.controller_lanes.roll_open && !show_lanes {
             self.lanes.cancel_gestures();
             ui.label(secondary(
                 "Open MPE & CC to edit this loop’s source controllers.",
@@ -1215,9 +1240,6 @@ impl Editor {
                 )
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
-            if clips.strip_height() > 0.0 {
-                editor.clip_picker(ui, clips);
-            }
             if !editor.clip_panel.midi.shown {
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
@@ -1379,6 +1401,7 @@ impl Editor {
             });
         if cancelled {
             let had_scrub = self.scrub.take().is_some();
+            let had_bend = self.lanes.cancel_bend();
             let had_key_zoom = self.key_zoom.take().is_some();
             let had_tool = self.tools.cancel();
             let had_multi_drag = self.multi_clip.cancel_drag();
@@ -1387,6 +1410,7 @@ impl Editor {
                 || had_tool
                 || had_multi_drag
                 || had_key_zoom
+                || had_bend
                 || had_scrub;
             self.note_press = None;
             if escape {
@@ -1779,6 +1803,9 @@ impl Editor {
                 );
             }
         }
+        if timeline.is_some() && !previewing {
+            self.paint_ruler_edges(&painter, clips, grid);
+        }
         if strip > 0.0 {
             self.clip_strip(ui, clips, grid);
             clips.paint_references(&body, grid);
@@ -1787,7 +1814,39 @@ impl Editor {
             clips.velocity_lane(ui, grid);
         }
 
-        if show_lanes {
+        let mut expression_preview = None;
+        let mut input_taken = scrubbing;
+        if show_mpe {
+            let bend = if can_resize && !scrubbing && !previewing && response.enabled() {
+                self.inline_bend(
+                    &response,
+                    clips,
+                    grid,
+                    self.tools.current(using_secondary),
+                    out,
+                )
+            } else {
+                self.lanes.cancel_bend();
+                None
+            };
+            input_taken |= bend.is_some();
+            let note = bend
+                .as_ref()
+                .map(|draft| draft.note)
+                .or(self.note)
+                .and_then(|id| clips.note(id))
+                .map(|note| (note.id, note.data()));
+            expression_preview = self
+                .lanes
+                .expression(
+                    ui,
+                    target,
+                    note,
+                    lanes::ExpressionView::Roll(bend.as_ref()),
+                    out,
+                )
+                .or(bend);
+        } else if show_lanes {
             let controls = self
                 .tools
                 .lane_controls(self.edit_grid(target), using_secondary);
@@ -1831,7 +1890,7 @@ impl Editor {
             canvas.contains(*p)
                 && !cancelled
                 && !previewing
-                && !scrubbing
+                && !input_taken
                 && !pointer_held
                 && matches!(
                     self.tools.current(using_secondary),
@@ -1840,13 +1899,13 @@ impl Editor {
         });
         if clips.multi() {
             let visible = clips.visible(grid);
-            self.paint_multi_notes(&body, clips, grid, &visible);
+            self.paint_multi_notes(&body, clips, grid, &visible, expression_preview.as_ref());
             if let Some(point) = handle_hover
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
                 note_handles::Handle::hover(&response, grid, hit, point);
             }
-            if scrubbing {
+            if input_taken {
                 return;
             }
             if !previewing
@@ -1953,6 +2012,21 @@ impl Editor {
                     color
                 },
             );
+            if let Some(note) = clips.active.note(index) {
+                clip_set::VisibleNote {
+                    note,
+                    offset: 0.,
+                    rect,
+                }
+                .paint_expression(
+                    &body,
+                    grid,
+                    selected,
+                    expression_preview
+                        .as_ref()
+                        .filter(|draft| draft.note == note.id),
+                );
+            }
             if art_id != 0 && articulation.is_none() {
                 body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
             }
@@ -1975,7 +2049,7 @@ impl Editor {
             generate.paint_clip(&body, grid, clips, clips.active);
             return;
         }
-        if scrubbing {
+        if input_taken {
             return;
         }
         if !map.is_null() && !self.tools.active() {

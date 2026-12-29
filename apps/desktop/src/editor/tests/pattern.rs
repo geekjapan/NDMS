@@ -652,7 +652,12 @@ fn pattern_compact_rows_and_rename_are_independent_of_clip_notes() {
             let commands = editor.click(rename, Modifiers::NONE);
             editor.apply(&commands);
         } else {
-            assert!(editor.click(pos2(910.0, 410.0), Modifiers::NONE).is_empty());
+            assert!(
+                editor
+                    .draw(vec![press(Key::Escape)], Modifiers::NONE)
+                    .1
+                    .is_empty()
+            );
         }
     }
     editor.text("キック", None);
@@ -869,4 +874,40 @@ fn pattern_can_jump_to_a_bar_and_edit_it_while_playback_moves_elsewhere() {
     );
     editor.session.undo(editor.session.stamp()).unwrap();
     assert_eq!(editor.notes(), &before);
+}
+
+#[test]
+fn pattern_rename_commits_once_when_tab_or_a_click_moves_focus() {
+    for tab in [false, true] {
+        let mut editor = PatternUi::new();
+        let before = editor.session.document().manifest().clone();
+        let row = editor.text("C4", None);
+        editor.row_menu(row);
+        editor.text("Row name · C4", None);
+        assert!(
+            editor
+                .draw(vec![Event::Text("Pulse".into())], Modifiers::NONE)
+                .1
+                .is_empty()
+        );
+        let commands = if tab {
+            editor.draw(vec![press(Key::Tab)], Modifiers::NONE).1
+        } else {
+            let outside = pos2(910., 410.);
+            let mut edits = editor.pointer(outside, true, Modifiers::NONE);
+            edits.extend(editor.pointer(outside, false, Modifiers::NONE));
+            edits
+        };
+        editor.apply(&commands);
+        editor.text("Pulse", None);
+        assert_eq!(
+            editor.notes(),
+            &before["tracks"][0]["midiClips"][0]["notes"]
+        );
+        editor.session.undo(editor.session.stamp()).unwrap();
+        assert_eq!(editor.session.document().manifest(), &before);
+        editor.session.redo(editor.session.stamp()).unwrap();
+        editor.reopen();
+        editor.text("Pulse", None);
+    }
 }

@@ -146,7 +146,10 @@ fn header_menu_and_shortcut_keep_the_pattern_selection_and_restore_the_split() {
     let split = harness.frame(vec![]);
     let pattern = harness.click(&split, "Pattern");
     let maximized = harness.click(&pattern, EXPAND);
-    assert!(node(&maximized, "Keys / First").is_some());
+    assert_eq!(
+        node(&maximized, "Open clips").unwrap().1.value(),
+        Some("Keys / First")
+    );
     assert!(node(&maximized, "Play").is_some());
     assert!(node(&maximized, "Compact").is_some());
     assert!(node(&maximized, "Clip").is_some());
@@ -167,7 +170,10 @@ fn header_menu_and_shortcut_keep_the_pattern_selection_and_restore_the_split() {
         Some(accesskit::Toggled::True)
     );
     let restored = harness.click(&menu, EXPAND);
-    assert!(node(&restored, "Keys / First").is_some());
+    assert_eq!(
+        node(&restored, "Open clips").unwrap().1.value(),
+        Some("Keys / First")
+    );
     assert!(node(&restored, "Compact").is_some());
     for label in &SPLIT_CONTROLS[1..] {
         assert_eq!(bounds(&split, label), bounds(&restored, label));

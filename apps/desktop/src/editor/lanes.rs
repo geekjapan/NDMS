@@ -12,7 +12,9 @@ use serde_json::Value;
 use super::{SelectedClip, array, numeric_edit};
 use crate::theme::*;
 
+mod bend;
 pub(super) mod controller;
+mod expression;
 mod range_move;
 pub(super) mod rows;
 mod segment;
@@ -30,6 +32,9 @@ enum AutomationControl {
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
+    bend_range: Option<f64>,
+    bend: Option<bend::BendStroke>,
+    pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
     cc_gesture: Option<controller::gesture::State>,
     cc_selection: Option<((ndms_session::ClipId, u16, Stamp), usize)>,
@@ -57,13 +62,33 @@ struct Point {
     curve: f64,
 }
 
+pub(super) struct ExpressionPreview {
+    pub(super) note: NoteId,
+    field: &'static str,
+    points: Vec<Point>,
+}
+
+pub(super) enum ExpressionView<'a> {
+    Panel,
+    Roll(Option<&'a ExpressionPreview>),
+}
+
+fn expression_points(data: &Value, field: &str) -> Vec<Point> {
+    array(&data["mpe"][field])
+        .chunks_exact(2)
+        .filter_map(|pair| point(pair[0].as_f64()?, pair[1].as_f64()?, 0.0))
+        .collect()
+}
+
 enum PointEdit {
+    Preview { old: Point, new: Point },
     Set { old: Option<Point>, new: Point },
     Delete(Point),
 }
 
 impl Lanes {
     pub(super) fn cancel_gestures(&mut self) {
+        self.bend = None;
         self.graph_drag = None;
         self.controller_resize = None;
         self.cc_gesture = None;
@@ -81,21 +106,29 @@ impl Lanes {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         note: Option<(NoteId, &Value)>,
+        view: ExpressionView<'_>,
         out: &mut Vec<Command>,
-    ) {
-        const DIMENSIONS: [(ExpressionDimension, &str, &str, [f64; 2]); 3] = [
-            (ExpressionDimension::Bend, "Bend", "bend", [-96.0, 96.0]),
-            (
-                ExpressionDimension::Pressure,
-                "Pressure",
-                "pressure",
-                [0.0, 1.0],
-            ),
-            (ExpressionDimension::Slide, "Slide", "slide", [0.0, 1.0]),
+    ) -> Option<ExpressionPreview> {
+        const DIMENSIONS: [(ExpressionDimension, &str, &str); 3] = [
+            (ExpressionDimension::Bend, "Bend", "bend"),
+            (ExpressionDimension::Pressure, "Pressure", "pressure"),
+            (ExpressionDimension::Slide, "Slide", "slide"),
         ];
+        let mut range = [0., 1.];
         ui.horizontal_wrapped(|ui| {
-            for (index, (_, label, _, _)) in DIMENSIONS.iter().enumerate() {
+            for (index, (_, label, _)) in DIMENSIONS.iter().enumerate() {
                 ui.selectable_value(&mut self.expression, index, *label);
+            }
+            if self.expression == 0 {
+                let peak = note.map_or(0., |(_, data)| {
+                    array(&data["mpe"]["bend"])
+                        .chunks_exact(2)
+                        .filter_map(|p| p[1].as_f64())
+                        .map(f64::abs)
+                        .fold(0., f64::max)
+                });
+                let limit = self.bend_scale(ui, peak);
+                range = [-limit, limit];
             }
             if let Some((_, data)) = note {
                 ui.label(secondary(format!(
@@ -104,14 +137,20 @@ impl Lanes {
                 )));
             }
         });
-        let height = (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0);
-        let (dimension, label, field, range) = DIMENSIONS[self.expression];
+        let height = if matches!(view, ExpressionView::Roll(_)) {
+            (ui.available_height() - 12.).clamp(28., 150.)
+        } else {
+            (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0)
+        };
+        let (dimension, label, field) = DIMENSIONS[self.expression];
         if let Some((note, data)) = note {
-            let mut points: Vec<_> = array(&data["mpe"][field])
-                .chunks_exact(2)
-                .filter_map(|pair| point(pair[0].as_f64()?, pair[1].as_f64()?, 0.0))
-                .collect();
-            let span = super::number(&data["length"], 1.0).max(0.001);
+            let mut points = match view {
+                ExpressionView::Roll(Some(draft)) if draft.note == note && draft.field == field => {
+                    draft.points.clone()
+                }
+                _ => expression_points(data, field),
+            };
+            let span = super::number(&data["length"], 1.0).max(f64::EPSILON);
             let geometry = Plot {
                 time: [0.0, span],
                 range,
@@ -129,18 +168,30 @@ impl Lanes {
                 None,
                 None,
             ) {
-                let old = match edit {
-                    PointEdit::Set { old, .. } => old,
-                    PointEdit::Delete(old) => Some(old),
+                let (old, new) = match edit {
+                    PointEdit::Preview { old, new } => (Some(old), Some(new)),
+                    PointEdit::Set { old, new } => (old, Some(new)),
+                    PointEdit::Delete(old) => (Some(old), None),
                 };
-                if let Some(old) = old {
-                    points.retain(|point| point.time != old.time);
+                if let Some(old) = old
+                    && let Some(index) = points.iter().position(|p| *p == old)
+                {
+                    points.remove(index);
                 }
-                if let PointEdit::Set { new, .. } = edit {
-                    points.retain(|point| point.time != new.time);
+                if let Some(new) = new {
+                    if points.iter().any(|p| p.time == new.time) {
+                        return None;
+                    }
                     points.push(new);
+                    points.sort_by(|a, b| a.time.total_cmp(&b.time));
                 }
-                points.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if matches!(edit, PointEdit::Preview { .. }) {
+                    return Some(ExpressionPreview {
+                        note,
+                        field,
+                        points,
+                    });
+                }
                 out.push(Command::SetNoteExpression {
                     note,
                     dimension,
@@ -148,12 +199,14 @@ impl Lanes {
                 });
             }
         } else {
+            self.graph_drag = None;
             ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                 ui.label(secondary(
                     "Select a note in the piano roll to edit per-note expression.",
                 ));
             });
         }
+        None
     }
 
     pub(super) fn automation(
@@ -345,6 +398,7 @@ impl Lanes {
             None,
         ) {
             match edit {
+                PointEdit::Preview { .. } => {}
                 PointEdit::Delete(old) => out.push(set(old.time, None)),
                 PointEdit::Set { old, new } => {
                     if let Some(old) = old.filter(|old| old.time != new.time) {
@@ -538,12 +592,12 @@ impl Lanes {
         let stamp = target.session.stamp();
         if self
             .graph_drag
-            .is_some_and(|(_, revision, _)| revision != stamp)
+            .is_some_and(|(active, revision, _)| revision != stamp || active != id)
         {
             self.graph_drag = None;
         }
         let focused = ui.input(|input| input.focused);
-        let escape = (response.has_focus() || response.lost_focus())
+        let escape = (response.has_focus() || response.lost_focus() || self.graph_drag.is_some())
             && super::shortcut_pressed(
                 ui,
                 eframe::egui::Modifiers::NONE,
@@ -560,6 +614,7 @@ impl Lanes {
         if response.drag_started_by(primary)
             && let Some(point) = ui.input(|i| i.pointer.press_origin()).and_then(nearby)
         {
+            response.request_focus();
             self.graph_drag = Some((id, stamp, point));
         }
         if let Some((_, _, old)) = self
@@ -570,6 +625,9 @@ impl Lanes {
             let new = location(pointer, old.curve);
             painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, INK));
             painter.circle_filled(screen(new), 4.0, INK);
+            if matches!(id, Graph::Expression(..)) && response.dragged_by(primary) {
+                return Some(PointEdit::Preview { old, new });
+            }
             if response.drag_stopped_by(primary) {
                 self.graph_drag = None;
                 if !points
