@@ -1516,24 +1516,120 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+        plugin_host::device::{nota_plugin_param_get, nota_plugin_param_set},
+        track_instrument::nota_engine_add_rhythm_track,
+    };
+
+    struct Engine(*mut NotaEngine);
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            nota_engine_destroy(self.0);
+        }
+    }
+
+    #[test]
+    fn rhythm_macro_recall_updates_pad_and_insert_without_replacing_an_identical_state() {
+        let handle = Engine(nota_engine_create());
+        let e = handle.0;
+        let t = nota_engine_add_rhythm_track(e);
+        let set = |index, value| {
+            assert_eq!(
+                nota_plugin_param_set(e, t, -1, index, value),
+                NotaResult::Ok
+            )
+        };
+        let get = |index| nota_plugin_param_get(e, t, -1, index);
+        let document = || {
+            let mut doc = None;
+            access(e, (), (), |engine| doc = Some(engine.document().clone()));
+            doc.unwrap()
+        };
+        let empty = document();
+        set(85, 0.);
+        assert!(ptr::eq(empty.manifest(), document().manifest()));
+        assert_eq!(nota_rhythm_add_voice_device(e, t, 0, 4), 0);
+        let id = nota_rhythm_voice_device_id(e, t, 0, 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 1., 0.), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 1);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, 0, 0, 0., -12.), 2);
+        assert_eq!(nota_rhythm_set_macro_mapping_curve(e, t, 2, 1), 1);
+        let gain = || nota_rhythm_voice_device_param_get(e, t, 0, 0, 0);
+        set(85, 0.75);
+        assert_eq!((get(85), get(5), gain()), (0.75, 0.75, -6.75));
+        set(5, 0.25);
+        set(85, 0.75);
+        assert_eq!(get(5), 0.75);
+        nota_rhythm_voice_device_param_set(e, t, 0, 0, 0, -3.);
+        assert_eq!(gain(), -3.);
+        set(85, 0.75);
+        assert_eq!(gain(), -6.75);
+        let saved = document();
+        set(85, 0.75);
+        assert_eq!(nota_plugin_param_set(e, t, -1, 85, f32::NAN), INVALID);
+        assert!(ptr::eq(saved.manifest(), document().manifest()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("macro.nota");
+        ndms_storage::save_as(&saved, &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let kit = RhythmState::read(&reopened, 0, t).unwrap();
+        assert_eq!((kit.params[85], kit.params[5]), (0.75, 0.75));
+        assert_eq!(kit.devices[0][0].id, id);
+        assert_eq!(kit.devices[0][0].values[0], -6.75);
+        assert_eq!(kit.mappings.len(), 3);
+    }
+
+    #[test]
+    fn rhythm_macro_recall_changes_a_sounding_kick_without_restarting_it() {
+        fn hit(mute: bool) -> [f32; 512] {
+            let handle = Engine(nota_engine_create());
+            let e = handle.0;
+            let t = nota_engine_add_rhythm_track(e);
+            assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 0);
+            let set = |index, value| {
+                assert_eq!(
+                    nota_plugin_param_set(e, t, -1, index, value),
+                    NotaResult::Ok
+                )
+            };
+            let block = || {
+                let mut data = [0.; 512];
+                assert_eq!(
+                    unsafe { nota_engine_render_offline_at(e, data.as_mut_ptr(), 256, 48000.) },
+                    NotaResult::Ok
+                );
+                data
+            };
+            set(85, 1.);
+            assert_eq!(
+                crate::live_midi::nota_track_note_on(e, t, 36, 0.8),
+                NotaResult::Ok
+            );
+            assert!(block().iter().any(|v| v.abs() > 0.001));
+            if mute {
+                set(5, 0.);
+            }
+            let middle = block();
+            assert_eq!(middle.iter().all(|v| *v == 0.), mute);
+            set(85, 1.);
+            block()
+        }
+        let reference = hit(false);
+        assert!(reference.iter().any(|v| v.abs() > 0.001));
+        assert_eq!(hit(true), reference);
+    }
 
     #[test]
     fn rhythm_color_updates_latency_during_playback_and_restores_from_state() {
         use crate::{
             devices::nota_track_set_builtin_instrument,
-            nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
             nota_transport_is_playing, nota_transport_play,
             track_instrument::{
                 nota_engine_add_empty_instrument_track, nota_track_instrument_set_state_undoable,
             },
         };
 
-        struct Engine(*mut NotaEngine);
-        impl Drop for Engine {
-            fn drop(&mut self) {
-                nota_engine_destroy(self.0);
-            }
-        }
         let engine = Engine(nota_engine_create());
         let track = nota_engine_add_empty_instrument_track(engine.0);
         assert_eq!(
