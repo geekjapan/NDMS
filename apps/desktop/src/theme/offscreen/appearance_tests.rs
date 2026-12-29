@@ -187,6 +187,17 @@ fn mcp_mixer_preview_fits_every_strip_and_label_and_wears_the_theme() {
                     "{look:?} cut {label:?} {rect:?}"
                 );
                 assert!(!text.galley.elided, "{look:?} shortened {label:?}");
+                if !scrolls {
+                    for (other, taken) in &labels {
+                        // Line spacing may touch. Letters may not.
+                        let overlap = rect.intersect(*taken);
+                        let line = rect.height().min(taken.height());
+                        assert!(
+                            overlap.width() <= 1. || overlap.height() < line * 0.3,
+                            "{look:?} {label:?} covers {other:?} at {overlap:?}"
+                        );
+                    }
+                }
                 labels.push((label.to_owned(), rect));
             }
         }

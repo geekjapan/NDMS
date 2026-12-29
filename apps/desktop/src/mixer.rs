@@ -1291,14 +1291,16 @@ fn master(
         }
         for ordinate in [6, 0, -12, -24, -48, -60] {
             let y = meter.bottom() - levels::db_fraction(ordinate as f32) * meter.height();
-            let value = ordinate.to_string().replace('-', "−");
-            painter.text(
-                pos2(meter.right() + 3.0, y),
-                Align2::LEFT_CENTER,
-                value,
-                numeric(9.0),
-                color(MUTED),
-            );
+            // The label for +6 would cover 0 at this height, so only its tick shows.
+            if ordinate != 6 {
+                painter.text(
+                    pos2(meter.right() + 3.0, y),
+                    Align2::LEFT_CENTER,
+                    ordinate.to_string().replace('-', "−"),
+                    numeric(9.0),
+                    color(MUTED),
+                );
+            }
             painter.line_segment(
                 [pos2(meter.left() - 5.0, y), pos2(meter.left() - 1.0, y)],
                 Stroke::new(1.0, color(SUBTLE)),
