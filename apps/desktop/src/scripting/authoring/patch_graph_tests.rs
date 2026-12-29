@@ -814,3 +814,45 @@ fn patch_operation_uses_the_published_boolean_type_without_running_the_tool() {
     assert!(app.sees(r#"nota.set_track_mute({"trackId":1,"mute":true})"#));
     assert_eq!(app.session.stamp(), before);
 }
+
+#[test]
+fn f2331_keystroke_arriving_with_a_proposal_belongs_to_the_original_editor() {
+    let mut app = Headless::new();
+    let id = app
+        .panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("Save to project");
+    app.click("Review Original");
+    app.click("Edit");
+    app.click("JSON source");
+    let target = app
+        .frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.placeholder() == Some("Tool patch JSON"))
+        .unwrap()
+        .0;
+    app.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target,
+        data: None,
+    })]);
+    let replacement = PATCH.replace("Original", "Incoming");
+    app.panel
+        .stage_mcp_patch(&app.session, Some(&id), &replacement, "")
+        .unwrap();
+    app.frame(vec![egui::Event::Text("Owner typing".into())]);
+    assert!(app.control("Review tool patch").1.is_disabled());
+    let edited = &app.panel.draft.as_ref().unwrap().asset.source;
+    assert!(edited.contains("Owner typing"));
+    assert_eq!(edited.replace("Owner typing", ""), PATCH);
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        PATCH
+    );
+}

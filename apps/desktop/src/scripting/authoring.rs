@@ -803,6 +803,26 @@ impl ScriptPanel {
             .filter(|d| d.stamp == session.stamp())
         {
             if self.can_preview(session, &draft.draft) {
+                // The previous editor owns this frame's input, including consumed save shortcuts.
+                if self.draft.is_some()
+                    && ui.input(|input| {
+                        input.raw.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Cut
+                                    | egui::Event::Ime(_)
+                                    | egui::Event::Key { pressed: true, .. }
+                                    | egui::Event::PointerButton { .. }
+                                    | egui::Event::AccessKitActionRequest(_)
+                            )
+                        })
+                    })
+                {
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 let incoming = self.mcp_draft.take().expect("current proposal");
                 self.open_draft(incoming.into_editor(true));
                 return;
