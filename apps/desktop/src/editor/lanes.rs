@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{SelectedClip, array, numeric_edit};
 use crate::theme::*;
 
+mod bend;
 pub(super) mod controller;
 mod expression;
 mod range_move;
@@ -32,6 +33,7 @@ enum AutomationControl {
 pub(super) struct Lanes {
     expression: usize,
     bend_range: Option<f64>,
+    bend: Option<bend::BendStroke>,
     pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
     cc_gesture: Option<controller::gesture::State>,
@@ -66,6 +68,18 @@ pub(super) struct ExpressionPreview {
     points: Vec<Point>,
 }
 
+pub(super) enum ExpressionView<'a> {
+    Panel,
+    Roll(Option<&'a ExpressionPreview>),
+}
+
+fn expression_points(data: &Value, field: &str) -> Vec<Point> {
+    array(&data["mpe"][field])
+        .chunks_exact(2)
+        .filter_map(|pair| point(pair[0].as_f64()?, pair[1].as_f64()?, 0.0))
+        .collect()
+}
+
 enum PointEdit {
     Preview { old: Point, new: Point },
     Set { old: Option<Point>, new: Point },
@@ -74,6 +88,7 @@ enum PointEdit {
 
 impl Lanes {
     pub(super) fn cancel_gestures(&mut self) {
+        self.bend = None;
         self.graph_drag = None;
         self.controller_resize = None;
         self.cc_gesture = None;
@@ -91,7 +106,7 @@ impl Lanes {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         note: Option<(NoteId, &Value)>,
-        inline: bool,
+        view: ExpressionView<'_>,
         out: &mut Vec<Command>,
     ) -> Option<ExpressionPreview> {
         const DIMENSIONS: [(ExpressionDimension, &str, &str); 3] = [
@@ -122,17 +137,19 @@ impl Lanes {
                 )));
             }
         });
-        let height = if inline {
+        let height = if matches!(view, ExpressionView::Roll(_)) {
             (ui.available_height() - 12.).clamp(28., 150.)
         } else {
             (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0)
         };
         let (dimension, label, field) = DIMENSIONS[self.expression];
         if let Some((note, data)) = note {
-            let mut points: Vec<_> = array(&data["mpe"][field])
-                .chunks_exact(2)
-                .filter_map(|pair| point(pair[0].as_f64()?, pair[1].as_f64()?, 0.0))
-                .collect();
+            let mut points = match view {
+                ExpressionView::Roll(Some(draft)) if draft.note == note && draft.field == field => {
+                    draft.points.clone()
+                }
+                _ => expression_points(data, field),
+            };
             let span = super::number(&data["length"], 1.0).max(f64::EPSILON);
             let geometry = Plot {
                 time: [0.0, span],

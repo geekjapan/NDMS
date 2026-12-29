@@ -992,8 +992,13 @@ impl Editor {
                     let note = self
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
-                    self.lanes
-                        .expression(ui, target, note, false, &mut commands);
+                    self.lanes.expression(
+                        ui,
+                        target,
+                        note,
+                        lanes::ExpressionView::Panel,
+                        &mut commands,
+                    );
                     let controls = lanes::controller::gesture::Controls {
                         grid: self.edit_grid(target),
                         tool: tools::Tool::Select,
@@ -1395,6 +1400,7 @@ impl Editor {
             });
         if cancelled {
             let had_scrub = self.scrub.take().is_some();
+            let had_bend = self.lanes.cancel_bend();
             let had_key_zoom = self.key_zoom.take().is_some();
             let had_tool = self.tools.cancel();
             let had_multi_drag = self.multi_clip.cancel_drag();
@@ -1403,6 +1409,7 @@ impl Editor {
                 || had_tool
                 || had_multi_drag
                 || had_key_zoom
+                || had_bend
                 || had_scrub;
             self.note_press = None;
             if escape {
@@ -1807,11 +1814,37 @@ impl Editor {
         }
 
         let mut expression_preview = None;
+        let mut input_taken = scrubbing;
         if show_mpe {
-            let note = self
-                .note
-                .map(|id| (id, &target.data["notes"][self.note_index]));
-            expression_preview = self.lanes.expression(ui, target, note, true, out);
+            let bend = if can_resize && !scrubbing && !previewing && response.enabled() {
+                self.inline_bend(
+                    &response,
+                    clips,
+                    grid,
+                    self.tools.current(using_secondary),
+                    out,
+                )
+            } else {
+                self.lanes.cancel_bend();
+                None
+            };
+            input_taken |= bend.is_some();
+            let note = bend
+                .as_ref()
+                .map(|draft| draft.note)
+                .or(self.note)
+                .and_then(|id| clips.note(id))
+                .map(|note| (note.id, note.data()));
+            expression_preview = self
+                .lanes
+                .expression(
+                    ui,
+                    target,
+                    note,
+                    lanes::ExpressionView::Roll(bend.as_ref()),
+                    out,
+                )
+                .or(bend);
         } else if show_lanes {
             let controls = self
                 .tools
@@ -1856,7 +1889,7 @@ impl Editor {
             canvas.contains(*p)
                 && !cancelled
                 && !previewing
-                && !scrubbing
+                && !input_taken
                 && !pointer_held
                 && matches!(
                     self.tools.current(using_secondary),
@@ -1871,7 +1904,7 @@ impl Editor {
             {
                 note_handles::Handle::hover(&response, grid, hit, point);
             }
-            if scrubbing {
+            if input_taken {
                 return;
             }
             if !previewing
@@ -2015,7 +2048,7 @@ impl Editor {
             generate.paint_clip(&body, grid, clips, clips.active);
             return;
         }
-        if scrubbing {
+        if input_taken {
             return;
         }
         if !map.is_null() && !self.tools.active() {

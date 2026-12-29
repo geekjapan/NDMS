@@ -1877,7 +1877,9 @@ impl Editor {
                 painter,
                 grid,
                 selected,
-                preview.filter(|draft| source.ids.get(note.index) == Some(&draft.note)),
+                preview.filter(|draft| {
+                    draft.note == note.id || source.ids.get(note.index) == Some(&draft.note)
+                }),
             );
             if !clip.locked && art_id != 0 && entry.is_none() {
                 painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
