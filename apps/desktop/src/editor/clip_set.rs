@@ -1933,6 +1933,16 @@ impl Editor {
         !self.selected_notes.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_note_for_test(&mut self, note: ndms_session::NoteId) {
+        self.selected_notes = [note].into();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_scale_for_test(&mut self) {
+        self.scale.enabled = true;
+    }
+
     pub(crate) fn has_out_of_scale_notes(
         &self,
         session: &ProjectSession,
