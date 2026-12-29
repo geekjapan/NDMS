@@ -722,7 +722,10 @@ impl Desktop {
                 Suggestions::Effects
             } else if !from_clip && self.browser_visible && self.browser.files_have_focus(ctx) {
                 Suggestions::Browser
-            } else if from_clip || self.grid_target(ctx) == Some(crate::edit_grid::GridTarget::Clip)
+            } else if from_clip
+                || self
+                    .grid_target(ctx, host)
+                    .is_some_and(|(target, _)| target == crate::edit_grid::GridTarget::Clip)
             {
                 Suggestions::Piano
             } else if self.view == View::Session {

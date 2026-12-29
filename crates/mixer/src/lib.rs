@@ -763,6 +763,14 @@ impl Mixer {
         }
     }
 
+    /// Listening gain for clicks rendered outside the normal Cue mix.
+    pub fn cue_gain(&self) -> f32 {
+        match &self.graph.stages[self.graph.cue].operation {
+            graph::Operation::Fader(fader) => fader.controls_at(self.last_beat)[1],
+            _ => unreachable!("prepared Cue fader"),
+        }
+    }
+
     pub fn master_controls(&self) -> [f32; 2] {
         match &self.graph.stages[self.graph.main].operation {
             graph::Operation::Fader(fader) => fader.controls_at(self.last_beat),

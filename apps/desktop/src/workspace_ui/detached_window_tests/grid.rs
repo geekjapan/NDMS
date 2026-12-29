@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::edit_grid::{EditGrid, GridSettings};
+
+fn press(ui: &mut DesktopWindows, host: ViewportId, button: Key, modifiers: Modifiers) {
+    let mut release = key(button, modifiers);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    ui.frame(raw(host, true, vec![key(button, modifiers), release]));
+    ui.idle(host);
+}
+
+fn step(settings: GridSettings) -> f64 {
+    EditGrid {
+        meter: &ndms_transport::MeterMap::default(),
+        settings,
+        zoom: 32.,
+    }
+    .step(0.)
+}
+
+#[test]
+fn f0268_default_grid_steps_follow_the_focused_editor_without_project_edits() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    for (host, fixed) in [(ROOT, 1.), (clip_id(), 0.25)] {
+        let grids = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            if host == ROOT {
+                (prefs.arrangement_grid, prefs.clip_grid)
+            } else {
+                (prefs.clip_grid, prefs.arrangement_grid)
+            }
+        };
+        let (initial, other) = grids(&ui);
+        assert_eq!(step(initial), 0.5);
+        for (key, expected) in [
+            (Key::Num1, 0.25),
+            (Key::Num2, 0.5),
+            (Key::Num5, fixed),
+            (Key::Num2, fixed * 2.),
+            (Key::Num1, fixed),
+            (Key::Num3, fixed * 2. / 3.),
+        ] {
+            press(&mut ui, host, key, Modifiers::COMMAND);
+            let (current, untouched) = grids(&ui);
+            assert!(
+                (step(current) - expected).abs() < 1e-9,
+                "{host:?} {key:?} {current:?}"
+            );
+            assert_eq!(untouched, other);
+        }
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        assert!(!grids(&ui).0.snap);
+        assert_eq!(grids(&ui).1, other);
+    }
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f0268_grid_keys_in_device_windows_follow_the_owner_and_mixer_keys_stay_local() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    press(&mut ui, device, Key::Num4, Modifiers::COMMAND);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    ui.click(ROOT, "Pop out");
+    press(&mut ui, mixer_id(), Key::Num4, Modifiers::COMMAND);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)},
+        "cleared_shortcuts": ["grid.adaptive"]
+    }))
+    .unwrap();
+    for host in [ROOT, clip_id()] {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            (prefs.arrangement_grid.snap, prefs.clip_grid.snap)
+        };
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        press(&mut ui, host, Key::Num5, Modifiers::COMMAND);
+        ui.frame(raw(
+            host,
+            false,
+            vec![key(Key::F6, Modifiers::NONE), Event::WindowFocused(false)],
+        ));
+        assert_eq!(snap(&ui), (true, true));
+        assert_eq!(step(ui.app.settings.current.arrangement_grid), 0.5);
+        assert_eq!(step(ui.app.settings.current.clip_grid), 0.5);
+        press(&mut ui, host, Key::F6, Modifiers::NONE);
+        assert_eq!(snap(&ui), (host != ROOT, host == ROOT));
+        press(&mut ui, host, Key::F7, Modifiers::NONE);
+        assert_eq!(snap(&ui), (true, true));
+    }
+}
+
+fn click_text(ui: &mut DesktopWindows, host: ViewportId, label: &str) {
+    click_painted(ui, host, label, |texts| texts.next());
+}
+
+fn click_painted(
+    ui: &mut DesktopWindows,
+    host: ViewportId,
+    label: &str,
+    pick: impl FnOnce(&mut dyn DoubleEndedIterator<Item = egui::Pos2>) -> Option<egui::Pos2>,
+) {
+    let pos = ui.inspect(host, |output| {
+        let mut texts = output.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        pick(&mut texts).unwrap_or_else(|| panic!("missing {label}"))
+    });
+    for pressed in [true, false] {
+        ui.frame(raw(
+            host,
+            true,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(host);
+}
+
+#[test]
+fn f0268_audio_keys_and_palette_target_envelopes_or_warp_but_skip_adsr() {
+    for warped in [false, true] {
+        for host in [ROOT, clip_id()] {
+            let mut ui = audio_window(warped);
+            if host != ROOT {
+                ui.click(ROOT, "Float");
+                ui.idle(host);
+            }
+            let snap = |ui: &DesktopWindows| {
+                let prefs = &ui.app.settings.current;
+                (prefs.arrangement_grid.snap, prefs.clip_grid.snap)
+            };
+            click_text(&mut ui, host, "Sample");
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            assert_eq!(
+                snap(&ui),
+                (warped, !warped),
+                "Sample {host:?}, warp {warped}"
+            );
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            ui.click(host, "ADSR");
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            assert_eq!(snap(&ui), (false, true), "ADSR {host:?}, warp {warped}");
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Arrangement grid · Snap off"
+            );
+            // The envelope picker paints after the side panel, and its menu after the lanes.
+            for label in ["ADSR", "Volume"] {
+                click_painted(&mut ui, host, label, |texts| texts.next_back());
+            }
+            press(&mut ui, host, Key::Num5, Modifiers::COMMAND);
+            assert_eq!(step(ui.app.settings.current.clip_grid), 0.25);
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Clip editor grid · 1/16"
+            );
+            assert!(ui.inspect(host, |out| text_is_painted(out, "1/16")));
+            ui.frame(raw(host, true, palette_chord()));
+            ui.idle(host);
+            ui.frame(raw(host, true, vec![Event::Text(">grid.snap".into())]));
+            press(&mut ui, host, Key::Enter, Modifiers::NONE);
+            assert!(!palette_drawn(&ui, host));
+            assert_eq!(
+                snap(&ui),
+                (false, false),
+                "Envelope {host:?}, warp {warped}"
+            );
+            assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Clip editor grid · Snap off"
+            );
+        }
+    }
+}

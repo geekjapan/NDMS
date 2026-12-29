@@ -22,9 +22,9 @@ pub(super) fn cpal_layouts<T: Copy>(
 
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 pub(super) fn wasapi_layouts(settings: &OutputSettings, limit: u16) -> impl Iterator<Item = u16> {
-    (2..=limit.min(MAX_OUTPUT_CHANNELS))
+    (1..=limit.min(MAX_OUTPUT_CHANNELS))
         .rev()
-        .filter(|&width| settings.validate_channels(width).is_ok())
+        .filter(|&width| settings.stream_pairs(width).is_ok())
 }
 
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
@@ -139,6 +139,7 @@ mod tests {
         assert_eq!(find(&settings, 8), Some(7));
         assert_eq!(find(&settings, 2), Some(2));
         assert_eq!(find(&settings, 1), None);
+        assert_eq!(wasapi_layouts(&settings, 1).next(), Some(1));
 
         settings.pair = ChannelPair { left: 8, right: 6 };
         settings.cue_pair = Some(ChannelPair {

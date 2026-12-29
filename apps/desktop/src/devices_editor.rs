@@ -1778,7 +1778,7 @@ impl DeviceEditor {
             && !compact_effect
             && !expanded_eq
             && kind(card).is_some_and(|kind| {
-                !matches!(kind, 10 | 19 | 27) && DeviceKind::builtin_sidechain(kind)
+                !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
             })
         {
             let label = ui.label(theme::secondary("Sidechain source"));
@@ -2124,7 +2124,7 @@ impl DeviceEditor {
                     || (card.stage == DeviceKind::Audio
                         && matches!(
                             kind(card),
-                            Some(1 | 3 | 6 | 8 | 9 | 11 | 12 | 16 | 19 | 23..=25 | 27)
+                            Some(1..=3 | 6..=9 | 11 | 12 | 16 | 17 | 19..=27 | 29)
                         ))
                     || matches!(
                         instrument_kind,
