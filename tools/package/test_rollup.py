@@ -118,9 +118,9 @@ class EvidenceRollupTest(unittest.TestCase):
         result = self.run_rollup([], 2)
         self.assertEqual(result["status"], "UNRESOLVED")
         self.assertEqual(result["operations"]["counts"],
-                         {"PASS": 270, "FAIL": 1, "BLOCKED": 21, "NOT RUN": 8, "SKIP": 0})
+                         {"PASS": 270, "FAIL": 1, "BLOCKED": 22, "NOT RUN": 7, "SKIP": 0})
         self.assertEqual(result["features"]["counts"],
-                         {"PASS": 52, "FAIL": 71, "BLOCKED": 19, "NOT RUN": 151, "SKIP": 0})
+                         {"PASS": 54, "FAIL": 63, "BLOCKED": 21, "NOT RUN": 155, "SKIP": 0})
         self.assertEqual(set(result["targets"]), {
             "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc",
             "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",

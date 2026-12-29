@@ -1,8 +1,16 @@
 # Rust 版の検証記録
 
-[元版の機能別の検証記録](features.md)では、[cd7989f](https://github.com/geekjapan/NDMS/commit/cd7989fb1e32781c5c30f666d122a152c82388c6) と元版の 293 項目を照合した。52 項目で一致を確認し、71 項目に差があった。151 項目は確認不足、19 項目は機材や実モデルなどの前提がそろっていない。表には重複を除いて 974 件の試験へのリンクがある。
+[元版の機能別の検証記録](features.md)では、[c800262](https://github.com/geekjapan/NDMS/commit/c800262cd497cffd19e78310fb2007a1d760940e) と元版の 293 項目を照合した。54 項目で一致を確認し、63 項目に差があった。155 項目は確認が不十分で、21 項目は機材やモデルなどの前提がそろっていない。表から参照できる試験は重複を除いて 1,061 件。
 
-[ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。以下に計測条件と詳しい結果を示す。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
+[ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
+
+[今回の検証記録](https://github.com/geekjapan/NDMS/issues/1#issuecomment-8168030815) では、[c800262](https://github.com/geekjapan/NDMS/commit/c800262cd497cffd19e78310fb2007a1d760940e) の macOS arm64 で通常試験 3,830 件が成功し、失敗は 0 件だった。通常実行から外れた 160 件のうち、隔離したスクリプト試験 50 件を別に確認した。同じ製品コードのリリース構成で重点試験 18 件が通った。元版の呼び出し元から両実装で 280 メソッドを実行し、それぞれ 4,618 件の検査が通った。対象外の 26 メソッドは合格に含めていない。
+
+同じ c800262 の Linux arm64 では、基本の 17 組が通った。仮想画面では、模擬 VST2 と VST3 の編集窓の操作、閉じた後の再表示、ほかの窓に隠れた VST3 のプレビューを確認した。承認したスクリプトからの試聴も通った。
+
+Windows x64 向けの同一バイナリを Wine で 3 回試した。基本の 16 組のうち、初回は模擬音源で音声が 1 回間に合わず、次はエフェクトをまとめる試験が引数エラーで失敗した。3 回目は 16 組とも通った。発生条件は未確定。別に行ったスクリプト試聴は承認段階で失敗した。Wine では Windows の隔離機能を検証できず、ワーカー起動前に拒否することを[専用試験](https://github.com/geekjapan/NDMS/blob/c800262cd497cffd19e78310fb2007a1d760940e/apps/script-host/tests/windows.rs#L56)で確認した。Windows 実機での試聴は未確認。
+
+以前の版では並行ビルド中にプラグインの音声処理試験が 2 回失敗した。同じ実行ファイルを単独で 2 回走らせると全件成功した。[負荷条件と再試験の記録](https://github.com/geekjapan/NDMS/issues/1#issuecomment-8159600828) を残している。
 
 [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) で macOS arm64 の通常テストが 3,221 件成功、0 件失敗、133 件除外。整形検査、Clippy、リリース構成の重点試験 18 件も通過した。Linux arm64 の X11 と Wine 上の Windows x64 で、新着情報の表示中にウィンドウを閉じると終了できることを仮想画面で確認した。物理機器や Windows 実機での操作は別に確認する。
 
@@ -28,6 +36,18 @@
 [Apple Low Pass の試験](https://github.com/geekjapan/NDMS/blob/a8bc9abe26d16d46befc30ce18a472d9b8946a50/apps/plugin-host/tests/stock_au.rs) で、DMG 内のスキャナーとホストを指定した。スキャン、サンプルレート、状態の保存と復元、パラメーターの適用、無効な状態の拒否、オフライン用の設定を使えない場合の処理が各 6 件成功した。編集窓の試験は実施していない。
 
 **この版の P30.09 は未達。** 両版ともフォント 4 件とスキル資料 142 件が一致した。`dispatch 0.2.0` の告知ファイルが未収録で、残る依存の告知も配布条件の確認が必要。ビルド来歴、対応ソースの提供、公開更新先の証拠が残る。署名・公証、クリーン環境での初回起動、実機での録音と再生、Intel Mac での実行、下限 OS は未確認。DMG は公開していない。
+
+## 配布対象ごとの検証状況
+
+[69655da](https://github.com/geekjapan/NDMS/commit/69655da539d103f2557360b570ce9a0ea4c5d830) と同一ソースで作成した 3 構成について、配布物、同梱物、試験曲の復元を示す計 9 件の記録を [集計ツール](../../tools/package/check_rollup.py) で照合した。いずれも 8,192 フレームの比較で最大絶対誤差は 0 だった。Linux はコンテナで動かし、x86_64 はエミュレーションを使った。
+
+| 構成 | 試験曲の最大絶対誤差 | 内容確認が残る Cargo 依存の告知 |
+|---|---:|---:|
+| macOS arm64 | 0 | 331 |
+| Linux aarch64 | 0 | 391 |
+| Linux x86_64 | 0 | 392 |
+
+[P30.10 の集計結果](https://github.com/geekjapan/NDMS/issues/1#issuecomment-8166508477) は `UNRESOLVED`。同じ版での Intel Mac および Windows MSVC 2 構成の配布記録、Linux の Nix 出力との対応、全 6 構成での実機記録が不足している。P30.09 は告知内容の照合、依存を含む対応ソースの提供、公開更新先の確認も残る。
 
 ## 同じソースから作った DMG と AppImage
 
