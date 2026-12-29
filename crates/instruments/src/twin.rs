@@ -364,6 +364,45 @@ impl Patch {
         controls
     }
 
+    fn decay_peak(&self, field: SideParam, bounds: &AutomationBounds, sequence: &Sequence) -> f32 {
+        let destination = DESTINATIONS
+            .iter()
+            .position(|p| p.index() == field.index())
+            .unwrap()
+            + 6;
+        // An automated endpoint can pass through a feedback or size destination
+        // even when neither end of its curve names it.
+        for (slot, pair) in self.fixed[ROUTE_START..].chunks_exact(2).enumerate() {
+            let source = part_index(self.index) + ROUTE_START + 2 * slot;
+            let max_source = bounds.get(&source).map_or(pair[0], |v| pair[0].max(v[1]));
+            if steps(max_source, 63.) == 0 {
+                continue;
+            }
+            let [lo, hi] = bounds.get(&(source + 1)).copied().unwrap_or([pair[1]; 2]);
+            if (steps(lo.min(pair[1]), 255.)..=steps(hi.max(pair[1]), 255.)).contains(&destination)
+                && self.sides.iter().enumerate().any(|(side, values)| {
+                    let depth = SIDE_HEAD + slot;
+                    values[depth] != 0.5
+                        || bounds
+                            .get(&(side_index(self.index, side) + depth))
+                            .is_some_and(|v| *v != [0.5; 2])
+                })
+            {
+                return 1.;
+            }
+        }
+        self.sides
+            .iter()
+            .enumerate()
+            .map(|(side, values)| {
+                let index = side_index(self.index, side) + field.index();
+                values[field.index()]
+                    .max(sequence.motion_peak(index))
+                    .max(bounds.get(&index).map_or(0., |range| range[1]))
+            })
+            .fold(0., f32::max)
+    }
+
     fn possible_inserts(&self, bounds: &AutomationBounds) -> [bool; 5] {
         use SideParam::*;
         let peak = |index, saved: f32| {
@@ -1427,7 +1466,18 @@ impl VoiceEngine for Twin {
         ((self.rate * 24.0).ceil() as u64).saturating_add(
             self.parts
                 .iter()
-                .map(|part| part.fx.tail_frames(part.patch.possible_inserts(bounds)))
+                .map(|part| {
+                    let enabled = part.patch.possible_inserts(bounds);
+                    let decay = [SideParam::DlyFb, SideParam::RevSize];
+                    let peaks = std::array::from_fn(|i| {
+                        if enabled[i + 3] {
+                            part.patch.decay_peak(decay[i], bounds, &self.sequence)
+                        } else {
+                            0.
+                        }
+                    });
+                    part.fx.tail_frames(enabled, peaks)
+                })
                 .max()
                 .unwrap_or(0),
         )

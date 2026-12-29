@@ -393,6 +393,23 @@ impl Sequence {
         }
     }
 
+    pub(super) fn motion_peak(&self, index: usize) -> f32 {
+        self.patterns
+            .0
+            .iter()
+            .flat_map(|pattern| {
+                pattern
+                    .lanes
+                    .iter()
+                    .filter(move |lane| lane.target == Some(index))
+                    .flat_map(|lane| &lane.values[..pattern.length])
+            })
+            .copied()
+            .filter(|&value| value != UNSET)
+            .max()
+            .map_or(0., |peak| f32::from(peak) / 65534.)
+    }
+
     pub(super) fn scope(&self) -> [f32; 3] {
         [
             self.play_step.map_or(-1.0, |step| step as f32),

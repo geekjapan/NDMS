@@ -971,3 +971,100 @@ fn seq_transpose_keeps_matching_key_releases_after_switching_to_arp() {
         assert_eq!(synth.held_notes(&mut [0; 128]), 0);
     });
 }
+
+#[test]
+fn delay_feedback_and_reverb_size_extend_the_prepared_tail_on_both_sides() {
+    use ndms_instruments::twin_authoring::twin_parameter_index;
+    let index = |id| twin_parameter_index(id).unwrap();
+    let synth = new(None, 48000).unwrap();
+    for (enable, decay) in [("lo.a.dlyon", "lo.a.dlyfb"), ("up.b.revon", "up.b.revsize")] {
+        let mut bounds = ndms_instruments::AutomationBounds::from([(index(enable), [0., 1.])]);
+        let normal = synth.tail_frames_with_automation(&bounds);
+        bounds.insert(index(decay), [0., 0.9]);
+        let extended = synth.tail_frames_with_automation(&bounds);
+        assert!(extended > normal, "{decay}");
+        let preset = new(Some(&layout_state(&[(enable, 1.), (decay, 0.9)])), 48000).unwrap();
+        assert_eq!(extended, preset.tail_frames());
+        bounds.insert(index(decay), [0., 1.]);
+        assert!(synth.tail_frames_with_automation(&bounds) > extended);
+    }
+}
+
+#[test]
+fn split_point_routes_only_new_keys_and_bend_range_tracks_a_held_wheel() {
+    let state = layout_state(&[
+        ("mode", 1.),
+        ("lo.pan", 0.),
+        ("up.pan", 1.),
+        ("lo.a.spread", 0.),
+        ("up.b.spread", 0.),
+        ("up.morph", 1.),
+    ]);
+    let play = |changes: &[(&str, f32)]| {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        let mut output = vec![[0.; 2]; 4096];
+        allocator::assert_no_heap(|| {
+            synth.process(
+                &mut output[..1024],
+                &[
+                    on(0, 64),
+                    event(1, MidiEventKind::PitchBend { value: 12000 }),
+                ],
+            );
+            for &(id, value) in changes {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut output[1024..2048], &[]);
+            assert_eq!(synth.active_voices(), Some(1));
+            synth.process(&mut output[2048..], &[on(0, 67)]);
+            assert_eq!(synth.active_voices(), Some(2));
+        });
+        output
+    };
+    let upper = play(&[]);
+    assert!(upper.iter().all(|v| v[0].abs() < 1e-6));
+    let split = play(&[("splitkey", 0.75)]);
+    assert_eq!(upper[..2048], split[..2048]);
+    assert!(split[2048..].iter().any(|v| v[0].abs() > 0.01));
+    for id in ["bendrange", "up.b.o1wave", "up.vol"] {
+        let changed = play(&[(id, 1.)]);
+        assert_eq!(upper[..1024], changed[..1024]);
+        assert_ne!(upper[1024..2048], changed[1024..2048], "{id}");
+    }
+    for id in ["lo.a.o1wave", "up.a.o1wave", "lo.vol"] {
+        assert_eq!(upper, play(&[(id, 1.)]), "{id}");
+    }
+}
+
+#[test]
+fn decay_bound_follows_matrix_destinations_and_pattern_motion() {
+    use ndms_instruments::twin_authoring::{TWIN_ROUTE_DESTINATIONS, twin_parameter_index};
+    let index = |id| twin_parameter_index(id).unwrap();
+    let synth = new(None, 48000).unwrap();
+    let mut bounds = ndms_instruments::AutomationBounds::from([(index("lo.a.dlyon"), [0., 1.])]);
+    let normal = synth.tail_frames_with_automation(&bounds);
+    let destination = TWIN_ROUTE_DESTINATIONS
+        .iter()
+        .position(|&id| id == "Delay Feedback")
+        .unwrap() as f32
+        / 255.;
+    bounds.insert(index("lo.m64.src"), [0., 7. / 63.]);
+    bounds.insert(
+        index("lo.m64.dst"),
+        [destination - 0.01, destination + 0.01],
+    );
+    assert_eq!(synth.tail_frames_with_automation(&bounds), normal);
+    bounds.insert(index("lo.b.m64amt"), [0.5, 1.]);
+    let routed = synth.tail_frames_with_automation(&bounds);
+    assert!(routed > normal);
+    let mut state = INIT.to_vec();
+    let motion = 8 + 1001 * 4 + 4 + 4 + 1 + 64 * 9;
+    state[motion..motion + 2].copy_from_slice(&(index("lo.a.dlyfb") as i16).to_le_bytes());
+    state[motion + 3..motion + 5].copy_from_slice(&65534_u16.to_le_bytes());
+    let motion = new(Some(&state), 48000).unwrap();
+    let enables = ndms_instruments::AutomationBounds::from([
+        (index("lo.a.dlyon"), [0., 1.]),
+        (index("seq.on"), [0., 1.]),
+    ]);
+    assert_eq!(motion.tail_frames_with_automation(&enables), routed);
+}

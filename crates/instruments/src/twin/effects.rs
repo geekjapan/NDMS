@@ -51,7 +51,10 @@ impl FxControls {
     }
 }
 
+const DECAY_STEPS: usize = 32;
+
 pub(super) struct Inserts {
+    decay_tails: [[u64; 2]; DECAY_STEPS + 1],
     devices: [Effect; 5],
     enabled: [bool; 5],
     last: [[Option<f32>; 8]; 5],
@@ -76,7 +79,18 @@ impl Inserts {
             prepare(2)?,
         ];
         devices[3].set_parameter(5, 1.0); // Link L/R.
+        // Query the processors during preparation. Their decay times increase
+        // monotonically, so rounding up bounds intermediate automation values.
+        // Sync makes the delay use its full capacity, independent of tempo.
+        devices[3].set_parameter(0, 1.0);
+        let decay_tails = std::array::from_fn(|i| {
+            let value = i as f32 / DECAY_STEPS as f32;
+            devices[3].set_parameter(6, value);
+            devices[4].set_parameter(0, 0.15 + 0.8 * value);
+            [devices[3].tail_frames(), devices[4].tail_frames()]
+        });
         Ok(Self {
+            decay_tails,
             devices,
             enabled: [false; 5],
             last: [[None; 8]; 5],
@@ -141,12 +155,17 @@ impl Inserts {
         self.last = [[None; 8]; 5];
     }
 
-    pub(super) fn tail_frames(&self, enabled: [bool; 5]) -> u64 {
+    pub(super) fn tail_frames(&self, enabled: [bool; 5], decay: [f32; 2]) -> u64 {
+        let [delay, reverb] = decay.map(|v| (v.clamp(0., 1.) * DECAY_STEPS as f32).ceil() as usize);
         self.devices
             .iter()
-            .zip(enabled)
-            .filter(|(_, on)| *on)
-            .map(|(device, _)| device.tail_frames())
+            .enumerate()
+            .filter(|(i, _)| enabled[*i])
+            .map(|(i, device)| match i {
+                3 => self.decay_tails[delay][0],
+                4 => self.decay_tails[reverb][1],
+                _ => device.tail_frames(),
+            })
             .fold(0, u64::saturating_add)
     }
 }
