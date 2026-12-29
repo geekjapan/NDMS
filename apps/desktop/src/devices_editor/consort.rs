@@ -540,7 +540,7 @@ pub(super) fn show(
             commands,
         };
         if state.voicing {
-            ui.push_id(stamp.revision, |ui| controls.voicing(ui, params, scope));
+            ui.push_id("voice-output", |ui| controls.voicing(ui, params, scope));
         }
         if state.panel != Panel::Sequencer {
             state.interaction.paint = None;

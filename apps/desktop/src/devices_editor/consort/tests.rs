@@ -392,6 +392,127 @@ fn f1257_all_pages_fit_a_narrow_editor() {
     }
 }
 
+#[test]
+fn f1257_output_edits_decibels_time_and_range_without_a_second_list() {
+    let mut h = Harness::new(780.);
+    assert!(h.press("Voice / Output").is_empty());
+    let frame = h.frame(vec![]).0;
+    assert!(editor::find_text_position(&frame.shapes, "Parameters 13–24").is_none());
+    position(&frame, "±2 st");
+    h.type_edit("−2.9 dB", "0 dB", "volume", std::f32::consts::FRAC_1_SQRT_2);
+    h.type_edit("0.0 st", "+0.5 st", "tune", 0.625);
+    h.type_edit("off", "500 ms", "glide", 2. / 3.);
+    h.type_edit("2 st", "12 st", "bendrange", 1.);
+    h.edit("×4", "oversample", 1.);
+    h.edit("Aftertouch → cut", "atcut", 1.);
+    h.edit("Velocity → VCA", "velvca", 1.);
+    h.type_edit("25%", "50%", "drift", 0.5);
+    let frame = h.frame(vec![]).0;
+    for label in ["±12 st", "500 ms", "+0.5 st", "50%"] {
+        position(&frame, label);
+    }
+}
+
+#[test]
+fn f1257_render_changes_with_card_edits_and_repeats_after_history_and_reopen() {
+    fn render(session: &ProjectSession) -> Vec<[f32; 2]> {
+        let doc = session.document();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["midiClips"] = json!([{
+            "startBeat": 0, "lengthBeats": 1, "active": true,
+            "notes": [{"pitch": 60, "start": 0, "length": 0.25, "velocity": 0.8}]
+        }]);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let pcm = Renderer::prepare(&doc, 48_000)
+            .unwrap()
+            .render(12_000, 128)
+            .unwrap()
+            .frames;
+        assert!(pcm.iter().flatten().all(|v| v.is_finite()));
+        pcm
+    }
+
+    let mut h = Harness::new(780.);
+    h.seed(&[
+        ("dlytime", 0.),
+        ("dlyspacing", 0.5),
+        ("c1src", 1. / 63.),
+        ("c1dst", 10. / 63.),
+        ("c1amt", 0.65),
+        ("sp9", 0.875),
+    ]);
+    let before = instrument_values(&h.session);
+    let initial = render(&h.session);
+    assert!(initial.iter().flatten().any(|v| v.abs() > 0.001));
+    let mut previous = initial.clone();
+    let mut edits = 0;
+    let mut changed = |h: &Harness, id: &str| {
+        let current = render(&h.session);
+        let peak = previous
+            .iter()
+            .flatten()
+            .zip(current.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(peak > 1e-4, "{id} had no effect");
+        println!("{id} max |ΔPCM| = {peak:.6}");
+        edits += 1;
+        previous = current;
+    };
+    h.edit("Pulse", "o1wave", 1.);
+    changed(&h, "wave");
+    h.type_edit("7.5", "9", "mix1", 0.9);
+    changed(&h, "mixer");
+    h.edit("Mixer drive", "mixdrive", 1.);
+    changed(&h, "drive");
+    assert!(h.press("Filters").is_empty());
+    h.edit("HP/LP ser", "filtmode", 0.);
+    changed(&h, "ladder");
+    assert!(h.press("Env").is_empty());
+    h.type_edit("1.0 ms", "100 ms", "fattack", 0.5);
+    changed(&h, "filter attack");
+    h.type_edit("1.0 ms", "100 ms", "aattack", 0.5);
+    changed(&h, "amp attack");
+    assert!(h.press("LFO · Delay").is_empty());
+    h.type_edit("0 c", "+300 c", "lfopitch", 0.75);
+    changed(&h, "LFO pitch");
+    h.type_edit("0%", "70%", "lfocut", 0.7);
+    changed(&h, "LFO cutoff");
+    h.type_edit("0%", "20%", "lfopwm", 0.2);
+    changed(&h, "LFO PWM");
+    h.type_edit("0%", "50%", "dlymix", 0.5);
+    changed(&h, "BBD");
+    h.edit("Digital", "dlydigital", 1.);
+    changed(&h, "digital");
+    h.edit("Stereo", "dlyping", 0.);
+    changed(&h, "stereo");
+    assert!(h.press("Voice / Output").is_empty());
+    h.type_edit(
+        "−2.9 dB",
+        "-9 dB",
+        "volume",
+        (10f32.powf(-9. / 20.) / 2.).sqrt(),
+    );
+    changed(&h, "output");
+    let final_values = instrument_values(&h.session);
+    for _ in 0..edits {
+        h.session.undo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(instrument_values(&h.session), before);
+    assert_eq!(render(&h.session), initial);
+    for _ in 0..edits {
+        h.session.redo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(instrument_values(&h.session), final_values);
+    assert_eq!(render(&h.session), previous);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("edited-consort.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(instrument_values(&reopened), final_values);
+    assert_eq!(render(&reopened), previous);
+}
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,

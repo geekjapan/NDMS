@@ -1946,6 +1946,7 @@ impl DeviceEditor {
                                 | aurora::KIND
                                 | flux::KIND
                                 | volt::KIND
+                                | consort::KIND
                         )
                     );
                 if !has_parameter_controls {

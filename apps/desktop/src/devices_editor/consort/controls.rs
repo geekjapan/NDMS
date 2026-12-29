@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Consort voice, output and sequencer controls follow Nota at ea4778c2.
+// Consort controls follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
@@ -356,9 +356,9 @@ impl Controls<'_, '_> {
         let Some(
             [
                 tune,
-                _,
-                _,
-                _,
+                pitch,
+                modulation,
+                pressure,
                 bend,
                 volume,
                 oversample,
@@ -383,37 +383,56 @@ impl Controls<'_, '_> {
         });
         ui.add_enabled_ui(poly.value() <= 0.5, |ui| {
             ui.horizontal_wrapped(|ui| {
-                self.choices(ui, mode, &["Mono", "Duo", "Para"]);
+                self.options(ui, mode);
                 self.toggle(ui, multi, "Multi trig");
             });
         });
         ui.horizontal_wrapped(|ui| {
-            self.number(ui, glide, "Glide %", 0., 100., 1);
-            ui.label(theme::secondary(if glide.value() < 0.002 {
-                "off".to_owned()
-            } else {
-                format!("{:.0} ms", 5.0 * 1000_f64.powf(glide.value()))
-            }));
-            self.choices(ui, glide_type, &["LCR", "LCT", "EXP"]);
+            self.slider(ui, glide, "Glide");
+            self.options(ui, glide_type);
             self.toggle(ui, gated, "Gated");
-            self.number(ui, drift, "Drift %", 0., 100., 1);
+            self.slider(ui, drift, "Drift");
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            self.field(ui, volume, "Volume");
+            self.field(ui, tune, "Tune");
+            self.field(ui, bend, "Bend ±");
         });
         ui.horizontal_wrapped(|ui| {
-            self.number(ui, volume, "Volume %", 0., 100., 1);
-            let gain = 2.0 * volume.value().powi(2);
-            ui.label(theme::secondary(if gain <= 1e-4 {
-                "−∞ dB".to_owned()
-            } else {
-                format!("{:.1} dB", 20.0 * gain.log10())
-            }));
-            self.number(ui, tune, "Tune (st)", -2., 2., 1);
-            self.number(ui, bend, "Bend ±st", 1., 12., 0);
             self.toggle(ui, velocity, "Velocity → VCA");
             self.toggle(ui, aftertouch, "Aftertouch → cut");
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Oversample");
-            self.choices(ui, oversample, &["×1", "×2", "×4"]);
+            self.options(ui, oversample);
+        });
+        ui.horizontal_wrapped(|ui| {
+            use crate::devices_editor::volt::wheel;
+            if self
+                .chain
+                .session
+                .device_id(self.chain.track, self.card.stage, self.card.slot)
+                == Some(self.card.id)
+            {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(64., 0.),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        let response = wheel::show(
+                            ui,
+                            self.chain.session,
+                            Some(wheel::Route::Track(self.chain.track, self.card.id)),
+                            1. + (bend.value() * 11.).round(),
+                            wheel::Pitch::Bass(pitch.value()),
+                        );
+                        instrument_control(ui, &response, self.card, self.chain, pitch.index);
+                    },
+                );
+            }
+            self.field(ui, pitch, "Bend");
+            self.slider(ui, modulation, "Mod");
+            self.field(ui, pressure, "Aftertouch");
         });
         if let Some([a, b, l, r]) = scope.get(20..24) {
             ui.horizontal_wrapped(|ui| {
