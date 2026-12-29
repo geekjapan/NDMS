@@ -78,7 +78,7 @@ pub(super) struct Tools {
     line_step: f64,
     split_pointer: bool,
     split_all: bool,
-    keep_scale: bool,
+    pub(super) keep_scale: bool,
     stroke: Option<StrokeGesture>,
     pending: Option<PendingSelection>,
     note_mutes: (Option<Stamp>, Vec<bool>),
@@ -312,7 +312,7 @@ impl Tools {
                 }
             }
             if matches!(tool, Tool::Draw | Tool::Paint | Tool::Line) {
-                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in C major");
+                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in the scale");
             }
         });
     }
@@ -679,7 +679,11 @@ impl Editor {
         let anchor = grid.beat(stroke.anchor.x);
         let from = snap(anchor).clamp(0.0, end - MIN_LENGTH);
         let to = snap(grid.beat(stroke.last.x)).clamp(0.0, end - MIN_LENGTH);
-        let keep = self.tools.keep_scale;
+        let keep = if self.tools.keep_scale {
+            self.scale
+        } else {
+            scale::Scale::default()
+        };
         let mut notes = Vec::new();
         let mut add = |place: Option<Placement<'a>>, pitch: u8, length: f64, velocity: f64| {
             if let Some(place) = place
@@ -916,21 +920,18 @@ fn lasso_takes(path: &[Pos2], rect: Rect) -> bool {
     inside
 }
 
-fn in_scale(pitch: u8) -> bool {
-    matches!(pitch % 12, 0 | 2 | 4 | 5 | 7 | 9 | 11)
+fn keep_pitch(pitch: u8, scale: scale::Scale) -> u8 {
+    let pitch = i32::from(pitch);
+    (0..12)
+        .flat_map(|d| [pitch - d, pitch + d])
+        .find(|&p| (0..128).contains(&p) && scale.contains(p))
+        .unwrap_or(pitch) as u8
 }
 
-fn keep_pitch(pitch: u8, scale: bool) -> u8 {
-    if !scale || in_scale(pitch) {
-        return pitch;
-    }
-    pitch - 1
-}
-
-fn pitch_step(pitch: u8, direction: i16, scale: bool) -> u8 {
+fn pitch_step(pitch: u8, direction: i16, scale: scale::Scale) -> u8 {
     let mut next = i16::from(pitch) + direction;
     while (0..=127).contains(&next) {
-        if !scale || in_scale(next as u8) {
+        if scale.contains(i32::from(next)) {
             return next as u8;
         }
         next += direction;

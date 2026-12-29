@@ -19,6 +19,7 @@ mod playhead;
 mod scale;
 mod side_panel;
 mod tools;
+mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
@@ -102,6 +103,7 @@ pub(crate) struct Editor {
     drag: Option<NoteDrag>,
     multi_clip: MultiClip,
     first: f64,
+    clip_views: std::collections::BTreeMap<ClipId, RollView>,
     anchor: f64,
     high: u8,
     pitch_fraction: f32,
@@ -114,6 +116,7 @@ pub(crate) struct Editor {
     just_drawn: Option<NoteId>,
     scrub: Option<(Stamp, playhead::Scrub)>,
     seek: Option<f64>,
+    velocity: velocity::Lane,
     velocity_wheel: Option<velocity_wheel::VelocityWheel>,
     velocity_wheel_reversed: bool,
     zoom: f64,
@@ -149,6 +152,14 @@ pub(crate) struct Editor {
     clip_mode_target: Option<ClipId>,
     generation: Option<u64>,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
+}
+
+struct RollView {
+    first: f64,
+    zoom: f64,
+    high: u8,
+    fraction: f32,
+    row: Option<f32>,
 }
 
 struct KeyZoom {
@@ -335,6 +346,7 @@ impl Editor {
         self.roll_sound = None;
         self.scrub = None;
         self.seek = None;
+        self.velocity = Default::default();
         self.velocity_wheel = None;
         self.drag = None;
         self.multi_clip.cancel_drag();
@@ -672,6 +684,7 @@ impl Editor {
         {
             self.touched = None;
             self.draw_defaults = None;
+            self.clip_views.clear();
             self.note_clipboard = Default::default();
             self.target = None;
             self.clip_mode_target = None;
@@ -687,6 +700,21 @@ impl Editor {
             ),
             DetailSelection::Session(target) => (None, Some(target), true),
         };
+        if !self.multi_clip.shared_axis
+            && let Some(id) = self.target
+            && self.zoom > 0.
+        {
+            self.clip_views.insert(
+                id,
+                RollView {
+                    first: self.first,
+                    zoom: self.zoom,
+                    high: self.high,
+                    fraction: self.pitch_fraction,
+                    row: self.pitch_row,
+                },
+            );
+        }
         let previous_track_mode = self.clip_panel.track_mode;
         let track_mode = previous_track_mode && !session_slot;
         let prior_track = self.multi_clip.track;
@@ -792,7 +820,15 @@ impl Editor {
             {
                 self.first += origin - clips.origin;
             }
+            let restore = !clips.multi() && (changed_target || self.multi_clip.shared_axis);
             self.sync_clip_set(clips);
+            if restore && let Some(saved) = self.clip_views.get(&clips.active.target.id) {
+                self.zoom = saved.zoom;
+                self.first = saved.first;
+                self.high = saved.high;
+                self.pitch_fraction = saved.fraction;
+                self.pitch_row = saved.row;
+            }
         }
         let target = clips.as_ref().map_or(target, |clips| clips.active.target);
         let SelectedClip { clip, track, .. } = target;
@@ -1186,6 +1222,9 @@ impl Editor {
         if keyboard && !self.dragging_notes() && self.note_press.is_none() && !self.tools.active() {
             self.tools.shortcuts(ui);
         }
+        let mut fit_notes = keyboard
+            && ui.memory(|m| m.has_focus(grid_id))
+            && shortcut_pressed(ui, Modifiers::SHIFT, Key::F);
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
@@ -1193,7 +1232,7 @@ impl Editor {
         let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
         let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
         let show_velocity =
-            self.controller_lanes.roll_open && !show_mpe && clips.strip_height() > 0.0;
+            self.controller_lanes.roll_open && !show_mpe && !self.tools.generate.active();
         if self.controller_lanes.roll_open && !show_lanes {
             self.lanes.cancel_gestures();
             ui.label(secondary(
@@ -1232,12 +1271,10 @@ impl Editor {
             });
             ui.toggle_value(&mut editor.clip_panel.hear, "Hear")
                 .on_hover_text("Audition notes while editing");
-            if ui.button("Fit").clicked() {
-                editor.zoom = 0.0;
-                editor.first = view.start;
-                manual_scroll = true;
-                zoomed = true;
-            }
+            fit_notes |= ui
+                .button("Fit")
+                .on_hover_text("Fit rows to notes (Shift+F)")
+                .clicked();
             if ui
                 .button("−")
                 .on_hover_text("Zoom out piano roll")
@@ -1384,6 +1421,7 @@ impl Editor {
             0.0
         };
         let available = ui.available_height() - scroll_height;
+        let show_velocity = show_velocity && (!show_lanes || available >= 164.);
         let height = if show_lanes || show_velocity {
             // The lanes scroll independently, leaving enough room for the notes in a short dock.
             (available * 0.6)
@@ -1507,6 +1545,26 @@ impl Editor {
             row_height: self.pitch_row.unwrap_or(PITCH_ROW),
         };
         grid.scroll = grid.clamp_scroll(grid.scroll);
+        if fit_notes && !self.dragging_notes() && !self.tools.active() {
+            let rows = clips
+                .clips
+                .iter()
+                .filter(|c| !c.hidden)
+                .flat_map(|c| c.notes)
+                .map(|n| pitches.near(n.pitch as u8));
+            if let Some((first, last)) = rows
+                .map(|r| (r, r))
+                .reduce(|(a, b), (r, _)| (a.min(r), b.max(r)))
+            {
+                let count = (last - first + 1) as f32;
+                grid.row_height =
+                    (canvas.height() / (count + 2.)).clamp(MIN_PITCH_ROW, MAX_PITCH_ROW);
+                grid.scroll = grid
+                    .clamp_scroll(first as f32 + (count - canvas.height() / grid.row_height) * 0.5);
+                self.pitch_row = Some(grid.row_height);
+                self.set_pitch_scroll(grid, grid.scroll);
+            }
+        }
         if fresh_preview {
             let note = self.tools.generate.preview_notes().next();
             if let Some(note) = note {
@@ -1713,6 +1771,16 @@ impl Editor {
         }
         let bar = Rect::from_x_y_ranges(canvas.x_range(), (bottom - scroll_height)..=bottom);
         manual_scroll |= roll_scrollbar(ui, bar, &view, self.zoom, &mut self.first);
+        if controls_available && response.dragged_by(egui::PointerButton::Middle) {
+            let delta = response.drag_delta();
+            self.first = (self.first - f64::from(delta.x) / self.zoom).clamp(
+                view.start,
+                (view.end - visible_width / self.zoom).max(view.start),
+            );
+            grid.scroll = grid.clamp_scroll(grid.scroll - delta.y / grid.row_height);
+            self.set_pitch_scroll(grid, grid.scroll);
+            manual_scroll = true;
+        }
         if manual_scroll && let Some(arrangement) = timeline.as_deref_mut() {
             let was_suspended = arrangement.follow_suspended();
             arrangement.suspend_follow();
@@ -1851,7 +1919,10 @@ impl Editor {
             self.audition = None;
         }
         if show_velocity {
-            clips.velocity_lane(ui, grid);
+            self.velocity_lane(ui, clips, grid, self.tools.current(using_secondary), out);
+        } else if self.velocity.drag.take().is_some() {
+            self.multi_clip
+                .set_preview(target.session.stamp(), Vec::new());
         }
 
         let mut expression_preview = lanes::ExpressionPreviews::new();
@@ -2755,6 +2826,27 @@ impl Editor {
                 }
                 Section::Scale => {
                     ui.horizontal_wrapped(|ui| self.scale.controls(ui));
+                    ui.checkbox(&mut self.tools.keep_scale, "Keep drawn notes in the scale");
+                    let remove = || {
+                        ClipSet::unique_notes(
+                            clips
+                                .clips
+                                .iter()
+                                .filter(|c| !c.locked)
+                                .flat_map(|c| (0..c.notes.len()).filter_map(|i| c.note(i))),
+                        )
+                        .filter(|n| !self.scale.contains(n.note.pitch as i32))
+                    };
+                    if ui
+                        .add_enabled(
+                            self.scale.enabled && remove().next().is_some(),
+                            egui::Button::new("Remove out of scale"),
+                        )
+                        .clicked()
+                    {
+                        out.extend(remove().map(|n| Command::DeleteNote { note: n.id }));
+                        self.clear_notes();
+                    }
                     let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
                     let mut requested = folded;
                     if ui

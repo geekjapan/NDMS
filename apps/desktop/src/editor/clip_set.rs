@@ -311,7 +311,7 @@ impl<'a> ClipSet<'a> {
         self.slices_with_axis(clip, grid, self.multi())
     }
 
-    fn slices_with_axis(
+    pub(super) fn slices_with_axis(
         &self,
         clip: OpenClip<'_>,
         grid: RollGeometry<'_>,
@@ -392,49 +392,6 @@ impl<'a> ClipSet<'a> {
             });
         }
         gap(end, f64::INFINITY);
-    }
-
-    pub(super) fn velocity_lane(&self, ui: &mut Ui, grid: RollGeometry<'_>) {
-        let (lane, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
-        let canvas = Rect::from_min_max(pos2(grid.canvas.left(), lane.top()), lane.max);
-        let painter = ui.painter().with_clip_rect(canvas);
-        painter.rect_filled(canvas, 0.0, WELL);
-        self.paint_gaps(&painter, grid, canvas);
-        ui.painter().text(
-            lane.left_center(),
-            Align2::LEFT_CENTER,
-            "Velocity",
-            numeric(10.0),
-            MUTED,
-        );
-        for &clip in self
-            .references
-            .iter()
-            .chain(&self.clips)
-            .filter(|clip| !clip.hidden)
-        {
-            let is_active = clip.target.id == self.active.target.id;
-            let colour = mix(
-                WELL,
-                track_color(clip.target.track.color),
-                if is_active { 0.8 } else { 0.25 },
-            );
-            for (offset, bounds) in self.slices_with_axis(clip, grid, self.multi() || !is_active) {
-                for (index, note) in clip.notes.iter().enumerate() {
-                    let x = grid.x(note.start + offset);
-                    if bounds.contains(&note.start) && canvas.x_range().contains(x) {
-                        let velocity = number(&clip.target.data["notes"][index]["velocity"], 1.0)
-                            .clamp(0.0, 1.0) as f32;
-                        let top = lane.bottom() - 2.0 - velocity * (lane.height() - 5.0);
-                        painter.line_segment(
-                            [pos2(x, top), pos2(x, lane.bottom() - 2.0)],
-                            Stroke::new(1.0, colour),
-                        );
-                        painter.circle_filled(pos2(x, top), 2.0, colour);
-                    }
-                }
-            }
-        }
     }
 
     pub(super) fn hit(visible: &[VisibleNote<'a>], pointer: Pos2) -> Option<VisibleNote<'a>> {
