@@ -686,6 +686,104 @@ mod tests {
     }
 
     #[test]
+    fn f1791_registered_folders_bound_one_shots_on_scan_and_cache_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let library = root.join("One Shots/Library");
+        let hit = library.join("One Shots/Room/Test_120bpm.wav");
+        let inner_loop = library.join("One Shots/Loops/Room/Test_120bpm.wav");
+        let named_loop = library.join("One Shots/Room/Loop_120bpm.wav");
+        let outside = library.join("Room/Test_120bpm.wav");
+        for path in [&hit, &inner_loop, &named_loop, &outside] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(path, 192_000, 0.0576);
+        }
+        let ctx = Context::default();
+        for folder in [&library, &library, &library.join("One Shots")] {
+            let mut browser = BrowserState::default();
+            browser.configure(Some(root.clone()));
+            browser.set_pack_roots(&ctx, vec![folder.clone()]);
+            finish(&mut browser, &ctx);
+            browser.index.filter.kind = Some(SampleKind::OneShot);
+            let shots = browser
+                .matching_samples()
+                .into_iter()
+                .map(|e| &e.path)
+                .collect::<Vec<_>>();
+            if folder == &library {
+                assert_eq!(shots, [&hit]);
+                assert_eq!(
+                    browser.index.facts(&outside).unwrap().kind,
+                    SampleKind::Loop
+                );
+            } else {
+                assert!(
+                    shots.is_empty(),
+                    "a former ancestor is now the library root"
+                );
+            }
+            for path in [&inner_loop, &named_loop] {
+                assert_eq!(browser.index.facts(path).unwrap().kind, SampleKind::Loop);
+            }
+        }
+    }
+
+    #[test]
+    fn f1799_nested_one_shot_keeps_four_seconds_and_pitch_before_indexing() {
+        use super::super::AudioDrop;
+        use ndms_session::AudioImportTarget;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("One Shots/Room/Test_120bpm_Am.wav");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        write(&source, 192_000, 0.0576);
+        let bytes = fs::read(&source).unwrap();
+        let ctx = Context::default();
+        let mut doc = ProjectDocument::new().manifest().clone();
+        doc["transport"]["bpm"] = 100.into();
+        doc["transport"]["key"] = "D".into();
+        doc["tracks"] = serde_json::json!([{"type":0}]);
+        let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(doc).unwrap());
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.preferences.match_key = true;
+        browser.request_drop(
+            AudioDrop::Library(source.clone()),
+            session.stamp(),
+            AudioImportTarget::Arrangement { track, beat: 0. },
+        );
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = session.document().manifest().clone();
+        let path = root.join("saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+        assert_ne!(clip["warpEnabled"], 1, "{clip}");
+        assert_eq!(clip["pitchSemitones"].as_i64().unwrap_or(0), 0);
+        let audio = ndms_engine::Renderer::prepare(&reopened, 48_000)
+            .unwrap()
+            .render(230_400, 257)
+            .unwrap();
+        assert!(
+            audio.frames[191_000..192_000]
+                .iter()
+                .any(|f| f[0].abs() > 0.01)
+        );
+        assert!(audio.frames[192_000..].iter().all(|f| f[0].abs() < 0.00001));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
     fn smart_sample_search_uses_name_relative_keys_same_kind_and_persistent_results() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
