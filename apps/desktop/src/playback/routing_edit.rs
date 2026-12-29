@@ -65,6 +65,12 @@ impl RoutingEdit {
             })
     }
 
+    pub(crate) fn midi_notes_only(&self, session: &ProjectSession) -> bool {
+        self.same_tracks(session)
+            && self.overrides == session.automation_override_count()
+            && ndms_engine::MidiPreview::only_notes_changed(&self.document, session.document())
+    }
+
     pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
         let before = self.document.manifest();
         let after = session.document().manifest();

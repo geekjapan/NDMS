@@ -299,7 +299,7 @@ fn folding_between_note_preview_and_the_audio_block_still_plays_the_preview() {
 }
 
 #[test]
-fn a_future_note_preview_keeps_the_voice_then_plays_the_new_pitch_without_allocating() {
+fn a_future_note_preview_and_commit_play_the_new_pitch_without_interrupting_the_held_voice() {
     let base = document(Some(60), false);
     let mut manifest = base.manifest().clone();
     manifest["tracks"][0]["midiClips"][0]["notes"]
@@ -318,6 +318,11 @@ fn a_future_note_preview_keeps_the_voice_then_plays_the_new_pitch_without_alloca
                     FIRST,
                     MidiPreview::prepare(&edited, f64::from(RATE)).unwrap(),
                 )
+                .unwrap();
+        }
+        if block == 10 {
+            control
+                .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
                 .unwrap();
         }
         let mut expected = [[0.0; 2]; 128];

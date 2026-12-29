@@ -240,6 +240,7 @@ enum RendererHandoff {
 #[derive(Clone, Copy)]
 enum SoundEdit {
     Clips,
+    MidiNotes,
     Instrument(usize),
     InstrumentParameter(InstrumentParameterEdit),
 }
@@ -2502,6 +2503,12 @@ impl Engine {
                 Some(sample),
             ),
             Some(PendingEdit::SoftwareTempoWrite) => (Some(SoundEdit::Clips), None),
+            None if same_instruments
+                && !self.recording.applying_midi_preview
+                && ndms_engine::MidiPreview::only_notes_changed(&self.document, &document) =>
+            {
+                (Some(SoundEdit::MidiNotes), None)
+            }
             Some(PendingEdit::ModulatorAdded | PendingEdit::FrozenTiming(_)) | None => (
                 same_instruments.then(|| sound_edit(old, new)).flatten(),
                 None,
@@ -2615,6 +2622,7 @@ impl Engine {
             } else if let Some(edit) = sound_edit {
                 match edit {
                     SoundEdit::Clips => GraphClock::Sound(None),
+                    SoundEdit::MidiNotes => GraphClock::MidiNotes,
                     SoundEdit::Instrument(track) => GraphClock::Sound(Some(track)),
                     SoundEdit::InstrumentParameter(edit) => GraphClock::InstrumentParameter(edit),
                 }
@@ -3154,6 +3162,14 @@ impl Engine {
             {
                 match edit {
                     SoundEdit::Clips => renderer.continue_sound_from(&mut previous, None, |_| {}),
+                    SoundEdit::MidiNotes => {
+                        renderer
+                            .observe_instruments()
+                            .map_err(|_| NotaResult::Unknown)?;
+                        if renderer.continue_midi_notes_from(&mut previous) {
+                            retained_tracks.extend(0..self.tracks.len());
+                        }
+                    }
                     SoundEdit::Instrument(track) => {
                         renderer
                             .observe_instruments()

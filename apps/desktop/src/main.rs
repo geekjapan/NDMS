@@ -1897,6 +1897,7 @@ impl Desktop {
             Some(before) if (playing || route_while_stopped) && before.matches(session) => {
                 GraphChange::Routing
             }
+            Some(before) if before.midi_notes_only(session) => GraphChange::MidiNotes,
             Some(_) if !playing => GraphChange::Replace,
             Some(before) => before
                 .resized_session_slot(session)

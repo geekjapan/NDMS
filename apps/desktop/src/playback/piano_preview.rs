@@ -300,7 +300,7 @@ mod tests {
                 ]}
             ]}))
             .unwrap();
-        let session = ProjectSession::new(doc);
+        let mut session = ProjectSession::new(doc);
         let track = session.track_id(0).unwrap();
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let commands = [Command::TransformMidiNotes {
@@ -357,6 +357,29 @@ mod tests {
         preview.update(&ctx, Some(&mut control), None).unwrap();
         compare();
         assert!(!session.can_undo());
+
+        for step in 0..3 {
+            let before = crate::playback::RoutingEdit::before(&session);
+            let revision = session.stamp();
+            match step {
+                0 => session.apply(revision, &commands),
+                1 => session.undo(revision),
+                _ => session.redo(revision),
+            }
+            .unwrap();
+            assert!(matches!(
+                crate::Desktop::classify_edit(Some(before), &session, true, false),
+                crate::playback::GraphChange::MidiNotes
+            ));
+            control
+                .publish_midi_notes(
+                    stamp(&session),
+                    Renderer::prepare(session.document(), 48_000).unwrap(),
+                )
+                .unwrap();
+            compare();
+            assert_eq!(control.snapshot().stamp, stamp(&session));
+        }
     }
 
     #[test]

@@ -119,3 +119,96 @@ fn held_note_continues_across_unrelated_live_edit() {
         "(instrument, RMS error) {mismatches:?}"
     );
 }
+
+#[test]
+fn linked_live_edits_save_and_undo_as_one_gesture_without_interrupting_the_chord() {
+    use crate::history::*;
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_track(engine);
+    let clip = nota_track_add_midi_clip(engine, track, 0.0, 64.0);
+    let other = nota_track_add_midi_clip(engine, track, 64.0, 64.0);
+    assert_eq!(
+        crate::change(engine, |e| e.edit_manifest(|m| {
+            for clip in m["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+                clip["clipSourceId"] = json!(7);
+            }
+            Ok(())
+        })),
+        NotaResult::Ok
+    );
+    let mut notes = [
+        note(60, 0.0, 32.0),
+        note(67, 0.0, 32.0),
+        note(72, 40.0, 1.0),
+    ];
+    assert_eq!(
+        unsafe { nota_clip_set_notes(engine, track, clip, notes.as_ptr(), 3) },
+        NotaResult::Ok
+    );
+    nota_engine_clear_undo_history(engine);
+    let mut reference = None;
+    access(engine, (), (), |e| {
+        reference = ndms_engine::Renderer::prepare(e.document(), e.sample_rate()).ok();
+    });
+    let mut reference = reference.unwrap();
+    let mut compare = || {
+        let mut frames = [[0.0; 2]; 512];
+        reference.process(&mut frames);
+        assert!(render(engine, 1) == frames.as_flattened());
+    };
+    assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+    for _ in 0..12 {
+        compare();
+    }
+    notes[2].pitch = 73;
+    assert_eq!(
+        unsafe { nota_clip_set_notes(engine, track, clip, notes.as_ptr(), 3) },
+        NotaResult::Ok
+    );
+    compare();
+    notes[2].pitch = 74;
+    assert_eq!(
+        unsafe { nota_clip_set_notes_live(engine, track, clip, notes.as_ptr(), 3) },
+        NotaResult::Ok
+    );
+    compare();
+    let check = |pitch| {
+        for index in [clip, other] {
+            let mut actual = notes;
+            assert_eq!(
+                unsafe { nota_clip_get_notes(engine, track, index, actual.as_mut_ptr(), 3) },
+                3
+            );
+            assert_eq!(actual[2].pitch, pitch);
+        }
+    };
+    check(74);
+    assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+    compare();
+    check(72);
+    assert_eq!(nota_engine_can_undo(engine), 0);
+    assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+    compare();
+    check(74);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.nota");
+    assert!(access(engine, false, false, |e| ndms_storage::save_as(
+        e.document(),
+        &path
+    )
+    .is_ok()));
+    let reopened = ndms_project::ProjectDocument::open(&path).unwrap();
+    for index in 0..2 {
+        assert_eq!(
+            reopened.manifest()["tracks"][0]["midiClips"][index]["notes"][2]["pitch"],
+            74
+        );
+    }
+
+    assert_eq!(
+        unsafe { nota_clip_set_notes_live(engine, track, clip, ptr::null(), 0) },
+        NotaResult::Ok
+    );
+    assert!(peak(&render(engine, 1)) < 1e-6);
+    nota_engine_destroy(engine);
+}
