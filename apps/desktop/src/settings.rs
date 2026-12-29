@@ -3443,6 +3443,74 @@ mod tests {
     }
 
     #[test]
+    fn render_workers_can_be_applied_only_while_the_device_is_stopped() {
+        use egui::{RawInput, accesskit};
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut settings = Settings::default();
+        settings.current.language = Language::Japanese;
+        settings.page = Page::AudioEngine;
+        settings.open();
+        let frame = |settings: &mut Settings, stopped, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| settings.show(ctx, stopped, &[], &[], None, |_, _, _| ()),
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let click = |settings: &mut Settings, prior: &accesskit::TreeUpdate, label, stopped| {
+            let target = prior
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("missing {label}"));
+            frame(
+                settings,
+                stopped,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                })],
+            )
+        };
+        let initial = frame(&mut settings, true, vec![]);
+        assert!(
+            initial
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("レンダリングの補助スレッド上限"))
+        );
+        let options = click(&mut settings, &initial, "自動", true);
+        let selected = click(&mut settings, &options, "2", true);
+        assert_eq!(settings.preview().render_workers, Some(2));
+        click(&mut settings, &selected, "適用", true);
+        assert_eq!(settings.current.render_workers, Some(2));
+
+        settings.open();
+        settings.draft.as_mut().unwrap().render_workers = Some(0);
+        let selected = frame(&mut settings, true, vec![]);
+        assert_eq!(settings.preview().render_workers, Some(0));
+        assert!(
+            selected
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("オフ"))
+        );
+        // Recording starts before Apply. Leave the active graph unchanged.
+        click(&mut settings, &selected, "適用", false);
+        assert!(!settings.is_open());
+        assert_eq!(settings.current.render_workers, Some(2));
+    }
+
+    #[test]
     fn render_workers_default_to_auto_and_roundtrip_independently_of_lookahead() {
         let mut store = Store("(classic:true,lookahead:true)".into());
         let mut prefs = Preferences::load(Some(&store));
