@@ -22,9 +22,11 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 
 use self::program::{LoopMode, Program};
 pub use self::program::{
-    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicGroupLayout, MosaicLayout, MosaicReadback,
-    MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
-    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_with_samples,
+    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicFile, MosaicFontRange, MosaicGroupLayout,
+    MosaicLayout, MosaicReadback, MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource,
+    MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, map_mosaic_files,
+    mosaic_bundle_sample_index, mosaic_escape_field, mosaic_program_lines,
+    mosaic_program_with_samples,
 };
 pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 
@@ -33,6 +35,15 @@ pub fn read_mosaic_program(
     text: &str,
 ) -> Result<MosaicReadback, InstrumentError> {
     Ok(Program::read(document, text, &Value::Null, None)?.readback)
+}
+
+/// Load a program together with the project samples that it names by slot.
+pub fn read_mosaic_program_samples(
+    document: &ProjectDocument,
+    text: &str,
+    sample_references: &Value,
+) -> Result<MosaicReadback, InstrumentError> {
+    Ok(Program::read(document, text, sample_references, None)?.readback)
 }
 
 pub fn mosaic_program_summary(text: &str) -> Result<String, InstrumentError> {

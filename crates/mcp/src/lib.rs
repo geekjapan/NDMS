@@ -117,5 +117,5 @@ pub use ndms_session::TransportCommand;
 /// Actions that must run on the project owner thread.
 pub enum ProjectOwnerCommand {
     Transport(TransportCommand),
-    DeviceParameters(DeviceParameterEdit),
+    DeviceParameters(Box<DeviceParameterEdit>),
 }

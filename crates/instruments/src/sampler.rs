@@ -989,8 +989,8 @@ impl VoiceEngine for Sampler {
                 .any(|voice| voice.audition && voice.envelope.stage != Stage::Off)
     }
 
-    fn supports_lfo_preview(&self) -> bool {
-        true
+    fn lfo_count(&self) -> usize {
+        1
     }
 
     fn lfo_playback(&self, part: usize, lfo: usize) -> Option<crate::LfoPlayback> {
@@ -1593,7 +1593,6 @@ mod tests {
             sampler.note_on(
                 Key {
                     pitch: 60,
-                    ..Key::default()
                 },
                 1.,
                 false,
@@ -1620,7 +1619,6 @@ mod tests {
         sampler.note_on(
             Key {
                 pitch: 60,
-                ..Key::default()
             },
             1.,
             false,

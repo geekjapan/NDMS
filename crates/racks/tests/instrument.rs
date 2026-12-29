@@ -138,14 +138,14 @@ fn sampler_lfo_is_local_to_the_sounding_rack_pad() {
     let mut frames = [[0.; 2]; 128];
     let hit = [note(0, 37, 100)];
     no_allocations(|| rack.process(&mut frames, &hit, context(0)));
-    assert_eq!(meters.sampler_lfo(0).unwrap().phase, -1.);
-    let live = meters.sampler_lfo(1).unwrap();
+    assert_eq!(meters.lfo_playback(0, 0, 0).unwrap().phase, -1.);
+    let live = meters.lfo_playback(1, 0, 0).unwrap();
     assert!(live.phase > 0.);
     assert!((live.value - (std::f32::consts::TAU * live.phase).sin()).abs() < 1e-6);
     for block in 1..=4 {
         no_allocations(|| rack.process(&mut frames, &[], context(128 * block)));
     }
-    assert_eq!(meters.sampler_lfo(1).unwrap().phase, -1.);
+    assert_eq!(meters.lfo_playback(1, 0, 0).unwrap().phase, -1.);
 }
 
 #[test]
@@ -696,4 +696,118 @@ fn f1669_pending_drum_group_replays_only_the_pad_that_survived_choke() {
     });
     assert_eq!(first.load(Ordering::Relaxed), 0);
     assert_eq!(second.load(Ordering::Relaxed), 1);
+}
+
+/// A note edit builds an equal rack. The pinned engine keeps its devices running.
+#[test]
+fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
+    const HALF: usize = 6_000;
+    let mut restarted = Vec::new();
+    const RACK: u32 = 5;
+    let effects = (0..31).filter(|&kind| ndms_effects::builtin_parameters(kind).is_some());
+    for kind in effects.filter(|&kind| kind != RACK) {
+        let state = RackState {
+            chains: vec![Chain {
+                instrument: Child {
+                    kind: 0,
+                    ..Child::default()
+                },
+                effects: vec![Child {
+                    kind: kind as i32,
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            }],
+            ..RackState::empty(RackKind::Instrument)
+        };
+        let play = |replace: bool| {
+            let mut rack = prepare(&state, HALF);
+            rack.observe();
+            let mut frames = vec![[0.0; 2]; 2 * HALF];
+            rack.process(
+                &mut frames[..HALF],
+                &[note(0, 60, 100), note(5_500, 60, 0)],
+                context(0),
+            );
+            let (mut next, mut readback) = (prepare(&state, HALF), None);
+            if replace {
+                readback = Some(next.observe());
+                no_allocations(|| assert!(next.continue_unchanged_from(&mut rack)));
+                rack = next;
+            }
+            rack.process(&mut frames[HALF..], &[], context(HALF as u64));
+            let shown = readback.as_ref().and_then(|readback| readback.effect(0, 0));
+            let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+            let shows = shown.is_none_or(|observer| observer.read_desktop_scope(&mut scope) > 0);
+            assert!(shows, "effect {kind} shows nothing");
+            frames
+        };
+        if play(false) != play(true) {
+            restarted.push(kind);
+        }
+    }
+    assert!(restarted.is_empty(), "{restarted:?}");
+}
+
+#[test]
+fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
+    const LOOP: usize = 6_000;
+    let mut saved = Vec::new();
+    for word in [1, RATE as i32, LOOP as i32, 1, 1, 0, 0, 1] {
+        saved.extend(word.to_le_bytes());
+    }
+    for _ in 0..2 * LOOP {
+        saved.extend(0.25_f32.to_le_bytes());
+    }
+    let chain = |kind, payload| Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        effects: vec![Child {
+            kind,
+            payload,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    };
+    let state = RackState {
+        chains: vec![
+            chain(15, Payload::Bytes(saved)),
+            chain(3, Child::default().payload),
+        ],
+        ..RackState::empty(RackKind::Instrument)
+    };
+    let mut running = prepare(&state, 24_000);
+    let before = running.observe();
+    assert!(before.effect_actions(0, 0).unwrap().enqueue(2, 0, 0.0));
+    let mut frames = vec![[0.0; 2]; 24_000];
+    running.process(
+        &mut frames,
+        &[note(0, 60, 100), note(2_000, 60, 0)],
+        context(0),
+    );
+
+    let mut next = prepare(&state, 24_000);
+    let after = next.observe();
+    no_allocations(|| {
+        assert!(next.continue_unchanged_from(&mut running));
+        next.continue_strata_from(&mut running);
+    });
+    next.process(&mut frames[..256], &[], context(24_000));
+    let scope = |readback: &ndms_racks::RackReadback| {
+        let mut scope = [0.0; 35];
+        let observer = readback.effect(0, 0).unwrap();
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        scope
+    };
+    let (old, new) = (scope(&before), scope(&after));
+    assert_eq!((new[0], new[3]), (2.0, 1.0), "the loop plays on");
+    assert_eq!(new[34], old[34], "the same processor");
+    assert_ne!(new[2], old[2], "its position moves");
+    assert_eq!(
+        after.effect(0, 0).unwrap().read_strata_loop(1 << 20),
+        before.effect(0, 0).unwrap().read_strata_loop(1 << 20)
+    );
+    assert!(after.chain_level(1).unwrap() > 0.0, "the echo rings on");
 }

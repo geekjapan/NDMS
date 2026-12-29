@@ -3,6 +3,7 @@
 mod input;
 
 pub(super) use input::Input;
+pub(crate) use input::PHONE_NOTES;
 
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;

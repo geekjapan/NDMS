@@ -311,7 +311,7 @@ struct Job {
 }
 
 enum Completion {
-    Local(Result<MosaicImportEdit, &'static str>),
+    Local(Result<Box<MosaicImportEdit>, &'static str>),
     Mcp(Result<Box<PreparedMosaicImport>, HostRequestError>),
 }
 
@@ -606,7 +606,7 @@ impl Imports {
                         )
                     })
             };
-            Completion::Local(result)
+            Completion::Local(result.map(Box::new))
         });
     }
 

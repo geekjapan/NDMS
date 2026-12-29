@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
-    sync::Weak,
+    sync::{Arc, Weak},
 };
 
 use eframe::egui::{self, Ui};
@@ -20,9 +20,9 @@ use crate::{
     devices_editor::{
         aurora, device_name,
         effect_panel::preview::Audition,
-        mosaic,
+        grain, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug, sampler,
+        registered_slug, sampler, twin,
     },
     settings::Language,
     theme,
@@ -75,7 +75,7 @@ pub(in crate::devices_editor) struct ChildWindow {
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
     pending: Option<(Stamp, Vec<Command>, PresetId)>,
-    aurora: aurora::Editor,
+    own: OwnEditors,
 }
 
 impl ChildWindow {
@@ -87,7 +87,7 @@ impl ChildWindow {
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
-            aurora: aurora::Editor::default(),
+            own: OwnEditors::default(),
         }
     }
 
@@ -95,7 +95,7 @@ impl ChildWindow {
         &mut self,
         parent: Card<'_>,
         chain: Chain<'_>,
-    ) -> Option<(&Page, PresetId, &mut aurora::Editor)> {
+    ) -> Option<(&Page, PresetId, &mut OwnEditors)> {
         let (current, preset) = self
             .states
             .iter()
@@ -107,7 +107,7 @@ impl ChildWindow {
         {
             self.page = Some((current.clone(), self.target.child?.resolve(parent, chain)?));
         }
-        Some((&self.page.as_ref()?.1, *preset, &mut self.aurora))
+        Some((&self.page.as_ref()?.1, *preset, &mut self.own))
     }
 
     pub(super) fn expect_edit(&mut self, stamp: Stamp, commands: &[Command], preset: PresetId) {
@@ -209,8 +209,12 @@ impl PageMode {
 
 enum NativePanel {
     Chamber(Box<ndms_effects::ChamberIrPreview>),
+    /// The stored loop.
+    Strata(Arc<[u8]>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
+    /// The program and the rack gates in front of it.
+    Twin(Vec<u8>, Vec<twin::Gate>),
     Sampler(sampler::RackSample),
 }
 
@@ -222,8 +226,15 @@ pub(super) struct Context<'a> {
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
 }
 
+/// Editors that hold the open child's own sample or table.
+#[derive(Default)]
+pub(super) struct OwnEditors {
+    aurora: aurora::Editor,
+    grain: grain::Editor,
+}
+
 pub(super) struct Editors<'a> {
-    pub(super) aurora: &'a mut aurora::Editor,
+    pub(super) own: &'a mut OwnEditors,
     pub(super) sampler: &'a mut sampler::Editor,
     pub(super) mosaic: &'a mut mosaic::Editor,
 }
@@ -308,8 +319,8 @@ impl Page {
         editors: Editors<'_>,
     ) {
         use crate::devices_editor::{
-            bass, consort, effect_panel, envelope, keys, midi_kind, midi_panel, operator, pendulum,
-            pentad, physical, synth, volt,
+            bass, consort, effect_panel, envelope, filter_graph, flux, keys, midi_kind, midi_panel,
+            operator, pendulum, pentad, physical, synth, twin, volt,
         };
 
         let id = rack_child_device();
@@ -348,59 +359,99 @@ impl Page {
                         };
                         effect_panel::View::RackChamber(destination, ir, audition)
                     }
+                    None if self.builtin == 15 && matches!(address, ChildAddress::Rack { .. }) => {
+                        let saved = match &self.panel {
+                            Some(NativePanel::Strata(saved)) => Some(saved),
+                            _ => None,
+                        };
+                        effect_panel::View::RackStrata(saved, audition)
+                    }
                     None => effect_panel::View::Child(audition),
                 };
-                // Reverb measures its tail here, and Chamber draws the IR its graph prepared.
                 let live = meters
-                    .filter(|_| {
-                        matches!(self.builtin, 2 | 4 | 20) && parent.value["bypassed"] != true
-                    })
-                    .and_then(|m| {
-                        let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_effect(chain.session, chain.track, rack, index, slot)
-                    });
+                    .filter(|_| parent.value["bypassed"] != true && self.value["bypassed"] != true)
+                    .and_then(|m| address.effect_readback(parent, chain, m));
+                let mut with_rate = Vec::new();
+                let params = match live {
+                    Some(live) if self.builtin == 12 => {
+                        with_rate.extend_from_slice(params);
+                        if let Some(control) = with_rate.iter_mut().find(|p| p.index == 1) {
+                            control.set_crush_rate(live.rate);
+                        }
+                        &with_rate
+                    }
+                    _ => params,
+                };
                 let request = effect_panel::show(
                     ui,
                     card,
                     chain.session,
                     params,
                     &mut edits,
-                    live.map(|(rate, observer, _)| (rate, observer)),
+                    live.map(|live| (live.rate, live.observer)),
                     Some(view),
                 );
-                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
-                    (destination, &request)
-                {
+                let file_request = match request {
+                    Some(effect_panel::Request::LoadIr(path)) => {
+                        destination.map(|target| effect_panel::Request::LoadRackIr(target, path))
+                    }
+                    Some(
+                        request @ (effect_panel::Request::ExportWave(..)
+                        | effect_panel::Request::ExportWavePrepared(..)
+                        | effect_panel::Request::ExportMono(..)),
+                    ) => Some(effect_panel::Request::ExportChild(Box::new(request))),
+                    // The project stores the loop, so the application follows the command.
+                    Some(effect_panel::Request::DeviceAction(action)) if self.builtin == 15 => {
+                        let bypassed =
+                            parent.value["bypassed"] == true || self.value["bypassed"] == true;
+                        address.strata(parent).map(|(target, rack)| {
+                            effect_panel::Request::RackStrata {
+                                target,
+                                rack,
+                                bypassed,
+                                action,
+                            }
+                        })
+                    }
+                    Some(effect_panel::Request::DeviceAction(action)) => {
+                        let refusal = match live.and_then(|live| live.actions) {
+                            None => Some("The device did not take the command"),
+                            Some(actions)
+                                if actions.enqueue(
+                                    action.id as i32,
+                                    action.index,
+                                    action.value,
+                                ) =>
+                            {
+                                None
+                            }
+                            Some(_) if self.builtin == 4 => Some("Meter reset queue full"),
+                            Some(_) => Some("Device action queue full"),
+                        };
+                        if let Some(reason) = refusal {
+                            let color = theme::color(theme::WARNING);
+                            ui.label(egui::RichText::new(reason).color(color));
+                        } else if (self.builtin, action.id) == (4, 1)
+                            && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                        {
+                            edits.push(Command::SetDeviceParameter {
+                                device: id,
+                                index: 0,
+                                value: 0.0,
+                            });
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(request) = file_request {
                     *effect_request = Some(crate::devices_editor::EffectTarget {
                         stamp: chain.session.stamp(),
                         track: chain.track,
                         device: parent.id,
                         slot: parent.slot,
-                        request: effect_panel::Request::LoadRackIr(destination, path.clone()),
+                        request,
                     });
-                }
-                if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && let Some((_, _, Some(actions))) = live
-                    && (self.builtin != 4 || action.id == 1)
-                {
-                    if !actions.enqueue(action.id as i32, action.index, action.value) {
-                        ui.label(
-                            egui::RichText::new(if self.builtin == 4 {
-                                "Meter reset queue full"
-                            } else {
-                                "Device action queue full"
-                            })
-                            .color(theme::color(theme::WARNING)),
-                        );
-                    } else if self.builtin == 4
-                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
-                    {
-                        edits.push(Command::SetDeviceParameter {
-                            device: id,
-                            index: 0,
-                            value: 0.0,
-                        });
-                    }
                 }
             }
             DeviceKind::Midi => {
@@ -413,8 +464,12 @@ impl Page {
                 let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
                 let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
                 let scope = &values[..count];
+                let actions = rack.and_then(|(rack, i)| rack.instrument_actions(i));
+                let rate = rack.and(meters).map(crate::playback::DeviceMeters::rate);
+                // A rack instrument has no output tap, so its spectra stay empty.
+                let live = rate.map(|rate| (scope, rate, &[][..]));
                 match self.builtin {
-                    0 => synth::show(ui, card, chain, params, &mut edits, None, false),
+                    0 => synth::show(ui, card, chain, params, &mut edits, live, false),
                     sampler::KIND => {
                         if let (
                             Some(NativePanel::Sampler(sample)),
@@ -440,7 +495,9 @@ impl Page {
                                 sampler::Target::Rack {
                                     sample,
                                     scope,
-                                    lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
+                                    lfo: rack
+                                        .and_then(|(rack, chain)| rack.lfo_playback(chain, 0, 0)),
+                                    actions,
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
                                     destination: &destination,
@@ -449,11 +506,12 @@ impl Page {
                         }
                     }
                     physical::KIND => {
-                        physical::show(ui, card, chain, params, &mut edits, (scope, 0.));
+                        let live = (scope, rate.unwrap_or_default());
+                        physical::show(ui, card, chain, params, &mut edits, live);
                     }
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {
-                            editors.aurora.show(
+                            editors.own.aurora.show(
                                 ui,
                                 card,
                                 chain,
@@ -488,7 +546,48 @@ impl Page {
                         };
                         bass::show(ui, card, chain, params, &mut edits, live);
                     }
-                    8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
+                    pendulum::KIND => {
+                        let live = ndms_instruments::PendulumSnapshot::read(scope);
+                        pendulum::show(ui, card, chain, params, &mut edits, live, actions);
+                    }
+                    grain::KIND => {
+                        let source = grain::Source::Rack(scope, rate);
+                        editors
+                            .own
+                            .grain
+                            .show(ui, card, chain, params, source, &mut edits);
+                    }
+                    flux::KIND => flux::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        rack.map(|_| scope),
+                        false,
+                    ),
+                    twin::KIND => {
+                        envelope::show(ui, card, chain, params, &mut edits, scope);
+                        if let Some(NativePanel::Twin(state, gates)) = &self.panel {
+                            let live = twin::Live {
+                                scope,
+                                keys: rack.and(meters).and_then(|meters| {
+                                    let (track, reader) =
+                                        meters.instrument_reader(chain.session, chain.track)?;
+                                    let input = reader.twin_input(track)?;
+                                    Some(twin::Keys { input, gates })
+                                }),
+                                actions,
+                                lfos: twin::lfos(|part, lfo| {
+                                    rack.and_then(|(rack, chain)| {
+                                        rack.lfo_playback(chain, part, lfo)
+                                    })
+                                }),
+                            };
+                            let source = ndms_session::twin::TwinSource::Chain(state);
+                            twin::show(ui, card, chain, params, &mut edits, source, live);
+                        }
+                    }
                     operator::KIND => {
                         let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -502,7 +601,7 @@ impl Page {
                             operator::Live {
                                 voices: rack
                                     .and_then(|(rack, i)| u32::try_from(rack.voice_count(i)?).ok()),
-                                actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
+                                actions,
                                 scope,
                                 spectrum: None,
                                 pitch_wheel: wheel,
@@ -559,8 +658,13 @@ impl Page {
                     }
                     _ => {}
                 }
-                if matches!(self.builtin, 13 | mosaic::KIND | 18) {
+                if matches!(self.builtin, 13 | mosaic::KIND) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
+                    let live = filter_graph::Live {
+                        spectrum: None,
+                        scope,
+                    };
+                    filter_graph::show(ui, card, chain, params, &mut edits, live);
                 }
             }
         });
@@ -569,6 +673,16 @@ impl Page {
             audition.number_touch(ui.ctx(), index, value, released);
         }
         let mut values: Vec<(usize, f32)> = Vec::new();
+        let mut set = |index, value| {
+            if !address.supports_parameter(self.builtin, index) {
+                return;
+            }
+            if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
+                existing.1 = value;
+            } else {
+                values.push((index, value));
+            }
+        };
         let mut root = None;
         let mut program = None;
         for edit in edits {
@@ -577,11 +691,27 @@ impl Page {
                     device,
                     index,
                     value,
-                } if device == id && address.supports_parameter(self.builtin, index) => {
-                    if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
-                        existing.1 = value as f32;
-                    } else {
-                        values.push((index, value as f32));
+                } if device == id => set(index, value as f32),
+                Command::SetBuiltinDeviceParameters { values, .. } => {
+                    for (index, value) in values {
+                        set(index, value as f32);
+                    }
+                }
+                // A Twin part takes its sound from a preset, without a tag for the device.
+                Command::ApplyDevicePreset { patch, .. } if self.builtin == twin::KIND => {
+                    for (index, value) in patch.values.into_iter().enumerate() {
+                        if let Some(value) = value {
+                            set(index, value);
+                        }
+                    }
+                }
+                Command::EditTwin { edit, .. } => {
+                    if let ChildAddress::Rack {
+                        outer_chain, chain, ..
+                    } = address
+                    {
+                        let edit = RackEdit::EditTwin { chain, edit };
+                        commands.push(rack_command(parent.id, outer_chain, edit));
                     }
                 }
                 Command::EditAuroraWavetable { device, osc, edit }
@@ -670,8 +800,10 @@ impl ChildAddress {
         if stage == DeviceKind::Instrument && builtin == 4 {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
-            || matches!(builtin, mosaic::KIND | aurora::KIND | sampler::KIND)
-                && self.instrument_chain(parent).is_some()
+            || matches!(
+                builtin,
+                mosaic::KIND | aurora::KIND | sampler::KIND | twin::KIND
+            ) && self.instrument_chain(parent).is_some()
         {
             &[PageMode::Gui, PageMode::Params]
         } else {
@@ -735,6 +867,17 @@ impl ChildAddress {
                 let (params, view) =
                     if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
                         let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+                        if child.kind == grain::KIND {
+                            let address = ndms_project::RackGrainAddress {
+                                track: context.session.track_index(context.track)?,
+                                drum: outer_chain,
+                                chain,
+                            };
+                            let row = ndms_racks::grain_row(context.session.document(), address);
+                            if let Ok(Some(row)) = row {
+                                value["sampler"] = row.clone();
+                            }
+                        }
                         let native = if child.kind == sampler::KIND {
                             if let Some(sample) = &part.sampler {
                                 value["sampler"] = sample.editor_settings();
@@ -778,12 +921,25 @@ impl ChildAddress {
                                 .flatten()
                         })
                         .map(|ir| NativePanel::Chamber(Box::new(ir)))
+                } else if stage == DeviceKind::Audio && child.kind == 15 {
+                    let saved = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+                    saved.map(|bytes| NativePanel::Strata(bytes.into()))
                 } else {
                     self.instrument_chain(rack.kind)
                         .and_then(|(outer_chain, chain)| match child.kind {
                             mosaic::KIND => Some(NativePanel::Mosaic(outer_chain, chain)),
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
+                            }
+                            twin::KIND => {
+                                let gates = outer_chain
+                                    .map(|outer| twin::Gate::new(root.kind, &root.chains[outer]))
+                                    .into_iter()
+                                    .chain([twin::Gate::new(rack.kind, part)]);
+                                Some(NativePanel::Twin(
+                                    child.payload.bytes().unwrap_or_default().to_vec(),
+                                    gates.collect(),
+                                ))
                             }
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
@@ -993,6 +1149,37 @@ impl ChildAddress {
         Some((rack, chain, slot))
     }
 
+    fn strata(
+        self,
+        parent: Card<'_>,
+    ) -> Option<(ndms_session::StrataTarget, ndms_engine::RackAddress)> {
+        let Self::Rack { outer_chain, .. } = self else {
+            return None;
+        };
+        let (rack, chain, slot) = self.rack_audio(parent)?;
+        let target = ndms_session::StrataTarget::Rack {
+            rack: parent.id,
+            outer_chain,
+            chain,
+            slot,
+        };
+        Some((target, rack))
+    }
+
+    fn effect_readback<'a>(
+        self,
+        parent: Card<'_>,
+        context: Chain<'_>,
+        meters: &'a crate::playback::DeviceMeters,
+    ) -> Option<crate::playback::NestedEffect<'a>> {
+        let (session, track) = (context.session, context.track);
+        if let Self::Rhythm { voice, index } = self {
+            return meters.rhythm_effect(session, track, voice, index);
+        }
+        let (rack, chain, slot) = self.rack_audio(parent)?;
+        meters.rack_effect(session, track, rack, chain, slot)
+    }
+
     fn rack_instrument(self) -> Option<(ndms_engine::RackAddress, usize)> {
         let Self::Rack {
             outer_chain,
@@ -1053,7 +1240,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 18),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6..=11 | 13..=16),
     }
 }
 

@@ -605,7 +605,7 @@ impl Call {
                                 owner(
                                     session,
                                     transport,
-                                    ProjectOwnerCommand::DeviceParameters(edit),
+                                    ProjectOwnerCommand::DeviceParameters(Box::new(edit)),
                                 )
                             },
                         )
@@ -617,6 +617,7 @@ impl Call {
                         stamp,
                         self.toolsets,
                         consolidation_sample_rate,
+                        transport.position_beats,
                     ),
                     Some(_) => Err(
                         "Stale project generation or revision. Read get_overview and retry.".into(),
