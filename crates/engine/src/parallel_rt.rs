@@ -558,6 +558,14 @@ impl Drop for Publication<'_> {
 #[derive(Default)]
 struct CallbackPages(AtomicU64);
 
+pub(crate) struct CallbackSpan<'a>(&'a AtomicU64);
+
+impl Drop for CallbackSpan<'_> {
+    fn drop(&mut self) {
+        self.0.store(CallbackPages::EMPTY, Ordering::Release);
+    }
+}
+
 impl CallbackPages {
     const INACTIVE: u64 = 0;
     const EMPTY: u64 = 1;
@@ -570,18 +578,15 @@ impl CallbackPages {
         self.0.store(Self::INACTIVE, Ordering::Release);
     }
 
-    fn request(&self, start: u64, frames: usize) {
-        if self.0.load(Ordering::Relaxed) == Self::INACTIVE {
-            return;
+    fn request(&self, start: u64, frames: usize) -> Option<CallbackSpan<'_>> {
+        if frames == 0 || self.0.load(Ordering::Relaxed) == Self::INACTIVE {
+            return None;
         }
-        let request = if frames == 0 {
-            Self::EMPTY
-        } else {
-            let first = page_at(start);
-            let last = page_at(start.saturating_add((frames - 1) as u64));
-            ((first + 1) << 1) | u64::from(last != first)
-        };
+        let first = page_at(start);
+        let last = page_at(start.saturating_add((frames - 1) as u64));
+        let request = ((first + 1) << 1) | u64::from(last != first);
         self.0.store(request, Ordering::Release);
+        Some(CallbackSpan(&self.0))
     }
 
     fn assist(&self, shared: &Shared, tracks: &[Arc<PreparedTrack>]) -> bool {

@@ -137,9 +137,17 @@ impl HybridLease {
         }
     }
 
-    pub(crate) fn begin_span(&self, renderer: &Renderer, frames: usize, preview: bool) {
+    pub(crate) fn begin_span(
+        &self,
+        renderer: &Renderer,
+        frames: usize,
+        preview: bool,
+    ) -> Option<super::CallbackSpan<'_>> {
         let shared = &self.control.shared;
-        let live = preview || !renderer.arrangement_running || renderer.tempo.sample_phase() != 0.0;
+        let live = preview
+            || renderer.faulted()
+            || !renderer.arrangement_running
+            || renderer.tempo.sample_phase() != 0.0;
         let midi = renderer.midi.as_ref();
         let player = midi.filter(|midi| midi.uses_player());
         let mut suspended = 0;
@@ -169,7 +177,7 @@ impl HybridLease {
         let active = self.control.tracks.len() - suspended;
         shared
             .callback
-            .request(renderer.position, if active > 1 { frames } else { 0 });
+            .request(renderer.position, if active > 1 { frames } else { 0 })
     }
 
     fn source(&self, index: usize) -> Option<&PreparedTrack> {
@@ -542,7 +550,7 @@ mod tests {
         let frame = (2 * CACHE_PAGES * MIX_FRAMES) as u64 + 231;
         renderer.seek(frame);
         let hybrid = renderer.hybrid.as_ref().unwrap();
-        hybrid.begin_span(&renderer, 64, false);
+        let request = hybrid.begin_span(&renderer, 64, false).unwrap();
         hybrid
             .control
             .wait_until_ready(frame, 64, Duration::from_secs(2))
@@ -556,12 +564,39 @@ mod tests {
                 .all(|t| !t.slot(next).ready(next))
         );
         let mut pcm = [[0.; 2]; 64];
+        drop(request);
         renderer
             .process_device_observed(&mut pcm, None, |_, _, _| {}, |_| {})
             .unwrap();
         renderer.finish_device_hybrid_callback(64, began);
         assert_eq!(observer.stats(true).cache_hits, 2);
         assert_eq!(observer.stats(true).cache_misses, 0);
+    }
+
+    #[test]
+    fn unwinding_a_monitor_retires_the_current_worker_request() {
+        let doc = fixture();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        renderer
+            .enable_device_hybrid(&doc, 0, Default::default())
+            .unwrap()
+            .unwrap();
+        let _began = renderer.begin_device_hybrid_callback().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.process_device_with_track_monitor(
+                &mut [[0.0; 2]; 128],
+                None,
+                |_, _, _| {},
+                |_| {},
+                Some(&mut |_, _, _| panic!("monitor failed")),
+            )
+        }));
+        assert!(result.is_err());
+        let shared = &renderer.hybrid.as_ref().unwrap().control.shared;
+        assert_eq!(
+            shared.callback.0.load(Ordering::Acquire),
+            super::super::CallbackPages::EMPTY
+        );
     }
 
     #[test]

@@ -979,9 +979,10 @@ impl Renderer {
         mut monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let start = self.position;
-        if let Some(hybrid) = &self.hybrid {
-            hybrid.begin_span(self, output.len(), preview);
-        }
+        let hybrid = &self.hybrid;
+        let _request = hybrid
+            .as_ref()
+            .and_then(|cache| cache.begin_span(self, output.len(), preview));
         self.position = start.saturating_add(output.len() as u64);
         if let Some((clock, realtime)) = &self.external_midi_clock {
             clock.begin_span(start, output.len(), self.sample_rate, *realtime);
@@ -992,7 +993,6 @@ impl Renderer {
         if !self.faulted() {
             let Self {
                 mixer,
-                hybrid,
                 effects,
                 midi_cc,
                 modulation,
