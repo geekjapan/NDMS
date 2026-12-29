@@ -128,6 +128,14 @@ pub fn manual_topic(reference: &str) -> Option<ManualTopic> {
     })
 }
 
+/// The manual home offered when the question has no matching sections.
+pub fn manual_home(query: &str, ui_language: &str) -> String {
+    let sections = SECTIONS.get_or_init(load_sections);
+    let index = INDEX.get_or_init(|| build_index(sections));
+    let language = index.answer_language(query, ui_language).unwrap_or("en");
+    format!("nota-manual:{language}/")
+}
+
 /// Search bundled Nota manuals without a model or an explicit interface language.
 pub fn search_manual(
     query: &str,
@@ -171,7 +179,25 @@ pub fn search_manual_with_vectors(
     question: &[f32; 384],
     sections: &[[f32; 384]],
 ) -> Result<Vec<ManualHit>, AssistantError> {
-    search(query, "", limit, cancel, Some((question, sections)))
+    search_manual_with_vectors_in_language(query, "", limit, cancel, question, sections)
+}
+
+/// Rank the same language's sections as [search_manual_in_language] with local vectors.
+pub fn search_manual_with_vectors_in_language(
+    query: &str,
+    ui_language: &str,
+    limit: usize,
+    cancel: &Cancellation,
+    question: &[f32; 384],
+    sections: &[[f32; 384]],
+) -> Result<Vec<ManualHit>, AssistantError> {
+    search(
+        query,
+        ui_language,
+        limit,
+        cancel,
+        Some((question, sections)),
+    )
 }
 
 /// A UTF-8 prefix that fits the same byte and word limits as [search_manual].

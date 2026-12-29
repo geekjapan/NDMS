@@ -125,6 +125,19 @@ impl Reader {
 }
 
 impl AssistantPanel {
+    pub(crate) fn set_manual_language(&mut self, translation: &crate::settings::Translation) {
+        let language = translation
+            .manual_folder()
+            .strip_suffix('/')
+            .unwrap_or("en");
+        if self.manual_language != language {
+            self.manual_language = language;
+            self.search_results = None;
+            self.manual_reader = Reader::default();
+            self.manual_guidance = None;
+        }
+    }
+
     pub(crate) fn manual_anchor(&self) -> Option<&'static str> {
         self.manual_reader.anchor()
     }
@@ -190,6 +203,13 @@ impl AssistantPanel {
         let results = self.search_results.as_deref()?;
         if results.is_empty() {
             ui.label(theme::secondary("No manual topics matched."));
+            if markdown::link(ui, "Browse manual") {
+                let query = ndms_assistant::manual_query_prefix(&self.search);
+                reader.follow(
+                    ui,
+                    &ndms_assistant::manual_home(query, self.manual_language),
+                );
+            }
             return None;
         }
         ScrollArea::vertical()
@@ -239,6 +259,59 @@ pub(crate) fn outline(ui: &Ui, response: &Response, anchor: &'static str) {
 mod tests {
     use super::*;
     use egui::accesskit::{Action, ActionRequest, NodeId, Role};
+
+    #[test]
+    fn f2024_no_match_opens_the_selected_manual_home_offline() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut panel = AssistantPanel {
+            manual_language: "fr",
+            search: "qwzx florbidity zamboni".into(),
+            ..Default::default()
+        };
+        panel.dispatch(AssistantAction::Search, None, true);
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel.show_ask(ui);
+                    });
+                },
+            )
+            .platform_output
+        };
+        let first = frame(vec![]);
+        assert!(first.commands.is_empty());
+        let target = first
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.label() == Some("Browse manual"))
+            .unwrap()
+            .0;
+        let clicked = frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })]);
+        assert!(clicked.commands.is_empty());
+        let opened = frame(vec![]);
+        assert!(opened.commands.is_empty());
+        assert!(
+            opened
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Documentation de Nota"))
+        );
+    }
 
     #[test]
     fn f2024_bundled_manual_cross_reference_table_and_copy_stay_offline() {

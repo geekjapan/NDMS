@@ -3,7 +3,7 @@
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
     ActProposal, Cancellation, Decision, ManualHit, Mode, preview_model_act, propose_act,
-    search_manual,
+    search_manual_in_language,
 };
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
@@ -32,6 +32,7 @@ pub(crate) enum AssistantAction {
 pub(crate) struct AssistantPanel {
     mode: Mode,
     search: String,
+    manual_language: &'static str,
     search_results: Option<Vec<ManualHit>>,
     manual_reader: manual::Reader,
     manual_guidance: Option<&'static str>,
@@ -413,10 +414,12 @@ impl AssistantPanel {
                 self.manual_guidance = None;
                 self.search_results = None;
                 let query = ndms_assistant::manual_query_prefix(&self.search);
-                self.search_results =
-                    Some(search_manual(query, 12, &cancel).map_err(|error| error.to_string())?);
+                self.search_results = Some(
+                    search_manual_in_language(query, self.manual_language, 12, &cancel)
+                        .map_err(|error| error.to_string())?,
+                );
                 if let Some(worker) = &mut self.semantic {
-                    worker.submit(query);
+                    worker.submit(query, self.manual_language);
                 }
                 if query.len() < self.search.len() {
                     self.status = Some(Status {
