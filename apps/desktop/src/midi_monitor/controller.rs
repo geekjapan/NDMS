@@ -991,7 +991,10 @@ impl Controller {
                 });
             let target = match self.picker {
                 LearnPicker::Mixer(parameter) => {
-                    ui.checkbox(&mut self.follow_selection, "Follow track selection");
+                    ui.add_enabled(
+                        !self.song.learn,
+                        egui::Checkbox::new(&mut self.follow_selection, "Follow track selection"),
+                    );
                     session
                         .zip(selected)
                         .and_then(|(session, track)| Some((track, track_name(session, track)?)))
@@ -1284,6 +1287,7 @@ impl Controller {
         self.close_profile_editor();
         self.input_head = None;
         self.song.revoke();
+        self.song.learn = false;
         self.profile = Runtime::default();
         self.remote_pages = None;
         self.restore_owner_profile();
@@ -1573,6 +1577,9 @@ impl Controller {
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
         let protocol = self.profile.protocol().filter(|_| self.test.is_none());
+        let song_input = !self.companion_input && self.test.is_none();
+        let learn_in_song =
+            song_input && self.song.learn && self.learn_armed != Some(LearnOrigin::Remote);
         let minilab_display = self.minilab_feedback_enabled();
         let enabled = enabled && !self.listening_paused;
         let mapping = enabled || (writing_parameters && !self.listening_paused);
@@ -1719,9 +1726,11 @@ impl Controller {
                         }
                         let explicit = |signal: Signal| {
                             session.zip(source.as_ref()).is_some_and(|(session, port)| {
-                                self.preferences
-                                    .binding(port, signal.control, session)
-                                    .is_some()
+                                song_input && self.song.claims(signal.control)
+                                    || self
+                                        .preferences
+                                        .binding(port, signal.control, session)
+                                        .is_some()
                                     || signal.control.launch_source().is_some_and(|control| {
                                         (!self.companion_input
                                             && rack_learn::claims(&self.rack_mappings, control))
@@ -1891,6 +1900,11 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::CueLevel if learn_in_song => {
+                                    learned_source = Some(signal.control);
+                                    song::bind(session, signal.control, target)
+                                        .map(|command| edits.song_mappings.push(command))
+                                }
                                 _ => self.preferences.bind(
                                     port.clone(),
                                     signal.control,
@@ -1940,10 +1954,17 @@ impl Controller {
                                         rack_learn::claims(&self.rack_mappings, source)
                                     }
                                 });
-                            if matched || rack_matched || explicit {
+                            let song_matched = song_input && self.song.claims(signal.control);
+                            if song_matched && mapping && learned_source != Some(signal.control) {
+                                self.song.dispatch(signal, was_pressed, session, &mut edits);
+                            }
+                            if matched || rack_matched || explicit || song_matched {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched || rack_matched || learned_source == Some(signal.control))
+                            if (matched
+                                || rack_matched
+                                || song_matched
+                                || learned_source == Some(signal.control))
                                 && !explicit
                             {
                                 continue;
@@ -1952,6 +1973,7 @@ impl Controller {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
                                         learned_source == Some(control)
+                                            || song_input && self.song.claims(control)
                                             || self
                                                 .preferences
                                                 .binding(port, control, session)
@@ -1972,7 +1994,10 @@ impl Controller {
                                 else {
                                     continue;
                                 };
-                                if let Some(target) = self.song.pin(&self.profile, signal.control) {
+                                if self.test.is_none()
+                                    && let Some(target) =
+                                        self.song.pin(&self.profile, signal.control)
+                                {
                                     if let Some((key, current)) = song::pickup(target, session)
                                         && self
                                             .profile

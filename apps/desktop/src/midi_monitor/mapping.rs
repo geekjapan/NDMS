@@ -430,7 +430,7 @@ impl Default for MappingRange {
 }
 
 impl MappingRange {
-    fn apply(self, value: f64) -> f64 {
+    pub fn apply(self, value: f64) -> f64 {
         let value = if self.invert { 1.0 - value } else { value };
         self.min + value * (self.max - self.min)
     }
@@ -1114,17 +1114,30 @@ impl Binding {
     }
 }
 
-pub(super) fn apply_song_track(
-    track: TrackId,
-    param: Parameter,
+pub(super) fn apply_song(
+    target: LearnTarget,
+    range: MappingRange,
     signal: Signal,
     was_pressed: bool,
     session: &ProjectSession,
     edits: &mut Edits,
 ) {
+    let (target, range) = match target {
+        LearnTarget::Fixed(t, p) if p.is_button() => (
+            Destination::Track(t, p),
+            MappingRange {
+                invert: range.invert,
+                ..Default::default()
+            },
+        ),
+        LearnTarget::Fixed(t, p) => (Destination::Track(t, p), range),
+        LearnTarget::Device(d) => (Destination::Device(d), range),
+        LearnTarget::CueLevel => (Destination::CueLevel, range),
+        _ => return,
+    };
     apply(
-        Destination::Track(track, param),
-        MappingRange::default(),
+        target,
+        range,
         session,
         ValueChange {
             normalized: signal.value,
@@ -1281,7 +1294,7 @@ pub(super) struct Edits {
     surface_volume: Vec<SurfaceVolume>,
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
-    pub cue_level: Option<(f64, f64)>,
+    cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,

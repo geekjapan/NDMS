@@ -218,3 +218,209 @@ fn song_pins_never_grant_transport_or_output_and_buttons_latch() {
     poll(&mut c, &other, &[[0xb0, 106, 127]]);
     assert!(c.profile_action.is_none() && c.feedback.is_none());
 }
+
+#[test]
+fn learn_into_song_with_range_removal_and_history_without_local_preferences() {
+    let mut session = song();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    frame(&mut c, &session, &ctx, Some("Learn"));
+    let edits = poll(&mut c, &session, &[[0xb0, 21, 0], [0xb0, 21, 127]]);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::SetSongMidiMapping { .. }]
+    ));
+    assert!(c.profile_action.is_none());
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!(c.preferences.bindings.is_empty());
+    let edits = frame(&mut c, &session, &ctx, Some("Invert"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let doc = ndms_storage::save_as(session.document(), &dir.path().join("mapped.nota")).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let mut c = controller();
+    let first = session.track_id(0).unwrap();
+    let commands = poll(&mut c, &session, &[[0xb0, 21, 127]]);
+    assert!(
+        matches!(commands.as_slice(),[Command::SetVolume{track,value}] if *track==first && *value==0.0)
+    );
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+    let edits = frame(&mut c, &session, &context(), Some("Remove"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!(poll(&mut c, &session, &[[0xb0, 21, 0], [0xb0, 21, 127]]).is_empty());
+    assert!(matches!(
+        c.profile_action.take(),
+        Some((ProfileAction::Play, _))
+    ));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &session, &[[0xb0, 21, 127]]).len(), 1);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.song_midi_mappings().count(), 0);
+}
+
+#[test]
+fn nota_midi_learn_fans_out_without_releasing_notes_to_roles_or_tools() {
+    let mut doc = song().document().clone();
+    doc.edit_midi_map().unwrap().extend([
+        json!({"Kind":3,"TrackIndex":2,"SourceKind":1,"Number":65,"RangeMin":0.2,"RangeMax":0.6}),
+        json!({"Kind":5,"TrackIndex":3,"SourceKind":1,"Number":65}),
+        json!({"Kind":30,"SourceKind":1,"Number":65,"Key":"malicious"}),
+        json!({"Kind":10,"SourceKind":1,"Number":65}),
+        json!({"Kind":6,"TrackIndex":1,"ScopeTrackIndex":0,"Number":65,"SourceKind":1}),
+    ]);
+    let session = ProjectSession::new(doc);
+    let mut c = controller();
+    let edits = poll(
+        &mut c,
+        &session,
+        &[[0x90, 65, 127], [0x90, 65, 127], [0x80, 65, 0]],
+    );
+    assert_eq!(edits.len(), 2);
+    assert!(edits.contains(&Command::SetMute {
+        track: session.track_id(3).unwrap(),
+        value: true
+    }));
+    assert!(edits.iter().any(|e|matches!(e,Command::SetVolume{track,value} if Some(*track)==session.track_id(2) && (*value-0.9).abs()<1e-10)));
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+}
+
+#[test]
+fn custom_song_learn_validates_the_program_again_after_reopen() {
+    use ndms_session::DeviceKind;
+    let mut session = song();
+    let track = session.track_id(0).unwrap();
+    let source = "export default device({params:{gain:number(0.5,0,1)},process(l,r){return [l*gain,r*gain];}});";
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertCustomDevice {
+                track: Some(track),
+                kind: DeviceKind::Audio,
+                index: 0,
+                source: source.into(),
+                samples: vec![],
+            }],
+        )
+        .unwrap();
+    let mut c = controller();
+    let target = device::choices(&session, track)
+        .into_iter()
+        .find(|(_, name)| name.contains("Custom Audio Effect"))
+        .unwrap()
+        .0;
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    c.learn_target(LearnTarget::Device(target));
+    let edits = poll(&mut c, &session, &[[0xb1, 36, 0]]);
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let doc = ndms_storage::save_as(session.document(), &dir.path().join("custom.nota")).unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let ctx = context();
+    app.replace(doc, &ctx);
+    let mut c = controller();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let commands = poll(&mut c, session, &[[0xb1, 36, 127]]);
+    let [Command::SetCustomDeviceParameter { device, .. }] = commands.as_slice() else {
+        panic!("Missing Custom edit: {commands:?}");
+    };
+    let device = *device;
+    let before = session.stamp();
+    app.dispatch(crate::Action::ControllerCommands(commands), &ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device,
+                source: source.replace("0.5", "0.2"),
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut c, session, &[[0xb1, 36, 127]]).is_empty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(poll(&mut c, session, &[[0xb1, 36, 127]]).len(), 1);
+}
+
+#[test]
+fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_save_as() {
+    use ndms_session::DeviceKind;
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Synth","midiEffects":[{"kind":2}]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let insert = |kind, source: &str| Command::InsertCustomDevice {
+        track: Some(track),
+        kind,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    session.apply(session.stamp(),&[
+        insert(DeviceKind::Midi,"export default device({kind:'midi',params:{amount:number(50,0,100)},onNote(n){send({...n,pitch:n.pitch+amount/5});}});"),
+        insert(DeviceKind::Instrument,"export default device({kind:'instrument',params:{level:number(0.25,0,1)},voice:{process(){return [level,level];}}});"),
+    ]).unwrap();
+    let targets = device::choices(&session, track);
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    let built_in = session.device_id(track, DeviceKind::Midi, 1).unwrap();
+    for (number, target) in [
+        (
+            15,
+            targets
+                .iter()
+                .find(|(_, name)| name.contains("Custom MIDI Effect")),
+        ),
+        (
+            16,
+            targets
+                .iter()
+                .find(|(_, name)| name.contains("Custom Instrument")),
+        ),
+        (
+            17,
+            targets.iter().find(|(target, _)| {
+                target
+                    .midi_parameter()
+                    .is_some_and(|(id, _)| id == built_in)
+            }),
+        ),
+    ] {
+        let target = target.unwrap().0;
+        c.learn_target(LearnTarget::Device(target));
+        let commands = poll(&mut c, &session, &[[0xb1, number, 1]]);
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(session.document(), &dir.path().join("Learn.nota")).unwrap();
+    let reopened = ProjectSession::new(copy);
+    let track = reopened.track_id(0).unwrap();
+    let mut c = controller();
+    for (number, kind) in [(15, DeviceKind::Midi), (16, DeviceKind::Instrument)] {
+        let expected = reopened.device_id(track, kind, 0).unwrap();
+        let result = poll(&mut c, &reopened, &[[0xb1, number, 127]]);
+        assert!(
+            matches!(result.as_slice(),[Command::SetCustomDeviceParameter{device,..}] if *device==expected)
+        );
+    }
+    let expected = reopened.device_id(track, DeviceKind::Midi, 1).unwrap();
+    let result = poll(&mut c, &reopened, &[[0xb1, 17, 127]]);
+    assert!(
+        matches!(result.as_slice(),[Command::SetDeviceParameter{device,..}] if *device==expected)
+    );
+}

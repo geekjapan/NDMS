@@ -16,6 +16,21 @@ pub(super) struct Path {
 }
 
 impl Path {
+    pub(super) fn stored(self) -> ndms_session::CustomMidiParameter {
+        ndms_session::CustomMidiParameter {
+            binding: self.binding,
+            parameter: self.parameter,
+        }
+    }
+
+    pub(super) fn restore(stage: DeviceKind, parameter: ndms_session::CustomMidiParameter) -> Self {
+        Self {
+            stage,
+            binding: parameter.binding,
+            parameter: parameter.parameter,
+        }
+    }
+
     pub(super) fn label(self) -> String {
         label(self.stage).into()
     }

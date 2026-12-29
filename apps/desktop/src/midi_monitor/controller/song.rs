@@ -6,6 +6,8 @@ use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 
 use super::*;
 use crate::midi_monitor::mapping;
+use crate::midi_monitor::mapping::MappingRange;
+use ndms_session::SongMidiTarget;
 
 const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
     (Target::Play, ProfileAction::Play, "Play"),
@@ -88,17 +90,25 @@ fn key(control: Control) -> String {
 #[derive(Default)]
 pub(super) struct Song {
     changes: Vec<(Target, Change)>,
+    pub(super) learn: bool,
+    learned: Vec<(SongMidiTarget, LaunchMapping, String)>,
     picker: Option<Target>,
     allow_transport: bool,
 }
 
 impl Song {
     pub(super) fn sync(&mut self, session: Option<&ProjectSession>, changed_project: bool) -> bool {
+        self.learned = session
+            .into_iter()
+            .flat_map(ProjectSession::song_midi_mappings)
+            .map(|(target, mapping, name)| (target, mapping, name.to_owned()))
+            .collect();
         let changes = session
             .map(ProjectSession::controller_overrides)
             .unwrap_or_default();
         if changed_project {
             self.picker = None;
+            self.learn = false;
         }
         if changed_project || self.changes != changes {
             self.changes = changes;
@@ -161,19 +171,108 @@ impl Song {
         if let Some(&(_, action, _)) = TRANSPORT.iter().find(|row| row.0 == target) {
             return (self.allow_transport && signal.pressed() && !was_pressed).then_some(action);
         }
-        if !enabled || !signal.learnable() {
-            return None;
-        }
-        if let Some((track, param)) = mixer(target) {
-            mapping::apply_song_track(track, param, signal, was_pressed, session, edits);
-        } else if target == Target::Master {
-            let current = surface::master(session);
-            edits.master = Some((current, signal.value));
-        } else if target == Target::CueLevel {
-            edits.cue_level = Some((mapping::cue_level(session), signal.value));
+        if enabled {
+            apply(
+                SongMidiTarget::Mixer(target),
+                MappingRange::default(),
+                signal,
+                was_pressed,
+                session,
+                edits,
+            );
         }
         None
     }
+
+    pub(super) fn claims(&self, control: Control) -> bool {
+        control
+            .launch_source()
+            .is_some_and(|source| self.learned.iter().any(|(_, m, _)| m.source == source))
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        signal: Signal,
+        was_pressed: bool,
+        session: &ProjectSession,
+        edits: &mut Edits,
+    ) {
+        for (target, m, _) in &self.learned {
+            if Some(m.source) == signal.control.launch_source() {
+                let range = MappingRange {
+                    min: m.min,
+                    max: m.max,
+                    invert: m.invert,
+                };
+                apply(*target, range, signal, was_pressed, session, edits);
+            }
+        }
+    }
+}
+
+fn apply(
+    target: SongMidiTarget,
+    range: MappingRange,
+    signal: Signal,
+    was_pressed: bool,
+    session: &ProjectSession,
+    edits: &mut Edits,
+) {
+    let target = match target {
+        SongMidiTarget::Mixer(Target::Master) => {
+            if signal.learnable() {
+                edits.master = Some((surface::master(session), range.apply(signal.value)));
+            }
+            return;
+        }
+        SongMidiTarget::Mixer(Target::CueLevel) => LearnTarget::CueLevel,
+        SongMidiTarget::Mixer(target) => {
+            let Some((t, p)) = mixer(target) else {
+                return;
+            };
+            LearnTarget::Fixed(t, p)
+        }
+        SongMidiTarget::Device {
+            device,
+            parameter,
+            custom,
+        } => {
+            let Some(target) = device::Target::from_song(session, device, parameter, custom) else {
+                return;
+            };
+            LearnTarget::Device(target)
+        }
+    };
+    mapping::apply_song(target, range, signal, was_pressed, session, edits);
+}
+
+pub(super) fn bind(
+    session: &ProjectSession,
+    control: Control,
+    target: LearnTarget,
+) -> Result<Command, &'static str> {
+    let source = control
+        .launch_source()
+        .ok_or("Use a MIDI CC or note to learn into a song.")?;
+    let (target, name) = match target {
+        LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
+            SongMidiTarget::Mixer(track_target(track, param).ok_or("Select a mixer control.")?),
+            param.label().to_owned(),
+        ),
+        LearnTarget::CueLevel => (
+            SongMidiTarget::Mixer(Target::CueLevel),
+            "Cue level".to_owned(),
+        ),
+        LearnTarget::Device(d) => d
+            .song_target(session)
+            .ok_or("Select an available built-in or Custom device parameter.")?,
+        _ => return Err("Select a fixed track, Cue level or a device parameter."),
+    };
+    Ok(Command::SetSongMidiMapping {
+        target,
+        mapping: Some(LaunchMapping::new(source)),
+        name,
+    })
 }
 
 impl Controller {
@@ -183,6 +282,70 @@ impl Controller {
         session: &ProjectSession,
         selected: Option<TrackId>,
     ) {
+        let learn = ui.add_enabled(
+            self.input_connected() && !self.listening_paused,
+            egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
+        );
+        if learn
+            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note.")
+            .changed()
+        {
+            self.pending = None;
+            self.follow_selection = false;
+        }
+        for (i, (target, binding, name)) in self.song.learned.iter().enumerate() {
+            ui.push_id(("song-midi", i), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let title = match target {
+                        SongMidiTarget::Mixer(t) => label(*t, session),
+                        SongMidiTarget::Device {
+                            device, parameter, ..
+                        } => session
+                            .song_midi_device(*device)
+                            .map(|(t, stage, _)| {
+                                format!(
+                                    "{} · {stage:?} · {} · {name}",
+                                    track_name(session, t).unwrap_or_default(),
+                                    parameter.saturating_add(1)
+                                )
+                            })
+                            .unwrap_or_else(|| name.clone()),
+                    };
+                    let mut m = *binding;
+                    ui.label(format!(
+                        "Song · {} → {title}",
+                        gamepad::source_label(m.source)
+                    ));
+                    ui.add(
+                        egui::DragValue::new(&mut m.min)
+                            .range(0.0..=1.0)
+                            .speed(0.01)
+                            .prefix("Min "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut m.max)
+                            .range(0.0..=1.0)
+                            .speed(0.01)
+                            .prefix("Max "),
+                    );
+                    ui.checkbox(&mut m.invert, "Invert");
+                    let remove = ui
+                        .add(quiet_button("Remove"))
+                        .on_hover_text(format!("Remove song mapping to {title}"))
+                        .clicked();
+                    if m != *binding || remove {
+                        self.song_mapping_edit = Some((
+                            session.stamp(),
+                            Command::SetSongMidiMapping {
+                                target: *target,
+                                mapping: (!remove).then_some(m),
+                                name: name.clone(),
+                            },
+                        ));
+                    }
+                })
+            });
+        }
         let mut edit = None;
         ui.collapsing("Song controller assignments", |ui| {
             let mut targets = Vec::new();
