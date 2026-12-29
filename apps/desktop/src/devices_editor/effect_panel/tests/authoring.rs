@@ -241,3 +241,109 @@ fn forge_route_and_lfo_keep_the_selected_stage_across_edits() {
     ui.verify_audio_edit(|ui| ui.click("Fold", 16, 1.));
     editor::text_position(&ui.frame(vec![]).0.shapes, "Aliasing risk · Digital / Fold");
 }
+
+#[test]
+fn prism_solo_is_exclusive_and_only_active_bands_can_be_edited() {
+    let mut ui = Editor::new(21);
+    ui.click("Peak hold", 11, 1.);
+    ui.tab("High");
+    for (label, raw) in [
+        ("Solo L", 1. / 3.),
+        ("Solo M", 2. / 3.),
+        ("Solo H", 1.),
+        ("Solo H", 0.),
+    ] {
+        ui.verify_audio_edit(|ui| ui.click(label, 10, raw));
+    }
+    ui.click("Solo H", 10, 1.);
+    ui.verify_audio_edit(|ui| ui.click("2 bands", 2, 0.5));
+    let output = ui.frame(vec![]).0;
+    assert!(editor::find_text_position(&output.shapes, "High").is_none());
+    assert!(ui.press("Solo H", PointerButton::Primary).is_empty());
+    ui.verify_audio_edit(|ui| ui.click("1 band", 2, 1.));
+    assert!(ui.press("Solo L", PointerButton::Primary).is_empty());
+    ui.click("Solo M", 10, 2. / 3.);
+    ui.click("3 bands", 2, 0.);
+    ui.click("Solo M", 10, 0.);
+    ui.apply(ui.set_value("Low gain dB", -6.), 17, 0.375);
+    ui.apply(ui.set_value("Mid above dB", -30.), 26, 0.5);
+    ui.apply(ui.set_value("High below dB", -64.), 45, 0.2);
+    ui.click("Low below", 18, 1.);
+    ui.apply(
+        vec![Command::SetDeviceParameter {
+            device: ui
+                .song
+                .device_id(ui.song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+                .unwrap(),
+            index: 52,
+            value: 1.,
+        }],
+        52,
+        1.,
+    );
+    ui.verify_audio_edit(|ui| ui.click("1 band", 2, 1.));
+}
+
+#[test]
+fn prism_meters_show_all_live_reductions_and_boosts_and_pick_the_detail_band() {
+    let mut ui = Editor::new(21);
+    ui.click("Peak hold", 11, 1.);
+    let mut effect = ndms_effects::Effect::prepare(
+        &ui.song.document().manifest()["tracks"][0]["devices"][0],
+        48_000.,
+        512,
+    )
+    .unwrap();
+    for (index, value) in [
+        (13, 0.05),
+        (26, 0.15),
+        (39, 1.),
+        (44, 1.),
+        (45, 0.95),
+        (46, 0.),
+    ] {
+        effect.set_parameter(index, value);
+    }
+    let observer = effect.enable_observation().unwrap();
+    for block in 0..64 {
+        let mut frames: [[f32; 2]; 512] = std::array::from_fn(|i| {
+            let t = (block * 512 + i) as f32 * std::f32::consts::TAU / 48_000.;
+            [0.6 * (87. * t).sin() + 0.3 * (1030. * t).sin() + 0.08 * (8700. * t).sin(); 2]
+        });
+        effect.process(
+            &mut frames,
+            ndms_effects::ProcessContext {
+                start_frame: block as u64 * 512,
+                beat: 0.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+    let mut scope = [0.; 20];
+    assert_eq!(observer.read_scope(&mut scope), 20);
+    assert!(scope[0] > 1. && scope[1] > 1. && scope[5] > 1., "{scope:?}");
+    let live = Some((48_000., &observer));
+    let (output, edits) = frame_with_live(&ui.ctx, &ui.song, vec![], 330., live);
+    assert!(edits.is_empty());
+    for (prefix, db) in [("−", scope[0]), ("−", scope[1]), ("+", scope[5])] {
+        editor::text_position(&output.shapes, &format!("{prefix}{db:.1}"));
+    }
+    eprintln!(
+        "Prism low GR {}, mid GR {}, high boost {} dB",
+        scope[0], scope[1], scope[5]
+    );
+    let high = editor::text_position(&output.shapes, &format!("+{:.1}", scope[5]));
+    let (_, edits) = frame_with_live(
+        &ui.ctx,
+        &ui.song,
+        click(high, PointerButton::Primary, Modifiers::NONE),
+        330.,
+        live,
+    );
+    assert!(edits.is_empty());
+    ui.tab("Band detail");
+    editor::text_position(&ui.frame(vec![]).0.shapes, "High · Above");
+}
