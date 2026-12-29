@@ -230,7 +230,7 @@ pub(super) fn inspect(
                 send(ui, from, to, strips, language, input);
             }
         }
-        (Jack::Sidechain, id) => {
+        (Jack::Sidechain | Jack::MidiKey, id) => {
             let node = graph.nodes.iter().find(|node| node.id == id);
             if let Some(key) = node.and_then(|node| keys::Key::find(graph, session, node)) {
                 input.commands.extend(key.inspect(ui, session, language));

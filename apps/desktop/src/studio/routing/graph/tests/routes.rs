@@ -443,3 +443,154 @@ fn f0317_the_key_of_one_part_leaves_that_part() {
     assert_eq!(changed["sidechainSource"], -1);
     assert!(changed["sidechainPart"].is_null());
 }
+
+// A key whose track or part is gone keeps a node (ModularGlobalGraph.cs 400-427 and 550-554),
+// and its cable opens the same editor (ModularView.GlobalSidechain.cs 83 and 95).
+#[test]
+fn f0317_a_key_without_its_source_can_be_replaced_and_removed() {
+    let (from, to) = (
+        "Missing source · Sidechain out",
+        "Compressor · Sidechain in",
+    );
+    for (source, part) in [(9, -1), (0, -2)] {
+        let mut session = ProjectSession::new(project(json!([
+            {"type":0, "name":"Kick"},
+            {"type":0, "name":"Bus", "devices":[
+                {"name":"Compressor", "builtinKind":1, "sidechainSource":source,
+                 "sidechainPart":part, "sidechainGain":-3.0}
+            ]}
+        ])));
+        let device = "/tracks/1/devices/0";
+        let mut graph = Surface::open(&session, from, to);
+        let commands = graph.choose(&session, "Sidechain source", "Kick");
+        let changed = edited(&mut session, &commands, device);
+        assert_eq!(changed["sidechainSource"], 0);
+        assert!(changed["sidechainPart"].is_null());
+        assert_eq!(changed["sidechainGain"], -3.0);
+        let mut graph = Surface::open(&session, from, to);
+        let commands = graph.click(&session, "Disconnect").commands;
+        let changed = edited(&mut session, &commands, device);
+        assert_eq!(changed["sidechainSource"], -1);
+
+        for owner in ["track", "master"] {
+            let mut document = racked(owner).document().clone();
+            let mut manifest = document.manifest().clone();
+            let bus = if owner == "master" {
+                "/master"
+            } else {
+                "/tracks/2"
+            };
+            let route = format!("{bus}/nestedSidechains/0");
+            let key = manifest.pointer_mut(&route).unwrap();
+            key["source"] = json!(source);
+            key["part"] = json!(part);
+            document = document.with_manifest(manifest).unwrap();
+            let mut session = ProjectSession::new(document);
+            let mut graph = Surface::open(&session, from, to);
+            let commands = graph.choose(&session, "Sidechain source", "Kick");
+            let changed = edited(&mut session, &commands, &route);
+            assert_eq!(changed["source"], 0);
+            assert_eq!(changed["part"].as_i64().unwrap_or(-1), -1);
+            let mut graph = Surface::open(&session, from, to);
+            let commands = graph.click(&session, "Disconnect").commands;
+            let changed = edited(&mut session, &commands, &route);
+            assert_eq!(changed["source"], -1);
+        }
+    }
+}
+
+// Devices that react to notes take the key as MIDI (EngineRouting.cpp 279-288), from the end of
+// the MIDI chain of the source (ModularGlobalGraph.cs 401-409), with no part, tap or level
+// (ModularView.GlobalSidechain.cs 94 and 139-142).
+#[test]
+fn f0317_a_midi_key_leaves_the_midi_output_of_its_source() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":1, "name":"Keys", "midiEffects":[{"kind":0, "name":"Arp"}],
+         "instrument":{"kind":0, "name":"Voice"}},
+        {"type":1, "name":"Pads", "instrument":{"kind":0, "name":"Warm"}},
+        {"type":0, "name":"Mic"},
+        {"type":0, "name":"Vocal", "devices":[
+            {"name":"Tune", "builtinKind":30, "sidechainSource":0}
+        ]}
+    ])));
+    let to = "Tune · MIDI key in";
+    let source = "/tracks/3/devices/0/sidechainSource";
+
+    let mut graph = Surface::open(&session, "Arp · MIDI out", to);
+    assert!(!graph.shows("Post FX") && !graph.shows("Key gain dB"));
+    let commands = graph.choose(&session, "Sidechain source", "Pads");
+    assert_eq!(edited(&mut session, &commands, source), 1);
+    let mut graph = Surface::open(&session, "Arp · MIDI out", to);
+    let commands = graph.click(&session, "Disconnect").commands;
+    assert_eq!(edited(&mut session, &commands, source), -1);
+
+    let mut graph = Surface::new(&session);
+    let commands = graph.patch(&session, "Pads · Input · MIDI out", to);
+    assert_eq!(edited(&mut session, &commands, source), 1);
+    let mut graph = Surface::new(&session);
+    assert!(
+        graph
+            .patch(&session, "Mic · Output · Sidechain out", to)
+            .is_empty(),
+        "an audio output cannot play notes"
+    );
+}
+
+// Shutter reads notes while its pattern restarts on them (Shutter.h 154), and sound otherwise.
+#[test]
+fn f0317_the_signal_of_a_key_follows_the_settings_of_the_device() {
+    for (restart, from, to) in [
+        (0.0, "Keys · Output · Sidechain out", "Gate · Sidechain in"),
+        (1.0, "Keys · Input · MIDI out", "Gate · MIDI key in"),
+    ] {
+        let mut params = vec![0.0; 40];
+        params[16] = 1.0;
+        params[24] = restart;
+        let session = ProjectSession::new(project(json!([
+            {"type":1, "name":"Keys", "instrument":{"kind":0, "name":"Voice"}},
+            {"type":0, "name":"Bus", "devices":[
+                {"name":"Gate", "builtinKind":19, "params":params, "sidechainSource":0}
+            ]}
+        ])));
+        let graph = Surface::open(&session, from, to);
+        assert_eq!(graph.shows("Post FX"), restart == 0.0);
+    }
+}
+
+// Devices on the master chain listen like any other (ModularGlobalGraph.cs 197-218).
+#[test]
+fn f0317_a_master_effect_shows_and_changes_its_key() {
+    let mut document = ProjectDocument::new().manifest().clone();
+    document["tracks"] = json!([{"type":0, "name":"Kick"}, {"type":0, "name":"Voice"}]);
+    document["master"]["devices"] = json!([
+        {"name":"Glue", "builtinKind":1, "sidechainSource":0, "sidechainGain":-3.0}
+    ]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(document).unwrap());
+    let (from, to) = ("Kick · Output · Sidechain out", "Glue · Sidechain in");
+    let device = "/master/devices/0";
+
+    let mut graph = Surface::open(&session, from, to);
+    let commands = graph.choose(&session, "Sidechain source", "Voice");
+    assert_eq!(
+        edited(&mut session, &commands, device)["sidechainSource"],
+        1
+    );
+    let mut graph = Surface::open(&session, from, to);
+    let commands = graph.enter(&session, "Key gain dB", 6.0);
+    assert_eq!(
+        edited(&mut session, &commands, device)["sidechainGain"],
+        6.0
+    );
+    let mut graph = Surface::open(&session, from, to);
+    let commands = graph.click(&session, "Disconnect").commands;
+    assert_eq!(
+        edited(&mut session, &commands, device)["sidechainSource"],
+        -1
+    );
+    let mut graph = Surface::new(&session);
+    let commands = graph.patch(&session, "Voice · Output · Sidechain out", to);
+    assert_eq!(
+        edited(&mut session, &commands, device)["sidechainSource"],
+        1
+    );
+}

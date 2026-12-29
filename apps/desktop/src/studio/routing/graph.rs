@@ -8,7 +8,8 @@ use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
-use crate::{devices_editor::ModularCardSize, settings::Language, theme};
+use crate::settings::{Language, loc};
+use crate::{devices_editor::ModularCardSize, theme};
 
 pub(crate) mod activity;
 mod cables;
@@ -477,7 +478,7 @@ impl Editor {
                 );
                 for cable in &drawn {
                     let wire = cable.wire;
-                    let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                    let color = if wire.from.0.is_missing() {
                         theme::DANGER
                     } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain) {
                         wire.from.1.color()
@@ -486,7 +487,7 @@ impl Editor {
                     };
                     let color = if scope.is_none()
                         && wire.from.1 != Jack::Cv
-                        && !matches!(wire.from.0, NodeId::MissingMidi(..))
+                        && !wire.from.0.is_missing()
                     {
                         color.gamma_multiply(activity::opacity(
                             cards.activity,
@@ -567,7 +568,9 @@ impl Editor {
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
-                    let title_text = if matches!(node.id, NodeId::MissingMidi(..))
+                    let title_text = if matches!(node.id, NodeId::MissingKey(..)) {
+                        std::borrow::Cow::Borrowed(loc("Missing source"))
+                    } else if matches!(node.id, NodeId::MissingMidi(..))
                         && language == Language::Japanese
                     {
                         std::borrow::Cow::Owned(
@@ -835,7 +838,7 @@ impl Editor {
                                 } else {
                                     Align2::LEFT_CENTER
                                 },
-                                jack.name(),
+                                loc(jack.name()),
                                 theme::readable(11.0),
                                 theme::MUTED,
                             );

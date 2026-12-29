@@ -51,6 +51,10 @@ impl Key {
                     DeviceKind::Midi => return None,
                 }
             }
+            NodeId::MasterDevice(slot) => Place::Effect {
+                device: session.device_id(owner, DeviceKind::Audio, slot)?,
+                slot,
+            },
             NodeId::Rack(host, drum, RackPart::Audio(chain, slot)) => {
                 let (rack, stage, index) = match host {
                     RackHost::Device(id) => {
@@ -120,8 +124,11 @@ impl Key {
         let caption = ui.label(language.text("Sidechain source"));
         let label = (caption.id, language.text("Off"));
         let row = |stage: &str| {
-            let index = session.track_index(self.owner)?;
-            Some(&session.document().manifest()["tracks"][index][stage])
+            let manifest = session.document().manifest();
+            if self.owner == TrackId::MASTER {
+                return Some(&manifest["master"][stage]);
+            }
+            Some(&manifest["tracks"][session.track_index(self.owner)?][stage])
         };
         let mut commands = Vec::new();
         match self.place {
