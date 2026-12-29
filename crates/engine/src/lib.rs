@@ -262,6 +262,16 @@ pub struct HardwareMonitorRoute {
     pub width: u8,
 }
 
+/// What sets the tempo of a graph.
+#[derive(Clone, Copy, PartialEq)]
+enum TempoLead {
+    Project,
+    /// A manual tempo over the Tempo lane.
+    Hand,
+    /// The lane again, from the graph that ends a manual tempo.
+    Released,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: f64,
@@ -289,6 +299,7 @@ pub struct Renderer {
     metronome: Option<Box<metronome::Metronome>>,
     click_sounds: ClickSounds,
     tempo: ndms_transport::TempoMap,
+    tempo_lead: TempoLead,
     midi: Option<MidiRender>,
     midi_preview: bool,
     faulted: bool,
@@ -1014,13 +1025,7 @@ impl Renderer {
         if self.midi.as_mut().is_some_and(|midi| {
             midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
         }) {
-            let jump = start_beat - old_beat;
-            for track in &mut self.tracks {
-                if let TrackSource::Instrument(source) = track {
-                    source.chain.time_jump(jump);
-                    source.instrument.midi_time_jump(jump);
-                }
-            }
+            self.time_jump(start_beat - old_beat);
         } else {
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
@@ -1039,6 +1044,16 @@ impl Renderer {
         }
         self.position = start;
         self.set_sample_phase(phase);
+    }
+
+    /// Move the beats that MIDI devices are waiting for along with the playhead's.
+    fn time_jump(&mut self, beats: f64) {
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.time_jump(beats);
+                source.instrument.midi_time_jump(beats);
+            }
+        }
     }
 
     fn render_span(
@@ -2188,10 +2203,49 @@ impl Renderer {
         Ok(())
     }
 
-    fn strata_tempo_position(&self, previous: &Self) -> (u64, f64) {
+    /// Say that a manual tempo leads over the Tempo lane of this graph.
+    pub fn hold_tempo(&mut self, held: bool) {
+        self.tempo_lead = if held {
+            TempoLead::Hand
+        } else {
+            TempoLead::Project
+        };
+    }
+
+    /// Say that this graph's Tempo lane takes over from a tempo that was held until now.
+    pub fn release_tempo(&mut self) {
+        self.tempo_lead = TempoLead::Released;
+    }
+
+    /// Where the outgoing playhead stands on this graph's tempo. A tempo edit keeps the sample
+    /// position, so its beat moves. Taking, moving or releasing a held tempo keeps the beat.
+    fn tempo_position(&self, previous: &Self) -> (u64, f64) {
+        if self.tempo_lead == TempoLead::Project
+            && previous.tempo_lead != TempoLead::Hand
+            && self.sample_rate == previous.sample_rate
+        {
+            return (previous.position, previous.tempo.sample_phase());
+        }
         let sample = self.tempo.seconds_at(previous.session_beat()) * self.sample_rate;
         let frame = sample.round();
         (frame as u64, sample - frame)
+    }
+
+    /// Install this graph's tempo at the outgoing playhead and drop the outgoing launches.
+    pub fn seek_for_tempo_install(&mut self, previous: &Self) {
+        self.seek_for_graph_install_with_phase(self.tempo_position(previous));
+    }
+
+    /// A tempo change can put a rolling playhead past the loop end it was heading for. It wraps
+    /// there, while one that already played on past the loop stays outside.
+    pub fn wrap_passed_loop(&mut self, previous: &Self) {
+        if previous.loop_armed
+            && !self.loop_armed
+            && let (Some(window), Some(old)) = (&self.loop_window, &previous.loop_window)
+            && window.beats == old.beats
+        {
+            self.wrap_to_loop_start();
+        }
     }
 
     /// Request the active Session pages on the replacement's clock without waiting for disk.
@@ -2204,7 +2258,7 @@ impl Renderer {
             return true;
         }
 
-        let position = self.strata_tempo_position(previous);
+        let position = self.tempo_position(previous);
         self.session_stream_pages_ready(MIX_FRAMES, |track| {
             old.player
                 .active_audio_slot_at_tempo(&old.timeline, &next.player, position, track)

@@ -205,7 +205,7 @@ impl Desktop {
             }
         } else {
             capture
-                .arrangement_retry_beat()
+                .arrangement_retry_beat(self.playback.arrangement_play_anchor())
                 .map(|beat| Destination::Arrangement {
                     beat,
                     rolling: capture.rolling(),

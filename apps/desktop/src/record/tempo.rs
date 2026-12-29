@@ -402,7 +402,8 @@ impl Desktop {
         self.apply_manual_tempo(stamp, bpm, ctx);
     }
 
-    /// The playhead keeps its beat and launched Session slots keep playing.
+    /// The playhead keeps its time, or its beat while a manual tempo leads over the Tempo lane.
+    /// Launched Session slots keep playing.
     fn apply_manual_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
         if self.strata_busy() {
             return false;
@@ -543,6 +544,7 @@ impl Desktop {
         match pass.commit(&mut workspace.session, beat, bpm) {
             Ok(after) => {
                 if after != stamp {
+                    self.playback.release_recorded_tempo();
                     self.revision_changed_for_graph(ctx, GraphChange::Tempo);
                 }
                 true

@@ -47,6 +47,9 @@ mod piano_midi_preview;
 #[path = "exchange/take_tempo.rs"]
 mod take_tempo;
 
+#[path = "exchange/tempo_position.rs"]
+mod tempo_position;
+
 #[path = "exchange/workgroup.rs"]
 mod workgroup;
 
@@ -1570,7 +1573,10 @@ fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
         );
         assert_eq!(after.stamp, stamp);
         assert_eq!(after.session_bpm, f64::from(bpm));
-        assert!((after.session_beat - beat).abs() < 1e-9);
+        // The slot keeps its own beats. The playhead keeps its sample, so its beat moves:
+        // reference Transport.h 47-59 and RenderSessionAndMonitor.cpp 222-247.
+        let playhead = after.position as f64 * f64::from(bpm) / (60. * f64::from(RATE));
+        assert!((after.session_beat - playhead).abs() < 1e-9);
         assert!(after.session_slots_active);
         assert!(after.peak[0] > 1e-3);
         let read = control.read_slot(stamp, 0).unwrap();

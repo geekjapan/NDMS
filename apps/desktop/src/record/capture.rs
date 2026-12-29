@@ -54,11 +54,11 @@ use ndms_io::{
     ChannelPair, Input, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor,
 };
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
-use ndms_recording::SessionWrap;
 use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
     RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
 };
+use ndms_recording::{SessionSpan, SessionWrap};
 use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
 use ndms_transport::TempoMap;
 use serde_json::Value;
@@ -496,6 +496,7 @@ pub(super) struct Capture {
 pub(super) struct ParameterPosition {
     pub(super) stamp: Stamp,
     pub(super) index: usize,
+    pub(super) frame: u64,
     pub(super) beat: f64,
     pub(super) next_beat: f64,
     pub(super) start_beat: f64,
@@ -1439,13 +1440,7 @@ impl Capture {
             return Vec::new();
         };
         let (tempo, anchors) = self.clock(&tempo);
-        let beat = |frame| {
-            if session.wraps.is_empty() {
-                SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo)
-            } else {
-                tempo.frame_to_beat(frame, self.rate)
-            }
-        };
+        let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         let end = self
             .stop
             .map_or(session.frame, |(frame, _)| frame.min(session.frame));
@@ -1468,18 +1463,34 @@ impl Capture {
             )
             .filter_map(|slot| Some((project.track_id(slot.track)?, slot)))
             .flat_map(|(track, slot)| {
-                SessionWrap::spans(
-                    &session.wraps,
-                    slot.frames.0..slot.frames.1,
-                    begin..end,
-                    slot.capture,
-                    beat,
-                )
-                .map(move |span| super::SessionClipPreview {
-                    track,
-                    scene: slot.scene,
-                    span,
-                })
+                let (launch, stop) = slot.frames;
+                let frames = launch.max(begin)..stop.min(end);
+                let linear = (session.wraps.is_empty() && !frames.is_empty()).then(|| {
+                    SessionSpan::played(
+                        launch,
+                        frames.clone(),
+                        slot.capture,
+                        beat(frames.start),
+                        beat(frames.end),
+                        (anchors, self.rate, tempo),
+                    )
+                });
+                let wrapped = (!session.wraps.is_empty()).then(|| {
+                    SessionWrap::spans(
+                        &session.wraps,
+                        launch..stop,
+                        begin..end,
+                        slot.capture,
+                        |frame| tempo.frame_to_beat(frame, self.rate),
+                    )
+                });
+                (linear.into_iter())
+                    .chain(wrapped.into_iter().flatten())
+                    .map(move |span| super::SessionClipPreview {
+                        track,
+                        scene: slot.scene,
+                        span,
+                    })
             })
             .collect()
     }
@@ -1963,6 +1974,7 @@ impl Capture {
         Some(ParameterPosition {
             stamp: self.origin.stamp,
             index: take.index,
+            frame,
             beat: beat(take.frame.saturating_add(u64::from(exclusive_end))),
             next_beat: beat(take.frame.saturating_add(1)),
             start_beat: beat(take.start),
@@ -1994,13 +2006,15 @@ impl Capture {
         self.arrangement_beat
     }
 
-    pub(super) fn arrangement_retry_beat(&self) -> Option<f64> {
+    /// A take that joined running playback restarts where Play was pressed, on the beat that the
+    /// current tempo gives it. Any other restarts on the beat where it started playback.
+    pub(super) fn arrangement_retry_beat(&self, play_anchor: f64) -> Option<f64> {
         let beat = self.arrangement_beat?;
-        Some(
-            self.rolling
-                .as_ref()
-                .map_or(beat, |rolling| rolling.timing.plan.retry_beat),
-        )
+        Some(if self.rolling.is_some() {
+            play_anchor
+        } else {
+            beat
+        })
     }
 
     pub(super) fn set_loop_record_mode(&mut self, replace: bool) -> Result<(), RecordingError> {
