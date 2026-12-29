@@ -52,7 +52,7 @@ pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use playback::{
-    PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
+    ParameterTouches, PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
     prepare_playback_for_callback, start_binary_playback_for_callback, start_playback,
     start_playback_for_callback,
 };
