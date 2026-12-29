@@ -490,6 +490,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Keys', exact: true }).click();
     await page.getByRole('button', { name: 'Keyboard', exact: true }).click();
     const white = page.locator('.keys-white');
+    assert.equal(await white.first().evaluate(key => getComputedStyle(key).fontSize), '10px');
     const keyTouch = async (type, index) => {
       const touchPoints = [];
       if (index !== undefined) {
@@ -561,6 +562,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => seen.slice(beforeRotate).some(({ t, ph }) => t === 'mac' && ph === 1), 'macro gesture starts before rotation');
     await page.setViewportSize({ width: 812, height: 375 });
     const landscape = await knobBoxes();
+    assert.equal(await page.locator('.macro-row label').first().evaluate(el => getComputedStyle(el).fontSize), '9.5px');
     assert.equal(new Set(landscape.map(box => box.y)).size, 1);
     assert.ok(landscape.every((box, i) => box.width >= 44 && box.height >= 44 && (!i || box.x > landscape[i - 1].x)));
     assert.ok((await display.boundingBox()).width > portraitDisplayWidth);
@@ -1027,6 +1029,23 @@ test('remote gestures follow one connection and one project generation', { timeo
     const banks = page.getByRole('group', { name: 'Bank', exact: true });
     const grid = page.locator('.note');
     const pitches = () => grid.evaluateAll(pads => pads.map(p => Number(p.dataset.pitch)));
+    const checkLayout = async (columns, rows) => {
+      const layout = await grid.evaluateAll(pads => {
+        window.scrollTo(0, 0);
+        const nav = document.querySelector('#tabs').getBoundingClientRect();
+        const surface = document.querySelector('#surface').getBoundingClientRect();
+        const boxes = pads.map(p => p.getBoundingClientRect());
+        return {
+          columns: new Set(boxes.map(box => box.x)).size,
+          rows: new Set(boxes.map(box => box.y)).size,
+          rail: nav.right <= surface.left,
+          visible: document.body.scrollWidth <= innerWidth && boxes.every(box =>
+            box.top >= 0 && box.bottom <= innerHeight + 1 && box.height >= 44),
+        };
+      });
+      assert.deepEqual(layout, { columns, rows, rail: columns === 8, visible: true });
+    };
+    await checkLayout(4, 4);
     assert.deepEqual(await pitches(), [48,49,50,51,44,45,46,47,40,41,42,43,36,37,38,39]);
     await grid.last().scrollIntoViewIfNeeded();
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
@@ -1039,9 +1058,12 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Full velocity' }).tap();
     await page.setViewportSize({ width: 812, height: 375 });
     await page.locator('.note[data-pitch="56"]:first-child').waitFor();
+    await checkLayout(8, 2);
     assert.deepEqual(await pitches(), [56,57,58,59,60,61,62,63,48,49,50,51,52,53,54,55]);
     await page.setViewportSize({ width: 768, height: 1024 });
     await page.locator('.note[data-pitch="79"]').waitFor();
+    await checkLayout(8, 4);
+    assert.equal(await page.locator('#tabs').evaluate(nav => getComputedStyle(nav).padding), '12px 8px');
     assert.equal(await grid.count(), 32);
     await page.setViewportSize({ width: 375, height: 812 });
     await banks.getByText('C2').tap();

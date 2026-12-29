@@ -806,8 +806,8 @@ function buildNotes(view, current) {
     pad.setAttribute('aria-label', label);
     const rollReadout = node('span', undefined, 'pad-roll');
     rollReadout.setAttribute('aria-hidden', 'true');
-    pad.append(node('small', String(pitch - 35)), rollReadout,
-      node('span', label, 'pad-name'), node('small', title(pitch)));
+    pad.append(node('small', String(pitch - 35)), rollReadout, node('span', label, 'pad-name'));
+    if (label !== title(pitch)) pad.append(node('small', title(pitch)));
     pad.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !pad.isConnected) return;
       event.preventDefault();
