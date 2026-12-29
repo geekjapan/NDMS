@@ -152,10 +152,14 @@ fn valid_redirect(value: &str) -> bool {
         && !value.contains(['#', '\\'])
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Kind {
     Managed,
     Bundle,
+    #[cfg(target_os = "linux")]
+    AppImage {
+        mount: PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -184,7 +188,41 @@ impl Installation {
         {
             return None;
         }
-        Self::at(&exe)
+        if let Some(install) = Self::at(&exe) {
+            return Some(install);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mount = PathBuf::from(std::env::var_os("APPDIR")?);
+            if mount.metadata().ok()?.dev() != mount.parent()?.metadata().ok()?.dev() {
+                return Self::app_image(&exe, mount, std::env::var_os("APPIMAGE")?.into());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn app_image(exe: &Path, mount: PathBuf, root: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let info = root.symlink_metadata().ok()?;
+        if mount.join("usr/bin/ndms-desktop") != exe
+            || exe.canonicalize().ok()? != exe
+            || !mount.join("usr/share/ndms/package.json").is_file()
+            || root.extension()? != "AppImage"
+            || root.canonicalize().ok()? != root
+            || !info.is_file()
+            || info.nlink() != 1
+            || info.mode() & 0o6122 != 0o100
+            || root.parent()?.metadata().ok()?.permissions().readonly()
+        {
+            return None;
+        }
+        Some(Self {
+            active: identity(&root).ok()?,
+            kind: Kind::AppImage { mount },
+            root,
+        })
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -229,6 +267,10 @@ impl Installation {
     }
 
     fn executable(&self, digest: &str) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if matches!(self.kind, Kind::AppImage { .. }) {
+            return self.root.clone();
+        }
         if self.kind == Kind::Bundle {
             return self.root.join("Contents/MacOS/ndms-desktop");
         }
@@ -256,7 +298,8 @@ impl Installation {
             "package.py",
             "update.py"
         );
-        let output = Command::new(PYTHON)
+        let mut command = Command::new(PYTHON);
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .current_dir(tools.path())
@@ -265,8 +308,12 @@ impl Installation {
             .arg(step)
             .arg(&self.root)
             .args([&target(), &self.active, CURRENT, version, digest])
-            .arg(source)
-            .output()?;
+            .arg(source);
+        #[cfg(target_os = "linux")]
+        if let Kind::AppImage { mount } = &self.kind {
+            command.arg(mount);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             return Err(io::Error::other(
                 "NDMS package verification or activation failed",
@@ -280,8 +327,8 @@ impl Installation {
 fn identity(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = path.symlink_metadata()?;
-    if !meta.is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
 }
@@ -292,29 +339,29 @@ pub(crate) struct Ready {
     manifest: String,
     staging: tempfile::TempDir,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    bundle_identity: Option<String>,
+    candidate_identity: Option<String>,
 }
 
 impl Ready {
+    fn candidate(&self) -> PathBuf {
+        self.staging.path().join(match self.install.kind {
+            Kind::Bundle => "NDMS.app",
+            Kind::Managed => "NDMS.AppDir",
+            #[cfg(target_os = "linux")]
+            Kind::AppImage { .. } => "update.AppImage",
+        })
+    }
+
     fn run(&self, step: &str) -> io::Result<()> {
-        let name = if self.install.kind == Kind::Bundle {
-            "NDMS.app"
-        } else {
-            "NDMS.AppDir"
-        };
-        self.install.run(
-            step,
-            &self.version,
-            &self.manifest,
-            &self.staging.path().join(name),
-        )?;
+        self.install
+            .run(step, &self.version, &self.manifest, &self.candidate())?;
         Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn swap(&mut self, restoring: bool) -> io::Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
-        let stage = self.staging.path().join("NDMS.app");
+        let stage = self.candidate();
         let current = &self.install.root;
         let (original, replacement) = if restoring {
             (&stage, current)
@@ -322,20 +369,22 @@ impl Ready {
             (current, &stage)
         };
         if identity(original)? != self.install.active
-            || Some(&identity(replacement)?) != self.bundle_identity.as_ref()
+            || Some(&identity(replacement)?) != self.candidate_identity.as_ref()
         {
-            return Err(io::Error::other("The installed NDMS bundle changed"));
+            return Err(io::Error::other(
+                "The installed NDMS or its replacement changed",
+            ));
         }
         renameat_with(CWD, &stage, CWD, current, RenameFlags::EXCHANGE)?;
         // The staging directory now owns the old app. Retain it for recovery.
-        self.staging.disable_cleanup(true);
+        self.staging.disable_cleanup(!restoring);
         Ok(())
     }
 
     pub(crate) fn apply(&mut self) -> io::Result<PathBuf> {
         self.run("apply")?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.install.kind == Kind::Bundle {
+        if self.install.kind != Kind::Managed {
             self.swap(false)?;
         }
         Ok(self.install.executable(&self.manifest))
@@ -343,7 +392,7 @@ impl Ready {
 
     pub(crate) fn restore(&mut self) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.install.kind == Kind::Bundle {
+        if self.install.kind != Kind::Managed {
             return self.swap(true);
         }
         self.run("restore")
@@ -379,7 +428,7 @@ impl Download {
                 builder.prefix(".ndms-update-");
                 let staging = match install.kind {
                     Kind::Managed => builder.tempdir()?,
-                    Kind::Bundle => builder
+                    _ => builder
                         .tempdir_in(install.root.parent().ok_or(io::ErrorKind::InvalidInput)?)?,
                 };
                 let image = if let Some(receipt) = &asset.receipt {
@@ -414,19 +463,22 @@ impl Download {
                 if !checksum(&manifest) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                fs::remove_file(image)?;
-                Ok(Ready {
+                let mut ready = Ready {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    bundle_identity: if install.kind == Kind::Bundle {
-                        Some(identity(&staging.path().join("NDMS.app"))?)
-                    } else {
-                        None
-                    },
+                    candidate_identity: None,
                     install,
                     version: asset.version,
                     manifest,
                     staging,
-                })
+                };
+                if ready.candidate() != image {
+                    fs::remove_file(image)?;
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if ready.install.kind != Kind::Managed {
+                    ready.candidate_identity = Some(identity(&ready.candidate())?);
+                }
+                Ok(ready)
             })?;
         Ok(Self {
             cancel,
@@ -533,7 +585,7 @@ mod tests {
             install: Installation::bundle(&exe).unwrap(),
             version: "2.1.0".into(),
             manifest: String::new(),
-            bundle_identity: Some(identity(&candidate).unwrap()),
+            candidate_identity: Some(identity(&candidate).unwrap()),
             staging,
         };
         ready.swap(false).unwrap();
@@ -612,20 +664,58 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn make_fixture(root: &Path, standalone: bool) -> (String, String) {
+        let output = Command::new(PYTHON)
+                .args(["-I", "-B", "-c", "import sys; sys.path.insert(0,sys.argv[1]); from test_managed import make_fixture; make_fixture(*sys.argv[2:4], standalone=sys.argv[4]=='true')"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/settings/updates"))
+                .arg(root).arg(CURRENT).arg(standalone.to_string())
+                .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).unwrap();
+        let (active, digest) = line.trim().split_once(' ').unwrap();
+        (active.to_owned(), digest.to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f1964_standalone_appimage_swaps_only_the_approved_copy_and_can_restore() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let (_, digest) = make_fixture(&root, true);
+        let old = root.join("current.AppImage");
+        let original = fs::read(&old).unwrap();
+        let image = root.join("fixture.AppImage");
+        let mount = root.join(CURRENT).join("NDMS.AppDir");
+        let exe = mount.join("usr/bin/ndms-desktop");
+        let link = root.join("linked.AppImage");
+        symlink(&old, &link).unwrap();
+        assert!(Installation::app_image(&exe, mount.clone(), link).is_none());
+        assert!(Installation::app_image(&image, mount.clone(), old.clone()).is_none());
+        let install = Installation::app_image(&exe, mount, old.clone()).unwrap();
+        let offer =
+            Asset::select("v2.1.0", &[asset(&digest, image.metadata().unwrap().len())]).unwrap();
+        let job = Download::start(install, offer, &digest, Some(image.clone())).unwrap();
+        let mut ready = job.worker.join().unwrap().unwrap();
+        assert_eq!(fs::read(&old).unwrap(), original);
+        assert_eq!(ready.apply().unwrap(), old);
+        assert_eq!(fs::read(&old).unwrap(), fs::read(&image).unwrap());
+        assert_eq!(fs::read(ready.candidate()).unwrap(), original);
+        ready.restore().unwrap();
+        fs::write(ready.candidate(), b"changed").unwrap();
+        assert!(ready.apply().is_err());
+        assert_eq!(fs::read(&old).unwrap(), original);
+    }
+
+    #[cfg(target_os = "linux")]
     impl Updates {
         pub(crate) fn managed_fixture(&mut self, root: &Path) -> String {
-            let output = Command::new(PYTHON)
-                .args(["-I", "-B", "-c", "import sys; sys.path.insert(0,sys.argv[1]); from test_managed import make_fixture; make_fixture(*sys.argv[2:])"])
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/settings/updates"))
-                .arg(root).arg(CURRENT)
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let line = String::from_utf8(output.stdout).unwrap();
-            let (active, digest) = line.trim().split_once(' ').unwrap();
+            let (active, digest) = make_fixture(root, false);
             let exe = root
                 .join("sandbox")
                 .join(NAMESPACE)
@@ -637,13 +727,13 @@ mod tests {
             let path = root.join("fixture.AppImage");
             let release = serde_json::json!({
                 "tag_name":"v2.1.0", "draft":false, "prerelease":false,
-                "assets":[asset(digest, path.metadata().unwrap().len())],
+                "assets":[asset(&digest, path.metadata().unwrap().len())],
             });
             self.outcome = Some(compare(release.to_string().as_bytes(), CURRENT));
             assert!(matches!(self.outcome, Some(Check::New(_))));
             self.fixture = Some(path);
             self.test_query = Some(|| panic!("unexpected release check"));
-            digest.to_owned()
+            digest
         }
 
         pub(crate) fn finish_transfer(

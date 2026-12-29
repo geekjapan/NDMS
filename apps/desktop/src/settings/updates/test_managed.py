@@ -4,7 +4,6 @@
 import json
 import platform
 from pathlib import Path
-import struct
 import subprocess
 import time
 import sys
@@ -118,19 +117,40 @@ class DesktopUpdate(unittest.TestCase):
         self.run_step("apply", version="0.3.0")
         self.assertEqual(update.status(self.root)["active"], "0.3.0")
 
-    def image(self):
-        payload = self.base / "payload"
-        subprocess.run(["/usr/bin/mksquashfs", self.new, payload, "-processors", "1", "-quiet",
+    def image(self, current=None):
+        stage = current or self.new
+        payload = stage.parent / "payload"
+        subprocess.run(["/usr/bin/mksquashfs", stage, payload, "-processors", "1", "-quiet",
                         "-no-progress", "-noappend"], check=True)
-        header = bytearray(192)
-        header[:6] = b"\x7fELF\x02\x01"
+        header = bytearray((stage / "usr/bin/ndms-desktop").read_bytes())
         header[8:11] = b"AI\x02"
-        struct.pack_into("<H", header, 18, 62 if platform.machine() == "x86_64" else 183)
-        struct.pack_into("<Q", header, 40, 64)
-        struct.pack_into("<HH", header, 58, 64, 2)
-        image = self.base / "fixture.AppImage"
+        image = self.base / ("current.AppImage" if current else "fixture.AppImage")
         image.write_bytes(header + payload.read_bytes())
+        image.chmod(0o755)
         return image
+
+    def test_standalone_requires_a_matching_mounted_image_and_rechecks_the_download(self):
+        current = self.image(self.old)
+        info = current.stat()
+        self.root = current
+        self.active = f"{info.st_dev}:{info.st_ino}"
+        image = self.image()
+        digest = package.sha256(image)
+        original = package.sha256(current)
+
+        def run(step, mount, expected):
+            result = subprocess.run([*self.command(step, source=image, digest=digest), mount],
+                                    text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(package.sha256(current), original)
+            return result.stdout.strip()
+
+        run("unpack", self.new, 1)
+        self.assertEqual(run("unpack", self.old, 0), digest)
+        run("apply", self.old, 0)
+        with image.open("ab") as stream:
+            stream.write(b"changed")
+        run("apply", self.old, 1)
 
     def test_unpack_only_the_approved_image_and_reject_truncation(self):
         image = self.image()
@@ -167,11 +187,14 @@ class DesktopUpdate(unittest.TestCase):
         self.assertIsNone(update.status(self.root)["pending"])
 
 
-def make_fixture(directory, current):
+def make_fixture(directory, current, *, standalone=False):
     case = DesktopUpdate()
     case.base = Path(directory)
     old, active = case.package(current)
-    update.initialize(case.base / "sandbox", TARGET, old, active)
+    if standalone:
+        case.image(old)
+    else:
+        update.initialize(case.base / "sandbox", TARGET, old, active)
     case.new, _ = case.package("2.1.0")
     image = case.image()
     print(active, package.sha256(image))

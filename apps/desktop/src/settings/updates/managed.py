@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Desktop adapter for a private tools/package/update.py installation."""
+"""Validate desktop candidates using the copy of tools/package shipped with NDMS."""
 
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 # The desktop unpacks its own build-time copies of the distribution modules.
 if __name__ == "__main__":
@@ -15,25 +16,57 @@ import package
 import update
 
 
-def unpack(image, target, digest):
-    if (package.sha256(image) != update.digest_key(digest)
+def image_offset(image, target):
+    if (not image.is_file() or image.is_symlink()
             or package.appimage_architecture(image) != package.TARGETS[target][1]):
         raise ValueError("Unexpected NDMS image")
     with image.open("rb") as stream:
         header = stream.read(64)
         offset = struct.unpack_from("<Q", header, 40)[0]
-        stride, count = struct.unpack_from("<HH", header, 58)
-        if offset < 64 or stride != 64 or not count:
+        stride, count, names = struct.unpack_from("<HHH", header, 58)
+        if offset < 64 or stride != 64 or not 0 < names < count:
             raise ValueError("Invalid NDMS image header")
         offset += stride * count
         stream.seek(offset)
         if stream.read(4) != b"hsqs":
             raise ValueError("Missing NDMS payload")
-    stage = image.parent / "NDMS.AppDir"
+    return offset
+
+
+def unpack(image, target, digest, directory):
+    if package.sha256(image) != update.digest_key(digest):
+        raise ValueError("Untrusted NDMS image")
+    offset = image_offset(image, target)
+    stage = directory / "NDMS.AppDir"
     subprocess.run(["/usr/bin/unsquashfs", "-no-xattrs", "-o", str(offset), "-d", stage, image],
                    check=True, stdout=subprocess.DEVNULL, timeout=120)
     update.check_tree(stage)
     return stage, package.sha256(stage / "usr/share/ndms/package.json")
+
+
+def standalone(step, root, target, active, current, version, digest, source, mount):
+    info = root.lstat()
+    if (step not in ("unpack", "apply") or f"{info.st_dev}:{info.st_ino}" != active
+            or info.st_nlink != 1 or info.st_mode & 0o6022 or not info.st_mode & 0o100):
+        raise ValueError("The installed AppImage changed")
+    offset = image_offset(root, target)
+    relative = "usr/share/ndms/package.json"
+    manifest = subprocess.check_output(
+        ["/usr/bin/unsquashfs", "-o", str(offset), "-cat", root, relative], timeout=30)
+    if (manifest != (mount / relative).read_bytes()
+            or package.verify_package(target, mount)["version"] != current):
+        raise ValueError("The AppImage does not match the running NDMS")
+    # Keep only the approved image on disk between preparation and exit.
+    with TemporaryDirectory(dir=source.parent) as directory:
+        stage, record = unpack(source, target, digest, Path(directory))
+        if update.check_release(target, stage, record) != version:
+            raise ValueError("Unexpected AppImage version")
+        if step == "apply":
+            package.smoke_versions(target, stage, {"version": version})
+            if package.sha256(source) != digest:
+                raise ValueError("The AppImage changed during verification")
+            source.chmod(0o755)
+    print(digest)
 
 
 def signed_bundle(step, target, version, digest, source):
@@ -67,7 +100,7 @@ def signed_bundle(step, target, version, digest, source):
         raise ValueError("Wrong app version")
 
 
-def handoff(step, root, target, active, current, version, digest, source):
+def handoff(step, root, target, active, current, version, digest, source, mount=None):
     if update.version(version) <= update.version(current):
         raise ValueError("The update must be newer")
     if package.TARGETS[target][0] == "macos":
@@ -79,8 +112,10 @@ def handoff(step, root, target, active, current, version, digest, source):
         signed_bundle(step, target, version, digest, source)
         print(digest)
         return
+    if mount is not None:
+        return standalone(step, root, target, active, current, version, digest, source, mount)
     if step == "unpack":
-        source, digest = unpack(source, target, digest)
+        source, digest = unpack(source, target, digest, source.parent)
         step = "prepare"
     if step not in ("prepare", "apply", "restore"):
         raise ValueError("Unknown operation")
@@ -119,5 +154,5 @@ def handoff(step, root, target, active, current, version, digest, source):
 
 
 if __name__ == "__main__":
-    _, _, step, root, target, active, current, version, digest, source = sys.argv
-    handoff(step, Path(root), target, active, current, version, digest, Path(source))
+    _, _, step, root, target, active, current, version, digest, source, *mount = sys.argv
+    handoff(step, Path(root), target, active, current, version, digest, Path(source), *map(Path, mount))
