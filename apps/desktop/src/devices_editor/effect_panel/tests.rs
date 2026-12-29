@@ -1305,3 +1305,5 @@ fn f2014_reset_uses_the_selected_handle_even_when_values_overlap() {
     song.redo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &edited);
 }
+
+pub(super) mod eq_pcm;
