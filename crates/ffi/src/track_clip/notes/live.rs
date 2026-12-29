@@ -420,3 +420,35 @@ fn repeated_note_ons_in_one_burst_record_each_retrigger() {
     }
     nota_engine_destroy(engine);
 }
+
+#[test]
+fn a_held_note_after_a_burst_starts_when_its_attack_reaches_the_renderer() {
+    use crate::{recording::*, track_clip::nota_track_set_armed};
+    for (burst, onset) in [(&[48, 96][..], 1), (&[48, 0, 96], 2), (&[48, 72, 96], 2)] {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_instrument_track(engine);
+        assert_eq!(nota_track_set_armed(engine, track, 1), NotaResult::Ok);
+        assert_eq!(nota_engine_set_recording(engine, 1), NotaResult::Ok);
+        for &velocity in burst {
+            nota_engine_push_midi_for_test(engine, 0, 0x90, 3, 60, velocity);
+        }
+        render(engine, 1);
+        let block = access(engine, 0.0, 0.0, |e| e.position());
+        render(engine, 3);
+        nota_engine_push_midi_for_test(engine, 0, 0x90, 3, 60, 0);
+        render(engine, 1);
+        assert_eq!(crate::nota_transport_stop(engine), NotaResult::Ok);
+        let mut notes = [note(0, 0.0, 0.0); 3];
+        let count = unsafe { nota_clip_get_notes(engine, track, 0, notes.as_mut_ptr(), 3) };
+        assert_eq!(count, burst.iter().filter(|&&v| v > 0).count() as i32);
+        let held = &notes[count as usize - 1];
+        assert_eq!(held.velocity, 96.0 / 127.0);
+        assert!(
+            (held.start_beat - f64::from(onset) * block).abs() < 1e-9,
+            "burst {burst:?} started at block {}",
+            held.start_beat / block
+        );
+        assert!((held.length_beats - f64::from(4 - onset) * block).abs() < 1e-9);
+        nota_engine_destroy(engine);
+    }
+}
