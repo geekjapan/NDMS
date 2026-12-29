@@ -22,7 +22,7 @@ pub use performance::{
 };
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{MidiReplay, SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
-pub use spool::{AudioTake, Recording, Take, recover};
+pub use spool::{AudioTake, Recording, Take, delete_journal, journal_size, recover};
 
 use std::path::PathBuf;
 

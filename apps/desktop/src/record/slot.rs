@@ -67,6 +67,13 @@ impl Joined {
         }
     }
 
+    pub(super) fn journal(&self) -> &Path {
+        match &self.phase {
+            JoinPhase::Capturing(capture) => capture.directory(),
+            JoinPhase::Finishing(_, journal) => journal,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn finishing(&mut self) -> Option<&mut mpsc::Receiver<Finished>> {
         match &mut self.phase {

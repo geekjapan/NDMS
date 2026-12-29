@@ -12,6 +12,7 @@ pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
+mod previous;
 mod slot;
 #[cfg(test)]
 pub(crate) mod stepped;
@@ -79,6 +80,7 @@ pub(crate) struct RecordingState {
     mcp_stops: Vec<mcp::TakeStop>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
+    previous_take: Option<previous::PreviousTake>,
 }
 
 #[derive(Default)]
@@ -212,6 +214,7 @@ pub(crate) enum RecordingAction {
     DiscardLatest,
     Save,
     KeepJournal,
+    DeletePreviousTake,
 }
 
 impl RecordingState {
@@ -756,6 +759,7 @@ impl Desktop {
             RecordingAction::SelectTake(index) => self.change_take(ctx, Some(index)),
             RecordingAction::DiscardLatest => self.change_take(ctx, None),
             RecordingAction::Save => self.save_recording(ctx),
+            RecordingAction::DeletePreviousTake => self.recording.delete_previous_take(),
             RecordingAction::KeepJournal => {
                 if let Phase::Review(review) = &self.recording.phase {
                     let mut message = format!(
@@ -1579,6 +1583,7 @@ impl RecordingState {
     ) {
         if let Some(message) = &self.message {
             ui.label(message);
+            self.draw_previous_take(ui, actions);
             ui.separator();
         }
         self.draw_monitoring(ui, workspace, playback, &settings.current, actions);

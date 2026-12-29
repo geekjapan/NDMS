@@ -3993,7 +3993,7 @@ fn file_location_menu(
 }
 
 /// FileSize in BrowserView.cs:981-989.
-fn file_size(tr: &Translation, bytes: u64) -> String {
+pub(crate) fn file_size(tr: &Translation, bytes: u64) -> String {
     const K: f64 = 1024.0;
     let size = bytes as f64;
     let tenth = |n: f64| format!("{:.1}", (n * 10.0).round() / 10.0);
