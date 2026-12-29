@@ -527,6 +527,7 @@ mod tests {
 
     #[test]
     fn note_spans_preserve_octaves_priority_bend_and_retrigger_offsets() {
+        // Nota divides the centred wheel by 8191 (MpeInput.cpp:39).
         const BEND: f32 = -4096.0 / 8191.0;
         let mut routes = routes(MidiKeyMode::Note);
         routes.capture(

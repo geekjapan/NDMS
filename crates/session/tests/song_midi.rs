@@ -16,7 +16,8 @@ fn project() -> ProjectSession {
         json!({"Kind":4,"TrackIndex":0,"Number":9,"Future":{"name":"opaque"}}),
         json!({"Kind":4,"TrackIndex":0,"Number":72,"ScopeTrackIndex":0,"SourceKind":3}),
         json!({"Kind":30,"Key":"tool","Number":11}),
-        // MIDI Learn has no Loop target, so this row stays as it is.
+        // Kind 17 is Loop (MidiLearn.cs:87), which MIDI Learn cannot target here, so this row
+        // stays as it is. Record (kind 10) is a target now.
         json!({"Kind":17,"SourceKind":1,"Number":60}),
     ]);
     ProjectSession::new(doc)

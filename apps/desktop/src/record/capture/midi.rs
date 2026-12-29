@@ -1475,7 +1475,8 @@ mod tests {
         let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
             .as_array()
             .unwrap();
-        // The first press sounds until the last of the three inputs lets go.
+        // The first press sounds until the last of the three inputs lets go, as in
+        // Nota's RenderLiveMidi.cpp:606-607,635.
         let expected = [(60, 0.0, 1.125, 80, 50), (62, 0.625, 0.125, 81, 0)];
         assert_eq!(notes.len(), expected.len(), "{notes:?}");
         for (note, (pitch, start, length, velocity, release)) in notes.iter().zip(expected) {
@@ -1645,6 +1646,7 @@ mod tests {
                 assert!(a["mpe"]["slide"].is_null());
                 let values = wheel(2).unwrap()["values"].as_array().unwrap();
                 assert!(values.contains(&json!(-1.0)));
+                // Raw 16383 reaches the end of the range (MpeInput.cpp:39).
                 assert!(values.contains(&json!(1.0)));
                 assert!(
                     curves
