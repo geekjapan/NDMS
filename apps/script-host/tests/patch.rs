@@ -439,6 +439,12 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
         let prepare = || host.prepare_bundle(&session, &review, json!({})).unwrap();
         assert!(host.execute(prepare(), &cancel).is_err());
         let lease = Arc::new(());
+        let inspection = host.prepare_bundle_inspection(&session, &review).unwrap();
+        assert!(
+            inspection
+                .with_host_tools(&[name], Arc::downgrade(&lease))
+                .is_err()
+        );
         let stage = || {
             let run = prepare()
                 .with_host_tools(&[name], Arc::downgrade(&lease))

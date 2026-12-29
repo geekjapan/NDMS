@@ -256,6 +256,56 @@ mod tests {
     }
 
     #[test]
+    fn local_catalog_lists_only_reviewed_names_with_their_original_safety_and_fields() {
+        for (name, safety, fields) in [
+            (
+                "install_downloads",
+                "destroy",
+                json!(["ids", "source", "update"]),
+            ),
+            ("remove_downloads", "destroy", json!(["ids", "source"])),
+            (
+                "save_preset",
+                "destroy",
+                json!(["deviceIndex", "displayName", "trackId"]),
+            ),
+            ("scan_sample_packs", "change", json!([])),
+            (
+                "open_plugin_editor",
+                "change",
+                json!(["deviceIndex", "trackId"]),
+            ),
+            (
+                "close_plugin_editor",
+                "change",
+                json!(["deviceIndex", "trackId"]),
+            ),
+            (
+                "set_plugin_state",
+                "change",
+                json!(["base64State", "deviceIndex", "trackId"]),
+            ),
+        ] {
+            let query = format!(
+                r#"
+                const name='{name}';
+                const entries=nota.list().filter(e=>e.name===name);
+                if (!nota[name]) {{
+                    try {{ nota.describe(name); return 'exposed'; }} catch (_) {{ return entries.length; }}
+                }}
+                return [entries.length, entries[0].safety, Object.keys(nota.describe(name).properties ?? {{}}).sort(), typeof nota[name.toUpperCase()]];
+            "#
+            );
+            assert_eq!(run(&[], "destroy", &query).unwrap().result, 0, "{name}");
+            assert_eq!(
+                run(&[name], "destroy", &query).unwrap().result,
+                json!([1, safety, fields, "undefined"]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_matching_owner_result_can_reach_the_next_statement() {
         let names = ["install_downloads", "remove_downloads"];
         let body = "const rows=nota.install_downloads({source:'packs',ids:['alpha']});";
