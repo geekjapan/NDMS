@@ -112,3 +112,129 @@ fn digital_bits_has_discrete_stereo_bursts_and_silent_gaps() {
     assert!(audio.frames.iter().any(|[l, r]| (l - r).abs() > 0.02));
     assert!(audio.frames.iter().flatten().all(|v| v.abs() <= 0.89));
 }
+
+#[test]
+fn every_source_renders_distinct_bounded_pcm_and_switches_in_place() {
+    let mut seen = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    for preset in factory_catalog() {
+        let Some(source) = preset.grain_source else {
+            continue;
+        };
+        if seen.contains(&source) {
+            continue;
+        }
+        seen.push(source);
+        apply(&mut session, &preset.id);
+        let sampler = &session.document().manifest()["tracks"][0]["instrument"]["sampler"];
+        assert_eq!(GrainSource::from_sampler(sampler), Some(source));
+        let info = session
+            .sample_instrument_info(track, SampleInstrumentKind::Grain)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ids.insert(info.sample_id),
+            "duplicate PCM for {}",
+            source.name()
+        );
+        let (asset, root) = source.prepare().unwrap();
+        assert_eq!((info.root, info.frames), (root, asset.audio().frames.len()));
+        assert_eq!((info.channels, info.sample_rate), (2, 48000));
+        let frames = &asset.audio().frames;
+        assert!((120_000..=384_000).contains(&frames.len()));
+        assert!(
+            frames.iter().flatten().all(|v| v.abs() <= 0.89),
+            "{}",
+            source.name()
+        );
+        assert!(
+            frames.iter().flatten().any(|v| v.abs() > 0.1),
+            "{}",
+            source.name()
+        );
+    }
+    assert_eq!(seen.len(), 29);
+}
+
+#[test]
+fn source_replacement_restores_asset_pitch_controls_and_rendered_audio_on_undo() {
+    let mut session = session();
+    apply(&mut session, "grain/Warm Ensemble");
+    let ensemble = audition(&session);
+    let before = session.document().manifest().clone();
+    apply(&mut session, "grain/Bit Rain");
+    let after = audition(&session);
+    assert_ne!(ensemble, after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(audition(&session), ensemble);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(audition(&session), after);
+}
+
+fn with_legacy_params(params: serde_json::Value) -> ProjectSession {
+    let mut manifest = session().document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["sampler"] =
+        json!({"params":params,"extension":{"future":123}});
+    ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn legacy_sampler_values_do_not_override_a_loaded_grain_preset() {
+    let mut legacy = with_legacy_params(json!([0.13, 0.8, 0.0, 1.0, 0.0, 0.0]));
+    let before = legacy.document().manifest().clone();
+    let mut fresh = session();
+    apply(&mut legacy, "grain/Glitch Spray");
+    apply(&mut fresh, "grain/Glitch Spray");
+    let a = audition(&legacy);
+    let b = audition(&fresh);
+    assert!(
+        a == b,
+        "legacy parameters still override the preset in the renderer"
+    );
+    let sampler = &legacy.document().manifest()["tracks"][0]["instrument"]["sampler"];
+    assert_eq!(sampler["extension"]["future"], 123);
+    legacy.undo(legacy.stamp()).unwrap();
+    assert_eq!(legacy.document().manifest(), &before);
+    legacy.redo(legacy.stamp()).unwrap();
+    assert!(audition(&legacy) == b);
+}
+
+#[test]
+fn partial_grain_load_preserves_untouched_legacy_values_and_rejects_invalid_data() {
+    let preset = factory_catalog()
+        .iter()
+        .find(|p| p.id == "grain/Glitch Spray")
+        .unwrap();
+    for (valid, values) in [
+        (true, json!([0.12, 0.87, 0.0])),
+        (false, json!([0.5, "malformed"])),
+    ] {
+        let mut legacy = with_legacy_params(values);
+        let before = legacy.document().manifest().clone();
+        let track = legacy.track_id(0).unwrap();
+        let result = legacy.apply(
+            legacy.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index: 0 },
+                patch: preset.patch(false).unwrap(),
+                tag: None,
+            }],
+        );
+        if valid {
+            result.unwrap();
+            let doc = legacy.document();
+            let params = ndms_instruments::read_parameter_values(
+                doc,
+                &doc.manifest()["tracks"][0]["instrument"],
+            )
+            .unwrap();
+            assert_eq!(&params[..3], &[0.12, 0.87, 0.6]);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(legacy.document().manifest(), &before);
+        }
+    }
+}

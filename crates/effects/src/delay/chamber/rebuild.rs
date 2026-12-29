@@ -265,6 +265,23 @@ impl Convolution {
         }
     }
 
+    pub fn tail_frames(&self) -> usize {
+        // The transport may stop rendering at this bound. A shorter replacement
+        // must leave enough time for any still-audible response from the old IR.
+        let mut length = self.current.kernel.length + self.current.kernel.latency;
+        if let Some(old) = &self.fade {
+            length = length.max(old.kernel.remaining);
+        }
+        if let Some(old) = &self.ramp {
+            length = length.max(old.kernel.remaining.min(RAMP - self.ramp_pos));
+        }
+        if let Some(old) = &self.morph {
+            let crossfade_left = (CROSSFADE as isize - self.morph_pos) as usize;
+            length = length.max(old.kernel.remaining.min(crossfade_left));
+        }
+        length
+    }
+
     pub fn count(&self) -> usize {
         1 + usize::from(self.morph.is_some())
             + usize::from(self.fade.is_some())
