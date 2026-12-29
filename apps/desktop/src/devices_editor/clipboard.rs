@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{self, Button, Context, Response, Ui};
+use eframe::egui::{self, Context, Response, Ui};
 use ndms_session::{Command, DeviceSnapshot, ProjectSession, Stamp};
 
 use crate::arrangement::{ClipClipboardAction, clipboard_shortcut, delete_pressed};
@@ -42,22 +42,23 @@ pub(super) fn menu(
     can_duplicate: bool,
     has_child: bool,
 ) -> Option<Action> {
-    [
-        ("Copy", Action::Copy, can_copy),
-        ("Cut", Action::Cut, can_copy),
-        ("Paste", Action::Paste, can_paste),
-        ("Duplicate", Action::Duplicate, can_duplicate),
-        ("Delete", Action::Delete, has_child),
-    ]
-    .into_iter()
-    .filter(|(_, action, _)| *action != Action::Delete || has_child)
-    .find_map(|(label, action, enabled)| {
-        ui.add_enabled(enabled, Button::new(label))
-            .clicked()
-            .then(|| {
-                ui.close();
-                action
-            })
+    use crate::theme::menu::{self, Clipboard};
+    let action = menu::clipboard(
+        ui,
+        menu::Object::Device,
+        can_copy,
+        can_paste,
+        None,
+        Some(can_duplicate),
+    );
+    if has_child && menu::delete(ui, "Delete", true) {
+        return Some(Action::Delete);
+    }
+    action.map(|action| match action {
+        Clipboard::Copy => Action::Copy,
+        Clipboard::Cut => Action::Cut,
+        Clipboard::Paste | Clipboard::PasteLinked => Action::Paste,
+        Clipboard::Duplicate => Action::Duplicate,
     })
 }
 

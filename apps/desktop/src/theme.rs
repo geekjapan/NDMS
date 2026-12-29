@@ -8,6 +8,7 @@ use eframe::egui::{
 mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
+pub(crate) mod menu;
 mod preview;
 pub(crate) mod track_palette;
 mod typography;

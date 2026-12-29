@@ -443,7 +443,8 @@ impl DeviceEditor {
         card: Card<'_>,
         chain: Chain<'_>,
         commands: &mut Vec<Command>,
-    ) -> bool {
+        single_device: impl FnOnce(&mut Self, &mut Ui),
+    ) {
         let cards = chain_cards(chain);
         let selected: Vec<_> = cards
             .iter()
@@ -463,14 +464,16 @@ impl DeviceEditor {
         let can_paste = snapshots
             .iter()
             .any(|clip| takes_snapshot(chain, &selected, &snapshots, clip));
+        if multiple {
+            crate::theme::menu::header(ui, &format!("{} devices selected", selected.len()), "");
+        } else {
+            crate::theme::menu::header(ui, &card_name(card), &format!("#{}", card.slot + 1));
+            single_device(self, ui);
+        }
         if let Some(action) = clipboard::menu(ui, can_copy, can_paste, can_duplicate, false) {
             self.clipboard_action(ui, chain, &selected, commands, action);
         }
         ui.separator();
-        if multiple {
-            ui.label(format!("{} devices selected", selected.len()));
-            ui.separator();
-        }
         for (label, folded) in [
             (if multiple { "Fold selected" } else { "Fold" }, true),
             (
@@ -603,14 +606,9 @@ impl DeviceEditor {
         } else {
             "Remove"
         };
-        if ui
-            .add_enabled(!selected.is_empty(), Button::new(label))
-            .clicked()
-        {
+        if crate::theme::menu::delete(ui, label, !selected.is_empty()) {
             self.remove_cards(chain, &selected, commands);
-            ui.close();
         }
-        !multiple
     }
 
     pub(super) fn remove_cards(

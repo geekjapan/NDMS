@@ -943,3 +943,51 @@ fn primary_click_toggles_selection_and_a_cancelled_or_stale_press_cannot_copy() 
     ui.frame(vec![pointer(end, false)]);
     assert_eq!(ui.workspace().session.stamp(), stamp);
 }
+
+#[test]
+fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once() {
+    let mut ui = Harness::new(28.0);
+    let initial = ui.frame(vec![]);
+    let at = bounds(control(&initial, "Phrase").1).center();
+    let secondary = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![Event::PointerMoved(at), secondary(true)]);
+    ui.frame(vec![secondary(false)]);
+    let menu = ui.frame(vec![]);
+    let rows = [
+        "Make unique",
+        "Copy clip",
+        "Cut clip",
+        "Paste",
+        "Duplicate clip",
+        "Delete clip",
+    ]
+    .map(|label| bounds(control(&menu, label).1).center().y);
+    assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+    assert!(control(&menu, "Paste").1.is_disabled());
+    for (label, key) in [
+        ("Copy clip", egui::Key::C),
+        ("Cut clip", egui::Key::X),
+        ("Paste", egui::Key::V),
+    ] {
+        let chord = ui
+            .ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key));
+        assert_eq!(
+            control(&menu, label).1.keyboard_shortcut(),
+            Some(chord.as_str())
+        );
+    }
+    let before = ui.workspace().session.document().manifest().clone();
+    click_control(&mut ui, &menu, "Duplicate clip");
+    let after = ui.workspace().session.document().manifest().clone();
+    assert_eq!(after["tracks"][0]["midiClips"].as_array().unwrap().len(), 2);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &after);
+}
