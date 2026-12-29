@@ -14,6 +14,9 @@ pub(crate) enum Packet {
         code: String,
         #[serde(default)]
         name: String,
+        /// From an earlier pairing of the same device.
+        #[serde(default)]
+        token: String,
         #[serde(default = "version")]
         v: u64,
         #[serde(flatten)]

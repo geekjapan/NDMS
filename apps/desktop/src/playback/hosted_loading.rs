@@ -739,6 +739,37 @@ impl Playback {
             .collect()
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn rack_hosted_parameters(
+        &self,
+        session: &ProjectSession,
+    ) -> HashMap<DeviceId, Arc<[ndms_plugins::ParameterInfo]>> {
+        self.hosted_workers
+            .iter()
+            .filter_map(|worker| {
+                let binding = &worker.binding;
+                let HostedOwner::Rack { device, .. } = binding.owner else {
+                    return None;
+                };
+                self.hosted_permissions
+                    .iter()
+                    .any(|consent| {
+                        consent.owner == binding.owner
+                            && consent.id == binding.id
+                            && same_binary(consent.binary.as_ref(), binding.binary.as_ref())
+                            && resolve_consent(session, consent).is_some()
+                    })
+                    .then(|| (device, worker.parameters.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn recover_hosted_loads(
         &mut self,
         state_root: &std::path::Path,

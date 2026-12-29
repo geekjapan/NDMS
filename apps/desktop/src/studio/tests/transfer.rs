@@ -4,14 +4,14 @@ use super::*;
 use crate::{Action, Desktop, View, Workspace, theme::install_offscreen};
 use egui::{Event, Modifiers, Pos2, RawInput, Rect, vec2};
 
-struct Grid {
-    app: Desktop,
-    ctx: egui::Context,
+pub(super) struct Grid {
+    pub(super) app: Desktop,
+    pub(super) ctx: egui::Context,
     time: f64,
 }
 
 impl Grid {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let document = ProjectDocument::new().with_manifest(json!({
             "formatVersion":39, "sceneCount":3,
             "session":{"scenes":[{"index":0,"name":"Opening"}]},
@@ -40,7 +40,7 @@ impl Grid {
         Self { app, ctx, time: 0. }
     }
 
-    fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) -> accesskit::TreeUpdate {
+    pub(super) fn output(&mut self, events: Vec<Event>, modifiers: Modifiers) -> egui::FullOutput {
         self.time += 0.05;
         let mut actions = vec![];
         let output = self.ctx.run(
@@ -51,21 +51,31 @@ impl Grid {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 1000.))),
                 ..Default::default()
             },
-            |ctx| self.app.draw(ctx, &mut actions),
+            |ctx| {
+                self.app.shortcuts(ctx, &mut actions);
+                self.app.draw(ctx, &mut actions);
+            },
         );
         for action in actions {
             assert!(!matches!(action, Action::Studio(_)));
             self.app.dispatch(action, &self.ctx);
         }
-        output.platform_output.accesskit_update.unwrap()
+        output
     }
 
-    fn click(&mut self, label: &str) {
+    fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) -> accesskit::TreeUpdate {
+        self.output(events, modifiers)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+    }
+
+    pub(super) fn click(&mut self, label: &str) {
         let tree = self.frame(vec![], Modifiers::NONE);
         self.frame(activate(control(&tree, label).0), Modifiers::NONE);
     }
 
-    fn session(&self) -> &ProjectSession {
+    pub(super) fn session(&self) -> &ProjectSession {
         &self.app.workspace.as_ref().unwrap().session
     }
 
@@ -121,7 +131,7 @@ fn inspector_can_replace_a_slot_on_another_track_in_one_edit() {
 }
 
 impl Grid {
-    fn point(&mut self, label: &str) -> Pos2 {
+    pub(super) fn point(&mut self, label: &str) -> Pos2 {
         let tree = self.frame(vec![], Modifiers::NONE);
         let bounds = control(&tree, label).1.bounds().unwrap();
         egui::pos2(
@@ -210,6 +220,11 @@ fn dragging_the_scene_handle_moves_the_row_and_selects_it() {
 
 impl Grid {
     fn menu(&mut self, cell: &str, item: &str) {
+        self.open_menu(cell);
+        self.click(item);
+    }
+
+    pub(super) fn open_menu(&mut self, cell: &str) {
         let pos = self.point(cell);
         for pressed in [true, false] {
             self.frame(
@@ -225,7 +240,6 @@ impl Grid {
                 Modifiers::NONE,
             );
         }
-        self.click(item);
     }
 }
 

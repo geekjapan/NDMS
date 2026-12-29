@@ -262,6 +262,21 @@ impl Instrument {
                 };
                 self.express(Some((pitch, note_id)), dimension, value);
             }
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.express(None, 0, f64::from(value) * 2.0),
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.express(None, 1, f64::from(value)),
+            MidiEventKind::Controller {
+                controller: 74,
+                value,
+                ..
+            } => self.express(None, 2, f64::from(value)),
             MidiEventKind::PitchBend { value } => {
                 self.express(
                     None,

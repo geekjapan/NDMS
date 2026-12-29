@@ -8,7 +8,7 @@ use std::process::Command;
 
 use eframe::egui::{self, Context, Ui};
 
-use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme};
+use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme, user_dirs};
 
 #[cfg(test)]
 mod tests;
@@ -173,6 +173,29 @@ impl BrowserState {
             .map(PathBuf::as_path)
     }
 
+    /// Without a choice the library lives in the system's Music and Documents folders. A
+    /// failure stays quiet here: "Use default folder" then offers it again and explains.
+    pub(super) fn adopt_default_folders(&mut self, ctx: &Context) {
+        if let Some(folder) = self.library_locations().samples.clone() {
+            if self.preferences.roots.is_empty() {
+                let _ = self.use_default_samples_folder(ctx);
+            } else if self.sample_pack_folder() == Some(&folder) {
+                let _ = user_dirs::create_default_folder(&folder);
+            }
+        }
+        if self.preferences.projects_folder.is_none() {
+            let _ = self.use_default_projects_folder();
+        }
+    }
+
+    pub(super) fn use_default_samples_folder(&mut self, ctx: &Context) -> Result<(), String> {
+        let Some(folder) = self.library_locations().samples.clone() else {
+            return Ok(());
+        };
+        user_dirs::create_default_folder(&folder)?;
+        self.approve_folder(ctx, &folder)
+    }
+
     pub(super) fn default_folder(&self) -> Option<&PathBuf> {
         self.sample_pack_folder()
             .or_else(|| self.pack_roots.first())
@@ -218,7 +241,8 @@ impl BrowserState {
                     .map_err(|error| format!("Could not show the sample folder: {error}"))?;
                 std::thread::spawn(move || child.wait());
             }
-            Action::Remove(root) => {
+            // Like Nota, the browser keeps at least one sample folder.
+            Action::Remove(root) if self.preferences.roots.len() > 1 => {
                 if let Some(index) = self.preferences.roots.iter().position(|path| path == &root) {
                     let was_default = self.sample_pack_folder() == Some(&root);
                     self.preferences.roots.remove(index);
@@ -377,7 +401,7 @@ impl BrowserState {
                 .clicked();
             let remove = ui
                 .add_enabled(
-                    self.preferences.roots.len() > 1 || self.tab == Tab::Settings,
+                    self.preferences.roots.len() > 1,
                     egui::Button::new("Remove from browser").small(),
                 )
                 .on_hover_text("Files stay on disk.")

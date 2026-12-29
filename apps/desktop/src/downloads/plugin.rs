@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) enum PluginSource {
     File(PathBuf),
-    Installed(Store, Key),
+    Installed(Store, Key, String),
 }
 
 impl PluginSource {
@@ -20,8 +20,9 @@ impl PluginSource {
             Self::File(path) => {
                 StagedBinary::stage(format, &path).map_err(|error| error.to_string())
             }
-            Self::Installed(store, key) => {
-                stage_installed(&store, &key, None, format).map_err(|error| error.to_string())
+            Self::Installed(store, key, bundle) => {
+                stage_installed(&store, &key, &bundle, None, format)
+                    .map_err(|error| error.to_string())
             }
         }
     }
@@ -30,17 +31,18 @@ impl PluginSource {
 pub(super) fn stage_installed(
     store: &Store,
     key: &Key,
+    bundle: &str,
     directory: Option<&Path>,
     format: BinaryFormat,
 ) -> Result<StagedBinary, Error> {
     let path = store
-        .installed_plugin_path(key)?
+        .installed_plugin_bundle(key, bundle)?
         .filter(|path| directory.is_none_or(|dir| path.parent() == Some(dir)))
         .ok_or(Error::Changed)?;
     let staged = StagedBinary::stage(format, &path)
         .map_err(|error| Error::Io(std::io::Error::other(error)))?;
     // Bind the snapshot shown for approval to the same verified installation.
-    if store.installed_plugin_path(key)?.as_ref() != Some(&path) {
+    if store.installed_plugin_bundle(key, bundle)?.as_ref() != Some(&path) {
         return Err(Error::Changed);
     }
     Ok(staged)
@@ -71,21 +73,27 @@ impl Downloads {
                 .max_height(256.0)
                 .show(ui, |ui| {
                     let mut selected = None;
-                    for item in plugins {
-                        let label = format!("{} · {} · {}", item.name, item.version, item.key.id);
+                    for (item, bundle) in
+                        plugins.flat_map(|item| item.plugin_bundles().map(move |name| (item, name)))
+                    {
+                        let mut label =
+                            format!("{} · {} · {}", item.name, item.version, item.key.id);
+                        if item.plugin_bundles().count() > 1 {
+                            label = format!("{label} · {bundle}");
+                        }
                         if ui
                             .button(label)
                             .on_hover_text(&item.publisher_source)
                             .clicked()
                         {
-                            selected = Some(item.key.clone());
+                            selected = Some((item.key.clone(), bundle.to_owned()));
                         }
                     }
                     selected
                 })
                 .inner;
-            if let Some(key) = selected {
-                Poll::Ready(Some(PluginSource::Installed(store.clone(), key)))
+            if let Some((key, bundle)) = selected {
+                Poll::Ready(Some(PluginSource::Installed(store.clone(), key, bundle)))
             } else if ui.button("Choose another bundle…").clicked() {
                 Poll::Ready(browse())
             } else if ui.button("Cancel").clicked() {

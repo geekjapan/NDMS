@@ -443,10 +443,10 @@ fn edit_session(
     Ok(())
 }
 
-/// Numerator used by the Session fixed-take length at the given playhead position.
-pub fn recording_bar_beats(manifest: &Value, position: f64) -> Result<u32, SessionError> {
-    let meter = ndms_transport::MeterMap::from_manifest(manifest)?;
-    Ok(meter.at_bar(meter.bar_at_beat(position)).marker.numerator)
+/// Beats in a fixed Session take. A bar is the base numerator, whatever meter marker
+/// the playhead is on (EngineSessionSlots.cpp resolveTakeBeats).
+pub fn fixed_take_beats(manifest: &Value, bars: f64, beats: f64) -> f64 {
+    bars * f64::from(ndms_transport::MeterMarker::base(manifest).numerator) + beats
 }
 
 pub fn set_take_length(

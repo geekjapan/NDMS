@@ -98,7 +98,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let marker = meter_marker_mut(manifest, *bar)?;
             marker.insert("gridCount".into(), json!(count));
             marker.insert("gridAccents".into(), json!(accents));
-            MeterMap::from_manifest(manifest)?;
+            MeterMap::stored(manifest)?;
         }
         SetTrackColor { track, color_index } => {
             if *color_index < -1 {
@@ -132,6 +132,7 @@ pub(crate) fn set_piano_fold(track: &mut Value, enabled: bool) -> Result<(), Ses
     optional_flag(track, "pianoFold", enabled)
 }
 
+/// Meter markers keep their own signatures (EngineTransport.cpp setTimeSignature).
 fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(), SessionError> {
     if !(1..=32).contains(&numerator) || !(1..=32).contains(&denominator) {
         return Err(SessionError::InvalidEdit(
@@ -140,18 +141,18 @@ fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(),
     }
     let transport = &mut manifest["transport"];
     set_integer(transport, "timeSigNumerator", i64::from(numerator), 4)?;
-    set_integer(transport, "timeSigDenominator", i64::from(denominator), 4)?;
-    if let Some(base) = transport["meterMarkers"].get_mut(0) {
-        if base["bar"].as_u64().unwrap_or(0) != 0 {
-            return Err(SessionError::InvalidEdit(
-                "the first meter marker must be at bar zero",
-            ));
-        }
-        set_integer(base, "numerator", i64::from(numerator), 0)?;
-        set_integer(base, "denominator", i64::from(denominator), 0)?;
+    set_integer(transport, "timeSigDenominator", i64::from(denominator), 4)
+}
+
+/// The current map for a marker edit. An unreadable list stays as it was saved, so
+/// nothing may be written into it.
+fn editable_meter(manifest: &Value) -> Result<MeterMap, SessionError> {
+    if MeterMap::stored(manifest).is_err() {
+        return Err(SessionError::InvalidEdit(
+            "the project's time-signature markers could not be loaded and stay as saved",
+        ));
     }
-    MeterMap::from_manifest(manifest)?;
-    Ok(())
+    Ok(MeterMap::from_manifest(manifest)?)
 }
 
 fn set_click_pattern(
@@ -160,7 +161,7 @@ fn set_click_pattern(
     count: u8,
     accents: u64,
 ) -> Result<(), SessionError> {
-    let current = MeterMap::from_manifest(manifest)?.at_bar(bar).marker;
+    let current = editable_meter(manifest)?.at_bar(bar).marker;
     let accents = if count == 0 { 0 } else { accents };
     if current.bar == bar && (current.click_count, current.click_accents) == (count, accents) {
         return Ok(());
@@ -168,7 +169,7 @@ fn set_click_pattern(
     let marker = meter_marker_mut(manifest, bar)?;
     marker.insert("clickCount".into(), json!(count));
     marker.insert("clickAccents".into(), json!(accents));
-    MeterMap::from_manifest(manifest)?;
+    MeterMap::stored(manifest)?;
     Ok(())
 }
 
@@ -176,7 +177,7 @@ pub(super) fn meter_marker_mut(
     manifest: &mut Value,
     bar: u32,
 ) -> Result<&mut serde_json::Map<String, Value>, SessionError> {
-    let current = MeterMap::from_manifest(manifest)?.at_bar(bar).marker;
+    let current = editable_meter(manifest)?.at_bar(bar).marker;
     let missing = || SessionError::InvalidEdit("The meter region no longer exists");
     if current.bar != bar {
         return Err(missing());
