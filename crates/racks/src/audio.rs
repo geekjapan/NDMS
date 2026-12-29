@@ -7,7 +7,8 @@ use serde_json::json;
 
 use crate::{
     Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry,
-    MacroMapping, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
+    MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
+    preview::{Level, Write},
 };
 
 const MAX_BLOCK: usize = 16_384;
@@ -26,11 +27,12 @@ enum Mode {
 pub struct AudioRack {
     chains: Vec<PreparedChain>,
     mode: Mode,
-    volume: f32,
-    wet: f32,
-    selector: f32,
+    volume: Level,
+    wet: Level,
+    selector: Level,
     selector_follow: bool,
     mappings: [Vec<Binding>; 8],
+    macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
     latency: usize,
@@ -41,8 +43,8 @@ pub struct AudioRack {
 
 struct PreparedChain {
     devices: Vec<AudioChild>,
-    gain: f32,
-    pan: f32,
+    gain: Level,
+    pan: Level,
     active: bool,
     zone: [f32; 2],
     delay: Compensation,
@@ -365,8 +367,8 @@ impl AudioRack {
             timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
                 devices,
-                gain: chain.gain,
-                pan: chain.pan,
+                gain: Level::new(chain.gain),
+                pan: Level::new(chain.pan),
                 active,
                 // Audio Select keeps the legacy velocity-zone slots in v9+ blobs.
                 zone: chain.velocity.map(|edge| edge as f32 / 127.),
@@ -415,11 +417,12 @@ impl AudioRack {
         Ok(Self {
             chains,
             mode,
-            volume: state.volume,
-            wet: state.dry_wet,
-            selector: state.selector,
+            volume: Level::new(state.volume),
+            wet: Level::new(state.dry_wet),
+            selector: Level::new(state.selector),
             selector_follow: state.selector_follow,
             mappings: bindings,
+            macros: std::array::from_fn(|index| Level::new(state.macro_values[index])),
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
             dry_delay: Compensation::new(latency),
             latency,
@@ -459,6 +462,79 @@ impl AudioRack {
                 .and_then(|branch| branch.devices.get_mut(child.slot))
         {
             effect.preview_parameter(parameter, value);
+        }
+    }
+
+    /// Enumerate the continuous controls an editor can hold on this rack.
+    pub fn visit_controls(
+        &self,
+        mut visit: impl FnMut(RackControl, u32, std::ops::RangeInclusive<f32>),
+    ) {
+        for (index, bindings) in self.mappings.iter().enumerate() {
+            if !bindings.is_empty() {
+                visit(RackControl::Macro, index as u32, 0.0..=1.0);
+            }
+        }
+        visit(RackControl::Volume, 0, 0.0..=4.0);
+        visit(RackControl::DryWet, 0, 0.0..=1.0);
+        visit(RackControl::Selector, 0, 0.0..=1.0);
+        for chain in 0..self.chains.len() {
+            visit(RackControl::Gain(chain), 0, 0.0..=4.0);
+            visit(RackControl::Pan(chain), 0, -1.0..=1.0);
+        }
+    }
+
+    /// Hold a control over playback, or return it to the latest played value.
+    pub fn preview_control(&mut self, control: RackControl, parameter: u32, value: Option<f32>) {
+        let write = Write::touch(value);
+        let level = match control {
+            RackControl::Macro => return self.write_macro(parameter as usize, write),
+            RackControl::Volume => Some(&mut self.volume),
+            RackControl::DryWet => Some(&mut self.wet),
+            RackControl::Selector => Some(&mut self.selector),
+            RackControl::Gain(chain) => self.chains.get_mut(chain).map(|chain| &mut chain.gain),
+            RackControl::Pan(chain) => self.chains.get_mut(chain).map(|chain| &mut chain.pan),
+            _ => None,
+        };
+        if let Some(level) = level {
+            level.write(write);
+        }
+    }
+
+    fn write_macro(&mut self, index: usize, write: Write) {
+        let (Some(bindings), Some(knob)) = (self.mappings.get(index), self.macros.get_mut(index))
+        else {
+            return;
+        };
+        knob.write(write);
+        // Plug-ins and Custom DSP keep no held value, so they follow the knob itself.
+        let heard = knob.get();
+        for binding in bindings {
+            let mapping = &binding.mapping;
+            let write = write.map(|value| mapping.value(value));
+            match binding.target {
+                Target::Selector => self.selector.write(write.map(|v| v.clamp(0., 1.))),
+                Target::Gain(chain) => self.chains[chain]
+                    .gain
+                    .write(write.map(|v| v.clamp(0., 4.))),
+                Target::Pan(chain) => self.chains[chain]
+                    .pan
+                    .write(write.map(|v| v.clamp(-1., 1.))),
+                Target::Parameter {
+                    chain,
+                    slot,
+                    parameter,
+                }
+                | Target::HostedParameter {
+                    chain,
+                    slot,
+                    parameter,
+                } => self.chains[chain].devices[slot].write_macro(
+                    parameter,
+                    write,
+                    mapping.value(heard),
+                ),
+            }
         }
     }
 
@@ -546,7 +622,7 @@ impl AudioRack {
         let selector = if self.mode == Mode::Select && self.selector_follow {
             level_selector(input)
         } else {
-            self.selector
+            self.selector.get()
         };
         if let Some(readback) = &self.readback {
             readback.select(selector);
@@ -557,8 +633,9 @@ impl AudioRack {
                 let mut peak = 0.0_f32;
                 if chain.active {
                     chain.render(index, sum, ctx, offset, sidechain);
+                    let gain = chain.gain.get();
                     for sample in sum.iter_mut().flatten() {
-                        *sample *= chain.gain;
+                        *sample *= gain;
                         if self.readback.is_some() {
                             peak = peak.max(sample.abs());
                         }
@@ -584,8 +661,9 @@ impl AudioRack {
                 scratch.copy_from_slice(input);
                 chain.render(index, scratch, ctx, offset, sidechain);
                 chain.delay.process(scratch);
-                let left = chain.gain * (1. - chain.pan.max(0.));
-                let right = chain.gain * (1. + chain.pan.min(0.));
+                let (gain, pan) = (chain.gain.get(), chain.pan.get());
+                let left = gain * (1. - pan.max(0.));
+                let right = gain * (1. + pan.min(0.));
                 let mut peak = 0.0_f32;
                 for (sum, source) in sum.iter_mut().zip(scratch.iter()) {
                     let l = source[0] * left;
@@ -602,10 +680,11 @@ impl AudioRack {
             }
         }
         self.dry_delay.process(input);
-        let dry = 1. - self.wet;
+        let (wet, volume) = (self.wet.get(), self.volume.get());
+        let dry = 1. - wet;
         for ((out, input), sum) in frames.iter_mut().zip(input).zip(sum) {
             for ch in 0..2 {
-                out[ch] = (input[ch] * dry + sum[ch] * self.wet) * self.volume;
+                out[ch] = (input[ch] * dry + sum[ch] * wet) * volume;
             }
         }
     }
@@ -778,6 +857,20 @@ impl AudioChild {
         }
     }
 
+    /// Effects keep the played value under a hold. Other devices receive what is heard now.
+    pub(crate) fn write_macro(&mut self, parameter: u32, write: Write, heard: f32) {
+        match self {
+            Self::Bypassed | Self::UnavailableHosted => {}
+            Self::Hosted(host) => host.set_macro_parameter(parameter, heard),
+            Self::Custom(effect) => effect.set_parameter(parameter, heard),
+            Self::Effect(effect) => write.send(
+                effect,
+                |effect, value| effect.set_parameter(parameter, value),
+                |effect, value| effect.preview_parameter(parameter, value),
+            ),
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
@@ -858,7 +951,7 @@ impl Processor for AudioRack {
         let selector = if self.selector_follow {
             0.0
         } else {
-            self.selector
+            self.selector.get()
         };
         self.chains.iter().any(|chain| {
             chain.active
@@ -904,35 +997,8 @@ impl Processor for AudioRack {
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
-        let Some(bindings) = self.mappings.get(index as usize) else {
-            return;
-        };
-        if !value.is_finite() {
-            return;
-        }
-        for binding in bindings {
-            let value = binding.mapping.value(value);
-            match binding.target {
-                Target::Selector => self.selector = value.clamp(0., 1.),
-                Target::Gain(chain) => self.chains[chain].gain = value.clamp(0., 4.),
-                Target::Pan(chain) => self.chains[chain].pan = value.clamp(-1., 1.),
-                Target::Parameter {
-                    chain,
-                    slot,
-                    parameter,
-                } => {
-                    self.chains[chain].devices[slot].set_parameter(parameter, value);
-                }
-                Target::HostedParameter {
-                    chain,
-                    slot,
-                    parameter,
-                } => {
-                    if let AudioChild::Hosted(host) = &mut self.chains[chain].devices[slot] {
-                        host.set_macro_parameter(parameter, value);
-                    }
-                }
-            }
+        if value.is_finite() {
+            self.write_macro(index as usize, Write::Playback(value));
         }
     }
 

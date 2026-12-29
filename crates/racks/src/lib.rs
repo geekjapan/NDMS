@@ -13,6 +13,7 @@ pub mod links;
 mod loading_midi;
 mod midi;
 mod observation;
+mod preview;
 mod state;
 
 pub use audio::{AudioRack, continue_builtin_effect};
@@ -24,6 +25,7 @@ pub use instrument::{InstrumentRack, NoteTimelines};
 pub use loading_midi::{LoadingMidi, MAX_LOADING_REPLAY_EVENTS};
 pub use midi::MidiRack;
 pub use observation::RackReadback;
+pub use preview::RackControl;
 
 pub use state::{
     Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState,

@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
+use crate::preview::{Level, Write};
 use crate::{
     Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, HostedTelemetry,
     LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts, RackKind,
@@ -21,6 +22,7 @@ use crate::{
 };
 
 mod offline;
+mod preview;
 
 const MAX_BLOCK: usize = 16_384;
 const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
@@ -37,8 +39,8 @@ enum Source {
 struct Pad {
     trigger: u8,
     group: i32,
-    tune: i32,
-    fall: f32,
+    tune: Level,
+    fall: Level,
     gain: f32,
 }
 
@@ -58,8 +60,8 @@ struct Branch {
     key: [i32; 2],
     velocity: [i32; 2],
     gains: [f32; 2],
-    gain: f32,
-    pan: f32,
+    gain: Level,
+    pan: Level,
     pad: Option<Pad>,
     part: Option<Part>,
 }
@@ -134,6 +136,10 @@ fn macro_target(
     }
 }
 
+fn glide_frames(glide: f32, sample_rate: f64) -> f32 {
+    (f64::from(glide.clamp(0.0, 1.0)) * 0.5 * sample_rate).round() as f32
+}
+
 fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
     let decay = f64::from(decay.clamp(0.0, 1.0));
     if decay >= 0.999 {
@@ -158,10 +164,8 @@ impl Branch {
     }
 
     fn update_gains(&mut self) {
-        self.gains = [
-            self.gain * (1.0 - self.pan.max(0.0)),
-            self.gain * (1.0 + self.pan.min(0.0)),
-        ];
+        let (gain, pan) = (self.gain.get(), self.pan.get());
+        self.gains = [gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0))];
     }
 }
 
@@ -178,8 +182,9 @@ pub struct InstrumentRack {
     offline: Vec<offline::BranchBuffers>,
     pad_groups: [u128; 128],
     loading_pad_groups: [u128; 128],
-    volume: f32,
+    volume: Level,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    knobs: [Level; 8],
     rate: f64,
     track: usize,
     drum_time: Option<DrumTime>,
@@ -196,14 +201,16 @@ pub struct InstrumentRack {
 }
 
 struct DrumTime {
-    swing: f32,
-    humanize: f32,
+    swing: Level,
+    humanize: Level,
     rng: u32,
 }
 
 struct Mono {
     pressed: Vec<MidiEvent>,
-    glide: u64,
+    glide: Level,
+    /// Length of the bend in progress, fixed when its note started.
+    total: u64,
     remaining: u64,
     bend: f32,
 }
@@ -636,8 +643,8 @@ impl InstrumentRack {
                 Some(Pad {
                     trigger: chain.trigger as u8,
                     group: chain.choke_group,
-                    tune: chain.tune.clamp(-48, 48),
-                    fall: pad_fall(chain.decay, sample_rate),
+                    tune: Level::new(chain.tune.clamp(-48, 48) as f32),
+                    fall: Level::new(pad_fall(chain.decay, sample_rate)),
                     gain: 0.0,
                 })
             } else {
@@ -706,8 +713,8 @@ impl InstrumentRack {
                 key: chain.key,
                 velocity: chain.velocity,
                 gains: [gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0))],
-                gain,
-                pan,
+                gain: Level::new(gain),
+                pan: Level::new(pan),
                 pad,
                 part: None,
             });
@@ -737,18 +744,20 @@ impl InstrumentRack {
             offline: Vec::new(),
             pad_groups,
             loading_pad_groups,
-            volume: state.volume.clamp(0.0, 4.0),
+            volume: Level::new(state.volume.clamp(0.0, 4.0)),
             macros,
+            knobs: state.macro_values.map(Level::new),
             rate: sample_rate,
             track: rack_location.map_or(0, |(track, _)| track),
             drum_time: drum.then_some(DrumTime {
-                swing: state.swing.clamp(0.0, 1.0),
-                humanize: state.humanize.clamp(0.0, 1.0),
+                swing: Level::new(state.swing.clamp(0.0, 1.0)),
+                humanize: Level::new(state.humanize.clamp(0.0, 1.0)),
                 rng: SEED,
             }),
             mono: (state.mono && !drum).then(|| Mono {
                 pressed: Vec::with_capacity(128),
-                glide: (f64::from(state.glide.clamp(0.0, 1.0)) * 0.5 * sample_rate).round() as u64,
+                glide: Level::new(glide_frames(state.glide, sample_rate)),
+                total: 0,
                 remaining: 0,
                 bend: 0.0,
             }),
@@ -1023,64 +1032,8 @@ impl InstrumentRack {
     }
 
     pub fn set_macro(&mut self, index: usize, value: f32) {
-        if !value.is_finite() {
-            return;
-        }
-        let Some(Some(bindings)) = self.macros.get(index) else {
-            return;
-        };
-        for &(mapping, target) in bindings {
-            let value = mapping.value(value);
-            match target {
-                MacroTarget::Gain(chain) => {
-                    let branch = &mut self.branches[chain];
-                    branch.gain = value.clamp(0.0, 4.0);
-                    branch.update_gains();
-                }
-                MacroTarget::Pan(chain) => {
-                    let branch = &mut self.branches[chain];
-                    branch.pan = value.clamp(-1.0, 1.0);
-                    branch.update_gains();
-                }
-                MacroTarget::Tune(chain) => {
-                    if let Some(pad) = &mut self.branches[chain].pad {
-                        pad.tune = value.round().clamp(-48.0, 48.0) as i32;
-                    }
-                }
-                MacroTarget::Decay(chain) => {
-                    if let Some(pad) = &mut self.branches[chain].pad {
-                        pad.fall = pad_fall(value, self.rate);
-                    }
-                }
-                MacroTarget::Midi(chain, slot, parameter, min, max) => {
-                    if let Some(midi) = &mut self.branches[chain].midi {
-                        midi.set_parameter(slot, parameter, value.clamp(min, max));
-                    }
-                }
-                MacroTarget::Audio(chain, slot, parameter) => {
-                    let effect = &mut self.branches[chain].effects[slot];
-                    if let AudioChild::Hosted(host) = effect {
-                        host.set_macro_parameter(parameter, value);
-                    } else {
-                        effect.set_parameter(parameter, value);
-                    }
-                }
-                MacroTarget::Hosted(chain, index) => {
-                    if let Some(Source::Hosted(host)) = &mut self.branches[chain].source {
-                        host.set_macro_parameter(index, value);
-                    }
-                }
-                MacroTarget::Leaf(chain, index) => {
-                    if let Some(Source::Instrument(leaf)) = &mut self.branches[chain].source {
-                        leaf.set_automated_parameter(index, value);
-                    }
-                }
-                MacroTarget::Drum(chain, index) => {
-                    if let Some(Source::Drum(rack)) = &mut self.branches[chain].source {
-                        rack.set_macro(index, value);
-                    }
-                }
-            }
+        if value.is_finite() {
+            self.write_macro(index, Write::Playback(value));
         }
     }
 
@@ -1308,7 +1261,7 @@ impl InstrumentRack {
             pool.install(|| offline::render(&mut self.branches, &mut self.offline, 0, dsp, &keys));
             // Preserve the serial accumulation order and floating-point rounding.
             for (branch, buffers) in self.branches.iter().zip(&self.offline) {
-                branch.mix(&buffers.frames, output, self.volume);
+                branch.mix(&buffers.frames, output, self.volume.get());
             }
             return;
         }
@@ -1341,7 +1294,7 @@ impl InstrumentRack {
                 }
             }
             branch.render(index, scratch, events, dsp, sidechain);
-            branch.mix(scratch, output, self.volume);
+            branch.mix(scratch, output, self.volume.get());
         }
     }
 }
@@ -1523,7 +1476,7 @@ impl Branch {
         if self.active
             && let Some(readback) = dsp.readback
         {
-            readback.peak(index, scratch, [self.gain; 2]);
+            readback.peak(index, scratch, [self.gain.get(); 2]);
         }
     }
 
@@ -1691,8 +1644,9 @@ fn route_pad(
     hosted: bool,
 ) {
     let mut last_hit = None;
+    let tune = pad.tune.get() as i32;
     for event in input.iter().take(EVENT_CAPACITY) {
-        let tuned = |pitch| (i32::from(pitch) + pad.tune).clamp(0, 127) as u8;
+        let tuned = |pitch| (i32::from(pitch) + tune).clamp(0, 127) as u8;
         let kind = match event.kind {
             MidiEventKind::ArticulationAction(_)
             | MidiEventKind::ControlChange {
@@ -1779,7 +1733,8 @@ fn route_pad(
 }
 
 fn apply_decay(pad: &mut Pad, events: &[MidiEvent], output: &mut [Frame]) {
-    if pad.fall == 1.0 {
+    let fall = pad.fall.get();
+    if fall == 1.0 {
         return;
     }
     let mut hits = events
@@ -1795,7 +1750,7 @@ fn apply_decay(pad: &mut Pad, events: &[MidiEvent], output: &mut [Frame]) {
         }
         frame[0] *= pad.gain;
         frame[1] *= pad.gain;
-        pad.gain *= pad.fall;
+        pad.gain *= fall;
     }
     if hits
         .next_if(|event| event.frame_offset as usize == output.len())
@@ -1814,7 +1769,8 @@ impl DrumTime {
         beat: f64,
         spb: f64,
     ) -> &'a [MidiEvent] {
-        if (self.swing == 0.0 && self.humanize == 0.0) || !spb.is_finite() || spb <= 0.0 {
+        let (swing_amount, humanize) = (self.swing.get(), self.humanize.get());
+        if (swing_amount == 0.0 && humanize == 0.0) || !spb.is_finite() || spb <= 0.0 {
             return input;
         }
         output.clear();
@@ -1827,15 +1783,15 @@ impl DrumTime {
                 let step =
                     (beat * 4.0 + f64::from(event.frame_offset) / step_frames).round() as i64;
                 let swing = if step & 1 != 0 {
-                    f64::from(self.swing) * step_frames * 0.6
+                    f64::from(swing_amount) * step_frames * 0.6
                 } else {
                     0.0
                 };
-                if self.humanize > 0.0 && last != Some(event.frame_offset) {
+                if humanize > 0.0 && last != Some(event.frame_offset) {
                     last = Some(event.frame_offset);
                     self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
                     jitter = f64::from((self.rng >> 9) & 0xffff) / 65535.0
-                        * f64::from(self.humanize)
+                        * f64::from(humanize)
                         * step_frames
                         * 0.35;
                 }
@@ -1948,7 +1904,8 @@ impl Mono {
             ..note
         });
         self.bend = previous.map_or(0.0, |pitch| f32::from(pitch) - f32::from(note_pitch(&note)));
-        self.remaining = if self.bend == 0.0 { 0 } else { self.glide };
+        self.total = self.glide.get() as u64;
+        self.remaining = if self.bend == 0.0 { 0 } else { self.total };
         if self.remaining > 0 {
             output.push(pitch_bend(note, frame, self.bend));
         }
@@ -1963,7 +1920,7 @@ impl Mono {
             output.push(pitch_bend(
                 sounding,
                 from,
-                self.bend * (self.remaining as f32 / self.glide as f32),
+                self.bend * (self.remaining as f32 / self.total as f32),
             ));
         }
     }
