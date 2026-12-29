@@ -172,6 +172,12 @@ fn state_bytes(
         .ok();
     }
     let raw = read_blob(document, device, "state", BLOB_MAX)?;
+    if matches!(target, Target::Instrument(_))
+        && target.kind(device) == Some(ndms_instruments::aurora_authoring::KIND)
+        && !device["wavetables"].is_null()
+    {
+        return ndms_instruments::aurora_authoring::portable_state(document, device, &raw).ok();
+    }
     if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
         if raw.is_empty() {
             return RackState::empty(kind).encode().ok();

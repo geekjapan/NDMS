@@ -215,22 +215,20 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             osc,
             edit: change,
         } => {
-            use ndms_instruments::aurora_authoring::{KIND, edit_wavetable};
+            use ndms_instruments::aurora_authoring::{KIND, store_track_state};
 
             let pos = position(edit, *device)?;
             if pos.kind != DeviceKind::Instrument || code(get(edit, pos), pos.kind)? != KIND {
                 return Err(SessionError::InvalidEdit("device is not Aurora"));
             }
             let original = read_native_state(edit, pos)?.unwrap_or_default();
-            let instrument = get_mut(edit, pos)?;
-            if let Some(bytes) = edit_wavetable(&original, instrument, *osc, change)?
-                && bytes != original
-            {
-                ndms_instruments::parameter_values(KIND, Some(&bytes))?;
-                let (document, reference) = edit.document.with_plugin_state(&bytes)?;
-                edit.document = std::borrow::Cow::Owned(document);
-                get_mut(edit, pos)?["state"] = json!(reference);
-            }
+            let instrument = &mut edit.manifest["tracks"][pos.track]["instrument"];
+            store_track_state(
+                edit.document.to_mut(),
+                instrument,
+                &original,
+                Some((*osc, change)),
+            )?;
         }
         SetEqBandLabel {
             device,

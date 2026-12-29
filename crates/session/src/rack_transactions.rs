@@ -509,7 +509,7 @@ pub(crate) fn apply(
             &mut chain_remap,
         )?,
         RackEdit::EditAuroraWavetable { chain, osc, edit } => {
-            use ndms_instruments::aurora_authoring::{KIND, edit_wavetable};
+            use ndms_instruments::aurora_authoring::{KIND, edit_embedded_wavetable};
 
             let node = device::get(batch, position);
             let child = rack
@@ -529,9 +529,8 @@ pub(crate) fn apply(
                 .payload
                 .bytes()
                 .ok_or(SessionError::InvalidEdit("invalid Aurora state"))?;
-            if let Some(state) = edit_wavetable(original, &mut serde_json::json!({}), *osc, edit)?
-                && state != original
-            {
+            let state = edit_embedded_wavetable(original, *osc, edit)?;
+            if state != original {
                 ndms_instruments::parameter_values(KIND, Some(&state))?;
                 child.payload = Payload::Bytes(state);
                 true

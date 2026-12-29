@@ -348,7 +348,7 @@ impl ProjectDocument {
                 decoded: None,
                 disk: None,
                 import: None,
-                _staged_disk: None,
+                private_directory: None,
             });
             self.prepared_audio.insert(asset.path.clone(), asset);
         }
@@ -368,7 +368,7 @@ impl ProjectDocument {
                 decoded: None,
                 disk: Some(Arc::clone(&asset.source)),
                 import: None,
-                _staged_disk: Some(asset),
+                private_directory: Some(asset._directory),
             });
         }
         document

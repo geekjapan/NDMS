@@ -199,6 +199,25 @@ fn expand(
     Ok(indices)
 }
 
+fn restore_aurora_copy(
+    edit: &mut Candidate<'_>,
+    source: &ProjectDocument,
+    row: &mut Value,
+) -> Result<(), SessionError> {
+    use ndms_instruments::aurora_authoring::{portable_state, store_track_state};
+
+    let mut instrument = row["instrument"].clone();
+    let fields = object(&mut row["instrument"], "instrument")?;
+    fields.remove("state");
+    fields.remove("wavetables");
+    crate::assets::check_track_assets(source, &edit.document, row)?;
+    let state = crate::device::read_native_state_from(source, &instrument)?.unwrap_or_default();
+    let portable = portable_state(source, &instrument, &state)?;
+    store_track_state(edit.document.to_mut(), &mut instrument, &portable, None)?;
+    row["instrument"] = instrument;
+    Ok(())
+}
+
 fn insert(
     edit: &mut Candidate<'_>,
     snapshot: &TrackSnapshot,
@@ -281,7 +300,19 @@ fn insert(
         if let Some((from, to)) = placement {
             place_audio_track(&mut row, from, to);
         }
-        crate::assets::check_track_assets(&snapshot.document, &edit.document, &mut row)?;
+        if let Err(error) =
+            crate::assets::check_track_assets(&snapshot.document, &edit.document, &mut row)
+        {
+            // A save or undo can retire private table grants while the clipboard still owns them.
+            let instrument = &row["instrument"];
+            if instrument["kind"] != ndms_instruments::aurora_authoring::KIND
+                || !instrument["pluginId"].is_null()
+                || !instrument["wavetables"].is_array()
+            {
+                return Err(error);
+            }
+            restore_aurora_copy(edit, &snapshot.document, &mut row)?;
+        }
         let identity = TrackIdentity::from_track(&row);
         if copied_parent.is_none() {
             roots.push(identity.id);

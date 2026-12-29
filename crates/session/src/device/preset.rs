@@ -611,12 +611,12 @@ pub(super) fn apply(
             .flat_map(|(before, value)| value.unwrap_or(before).to_le_bytes())
             .collect();
         edited.extend(tables.bytes());
-        let (document, reference) = edit.document.with_plugin_state(&edited)?;
-        edit.document = std::borrow::Cow::Owned(document);
-        let instrument = object(get_mut(edit, pos)?, "instrument")?;
-        instrument.remove("wavetables");
-        instrument.remove("auroraTableSerials");
-        instrument.insert("state".into(), json!(reference));
+        ndms_instruments::aurora_authoring::store_track_state(
+            edit.document.to_mut(),
+            &mut edit.manifest["tracks"][track]["instrument"],
+            &edited,
+            None,
+        )?;
     } else if kind == DeviceKind::Instrument && builtin != 1 {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;

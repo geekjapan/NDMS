@@ -79,64 +79,170 @@ impl ImportedTable {
     }
 }
 
-/// Apply a table edit while preserving the entire parameter prefix and the other oscillator.
-pub fn edit_wavetable(
-    state: &[u8],
-    instrument: &mut Value,
-    osc: usize,
-    edit: &TableEdit,
-) -> Result<Option<Vec<u8>>, InstrumentError> {
-    let (params, mut slots) = decode_state(state)?;
-    let target = slots
-        .get_mut(osc)
-        .ok_or(InstrumentError::Invalid("Aurora oscillator"))?;
-    let external = instrument["wavetables"].as_array_mut().and_then(|entries| {
-        entries
-            .iter_mut()
-            .find(|entry| entry["osc"].as_u64().unwrap_or(0) == osc as u64)
-    });
-
+fn edit_slot<'a>(slot: &mut StoredSlot<'a>, edit: &'a TableEdit) {
     match edit {
-        TableEdit::UseCustom(value) => {
-            if let Some(entry) = external {
-                if !entry["missing"].as_bool().unwrap_or(false) {
-                    entry["useCustom"] = json!(value);
-                }
-                return Ok(None);
-            }
-            if target.table.is_none() || target.active == *value {
-                return Ok(None);
-            }
-            target.active = *value;
-        }
+        TableEdit::UseCustom(value) if slot.table.is_some() => slot.active = *value,
+        TableEdit::UseCustom(_) => {}
         TableEdit::Install(table) => {
-            *target = StoredSlot {
+            *slot = StoredSlot {
                 active: true,
-                missing: "",
                 table: Some(table.stored()),
+                ..Default::default()
             };
         }
-        TableEdit::Clear => *target = StoredSlot::default(),
+        TableEdit::Clear => *slot = StoredSlot::default(),
     }
-    if !matches!(edit, TableEdit::UseCustom(_)) {
-        if let Some(entries) = instrument["wavetables"].as_array_mut() {
-            entries.retain(|entry| entry["osc"].as_u64().unwrap_or(0) != osc as u64);
+}
+
+/// Native rack payloads and portable presets have no bundle sample references.
+pub fn edit_embedded_wavetable(
+    state: &[u8],
+    osc: usize,
+    edit: &TableEdit,
+) -> Result<Vec<u8>, InstrumentError> {
+    let (params, mut slots) = decode_state(state)?;
+    edit_slot(
+        slots
+            .get_mut(osc)
+            .ok_or(InstrumentError::Invalid("Aurora oscillator"))?,
+        edit,
+    );
+    Ok(encode(params, slots, false))
+}
+
+fn external_entries(instrument: &Value) -> Result<[Option<&Value>; 2], InstrumentError> {
+    let mut entries = [None; 2];
+    if let Some(rows) = crate::optional(instrument, "wavetables", Value::as_array)? {
+        for row in rows {
+            let osc = crate::optional(row, "osc", Value::as_u64)?.unwrap_or(0);
+            if !row.is_object() || osc > 1 || entries[osc as usize].replace(row).is_some() {
+                return Err(InstrumentError::Invalid("Aurora oscillator"));
+            }
         }
-        if let Some(serial) = instrument["auroraTableSerials"]
-            .as_array_mut()
-            .and_then(|serials| serials.get_mut(osc))
+    }
+    Ok(entries)
+}
+
+/// Store a portable state, or edit one oscillator in a track's mixed legacy and external state.
+/// The on-disk AWT1 trailer carries source flags and missing names, never the PCM.
+pub fn store_track_state(
+    document: &mut ProjectDocument,
+    instrument: &mut Value,
+    state: &[u8],
+    change: Option<(usize, &TableEdit)>,
+) -> Result<(), InstrumentError> {
+    let (params, mut slots) = decode_state(state)?;
+    let existing = external_entries(instrument)?;
+    let mut retained = if change.is_some() {
+        existing
+    } else {
+        [None; 2]
+    };
+    if let Some((osc, edit)) = change {
+        let target = slots
+            .get_mut(osc)
+            .ok_or(InstrumentError::Invalid("Aurora oscillator"))?;
+        if let TableEdit::UseCustom(active) = edit {
+            let current = match existing[osc] {
+                Some(entry) if !entry["missing"].as_bool().unwrap_or(false) => {
+                    Some(entry["useCustom"].as_bool().unwrap_or(true))
+                }
+                Some(_) => None,
+                None => target.table.map(|_| target.active),
+            };
+            if current.is_none_or(|current| current == *active) {
+                return Ok(());
+            }
+        } else {
+            if matches!(edit, TableEdit::Clear)
+                && existing[osc].is_none()
+                && target.table.is_none()
+                && target.missing.is_empty()
+                && !target.active
+            {
+                return Ok(());
+            }
+            retained[osc] = None;
+        }
+        edit_slot(target, edit);
+    }
+    let mut entries = Vec::new();
+    for (osc, slot) in slots.iter_mut().enumerate() {
+        let mut entry = existing[osc].cloned().unwrap_or_else(|| json!({}));
+        if let Some(original) = retained[osc] {
+            if let Some((index, TableEdit::UseCustom(active))) = change
+                && index == osc
+            {
+                entry["useCustom"] = json!(active);
+            }
+            *slot = retain_external(document, original, &mut entry)?;
+        } else if let Some(table) = slot.table.take() {
+            entry["osc"] = json!(osc);
+            entry["sample"] = json!(document.stage_wavetable(table.bytes)?);
+            entry["frames"] = json!(table.bytes.len() / (SIZE * 4));
+            entry["name"] = json!(table.name);
+            entry["origin"] = json!(table.origin);
+            entry["useCustom"] = json!(slot.active);
+            entry["missing"] = json!(false);
+            entry["truncatedLength"] = json!(table.truncated_length);
+            entry["truncatedFrames"] = json!(table.truncated_frames);
+        } else if !slot.missing.is_empty() {
+            entry["osc"] = json!(osc);
+            entry["sample"] = json!("");
+            entry["name"] = json!(slot.missing);
+            entry["missing"] = json!(true);
+            entry["useCustom"] = json!(false);
+            slot.active = false;
+            for key in ["frames", "origin", "truncatedLength", "truncatedFrames"] {
+                entry.as_object_mut().unwrap().remove(key);
+            }
+        } else {
+            continue;
+        }
+        entries.push(entry);
+    }
+
+    let values = crate::parameter_values(KIND, Some(params))?;
+    let mut prefix = params.to_vec();
+    prefix.extend(
+        values
+            .into_iter()
+            .skip(params.len() / 4)
+            .flat_map(f32::to_le_bytes),
+    );
+    let bytes = encode(&prefix, slots, !entries.is_empty());
+    let (staged, reference) = document.with_plugin_state(&bytes)?;
+    *document = staged;
+    let fields = instrument
+        .as_object_mut()
+        .ok_or(InstrumentError::Invalid("Aurora instrument"))?;
+    fields.insert("state".into(), json!(reference));
+    if entries.is_empty() {
+        fields.remove("wavetables");
+    } else {
+        fields.insert("wavetables".into(), Value::Array(entries));
+    }
+    if let Some((osc, edit)) = change {
+        if !matches!(edit, TableEdit::UseCustom(_))
+            && let Some(serial) = fields
+                .get_mut("auroraTableSerials")
+                .and_then(Value::as_array_mut)
+                .and_then(|values| values.get_mut(osc))
         {
             *serial = Value::Null;
         }
+    } else {
+        fields.remove("auroraTableSerials");
     }
-    Ok(Some(encode(params, slots)))
+    Ok(())
 }
 
-fn encode(params: &[u8], slots: [StoredSlot<'_>; 2]) -> Vec<u8> {
+fn encode(params: &[u8], slots: [StoredSlot<'_>; 2], force_trailer: bool) -> Vec<u8> {
     let mut bytes = params.to_vec();
-    if slots
-        .iter()
-        .all(|slot| slot.table.is_none() && slot.missing.is_empty() && !slot.active)
+    if !force_trailer
+        && slots
+            .iter()
+            .all(|slot| slot.table.is_none() && slot.missing.is_empty() && !slot.active)
     {
         return bytes;
     }
@@ -149,9 +255,14 @@ fn encode(params: &[u8], slots: [StoredSlot<'_>; 2]) -> Vec<u8> {
         write_name(&mut bytes, slot.missing);
         if let Some(table) = slot.table {
             if index == 1 {
-                let shared = slots[0]
-                    .table
-                    .is_some_and(|first| std::ptr::eq(first.bytes, table.bytes));
+                // A shared AWT1 slot also inherits the first slot's name and import metadata.
+                let shared = slots[0].table.is_some_and(|first| {
+                    first.name == table.name
+                        && first.origin == table.origin
+                        && first.truncated_length == table.truncated_length
+                        && first.truncated_frames == table.truncated_frames
+                        && first.bytes == table.bytes
+                });
                 bytes.push(u8::from(shared));
                 if shared {
                     continue;
@@ -210,30 +321,26 @@ pub fn read_previews(
     let loaded = load_state(doc, instrument)?;
     let mut previews = read_embedded_previews(loaded.as_deref().unwrap_or_default())?;
 
-    if let Some(entries) = instrument["wavetables"].as_array() {
-        for entry in entries {
-            let osc = entry["osc"].as_u64().unwrap_or(0);
-            let preview = previews
-                .get_mut(osc as usize)
-                .ok_or(InstrumentError::Invalid("Aurora oscillator"))?;
-            let name = entry["name"].as_str().unwrap_or_default().to_owned();
-            if entry["missing"].as_bool().unwrap_or(false) {
-                *preview = WavetablePreview {
-                    name,
-                    ..Default::default()
-                };
-                continue;
-            }
-            let samples = read_external(doc, entry)?;
-            let frames = samples.len() / SIZE;
+    for (preview, entry) in previews.iter_mut().zip(external_entries(instrument)?) {
+        let Some(entry) = entry else { continue };
+        let name = entry["name"].as_str().unwrap_or_default().to_owned();
+        if entry["missing"].as_bool().unwrap_or(false) {
             *preview = WavetablePreview {
                 name,
-                active: entry["useCustom"].as_bool().unwrap_or(true),
-                frames,
-                truncated: false,
-                plots: self::previews(frames, |index| samples[index]),
+                ..Default::default()
             };
+            continue;
         }
+        let samples = read_mono(open_external(doc, entry)?)?;
+        let frames = samples.len() / SIZE;
+        *preview = WavetablePreview {
+            name,
+            active: entry["useCustom"].as_bool().unwrap_or(true),
+            frames,
+            truncated: entry["truncatedLength"].as_bool().unwrap_or(false)
+                || entry["truncatedFrames"].as_bool().unwrap_or(false),
+            plots: self::previews(frames, |index| samples[index]),
+        };
     }
     Ok(previews)
 }
@@ -277,7 +384,38 @@ fn previews(frames: usize, sample: impl Fn(usize) -> f32) -> Vec<[f32; POINTS]> 
         .collect()
 }
 
-fn read_external(doc: &ProjectDocument, entry: &Value) -> Result<Vec<f32>, InstrumentError> {
+fn retain_external<'a>(
+    doc: &mut ProjectDocument,
+    original: &'a Value,
+    entry: &mut Value,
+) -> Result<StoredSlot<'a>, InstrumentError> {
+    if original["missing"].as_bool().unwrap_or(false) {
+        let missing = original["name"].as_str().unwrap_or_default();
+        if missing.len() > u16::MAX as usize {
+            return Err(InstrumentError::Invalid("Aurora table name"));
+        }
+        return Ok(StoredSlot {
+            missing,
+            ..Default::default()
+        });
+    }
+
+    // Older projects can refer to stereo WAVs. On edit, store the exact mix Aurora plays.
+    let reader = open_external(doc, original)?;
+    if reader.channels() == 2 {
+        let pcm: Vec<_> = read_mono(reader)?
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        entry["sample"] = json!(doc.stage_wavetable(&pcm)?);
+    }
+    Ok(StoredSlot {
+        active: entry["useCustom"].as_bool().unwrap_or(true),
+        ..Default::default()
+    })
+}
+
+fn open_external(doc: &ProjectDocument, entry: &Value) -> Result<WavReader, InstrumentError> {
     let frames = usize::try_from(entry["frames"].as_u64().unwrap_or(0)).unwrap_or(0);
     if !(1..=MAX_FRAMES).contains(&frames) {
         return Err(InstrumentError::Invalid("Aurora table frame count"));
@@ -285,12 +423,18 @@ fn read_external(doc: &ProjectDocument, entry: &Value) -> Result<Vec<f32>, Instr
     let reference = entry["sample"]
         .as_str()
         .ok_or(InstrumentError::Invalid("Aurora table sample path"))?;
-    let mut reader = WavReader::open(File::open(doc.resolve_sample(reference)?)?)?;
+    let reader = WavReader::open(File::open(doc.resolve_sample(reference)?)?)?;
     if !matches!(reader.channels(), 1 | 2) || reader.len() != frames * SIZE {
         return Err(InstrumentError::Invalid("Aurora table frame layout"));
     }
-    let mut samples = vec![[0.0, 0.0]; frames * SIZE];
-    reader.read_frames(0, &mut samples)?;
+    Ok(reader)
+}
+
+fn read_mono(mut reader: WavReader) -> Result<Vec<f32>, InstrumentError> {
+    let mut samples = vec![[0.0, 0.0]; reader.len()];
+    if reader.read_frames(0, &mut samples)? != samples.len() {
+        return Err(InstrumentError::Invalid("truncated Aurora wavetable"));
+    }
     Ok(samples
         .into_iter()
         .map(|[left, right]| 0.5 * (left + right))
@@ -339,39 +483,41 @@ pub fn capture_tables(
     instrument: &Value,
 ) -> Result<PresetTables, InstrumentError> {
     let state = load_state(doc, instrument)?;
-    let (_, mut slots) = decode_state(state.as_deref().unwrap_or_default())?;
+    let (_, trailer) = super::table::split_parameter_state(state.as_deref().unwrap_or_default())?;
+    PresetTables::from_bytes(portable_state(doc, instrument, trailer)?)
+}
+
+/// Resolve external tables into a self-contained native state for racks and device copies.
+pub fn portable_state(
+    doc: &ProjectDocument,
+    instrument: &Value,
+    state: &[u8],
+) -> Result<Vec<u8>, InstrumentError> {
+    let (params, mut slots) = decode_state(state)?;
     let mut external: [Option<ImportedTable>; 2] = [None, None];
-    if let Some(entries) = instrument["wavetables"].as_array() {
-        let mut seen = [false; 2];
-        for entry in entries {
-            let index = entry["osc"].as_u64().unwrap_or(0);
-            if index > 1 || seen[index as usize] {
-                return Err(InstrumentError::Invalid("Aurora oscillator"));
-            }
-            let index = index as usize;
-            seen[index] = true;
-            let name = entry["name"].as_str().unwrap_or_default();
-            if name.len() > usize::from(u16::MAX) {
-                return Err(InstrumentError::Invalid("Aurora table name"));
-            }
-            if entry["missing"].as_bool().unwrap_or(false) {
-                slots[index] = StoredSlot {
-                    missing: name,
-                    ..Default::default()
-                };
-            } else {
-                external[index] = Some(ImportedTable::new(
-                    name.to_owned(),
-                    read_external(doc, entry)?,
-                    entry["origin"].as_u64().unwrap_or(0).min(2) as u8,
-                    false,
-                    false,
-                )?);
-                slots[index] = StoredSlot {
-                    active: entry["useCustom"].as_bool().unwrap_or(true),
-                    ..Default::default()
-                };
-            }
+    for (index, entry) in external_entries(instrument)?.into_iter().enumerate() {
+        let Some(entry) = entry else { continue };
+        let name = entry["name"].as_str().unwrap_or_default();
+        if name.len() > usize::from(u16::MAX) {
+            return Err(InstrumentError::Invalid("Aurora table name"));
+        }
+        if entry["missing"].as_bool().unwrap_or(false) {
+            slots[index] = StoredSlot {
+                missing: name,
+                ..Default::default()
+            };
+        } else {
+            external[index] = Some(ImportedTable::new(
+                name.to_owned(),
+                read_mono(open_external(doc, entry)?)?,
+                entry["origin"].as_u64().unwrap_or(0).min(2) as u8,
+                entry["truncatedLength"].as_bool().unwrap_or(false),
+                entry["truncatedFrames"].as_bool().unwrap_or(false),
+            )?);
+            slots[index] = StoredSlot {
+                active: entry["useCustom"].as_bool().unwrap_or(true),
+                ..Default::default()
+            };
         }
     }
     for (slot, external) in slots.iter_mut().zip(&external) {
@@ -379,5 +525,5 @@ pub fn capture_tables(
             slot.table = Some(table.stored());
         }
     }
-    PresetTables::from_bytes(encode(&[], slots))
+    Ok(encode(params, slots, false))
 }
