@@ -685,7 +685,7 @@ struct Drag {
 enum DragKind {
     Handle(note_handles::Handle),
     Marquee { extend: bool },
-    Move { note: NoteId, time: f64 },
+    Move { note: NoteId, time: f64, copy: bool },
 }
 
 impl MultiClip {
@@ -1289,6 +1289,7 @@ impl Editor {
                     Some(DragKind::Move {
                         note: note.id,
                         time: note.note.start + hit.offset,
+                        copy: modifiers.command || modifiers.ctrl || modifiers.mac_cmd,
                     })
                 }
             } else {
@@ -1325,7 +1326,7 @@ impl Editor {
                         self.update_note_index(clips.active.target);
                     }
                 }
-                DragKind::Move { note, time } => {
+                DragKind::Move { note, time, copy } => {
                     let movement = pointer - drag.anchor;
                     let beat_delta = f64::from(movement.x) / grid.zoom;
                     let free = ui.input(|input| input.modifiers.alt);
@@ -1335,17 +1336,52 @@ impl Editor {
                         snap_delta(self, clips, time, beat_delta, free),
                     );
                     let shift = (movement.y / grid.row_height).round() as isize;
+                    let mut copies = std::collections::BTreeMap::new();
+                    let mut valid = true;
                     self.move_roll_notes(
                         clips,
                         &notes,
                         grid.pitches,
                         delta,
                         shift,
-                        |clip, start, end, pitch| {
-                            paint_pitch(painter, clips, grid, clip, start, end, pitch);
+                        |member, clip, start, pitch| {
+                            paint_pitch(
+                                painter,
+                                clips,
+                                grid,
+                                clip,
+                                start,
+                                start + member.note.end - member.note.start,
+                                pitch,
+                            );
+                            if copy {
+                                let Ok(mut snapshot) = clip.target.session.copy_note(member.id)
+                                else {
+                                    valid = false;
+                                    return;
+                                };
+                                snapshot.start = start;
+                                snapshot.pitch = pitch;
+                                let dest = clips.source_representative(clip);
+                                copies
+                                    .entry(dest.target.id)
+                                    .or_insert_with(|| (dest, Vec::new()))
+                                    .1
+                                    .push(snapshot);
+                            }
                         },
                         &mut edits,
                     );
+                    if copy {
+                        edits.clear();
+                        if valid && !copies.is_empty() {
+                            self.insert_copies(clips, copies, true, stopped, &mut edits);
+                        } else if !valid {
+                            self.duplicate_feedback = Some(
+                                "Cannot copy this selection. Check MIDI note data and linked clips.",
+                            );
+                        }
+                    }
                 }
             }
             if stopped {
@@ -1533,14 +1569,14 @@ impl Editor {
         clippy::too_many_arguments,
         reason = "The shared group computation feeds keyboard edits and drag previews"
     )]
-    fn move_roll_notes(
+    fn move_roll_notes<'a>(
         &self,
-        clips: &ClipSet<'_>,
-        notes: &[RollNote<'_>],
+        clips: &ClipSet<'a>,
+        notes: &[RollNote<'a>],
         pitches: &PitchRows,
         delta: f64,
         down: isize,
-        mut paint: impl FnMut(OpenClip<'_>, f64, f64, u8),
+        mut visit: impl FnMut(RollNote<'a>, OpenClip<'a>, f64, u8),
         out: &mut Vec<Command>,
     ) {
         let shift = notes.iter().fold(down, |down, member| {
@@ -1566,7 +1602,7 @@ impl Editor {
                     pitch,
                 });
             }
-            paint(clip, start, start + note.end - note.start, pitch);
+            visit(member, clip, start, pitch);
         }
     }
 

@@ -175,7 +175,7 @@ impl Editor {
             }
             return;
         }
-        self.insert_copies(clips, batches, !self.note_clipboard.cut, out);
+        self.insert_copies(clips, batches, !self.note_clipboard.cut, true, out);
         self.note_clipboard.cut = false;
     }
 
@@ -184,6 +184,7 @@ impl Editor {
         clips: &ClipSet<'_>,
         batches: BTreeMap<ClipId, (OpenClip<'_>, Vec<NoteSnapshot>)>,
         duplicate: bool,
+        commit: bool,
         out: &mut Vec<Command>,
     ) {
         let mut pending = BTreeMap::new();
@@ -197,10 +198,12 @@ impl Editor {
                 duplicate,
             });
         }
-        self.tools.pending = Some(PendingSelection {
-            stamp: clips.active.target.session.stamp(),
-            clips: pending,
-        });
+        if commit {
+            self.tools.pending = Some(PendingSelection {
+                stamp: clips.active.target.session.stamp(),
+                clips: pending,
+            });
+        }
     }
 
     pub(in crate::editor) fn quantize_menu(

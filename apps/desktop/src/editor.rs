@@ -2186,6 +2186,27 @@ impl Editor {
         if !cancelled {
             self.capture_note_press(&response, canvas, target.session.stamp());
         }
+        // Copies follow the same linked-source and clip boundary rules on either axis.
+        if self.multi_clip.dragging()
+            || (drag_started
+                && hit.is_some()
+                && self
+                    .note_press
+                    .is_some_and(|(_, m)| m.command || m.ctrl || m.mac_cmd))
+        {
+            self.multi_note_input(
+                ui,
+                &response,
+                &body,
+                clips,
+                grid,
+                &clips.visible(grid),
+                (cancelled, controls_available, escape),
+                false,
+                out,
+            );
+            return;
+        }
         if drag_started
             && let (Some((stamp, modifiers)), Some(anchor)) = (self.note_press.take(), press)
         {
@@ -2273,19 +2294,23 @@ impl Editor {
                             grid.note_rect(next_start, next_start + note_length, next_pitch),
                         );
                     }
+                    let mut edits = Vec::new();
+                    if (next_start - start).abs() > 1e-9 {
+                        edits.push(Command::MoveNote {
+                            note: *note,
+                            start: next_start,
+                        });
+                    }
+                    if next_pitch != pitch {
+                        edits.push(Command::SetNotePitch {
+                            note: *note,
+                            pitch: next_pitch,
+                        });
+                    }
                     if drag_stopped {
-                        if (next_start - start).abs() > 1e-9 {
-                            out.push(Command::MoveNote {
-                                note: *note,
-                                start: next_start,
-                            });
-                        }
-                        if next_pitch != pitch {
-                            out.push(Command::SetNotePitch {
-                                note: *note,
-                                pitch: next_pitch,
-                            });
-                        }
+                        out.extend(edits);
+                    } else {
+                        self.multi_clip.set_preview(drag.stamp, edits);
                     }
                 }
                 NoteDragKind::MoveGroup {
@@ -2304,14 +2329,15 @@ impl Editor {
                         members,
                         (pixel.y / grid.row_height).round() as isize,
                     );
-                    if drag_stopped && delta.abs() > 1e-9 {
-                        out.push(move_selected_notes(members, notes, delta));
+                    let mut edits = Vec::new();
+                    if delta.abs() > 1e-9 {
+                        edits.push(move_selected_notes(members, notes, delta));
                     }
                     for &(id, index) in members {
                         let note = &notes[index];
                         let pitch = pitches.step(note.pitch as u8, shift);
-                        if drag_stopped && shift != 0 {
-                            out.push(Command::SetNotePitch { note: id, pitch });
+                        if shift != 0 {
+                            edits.push(Command::SetNotePitch { note: id, pitch });
                         }
                         if grid.visible_pitch(pitch) {
                             paint_note_preview(
@@ -2319,6 +2345,11 @@ impl Editor {
                                 grid.note_rect(note.start + delta, note.end + delta, pitch),
                             );
                         }
+                    }
+                    if drag_stopped {
+                        out.extend(edits);
+                    } else {
+                        self.multi_clip.set_preview(drag.stamp, edits);
                     }
                 }
                 NoteDragKind::Marquee { extend } => {

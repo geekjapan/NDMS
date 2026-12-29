@@ -2205,3 +2205,59 @@ fn f0495_q_ignores_pointer_snap_and_bounds_the_grid_to_the_source() {
     assert_eq!(roll.notes(0)[2]["start"], 3.25);
     roll.undo();
 }
+
+#[test]
+fn f0495_command_drag_copies_linked_expression_or_crosses_a_clip_seam() {
+    for multi in [false, true] {
+        let mut roll = if multi {
+            selected_roll(false, false)
+        } else {
+            Roll::new()
+        };
+        let before = roll.session.document().manifest().clone();
+        let (from, to, source, dest, pitch) = if multi {
+            let (canvas, _) = grid(&mut roll);
+            (at(canvas, 5.75, 62), at(canvas, 6.75, 63), 1, 1, 63)
+        } else {
+            (roll.at(1., 60), roll.at(2., 61), 0, 0, 61)
+        };
+        let id = roll.ids(0)[source];
+        let index = roll.ids(dest).len();
+        let primary = PointerButton::Primary;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        assert!(roll.button(from, primary, true, ctrl).is_empty());
+        assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let stamp = roll.session.stamp();
+        let (_, pending) = roll.editor.piano_preview(stamp).unwrap();
+        let expected = roll
+            .session
+            .preview(stamp, pending)
+            .unwrap()
+            .document()
+            .manifest()
+            .clone();
+        assert_eq!(roll.session.document().manifest(), &before);
+        let commands = roll.button(to, primary, false, ctrl);
+        roll.apply(&commands);
+        assert_eq!(roll.session.document().manifest(), &expected);
+        assert!(roll.editor.piano_preview(stamp).is_none());
+        let copy = roll.ids(dest)[index];
+        assert_ne!(copy, id);
+        assert_eq!(roll.editor.selected_notes, BTreeSet::from([copy]));
+        assert_eq!(roll.notes(dest)[index]["pitch"], pitch);
+        assert_eq!(
+            roll.notes(dest)[index]["start"],
+            if multi { 0.5 } else { 1.5 }
+        );
+        let original = &before["tracks"][0]["midiClips"][0]["notes"][source];
+        assert_eq!(&roll.notes(0)[source], original);
+        assert_eq!(roll.notes(dest)[index]["mpe"], original["mpe"]);
+        if !multi {
+            assert_eq!(roll.notes(1)[index]["extension"]["tag"], 6);
+        }
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &expected);
+    }
+}
