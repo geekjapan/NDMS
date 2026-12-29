@@ -122,8 +122,7 @@ pub(crate) fn parameter_device(
     device: DeviceId,
     plugin: ndms_session::PluginId,
 ) -> Option<(Option<usize>, &serde_json::Value)> {
-    let (owner, slot, node) = session.hosted_automation_device(device, plugin)?;
-    (owner.unwrap_or(TrackId::MASTER) == track).then_some((slot, node))
+    session.hosted_device(track, device, plugin)
 }
 
 #[cfg(any(

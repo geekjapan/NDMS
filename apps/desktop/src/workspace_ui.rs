@@ -3300,7 +3300,12 @@ impl Desktop {
         }
     }
 
-    fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
+    pub(crate) fn settings_window(
+        &mut self,
+        ctx: &Context,
+        can_switch: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         if !self.settings.is_open() {
             return;
@@ -3320,6 +3325,8 @@ impl Desktop {
         let was_recording_versions = self.settings.current.record_version_history;
         let remote_listener = self.settings.current.remote_listener;
         let [mcp_kept, _] = self.settings.current.kept_listeners();
+        self.settings.downloads_available = self.downloads.installable_plugins().unwrap_or(0);
+        let mut open_downloads = false;
         self.settings.show(
             ctx,
             can_switch,
@@ -3365,8 +3372,19 @@ impl Desktop {
                     draft.ui_language(),
                     actions,
                 ),
+                ConnectionPage::Downloads => {
+                    open_downloads = self.downloads.show_settings_page(
+                        ui,
+                        self.downloads_visible,
+                        draft.ui_language(),
+                    );
+                }
             },
         );
+        if open_downloads {
+            self.downloads_visible = true;
+            self.settings.close_unchanged(ctx);
+        }
         if let Some(settings) = self.settings.take_settings_restart() {
             actions.push(Action::Transition(Transition::RestartSettings(settings)));
         } else if was_recording_versions && !self.settings.current.record_version_history {

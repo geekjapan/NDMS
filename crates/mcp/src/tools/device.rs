@@ -1381,12 +1381,15 @@ pub(super) fn edit(
             .ok_or("Unknown device index")?;
         if track == TrackId::MASTER {
             let insert = &node["devices"][index];
-            if !insert["pluginId"].is_null()
-                || !builtin_kind(insert, kind)
+            let known = if insert["pluginId"].is_null() {
+                builtin_kind(insert, kind)
                     .and_then(|kind| u32::try_from(kind).ok())
                     .is_some_and(is_supported_audio_insert)
-            {
-                return Err("Use the desktop to edit hosted or custom Master inserts");
+            } else {
+                matches!(session.plugin_id(id), Ok(Some(_)))
+            };
+            if !known {
+                return Err("Use the desktop to edit custom or unknown Master inserts");
             }
         }
         Ok(id)
