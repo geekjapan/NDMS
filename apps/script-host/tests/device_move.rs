@@ -360,7 +360,7 @@ fn f0463_a_script_moves_a_rack_with_the_lanes_and_keys_of_its_children() {
         {"type":1,"instrument":{"kind":3}},
         {"type":1,"instrument":{"kind":3}},
         {"type":0,"name":"Key"},
-        {"type":0,"name":"Old key"}
+        {"type":0,"name":"Old key","devices":[{"builtinKind":1}]}
     ]));
     for (track, name) in ["Moving", "Replaced"].into_iter().enumerate() {
         let track = seed.track_id(track).unwrap();
@@ -398,20 +398,28 @@ fn f0463_a_script_moves_a_rack_with_the_lanes_and_keys_of_its_children() {
     let before = session.document().manifest().clone();
     let source = r#"
         tool({can:'destroy',run() {
-            const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+            const [trackId,targetTrackId,,oldKey] = nota.get_overview().tracks.map(t=>t.id);
             const report = nota.move_device_to_track({trackId,chain:'instrument',index:0,targetTrackId});
-            return [report,nota.get_rack({trackId:targetTrackId}).chains.map(c=>c.name)];
+            // The replaced rack listened to this track, so its key must be gone first.
+            nota.set_device_sidechain({trackId:oldKey,deviceIndex:0,sourceTrackId:targetTrackId});
+            return [report,nota.get_rack({trackId:targetTrackId}).chains.map(c=>c.name),
+                nota.list_automation({trackId:targetTrackId})];
         }});
     "#;
     let staged = stage(&host, &session, source, &cancel).unwrap();
     let result = host
         .commit_with_destroy_confirmation(&mut session, staged, &cancel)
         .unwrap();
+    let list = r#"tool({can:'read',run() {
+        return nota.list_automation({trackId:nota.get_overview().tracks[0].id});
+    }});"#;
+    let listed = stage(&host, &session, list, &cancel).unwrap();
+    let listed = host.commit(&mut session, listed, &cancel).unwrap().result;
     assert_eq!(
         result.result,
         json!([
             {"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":true},
-            ["Moving"]
+            ["Moving"], listed
         ])
     );
     let track = &session.document().manifest()["tracks"][0];
