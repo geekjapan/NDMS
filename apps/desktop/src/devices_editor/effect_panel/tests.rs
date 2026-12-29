@@ -1521,3 +1521,5 @@ fn reentering_a_dial_after_enter_replaces_the_text_and_tab_preserves_other_value
     let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
     assert!((params[0].as_f64().unwrap() - 4. / 23.).abs() < 1e-6);
 }
+
+pub(super) mod eq_pcm;
