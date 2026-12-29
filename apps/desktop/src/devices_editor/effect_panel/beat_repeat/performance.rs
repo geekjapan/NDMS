@@ -191,6 +191,7 @@ fn grid_preserves_legacy_triplets_and_filter_type_enables_filter_in_one_edit() {
         assert!(!edits.is_empty(), "{text}");
         song.apply_manual(song.stamp(), &edits).unwrap();
     };
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "2 bars · 120 BPM");
     select(&mut song, "Gate");
     assert_eq!(
         song.document().manifest()["tracks"][0]["devices"][0]["params"][13],
@@ -216,8 +217,13 @@ fn grid_preserves_legacy_triplets_and_filter_type_enables_filter_in_one_edit() {
         "Capture 1/32T · slice 42 ms",
     );
     assert!(click(&song, "Filter").is_empty());
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "Repeats unfiltered");
     let before = song.document().manifest().clone();
     select(&mut song, "HP");
+    text_position(
+        &frame(&ctx, &song, vec![]).0.shapes,
+        "Repeats only · above 949 Hz",
+    );
     let raw = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
     assert_eq!(raw[10], 1.);
     assert_eq!(raw[18], 1.);

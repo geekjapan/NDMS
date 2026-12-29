@@ -40,6 +40,11 @@ impl Readings {
             .with(("compressor-meter", panel.stamp.generation, panel.card.id))
     }
     pub fn update(ui: &Ui, panel: &Panel<'_>) -> Self {
+        if panel.scope.len() >= super::HEADER && ui.is_rect_visible(ui.available_rect_before_wrap())
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let id = Self::id(ui, panel);
         let tick = (ui.input(|i| i.time) * 60.).round() as u64 + 1;
         let mut data = ui.data(|d| d.get_temp::<Self>(id)).unwrap_or(Self {

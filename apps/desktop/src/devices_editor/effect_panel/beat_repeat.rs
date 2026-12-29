@@ -192,8 +192,12 @@ fn repeat_state(ui: &mut Ui, panel: &Panel<'_>) {
     ui.label(state);
     if forced {
         ui.label(format!("Slice {:.0} ms · {:+.1} st", read(11), read(20)));
-    } else if read(24) > 0.5 {
-        ui.label(format!("Bar {:.0} · beat {:.1}", read(13), read(14)));
+    } else {
+        ui.label(format!(
+            "Bar {:.0} · beat {:.1}",
+            read(13).max(1.),
+            read(14).max(1.)
+        ));
     }
 }
 
@@ -228,15 +232,18 @@ fn capture(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, grid: f32, p
             .response;
         controls.automation(ui, panel, 2, &response, None);
     });
-    let bpm = observed(panel.scope, 12)
-        .filter(|b| *b > 1.)
-        .map_or_else(|| panel.preview_bpm(), f64::from);
+    let bpm = tempo(panel);
     ui.label(format!(
         "Capture {} · slice {:.0} ms",
         GRIDS[selected],
         f64::from(grid) * 60000. / bpm
     ));
-    ui.label(format!("{} repeats", passes - 1));
+    let interval = INTERVALS[choice(panel.value(0), 5)];
+    ui.label(format!(
+        "Every {interval} → {} repeat{}",
+        passes - 1,
+        if passes == 2 { "" } else { "s" }
+    ));
 }
 
 fn filter_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, later: usize) {
@@ -261,6 +268,12 @@ fn filter_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, late
             pitch - decay * (later - 1) as f64
         ));
     }
+}
+
+fn tempo(panel: &Panel<'_>) -> f64 {
+    observed(panel.scope, 12)
+        .filter(|b| *b > 1.)
+        .map_or_else(|| panel.preview_bpm().max(1.), f64::from)
 }
 
 fn timing(panel: &Panel<'_>) -> (f32, f32, f32) {
@@ -360,6 +373,27 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
         );
     }
     ui.label(format!("{window:.2} beats · capture / repeat / dry"));
+    let span = if window >= bar {
+        format!(
+            "{} bar{}",
+            window / bar,
+            if window == bar { "" } else { "s" }
+        )
+    } else {
+        format!("{window} beats")
+    };
+    let pass = if observed(panel.scope, 3) == Some(2.) {
+        format!(
+            " · repeat {:.0}",
+            (observed(panel.scope, 4).unwrap_or(2.) - 1.).max(1.)
+        )
+    } else {
+        String::new()
+    };
+    ui.label(format!(
+        "{span} · {} BPM{pass}",
+        (tempo(panel) * 100.).round() / 100.
+    ));
 }
 
 fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
@@ -547,6 +581,23 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, later: usize) {
         cutoff,
         width
     ));
+    let band = if !enabled {
+        "Repeats unfiltered".to_owned()
+    } else {
+        match mode {
+            0 => format!("Repeats only · below {cutoff:.0} Hz"),
+            1 => {
+                let edge = 2f64.powf(width * 0.5);
+                format!(
+                    "Repeats only · band {:.0}…{:.0} Hz",
+                    cutoff / edge,
+                    cutoff * edge
+                )
+            }
+            _ => format!("Repeats only · above {cutoff:.0} Hz"),
+        }
+    };
+    ui.label(band);
     panel.pad_fields(ui, &plot, [FILTER_FREQ, FILTER_WIDTH]);
 }
 

@@ -586,3 +586,25 @@ fn delay_displays_bypass_limits_and_preserves_linked_divisions_and_gain_edits() 
     song.undo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &before);
 }
+
+#[test]
+fn delay_uses_120_until_the_engine_reports_a_tempo() {
+    use super::super::tests::scope_frame;
+    let ctx = test_context();
+    let song = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,"transport":{"bpm":90},
+                "tracks":[{"type":0,"devices":[{"builtinKind":3}]}]
+            }))
+            .unwrap(),
+    );
+    assert_eq!(song.playback_tempo().unwrap().bpm_at(0.), 90.);
+    for (tempo, expected) in [(0., "L 1/8 · 250 ms"), (90., "L 1/8 · 333 ms")] {
+        let mut data = [0.; 11];
+        data[5] = tempo;
+        let (out, changes, _) = scope_frame(&ctx, &song, &data, 700., 1., vec![], super::show);
+        text_position(&out.shapes, expected);
+        assert!(changes.is_empty());
+    }
+}

@@ -306,7 +306,7 @@ fn beat_seconds(panel: &Panel<'_>) -> f64 {
         .get(5)
         .copied()
         .filter(|bpm| bpm.is_finite() && *bpm > 1.0)
-        .map_or_else(|| panel.preview_bpm(), f64::from);
+        .map_or(120., f64::from);
     60.0 / bpm
 }
 
