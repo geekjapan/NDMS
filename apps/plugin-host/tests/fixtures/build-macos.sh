@@ -4,22 +4,28 @@ set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
     { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ] &&
-        [ "$2" != "--vst2-instrument" ] && [ "$2" != "--au-instrument" ] &&
+        [ "$2" != "--vst2-instrument" ] && [ "$2" != "--au-instrument" ] && [ "$2" != "--au-editor" ] &&
         [ "$2" != "--vst2-editor" ] && [ "$2" != "--transport" ] &&
         [ "$2" != "--mode" ] && [ "$2" != "--mode-instrument" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --vst2-instrument | --au-instrument | --editor | --vst2-editor | --transport | --mode | --mode-instrument]" >&2
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --vst2-instrument | --au-instrument | --au-editor | --editor | --vst2-editor | --transport | --mode | --mode-instrument]" >&2
     exit 2
 fi
 
 fixture_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output_dir=$(CDPATH= cd -- "$1" && pwd)
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-if [ "$#" -eq 2 ] && [ "$2" = "--au-instrument" ]; then
+if [ "${2:-}" = "--au-instrument" ] || [ "${2:-}" = "--au-editor" ]; then
     bundle="$output_dir/NDMS Note.component"
+    if [ "$2" = "--au-editor" ]; then
+        bundle="$output_dir/NDMS Editor.component"
+        set -- -DNDMS_COCOA_FIXTURE -framework AppKit "$fixture_dir/au/editor.m"
+    else
+        set --
+    fi
     mkdir -p "$bundle/Contents/MacOS"
     cp "$fixture_dir/au/Info.plist" "$bundle/Contents/Info.plist"
     clang -bundle -O2 -framework AudioToolbox -framework CoreFoundation \
-        "$fixture_dir/au/note.c" -o "$bundle/Contents/MacOS/NDMSNote"
+        "$fixture_dir/au/note.c" "$@" -o "$bundle/Contents/MacOS/NDMSNote"
     printf '%s\n' "$bundle"
     exit
 fi

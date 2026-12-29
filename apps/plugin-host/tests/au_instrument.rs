@@ -7,6 +7,39 @@ use std::{path::Path, time::Duration};
 use ndms_plugins::{BLOCK_FRAMES, BinaryFormat, MidiEvent, PluginHost, StagedBinary, scan_binary};
 
 #[test]
+#[ignore = "requires a macOS GUI session and the self-built --au-editor fixture"]
+fn au_cocoa_factory_uses_the_active_unit_and_falls_back_on_nil_or_invalid_size() {
+    let path = std::env::var_os("NDMS_TEST_AU_EDITOR").unwrap();
+    let approval = StagedBinary::stage(BinaryFormat::Au, Path::new(&path))
+        .unwrap()
+        .approve();
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let id = "au:aumu:NDN1:Ndms".parse().unwrap();
+    let mut host =
+        PluginHost::open_binary_for_editor(worker, id, &approval, 48_000, Duration::from_secs(5))
+            .unwrap();
+    for (gain, native) in [(0.5, true), (0.25, false), (0.125, false), (0.75, true)] {
+        host.set_parameter(0, gain).unwrap();
+        host.set_parameter(7, 0.375).unwrap();
+        let view = host.open_editor().unwrap();
+        assert_eq!((view.width, view.height) == (337, 119), native);
+        assert_eq!(host.editor_status().unwrap(), Some(view));
+        host.close_editor().unwrap();
+        assert!(host.editor_status().unwrap().is_none());
+        let preset = host.save_state().unwrap();
+        host.set_parameter(0, 0.0).unwrap();
+        host.set_parameter(7, 0.0).unwrap();
+        host.restore_state(&preset).unwrap();
+        assert_eq!(host.parameter(0).unwrap(), gain);
+        assert_eq!(
+            host.parameter(7).unwrap(),
+            if native { gain } else { 0.375 }
+        );
+    }
+    host.close().unwrap();
+}
+
+#[test]
 #[ignore = "requires the self-built AU fixture bundle"]
 fn approved_au_instrument_scans_renders_and_restores_from_its_exact_bundle() {
     let path = std::env::var_os("NDMS_TEST_AU_INSTRUMENT_FIXTURE").unwrap();
