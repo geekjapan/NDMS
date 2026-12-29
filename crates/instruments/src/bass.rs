@@ -240,7 +240,35 @@ impl Bass {
     }
 }
 
+pub(super) fn automatable(index: usize) -> bool {
+    matches!(index, 0 | 1 | 4 | 7 | 10..=24 | 26..=32 | 34 | 36 | 37 | 39 | 40 | 42 | 43)
+}
+
 impl VoiceEngine for Bass {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if !automatable(index) {
+            return;
+        }
+        self.parameters[index] = value;
+        match index {
+            16..=19 => self
+                .filter
+                .set_subtractive(index - 16, value, self.sample_rate),
+            20..=23 => self
+                .amp
+                .set_subtractive(index - 20, value, self.sample_rate),
+            34 => self.bend = value,
+            36 => self.mod_wheel = value,
+            39 | 40 => self
+                .amp
+                .set_subtractive(index - 39 + 4, value, self.sample_rate),
+            42 | 43 => self
+                .filter
+                .set_subtractive(index - 42 + 4, value, self.sample_rate),
+            _ => {}
+        }
+    }
+
     fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
         Some(&mut self.pitch_preview)
     }

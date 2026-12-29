@@ -133,9 +133,11 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
+        (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
+        (6, _) if volt::automatable(index) => Some(id),
+        (7, _) if bass::automatable(index) => Some(id),
         (9, _) if operator::automatable(index) => Some(id),
         (5, "bend" | "cutoff")
-        | (6, "fil1freq")
         | (12, "bank" | "bank_switch" | "volume")
         | (16, "sym" | "dist" | "tremdepth" | "pedal") => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
@@ -146,6 +148,8 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
 /// Upper bound for the part of a voice release controlled by a normalized lane.
 pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
+        (0, Some("release")) => (0.002, 3.0),
+        (6 | 7, Some("release")) => (0.002, 5.0),
         (9, Some("arel" | "brel" | "crel" | "drel")) => (0.002, 8.0),
         _ => return 0,
     };

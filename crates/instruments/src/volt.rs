@@ -286,7 +286,7 @@ pub(crate) struct Volt {
     lfos: [Lfo; 2],
     lfo_states: [Phase; 2],
     locked_lfo: [bool; 2],
-    lfo_routed: bool,
+    matrix_lfo: bool,
     amp_pan: [[f32; 2]; 2],
     amp_level: [f32; 2],
     out_pan: [f32; 2],
@@ -322,6 +322,7 @@ pub(crate) struct Volt {
     partner_ratio: f64,
     partner_level: f64,
     last_pitch: f64,
+    macro_patch: [f64; 6],
     macro_destinations: [f64; 6],
     modulation: Vec<Modulation>,
     pitch_mod: bool,
@@ -521,10 +522,7 @@ impl Volt {
             ],
             lfo_states: [Phase::default(); 2],
             locked_lfo: [macro_patch[4] == 0.0, macro_patch[5] == 0.0],
-            lfo_routed: bipolar(Fil1LfoAmt) != 0.0
-                || bipolar(Fil2LfoAmt) != 0.0
-                || get(WheelLfo) != 0.0
-                || modulation.iter().any(|entry| matches!(entry.source, 2 | 3)),
+            matrix_lfo: modulation.iter().any(|entry| matches!(entry.source, 2 | 3)),
             amp_pan: [pan(get(Amp1Pan)), pan(get(Amp2Pan))],
             amp_level: [get(Amp1Level), get(Amp2Level)],
             out_pan: pan(get(OutPan)),
@@ -560,6 +558,7 @@ impl Volt {
             partner_ratio: (unison * 25.0 / 1200.0).exp2(),
             partner_level: f64::from((unison * 0.9) as f32),
             last_pitch: 0.0,
+            macro_patch,
             macro_destinations,
             pitch_mod: is_active(0) || is_active(1),
             level_mod: is_active(4),
@@ -674,6 +673,10 @@ impl Volt {
     }
 }
 
+pub(super) fn automatable(index: usize) -> bool {
+    matches!(index, 4 | 5 | 10..=14 | 16..=21 | 23..=44 | 46..=48 | 51 | 55 | 61 | 63 | 130 | 133..=138 | 142 | 144 | 145 | 147 | 148)
+}
+
 impl VoiceEngine for Volt {
     fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
         Some(&mut self.pitch_preview)
@@ -684,8 +687,61 @@ impl VoiceEngine for Volt {
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        if index == P::Fil1Freq as usize {
-            self.filters[0].cutoff = 20.0 * 900.0_f64.powf(f64::from(value));
+        let v = f64::from(value);
+        let bipolar = f64::from(value - 0.5) * 2.0;
+        match index {
+            4 | 10 => {
+                let osc = index / 6;
+                self.oscillators[osc].level = (v + self.macro_patch[osc]).clamp(0.0, 2.0) as f32;
+            }
+            5 | 11 => self.oscillators[index / 6].route = v,
+            12 => self.noise_level = (v + self.macro_patch[2]).clamp(0.0, 2.0) as f32,
+            13 => self.noise_color = v,
+            14 => self.noise_route = v,
+            16 => self.filters[0].cutoff = exp_map(value, 20.0, 18_000.0),
+            23 => {
+                self.filters[1].cutoff =
+                    20.0 * 900.0_f64.powf((v + self.macro_patch[3]).clamp(0.0, 1.0))
+            }
+            17 | 24 => self.filters[usize::from(index == 24)].resonance = v,
+            18 | 25 => self.filters[usize::from(index == 25)].env = bipolar,
+            19 | 26 => {
+                self.filters[usize::from(index == 26)].lfo = bipolar;
+            }
+            20 | 27 => self.filters[usize::from(index == 27)].key = v,
+            21 => self.to_filter_two = v,
+            28..=31 => self
+                .filter_envelope
+                .set_subtractive(index - 28, value, self.rate),
+            32 | 34 => self.amp_pan[(index - 32) / 2] = pan(value),
+            33 | 35 => self.amp_level[(index - 33) / 2] = value,
+            36..=39 => self.amp.set_subtractive(index - 36, value, self.rate),
+            40 | 41 => self.lfos[index - 40].free_step = exp_map(value, 0.05, 20.0) / self.rate,
+            42 => self.volume = value,
+            43 => self.vibrato_step = exp_map(value, 0.1, 12.0) / self.rate,
+            44 => self.vibrato_depth = v * 50.0,
+            46 => self.glide = glide(value, self.rate),
+            47 => self.velocity_amp = value,
+            48 => self.velocity_filter = value,
+            51 | 55 => self.lfos[usize::from(index == 55)].depth = v,
+            61 => {
+                self.mod_wheel = value;
+                self.preset_wheel = value;
+            }
+            63 => self.out_pan = pan(value),
+            130 => self.bend_ratio = pitch_ratio(bipolar * f64::from(self.bend_range)),
+            133 | 134 => self.oscillators[index - 133].shape = v,
+            135 | 136 => self.oscillators[index - 135].pulse = 0.05 + 0.9 * v,
+            137 => self.filter_drive = Saturation::new(value, 12.0),
+            138 => self.out_drive = Saturation::new(value, 8.0),
+            142 => {
+                self.wheel_lfo = value;
+            }
+            144 | 145 => self.amp.set_subtractive(index - 144 + 4, value, self.rate),
+            147 | 148 => self
+                .filter_envelope
+                .set_subtractive(index - 147 + 4, value, self.rate),
+            _ => {}
         }
     }
 
@@ -848,8 +904,8 @@ impl VoiceEngine for Volt {
             .rposition(|voice| voice.amp.stage != Stage::Off);
         let Some(last_active) = last_active else {
             self.envelope_trace = IDLE_ENVELOPE_PAIR;
-            // Routing, vibrato depth and noise level change only when a new Volt is prepared.
-            if self.lfo_routed {
+            if self.matrix_lfo || self.wheel_lfo != 0.0 || self.filters.iter().any(|f| f.lfo != 0.0)
+            {
                 for _ in 0..output.len() {
                     self.lfo_states[0].advance(lfo_steps[0]);
                     self.lfo_states[1].advance(lfo_steps[1]);

@@ -235,6 +235,17 @@ pub struct Adsr {
 }
 
 impl Adsr {
+    pub fn set_subtractive(&mut self, stage: usize, value: f32, sample_rate: f64) {
+        match stage {
+            0 => self.attack = rate(value, 0.001, 2.0, sample_rate),
+            1 => self.decay = rate(value, 0.002, 4.0, sample_rate),
+            2 => self.sustain = value,
+            3 => self.release = rate(value, 0.002, 5.0, sample_rate),
+            4 | 5 => self.bends[stage - 3] = ((value - 0.5) * 2.0 + self.bends[0]).clamp(-1.0, 1.0),
+            _ => {}
+        }
+    }
+
     pub fn tail_frames(&self) -> u64 {
         release_frames(self.release)
     }
