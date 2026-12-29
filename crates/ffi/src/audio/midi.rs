@@ -439,10 +439,8 @@ impl MidiState {
         };
         port.removed = true;
         port.parser = Parser::default();
-        self.decoder[port.source as usize] = Mpe::new(self.mpe, self.bend_range);
-        self.identity[port.source as usize] = None;
-        self.instrument
-            .retain(|(origin, _, _)| *origin != port.source);
+        let source = port.source;
+        self.clear_input_events(source);
         GENERATION.fetch_add(1, Relaxed);
         true
     }
@@ -528,8 +526,12 @@ impl MidiState {
     }
 
     fn invalidate_input(&mut self, source: i32) {
+        self.input_releases[source as usize] = true;
+        self.clear_input_events(source);
+    }
+
+    fn clear_input_events(&mut self, source: i32) {
         let index = source as usize;
-        self.input_releases[index] = true;
         self.decoder[index] = Mpe::new(self.mpe, self.bend_range);
         self.instrument.retain(|(origin, _, _)| *origin != source);
         self.controls.retain(|(origin, _)| *origin != source);
