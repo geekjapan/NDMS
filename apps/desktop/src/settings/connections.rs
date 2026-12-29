@@ -4,6 +4,7 @@
 mod github;
 #[cfg(test)]
 mod tests;
+mod vault;
 
 use super::Translation;
 use eframe::egui;
@@ -134,7 +135,7 @@ impl Connections {
             client: Some(Client {
                 id: id.to_owned(),
                 http: Arc::new(github::agent()),
-                vault: None,
+                vault: vault::system(id),
             }),
             account: None,
             job: None,
