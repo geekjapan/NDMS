@@ -20,11 +20,13 @@ use crate::{HistoryError, fs as io};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod annotation;
 mod changes;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod index_edit;
 
 pub use changes::{VersionChanges, VersionSidecar};
 
-const INDEX: &str = ".history/versions.json";
-const MANIFEST: &str = "project.json";
+pub(super) const INDEX: &str = ".history/versions.json";
+pub(super) const MANIFEST: &str = "project.json";
 const MAX_INDEX: u64 = 16 * 1024 * 1024;
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 const MAX_COMPRESSED: u64 = MAX_OBJECT + 1024 * 1024;
@@ -103,11 +105,32 @@ pub fn annotate_version(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = annotation;
-        if !expected.versions.iter().any(|version| version.id == id) {
-            return Err(HistoryError::UnknownVersion(id.into()));
-        }
-        Err(HistoryError::UnsupportedAnnotation(root))
+        index_edit::edit(&root, expected, |index| annotate(index, id, annotation))
+    }
+}
+
+/// Removes reviewed versions from the index. The current version and all stored files stay.
+pub fn remove_versions(
+    bundle: &Path,
+    expected: &HistoryIndex,
+    ids: &[String],
+) -> Result<HistoryIndex, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let bundle = io::lock_directory(&root)?;
+        edit_index_locked(
+            &root,
+            &bundle,
+            expected,
+            |index| remove(index, ids),
+            |_| Ok(()),
+        )
+        .map(|(index, ())| index)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        index_edit::edit(&root, expected, |index| remove(index, ids))
     }
 }
 
@@ -151,7 +174,6 @@ fn annotate_version_at(
     .map(|(index, ())| index)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn annotate(
     index: &mut HistoryIndex,
     id: &str,
@@ -175,7 +197,6 @@ pub(super) fn annotate(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn remove(index: &mut HistoryIndex, ids: &[String]) -> Result<(), HistoryError> {
     let parents: HashMap<_, _> = index
         .versions
@@ -911,6 +932,33 @@ fn object_path(hash: &str) -> PathBuf {
         .join("objects")
         .join(&hash[..2])
         .join(format!("{}.br", &hash[2..]))
+}
+
+/// Whether a version in `project` holds the content of a top-level file of `bundle`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn holds_file(
+    project: &Path,
+    index: &HistoryIndex,
+    bundle: &Path,
+    file: &Path,
+) -> Result<bool, HistoryError> {
+    let Some(name) = file.to_str().filter(|name| snapshot_name(name)) else {
+        return Ok(false);
+    };
+    let bytes = match io::read_bounded(
+        io::required_file(bundle, file)?,
+        &bundle.join(file),
+        MAX_OBJECT,
+    ) {
+        Err(HistoryError::SizeLimit(_)) => return Ok(false),
+        bytes => bytes?,
+    };
+    let hash = blob_hash(&bytes);
+    Ok(index
+        .versions
+        .iter()
+        .any(|version| version.files.get(name) == Some(&hash))
+        && read_object(project, &hash, MAX_OBJECT).is_ok_and(|stored| stored == bytes))
 }
 
 fn read_object(root: &Path, hash: &str, budget: u64) -> Result<Vec<u8>, HistoryError> {

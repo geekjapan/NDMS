@@ -528,6 +528,8 @@ pub enum PluginError {
     InvalidRequest(&'static str),
     #[error("plugin worker timed out")]
     Timeout,
+    #[error("plugin request was cancelled")]
+    Cancelled,
     #[error("plugin worker exited with {0}")]
     WorkerExit(std::process::ExitStatus),
     #[error("plugin worker failed: {0}")]

@@ -223,13 +223,15 @@ fn approve(ui: &mut Harness, request: RackHostedRequest, binary: ApprovedBinary)
 #[test]
 #[ignore = "requires self-built mode VST3 and capture VST2 instruments and sibling ndms-plugin-host"]
 fn f1858_bounce_restores_nested_voice_and_cuts_latency_at_the_range_end() {
+    // Nota runs plug-ins in its own process, so a print has only the latency that they report
+    // (TrackFreezer.cs:107-124). The 64 frames that NDMS holds for its worker are left out.
     for (env, id, delay) in [
         (
             "NDMS_TEST_VST3_MODE_NOTE",
             "vst3:4e444d53544553544e4f544556335431",
-            80,
+            16,
         ),
-        ("NDMS_TEST_CAPTURE_VOICE", "vst2:4e434150", 64),
+        ("NDMS_TEST_CAPTURE_VOICE", "vst2:4e434150", 0),
     ] {
         let (id, binary) = fixture(env, id);
         let (mut ui, request) = rack_project(true, id, state(id, &binary, 0.25));
@@ -292,12 +294,36 @@ fn f1858_effect_in_an_instrument_slot_cannot_commit_a_silent_capture() {
 
 #[test]
 #[ignore = "requires the self-built VST2 capture voice and sibling ndms-plugin-host"]
-fn f1858_rack_processing_timeout_aborts_freeze_and_paste() {
+fn f1858_a_stalled_rack_voice_is_awaited_until_cancelled() {
+    // Nota renders in place without a time limit (AudioExporter.cs:148).
     let (id, binary) = fixture("NDMS_TEST_CAPTURE_VOICE", "vst2:4e434150");
     let (mut ui, request) = rack_project(true, id, state(id, &binary, 0.875));
     bounce_tests::select_range(&mut ui, "Rack", 1., 2.);
     approve(&mut ui, request, binary);
-    assert_blocked(&mut ui, "timed out");
+    let stamp = ui.workspace().session.stamp();
+    let before = manifest(&ui).clone();
+    for action in [
+        Action::TrackFreeze(
+            stamp,
+            crate::freeze::Edit::Freeze,
+            vec![ui.workspace().session.track_id(0).unwrap()],
+        ),
+        Action::PasteBounced(stamp, None),
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+        let limit = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < limit {
+            ui.app.tick_freeze(&ui.ctx);
+            assert!(ui.app.freeze.is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ui.app.dispatch(Action::CancelFreeze, &ui.ctx);
+        finish(&mut ui);
+        let notice = ui.app.notice.as_ref().unwrap();
+        assert!(!notice.error, "{}", notice.message);
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+        assert_eq!(manifest(&ui), &before);
+    }
 }
 
 #[test]
@@ -346,7 +372,8 @@ fn f1858_pad_voice_and_effect_need_independent_approval_and_both_restore() {
     let printed = bounce_tests::print_pcm(&ui);
     assert_eq!(printed.len(), 24000);
     for (index, frame) in printed.iter().enumerate() {
-        let active = (173..229).contains(&index) || index >= 23920;
+        // Both plug-ins report 16 frames, and the print keeps no worker block of either.
+        let active = (45..101).contains(&index) || index >= 23792;
         assert_eq!(
             *frame,
             [if active { 0.03125 } else { 0. }; 2],
