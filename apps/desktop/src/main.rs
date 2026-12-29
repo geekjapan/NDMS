@@ -786,6 +786,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(storage);
         app
     }
 
@@ -5599,6 +5600,7 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
+        let count_in_bars = self.recording.count_in_bars();
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -5763,6 +5765,10 @@ impl WindowApp for Desktop {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
         if let Some(storage) = storage {
+            let changed_count_in = self.recording.count_in_bars() != count_in_bars;
+            if changed_count_in {
+                eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
+            }
             let changed_preferences = self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
@@ -5772,7 +5778,10 @@ impl WindowApp for Desktop {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
-            if self.playback.save_custom_approvals(storage) || saved_profile || changed_preferences
+            if self.playback.save_custom_approvals(storage)
+                || saved_profile
+                || changed_preferences
+                || changed_count_in
             {
                 storage.flush();
             }
@@ -5858,6 +5867,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         eframe::set_value(storage, "preferences", &self.settings.current);
+        eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
         eframe::set_value(
             storage,
             "loop_record_replace",

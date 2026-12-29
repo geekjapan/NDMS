@@ -318,6 +318,37 @@ impl RecordingState {
         self.settings.count_in_bars = bars;
     }
 
+    pub(crate) fn restore_count_in(&mut self, storage: Option<&dyn eframe::Storage>) {
+        self.settings.count_in_bars = storage
+            .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
+            .unwrap_or_default()
+            .clamp(0, 4) as u8;
+    }
+
+    pub(crate) fn count_in_bars(&self) -> u8 {
+        self.settings.count_in_bars
+    }
+
+    pub(crate) fn show_count_in(&mut self, ui: &mut Ui, language: Language) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(language.text("Count-in"));
+            for (bars, label) in [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")] {
+                let label = language.text(label);
+                let bars_now = &mut self.settings.count_in_bars;
+                let response = ui.selectable_value(bars_now, bars, label);
+                let selected = *bars_now == bars;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        response.enabled(),
+                        selected,
+                        label,
+                    )
+                });
+            }
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pending_slot(
         &mut self,
@@ -1560,10 +1591,7 @@ impl RecordingState {
         let playing = playback.playing;
         let gamepad = preferences.gamepad_input_enabled();
         let language = preferences.ui_language();
-        ui.horizontal(|ui| {
-            ui.label("Count-in bars");
-            ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
-        });
+        self.show_count_in(ui, language);
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
         if self.settings.session_slots {
             ui.label(secondary(

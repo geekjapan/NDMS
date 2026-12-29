@@ -763,6 +763,9 @@ impl Language {
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
+            "Count-in" => "カウントイン",
+            "1 bar" => "1 小節",
+            "2 bars" => "2 小節",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
             "16 bars" => "16 小節",

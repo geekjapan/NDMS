@@ -349,7 +349,7 @@ impl Bar<'_> {
                     self.app.workspace.as_ref().unwrap(),
                     &mut self.app.playback,
                     &mut self.app.settings,
-                    self.blocked,
+                    (!self.blocked).then_some(&mut self.app.recording),
                     actions,
                 );
             }

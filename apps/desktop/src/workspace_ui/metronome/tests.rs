@@ -73,6 +73,25 @@ fn transport_at_width(
 }
 
 #[test]
+fn f0148_metronome_options_set_the_recording_count_in() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(ProjectDocument::new(), &ctx);
+    let bar = transport_frame(&ctx, &mut app, vec![]);
+    let open = transport_frame(&ctx, &mut app, vec![activate(&bar, "Metronome settings")]);
+    let options = transport_frame(&ctx, &mut app, vec![activate(&open, "Options")]);
+    transport_frame(&ctx, &mut app, vec![activate(&options, "2 bars")]);
+    let output = transport_frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        node(&output, "2 bars").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
 fn transport_fit_preserves_click_sounds_tab_and_meter_target_when_resizing() {
     let ctx = Context::default();
     ctx.enable_accesskit();
