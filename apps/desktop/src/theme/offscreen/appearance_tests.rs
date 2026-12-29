@@ -769,3 +769,53 @@ fn f1984_settings_switch_uses_the_skin_for_both_positions() {
         }
     }
 }
+
+#[test]
+fn f1916_text_size_changes_editors_but_keeps_device_card_text_fixed() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = sample_desktop(false, ThemePreviewSurface::DeviceRack);
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850., 1400.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("outside").show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut "Input".to_owned());
+                    ui.label(theme::digits("Readout", 12.));
+                });
+                draw(&mut app, ctx, ThemePreviewSurface::DeviceRack);
+            },
+        )
+    };
+    theme::install_offscreen(&ctx, false);
+    let closed = frame(vec![]);
+    frame(vec![widget(&closed, "Synth", Action::Click)]);
+    for (step, _) in theme::TEXT_STEPS {
+        theme::apply_appearance(
+            &ctx,
+            false,
+            theme::Appearance {
+                text_step: step,
+                ..Default::default()
+            },
+        );
+        let output = frame(vec![]);
+        assert_eq!(theme::numeric(12.).size, 12. + f32::from(step));
+        for (label, size) in [
+            ("Synth", 13.),
+            ("Remove", 13.),
+            ("Input", 13. + f32::from(step)),
+            ("Readout", 12. + f32::from(step)),
+        ] {
+            assert!(
+                painted(&output, |s| matches!(s, Shape::Text(text)
+                if text.galley.text() == label && text.galley.job.sections[0].format.font_id.size == size)),
+                "{label} should have size {size} at step {step}"
+            );
+        }
+    }
+}

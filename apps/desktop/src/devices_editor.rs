@@ -1103,7 +1103,10 @@ impl DeviceEditor {
         };
         ui.scope_builder(
             egui::UiBuilder::new().id((id, chain.session.stamp().generation, card.id)),
-            |ui| self.card_contents(ui, card, chain, commands, dock, placement),
+            |ui| {
+                let _text = theme::device_card_text(ui);
+                self.card_contents(ui, card, chain, commands, dock, placement);
+            },
         )
         .response
         .rect
@@ -1476,7 +1479,10 @@ impl DeviceEditor {
         if remove {
             self.remove_cards(chain, &[card], commands);
         }
-        let mut draw = |ui: &mut Ui| self.modular_body(ui, card, chain, size, commands);
+        let mut draw = |ui: &mut Ui| {
+            let _text = theme::device_card_text(ui);
+            self.modular_body(ui, card, chain, size, commands);
+        };
         let cv_control = if capture_cv
             && ui.is_enabled()
             && !rack
