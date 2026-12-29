@@ -12,7 +12,7 @@ use crate::sample_load::SharedSample;
 use super::{Command, DeviceKind, Resolved, Value, json};
 
 const SLUG: &str = "nota-sampler";
-const GUIDE: &str = "Sample readouts, positions in seconds, and waveform tools require owner-shared metadata for this prepared sample. The owner can share it on the desktop or approve an MCP sample load. Raw controls are normalized from 0 to 1.";
+const GUIDE: &str = "Sample readouts, positions in seconds, and waveform tools require owner-shared metadata for this prepared sample. The owner can share it on the desktop or approve an MCP sample load. live needs shared diagnostics and is null otherwise. Raw controls are normalized from 0 to 1.";
 const SET_GUIDE: &str = "Numbers clamp to the supported range. Sustain and volume at or below -99 dB mute. Setting envOctaves enables envToCutoff unless explicitly set. detectRoot requires a note detected on the owner-approved sample and shared metadata. An explicit root wins.";
 
 const LOOPS: [&str; 4] = ["Off", "Fwd", "Ping", "Rev"];
@@ -21,6 +21,11 @@ const VOICES: [&str; 3] = ["Poly 16", "Mono", "Choke"];
 const NOTES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
+
+const STAGES: [&str; 4] = ["attack", "decay", "sustain", "release"];
+const MAX_VOICES: i32 = 16;
+/// The first scope values. The peak after them clears on reading and belongs to the desktop meter.
+const LIVE_VALUES: usize = 6;
 
 #[derive(Clone, Copy)]
 enum Scale {
@@ -301,6 +306,7 @@ pub(super) fn changes(
         let mut env_to_cutoff = None;
         let (mut trim_silence, mut snap_to_zero) = (false, false);
         let mut detect_root = false;
+        let mut unusable = Vec::new();
         for (key, value) in fields {
             let error = |message: &str| format!("values.{key}: {message}");
             if let Some(&(_, id, scale, _, _)) = NUMBERS.iter().find(|entry| entry.0 == key) {
@@ -312,9 +318,10 @@ pub(super) fn changes(
                     .filter(|number| number.is_finite())
                     .ok_or_else(|| error("expected a finite number"))?;
                 if matches!(scale, Scale::Position) && duration <= 0. {
-                    return Err(error(
+                    unusable.push(error(
                         "requires owner-shared sample metadata for this prepared sample",
                     ));
+                    continue;
                 }
                 changes.insert(id, scale.normalized(value, duration));
                 continue;
@@ -339,16 +346,23 @@ pub(super) fn changes(
                         "none" | "one-shot" => "off",
                         other => other,
                     };
-                    let idx = choice(name, &LOOPS)
-                        .ok_or_else(|| error("expected Off, Fwd, Ping or Rev"))?;
-                    changes.insert("loopmode", [0., 0.5, 1., 0.5][idx]);
-                    changes.insert("reverse", f64::from(u8::from(idx == 3)));
+                    if let Some(idx) = choice(name, &LOOPS) {
+                        changes.insert("loopmode", [0., 0.5, 1., 0.5][idx]);
+                        changes.insert("reverse", f64::from(u8::from(idx == 3)));
+                    } else {
+                        unusable.push(error("expected Off, Fwd, Ping or Rev"));
+                    }
                 }
                 "reverse" => reverse = Some(boolean()?),
                 "trimSilence" => trim_silence = boolean()?,
                 "snapToZero" => snap_to_zero = boolean()?,
                 "detectRoot" => detect_root = boolean()?,
-                "root" => root = Some(root_note(value).ok_or_else(|| error(MIDI_ROOT))?),
+                "root" => {
+                    root = root_note(value);
+                    if root.is_none() {
+                        unusable.push(error(MIDI_ROOT));
+                    }
+                }
                 "filter" => {
                     let value = label()?;
                     let name = match value.as_str() {
@@ -359,19 +373,21 @@ pub(super) fn changes(
                     };
                     if name == "notch" {
                         changes.insert("filternotch", 1.);
-                    } else {
-                        let idx = choice(name, &FILTERS)
-                            .ok_or_else(|| error("expected Off, LP, HP, BP or Notch"))?;
+                    } else if let Some(idx) = choice(name, &FILTERS) {
                         changes.insert("filternotch", 0.);
                         changes.insert("filtertype", idx as f64 / 3.);
+                    } else {
+                        unusable.push(error("expected Off, LP, HP, BP or Notch"));
                     }
                 }
                 "envToCutoff" => env_to_cutoff = Some(boolean()?),
                 "voices" => {
                     let value = label()?;
-                    let idx = choice(&value, &VOICES)
-                        .ok_or_else(|| error("expected Poly, Mono or Choke"))?;
-                    changes.insert("voicemode", idx as f64 / 2.);
+                    if let Some(idx) = choice(&value, &VOICES) {
+                        changes.insert("voicemode", idx as f64 / 2.);
+                    } else {
+                        unusable.push(error("expected Poly, Mono or Choke"));
+                    }
                 }
                 _ => return Err(error("unknown field")),
             }
@@ -384,14 +400,27 @@ pub(super) fn changes(
         {
             changes.insert("envcutoff", f64::from(u8::from(value)));
         }
-        if detect_root && root.is_none() {
-            root = Some(sample.and_then(|sample| sample.detected_root).ok_or(
-                "values.detectRoot: no owner-shared note detected in the original sample file name",
-            )?);
+        if detect_root && fields.get("root").is_none_or(Value::is_null) {
+            root = sample.and_then(|sample| sample.detected_root);
+            if root.is_none() {
+                unusable.push(
+                    "values.detectRoot: no owner-shared note detected in the original sample file name"
+                        .into(),
+                );
+            }
         }
-        if trim_silence || snap_to_zero {
-            let audio = asset.map(PreparedAudio::audio).filter(|audio| audio.frames.len() >= 2)
-                .ok_or("values: trimSilence and snapToZero require an owner-approved prepared in-memory sample of at least two frames")?;
+        let audio = asset
+            .map(PreparedAudio::audio)
+            .filter(|audio| audio.frames.len() >= 2);
+        if (trim_silence || snap_to_zero) && audio.is_none() {
+            unusable.push("values: trimSilence and snapToZero require an owner-approved prepared in-memory sample of at least two frames".into());
+        }
+        // Nota names every value it cannot use and puts the whole call back
+        // (SampleTools.cs:232, DeviceInterfaceTools.cs:281-288).
+        if !unusable.is_empty() {
+            return Err(unusable.join("; "));
+        }
+        if let Some(audio) = audio.filter(|_| trim_silence || snap_to_zero) {
             if trim_silence && let Some((start, end)) = trim(audio) {
                 changes.insert("start", start);
                 changes.insert("end", end);
@@ -455,12 +484,28 @@ fn rounded(value: f64, digits: i32) -> f64 {
     (value * scale).round_ties_even() / scale
 }
 
+/// The loudest voice as the instrument last reported it (SampleTools.cs:107-114).
+fn live(scope: &[f32; LIVE_VALUES]) -> Value {
+    let [voices, position, envelope, stage, note, cutoff] = scope.map(f64::from);
+    let stage = (stage >= 0.).then_some(stage as usize);
+    let note = (note >= 0.).then(|| note.round_ties_even() as u8);
+    json!({
+        "activeVoices":voices as i32, "maxVoices":MAX_VOICES,
+        "playPosition":rounded(position, 3),
+        "stage":stage.and_then(|stage| STAGES.get(stage)).unwrap_or(&"idle"),
+        "envelope":rounded(envelope, 3),
+        "note":note.map_or_else(|| "—".into(), note_name),
+        "cutoffHz":rounded(cutoff, 0),
+    })
+}
+
 pub(super) fn state(
     view: &mut Value,
     target: &Resolved<'_>,
     parameters: &[Value],
     sample: Option<SharedSample<'_>>,
 ) {
+    let scope = target.read_instrument_scope::<LIVE_VALUES>();
     let asset = sample.map(|sample| sample.asset);
     let detected = sample
         .and_then(|sample| sample.detected_root)
@@ -522,7 +567,7 @@ pub(super) fn state(
         "durationSec":rounded(duration,3),"channels":asset.map_or(0,PreparedAudio::channels),
         "sampleRate":asset.map_or(0,|asset| asset.audio().sample_rate),"detectedRoot":detected.as_deref().unwrap_or("—"),
         "soundStartSec":rounded(sound_start*duration,3),"soundEndSec":rounded(sound_end*duration,3),
-        "values":values,"live":null
+        "values":values,"live":scope.as_ref().map(live)
     });
 }
 
@@ -591,6 +636,84 @@ mod tests {
         assert_eq!(changed["readouts"]["values"]["rootMidi"], 47);
         session.undo(session.stamp()).unwrap();
         assert_eq!(read(&session, &device, true), original);
+    }
+
+    #[test]
+    fn sampler_profile_names_every_unusable_value_and_changes_nothing() {
+        let (mut session, track) = session();
+        let device = json!({"track":track,"chain":"instrument"});
+        let original = read(&session, &device, true);
+        let stamp = session.stamp();
+        let error = edit(
+            &mut session,
+            json!({"device":device,"values":{
+                "gainDb":6,"startSec":0.5,"loop":"spiral","root":"H2","filter":"comb",
+                "voices":"Duo","trimSilence":true,"detectRoot":true
+            }}),
+        )
+        .unwrap_err();
+        for name in [
+            "startSec",
+            "loop",
+            "root",
+            "filter",
+            "voices",
+            "trimSilence",
+        ] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        assert!(!error.contains("gainDb"), "{error}");
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(read(&session, &device, true), original);
+    }
+
+    #[test]
+    fn sampler_profile_reads_the_loudest_voice_while_diagnostics_are_shared() {
+        use ndms_instruments::Instrument;
+
+        let (session, track) = session();
+        let device = json!({"track":track,"chain":"instrument"});
+        let row = &session.document().manifest()["tracks"][0];
+        let mut instrument = Instrument::prepare(session.document(), row, 48_000).unwrap();
+        let scope = instrument.observe_synth_scope().unwrap();
+        let host = |playing| HostPublications {
+            instruments: Some(crate::host_request::InstrumentView {
+                stamp: session.stamp(),
+                playing,
+                sample_rate: 48_000,
+                read: Arc::new({
+                    let scope = scope.clone();
+                    move |_: &ProjectSession, _| Some(scope.clone())
+                }),
+            }),
+            ..Default::default()
+        };
+        let live = |host: &HostPublications| {
+            let args = json!({"device":device});
+            let view = super::super::query(
+                "get_device_state",
+                &args,
+                &session,
+                TransportView::default(),
+                host,
+            );
+            view.unwrap()["readouts"]["live"].clone()
+        };
+        assert_eq!(live(&HostPublications::default()), Value::Null);
+        assert_eq!(
+            live(&host(true)),
+            Value::Null,
+            "from another transport state"
+        );
+        let idle = json!({"activeVoices":0,"maxVoices":16,"playPosition":-1.,"stage":"idle",
+            "envelope":0.,"note":"—","cutoffHz":-1.});
+        instrument.process(&mut [[0.; 2]; 64], &[]);
+        assert_eq!(live(&host(false)), idle);
+        assert_eq!(
+            super::live(&[3., 0.123_46, 0.75, 1., 61.4, 1234.4]),
+            json!({"activeVoices":3,"maxVoices":16,"playPosition":0.123,"stage":"decay",
+                "envelope":0.75,"note":"C#4","cutoffHz":1234.})
+        );
     }
 
     #[test]
