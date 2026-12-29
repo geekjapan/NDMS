@@ -7,7 +7,7 @@ use eframe::egui::{
 
 mod accent;
 mod builtin;
-mod glyph;
+pub(crate) mod glyph;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 pub(crate) mod menu;

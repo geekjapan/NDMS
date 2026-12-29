@@ -1043,13 +1043,14 @@ mod tests {
     fn custom_accent_accepts_hex_but_refuses_grey_and_state_colours() {
         let mut appearance = Appearance::default();
         let mut editor = AccentPicker::new(&appearance);
-        editor.apply_color(&mut appearance, parse_hex("#a3f").unwrap());
+        let english = Preferences::default().translation();
+        editor.apply_color(&mut appearance, parse_hex("#a3f").unwrap(), &english);
         assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
-        assert!(editor.error.is_none());
+        assert!(editor.note.as_ref().is_some_and(|(_, worn)| *worn));
 
         for invalid in ["#777777", "#F06A6E"] {
-            editor.apply_color(&mut appearance, parse_hex(invalid).unwrap());
-            assert!(editor.error.is_some());
+            editor.apply_color(&mut appearance, parse_hex(invalid).unwrap(), &english);
+            assert!(editor.note.as_ref().is_some_and(|(_, worn)| !worn));
             assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
         }
         for malformed in ["#1234", "#１12", "orange"] {
