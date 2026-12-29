@@ -242,7 +242,13 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
         (0..=80).map(|i| point(i as f64 * 0.75 - 60.0)).collect(),
         Stroke::new(1.8, role("VizInk")),
     ));
-    p.circle_filled(point(threshold), 4.0, role("TextSecondary"));
+    // CompViews.cs:152
+    let node = if plot.gesture.is_some() || plot.response.hovered() {
+        "Accent"
+    } else {
+        "TextSecondary"
+    };
+    p.circle_filled(point(threshold), 4.0, role(node));
     if let Some(&peak) = panel.scope.get(5).filter(|&&peak| peak > 0.001) {
         p.circle_filled(
             point(20.0 * f64::from(peak.min(1.0)).log10()),
@@ -377,6 +383,11 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
     let y = |db: f64| egui::lerp(rect.y_range(), (-db / 90.0).clamp(0.0, 1.0) as f32);
     let mut cutoffs = [panel.value(13), panel.value(14)];
     let mut q = panel.value(18);
+    // CompViews.cs:481
+    let aim = plot.gesture.map(|g| g.start);
+    let hot = aim
+        .or_else(|| plot.response.hover_pos())
+        .map(|at| usize::from((at.x - x(cutoffs[1])).abs() < (at.x - x(cutoffs[0])).abs()));
     if let Some(g) = plot.drag(ui) {
         let near =
             usize::from((g.start.x - x(cutoffs[1])).abs() < (g.start.x - x(cutoffs[0])).abs());
@@ -431,13 +442,14 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
         response,
         Stroke::new(1.5, role("TextSecondary")),
     ));
-    for cutoff in cutoffs {
-        p.vline(
-            x(cutoff),
-            rect.y_range(),
-            Stroke::new(1.0, role("BorderStrong")),
-        );
-        p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, role("TextSecondary"));
+    for (i, cutoff) in cutoffs.into_iter().enumerate() {
+        let [line, node] = if hot == Some(i) {
+            ["AccentBright", "Accent"].map(role)
+        } else {
+            ["BorderStrong", "TextSecondary"].map(role)
+        };
+        p.vline(x(cutoff), rect.y_range(), Stroke::new(1.0, line));
+        p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, node);
     }
     ui.label(format!("HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}"));
     if panel.value(15) >= 0.5 {
