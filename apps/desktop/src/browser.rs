@@ -937,7 +937,7 @@ impl BrowserState {
         if let Some(import) = self.committed_audio_imports.last() {
             let name = &import.name;
             let readiness = playback.graph_readiness(session);
-            let tr = &Translation::of(ctx);
+            let tr = &Translation::shared(ctx);
             let message = match readiness {
                 GraphReadiness::Preparing => {
                     ctx.request_repaint_after(Duration::from_millis(25));
@@ -1209,7 +1209,7 @@ impl BrowserState {
             } else {
                 egui::Layout::left_to_right(egui::Align::Min)
             };
-            let tr = &Translation::of(ui.ctx());
+            let tr = &Translation::shared(ui.ctx());
             ui.allocate_ui_with_layout(ui.available_size_before_wrap(), layout, |ui| {
                 self.show_rail(ui, right);
                 ui.vertical(|ui| {
@@ -1429,7 +1429,7 @@ impl BrowserState {
             vec2(40.0, ui.available_height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                let tr = Translation::of(ui.ctx());
+                let tr = Translation::shared(ui.ctx());
                 ui.spacing_mut().button_padding.x = 2.0;
                 ui.spacing_mut().item_spacing.y = 3.0;
                 egui::ScrollArea::vertical()
@@ -1526,7 +1526,7 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("sample-browser-query"),
@@ -2348,7 +2348,7 @@ impl BrowserState {
     }
 
     fn show_file_navigation(&mut self, ui: &mut Ui) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         if self.files.mode != Mode::Browse {
             return;
         }
@@ -2636,7 +2636,7 @@ impl BrowserState {
         start_beat: f64,
         path: PathBuf,
     ) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let display_path = kit_samples::Sound::find(&path)
             .and_then(kit_samples::Sound::path)
             .unwrap_or(&path);
@@ -2746,7 +2746,7 @@ impl BrowserState {
     }
 
     fn show_settings(&mut self, ui: &mut Ui) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         self.show_folder_settings(ui);
         ui.separator();
         let mut waveform = self.preferences.show_waveform != Some(false);
@@ -2819,7 +2819,7 @@ impl BrowserState {
     }
 
     fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let space = self.preview_row_focused(ui.ctx())
             && !blocked
             && ui.input_mut(audition::rows::take_space);
@@ -3194,7 +3194,7 @@ impl BrowserState {
         }
         let import_was_pending = self.pending.is_some();
         for request in std::mem::take(&mut self.requests) {
-            let tr = &Translation::of(ctx);
+            let tr = &Translation::shared(ctx);
             let result = match request {
                 Request::ChooseFile { new_track } => {
                     let destination = if new_track {
@@ -3892,7 +3892,7 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
 }
 
 fn sample_drop_options(ui: &mut Ui, warp_loops: &mut Option<bool>, match_key: &mut bool) -> bool {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let mut warp = *warp_loops != Some(false);
     let warp_changed = ui
         .checkbox(&mut warp, tr.text("Warp loops to project tempo"))
@@ -3923,7 +3923,7 @@ fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Pa
 }
 
 fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Option<PathBuf>) {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let Some(display_path) = browser_file_path(path, kit_samples::Sound::find(path)) else {
         return;
     };

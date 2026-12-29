@@ -165,7 +165,7 @@ impl Library {
     }
 
     pub(super) fn assignment_menu(&mut self, ui: &mut Ui, key: &str, editor: &mut Editor) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let mut change = None;
         let menu = ui.menu_button(tr.text("Tags"), |ui| {
             egui::ScrollArea::vertical()
@@ -223,7 +223,7 @@ impl Filter {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, library: &Library) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         self.retain_known(library);
         let choices = library.choices();
         let chips: Vec<_> = std::iter::once((tr.text("Favorites"), None))
@@ -375,7 +375,7 @@ impl Editor {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, library: &mut Library) -> bool {
-        let tr = &Translation::of(ctx);
+        let tr = &Translation::shared(ctx);
         if !self.open {
             return false;
         }

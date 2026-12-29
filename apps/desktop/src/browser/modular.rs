@@ -58,7 +58,7 @@ impl Browser {
         type_tags: bool,
         menu: impl FnOnce(&mut Ui),
     ) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let width = ui.available_width();
         let session = target.session;
         let track = target.selected_track.filter(|track| {

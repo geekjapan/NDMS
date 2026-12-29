@@ -157,7 +157,7 @@ impl Packs {
             project_focus(ui, response.header_response);
             1 + response.body_returned.unwrap_or_default()
         };
-        let title = Translation::of(ui.ctx()).text("Packs").to_owned();
+        let title = Translation::shared(ui.ctx()).text("Packs").to_owned();
         ui.indent("pack presets", |ui| {
             folder(ui, &title, &mut |ui| {
                 let mut rows = 0;

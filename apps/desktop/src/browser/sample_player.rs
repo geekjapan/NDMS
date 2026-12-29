@@ -51,7 +51,7 @@ impl Fit {
 
     /// Fit what follows the Play button into the rest of the row.
     pub(super) fn new(ui: &Ui, now: &str, total: &str, view: bool) -> Self {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let gap = ui.spacing().item_spacing.x;
         let padding = 2.0 * ui.spacing().button_padding.x;
         let button =
@@ -143,7 +143,7 @@ impl Preferences {
         voice: Option<&SamplePreview>,
         spectrum: Option<&mut bool>,
     ) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         use crate::workspace_ui::project_focus;
         let mut changed = false;
         let repeat = ui
@@ -173,7 +173,7 @@ impl Preferences {
     }
 
     fn volume_slider(&mut self, ui: &mut Ui, voice: Option<&SamplePreview>, width: f32) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let mut volume = self.volume();
         ui.spacing_mut().slider_width = width;
         let slider = ui.add(
@@ -198,7 +198,7 @@ fn volume_hint(tr: &Translation, volume: f32) -> String {
 }
 
 fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let button = ui
         .add_sized([24., 24.], egui::Button::new(""))
         .on_hover_text(volume_hint(tr, volume));
@@ -245,7 +245,7 @@ fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
 }
 
 pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str, fit: Fit) -> bool {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let caption = if fit.0 >= 1 { "●" } else { tr.text("Auto") };
     let button = ui.selectable_label(*auto, caption).on_hover_text(hint);
     button.widget_info(|| {
@@ -663,7 +663,7 @@ impl Player {
         preferences: &mut Preferences,
         spectrum: Option<&mut bool>,
     ) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
             && let Some(fraction) =
                 waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
@@ -734,7 +734,7 @@ pub(super) fn waveform(
     spectrum: bool,
     voice: Option<&SamplePreview>,
 ) -> Option<f64> {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, theme::WELL);

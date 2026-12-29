@@ -25,6 +25,7 @@ use std::{
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
+const SHARED: &str = "interface-translation";
 
 struct Reference {
     key: &'static str,
@@ -132,17 +133,6 @@ pub(crate) struct Translation {
 }
 
 impl Translation {
-    /// Makes this the language of everything drawn in `ctx`, for views without the settings.
-    pub(crate) fn remember(self, ctx: &egui::Context) {
-        ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, self));
-    }
-
-    /// The language of what `ctx` draws: English until one is remembered.
-    pub(crate) fn of(ctx: &egui::Context) -> Self {
-        ctx.data(|data| data.get_temp(egui::Id::NULL))
-            .unwrap_or_default()
-    }
-
     pub(crate) fn text<'a>(&'a self, label: &'a str) -> &'a str {
         match &self.pack {
             Some(pack) => pack
@@ -169,6 +159,16 @@ impl Translation {
             None if self.builtin == Language::Japanese => "ja",
             None => "en",
         }
+    }
+
+    /// Lets code that only has the egui context read the interface language of this frame.
+    pub(crate) fn share(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SHARED), Arc::new(self)));
+    }
+
+    pub(crate) fn shared(ctx: &egui::Context) -> Arc<Self> {
+        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
+            .unwrap_or_default()
     }
 
     pub(crate) fn uses_japanese(&self) -> bool {

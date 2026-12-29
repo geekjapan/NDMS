@@ -190,7 +190,7 @@ impl BrowserState {
     }
 
     pub(super) fn show_projects(&mut self, ui: &mut Ui, current: &Path) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.projects.query).id_salt("project-search"),

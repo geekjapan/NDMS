@@ -224,7 +224,8 @@ fn continuous_controllers_match_hardware_at_exact_wire_values() {
         pedal(1456, 63),
     ];
     let continuous = [
-        event(0, MidiEventKind::controller(128, 0.5)),
+        // Nota reads the wire's 14 bits over 8191 steps (MpeInput.cpp:39).
+        event(0, MidiEventKind::controller(128, 4096.0 / 8191.0)),
         event(1, MidiEventKind::controller(129, 95.0 / 127.0)),
         event(2, MidiEventKind::controller(1, 32.0 / 127.0)),
         event(3, MidiEventKind::controller(74, 92.0 / 127.0)),

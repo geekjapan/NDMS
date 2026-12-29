@@ -88,7 +88,7 @@ impl Plan {
     }
 
     pub(super) fn show_info(&self, ui: &mut Ui, audition: Option<&Audition>) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let title = self.preview.title();
         ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
             .on_hover_text(title);
@@ -251,7 +251,7 @@ impl DevicePreview {
     }
 
     pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let label = tr.format("Preview {0}", &[name]);
         let response = ui
             .add_enabled(

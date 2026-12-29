@@ -279,7 +279,7 @@ impl BrowserState {
     }
 
     pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         ui.label(theme::strong(tr.text("Sample folders"), 15.0));
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -401,7 +401,7 @@ impl BrowserState {
     }
 
     pub(super) fn folder_buttons(&self, ui: &mut Ui, root: &Path) -> Option<Action> {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let available = !self.folders.unavailable.contains(root);
         let can_set = available && self.sample_pack_folder().map(PathBuf::as_path) != Some(root);
         ui.horizontal_wrapped(|ui| {

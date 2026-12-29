@@ -507,7 +507,18 @@ fn f2204_scanned_vst2_instrument_replacement_and_history_keep_consent_local() {
 #[test]
 #[ignore = "requires self-built Linux VST3 effect, scanner and host"]
 fn f2252_audio_rack_uses_the_approved_insert_for_values_and_macro_ranges() {
+    check_audio_rack(false);
+}
+
+#[test]
+#[ignore = "requires self-built Linux VST3 effect, scanner and host"]
+fn f1659_master_rack_shares_an_approved_plugin_with_mcp_until_the_project_reopens() {
+    check_audio_rack(true);
+}
+
+fn check_audio_rack(on_master: bool) {
     use crate::devices_editor::RackHostedRequest;
+    use ndms_session::TrackId;
     let plugin = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
     let mut state = RackState::empty(RackKind::Audio);
     state.chains.push(Chain {
@@ -520,11 +531,13 @@ fn f2252_audio_rack_uses_the_approved_insert_for_values_and_macro_ranges() {
     let (doc, r) = ProjectDocument::new()
         .with_plugin_state(&state.encode().unwrap())
         .unwrap();
-    let doc = doc
-        .with_manifest(json!({
-            "formatVersion":39,"tracks":[{"type":0,"devices":[{"builtinKind":5,"state":r}]}]
-        }))
-        .unwrap();
+    let bus = json!({"devices":[{"builtinKind":5,"state":r}]});
+    let manifest = if on_master {
+        json!({"formatVersion":39,"tracks":[],"master":bus})
+    } else {
+        json!({"formatVersion":39,"tracks":[{"type":0,"devices":bus["devices"]}]})
+    };
+    let doc = doc.with_manifest(manifest).unwrap();
     let ctx = Context::default();
     let temp = tempfile::tempdir().unwrap();
     let mut app = start(&ctx, temp.path(), "plugins,devices,instruments", doc);
@@ -532,7 +545,8 @@ fn f2252_audio_rack_uses_the_approved_insert_for_values_and_macro_ranges() {
     app.mcp.host.plugins.parameters = true;
     app.mcp.host.plugins.permissions.edit_project = true;
     let current = &mut app.workspace.as_mut().unwrap().session;
-    let track = current.track_id(0).unwrap();
+    let track = current.track_id(0).unwrap_or(TrackId::MASTER);
+    assert_eq!(track == TrackId::MASTER, on_master);
     let rack = current.device_id(track, DeviceKind::Audio, 0).unwrap();
     let slot = Some(0);
     current
@@ -602,4 +616,31 @@ fn f2252_audio_rack_uses_the_approved_insert_for_values_and_macro_ranges() {
     assert_eq!(value(&read(&mut app, &ctx, &device)), 0.25);
     app.dispatch(crate::Action::Redo, &ctx);
     assert_eq!(value(&read(&mut app, &ctx, &device)), 0.75);
+
+    let path = temp.path().join("Shared.nota");
+    let saved = session(&app).rack_state(rack).unwrap();
+    // History restores the plug-in, but not the processing approval it had.
+    let remove = Command::EditRack {
+        rack,
+        edit: RackEdit::RemoveChain { chain: 0 },
+    };
+    app.dispatch(crate::Action::Commands(vec![remove]), &ctx);
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(session(&app).rack_state(rack).unwrap(), saved);
+    rejected(&read(&mut app, &ctx, &device));
+
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    app.replace(ProjectDocument::open(&path).unwrap(), &ctx);
+    let root = session(&app).device_id(track, DeviceKind::Audio, 0);
+    let Some(root) = root.or_else(|| {
+        let track = session(&app).track_id(0)?;
+        session(&app).device_id(track, DeviceKind::Audio, 0)
+    }) else {
+        panic!("the reopened project has its rack");
+    };
+    assert_eq!(session(&app).rack_state(root).unwrap(), saved);
+    // Reopening stops the server and forgets every approval.
+    app.start_mcp(&ctx);
+    rejected(&read(&mut app, &ctx, &device));
+    app.stop_mcp();
 }

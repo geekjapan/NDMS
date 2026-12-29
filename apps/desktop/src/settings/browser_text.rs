@@ -281,7 +281,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Switch preview waveform and spectrum" => "波形とスペクトラムを切り替え",
         "WAVE" => "波形",
         "SPEC" => "スペクトラム",
-        "Volume" => "音量",
         "Preview volume" => "試聴の音量",
         "Preview volume · {0} dB" => "試聴の音量 · {0} dB",
         "Auto preview" => "自動試聴",
@@ -474,7 +473,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "This factory preset has no self-contained preview." => {
             "このプリセットは単独では試聴できません。"
         }
-        "Master" => "マスター",
         "Hardware channels" => "ハードウェア入力",
         "Master output" => "マスター出力",
         "Unavailable track" => "使用できないトラック",
@@ -484,7 +482,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "No input" => "入力なし",
         "Ports and channels…" => "ポートとチャンネル…",
         "MIDI from" => "MIDI入力元",
-        "None" => "なし",
         "Working copy needs review. Recover the bundle manually." => {
             "作業用の写しを確認してください。プロジェクトは手作業で復元します。"
         }

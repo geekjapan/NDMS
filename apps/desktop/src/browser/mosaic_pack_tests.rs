@@ -208,7 +208,7 @@ fn f1273_installed_packs_are_listed_under_mosaic_and_load_without_a_file_being_w
     std::fs::rename(dir.path().join("Moved"), &samples).unwrap();
     assert_eq!(files(&samples), before);
 
-    language_tests::japanese().remember(&studio.ctx);
+    language_tests::japanese().share(&studio.ctx);
     assert!(studio.y("パック").is_some());
 }
 

@@ -169,7 +169,7 @@ impl Default for PluginView {
 
 impl PluginView {
     fn filters(&mut self, ui: &mut Ui, rows: &[Row], visibility: &Visibility) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let mut formats = BTreeSet::new();
         let mut vendors = BTreeMap::new();
         for row in rows.iter().filter(|row| row.enabled(visibility)) {
@@ -643,7 +643,7 @@ pub(super) fn view_menu(
     editor: &mut tags::Editor,
     extra: impl FnOnce(&mut Ui),
 ) -> bool {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let mut changed = false;
     let response = ui
         .menu_button("⋮", |ui| {
@@ -712,7 +712,7 @@ impl State {
         saved: &SavedLibrary,
         preview_rows: &mut Rows,
     ) -> (bool, Vec<Command>, Option<SavedAction>) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let mut saved_action = None;
         let (page, categories, title) = match stage {
             DeviceKind::Instrument => (&mut self.pages[0], INSTRUMENTS, "Instruments"),
@@ -1297,7 +1297,7 @@ impl State {
         library: &SavedLibrary,
         blocked: bool,
     ) -> Option<SavedAction> {
-        let tr = &Translation::of(ctx);
+        let tr = &Translation::shared(ctx);
         if blocked {
             self.confirm_trash = None;
             self.trash_page = None;
@@ -1408,7 +1408,7 @@ fn device_row(
     options: &Preferences,
     width: f32,
 ) -> egui::Response {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let review = tr.text(REVIEW_REQUIRED);
     let kind = capital(type_text(tr, row.detail));
     let name = if options.favorites.contains(&row.key) {
@@ -1509,7 +1509,7 @@ fn capital(text: &str) -> String {
 }
 
 fn row_menu(ui: &mut Ui, key: &str, options: &mut Preferences, editor: &mut tags::Editor) -> bool {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let favorite = options.favorites.contains(key);
     let mut changed = false;
     if ui

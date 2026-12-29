@@ -23,6 +23,9 @@ pub(crate) fn validate(
     let same_audio_order = document.has_source_audio_order(source);
     let managed_midi_map = document.midi_map_tracks_managed();
     let managed_overrides = document.controller_overrides_managed();
+    if let (Some(old), Some(new)) = (meter_markers(before), meter_markers(after)) {
+        preserve_meter_markers(old, new, document.removed_meter_markers())?;
+    }
     preserve(
         before,
         after,
@@ -78,10 +81,9 @@ fn preserve(
     {
         return Ok(());
     }
-    if let (Shape::Array("MeterMarkerDto"), Some(old), Some(new)) =
-        (shape, before.as_array(), after.as_array())
-    {
-        return preserve_meter_markers(old, new, path);
+    // `validate` pairs these rows, because only it knows which ones were deleted.
+    if matches!(shape, Shape::Array("MeterMarkerDto")) && before.is_array() && after.is_array() {
+        return Ok(());
     }
     match shape {
         Shape::Object(record) if before.is_object() && after.is_object() => {
@@ -131,9 +133,18 @@ fn preserve(
     Ok(())
 }
 
+fn meter_markers(manifest: &Value) -> Option<&Vec<Value>> {
+    manifest["transport"]["meterMarkers"].as_array()
+}
+
 /// A marker keeps its bar through every edit but a move, and a move carries the
-/// whole row. A marker found neither way was deleted, unless its bar still has one.
-fn preserve_meter_markers(old: &[Value], new: &[Value], path: &str) -> Result<(), SaveError> {
+/// whole row. A marker found neither way was deleted. When its bar has a marker, the
+/// document must have recorded that deletion.
+fn preserve_meter_markers(
+    old: &[Value],
+    new: &[Value],
+    deleted: &[Value],
+) -> Result<(), SaveError> {
     const RECORD: &str = "MeterMarkerDto";
     let bar = |row: &Value| row["bar"].as_u64().unwrap_or(0);
     let keeps_unknown = |old: &Value, new: &Value| {
@@ -145,9 +156,7 @@ fn preserve_meter_markers(old: &[Value], new: &[Value], path: &str) -> Result<()
         })
     };
     let Pairing {
-        exact,
-        mut new_matched,
-        ..
+        exact, new_matched, ..
     } = Pairing::new(old, new);
     let mut open: Vec<_> = old
         .iter()
@@ -156,24 +165,28 @@ fn preserve_meter_markers(old: &[Value], new: &[Value], path: &str) -> Result<()
             exact[index].is_none() && contains_opaque(row, Shape::Object(RECORD))
         })
         .collect();
-    for same_bar in [true, false] {
-        open.retain(|(_, row)| {
-            let found = new.iter().enumerate().position(|(index, updated)| {
-                !new_matched[index]
-                    && (!same_bar || bar(row) == bar(updated))
-                    && keeps_unknown(row, updated)
+    for (rows, mut matched) in [(new, new_matched), (deleted, vec![false; deleted.len()])] {
+        for same_bar in [true, false] {
+            open.retain(|(_, row)| {
+                let found = rows.iter().enumerate().position(|(index, candidate)| {
+                    !matched[index]
+                        && (!same_bar || bar(row) == bar(candidate))
+                        && keeps_unknown(row, candidate)
+                });
+                if let Some(index) = found {
+                    matched[index] = true;
+                }
+                found.is_none()
             });
-            if let Some(index) = found {
-                new_matched[index] = true;
-            }
-            found.is_none()
-        });
+        }
     }
     match open
         .into_iter()
         .find(|(_, row)| new.iter().any(|updated| bar(row) == bar(updated)))
     {
-        Some((index, _)) => Err(SaveError::Metadata(format!("{path}/{index}"))),
+        Some((index, _)) => Err(SaveError::Metadata(format!(
+            "/transport/meterMarkers/{index}"
+        ))),
         None => Ok(()),
     }
 }

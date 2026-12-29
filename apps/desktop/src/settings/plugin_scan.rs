@@ -185,22 +185,24 @@ fn restore(paths: &mut Vec<PathBuf>, defaults: &[PathBuf]) {
     }
 }
 
-fn candidate(format: BinaryFormat, path: &Path, kind: fs::FileType) -> bool {
+fn candidate(os: &str, format: BinaryFormat, path: &Path, kind: fs::FileType) -> bool {
     match format {
         BinaryFormat::Au => {
-            cfg!(target_os = "macos")
-                && kind.is_dir()
-                && path.extension().is_some_and(|ext| ext == "component")
+            os == "macos" && kind.is_dir() && path.extension().is_some_and(|ext| ext == "component")
         }
-        BinaryFormat::Vst3 => kind.is_dir() && path.extension().is_some_and(|ext| ext == "vst3"),
+        // JUCE opens a .vst3 file itself only on Windows. See `getDLLFileFromBundle`.
+        BinaryFormat::Vst3 => {
+            (kind.is_dir() || os == "windows" && kind.is_file())
+                && path.extension().is_some_and(|ext| ext == "vst3")
+        }
         BinaryFormat::Vst2 => {
-            let extension = match std::env::consts::OS {
+            let extension = match os {
                 "macos" => "dylib",
                 "windows" => "dll",
                 _ => "so",
             };
             (kind.is_file() && path.extension().is_some_and(|ext| ext == extension))
-                || (cfg!(target_os = "macos")
+                || (os == "macos"
                     && kind.is_dir()
                     && path.extension().is_some_and(|ext| ext == "vst"))
         }
@@ -267,7 +269,7 @@ fn discover(Roots(roots): Roots, cancelled: &AtomicBool) -> Results {
                     results.incomplete = true;
                     continue;
                 };
-                if candidate(format, &path, kind) {
+                if candidate(std::env::consts::OS, format, &path, kind) {
                     found.insert(path);
                 } else if kind.is_dir()
                     && path
@@ -666,6 +668,23 @@ mod tests {
     }
 
     #[test]
+    fn f0033_a_single_file_vst3_is_found_only_on_windows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("Single.vst3");
+        let folder = scratch.path().join("Bundle.vst3");
+        fs::write(&file, b"fixture").unwrap();
+        fs::create_dir(&folder).unwrap();
+        for os in ["windows", "macos", "linux"] {
+            let found = |path: &Path| {
+                let kind = fs::symlink_metadata(path).unwrap().file_type();
+                candidate(os, BinaryFormat::Vst3, path, kind)
+            };
+            assert!(found(&folder), "{os}");
+            assert_eq!(found(&file), os == "windows", "{os}");
+        }
+    }
+
+    #[test]
     fn plugin_scan_discovery_filters_nested_candidates_without_opening_bundles() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
@@ -675,6 +694,7 @@ mod tests {
         let nested = root.join("nested");
         let bundle = nested.join("実験.vst3");
         fs::create_dir_all(bundle.join("should-not-discover.vst3")).unwrap();
+        #[cfg(not(windows))]
         fs::write(nested.join("not-a-bundle.vst3"), b"fixture").unwrap();
         let extension = if cfg!(target_os = "macos") {
             "dylib"

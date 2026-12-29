@@ -408,7 +408,7 @@ impl Index {
     }
 
     pub(super) fn status(&self, ui: &mut Ui) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         if let Some(error) = self.error {
             ui.label(theme::secondary(tr.text(error)).color(theme::WARNING));
         }
@@ -563,7 +563,7 @@ impl Index {
     }
 
     pub(super) fn similar_control(&mut self, ui: &mut Ui) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         if let Some(path) = self.similar_anchor()
             && ui
                 .small_button(format!(
@@ -585,7 +585,7 @@ impl Index {
         document: &ndms_project::ProjectDocument,
         beat: f64,
     ) -> bool {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let before = self.filter;
         let filter = &mut self.filter;
         ui.horizontal_wrapped(|ui| {

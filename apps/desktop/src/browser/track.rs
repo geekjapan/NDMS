@@ -72,7 +72,7 @@ impl State {
         target: &BrowserTarget<'_>,
         controls: Option<Controls<'_>>,
     ) -> Vec<Command> {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let session = target.session;
         let stamp = session.stamp();
         let manifest = session.document().manifest();
@@ -287,7 +287,7 @@ fn audio_input(
         if ui
             .checkbox(
                 &mut value,
-                Translation::of(ui.ctx()).text("Monitor on record"),
+                Translation::shared(ui.ctx()).text("Monitor on record"),
             )
             .changed()
         {
@@ -316,7 +316,7 @@ fn record_input_choices(
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let menu = egui::containers::menu::is_in_menu(ui);
     let node = &tracks[index];
     let source = node["recordInput"]
@@ -435,7 +435,7 @@ fn midi_input(
     tracks: &[Value],
     commands: &mut Vec<Command>,
 ) {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let node = &tracks[index];
     let mut sources: Vec<_> = if let Some(rows) = node["midiFromTracks"].as_array() {
         rows.iter()

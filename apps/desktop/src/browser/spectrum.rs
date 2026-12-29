@@ -19,7 +19,7 @@ fn x_fraction(hz: f32) -> f32 {
 }
 
 pub(super) fn draw(ui: &Ui, plot: Rect, voice: Option<&SamplePreview>) {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let painter = ui.painter_at(plot);
     for (hz, label) in [(100., "100"), (1000., "1k"), (10_000., "10k")] {
         let x = plot.left() + plot.width() * x_fraction(hz);

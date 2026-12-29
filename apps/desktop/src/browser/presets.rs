@@ -972,7 +972,7 @@ impl PresetState {
         preview_rows: &mut super::audition::rows::Rows,
         menu: impl FnOnce(&mut Ui),
     ) {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         let session = browser.session;
         let track = browser.selected_track;
         let (count_rect, search) = results::search(
@@ -1389,7 +1389,7 @@ impl PresetState {
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
-        let tr = &Translation::of(ctx);
+        let tr = &Translation::shared(ctx);
         if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceRack { .. })) {
             self.dialog = None;
             return;
@@ -1735,7 +1735,7 @@ fn reveal_label(tr: &Translation, folder: bool) -> String {
 fn folder_menu(row: &egui::Response, available: bool) -> bool {
     let mut show_folder = false;
     row.context_menu(|ui| {
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         if ui
             .add_enabled(available, egui::Button::new(reveal_label(tr, true)))
             .clicked()

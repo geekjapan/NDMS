@@ -12,7 +12,7 @@ pub(super) const NO_MATCHES: (&str, &str) =
     ("No matches", "Try a different search or clear the filters.");
 
 pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
-    let tr = Translation::of(ui.ctx());
+    let tr = Translation::shared(ui.ctx());
     let kind = tr.text(kind);
     ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
         .on_hover_text(name);
@@ -73,7 +73,7 @@ pub(super) fn search(
 }
 
 fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egui::Response) {
-    let tr = Translation::of(ui.ctx());
+    let tr = Translation::shared(ui.ctx());
     let hint = tr.text(hint);
     let width = ui.available_width() - MENU_WIDTH;
     let stroke = ui.visuals().widgets.inactive.bg_stroke;
@@ -109,7 +109,7 @@ fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egu
 }
 
 pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
-    let tr = Translation::of(ui.ctx());
+    let tr = Translation::shared(ui.ctx());
     let description = tr.text(description);
     let response = ui
         .new_child(
@@ -134,7 +134,7 @@ pub(super) fn reserve_status(ui: &mut Ui) -> Ui {
 
 /// How many rows a tab lists, such as `("{0} samples", "{0} sample")`, after what it is doing.
 pub(super) fn status(ui: &mut Ui, count: usize, (many, one): (&str, &str), busy: Option<&str>) {
-    let tr = Translation::of(ui.ctx());
+    let tr = Translation::shared(ui.ctx());
     let count = tr.count(many, one, count);
     ui.label(theme::secondary(match busy {
         Some(busy) => format!("{}  {count}", tr.text(busy)),
@@ -158,7 +158,7 @@ pub(super) fn controls(ui: &mut Ui, id: &str, show: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn empty(ui: &mut Ui, height: f32, (label, hint): (&str, &str)) {
-    let tr = Translation::of(ui.ctx());
+    let tr = Translation::shared(ui.ctx());
     let (label, hint) = (tr.text(label), tr.text(hint));
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), height),

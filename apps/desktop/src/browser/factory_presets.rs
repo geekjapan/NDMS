@@ -51,7 +51,7 @@ pub(super) fn leaf(
     source: impl Fn() -> super::device_drop::Source,
     item: Item,
 ) {
-    let tr = &Translation::of(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let stamp = (!target.blocked).then_some(target.session.stamp());
     ui.horizontal(|ui| {
         let destination = super::device_drop::Target::preset_activation(target, stage);
@@ -152,7 +152,7 @@ impl DevicePresets {
     ) -> bool {
         let id = ui.make_persistent_id("factory presets expanded");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        let tr = &Translation::of(ui.ctx());
+        let tr = &Translation::shared(ui.ctx());
         ui.horizontal(|ui| {
             let open = searching || state.is_open();
             let label = if open { "▾" } else { "▸" };

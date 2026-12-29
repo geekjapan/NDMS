@@ -704,3 +704,39 @@ fn f2138_stored_labels_are_checked_against_the_current_reference() {
         "fr · Language not installed. Using English."
     );
 }
+
+/// Every label with a Nota key reads in Japanese. The rest are names that Nota writes in
+/// capitals on small controls, and MIDI.
+#[test]
+fn every_keyed_label_has_built_in_japanese() {
+    let same: Vec<_> = ENGLISH
+        .iter()
+        .filter(|entry| entry.indices == 0 && Language::Japanese.text(entry.label) == entry.label)
+        .map(|entry| entry.label)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(same, ["KEY", "MIDI", "TAP"]);
+}
+
+#[test]
+fn transport_and_meter_wording_has_built_in_japanese() {
+    for label in [
+        "count-in",
+        "Options",
+        "Choose…",
+        "Snap",
+        "Hide mixer",
+        "Slot settings",
+        "Clear input",
+        "Selected device unavailable",
+        "Move project to Trash?",
+        "You can restore the project from Project Trash in the Projects tab.",
+        "Move to Trash",
+        "This bar already has a time signature.",
+        "The project's time-signature markers could not be loaded.",
+        "the project's time-signature markers could not be loaded and stay as saved",
+    ] {
+        assert_ne!(Language::Japanese.text(label), label);
+    }
+}

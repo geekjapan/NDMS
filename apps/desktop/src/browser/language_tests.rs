@@ -65,7 +65,7 @@ fn texts(output: &egui::FullOutput) -> BTreeSet<String> {
 fn a_language_file_reaches_the_chips_types_counts_and_search() {
     let mystery = plugin(PluginId::Vst3([1; 16]), "Mystery Box", false, Some("Fx"));
     let mut rail = Rail::new(vec![mystery]);
-    french().remember(&rail.context);
+    french().share(&rail.context);
     rail.frame(Vec::new());
     let all = texts(&rail.frame(Vec::new()));
     for text in ["Dynamique de test", "Autres", "Distortion", "Custom"] {
@@ -164,7 +164,7 @@ fn every_browser_tab_speaks_japanese() {
     ]);
     let old = plugin(PluginId::Vst3([3; 16]), "Old Box", false, Some("Reverb"));
     rail.browser.list_unreviewed(vec![old]);
-    japanese().remember(&rail.context);
+    japanese().share(&rail.context);
     rail.height = 6000.0;
     let mut left = Vec::new();
     for track in [None, Some(TrackKind::Audio), Some(TrackKind::Instrument)] {
@@ -223,7 +223,7 @@ fn a_listed_file_and_its_menu_speak_japanese() {
     .write_wav(&root.join("Take.wav"))
     .unwrap();
     let mut rail = Rail::new(Vec::new());
-    japanese().remember(&rail.context);
+    japanese().share(&rail.context);
     rail.browser.preferences.roots.push(root.clone());
     rail.browser.library = ["Line.mid", "Take.wav"]
         .map(|name| Entry::new(root.join(name), String::new()))
