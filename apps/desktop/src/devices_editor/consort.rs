@@ -469,24 +469,25 @@ fn voices(ui: &mut Ui, scope: &[f32]) {
                     let lit = note.is_some() && scope.get(16 + i).is_some_and(|v| *v > 0.01);
                     let label =
                         note.map_or_else(|| "—".to_owned(), |n| crate::editor::note_name(n as u8));
+                    // ConsortInstrumentCard.cs:821-823
                     let (ink, fill, stroke) = if lit {
-                        (theme::AMBER, theme::AMBER_WELL, theme::AMBER)
+                        ("AccentBright", theme::role("AccentSubtle"), "Accent")
                     } else {
                         (
                             if note.is_some() {
-                                theme::MUTED
+                                "TextSecondary"
                             } else {
-                                theme::SUBTLE
+                                "TextDisabled"
                             },
-                            theme::WELL,
-                            theme::LINE,
+                            Color32::TRANSPARENT,
+                            "BorderStrong",
                         )
                     };
                     ui.add_sized(
                         [34.0, 18.0],
-                        Button::new(RichText::new(label).small().color(theme::color(ink)))
-                            .fill(theme::color(fill))
-                            .stroke(Stroke::new(1.0, theme::color(stroke)))
+                        Button::new(RichText::new(label).small().color(theme::role(ink)))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, theme::role(stroke)))
                             .sense(Sense::hover()),
                     )
                     .on_hover_text(if scope.first() == Some(&3.0) {
@@ -880,8 +881,20 @@ fn depth_button(
         } else {
             "·".into()
         };
-        // ConsortViews.cs:801
+        // ConsortViews.cs:791-801
         let ink = color.unwrap_or_else(|| theme::role("TextDisabled"));
+        if let Depth::Cell(route) = target {
+            let (fill, edge) = if color.is_some() || moved.is_some() {
+                (route.color().gamma_multiply_u8(0x30), route.color())
+            } else {
+                (theme::role("BgSunken"), theme::role("BorderDefault"))
+            };
+            let widgets = &mut ui.visuals_mut().widgets;
+            for widget in [&mut widgets.inactive, &mut widgets.hovered] {
+                widget.weak_bg_fill = fill;
+                widget.bg_stroke.color = edge;
+            }
+        }
         let button = Button::new(RichText::new(caption).color(ink)).sense(Sense::click_and_drag());
         let response = if let Some(width) = width {
             ui.add_sized([width, 20.0], button)
@@ -1135,7 +1148,7 @@ fn jacks(
             wires.push(curve(
                 from,
                 to,
-                route.color().gamma_multiply(0.68),
+                route.color().gamma_multiply_u8(0xDC),
                 expanded,
             ));
         }
@@ -1143,12 +1156,12 @@ fn jacks(
     if interaction.wire_drag
         && let Some((from, to)) = interaction.origin.and_then(at).zip(pointer)
     {
-        // ConsortViews.cs:630
+        // ConsortViews.cs:630-631
         let color = match interaction.origin {
             Some(O(source)) => tone(source),
             _ => theme::role("AccentBright"),
         };
-        wires.push(curve(from, to, color, expanded));
+        wires.push(curve(from, to, color.gamma_multiply_u8(0x90), expanded));
     }
     painter.set(wire_layer, egui::Shape::Vec(wires));
 }

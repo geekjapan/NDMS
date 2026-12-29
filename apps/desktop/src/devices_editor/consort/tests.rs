@@ -423,10 +423,13 @@ fn voice_cells_follow_rendered_oscillators_and_clear_with_stale_meters() {
     let (active, commands) = h.frame(vec![]);
     assert!(commands.is_empty());
     position(&active, "Para 2/4");
+    // ConsortInstrumentCard.cs:823
     for note in ["C4", "F4"] {
         let pos = position(&active, note);
-        assert!(active.shapes.iter().any(|s| matches!(&s.shape,
-            egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == theme::color(theme::AMBER_WELL))));
+        assert!(
+            active.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == theme::role("AccentSubtle")))
+        );
     }
     h.seed(&[("voicemode", 0.5)]);
     let (stale, _) = h.frame(vec![]);
@@ -511,7 +514,8 @@ fn sequencer_highlight_follows_reverse_playback_and_stops_at_note_off() {
             let egui::Shape::Rect(r) = &s.shape else {
                 return None;
             };
-            if r.stroke != Stroke::new(2.0, theme::color(theme::AMBER)) {
+            // ConsortViews.cs:356
+            if r.stroke != Stroke::new(2.0, theme::role("AccentBright")) {
                 return None;
             }
             output.shapes.iter().find_map(|s| match &s.shape {
@@ -563,13 +567,14 @@ fn pitch_drag_keeps_the_pressed_step_and_preserves_ties_and_other_parameters() {
     position(&seq, "Pitch · ±24 st");
     let first = position(&seq, "1");
     let tie = position(&seq, "~");
+    // ConsortViews.cs:421
     let origin = seq
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
             egui::Shape::Rect(r)
                 if r.rect.center().y > first.y
-                    && r.fill == theme::color(theme::SOLO)
+                    && r.fill == theme::role("VizInk")
                     && (r.rect.center().x - first.x).abs() < 2.0 =>
             {
                 Some(r.rect.center())

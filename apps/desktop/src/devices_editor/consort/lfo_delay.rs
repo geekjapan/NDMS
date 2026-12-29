@@ -87,7 +87,7 @@ fn taps(ui: &mut Ui, times: [f64; 2], feedback: f64, mix: f64, ping: bool, digit
     painter.hline(
         rect.x_range(),
         mid,
-        Stroke::new(1., theme::color(theme::LINE)),
+        Stroke::new(1., theme::role("BorderDefault")),
     );
     let span = [
         250., 500., 750., 1000., 1500., 2000., 3000., 4000., 5000., 6000., 8000., 10000.,
@@ -96,7 +96,8 @@ fn taps(ui: &mut Ui, times: [f64; 2], feedback: f64, mix: f64, ping: bool, digit
     .find(|&ms| ms >= times[0].max(times[1]) * 4.2 * 1.08)
     .unwrap_or(10000.);
     let mut elapsed = 0.;
-    let colors = [theme::color(theme::MUTED), theme::color(theme::SOLO)];
+    // ConsortViews.cs:278
+    let colors = [theme::role("TextTertiary"), theme::role("VizInk")];
     for i in 0..16 {
         let ch = i % 2;
         let (t, repeats) = if ping {
@@ -140,7 +141,7 @@ fn taps(ui: &mut Ui, times: [f64; 2], feedback: f64, mix: f64, ping: bool, digit
         egui::Align2::RIGHT_TOP,
         format!("fb {:.0}% · {mode}", feedback * 100.),
         font.clone(),
-        colors[0],
+        theme::role("TextSecondary"),
     );
     let axis = if span < 1000. {
         format!("{span} ms")
@@ -152,6 +153,6 @@ fn taps(ui: &mut Ui, times: [f64; 2], feedback: f64, mix: f64, ping: bool, digit
         egui::Align2::RIGHT_BOTTOM,
         axis,
         font,
-        colors[0],
+        theme::role("TextDisabled"),
     );
 }
