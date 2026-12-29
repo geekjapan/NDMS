@@ -535,7 +535,8 @@ fn f2320_form_and_midi_use_the_same_declaration_order() {
             .unwrap()
             .y0
     };
-    assert!(y("toggle") < y("z_first") && y("z_first") < y("a_last"));
+    // Nota.App/Scripting/UserToolForm.cs 190-201 writes the names as words.
+    assert!(y("Toggle") < y("Z first") && y("Z first") < y("A last"));
     let actions = app.enter();
     app.apply(actions);
     assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 121.);

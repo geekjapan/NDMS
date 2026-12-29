@@ -1635,6 +1635,29 @@ impl Palette {
     }
 }
 
+/// "keepDownbeats" or "keep_downbeats" as "Keep downbeats" (UserToolForm.cs 190-201).
+fn parameter_label(name: &str) -> String {
+    let mut label = String::new();
+    let mut previous = None;
+    for letter in name.chars() {
+        let starts_word = letter.is_uppercase() && !previous.is_some_and(char::is_uppercase);
+        previous = Some(letter);
+        if (letter == '_' || starts_word) && !label.is_empty() && !label.ends_with(' ') {
+            label.push(' ');
+        }
+        if letter == '_' {
+            continue;
+        }
+        if label.is_empty() {
+            label.extend(letter.to_uppercase());
+        } else {
+            label.extend(letter.to_lowercase());
+        }
+    }
+    label.truncate(label.trim_end().len());
+    label
+}
+
 struct Form {
     tool: PaletteTool,
     fields: Vec<Field>,
@@ -1671,8 +1694,8 @@ impl Form {
                 Map::new(),
                 |mut values, ((name, parameter), field)| -> Result<_, String> {
                     if let Some(value) = field
-                        .value(parameter.kind)
-                        .map_err(|error| format!("{name}: {error}"))?
+                        .value(parameter)
+                        .map_err(|error| format!("{}: {error}", parameter_label(name)))?
                     {
                         values.insert(name.clone(), value);
                     }
@@ -1713,7 +1736,7 @@ impl Form {
                     {
                         ui.push_id(name, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                let label = ui.label(name);
+                                let label = ui.label(parameter_label(name));
                                 let field =
                                     field.show(ui, parameter, workspace).labelled_by(label.id);
                                 if index == 0 && self.focus_first {
@@ -1876,7 +1899,8 @@ impl Field {
         response.on_hover_text(parameter.description.as_deref().unwrap_or_default())
     }
 
-    fn value(&self, kind: ParameterKind) -> Result<Option<Value>, &'static str> {
+    fn value(&self, parameter: &ToolParameter) -> Result<Option<Value>, &'static str> {
+        let kind = parameter.kind;
         let value = match self {
             Self::Text(text) | Self::Choice(text) => Value::from(text.as_str()),
             Self::Toggle(value) => Value::from(*value),
@@ -1892,10 +1916,14 @@ impl Field {
                 if !value.is_finite() {
                     return Err("enter a finite number");
                 }
+                // Nota.App/Scripting/UserToolForm.cs 153-156 moves the value into the range.
+                let value = value.max(parameter.min.unwrap_or(f64::NEG_INFINITY));
+                let value = value.min(parameter.max.unwrap_or(f64::INFINITY));
                 if kind == ParameterKind::Number {
                     Value::from(value)
                 } else {
-                    if value.fract() != 0.0 || value.abs() > 9_007_199_254_740_991.0 {
+                    let value = value.round_ties_even();
+                    if value.abs() > 9_007_199_254_740_991.0 {
                         return Err("enter an integer");
                     }
                     Value::from(value as i64)
