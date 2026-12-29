@@ -116,7 +116,6 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
-        8 => pendulum::supports_live_parameter(index),
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
@@ -139,7 +138,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
+        (8, _) => Some(id),
         (9, _) if operator::automatable(index) => Some(id),
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
@@ -176,6 +175,18 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
         (6 | 7, Some("release")) => (0.002, 5.0),
+        (8, Some(id @ ("notelen" | "release"))) => {
+            // Curves are bounded independently. Either part can outlive the other lane.
+            let peak = peak.clamp(0., 1.);
+            let (length, release) = if id == "notelen" {
+                (peak, 1.)
+            } else {
+                (1., peak)
+            };
+            return pendulum::gate_frames(length, sample_rate).saturating_add(dsp::release_frames(
+                dsp::rate(release, 0.02, 3., sample_rate),
+            ));
+        }
         (13, Some("adecay")) => (0.004, 20.),
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
