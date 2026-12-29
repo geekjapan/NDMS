@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui;
 use ndms_instruments::factory_kits::{Kit, KitLibrary, factory_kits};
-use ndms_media::Audio;
+use ndms_media::{Audio, WavEncoding};
 use ndms_project::PreparedAudio;
 use ndms_session::{AudioImportTarget, PreparedSampleTarget, Stamp};
 
@@ -100,8 +100,21 @@ impl Sound {
         &self.kit.pads[self.pad].name
     }
 
+    pub(super) fn path(self) -> Option<&'static Path> {
+        self.kit.files()?.path(self.pad)
+    }
+
+    pub(super) fn preview(self) -> (Audio, u16, Option<WavEncoding>) {
+        if let Some((audio, channels)) = self.kit.files().and_then(|files| files.read(self.pad)) {
+            return (audio, channels, Some(WavEncoding::Pcm24));
+        }
+        let (audio, channels) = self.kit.render_pad(self.pad).expect("factory catalog pad");
+        (audio, channels, None)
+    }
+
     pub(crate) fn render(self) -> (Audio, u16) {
-        self.kit.render_pad(self.pad).expect("factory catalog pad")
+        let (audio, channels, _) = self.preview();
+        (audio, channels)
     }
 
     pub(crate) fn prepare(self) -> Result<PreparedAudio, String> {
@@ -171,6 +184,15 @@ pub(super) fn rows<'a>(
 ) {
     let root = Path::new(ROOT);
     let location = files.location.as_deref();
+    if let Some(library) = KitLibrary::active()
+        && files.mode == Mode::Tree
+        && files
+            .roots
+            .iter()
+            .any(|path| library.root().starts_with(path) || path.starts_with(library.root()))
+    {
+        rows.retain(|row| !library.contains_pad(row.path));
+    }
     if favorites_only {
         rows.extend(FOLDERS.iter().flat_map(|folder| {
             folder

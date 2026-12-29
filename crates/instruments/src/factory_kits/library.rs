@@ -55,6 +55,16 @@ impl KitLibrary {
         &self.root
     }
 
+    /// Match a published WAV by its exact path without scanning the filesystem.
+    pub fn contains_pad(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+            && self.kits.iter().any(|files| {
+                Some(files.directory()) == path.parent()
+                    && files.ready.get().is_some()
+                    && files.paths.iter().any(|pad| pad == path)
+            })
+    }
+
     pub fn kit(&self, id: &str) -> Option<&KitFiles<'static>> {
         self.kits.iter().find(|files| files.kit.id == id)
     }

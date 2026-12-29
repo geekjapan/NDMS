@@ -1596,6 +1596,10 @@ impl BrowserState {
                     continue;
                 }
                 let kit_sound = kit_samples::Sound::find(row.path);
+                let file_path = match kit_sound {
+                    Some(sound) => sound.path(),
+                    None => Some(row.path),
+                };
                 ui.push_id(row.path, |ui| {
                     ui.horizontal(|ui| {
                         let tree =
@@ -1739,7 +1743,7 @@ impl BrowserState {
                                 ui.close();
                             }
                             if row.file.is_some()
-                                && kit_sound.is_none()
+                                && file_path.is_some()
                                 && Some(row.path) != project_file
                                 && ui
                                     .button(format!(
@@ -1751,9 +1755,8 @@ impl BrowserState {
                                 reveal_file = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            if kit_sound.is_none()
-                                && !kit_samples::is_folder(row.path)
-                                && let Some(path) = row.path.to_str()
+                            if !kit_samples::is_folder(row.path)
+                                && let Some(path) = file_path.and_then(Path::to_str)
                                 && ui.button("Copy path").clicked()
                             {
                                 ui.ctx().copy_text(path.to_owned());
@@ -1780,7 +1783,7 @@ impl BrowserState {
                             response.on_hover_text(format!(
                                 "{}\n{}",
                                 entry.detail,
-                                entry.path.display()
+                                file_path.unwrap_or(&entry.path).display()
                             ));
                         } else {
                             if self.files.mode == Mode::Tree && response.double_clicked() {
@@ -2163,7 +2166,13 @@ impl BrowserState {
             ))
             .truncate(),
         )
-        .on_hover_text(path.display().to_string());
+        .on_hover_text(
+            kit_samples::Sound::find(&path)
+                .and_then(kit_samples::Sound::path)
+                .unwrap_or(&path)
+                .display()
+                .to_string(),
+        );
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
@@ -2810,7 +2819,11 @@ impl BrowserState {
                 }
                 Request::Folder(action) => self.folder_action(ctx, action),
                 Request::RevealFile(path) => {
-                    if self.in_approved_folder(&path)
+                    if let Some(file) =
+                        kit_samples::Sound::find(&path).and_then(kit_samples::Sound::path)
+                    {
+                        crate::file_reveal::reveal(file)
+                    } else if self.in_approved_folder(&path)
                         && self.library.iter().any(|entry| entry.path == path)
                     {
                         crate::file_reveal::reveal(&path)
