@@ -174,6 +174,24 @@ fn f2249_master_sidechain_keys_share_routes_and_leave_invalid_requests_untouched
             assert_eq!(recent(&rejected), recent(&selected));
         }
         assert_eq!(read(), keyed);
+        for (name, args) in [
+            (
+                "set_device_bypass",
+                json!({"trackId":0,"deviceIndex":2,"bypassed":false}),
+            ),
+            (
+                "move_device",
+                json!({"trackId":0,"fromIndex":2,"toIndex":0}),
+            ),
+            ("remove_device", json!({"trackId":0,"deviceIndex":2})),
+        ] {
+            let rejected = client.tool(name, args, None);
+            assert_eq!(
+                rejected["result"]["isError"], true,
+                "{name} should leave the unapproved plug-in alone"
+            );
+            assert_eq!(recent(&rejected), recent(&selected));
+        }
         result(&set(
             json!({"trackId":0,"deviceIndex":0,"sourceTrackId":source}),
         ));
@@ -284,7 +302,17 @@ fn f2256_master_rack_edits_keep_chain_keys_mappings_and_child_parameters_togethe
             ),
             1
         );
-        call("set_effect_rack_macro", json!({"macro":7,"value":0.75}));
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":3,"chain":0,"targetDevice":-3,"paramIndex":0,"rangeMin":0.2,"rangeMax":0.4})
+            ),
+            0
+        );
+        assert_eq!(mappings()[0]["macro"], 3);
+        call("set_effect_rack_macro", json!({"macro":3,"value":1.25}));
+        assert_eq!(snapshot()["chainSelect"], 1.);
+        call("set_effect_rack_macro", json!({"macro":3,"value":0.75}));
         call("set_effect_rack_macro", json!({"macro":0,"value":0.5}));
         assert_eq!(snapshot()["chainSelect"], 0.75);
         assert_eq!(read(), -6.);
@@ -345,6 +373,7 @@ fn f2211_master_accepts_every_published_builtin_and_reports_its_parameters() {
                 assert!(parameters.is_empty());
                 let rack = call("get_effect_rack", slot.clone());
                 assert_eq!(rack["modeName"], "parallel");
+                assert_eq!(rack["chainSelect"], 0.5);
                 let chains = rack["chains"].as_array().unwrap().len();
                 assert_eq!(call("add_effect_rack_chain", slot.clone()), chains);
             } else {

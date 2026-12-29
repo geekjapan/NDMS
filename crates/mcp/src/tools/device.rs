@@ -1081,9 +1081,20 @@ pub(super) fn edit(
     }
     let node = device_owner(session, session.document(), track)?;
     let device = |kind, index| {
-        session
+        let id = session
             .device_id(track, kind, index)
-            .ok_or("Unknown device index")
+            .ok_or("Unknown device index")?;
+        if track == TrackId::MASTER {
+            let insert = &node["devices"][index];
+            if !insert["pluginId"].is_null()
+                || !builtin_kind(insert, kind)
+                    .and_then(|kind| u32::try_from(kind).ok())
+                    .is_some_and(is_supported_audio_insert)
+            {
+                return Err("Use the desktop to edit hosted or custom Master inserts");
+            }
+        }
+        Ok(id)
     };
     let (commands, result) = match name {
         "add_device" | "add_midi_fx" | "set_track_instrument" => {
@@ -1186,11 +1197,11 @@ pub(super) fn edit(
     Ok(result)
 }
 
-fn sidechain_device<'a>(
-    session: &'a ProjectSession,
+fn sidechain_device(
+    session: &ProjectSession,
     track: TrackId,
     index: usize,
-) -> Result<&'a Value, String> {
+) -> Result<&Value, String> {
     let owner = device_owner(session, session.document(), track)?;
     let device = items(&owner["devices"])
         .get(index)
