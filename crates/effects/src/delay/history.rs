@@ -112,6 +112,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_history_scrolls_without_callbacks_and_clears_the_spectrum() {
+        let mut meter = EchoMeter::new(1000.0);
+        let history = meter.readback();
+        meter.begin(4, 1000.0);
+        for _ in 0..4 {
+            meter.push([1.0; 2], [1.0; 2], [1.0; 2], 1.0, 1.0);
+        }
+        meter.end();
+        let mut level = [0.0; 1];
+        assert_eq!(history.read(0, &mut level), 1);
+        assert_eq!(level, [0.0]);
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        for layer in [0, 1] {
+            assert_eq!(history.read(layer, &mut level), 1);
+            assert_eq!(level, [-120.0]);
+        }
+        assert_eq!(history.read(2, &mut level), 1);
+        assert_eq!(level, [0.0]);
+    }
+
+    #[test]
     fn silent_history_keeps_partial_columns_and_resumes_at_the_same_position() {
         let rate = 1000.0;
         let mut samplewise = EchoMeter::new(rate);
