@@ -30,7 +30,7 @@ fn fixture(ctx: &Context, root: &Path) -> Desktop {
     app
 }
 
-fn tick(app: &mut Desktop, ctx: &Context) {
+fn tick_player(app: &mut Desktop, ctx: &Context) {
     let ws = app.workspace.as_mut().unwrap();
     let end = ws.end_beat();
     app.playback.tick(
@@ -44,6 +44,10 @@ fn tick(app: &mut Desktop, ctx: &Context) {
         },
         |_| {},
     );
+}
+
+fn tick(app: &mut Desktop, ctx: &Context) {
+    tick_player(app, ctx);
     // Advance the synthetic input timestamp even in ticks without MIDI messages.
     app.recording
         .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
@@ -542,4 +546,89 @@ fn f2228_moving_onto_a_playing_slot_replaces_the_graph_and_survives_reopen() {
     session.redo(session.stamp()).unwrap();
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn f2228_revoke_before_a_launch_receipt_does_not_start_the_clock() {
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, directory.path());
+    app.mcp.host.launch = true;
+    connect(&mut app, &ctx);
+    let epoch = app.playback.transport_epoch;
+    let reply = http_tests::call(&mut app, &ctx, "launch_scene", json!({"scene":0}), |app| {
+        if app.mcp.host.launch && epoch != app.playback.transport_epoch {
+            app.mcp.host.launch = false;
+            app.sync_mcp_grants().unwrap();
+        }
+        tick(app, &ctx);
+    });
+    assert!(!app.mcp.host.launch);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    // A new host request gives the silent callback time to publish its receipt.
+    result(&call(&mut app, &ctx, "get_session", json!({})));
+    assert!(!app.playback.playing);
+}
+
+#[test]
+fn f2228_stop_all_after_the_take_commits_withdraws_its_waiting_landing() {
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, directory.path());
+    app.mcp.host.allow_recorder = true;
+    app.mcp.host.launch = true;
+    connect(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let armed = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    result(&call(
+        &mut app,
+        &ctx,
+        "launch_slot",
+        json!({"trackId":other,"scene":0}),
+    ));
+    until(&mut app, &ctx, |app| active(app, other, 0));
+    result(&review(
+        &mut app,
+        &ctx,
+        "record_session_slot",
+        json!({"trackId":armed,"scene":0}),
+        true,
+    ));
+    until(&mut app, &ctx, |app| {
+        app.recording.slot_indicator() == Some((armed, 0, false))
+    });
+    send_note(&mut app, true);
+    result(&call(&mut app, &ctx, "get_session", json!({})));
+    send_note(&mut app, false);
+    until(&mut app, &ctx, |app| !app.recording.busy());
+    assert!(app.recording.holds_transport());
+    // Let the new graph become available before the next landing check.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .playback
+        .studio_ready(&app.workspace.as_ref().unwrap().session)
+    {
+        tick_player(&mut app, &ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    result(&http_tests::call(
+        &mut app,
+        &ctx,
+        "stop_all_session",
+        json!({}),
+        |app| tick_player(app, &ctx),
+    ));
+    assert!(!app.recording.holds_transport());
+    assert!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .session_clip_id(armed, 0)
+            .is_some()
+    );
+    until(&mut app, &ctx, |app| !active(app, other, 0));
+    assert!(!active(&app, other, 1));
 }

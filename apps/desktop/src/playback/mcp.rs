@@ -206,8 +206,34 @@ impl Playback {
     }
 
     pub(crate) fn withdraw_session_requests(&mut self) {
-        self.studio_requests
-            .retain(|_, request| !matches!(request, Some(super::StudioRequest::Mcp(_))));
+        use super::StudioRequest;
+        let mut launching = false;
+        self.studio_requests.retain(|_, pending| {
+            let Some(StudioRequest::Mcp(request)) =
+                pending.take_if(|request| matches!(request, StudioRequest::Mcp(_)))
+            else {
+                return true;
+            };
+            launching |= matches!(
+                request.action(),
+                HostAction::Session(
+                    SessionAction::LaunchSlot { .. } | SessionAction::LaunchScene { .. }
+                )
+            );
+            let stamp = request.expected_stamp();
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            false
+        });
+        // A receipt can still be in flight after the caller loses its grant.
+        // Supersede only a stopped start with no other owner waiting to launch.
+        if launching
+            && !self.playing
+            && self.studio_requests.values().all(Option::is_none)
+            && let Some(output) = &mut self.output
+            && !output.control().count_in_pending()
+        {
+            output.control().stop_at_beat(self.beat);
+        }
     }
 }
 

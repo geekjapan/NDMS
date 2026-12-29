@@ -86,6 +86,14 @@ impl TakeGuard {
 }
 
 impl Desktop {
+    pub(super) fn stop_session_landing(&mut self, action: SessionAction) {
+        match recording_stop(action) {
+            Some(RecorderAction::StopSlot { track }) => self.stop_slot_capture(Some(track)),
+            Some(RecorderAction::Stop) => self.stop_slot_capture(None),
+            _ => (),
+        }
+    }
+
     pub(super) fn submit_recording_review(&mut self, request: HostRequest, stamp: Stamp) {
         if self.mcp.host.recorder.0.is_some() {
             request.finish(Err(HostRequestError::Unavailable), stamp);

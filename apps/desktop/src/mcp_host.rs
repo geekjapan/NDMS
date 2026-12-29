@@ -476,6 +476,9 @@ impl Desktop {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.sync_mcp_controllers();
+        if !self.mcp.host.launch {
+            self.playback.withdraw_session_requests();
+        }
         if !self.mcp.host.device_actions {
             self.playback.withdraw_mcp_device_action();
         }
@@ -565,11 +568,18 @@ impl Desktop {
             }
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
             HostAction::Session(action) => {
-                if recorder::allows_playback(&self.recording, &workspace.session, *action) {
-                    self.playback.submit_session(&workspace.session, request);
+                let action = *action;
+                if recorder::allows_playback(&self.recording, &workspace.session, action) {
+                    if self.playback.submit_session(&workspace.session, request)
+                        && !self.recording.busy()
+                        && self.recording.holds_transport()
+                    {
+                        // A take may already be saved but still waiting to launch.
+                        self.stop_session_landing(action);
+                    }
                 } else if self.mcp.host.allow_recorder
                     && self.recording.slot_indicator().is_some()
-                    && recorder::recording_stop(*action).is_some()
+                    && recorder::recording_stop(action).is_some()
                 {
                     self.submit_recording_review(request, stamp);
                 } else {
@@ -696,12 +706,8 @@ impl Desktop {
         if shown {
             if let Some(request) = approved {
                 if let HostAction::Session(action) = *request.action() {
-                    let track = match action {
-                        ndms_mcp::SessionAction::StopSlot { track } => Some(track),
-                        _ => None,
-                    };
                     if self.playback.submit_session(&workspace.session, request) {
-                        self.stop_slot_capture(track);
+                        self.stop_session_landing(action);
                     }
                 } else if matches!(
                     request.action(),
