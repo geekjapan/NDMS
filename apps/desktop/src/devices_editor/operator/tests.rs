@@ -256,7 +256,7 @@ fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
 }
 
 #[test]
-fn filter_plot_can_show_a_named_lane_and_picker_excludes_routing() {
+fn filter_plot_can_show_a_named_lane_and_picker_includes_algorithms() {
     use crate::control_automation::{Request, take};
     let ctx = editor::test_context();
     let session = project();
@@ -268,10 +268,9 @@ fn filter_plot_can_show_a_named_lane_and_picker_excludes_routing() {
     let indices = parameters::automation_parameters(doc, DeviceKind::Instrument, node)
         .map(|(i, ..)| i)
         .collect::<Vec<_>>();
-    for id in ["filfreq", "filreso", "feedback", "drel", "adcurve"] {
+    for id in ["filfreq", "filreso", "feedback", "drel", "adcurve", "algo"] {
         assert!(indices.contains(&index(id)), "{id}");
     }
-    assert!(!indices.contains(&index("algo")));
     let frame = |events| spectrum_frame(&ctx, &session, &[], events);
     let click = |pos| {
         vec![

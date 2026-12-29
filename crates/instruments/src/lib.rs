@@ -140,7 +140,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
         (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
-        (9, _) if operator::automatable(index) => Some(id),
+        (9, _) => Some(id),
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),

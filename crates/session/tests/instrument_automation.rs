@@ -9,8 +9,12 @@ use ndms_session::{
 use serde_json::{Value, json};
 
 fn session(lanes: Value) -> ProjectSession {
+    instrument_session(9, lanes)
+}
+
+fn instrument_session(kind: i32, lanes: Value) -> ProjectSession {
     ProjectSession::new(ProjectDocument::new().with_manifest(json!({
-        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":9}, "automation": lanes,
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":kind}, "automation": lanes,
         "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":69,"start":0,"length":1,"velocity":0.8}]}]}]
     })).unwrap())
 }
@@ -106,7 +110,7 @@ fn named_filter_record_edit_take_over_resume_and_reopen() {
 }
 
 #[test]
-fn structural_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
+fn editor_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
     let row =
         json!({"target":3,"deviceIndex":-1,"pluginParamId":"filfreq","points":[],"extension":17});
     for lanes in [
@@ -133,10 +137,10 @@ fn structural_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
         );
         assert_eq!(self::lanes(&s), &lanes);
     }
-    let mut s = session(json!([]));
+    let mut s = instrument_session(0, json!([]));
     let track = s.track_id(0).unwrap();
     let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
-    let param = builtin_instrument_parameter_index(9, "algo").unwrap();
+    let param = builtin_instrument_parameter_index(0, "view").unwrap();
     assert!(
         s.recordable_parameter(&Command::SetDeviceParameter {
             device,
@@ -160,6 +164,39 @@ fn structural_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
         .is_err()
     );
     assert_eq!(lanes(&s), &json!([]));
+}
+
+#[test]
+fn discrete_instrument_lanes_record_undo_redo_and_reopen_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, id) in [(0, "wave"), (11, "target"), (9, "algo")] {
+        let mut s = instrument_session(kind, json!([]));
+        let track = s.track_id(0).unwrap();
+        let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let param = builtin_instrument_parameter_index(kind, id).unwrap();
+        let change = Command::SetDeviceParameter {
+            device,
+            index: param,
+            value: 0.75,
+        };
+        assert!(s.recordable_parameter(&change).is_some(), "{id}");
+        s.apply_recorded_parameters(
+            s.stamp(),
+            &[(change, vec![point(0., 0.), point(0.2, 0.75)])],
+        )
+        .unwrap();
+        assert_eq!(lanes(&s)[0]["pluginParamId"], id);
+        assert_eq!(lanes(&s)[0]["points"][1]["value"], 0.75);
+        let recorded = s.document().manifest().clone();
+        s.undo(s.stamp()).unwrap();
+        assert_eq!(lanes(&s), &json!([]));
+        s.redo(s.stamp()).unwrap();
+        assert_eq!(*s.document().manifest(), recorded);
+        let path = dir.path().join(format!("{id}.nota"));
+        ndms_storage::save_as(s.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(reopened.manifest()["tracks"][0]["automation"], *lanes(&s));
+    }
 }
 
 #[test]

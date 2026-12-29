@@ -108,8 +108,9 @@ fn flux_retargets_the_sidechain_immediately_but_advances_motion_on_its_grid() {
 }
 
 #[test]
-fn synth_and_flux_offer_all_sound_controls() {
-    for (kind, count) in [(0, 19), (11, 13)] {
+fn named_lanes_cover_the_native_sound_controls() {
+    for (kind, count) in [(0, 19), (11, 13), (9, 64)] {
+        assert_eq!(parameters(kind).len(), count + usize::from(kind == 0));
         for (i, parameter) in parameters(kind).iter().enumerate() {
             assert_eq!(
                 named_automation_parameter(kind, i),
@@ -117,6 +118,69 @@ fn synth_and_flux_offer_all_sound_controls() {
             );
         }
         assert_eq!(named_automation_parameter(kind, usize::MAX), None);
+    }
+}
+
+#[test]
+fn operator_reroutes_and_retunes_a_held_voice_without_resetting_its_envelopes() {
+    held_note(
+        9,
+        &[
+            ("algo", 1.),
+            ("dcoarse", 0.2),
+            ("dwave", 0.34),
+            ("filtype", 1.),
+            ("denvexp", 1.),
+            ("dsemi", 0.75),
+            ("bend", 0.625),
+            ("bendrange", 1.),
+        ],
+        &[
+            (508, [-0.23178737; 2]),
+            (509, [0.02614447; 2]),
+            (607, [-0.023472918; 2]),
+            (1402, [0.014746204; 2]),
+            (1403, [0.06835763; 2]),
+            (1597, [0.12539944; 2]),
+            (2401, [0.06497125; 2]),
+        ],
+    );
+}
+
+#[test]
+fn operator_pitch_and_curves_compose_in_either_order_and_follow_an_existing_wheel() {
+    use ndms_midi::MidiEventKind;
+    let patch = [
+        ("dcoarse", 0.27),
+        ("dfine", 0.65),
+        ("dsemi", 0.25),
+        ("bendrange", 1.),
+        ("bend", 0.65),
+        ("denvexp", 1.),
+        ("ddcurve", 1.),
+        ("drcurve", 0.0),
+        ("mono", 1.),
+        ("glide", 0.12),
+    ];
+    let events = [note(0, 69, 127), note(600, 57, 99), note(1050, 57, 0)];
+    let bend = support::event(0, MidiEventKind::PitchBend { value: 9780 });
+    let mut reference = prepared(9, &patch);
+    let mut expected = [[0.; 2]; 2048];
+    reference.process(&mut [], &[bend]);
+    reference.process(&mut expected, &events);
+    for reverse in [true, false] {
+        let mut live = prepared(9, &[]);
+        let mut output = [[0.; 2]; 2048];
+        live.process(&mut [], &[bend]);
+        no_allocations(|| {
+            for i in 0..patch.len() {
+                let (id, value) = patch[if reverse { patch.len() - 1 - i } else { i }];
+                live.set_automated_parameter(index(9, id), value);
+            }
+            live.process(&mut output, &events);
+        });
+        assert!(expected.iter().any(|s| s[0].abs() > 0.01));
+        assert!(output == expected);
     }
 }
 
