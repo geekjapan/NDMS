@@ -389,7 +389,7 @@ impl InstrumentRack {
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                 match (next, old) {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
-                        next.continue_observed_runtime_from(old)
+                        next.continue_observed_runtime_from(old);
                     }
                     (AudioChild::Custom(next), AudioChild::Custom(old)) if hosted => {
                         std::mem::swap(next, old)
