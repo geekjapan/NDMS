@@ -504,7 +504,7 @@ impl Learner<'_> {
         let result = match target {
             LearnTarget::Rack(pick) => pick
                 .bind(session, control.launch_source())
-                .map(|command| edits.rack_mappings.push(command)),
+                .map(|command| edits.song_mappings.push(command)),
             LearnTarget::Session(learn) => session_launch::learn_command(
                 learn,
                 LaunchMapping::new(control.launch_source()),

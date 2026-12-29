@@ -177,6 +177,19 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub fn pinnable(&self, control: Control) -> bool {
+        self.protocol.is_none()
+            && matches!(control.kind, Kind::Cc | Kind::Note)
+            && self
+                .controls
+                .get(&control)
+                .is_some_and(|decl| decl.encoder == Encoder::Absolute)
+    }
+
+    pub fn pinnable_controls(&self) -> impl Iterator<Item = Control> + '_ {
+        self.controls.keys().copied().filter(|&c| self.pinnable(c))
+    }
+
     pub fn has_editable_assignments(&self) -> bool {
         self.protocol.is_none()
             && (self.original_controls.is_some()

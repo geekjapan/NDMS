@@ -21,6 +21,15 @@ pub(super) enum Protocol {
     Hui,
 }
 
+impl Input {
+    pub(super) fn master_motion(self) -> bool {
+        matches!(
+            self,
+            Self::Fader(8, _) | Self::Button(Button::Strip(8, StripButton::Touch), true)
+        )
+    }
+}
+
 impl Protocol {
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -390,7 +399,7 @@ fn position<'a>(
     }
 }
 
-fn master(session: &ProjectSession) -> f64 {
+pub(super) fn master(session: &ProjectSession) -> f64 {
     session.document().manifest()["transport"]["masterVolume"]
         .as_f64()
         .unwrap_or(1.0)

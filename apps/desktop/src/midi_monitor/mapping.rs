@@ -46,6 +46,14 @@ pub(super) struct Control {
 }
 
 impl Control {
+    pub fn auto_parameter(self) -> Option<Parameter> {
+        match (self.kind, self.channel, self.number) {
+            (Kind::Cc, 0, 7) => Some(Parameter::Gain),
+            (Kind::Cc, 0, 10) => Some(Parameter::Pan),
+            _ => None,
+        }
+    }
+
     fn is_valid(self) -> bool {
         self.channel < 16
             && self.number
@@ -961,19 +969,7 @@ impl Preferences {
                 binding.range,
             ));
         }
-        let parameter = match control {
-            Control {
-                kind: Kind::Cc,
-                channel: 0,
-                number: 7,
-            } if auto_mixer => Parameter::Gain,
-            Control {
-                kind: Kind::Cc,
-                channel: 0,
-                number: 10,
-            } if auto_mixer => Parameter::Pan,
-            _ => return None,
-        };
+        let parameter = control.auto_parameter().filter(|_| auto_mixer)?;
         let track = selected?;
         let replaced = self.has_target(port, session, selected, track, parameter);
         (!replaced).then_some((
@@ -1116,6 +1112,28 @@ impl Binding {
             _ => Some(Destination::Track(self.track(selected)?, self.parameter)),
         }
     }
+}
+
+pub(super) fn apply_song_track(
+    track: TrackId,
+    param: Parameter,
+    signal: Signal,
+    was_pressed: bool,
+    session: &ProjectSession,
+    edits: &mut Edits,
+) {
+    apply(
+        Destination::Track(track, param),
+        MappingRange::default(),
+        session,
+        ValueChange {
+            normalized: signal.value,
+            source: signal.control.launch_source(),
+            edges: Some((was_pressed, signal.pressed())),
+            write_continuous: signal.learnable(),
+        },
+        edits,
+    );
 }
 
 fn apply(
@@ -1263,7 +1281,7 @@ pub(super) struct Edits {
     surface_volume: Vec<SurfaceVolume>,
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
-    cue_level: Option<(f64, f64)>,
+    pub cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
@@ -1271,7 +1289,7 @@ pub(super) struct Edits {
     pub tools: Vec<tool_learn::Trigger>,
     pub launch_mappings: Vec<Command>,
     pub rack_mix: BTreeMap<super::rack_learn::Target, (bool, bool)>,
-    pub rack_mappings: Vec<Command>,
+    pub song_mappings: Vec<Command>,
     rack_parameters: Vec<(device::Target, Option<Command>)>,
 }
 
@@ -1385,7 +1403,7 @@ impl Edits {
                     }),
             )
             .chain(self.launch_mappings)
-            .chain(self.rack_mappings)
+            .chain(self.song_mappings)
             .chain(
                 self.rack_parameters
                     .into_iter()

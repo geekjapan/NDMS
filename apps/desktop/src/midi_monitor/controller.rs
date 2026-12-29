@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod song;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
@@ -105,7 +107,8 @@ pub(super) struct Controller {
     pub(super) learn_session: bool,
     pub(super) learn_rack: bool,
     rack_mappings: rack_learn::Mappings,
-    rack_mapping_edit: Option<(Stamp, Command)>,
+    song: song::Song,
+    song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
     launch_holds: session_launch::Holds<Control>,
     mapping_edit: Option<(Stamp, Command)>,
@@ -459,6 +462,7 @@ impl Controller {
     }
 
     pub(super) fn profile_configuration_changed(&mut self) {
+        self.song.revoke();
         self.profile_revision += 1;
         self.script_learn = None;
     }
@@ -1040,6 +1044,7 @@ impl Controller {
         if !self.companion_input
             && let Some(session) = session
         {
+            self.song_ui(ui, session, selected);
             ui.add_enabled(
                 self.learn_input_available(),
                 egui::Checkbox::new(&mut self.learn_rack, "Learn rack mute and solo"),
@@ -1072,7 +1077,7 @@ impl Controller {
                             .on_hover_text(format!("Remove mapping to {label}"))
                             .clicked();
                         if remove || invert.changed() {
-                            self.rack_mapping_edit = Some((
+                            self.song_mapping_edit = Some((
                                 session.stamp(),
                                 target.mapping((!remove).then_some(mapping)),
                             ));
@@ -1278,6 +1283,7 @@ impl Controller {
         self.verified_profile_port = None;
         self.close_profile_editor();
         self.input_head = None;
+        self.song.revoke();
         self.profile = Runtime::default();
         self.remote_pages = None;
         self.restore_owner_profile();
@@ -1358,7 +1364,7 @@ impl Controller {
             self.arm(None);
             self.learn_session = false;
             self.learn_rack = false;
-            self.rack_mapping_edit = None;
+            self.song_mapping_edit = None;
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
@@ -1371,6 +1377,10 @@ impl Controller {
         }
         self.project_stamp = stamp;
         self.preferences.sync(session, changed_project);
+        if self.song.sync(session, changed_project) {
+            self.profile.reset_pickup();
+            self.surface.reset_pickup();
+        }
         self.rack_mappings = session.map(rack_learn::read).unwrap_or_default();
         self.launch_mappings = session
             .map(|session| session.launch_mappings().collect())
@@ -1480,7 +1490,7 @@ impl Controller {
         let cue_pick = (!self.companion_input)
             .then(|| super::cue_learn::take_pick(ctx))
             .flatten();
-        let rack_mapping_edit = self.rack_mapping_edit.take().filter(|(stamp, _)| {
+        let song_mapping_edit = self.song_mapping_edit.take().filter(|(stamp, _)| {
             enabled && session.is_some_and(|session| session.stamp() == *stamp)
         });
         if !enabled || self.profile_learning() {
@@ -1608,8 +1618,8 @@ impl Controller {
         let auto_mixer = self.profile.auto_mixer(self.preferences.auto_mixer);
         let mut edits = Edits::default();
         edits.read_latches(ctx, session);
-        if let Some((_, command)) = rack_mapping_edit {
-            edits.rack_mappings.push(command);
+        if let Some((_, command)) = song_mapping_edit {
+            edits.song_mappings.push(command);
         }
         if let Some(routing) = launch_routing {
             if let Some((stamp, command)) = self.mapping_edit.take()
@@ -1772,6 +1782,7 @@ impl Controller {
                                     (session, &source, decoded)
                                 && self.input.is_some()
                                 && packet.host_time >= self.cutoff
+                                && !(decoded.master_motion() && self.song.master_unbound())
                                 && let Some(action) = self.surface.apply(
                                     decoded,
                                     packet.host_time,
@@ -1783,11 +1794,14 @@ impl Controller {
                                     self.suppress_mirrored_faders,
                                     &mut edits,
                                     |track, parameter| {
-                                        self.preferences
-                                            .has_target(port, session, selected, track, parameter)
+                                        self.song.track_unbound(track, parameter)
+                                            || self.preferences.has_target(
+                                                port, session, selected, track, parameter,
+                                            )
                                     },
                                 )
                                 && profile_actions
+                                && !self.song.blocks_action(action)
                             {
                                 self.profile_action = Some((action, packet.host_time));
                                 break;
@@ -1870,7 +1884,7 @@ impl Controller {
                                 LearnTarget::Rack(pick) => signal.control.launch_source()
                                     .ok_or("This surface event cannot be assigned to a rack button.")
                                     .and_then(|source| pick.bind(session, source))
-                                    .map(|command| edits.rack_mappings.push(command)),
+                                    .map(|command| edits.song_mappings.push(command)),
                                 LearnTarget::Session(learn) if launch_input.is_some() => {
                                     signal.control.launch_source()
                                         .ok_or("This surface event cannot be assigned to a Session launch.")
@@ -1958,8 +1972,36 @@ impl Controller {
                                 else {
                                     continue;
                                 };
+                                if let Some(target) = self.song.pin(&self.profile, signal.control) {
+                                    if let Some((key, current)) = song::pickup(target, session)
+                                        && self
+                                            .profile
+                                            .knob_position(profile_input, key, current)
+                                            .is_none()
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(action) = self.song.apply_pin(
+                                        target,
+                                        signal,
+                                        was_pressed,
+                                        session,
+                                        &mut edits,
+                                        mapping,
+                                    ) && enabled
+                                        && profile_actions
+                                    {
+                                        self.profile_action = Some((action, packet.host_time));
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if profile_input.master_fader() && self.song.master_unbound() {
+                                    continue;
+                                }
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
+                                    && !self.song.blocks_action(action)
                                     && (enabled
                                         || matches!(
                                             action,
@@ -2012,9 +2054,11 @@ impl Controller {
                                                 session,
                                                 &mut edits,
                                                 |track, parameter| {
-                                                    self.preferences.has_target(
-                                                        port, session, selected, track, parameter,
-                                                    )
+                                                    self.song.track_unbound(track, parameter)
+                                                        || self.preferences.has_target(
+                                                            port, session, selected, track,
+                                                            parameter,
+                                                        )
                                                 },
                                             )
                                             .map(minilab::Movement::Mixer)
@@ -2024,6 +2068,14 @@ impl Controller {
                                     }
                                 }
                             } else if mapping {
+                                if !explicit
+                                    && auto_mixer
+                                    && let Some(track) = selected
+                                    && let Some(param) = signal.control.auto_parameter()
+                                    && self.song.track_unbound(track, param)
+                                {
+                                    continue;
+                                }
                                 let target = self.preferences.apply(
                                     port,
                                     signal,
@@ -2452,6 +2504,7 @@ mod tests {
     mod gamepad_learn;
     mod hosted_learn;
     mod rack_learn;
+    mod song;
     mod tool_learn;
 
     #[test]

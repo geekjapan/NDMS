@@ -76,6 +76,10 @@ pub(in crate::midi_monitor) struct ProfileInput {
 }
 
 impl ProfileInput {
+    pub fn master_fader(self) -> bool {
+        self.declaration.role == Role::MasterFader
+    }
+
     pub fn action(self) -> Option<ProfileAction> {
         match self.declaration.role {
             Role::Pair(pair) => {
