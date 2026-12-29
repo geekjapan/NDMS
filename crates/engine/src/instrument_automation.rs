@@ -152,8 +152,14 @@ impl InstrumentAutomation {
                 // A lane for a replaced device remains authored.
                 continue;
             };
-            if kind == 18
-                && let Address::Instrument(index) = address
+            let target_kind = match (address, &rack) {
+                (Address::ChainInstrument(chain, _), Some(rack)) => {
+                    i64::from(rack.chains[chain].instrument.kind)
+                }
+                _ => kind,
+            };
+            if target_kind == 18
+                && let Address::Instrument(index) | Address::ChainInstrument(_, index) = address
             {
                 if !twin_automation_parameter_supported(index) {
                     return Err(error(
@@ -170,12 +176,6 @@ impl InstrumentAutomation {
             }
             let curve = Automation::new(points)
                 .map_err(|_| error("invalid instrument automation curve"))?;
-            let target_kind = match (address, &rack) {
-                (Address::ChainInstrument(chain, _), Some(rack)) => {
-                    i64::from(rack.chains[chain].instrument.kind)
-                }
-                _ => kind,
-            };
             let lanes = if target_kind == 5 && id == "bend" {
                 &mut prepared.aurora_bends
             } else {

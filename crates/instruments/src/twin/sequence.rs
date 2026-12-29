@@ -20,7 +20,7 @@ pub(super) const PATTERN_BYTES: usize = 1 + STEPS * STEP_BYTES + LANES * MOTION_
 const RATES: [f64; 6] = [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
 const PATTERN_SET_BYTES: usize = 4 + 8 * PATTERN_BYTES;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Step {
     pub(super) notes: [u8; NOTES],
     pub(super) count: usize,
@@ -39,7 +39,7 @@ impl Default for Step {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Lane {
     pub(super) target: Option<usize>,
     pub(super) smooth: bool,
@@ -56,7 +56,7 @@ impl Default for Lane {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Pattern {
     pub(super) length: usize,
     pub(super) steps: [Step; STEPS],
@@ -73,6 +73,7 @@ impl Default for Pattern {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct Patterns(pub(super) [Pattern; 8]);
 
 impl Default for Patterns {

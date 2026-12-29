@@ -190,3 +190,141 @@ fn view_and_numeric_addresses_remain_unsupported() {
         assert!(err.to_string().contains(message), "{err}");
     }
 }
+
+fn step_lane(id: &str, before: f32, after: f32) -> Value {
+    json!({"target":3,"deviceIndex":-1,"pluginParamId":id,"points":[
+        {"beat":0.,"value":before},{"beat":2048./BEAT_RATE,"value":before},
+        {"beat":2048./BEAT_RATE,"value":after}
+    ]})
+}
+
+#[test]
+fn graph_replacement_preserves_a_held_twin_voice_and_rejects_pattern_edits() {
+    use ndms_instruments::{compatible_control_edit, with_parameter_value};
+    let initial = fixture(STATE, json!([]));
+    let edit = |id, value| {
+        with_parameter_value(18, Some(STATE), twin_parameter_index(id).unwrap(), value).unwrap()
+    };
+    let changed = fixture(&edit("lo.a.o1wave", 0.125), json!([]));
+    let compatible = |doc: &ProjectDocument| {
+        let node = |d: &ProjectDocument| d.manifest()["tracks"][0]["instrument"].clone();
+        compatible_control_edit(18, (&initial, &node(&initial)), (doc, &node(doc))).unwrap()
+    };
+    assert!(compatible(&changed));
+    let mut pattern = ndms_instruments::twin_authoring::TwinProgram::read(Some(STATE)).unwrap();
+    pattern.edit_pattern_action(0, 3, 64, 0.75).unwrap();
+    assert!(!compatible(&fixture(
+        pattern.edited_state().unwrap(),
+        json!([])
+    )));
+    let reference = render(
+        &fixture(STATE, json!([step_lane("lo.a.o1wave", 0.5, 0.125)])),
+        128,
+    );
+    let mut old = Renderer::prepare(&initial, RATE).unwrap();
+    let mut next = Renderer::prepare(&changed, RATE).unwrap();
+    let mut pcm = vec![[0.; 2]; 8192];
+    HEAP_OPS.set(Some(0));
+    old.process(&mut pcm[..2048]);
+    assert!(next.continue_routing_from(&mut old));
+    next.continue_session_wires(&mut old, true);
+    next.process(&mut pcm[2048..]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(pcm[2048..3000].iter().flatten().any(|x| x.abs() > 0.01));
+    assert_samples(&pcm, &reference);
+}
+
+fn in_rack(nested: bool, macro_lane: bool, mut lane: Value) -> ProjectDocument {
+    use ndms_racks::{Chain, Child, MacroMapping, Payload, RackKind, RackState};
+    let mut rack = RackState::empty(if nested {
+        RackKind::Drum
+    } else {
+        RackKind::Instrument
+    });
+    rack.chains.push(Chain {
+        trigger: 57,
+        instrument: Child {
+            kind: 18,
+            payload: Payload::Bytes(STATE.to_vec()),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mapping = MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -1,
+        parameter: twin_parameter_index("lo.a.o1wave").unwrap() as i32,
+        min: 0.,
+        max: 1.,
+        curve: 0,
+    };
+    if macro_lane {
+        lane["pluginParamId"] = json!("macro1");
+        rack.macro_values[0] = 0.5;
+        rack.mappings.push(mapping);
+    } else {
+        lane["chain"] = json!(0);
+        lane["slot"] = json!(-1);
+    }
+    if nested {
+        let mut outer = RackState::empty(RackKind::Instrument);
+        outer.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(rack)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        outer.macro_values[0] = 0.5;
+        outer.mappings.push(MacroMapping {
+            parameter: 0,
+            ..mapping
+        });
+        rack = outer;
+    }
+    let doc = fixture(&rack.encode().unwrap(), json!([lane]));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["instrument"]["kind"] = json!(3);
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn rack_leaf_and_nested_macros_change_the_held_voice_and_replay_after_seek() {
+    let lane = step_lane("lo.a.o1wave", 0.5, 0.125);
+    let plain = step_lane("lo.a.o1wave", 0.5, 0.5);
+    let direct = render(&fixture(STATE, json!([lane.clone()])), 128);
+    for (nested, via_macro) in [(false, false), (false, true), (true, true)] {
+        let doc = in_rack(nested, via_macro, lane.clone());
+        let reference = render(&doc, 128);
+        let unedited = render(&in_rack(nested, via_macro, plain.clone()), 128);
+        assert_eq!(&reference[..2048], &unedited[..2048]);
+        assert!(
+            reference[2048..]
+                .iter()
+                .zip(&unedited[2048..])
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+        );
+        if !nested {
+            assert_samples(&reference, &direct);
+        }
+        let mut player = Renderer::prepare(&doc, RATE).unwrap();
+        let mut pcm = vec![[0.; 2]; 8192];
+        HEAP_OPS.set(Some(0));
+        player.process(&mut pcm[..4096]);
+        player.seek(0);
+        for block in pcm.chunks_mut(73) {
+            player.process(block);
+        }
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert_samples(&pcm, &reference);
+    }
+}
+
+#[test]
+fn rack_twin_validates_normalized_points_and_rejects_view() {
+    for lane in [step_lane("view", 0., 1.), step_lane("lo.a.o1wave", 0., 1.1)] {
+        assert!(Renderer::prepare(&in_rack(false, false, lane), RATE).is_err());
+    }
+}

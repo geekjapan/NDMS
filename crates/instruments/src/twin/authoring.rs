@@ -20,6 +20,15 @@ pub use super::automation::twin_automation_parameter_supported;
 
 pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
 
+// Pattern notes and motion lanes live outside the parameter array. Decode legacy
+// motion addresses before deciding whether an edit can keep the playing device.
+pub(crate) fn same_patterns(
+    old: Option<&[u8]>,
+    next: Option<&[u8]>,
+) -> Result<bool, InstrumentError> {
+    Ok(read_state(old)?.1 == read_state(next)?.1)
+}
+
 pub(crate) fn parameter_values(state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
     Ok(read_state(state)?.0.to_vec())
 }
