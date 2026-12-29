@@ -301,6 +301,7 @@ fn default_render_keeps_float_wav_and_the_exact_arrangement_until_tail_is_reques
         let target = dir.path().join(name);
         let report = success(ndms("render").arg(&target).args(args));
         assert_eq!(report["frames"], frames);
+        // AudioExporter.cs 17
         assert_eq!(report["block_size"], 8192);
         assert_eq!(report["gain"], 1.0);
         let file = if target.is_dir() {

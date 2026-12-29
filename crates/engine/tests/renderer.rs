@@ -619,7 +619,8 @@ fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
     let mut explicit = Renderer::prepare(&doc.with_manifest(linear).unwrap(), RATE).unwrap();
     let mut expected = [[0.0; 2]; 600];
     explicit.process(&mut expected);
-    // Nota fades Main over 72 frames on each side of a seam.
+    // Nota fades Main over 72 frames on each side of a seam
+    // (RenderBlockLoop.cpp 81-86, 645-661).
     let gain = |distance: usize| {
         (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / 73.0).cos()) as f32
     };

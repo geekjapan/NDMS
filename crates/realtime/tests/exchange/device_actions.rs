@@ -742,7 +742,8 @@ fn streamed_arrangement_attach_waits_for_seek_and_loop_wrap_pages() {
             let mut output = [[0.0; 2]; 129];
             assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
             for actual in output {
-                // Nota fades Main over 72 frames on each side of a seam.
+                // Nota fades Main over 72 frames on each side of a seam
+                // (RenderBlockLoop.cpp 81-86, 645-661).
                 let gain = |distance: u64| {
                     (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / 73.0).cos()) as f32
                 };

@@ -85,7 +85,7 @@ fn float_export_matches_playback_and_frame_range() {
         .render(FRAMES, 53)
         .unwrap();
     let mut manifest = doc.manifest().clone();
-    // A seam inside the range would jump back and fade Main.
+    // A seam inside the range would jump back and fade Main (RenderBlockLoop.cpp 541-556).
     manifest["transport"]["loopOn"] = json!(true);
     manifest["transport"]["loopStart"] = json!(0.0);
     manifest["transport"]["loopEnd"] = json!(0.01);

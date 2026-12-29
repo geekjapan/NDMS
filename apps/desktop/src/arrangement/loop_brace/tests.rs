@@ -345,7 +345,8 @@ fn f0142_saved_loop_keeps_held_midi_and_arp_phase_across_render_blocks() {
             peak(&linear[9_010..9_120]) > 0.001,
             "expected signal beyond seam time, arp={arp}, release={release_at}"
         );
-        // Nota fades Main over 72 frames on each side of a seam.
+        // Nota fades Main over 72 frames on each side of a seam
+        // (RenderBlockLoop.cpp 81-86, 645-661).
         let gain = |distance: usize| {
             (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / 73.0).cos()) as f32
         };

@@ -343,7 +343,8 @@ fn fractional_source(frames: Vec<[f32; 2]>) -> (tempfile::TempDir, *mut NotaEngi
     (dir, engine)
 }
 
-/// Nota's gain on Main at a distance from a loop seam, for a fade of `length` frames.
+/// Nota's gain on Main at a distance from a loop seam, for a fade of `length` frames
+/// (RenderBlockLoop.cpp 81-86, 497-498, 645-661).
 fn seam_gain(distance: usize, length: usize) -> f32 {
     (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / (length + 1) as f64).cos()) as f32
 }
