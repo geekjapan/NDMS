@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use ndms_custom::ProcessContext;
 
@@ -593,20 +593,31 @@ impl CustomDevice {
         (Instant::now(), touched)
     }
 
-    fn after(
+    fn finish_block(
         &mut self,
         (started, touched): (Instant, u64),
         result: &Result<(), ndms_custom::Error>,
         frames: usize,
         beat: f64,
     ) {
-        let seconds = started.elapsed().as_secs_f64();
+        let elapsed = started.elapsed();
         if touched != 0
             && let Some(runtime) = &mut self.runtime
         {
             self.telemetry.apply_touches(runtime, touched, false);
         }
+        self.after(elapsed, result, frames, beat);
+    }
+
+    fn after(
+        &mut self,
+        elapsed: Duration,
+        result: &Result<(), ndms_custom::Error>,
+        frames: usize,
+        beat: f64,
+    ) {
         self.last_error = result.is_err();
+        let seconds = elapsed.as_secs_f64();
         let budget = frames as f64 / self.rate;
         let measured = frames > 0 && result.is_ok();
         let ratio = if measured {
@@ -666,7 +677,7 @@ impl CustomDevice {
             0
         };
         self.telemetry.voices.store(voices, Ordering::Relaxed);
-        self.after(started, &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }
 
@@ -694,7 +705,7 @@ impl CustomDevice {
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
             .process_midi_with_track_panic(frames, events, context, track_panic, emit);
-        self.after(started, &result, frames, context.beat);
+        self.finish_block(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }
 
@@ -791,7 +802,7 @@ impl Processor for CustomDevice {
         let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
             runtime.process_audio(output, None, context)
         });
-        self.after(started, &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
     }
 
     fn reset(&mut self) {
