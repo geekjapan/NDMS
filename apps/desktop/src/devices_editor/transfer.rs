@@ -116,6 +116,12 @@ fn transfer_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
     }
 }
 
+fn track_has_clips(node: &Value) -> bool {
+    ["midiClips", "sessionSlots"]
+        .iter()
+        .any(|key| node[key].as_array().is_some_and(|clips| !clips.is_empty()))
+}
+
 #[derive(Clone)]
 pub(crate) struct TrackDrop {
     drag: std::sync::Arc<DeviceDrag>,
@@ -266,6 +272,11 @@ impl DeviceEditor {
                 .ok_or("The destination no longer exists.")?;
             if let Some(reason) = &destination.unavailable {
                 return Err(reason.clone());
+            }
+            // Nota asks only when clips go with the track, or when several devices move
+            // (MainWindow.DeviceMoves.cs:44-51, 68-77, 113-115).
+            if drop.copy || selected.len() == 1 && !track_has_clips(node) {
+                return Ok(destination.commands.clone());
             }
             self.instrument_transfer = Some(transfer);
             return Ok(Vec::new());

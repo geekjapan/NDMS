@@ -2488,7 +2488,7 @@ impl Desktop {
                     mixer::window_width(ctx, id),
                     (heights.natural + chrome).max(460.),
                 ])
-                .with_min_inner_size([440.0, heights.minimum + chrome]),
+                .with_min_inner_size([mixer::MIN_WINDOW_WIDTH, heights.minimum + chrome]),
             self.settings.preview().ui_language(),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate

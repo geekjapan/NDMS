@@ -90,6 +90,10 @@ pub(crate) fn wait_for_result<T>(receiver: &mut mpsc::Receiver<T>) {
 impl Desktop {
     /// Tick the recording and seal a take that ends in this tick before the next one can land it.
     /// Returns true in that tick.
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
     pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &Context) -> bool {
         let mut ended = None;
         self.recording_tick_with(ctx, Capture::start, |finalize, _| {

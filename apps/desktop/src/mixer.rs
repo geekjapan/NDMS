@@ -90,8 +90,8 @@ enum StripLayout {
 impl StripLayout {
     fn devices_height(self) -> f32 {
         match self {
-            Self::Full => 289.,
-            Self::Compact => 195.,
+            Self::Full => 304.,
+            Self::Compact => 210.,
         }
     }
 
@@ -155,6 +155,9 @@ fn height_id(host: egui::ViewportId) -> Id {
 const STRIPS_WIDTH: &str = "mixer-strips-width";
 const ROUTES_WIDTH: f32 = 280.;
 
+/// The least width of the separate window (MixerWindow.cs, MinWidth).
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 560.;
+
 pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
     let (width, routes) = ctx.data_mut(|data| {
         (
@@ -169,14 +172,14 @@ pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
             .get(&host)
             .and_then(|info| info.monitor_size)
             .or(input.viewport().monitor_size)
-            .map_or(f32::INFINITY, |size| size.x.max(560.))
+            .map_or(f32::INFINITY, |size| size.x.max(MIN_WINDOW_WIDTH))
     });
     let extra = if routes {
         ROUTES_WIDTH + ctx.style().spacing.item_spacing.x
     } else {
         0.
     };
-    (width.max(560.) + extra).ceil().min(limit)
+    (width.max(MIN_WINDOW_WIDTH) + extra).ceil().min(limit)
 }
 
 pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
@@ -750,7 +753,7 @@ fn strip(
                 }
             }
             if shown.sends && returns[..2].iter().any(Option::is_some) {
-                sections::send_bars(ui, track, routing, returns, stamp, input);
+                ui.scope(|ui| sections::send_bars(ui, track, routing, returns, stamp, input));
             }
             optional += ui.cursor().top() - section_top;
             if !compact && !shown.devices {

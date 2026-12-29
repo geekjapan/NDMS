@@ -877,8 +877,7 @@ fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
             true_peak: [0.25, 0.125],
         };
         let first = frame(true, Some(loud), vec![]);
-        assert!(has_text(&first, "Click"));
-        assert!(has_text(&first, "Guide, Room"));
+        assert!(has_text(&first, "Guide, Room + click"));
         assert!(has_text(&first, "5 (mono) · Synthetic"));
         let meter = control(&first, cue).1;
         let details = meter.value().unwrap();
@@ -892,7 +891,7 @@ fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
         );
         let silent = Some(MixerLevel::default());
         let second = frame(false, silent, vec![]);
-        assert!(!has_text(&second, "Click"));
+        assert!(has_text(&second, "Guide, Room"));
         assert!(
             control(&second, cue)
                 .1

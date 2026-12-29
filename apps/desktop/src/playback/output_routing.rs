@@ -43,12 +43,10 @@ impl ClickOutput {
                 .response
                 .labelled_by(click.id);
             let level = ui.label(secondary("Click level"));
-            let db_label = |db| {
-                if db <= -60 {
-                    "Off".into()
-                } else {
-                    format!("{db} dB")
-                }
+            let db_label = |db: i8| match db {
+                ..=-60 => "Off".to_owned(),
+                0 => "0 dB".to_owned(),
+                _ => format!("{db:+} dB"),
             };
             egui::ComboBox::from_id_salt("output-click-level")
                 .selected_text(db_label(self.db))
@@ -320,17 +318,34 @@ pub(super) fn pair_picker(
     channels: u16,
     names: &[String],
 ) {
-    let current = pair.available(channels).unwrap_or(*pair);
+    // A mono device starts from the stereo default, which nobody picked there.
+    let current = match *pair {
+        ChannelPair { left: 0, right: 1 } if channels == 1 => ChannelPair::mono(0),
+        pair => pair,
+    };
+    let listed = choices(channels).any(|choice| choice == current);
     let mut selected = pair_label(current, names);
-    if current.available(channels).is_none() {
-        selected.push_str(" (unavailable)");
+    if !listed {
+        // A wider device or a free choice of channels saved it. `available` tells what plays.
+        selected.push_str(match current.available(channels) {
+            None => " (unavailable)",
+            Some(playing) if playing != current => " (partly available)",
+            Some(_) => " (custom)",
+        });
     }
     ui.horizontal_wrapped(|ui| {
         let caption = ui.label(secondary(bus));
         egui::ComboBox::from_id_salt(("output", bus))
             .width(170.)
-            .selected_text(selected)
+            .selected_text(&selected)
             .show_ui(ui, |ui| {
+                if !listed {
+                    // Nota keeps such a pair as a row of its own that cannot be picked
+                    // (PreferencesWindow.Outputs.cs:69-85, 106-113).
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = ui.selectable_label(true, &selected);
+                    });
+                }
                 for choice in choices(channels) {
                     ui.add_enabled_ui(other.is_none_or(|p| !p.overlaps(choice)), |ui| {
                         if ui
@@ -823,7 +838,8 @@ mod tests {
         let mut panel = DevicePanel::new(id, 5);
         panel.frame(&mut playback, None);
         let (nodes, _) = panel.frame(&mut playback, None);
-        combo(&nodes, "Output 5 (mono)");
+        // The saved pair stays listed as it was saved (PreferencesWindow.Outputs.cs:69-85).
+        combo(&nodes, "Output 5/6 (partly available)");
         panel.frame(&mut playback, Some(combo(&nodes, "Output 3/4")));
         let (choices, _) = panel.frame(&mut playback, None);
         panel.frame(&mut playback, Some(button(&choices, "Output 1/2")));
@@ -850,6 +866,48 @@ mod tests {
         panel.device.output_channels = Some(6);
         playback.restore_device_pairs(&mut settings, std::slice::from_ref(&panel.device));
         assert_eq!(OutputPairs::from(&settings), OutputPairs { cue, ..wide });
+    }
+
+    #[test]
+    fn f0031_a_saved_pair_outside_the_list_stays_as_a_row_of_its_own() {
+        let id = "test:custom";
+        let saved = OutputPairs {
+            main: ChannelPair::mono(4),
+            cue: None,
+        };
+        let mut playback = Playback::default();
+        assert!(playback.set_output_pairs(id.into(), saved));
+        let mut panel = DevicePanel::new(id, 6);
+        panel.frame(&mut playback, None);
+        let (nodes, _) = panel.frame(&mut playback, None);
+        let main = combo(&nodes, "Output 5 (mono) (custom)");
+        panel.frame(&mut playback, Some(main));
+        let (open, _) = panel.frame(&mut playback, None);
+        let rows: Vec<_> = open
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button)
+            .filter_map(|(_, node)| Some((node.label()?, node.is_disabled(), node.toggled())))
+            .filter(|(label, ..)| label.starts_with("Output "))
+            .collect();
+        for (label, disabled, picked) in [
+            ("Output 5 (mono) (custom)", true, true),
+            ("Output 1/2", false, false),
+            ("Output 3/4", false, false),
+            ("Output 5/6", false, false),
+        ] {
+            let found = rows.iter().find(|row| row.0 == label);
+            let &(_, off, toggled) = found.unwrap_or_else(|| panic!("{label} in {rows:?}"));
+            assert_eq!(off, disabled, "{label}");
+            assert_eq!(
+                toggled == Some(egui::accesskit::Toggled::True),
+                picked,
+                "{label}"
+            );
+        }
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(playback.output_pairs[id], saved);
+        let (_, route) = panel.frame(&mut playback, Some(button(&nodes, "Connect output")));
+        assert_eq!(route, Some(saved));
     }
 
     fn shows(nodes: &[(NodeId, Node)], text: &str) -> bool {

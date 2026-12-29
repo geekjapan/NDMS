@@ -847,27 +847,27 @@ fn f0463_device_header_drag_moves_in_arrangement_and_option_copies_in_session() 
         let to = bounds(&frame, target_label).center();
         transfer_drag(&ctx, &mut app, from, to, copy);
 
-        assert_eq!(session(&app).stamp(), stamp);
-        assert!(!session(&app).can_undo());
-        let confirm = if copy { "Confirm copy" } else { "Confirm move" };
-        let heading = if copy {
-            "Copy 4 devices to track"
-        } else {
-            "Move 4 devices to track"
-        };
+        // Nota asks before the track goes and never for a copy (MainWindow.DeviceMoves.cs:68-77,
+        // 113-115).
         transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
         let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
-        assert!(
+        let heading = "Move 4 devices to track";
+        assert_eq!(
             text_position(&frame, heading).is_some(),
-            "{heading} missing after drop on {target_label}. Status: {:?}",
+            !copy,
+            "{heading} after drop on {target_label}. Status: {:?}",
             app.notice.as_ref().map(|notice| &notice.message),
         );
-        transfer_frame(
-            &ctx,
-            &mut app,
-            vec![click(&frame, confirm)],
-            Modifiers::NONE,
-        );
+        if !copy {
+            assert_eq!(session(&app).stamp(), stamp);
+            assert!(!session(&app).can_undo());
+            transfer_frame(
+                &ctx,
+                &mut app,
+                vec![click(&frame, "Confirm move")],
+                Modifiers::NONE,
+            );
+        }
 
         let landed = session(&app);
         let destination =
@@ -909,6 +909,59 @@ fn f0463_device_header_drag_moves_in_arrangement_and_option_copies_in_session() 
             );
         }
 
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+    }
+}
+
+#[test]
+fn f0463_a_dragged_instrument_asks_only_when_clips_go_with_its_track() {
+    use egui::Modifiers;
+    // MainWindow.DeviceMoves.cs:44-51 and 106-138.
+    let clip = json!([{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}]);
+    let slot = json!([{"scene":0,"lengthBeats":4.0,"notes":[]}]);
+    for (clips, slots, no_stop, copy, asks) in [
+        (json!([]), json!([]), json!([1]), false, false),
+        (clip.clone(), json!([]), json!([]), false, true),
+        (json!([]), slot, json!([]), false, true),
+        (clip, json!([]), json!([]), true, false),
+    ] {
+        let ctx = context();
+        let (mut app, ..) = track_transfer_desktop(&ctx, View::Arrangement, None);
+        let mut manifest = session(&app).document().manifest().clone();
+        manifest["tracks"][0]["midiClips"] = clips;
+        manifest["tracks"][0]["sessionSlots"] = slots;
+        manifest["tracks"][0]["sessionNoStop"] = no_stop;
+        let document = session(&app).document().with_manifest(manifest).unwrap();
+        app.replace(document, &ctx);
+        let [source, target] = [0, 1].map(|index| session(&app).track_id(index).unwrap());
+        app.dispatch(Action::SelectTrack(source), &ctx);
+        app.inspector = crate::Inspector::Devices;
+        let before = session(&app).document().manifest().clone();
+        for _ in 0..3 {
+            transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        }
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let from = text_position(&frame, "Synth").unwrap();
+        let to = bounds(&frame, "Destination arrangement lane").center();
+        transfer_drag(&ctx, &mut app, from, to, copy);
+        transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        assert_eq!(
+            text_position(&frame, "Confirm move").is_some(),
+            asks,
+            "{before}"
+        );
+        if asks {
+            assert_eq!(session(&app).document().manifest(), &before);
+            continue;
+        }
+        let landed = session(&app);
+        assert_eq!(landed.track_index(source).is_some(), copy);
+        let row = &landed.document().manifest()["tracks"][landed.track_index(target).unwrap()];
+        assert_eq!(row["instrument"], before["tracks"][0]["instrument"]);
+        assert_eq!(row["devices"], before["tracks"][1]["devices"]);
         app.dispatch(Action::Undo, &ctx);
         assert_eq!(session(&app).document().manifest(), &before);
         assert!(!session(&app).can_undo());
