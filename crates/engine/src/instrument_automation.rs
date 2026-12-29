@@ -39,6 +39,8 @@ pub(crate) struct Cable {
     pub(crate) outer: Option<usize>,
     /// Missing for the track's own instrument or its rack macros.
     pub(crate) chain: Option<usize>,
+    /// Set when the control belongs to a MIDI effect of that chain.
+    pub(crate) midi: Option<usize>,
     pub(crate) parameter: usize,
     pub(crate) range: [f32; 2],
 }
@@ -303,8 +305,20 @@ impl InstrumentAutomation {
         }
         .map(|kind| crate::rack::load(document, &track["instrument"], kind, "CV instrument rack"))
         .transpose()?;
+        if let Some(state) = &rack {
+            for cable in cables.iter().filter(|cable| cable.outer.is_none()) {
+                let child = match (cable.chain, cable.midi) {
+                    (Some(chain), Some(slot)) => Some((chain, slot)),
+                    (None, _) => None,
+                    (Some(_), None) => continue,
+                };
+                self.midi_bounds
+                    .widen(state, child, cable.parameter, cable.range);
+            }
+        }
         let wired = cables
             .iter()
+            .filter(|cable| cable.midi.is_none())
             .map(|cable| {
                 let index = cable.parameter;
                 let address = match (cable.outer, cable.chain) {
@@ -783,12 +797,17 @@ fn rack_tail<'a>(
     rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds = BTreeMap::<(Option<usize>, usize), TailLanes<'a>>::new();
+    let mut nested_midi = BTreeMap::<usize, crate::midi_automation::RackMidiBounds>::new();
     // Resolve the same mappings, in the same write order, as set_macro and apply.
     let mut include = |chain: usize, index: usize, lane: TailLane<'a>| {
         if let Some(drum) = rack.nested_drum(chain) {
             if drum.supports_macro(index)
                 && let Some(state) = state.chains[chain].instrument.payload.rack()
             {
+                nested_midi
+                    .entry(chain)
+                    .or_default()
+                    .widen(state, None, index, lane.range);
                 map_macro(state, index, lane, |pad, param, mapped| {
                     bounds
                         .entry((Some(chain), pad))
@@ -817,7 +836,7 @@ fn rack_tail<'a>(
             .or_default()
             .insert(index, lane);
     }
-    rack.audio_tail_frames_with(|parent, chain, leaf| {
+    let source = |parent: Option<usize>, chain: usize, leaf: &Instrument| {
         let Some(values) = bounds.get(&(parent, chain)) else {
             return leaf.tail_frames();
         };
@@ -832,6 +851,9 @@ fn rack_tail<'a>(
             restarts,
             rhythm_hold_end,
         )
+    };
+    rack.audio_tail_frames_with(source, |outer, pad, slot, param| {
+        nested_midi.get(&outer)?.get(pad, slot, param)
     })
 }
 

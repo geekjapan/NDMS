@@ -402,20 +402,41 @@ impl Modulation {
                 endpoint,
                 parameter,
             } = ports[link.target].address;
-            let (track, outer, chain) = match endpoint {
-                Endpoint::InstrumentParameter { track, outer } => (track, outer, None),
+            let parameter = parameter as usize;
+            let range = link.reach(&modulators, ports[link.target].range);
+            let (track, outer, chain, midi) = match endpoint {
+                Endpoint::InstrumentParameter { track, outer } => (track, outer, None, None),
                 Endpoint::ChainInstrument {
                     track,
                     outer,
                     chain,
-                } => (track, outer, Some(chain)),
-                _ => continue,
+                } => (track, outer, Some(chain), None),
+                Endpoint::InstrumentMidi { track, chain, slot } => {
+                    (track, None, Some(chain), Some(slot))
+                }
+                Endpoint::Midi {
+                    track,
+                    device,
+                    child,
+                } => {
+                    let row = &tracks[track]["midiEffects"][device];
+                    let rack = (row["kind"] == 6)
+                        .then(|| rack::load(doc, row, RackKind::Midi, "CV MIDI rack"))
+                        .transpose()?;
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        let chain = &mut source.chain;
+                        chain.reserve_cv(device, child, parameter, range, rack.as_ref());
+                    }
+                    continue;
+                }
+                Endpoint::Audio { .. } | Endpoint::InstrumentAudio { .. } => continue,
             };
             cables.entry(track).or_default().push(Cable {
                 outer,
                 chain,
-                parameter: parameter as usize,
-                range: link.reach(&modulators, ports[link.target].range),
+                midi,
+                parameter,
+                range,
             });
         }
         for (track, cables) in cables {
@@ -1217,7 +1238,7 @@ impl PortResolver<'_> {
             Endpoint::InstrumentParameter { track, outer } => {
                 let supported = self
                     .instrument_rack(track, outer)
-                    .is_some_and(|rack| rack.supports_cv_macro(parameter as usize));
+                    .is_some_and(|rack| rack.supports_macro(parameter as usize));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 if !supported {
                     return Err(unsupported(
@@ -1348,7 +1369,7 @@ fn midi_port(kind: usize, index: usize, values: &[f32]) -> Result<(Parameter, f3
         .get(kind)
         .ok_or_else(|| unsupported("MIDI effect parameter target"))?
         .cv_parameter(index)
-        .ok_or_else(|| unsupported("MIDI parameter changes render timing or is display-only"))?;
+        .ok_or_else(|| unsupported("MIDI effect parameter is display-only"))?;
     let initial = values.get(index).copied().unwrap_or(info.default);
     Ok((
         Parameter {

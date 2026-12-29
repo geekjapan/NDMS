@@ -680,7 +680,9 @@ impl InstrumentRack {
                     }
                     leaf.tail_frames()
                 }
-                Some(Source::Drum(nested)) => nested.tail_frames(),
+                Some(Source::Drum(nested)) => nested
+                    .tail
+                    .saturating_add(nested.midi_tail_frames(0.0).unwrap_or(u64::MAX)),
                 Some(Source::Hosted(_)) | None => 0,
             };
             let source_latency = match &source {
@@ -819,23 +821,26 @@ impl InstrumentRack {
         }
     }
 
-    pub fn tail_frames(&self) -> u64 {
-        // Include delayed MIDI generated within an instrument chain after the last input note.
+    /// The tail after the last note that reaches a source. The caller adds the rack's
+    /// own MIDI tail, which depends on the length of the incoming notes.
+    pub fn audio_tail_frames(&self) -> u64 {
         self.tail
-            .saturating_add(self.midi_tail_frames(0.0).unwrap_or(0))
     }
 
     /// Re-evaluate each source before adding its own inserts and taking the longest
-    /// parallel chain. The first index identifies the parent of a nested drum rack.
+    /// parallel chain. The first index identifies the parent of a nested drum rack, whose
+    /// delayed MIDI is part of its parent's audio tail.
     /// The caller adds the rack's MIDI tail separately.
     pub fn audio_tail_frames_with(
         &self,
         mut leaf_tail: impl FnMut(Option<usize>, usize, &Instrument) -> u64,
+        nested_midi: impl Fn(usize, usize, usize, usize) -> Option<[f32; 2]>,
     ) -> u64 {
         fn audio_tail(
             rack: &InstrumentRack,
             parent: Option<usize>,
             leaf_tail: &mut impl FnMut(Option<usize>, usize, &Instrument) -> u64,
+            nested_midi: &impl Fn(usize, usize, usize, usize) -> Option<[f32; 2]>,
         ) -> u64 {
             rack.branches
                 .iter()
@@ -843,7 +848,15 @@ impl InstrumentRack {
                 .map(|(chain, branch)| {
                     let source = match &branch.source {
                         Some(Source::Instrument(leaf)) => leaf_tail(parent, chain, leaf),
-                        Some(Source::Drum(nested)) => audio_tail(nested, Some(chain), leaf_tail),
+                        Some(Source::Drum(nested)) => {
+                            audio_tail(nested, Some(chain), leaf_tail, nested_midi).saturating_add(
+                                nested
+                                    .midi_tail_frames_with(0.0, |pad, slot, param| {
+                                        nested_midi(chain, pad, slot, param)
+                                    })
+                                    .unwrap_or(u64::MAX),
+                            )
+                        }
                         Some(Source::Hosted(_)) | None => 0,
                     };
                     branch
@@ -854,7 +867,7 @@ impl InstrumentRack {
                 .max()
                 .unwrap_or(0)
         }
-        audio_tail(self, None, &mut leaf_tail)
+        audio_tail(self, None, &mut leaf_tail, &nested_midi)
     }
 
     pub fn midi_tail_frames(&self, max_note_beats: f64) -> Option<u64> {
@@ -980,17 +993,6 @@ impl InstrumentRack {
 
     pub fn supports_macro(&self, index: usize) -> bool {
         self.macros.get(index).is_some_and(Option::is_some)
-    }
-
-    pub fn supports_cv_macro(&self, index: usize) -> bool {
-        self.macros
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(|bindings| {
-                bindings
-                    .iter()
-                    .all(|(_, target)| !matches!(target, MacroTarget::Midi(..)))
-            })
     }
 
     pub fn set_macro(&mut self, index: usize, value: f32) {

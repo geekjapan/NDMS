@@ -243,7 +243,8 @@ fn invalid_midi_child_cv_is_rejected_before_the_next_note() {
         (-1, 0),
         (-1001, 0),
         (i32::MIN, 0),
-        (-1000, 6),
+        // Chord's only refused control is its editor view (EngineCvTopology.cpp 73-76).
+        (-1000, 24),
         (-1000, i32::MAX),
     ] {
         assert_eq!(

@@ -410,12 +410,9 @@ impl TrackInstrument {
             ))]
             Self::Hosted(_) => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
-            Self::Rack(rack, _) => {
-                let intrinsic = rack
-                    .tail_frames()
-                    .saturating_sub(rack.midi_tail_frames(0.0)?);
-                intrinsic.checked_add(rack.midi_tail_frames(max_note_beats)?)
-            }
+            Self::Rack(rack, _) => rack
+                .audio_tail_frames()
+                .checked_add(rack.midi_tail_frames(max_note_beats)?),
         }
     }
 
@@ -868,6 +865,25 @@ impl TrackMidi {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Reserve the range that CV can reach before the song's length is worked out.
+    /// A rack passes its state, so a macro can be followed to the children it moves.
+    pub(crate) fn reserve_cv(
+        &mut self,
+        device: usize,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        range: [f32; 2],
+        rack: Option<&ndms_racks::RackState>,
+    ) {
+        let Some(automation) = self.automation.get_mut(device) else {
+            return;
+        };
+        match rack {
+            Some(rack) => automation.rack_bounds.widen(rack, child, parameter, range),
+            None => automation.reserve_cv(parameter, range),
         }
     }
 
