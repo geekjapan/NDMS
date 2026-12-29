@@ -283,3 +283,37 @@ impl ClipPages {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_keeps_a_hot_page_across_colliding_prefetches() {
+        let cache = ClipPages::new(48_000, 40 * PAGE_FRAMES);
+        for page in [0, 8, 16, 24] {
+            cache.publish(page, &[[page as f32 + 1.0; 2]; 2], true);
+        }
+        cache.request(
+            PageWindow {
+                first: 0,
+                last: 0,
+                reverse: false,
+            },
+            false,
+        );
+        cache.request_exact_async(PageWindow {
+            first: 32,
+            last: 32,
+            reverse: false,
+        });
+        cache.publish(32, &[[33.0; 2]; 2], false);
+
+        for page in [0, 16, 24, 32] {
+            let frame = (page * PAGE_FRAMES) as f64;
+            assert_eq!(cache.interpolate(frame), [page as f32 + 1.0; 2]);
+        }
+        assert!(!cache.resident(8));
+        assert_eq!(cache.observer().stats().rt_underruns, 0);
+    }
+}
