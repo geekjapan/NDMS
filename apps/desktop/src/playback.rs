@@ -25,6 +25,8 @@ mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
 mod routing_edit;
+#[cfg(all(test, target_os = "linux"))]
+mod sample_rate_tests;
 mod scene_capture;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
@@ -1854,6 +1856,9 @@ impl Playback {
         let target = stamp(session);
         let negotiation = if change_buffer {
             Output::negotiate_buffer_change(settings)
+        } else if start_at.is_none() && settings.sample_rate.is_some() {
+            // An explicit Apply must not replace a working route with a fallback clock.
+            Output::negotiate(settings)
         } else {
             Output::negotiate_playback(settings)
         };
