@@ -218,12 +218,15 @@ struct Landing<'a> {
     automation: &'a AutomationSlice,
 }
 
-// Nota ClipArrangementOps.cpp copies full clips (including loops and links), then
-// carves stationary material and lands the captured automation in two passes.
-pub(crate) fn duplicate_block(
+pub(crate) enum BlockAction {
+    Move,
+    Copy { linked: bool },
+}
+
+pub(crate) fn place_block(
     edit: &mut Candidate<'_>,
     clips: &[(ClipId, TrackId, f64)],
-    linked: bool,
+    action: BlockAction,
     manual_tempo: Option<f64>,
 ) -> Result<(), SessionError> {
     let clock = tempo(&edit.manifest, manual_tempo)?;
@@ -265,12 +268,32 @@ pub(crate) fn duplicate_block(
         sources.push((pos.track, span.start, span.end));
         saved.push((destination, pos.kind, layout_matches, automation));
     }
+    if matches!(action, BlockAction::Move) {
+        for (&(track, from, to), (_, _, layout_matches, automation)) in sources.iter().zip(&saved) {
+            land_automation(
+                &mut edit.manifest["tracks"][track],
+                [from, to],
+                *layout_matches,
+                automation,
+                true,
+            )?;
+        }
+        sources.clear();
+    }
     let mut landings = Vec::with_capacity(clips.len());
     for (&(clip, track, start), (destination, kind, layout_matches, automation)) in
         clips.iter().zip(&saved)
     {
-        edit.duplicate_clip(clip, track, start, linked)?;
-        let id = edit.ids.0[*destination].clips(*kind).last().unwrap().id;
+        let id = match action {
+            BlockAction::Move => {
+                edit.move_clip(clip, track, start)?;
+                clip
+            }
+            BlockAction::Copy { linked } => {
+                edit.duplicate_clip(clip, track, start, linked)?;
+                edit.ids.0[*destination].clips(*kind).last().unwrap().id
+            }
+        };
         landings.push(Landing {
             track: *destination,
             kind: *kind,

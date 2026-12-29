@@ -755,6 +755,12 @@ pub enum Command {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,
         manual_tempo: Option<f64>,
     },
+    /// Create one empty track per source, in the order they first occur in the drag.
+    #[serde(skip)]
+    MoveClipsToNewTracks {
+        clips: Vec<(ClipId, f64)>,
+        manual_tempo: Option<f64>,
+    },
     /// Copy a dragged group together, preserving sources and replacing only its landing spans.
     #[serde(skip)]
     DuplicateClipBlock {
