@@ -164,7 +164,7 @@ impl Editor {
             }
             true
         } else if snapshot.placed {
-            live(ui, snapshot, telemetry, commands);
+            live(ui, session, snapshot, telemetry, commands);
             true
         } else {
             false
@@ -541,6 +541,7 @@ fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2> {
 
 fn live(
     ui: &mut Ui,
+    session: &ProjectSession,
     snapshot: &Snapshot,
     telemetry: Option<&CustomTelemetry>,
     commands: &mut Vec<Command>,
@@ -548,9 +549,14 @@ fn live(
     board(ui, |ui, canvas| {
         for (i, control) in control_order(&snapshot.controls) {
             let rect = control_rect(canvas, control);
-            if let Some(command) =
-                draw_control(ui, rect, i, control, snapshot, Display::Live(telemetry))
-            {
+            if let Some(command) = draw_control(
+                ui,
+                rect,
+                i,
+                control,
+                snapshot,
+                Display::Live(session, telemetry),
+            ) {
                 commands.push(command);
             }
         }
@@ -559,7 +565,7 @@ fn live(
 
 enum Display<'a> {
     Preview,
-    Live(Option<&'a CustomTelemetry>),
+    Live(&'a ProjectSession, Option<&'a CustomTelemetry>),
 }
 
 fn draw_control(
@@ -608,21 +614,25 @@ fn draw_control(
                 .parameters
                 .iter()
                 .find(|p| Some(p.name.as_str()) == control.param.as_deref())?;
-            let original = if preview {
-                parameter.normalized(parameter.default)
-            } else {
-                snapshot.review.normalized(parameter)
+            let original = match display {
+                Display::Preview => parameter.normalized(parameter.default),
+                Display::Live(session, _) => snapshot
+                    .device
+                    .live_parameter(child.ctx(), session, parameter.slot)
+                    .unwrap_or_else(|| snapshot.review.normalized(parameter)),
             };
-            if let Some(normalized) =
-                parameter::show(&mut child, kind, control, parameter, original)
-                && !preview
-                && normalized as f32 != original as f32
-            {
-                return Some(Command::SetCustomDeviceParameter {
-                    device: snapshot.device.id,
-                    parameter_id: parameter.id,
-                    normalized: normalized as f32,
-                });
+            let (response, normalized) =
+                parameter::show(&mut child, kind, control, parameter, original);
+            if let Display::Live(session, _) = display {
+                return super::parameter_control(
+                    &child,
+                    session,
+                    snapshot.device,
+                    parameter,
+                    &response,
+                    normalized as f32,
+                )
+                .filter(|_| response.drag_stopped() || normalized as f32 != original as f32);
             }
         }
     }
@@ -632,7 +642,7 @@ fn draw_control(
 fn tap(ui: &mut Ui, rect: Rect, control: &Control, display: Display<'_>) {
     let mut samples = [0.0_f32; 128];
     let count = match display {
-        Display::Live(telemetry) => {
+        Display::Live(_, telemetry) => {
             telemetry.map_or(0, |source| source.read_tap(control.tap, &mut samples))
         }
         Display::Preview if control.kind == ControlKind::Meter => {

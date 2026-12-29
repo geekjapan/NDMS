@@ -882,11 +882,7 @@ impl TrackMidi {
                         return;
                     }
                 }
-                MidiStage::Custom(slot, custom) if device == *slot && child.is_none() => {
-                    custom.set_parameter(parameter as u32, value);
-                    return;
-                }
-                MidiStage::Rack(slot, _) if device == *slot => {
+                MidiStage::Custom(slot, _) | MidiStage::Rack(slot, _) if device == *slot => {
                     stage.set_automated(child, parameter, value);
                     return;
                 }
@@ -980,11 +976,10 @@ impl TrackMidi {
                 intermediate.as_mut_slice()
             };
             output.clear();
-            let automation = (!matches!(sampling, Sampling::Stopped))
-                .then(|| stage.slot())
-                .flatten()
-                .and_then(|slot| self.automation.get(slot))
-                .filter(|automation| automation.active());
+            let automation = self
+                .automation
+                .get(stage.slot())
+                .filter(|automation| !matches!(sampling, Sampling::Stopped) && automation.active());
             let mut offset = 0;
             let mut note_limit = MAX_BLOCK_NOTES;
             while offset < frames {
@@ -1049,15 +1044,15 @@ impl TrackMidi {
 }
 
 impl MidiStage {
-    fn slot(&self) -> Option<usize> {
+    fn slot(&self) -> usize {
         match self {
-            Self::Leaf(slot, _) | Self::Rack(slot, _) => Some(*slot),
-            Self::Custom(..) => None,
+            Self::Leaf(slot, _) | Self::Rack(slot, _) | Self::Custom(slot, _) => *slot,
         }
     }
 
     fn set_automated(&mut self, child: Option<(usize, usize)>, parameter: usize, value: f32) {
         match (self, child) {
+            (Self::Custom(_, custom), None) => custom.set_parameter(parameter as u32, value),
             (Self::Leaf(_, chain), None) => {
                 chain.set_parameter(0, parameter, value);
             }
@@ -1139,7 +1134,25 @@ pub(crate) fn load(
             )));
         }
     };
-    ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))
+    let mut rack =
+        ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))?;
+    bypass_unapproved_children(&mut rack);
+    Ok(rack)
+}
+
+// Grants are scoped to individual top-level devices. A saved child cannot
+// inherit its parent's or a matching sibling's grant, even on imported racks.
+fn bypass_unapproved_children(rack: &mut RackState) {
+    for chain in &mut rack.chains {
+        for child in &mut chain.effects {
+            if child.kind == 28 {
+                child.bypassed = true;
+            }
+        }
+        if let ndms_racks::Payload::Rack(nested) = &mut chain.instrument.payload {
+            bypass_unapproved_children(nested);
+        }
+    }
 }
 
 pub(crate) fn error(location: &str, source: ndms_racks::RackError) -> RenderError {

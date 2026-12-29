@@ -289,6 +289,9 @@ pub struct CustomTelemetry {
     load: AtomicU32,
     voices: AtomicU32,
     reset: AtomicU64,
+    touched: AtomicU64,
+    touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
+    automated: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
 }
 
@@ -302,6 +305,9 @@ impl Default for CustomTelemetry {
             load: AtomicU32::new(0),
             voices: AtomicU32::new(0),
             reset: AtomicU64::new(0),
+            touched: AtomicU64::new(0),
+            touches: std::array::from_fn(|_| AtomicU32::new(0)),
+            automated: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             taps: std::array::from_fn(|_| Tap::default()),
         }
     }
@@ -341,6 +347,45 @@ impl Tap {
 }
 
 impl CustomTelemetry {
+    /// Replace the live touches on this grant. Offline graphs have private telemetry.
+    pub fn preview_parameters(&self, values: impl Iterator<Item = (u8, f32)>) {
+        let mut touched = 0;
+        for (slot, value) in values {
+            if let Some(target) = self.touches.get(usize::from(slot))
+                && (0.0..=1.0).contains(&value)
+            {
+                target.store(value.to_bits(), Ordering::Relaxed);
+                touched |= 1_u64 << slot;
+            }
+        }
+        self.touched.store(touched, Ordering::Release);
+    }
+
+    pub fn touched_parameter(&self, slot: u8) -> Option<f32> {
+        let value = self.touches.get(usize::from(slot))?;
+        (self.touched.load(Ordering::Acquire) & (1_u64 << slot) != 0)
+            .then(|| f32::from_bits(value.load(Ordering::Relaxed)))
+    }
+
+    pub fn automated_parameter(&self, slot: u8) -> Option<f32> {
+        let value = f32::from_bits(
+            self.automated
+                .get(usize::from(slot))?
+                .load(Ordering::Relaxed),
+        );
+        value.is_finite().then_some(value)
+    }
+
+    fn apply_touches(&self, runtime: &mut Instance, mut mask: u64, active: bool) {
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as u8;
+            let value = active
+                .then(|| f32::from_bits(self.touches[usize::from(slot)].load(Ordering::Relaxed)));
+            let _ = runtime.preview_parameter(slot, value);
+            mask &= mask - 1;
+        }
+    }
+
     pub fn read_tap(&self, tap: usize, output: &mut [f32]) -> usize {
         self.taps.get(tap).map_or(0, |tap| tap.read(output))
     }
@@ -509,7 +554,7 @@ impl CustomDevice {
         None
     }
 
-    fn parameters(&self) -> &[Parameter] {
+    pub(crate) fn parameters(&self) -> &[Parameter] {
         self.runtime.as_deref().map_or(&[], Instance::parameters)
     }
 
@@ -548,7 +593,7 @@ impl CustomDevice {
         self.telemetry.voices.store(0, Ordering::Relaxed);
     }
 
-    fn before(&mut self) -> Instant {
+    fn before(&mut self) -> (Instant, u64) {
         let requested = self.telemetry.reset.load(Ordering::Relaxed);
         if requested != self.seen_reset {
             self.seen_reset = requested;
@@ -556,7 +601,29 @@ impl CustomDevice {
                 runtime.reset();
             }
         }
-        Instant::now()
+        let touched = self.telemetry.touched.load(Ordering::Acquire);
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, true);
+        }
+        (Instant::now(), touched)
+    }
+
+    fn finish_block(
+        &mut self,
+        (started, touched): (Instant, u64),
+        result: &Result<(), ndms_custom::Error>,
+        frames: usize,
+        beat: f64,
+    ) {
+        let elapsed = started.elapsed();
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, false);
+        }
+        self.after(elapsed, result, frames, beat);
     }
 
     fn after(
@@ -627,7 +694,7 @@ impl CustomDevice {
             0
         };
         self.telemetry.voices.store(voices, Ordering::Relaxed);
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }
 
@@ -655,7 +722,7 @@ impl CustomDevice {
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
             .process_midi_with_track_panic(frames, events, context, track_panic, emit);
-        self.after(started.elapsed(), &result, frames, context.beat);
+        self.finish_block(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }
 
@@ -752,7 +819,7 @@ impl Processor for CustomDevice {
         let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
             runtime.process_audio(output, None, context)
         });
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
     }
 
     fn reset(&mut self) {
@@ -781,8 +848,10 @@ impl Processor for CustomDevice {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if let Ok(index) = u8::try_from(index)
             && let Some(runtime) = &mut self.runtime
+            && runtime.set_parameter(index, value).is_ok()
         {
-            let _ = runtime.set_parameter(index, value);
+            self.telemetry.automated[usize::from(index)]
+                .store(value.clamp(0., 1.).to_bits(), Ordering::Relaxed);
         }
     }
 

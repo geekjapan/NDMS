@@ -1732,6 +1732,8 @@ fn validate_automation(
             (Insert::Rack(rack), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, index)
             }
+            // A script edit can retire a slot. Its saved lane stays dormant.
+            (Insert::Custom(_), None) => (index as usize) < ndms_custom::MAX_PARAMETERS,
             (_, None) => effect.supports_parameter(index),
             _ => false,
         };

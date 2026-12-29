@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
     control_automation::{self, Request},
+    custom_devices::{self, Device, Review, Target},
     devices_editor::HostedFocus,
     edit_grid::EditGrid,
     editor::AutomationPreview,
@@ -141,6 +142,18 @@ impl<'a> Owner<'a> {
                 let grant = self.grant(usize::try_from(slot).ok()?)?;
                 let parameter = grant.parameter_number(&lane["pluginParamId"])?;
                 return Some(Address(3, slot, i64::from(parameter)));
+            }
+            if self.node["instrument"]["kind"] == 20 {
+                let track = self.id()?;
+                let stage = DeviceKind::Instrument;
+                let id = self.session.device_id(track, stage, 0)?;
+                let controls =
+                    Review::controller_parameters(self.session, Device { track, stage, id })?;
+                return Some(Address(
+                    2,
+                    -1,
+                    controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
+                ));
             }
             return Address::named_instrument(self.node, lane);
         }
@@ -293,10 +306,41 @@ impl<'a> Owner<'a> {
             DeviceKind::Audio => (&self.node["devices"][slot], 2, slot as i64),
             DeviceKind::Midi => (&self.node["midiEffects"][slot], 4, slot as i64),
         };
-        crate::devices_editor::automation_parameters(self.session.document(), kind, node)
+        let custom = custom_devices::kind(kind, node).is_some();
+        let parameters = if custom {
+            let target = match self.id() {
+                Some(track) => self.session.device_id(track, kind, slot).map(|id| {
+                    Target::Track(Device {
+                        track,
+                        id,
+                        stage: kind,
+                    })
+                }),
+                None => Some(Target::Master(slot)),
+            };
+            target
+                .and_then(|target| Review::controller_parameters(self.session, target))
+                .map(|controls| {
+                    controls
+                        .parameters
+                        .iter()
+                        .map(|p| (usize::from(p.slot), p.name.clone(), p.current, p.levels))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            crate::devices_editor::automation_parameters(self.session.document(), kind, node)
+                .collect()
+        };
+        parameters
+            .into_iter()
             .filter_map(move |(param, name, current, levels)| {
                 let key = Address(target, index, param as i64);
-                let (low, high) = key.owner_range(self.node, self.track.is_none()).ok()?;
+                let (low, high) = if custom {
+                    (0., 1.)
+                } else {
+                    key.owner_range(self.node, self.track.is_none()).ok()?
+                };
                 let target = if let Some(id) = self.id() {
                     let device = self.session.device_id(id, kind, slot)?;
                     AutomationTarget::Device { device, param }

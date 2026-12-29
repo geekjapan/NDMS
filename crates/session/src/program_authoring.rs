@@ -167,7 +167,7 @@ fn remove_script(edit: &mut Candidate<'_>, id: &str) -> Result<(), SessionError>
     Ok(())
 }
 
-fn custom_kind(kind: DeviceKind, row: &Value) -> Result<Kind, SessionError> {
+pub(crate) fn custom_kind(kind: DeviceKind, row: &Value) -> Result<Kind, SessionError> {
     let error = SessionError::InvalidEdit("device is not a top-level custom device");
     if !row["pluginId"].is_null() {
         return Err(error);
@@ -281,6 +281,52 @@ fn set_device_source(
     Ok(())
 }
 
+pub(crate) struct CustomControls {
+    saved: SavedState,
+    pub parameters: Vec<Parameter>,
+}
+
+impl CustomControls {
+    pub fn read(
+        document: &ProjectDocument,
+        manifest: &Value,
+        stage: DeviceKind,
+        row: &Value,
+    ) -> Result<Self, SessionError> {
+        let kind = custom_kind(stage, row)?;
+        let saved = state(document, row)?.ok_or(SessionError::InvalidEdit(
+            "custom device has no authored source",
+        ))?;
+        let source = source_file(document, manifest, &saved)?;
+        let (source, slots) = split_slots(&source)?;
+        let program = inspect_bytes(&device_patch::compile(source, &slots)?)?;
+        if program.kind != kind || program.source_fingerprint != *saved.source_fingerprint() {
+            return Err(SessionError::InvalidEdit(
+                "saved custom program differs from the device state",
+            ));
+        }
+        Ok(Self {
+            saved,
+            parameters: program.parameters,
+        })
+    }
+
+    pub fn value(&self, row: &Value, parameter: &Parameter) -> f32 {
+        row["params"]
+            .get(usize::from(parameter.slot))
+            .and_then(Value::as_f64)
+            .map(|value| value.clamp(0.0, 1.0) as f32)
+            .or_else(|| {
+                self.saved
+                    .values()
+                    .iter()
+                    .find(|(id, _)| *id == parameter.id)
+                    .map(|(_, value)| *value)
+            })
+            .unwrap_or_else(|| parameter.normalized(parameter.default) as f32)
+    }
+}
+
 fn set_device_parameter(
     edit: &mut Candidate<'_>,
     device: DeviceId,
@@ -294,19 +340,9 @@ fn set_device_parameter(
     }
     let pos = device::position(edit, device)?;
     let current_row = device::get(edit, pos);
-    let kind = custom_kind(pos.kind, current_row)?;
-    let saved = state(&edit.document, current_row)?.ok_or(SessionError::InvalidEdit(
-        "custom device has no authored source",
-    ))?;
-    let source = source_file(&edit.document, &edit.manifest, &saved)?;
-    let (source, slots) = split_slots(&source)?;
-    let program = inspect_bytes(&device_patch::compile(source, &slots)?)?;
-    if program.kind != kind {
-        return Err(SessionError::InvalidEdit(
-            "saved custom program differs from the device kind",
-        ));
-    }
-    if !program
+    let controls = CustomControls::read(&edit.document, &edit.manifest, pos.kind, current_row)?;
+    let saved = &controls.saved;
+    if !controls
         .parameters
         .iter()
         .any(|parameter| parameter.id == id)
@@ -315,25 +351,14 @@ fn set_device_parameter(
             "custom parameter ID is not in this program",
         ));
     }
-    let values = program
+    let values = controls
         .parameters
         .iter()
         .map(|parameter| {
             let value = if parameter.id == id {
                 normalized
             } else {
-                current_row["params"]
-                    .get(usize::from(parameter.slot))
-                    .and_then(Value::as_f64)
-                    .map(|value| value.clamp(0.0, 1.0) as f32)
-                    .or_else(|| {
-                        saved
-                            .values()
-                            .iter()
-                            .find(|(id, _)| *id == parameter.id)
-                            .map(|(_, value)| *value)
-                    })
-                    .unwrap_or_else(|| parameter.normalized(parameter.default) as f32)
+                controls.value(current_row, parameter)
             };
             (parameter.id, value)
         })

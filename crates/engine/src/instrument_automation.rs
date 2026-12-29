@@ -67,7 +67,7 @@ impl InstrumentAutomation {
         };
         if !matches!(
             instrument,
-            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..)
+            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..) | TrackInstrument::Custom(_)
         ) {
             return Ok(prepared);
         }
@@ -147,6 +147,9 @@ impl InstrumentAutomation {
                     parameter_index(i64::from(branch.instrument.kind), id)
                         .map(|index| Address::ChainInstrument(chain, index))
                 }
+            } else if let TrackInstrument::Custom(custom) = instrument {
+                ndms_custom::instrument_parameter_slot(custom.parameters(), id)
+                    .map(Address::Instrument)
             } else if matches!(kind, 3 | 4) {
                 parameter_index(kind, id).map(Address::Macro)
             } else {
@@ -425,8 +428,8 @@ impl InstrumentAutomation {
                 value
             };
             match (lane.address, &mut *instrument) {
-                (Address::Instrument(index), TrackInstrument::Leaf(leaf)) => {
-                    leaf.set_automated_parameter(index, value);
+                (Address::Instrument(index), instrument) => {
+                    instrument.set_cv_parameter(None, index as u32, value);
                 }
                 (Address::Macro(index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_macro(index, value)
@@ -692,17 +695,77 @@ fn instrument_lane(lane: &Value) -> bool {
         }
 }
 
+// Keep authored curves intact. The mixer does not own the instrument rack,
+// where Custom children have no independent playback approval.
+fn inactive_custom_effect(
+    document: &ProjectDocument,
+    owner: &Value,
+    lane: &Value,
+    rack: &mut Option<RackState>,
+) -> Result<bool, RenderError> {
+    if lane["target"] != 2 {
+        return Ok(false);
+    }
+    if let Some(slot) = lane["deviceIndex"].as_u64() {
+        return Ok(
+            lane["suppressRead"] == true && owner["devices"][slot as usize]["builtinKind"] == 28
+        );
+    }
+    let kind = match owner["instrument"]["kind"].as_i64() {
+        Some(3) => RackKind::Instrument,
+        Some(4) => RackKind::Drum,
+        _ => return Ok(false),
+    };
+    let Some((chain, slot)) = ndms_mixer::rack_path(lane)? else {
+        return Ok(false);
+    };
+    if rack.is_none() {
+        *rack = Some(crate::rack::load(
+            document,
+            &owner["instrument"],
+            kind,
+            "Instrument automation",
+        )?);
+    }
+    Ok(rack
+        .as_ref()
+        .and_then(|rack| rack.chains.get(chain))
+        .and_then(|chain| chain.effects.get(slot))
+        .is_some_and(|child| child.kind == 28))
+}
+
 pub(crate) fn mixer_document(
     document: &ProjectDocument,
     tracks: &[TrackSource],
 ) -> Result<Option<ProjectDocument>, RenderError> {
+    let root = document.manifest();
     let mut projection = None;
-    for (index, track) in tracks.iter().enumerate() {
-        if matches!(track, TrackSource::Instrument(source) if source.automation.owns_lanes) {
-            let manifest = projection.get_or_insert_with(|| document.manifest().clone());
-            if let Some(lanes) = manifest["tracks"][index]["automation"].as_array_mut() {
-                lanes.retain(|lane| !instrument_lane(lane));
+    for index in 0..=tracks.len() {
+        let track = tracks.get(index);
+        let owner = if track.is_some() {
+            &root["tracks"][index]
+        } else {
+            &root["master"]
+        };
+        let Some(lanes) = owner["automation"].as_array() else {
+            continue;
+        };
+        let owns =
+            matches!(track, Some(TrackSource::Instrument(source)) if source.automation.owns_lanes);
+        let mut rack = None;
+        for (i, lane) in lanes.iter().enumerate() {
+            let skip = (owns && instrument_lane(lane))
+                || inactive_custom_effect(document, owner, lane, &mut rack)?;
+            if !skip {
+                continue;
             }
+            let manifest = projection.get_or_insert_with(|| root.clone());
+            let row = if track.is_some() {
+                &mut manifest["tracks"][index]
+            } else {
+                &mut manifest["master"]
+            };
+            row["automation"][i]["points"] = Value::Array(Vec::new());
         }
     }
     projection

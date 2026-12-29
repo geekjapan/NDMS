@@ -403,7 +403,11 @@ impl Modulation {
             match endpoint {
                 Endpoint::InstrumentParameter { track, outer: None } => {
                     if let TrackSource::Instrument(source) = &mut prepared[track]
-                        && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+                        && matches!(
+                            source.instrument,
+                            crate::rack::TrackInstrument::Leaf(_)
+                                | crate::rack::TrackInstrument::Custom(_)
+                        )
                     {
                         source.automation.driven_by_cv(parameter as usize);
                     }
@@ -1373,12 +1377,13 @@ fn lane(
     slot: usize,
     parameter: u32,
 ) -> Result<Option<Automation>, RenderError> {
+    let suppressible = target == 4 || node["devices"][slot]["builtinKind"] == 28;
     rows(node, "automation")?
         .iter()
         .rev()
         .find(|lane| {
             lane["target"].as_i64() == Some(target)
-                && (target != 4 || lane["suppressRead"].as_bool() != Some(true))
+                && (!suppressible || lane["suppressRead"].as_bool() != Some(true))
                 && lane["deviceIndex"].as_u64() == Some(slot as u64)
                 && lane["paramIndex"].as_u64() == Some(u64::from(parameter))
                 && lane["points"]

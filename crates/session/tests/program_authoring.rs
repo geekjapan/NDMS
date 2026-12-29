@@ -610,3 +610,242 @@ fn saved_sample_rebase_keeps_undo_redo_bytes_after_bundle_exchange() {
     assert_eq!(fs::read(destination.join(&updated_ref)).unwrap(), updated);
     assert_eq!(fs::read(source.join(&original_ref)).unwrap(), original);
 }
+
+#[test]
+fn f2372_record_take_over_resume_and_save_custom_slots() {
+    use ndms_session::{
+        AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit,
+    };
+
+    let point = |beat, value| AutomationBreakpoint {
+        beat,
+        value,
+        curve: 0.,
+    };
+    for (stage, kind, key, source) in [
+        (
+            DeviceKind::Midi,
+            7,
+            AutomationLaneKey(4, 0, 1),
+            "export default device({kind:'midi',params:{old:percent(0),gain:percent(50)},onNote(n){send(n);}});",
+        ),
+        (
+            DeviceKind::Instrument,
+            20,
+            AutomationLaneKey(2, -1, 1),
+            "export default device({kind:'instrument',params:{old:percent(0),gain:percent(50)},voice:{process(){return [gain,0];}}});",
+        ),
+        (DeviceKind::Audio, 28, AutomationLaneKey(2, 0, 1), AUDIO),
+    ] {
+        let mut session = new_session();
+        let track = session.track_id(0).unwrap();
+        let device = insert(&mut session, stage, kind);
+        let source_edit = |source: &str| Command::SetCustomDeviceSource {
+            device,
+            source: source.into(),
+        };
+        apply(
+            &mut session,
+            &[
+                source_edit(source),
+                source_edit(
+                    &source
+                        .replace("old:percent(0),", "")
+                        .replace("old:percent(25),", ""),
+                ),
+            ],
+        );
+        let parameter_id = inspect_bytes(&compiler::compile(source).unwrap())
+            .unwrap()
+            .parameters[1]
+            .id;
+        let change = |normalized| Command::SetCustomDeviceParameter {
+            device,
+            parameter_id,
+            normalized,
+        };
+        let edit = |action| Command::EditBuiltinAutomation {
+            track: Some(track),
+            expected: key,
+            action,
+        };
+        let target = AutomationTarget::Device { device, param: 1 };
+        assert_eq!(
+            session.recordable_parameter(&change(0.25)),
+            Some((target, 0.25)),
+            "{stage:?}"
+        );
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::AddAutomationLane {
+                        target: AutomationTarget::Device { device, param: 0 }
+                    }]
+                )
+                .is_err()
+        );
+        apply(&mut session, &[edit(BuiltinAutomationEdit::Add { key })]);
+        session
+            .check_parameter_recording_start(target, 0.5, false)
+            .unwrap();
+        let writes = vec![(change(0.75), vec![point(0.5, 0.25), point(1., 0.75)])];
+        let before = session.document().manifest().clone();
+        let checkpoint = session
+            .command_snapshot()
+            .checkpoint_parameters(&[(0, writes.clone())].into())
+            .unwrap();
+        assert!(
+            checkpoint
+                .prepare(&session, session.stamp(), 0)
+                .unwrap()
+                .is_some()
+        );
+        session
+            .apply_recorded_parameters(session.stamp(), &writes)
+            .unwrap();
+        let recorded = session.document().manifest().clone();
+        let lane = &recorded["tracks"][0]["automation"][0];
+        if stage == DeviceKind::Instrument {
+            assert_eq!(lane["target"], 3);
+            assert_eq!(lane["pluginParamId"], "gain");
+            assert_eq!(lane["paramIndex"], -1);
+        } else {
+            assert_eq!(lane["target"], key.0);
+            assert_eq!(lane["paramIndex"], 1);
+        }
+        assert_eq!(lane["deviceIndex"], key.1);
+        assert_eq!(lane["points"][0]["value"], 0.5);
+        assert_eq!(
+            lane["points"].as_array().unwrap().last().unwrap()["value"],
+            0.75
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &recorded);
+        session
+            .apply_manual(session.stamp(), &[change(0.125)])
+            .unwrap();
+        assert_eq!(
+            session.playback_document().unwrap().manifest()["tracks"][0]["automation"][0]["points"],
+            json!([])
+        );
+        apply(
+            &mut session,
+            &[Command::ReenableBuiltinAutomation {
+                track: Some(track),
+                index: Some(0),
+            }],
+        );
+        assert!(!session.has_automation_overrides());
+        apply(
+            &mut session,
+            &[edit(BuiltinAutomationEdit::Replace {
+                index: 0,
+                points: vec![point(0., 0.375)],
+            })],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            reopened.manifest()["tracks"][0]["automation"][0]["points"][0]["value"],
+            0.375
+        );
+        let row = &reopened.manifest()["tracks"][0];
+        let node = match stage {
+            DeviceKind::Audio => &row["devices"][0],
+            DeviceKind::Midi => &row["midiEffects"][0],
+            DeviceKind::Instrument => &row["instrument"],
+        };
+        assert_eq!(
+            authored_state(&reopened, node).values(),
+            &[(parameter_id, 0.125)]
+        );
+        apply(
+            &mut session,
+            &[edit(BuiltinAutomationEdit::Remove { index: 0 })],
+        );
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"],
+            json!([])
+        );
+    }
+}
+
+#[test]
+fn f2372_master_edits_preserve_rack_lane_ids_and_external_state_on_disk() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{AutomationPoint, AutomationTarget};
+
+    let mut session = new_session();
+    let id = insert(&mut session, DeviceKind::Audio, 28);
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSource {
+            device: id,
+            source: AUDIO.into(),
+        }],
+    );
+    let mut manifest = session.document().manifest().clone();
+    let device = manifest["tracks"][0]["devices"][0].clone();
+    let bytes = authored_state(session.document(), &device).to_bytes();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 28,
+            payload: Payload::Bytes(bytes.clone()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let blob = rack.encode().unwrap();
+    let (doc, path) = session.document().with_plugin_state(&blob).unwrap();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":5,"state":path}]);
+    let lanes = json!([{"target":2,"deviceIndex":0,"chain":0,"slot":0,"chainUid":1234,
+        "paramIndex":1,"points":[{"beat":0,"value":0.125}],"future":{"keep":42}}]);
+    manifest["tracks"][0]["automation"] = lanes.clone();
+    manifest["master"]["devices"] = json!([device]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    apply(
+        &mut session,
+        &[Command::SetAutomationPoint {
+            target: AutomationTarget::MasterDevice { index: 0, param: 1 },
+            beat: 1.,
+            point: Some(AutomationPoint {
+                value: 0.625,
+                curve: 0.,
+            }),
+        }],
+    );
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("master.nota");
+    ndms_storage::save_as(session.document(), &out).unwrap();
+    let saved = ProjectDocument::open(&out).unwrap();
+    let root = saved.manifest();
+    let master = &root["master"];
+    let lane = &master["automation"][0];
+    assert_eq!(lane["target"], 2);
+    assert_eq!(lane["deviceIndex"], 0);
+    assert_eq!(lane["paramIndex"], 1);
+    assert_eq!(lane["points"][0]["value"], 0.625);
+    assert_eq!(
+        authored_state(&saved, &master["devices"][0]).to_bytes(),
+        bytes
+    );
+    let owner = &root["tracks"][0];
+    assert_eq!(owner["automation"], lanes);
+    let state = owner["devices"][0]["state"].as_str().unwrap();
+    assert_eq!(
+        fs::read(saved.resolve_bundle_file(state).unwrap()).unwrap(),
+        blob
+    );
+}
