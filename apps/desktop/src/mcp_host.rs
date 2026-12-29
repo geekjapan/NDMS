@@ -322,11 +322,11 @@ impl Grants {
         } else {
             None
         })?;
-        server.set_engine_diagnostics(if self.diagnostics {
-            playback.diagnostics(session)
-        } else {
-            None
-        })?;
+        let diagnostics = self
+            .diagnostics
+            .then(|| playback.diagnostics(session))
+            .flatten();
+        server.set_engine_diagnostics(diagnostics)?;
         let stamp = session.stamp();
         if !playback.has_graph() {
             self.edit_base = None;
