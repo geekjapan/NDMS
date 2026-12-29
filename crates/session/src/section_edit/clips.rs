@@ -851,6 +851,11 @@ fn slice_audio(
         }
         let original = number(&clip["loopTiming"], "offset", Some(0.))?;
         set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
+        // Kept timing says when the clip starts, so a half that starts later cannot keep it
+        // (retainedGeometryChanged, Track.h:142).
+        if cut_head && let Some(fields) = clip.as_object_mut() {
+            fields.remove("retainedTiming");
+        }
         return Ok(true);
     }
     let mut source_start = seconds_at(tempo, span.start);

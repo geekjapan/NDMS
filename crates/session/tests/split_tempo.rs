@@ -367,6 +367,43 @@ fn retained_clips_are_cut_on_the_clock_they_were_recorded_with() {
 }
 
 #[test]
+fn a_cut_ends_the_kept_timing_of_the_loop_half_that_moved() {
+    // Nota drops kept timing from a piece whose start changed (Track.h:142,
+    // ClipArrangementOps.cpp:35). Playback starts at the kept second, so a right half that
+    // kept it would sound over the left one.
+    let looped = json!({"loop":{"begin":0.25,"end":1.75,"offset":0.5,"duration":5.}});
+    let held = retained(0.25, [1. / 6., 3.376_031_700_982_149_4]);
+    for material in [warped(), json!({"startBeat":0.25})] {
+        let clip = with(with(material, looped.clone()), held.clone());
+        let (root, mut session) = project(clip, &remapped());
+        let before = session.document().manifest().clone();
+        let uncut = render(session.document());
+        split(&mut session, &[1.5, 2.5], false);
+        let [left, middle, right] = &clips(&session)[..] else {
+            panic!("expected three clips");
+        };
+        assert_eq!(
+            left["retainedTiming"],
+            before["tracks"][0]["audioClips"][0]["retainedTiming"]
+        );
+        near(&left["loop"]["duration"], 1.25);
+        for (piece, start, duration) in [(middle, 1.5, 1.), (right, 2.5, 2.75)] {
+            near(&piece["startBeat"], start);
+            near(&piece["loop"]["duration"], duration);
+            near(&piece["loop"]["offset"], start + 0.25);
+            assert!(piece["retainedTiming"].is_null());
+        }
+        // Beat 1.5 plays 0.93 seconds into the song.
+        let heard = RATE as usize * 9 / 10;
+        assert_eq!(
+            loudest_difference(&render(session.document())[..heard], &uncut[..heard]),
+            0.
+        );
+        assert_reproducible(&mut session, root.path(), &before, &uncut);
+    }
+}
+
+#[test]
 fn unfaded_cuts_play_like_the_uncut_clip_and_survive_undo_and_saving() {
     let held = retained(0.25, [1. / 6., 3.376_031_700_982_149_4]);
     let cases = [

@@ -299,6 +299,13 @@ fn slice(
             );
             let fades = clip["loopTiming"]["fades"].as_i64().unwrap_or(3);
             result["loopTiming"] = json!({"offset":offset,"duration":duration,"fades":fades});
+            // Kept timing says when the clip starts, so a half that starts later cannot keep it
+            // (retainedGeometryChanged, Track.h:142).
+            if from != 0.0
+                && let Some(fields) = result.as_object_mut()
+            {
+                fields.remove("retainedTiming");
+            }
         }
     } else if kind == MIDI {
         slice_midi_events(&mut result, clip, from, to)?;

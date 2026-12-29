@@ -7,7 +7,7 @@ use std::{ffi::CString, ptr::null};
 use serde_json::Value;
 
 use super::arrangement::{
-    clip_end, nota_clip_resize_audio, nota_clip_stretch_audio, nota_clip_trim,
+    clip_end, nota_clip_resize_audio, nota_clip_split, nota_clip_stretch_audio, nota_clip_trim,
 };
 use super::consolidate::nota_clips_consolidate_range;
 use super::ranges::nota_clips_delete_range;
@@ -592,6 +592,29 @@ fn a_loop_keeps_its_timing_until_its_start_moves() {
         near(clip["loop"]["duration"].as_f64().unwrap(), 2.2, 0.0);
         assert_eq!(!clip["retainedTiming"].is_null(), kept);
     }
+}
+
+#[test]
+fn a_cut_ends_the_kept_timing_of_the_loop_half_that_moved() {
+    // Nota drops kept timing from a piece whose start changed (Track.h:142,
+    // ClipArrangementOps.cpp:35). Playback starts at the kept second.
+    let rig = Rig::with_clip(RISING);
+    assert_eq!(
+        nota_clip_set_arrangement_loop(rig.engine, rig.track, 0, 0.25, 1.75, 0.5, 5.0, 1),
+        NotaResult::Ok
+    );
+    keep_timing(&rig);
+    let whole = rig.track()["audioClips"][0].clone();
+    assert_eq!(nota_clip_split(rig.engine, rig.track, 0, 1.7), 1);
+    let track = rig.track();
+    let [left, right] = &track["audioClips"].as_array().unwrap()[..] else {
+        panic!("expected two clips");
+    };
+    assert_eq!(left["retainedTiming"], whole["retainedTiming"]);
+    near(left["loop"]["duration"].as_f64().unwrap(), 1.45, 1e-12);
+    near(right["startBeat"].as_f64().unwrap(), 1.7, 0.0);
+    near(right["loop"]["duration"].as_f64().unwrap(), 3.55, 1e-12);
+    assert!(right["retainedTiming"].is_null());
 }
 
 #[test]
