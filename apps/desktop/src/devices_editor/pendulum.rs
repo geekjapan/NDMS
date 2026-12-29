@@ -149,7 +149,7 @@ pub(super) fn show(
                         if let Some(actions) = actions
                             && !actions.enqueue(PENDULUM_RESET_PHASE, 0, 1.0)
                         {
-                            ui.colored_label(theme::AMBER, "Reset queue is busy");
+                            ui.colored_label(theme::role("Warning"), "Reset queue is busy");
                         }
                     }
                 });
@@ -397,24 +397,30 @@ fn lanes(ui: &mut Ui, live: &PendulumSnapshot) {
         let right = (rect.right() - 5.0).max(left);
         let center = rect.center().y;
         let x = |position| egui::lerp(left..=right, position);
-        painter.hline(left..=right, center, Stroke::new(1.0, theme::LINE));
+        painter.hline(
+            left..=right,
+            center,
+            Stroke::new(1.0, theme::role("GraphBorder")),
+        );
+        let tick = Stroke::new(1.0, theme::role("GridBeat"));
         for degree in 1..live.held_count {
             painter.vline(
                 x(degree as f32 / live.held_count as f32),
                 center - 2.0..=center + 2.0,
-                Stroke::new(1.0, theme::LINE),
+                tick,
             );
         }
+        // PendulumViews.cs:96-101
         let wall_ink = |wall| {
             if striking && ((wall == PendulumWall::High) == (ball.position >= 0.5)) {
-                theme::AMBER
+                theme::role("Accent")
             } else if ball
                 .next_wall
-                .is_some_and(|(destination, _)| destination == wall)
+                .is_some_and(|(destination, _)| destination != wall)
             {
-                theme::TRACKS[0]
+                theme::role("TextSecondary")
             } else {
-                theme::MUTED
+                theme::role("BorderStrong")
             }
         };
         painter.vline(
@@ -431,9 +437,9 @@ fn lanes(ui: &mut Ui, live: &PendulumSnapshot) {
             egui::pos2(x(ball.position), center),
             3.5,
             if striking {
-                theme::AMBER
+                theme::role("AccentBright")
             } else {
-                theme::TRACKS[0]
+                theme::role("VizInk")
             },
         );
     }
@@ -482,7 +488,13 @@ fn note_strip(ui: &mut Ui, live: &PendulumSnapshot, meter: &MeterMap) {
         "No generated notes in this bar".to_owned()
     });
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, theme::WELL);
+    painter.rect_filled(rect, 2.0, theme::role("BgSunken"));
+    // PendulumViews.cs:208-212
+    let [empty, ink, accent] = [
+        theme::role("GridBeat"),
+        theme::role("VizInk"),
+        theme::role("Accent"),
+    ];
     let width = rect.width() / count as f32;
     for (index, (pitch, current)) in cells.into_iter().enumerate() {
         let x = rect.left() + index as f32 * width + 1.0;
@@ -490,13 +502,13 @@ fn note_strip(ui: &mut Ui, live: &PendulumSnapshot, meter: &MeterMap) {
             0.4 + 0.6 * f32::from(pitch - low) / f32::from((high - low).max(1))
         });
         let color = if pitch.is_none() {
-            theme::LINE
+            empty
         } else if Some(index) == latest {
-            theme::AMBER
+            accent
         } else if current {
-            theme::TRACKS[0]
+            ink
         } else {
-            theme::MUTED
+            ink.gamma_multiply_u8(0x60)
         };
         let cell = Rect::from_min_size(
             egui::pos2(x, rect.bottom() - 1.0 - (rect.height() - 2.0) * fraction),
@@ -507,7 +519,7 @@ fn note_strip(ui: &mut Ui, live: &PendulumSnapshot, meter: &MeterMap) {
     painter.vline(
         rect.left() + rect.width() * cursor,
         rect.y_range(),
-        Stroke::new(1.0, theme::AMBER),
+        Stroke::new(1.0, accent),
     );
 }
 
@@ -517,7 +529,7 @@ fn voices(ui: &mut Ui, live: &PendulumSnapshot) {
     ui.small(format!("Last note · {last}     Active voices · {active}"));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, theme::WELL);
+    painter.rect_filled(rect, 2.0, theme::role("BgSunken"));
     let levels = live
         .levels
         .iter()
@@ -530,11 +542,11 @@ fn voices(ui: &mut Ui, live: &PendulumSnapshot) {
     for (index, level) in levels.enumerate() {
         let height = (rect.height() * level.sqrt()).max(1.0);
         let ink = if level >= max - 1e-6 {
-            theme::AMBER
+            theme::role("Accent")
         } else if level > 0.3 {
-            theme::TRACKS[0]
+            theme::role("VizInk")
         } else {
-            theme::MUTED
+            theme::role("TextTertiary")
         };
         painter.rect_filled(
             Rect::from_min_size(
