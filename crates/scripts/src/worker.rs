@@ -1231,21 +1231,29 @@ fn install_bridge<'js>(
         });
         offer.check_mappings(mappings.as_deref());
     }
-    let (can_midi_control, can_midi_destroy, can_index_mappings) = state
+    let (can_midi_control, can_midi_destroy, can_index_mappings, can_reload_profiles) = state
         .borrow()
         .project
         .midi_controller
         .as_ref()
         .filter(|_| direct)
-        .map_or((false, false, false), |offer| {
-            (true, offer.remove, offer.mapping_count.is_some())
+        .map_or((false, false, false, false), |offer| {
+            (
+                true,
+                offer.remove,
+                offer.mapping_count.is_some(),
+                offer.reload_profiles,
+            )
         });
     let midi_available = move |name: &str| {
         let destructive = crate::controller::DESTROY_OPERATIONS
             .iter()
             .any(|(op, _)| *op == name);
         let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping");
-        can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings)
+        can_midi_control
+            && (!destructive || can_midi_destroy)
+            && (!indexed || can_index_mappings)
+            && (name != "reload_controller_profiles" || can_reload_profiles)
     };
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
@@ -2618,6 +2626,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             }
             "set_midi_mapping_range" => {
                 "Set normalized endpoints and inversion for a learned mapping by its index in get_midi_mappings."
+            }
+            "reload_controller_profiles" => {
+                "Re-read the profile files selected by the owner and re-match connected controllers. Requires separate reload permission."
             }
             "clear_midi_activity" => "Clear recent activity for the owner-selected MIDI input.",
             "set_midi_learn" => {

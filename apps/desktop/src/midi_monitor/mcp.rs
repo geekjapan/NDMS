@@ -68,7 +68,7 @@ fn controller_info(
 pub(crate) struct ScriptInputScope {
     pub(crate) uid: String,
     connection: u64,
-    profile_scope: Option<u64>,
+    pub(crate) profile_scope: Option<u64>,
 }
 
 #[derive(PartialEq)]
@@ -219,6 +219,13 @@ impl Monitor {
                 }
             }
             MidiControllerAction::ClearActivity => controller.activity.clear(),
+            MidiControllerAction::ReloadProfiles => {
+                if expected.scope.profile_scope.is_none() {
+                    return Err(HostRequestError::Unavailable);
+                }
+                self.reload_profiles(|| true)
+                    .ok_or(HostRequestError::Unavailable)?;
+            }
             MidiControllerAction::SetLearn(armed) => {
                 if !armed {
                     controller.script_learn = None;

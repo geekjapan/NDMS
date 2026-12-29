@@ -2429,9 +2429,24 @@ impl ScriptRun {
         self.request.project.midi_controller = Some(controller::ControlOffer {
             uid,
             remove,
+            reload_profiles: false,
             mapping_count,
         });
         self.midi_controller_lease = Some(lease);
+        Ok(self)
+    }
+
+    /// Permit a reload of the owner's selected profiles under the existing controller grant.
+    pub fn with_controller_profile_reload(mut self) -> Result<Self, ScriptError> {
+        let offer = self
+            .request
+            .project
+            .midi_controller
+            .as_mut()
+            .ok_or(ScriptError::Input(
+                "profile reload requires a MIDI controller grant",
+            ))?;
+        offer.reload_profiles = true;
         Ok(self)
     }
 

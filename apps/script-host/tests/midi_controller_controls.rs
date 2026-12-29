@@ -412,3 +412,54 @@ fn indexed_mappings_reject_unshared_reads_and_report_missing_indices_without_mut
         .unwrap();
     assert_eq!(committed.result, json!([true, false]));
 }
+
+#[test]
+fn reload_requires_separate_permission_and_returns_no_file_information() {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let lease = Arc::new(());
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:'change',run(){
+        if (!nota.list().some(t=>t.name === 'reload_controller_profiles')) {
+            return [typeof nota.reload_controller_profiles,typeof nota.list_controller_profiles];
+        }
+        return [nota.reload_controller_profiles(),typeof nota.list_controller_profiles];
+    }});"#;
+    let stamp = session.stamp();
+    let offer = |run: ScriptRun| {
+        run.with_midi_controller_controls(stamp, UID.into(), false, None, Arc::downgrade(&lease))
+            .unwrap()
+    };
+    let run = offer(prepare(&host, &session, source));
+    let unoffered = host.execute(run, &cancel).unwrap();
+    assert_eq!(
+        host.commit(&mut session, unoffered, &cancel)
+            .unwrap()
+            .result,
+        json!(["undefined", "undefined"])
+    );
+    for bad in [
+        source.replace(
+            "reload_controller_profiles()",
+            "reload_controller_profiles({files:[]})",
+        ),
+        source.replace("can:'change'", "can:'read'"),
+    ] {
+        let run = offer(prepare(&host, &session, &bad))
+            .with_controller_profile_reload()
+            .unwrap();
+        assert!(host.execute(run, &cancel).is_err());
+    }
+    let run = offer(prepare(&host, &session, source))
+        .with_controller_profile_reload()
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let outcome = host
+        .commit_midi_controller_action(&mut session, staged, &cancel, &mut |_, action| {
+            assert_eq!(action, &MidiControllerAction::ReloadProfiles);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome.result, json!([null, "undefined"]));
+    assert_eq!(session.stamp(), stamp);
+}

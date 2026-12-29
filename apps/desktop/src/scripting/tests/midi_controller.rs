@@ -13,6 +13,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
     let (_directory, _, mut session) = fixture(
         br#"tool({can:"destroy", params:{operation:{type:"text"}, uid:{type:"text"}}, run({operation, uid}) {
             switch (operation) {
+                case "reload": return nota.reload_controller_profiles();
                 case "profile": return nota.set_controller({portUid:uid, profileId:"midi-mixer", pickup:false});
                 case "clear": return nota.clear_midi_activity();
                 case "learn": return nota.set_midi_learn({armed:true});
@@ -478,6 +479,71 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
             .len(),
         1
     );
+    let file = _directory.path().join("profiles.json");
+    let write_profile = |name| {
+        std::fs::write(
+            &file,
+            json!({
+                "format":1,"id":"local.test","name":name,"protocol":"generic",
+                "match":{"portNames":["^synthetic$"]},
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":22}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let loaded = |monitor: &mut Monitor, session: &ProjectSession, name: &str| {
+        read(monitor, session, ControllerAction::Profiles)["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "local.test" && row["name"] == name)
+    };
+    monitor.select_script_controller_fixture(&session, 1);
+    write_profile("Before");
+    monitor.select_profile_files(vec![file.clone()]);
+    assert!(loaded(&mut monitor, &session, "Before"));
+    write_profile("After");
+    grants.set_script_controls_fixture(&monitor, &session, false, true, false);
+    run(&mut panel, &mut session, &mut monitor, &grants, "reload");
+    assert!(panel.confirmation.is_none());
+    grants.allow_script_reload_for_test();
+    run(&mut panel, &mut session, &mut monitor, &grants, "reload");
+    assert!(loaded(&mut monitor, &session, "Before"));
+    grants.set_script_controls_fixture(&monitor, &session, false, true, false);
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ReloadProfiles,
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(loaded(&mut monitor, &session, "Before"));
+    grants.allow_script_reload_for_test();
+    run(&mut panel, &mut session, &mut monitor, &grants, "reload");
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ReloadProfiles,
+        true,
+    );
+    outcome(&panel);
+    assert!(loaded(&mut monitor, &session, "After"));
+    run(&mut panel, &mut session, &mut monitor, &grants, "reload");
+    monitor.select_profile_files(vec![]);
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ReloadProfiles,
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }

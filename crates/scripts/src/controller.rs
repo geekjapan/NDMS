@@ -106,6 +106,7 @@ pub(crate) fn name(id: u16) -> String {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MidiControllerAction {
     ClearActivity,
+    ReloadProfiles,
     SetLearn(bool),
     ClearMappings,
     RemoveMapping(i32),
@@ -138,6 +139,7 @@ pub enum MidiControllerAction {
 pub(crate) struct ControlOffer {
     pub uid: String,
     pub remove: bool,
+    pub reload_profiles: bool,
     pub mapping_count: Option<usize>,
 }
 
@@ -187,6 +189,7 @@ impl MidiControllerAction {
             return false;
         }
         match self {
+            Self::ReloadProfiles if !offer.reload_profiles => false,
             action if action.removes_mappings() => {
                 offer.remove && access == Some(ToolAccess::Destroy)
             }
@@ -229,6 +232,7 @@ impl MidiControllerAction {
 #[cfg(feature = "worker")]
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_activity", &[]),
+    ("reload_controller_profiles", &[]),
     ("set_midi_learn", &["armed"]),
     (
         "set_midi_mapping_range",
@@ -307,16 +311,14 @@ pub(crate) fn parse_control(name: &str, arguments: &str) -> Option<MidiControlle
                 invert,
             })
         }
-        "clear_midi_activity" | "clear_midi_mappings" => {
+        "clear_midi_activity" | "clear_midi_mappings" | "reload_controller_profiles" => {
             let fields: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(arguments).ok()?;
-            fields
-                .is_empty()
-                .then_some(if name == "clear_midi_activity" {
-                    ClearActivity
-                } else {
-                    ClearMappings
-                })
+            fields.is_empty().then_some(match name {
+                "clear_midi_activity" => ClearActivity,
+                "clear_midi_mappings" => ClearMappings,
+                _ => ReloadProfiles,
+            })
         }
         "set_midi_learn" => {
             let Learn { armed } = serde_json::from_str(arguments).ok()?;

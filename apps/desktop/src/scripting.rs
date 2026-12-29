@@ -1930,6 +1930,10 @@ impl ScriptPanel {
                         ui.strong(label);
                     }
                     let (message, label) = match action {
+                        ReloadProfiles => (
+                            "Reload the selected MIDI profile files and re-match all connected controllers?",
+                            "Reload profiles",
+                        ),
                         ClearActivity => (
                             "Clear recent activity for the selected MIDI input?",
                             "Clear activity",
