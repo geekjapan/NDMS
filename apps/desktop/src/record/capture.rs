@@ -58,6 +58,8 @@ fn capture_midi_channels(
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod routed;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -753,6 +755,7 @@ impl Capture {
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
         let mut virtual_masks = Vec::new();
+        let mut routed_lanes = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
             if performance
@@ -798,7 +801,11 @@ impl Capture {
                             pad_masks.push((index, 1));
                         }
                     }
-                    if physical || channels != 0 {
+                    let listens = crate::playback::routed_midi::listens(tracks, index);
+                    if listens && let Some(id) = session.track_id(index) {
+                        routed_lanes.push((index, id));
+                    }
+                    if physical || channels != 0 || listens {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -876,7 +883,14 @@ impl Capture {
             |device| device.config().sample_rate,
         );
         let count_in = match count_in {
-            Some(plan) if use_output_clock(rate, plan.rate, plan.frames, bus.is_some())? => {
+            Some(plan)
+                if use_output_clock(
+                    rate,
+                    plan.rate,
+                    plan.frames,
+                    bus.is_some() || !routed_lanes.is_empty(),
+                )? =>
+            {
                 Some(plan)
             }
             _ => None,
@@ -954,6 +968,22 @@ impl Capture {
             return Err("Native MIDI recording is unavailable on this platform.".into());
         }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let routed_start = if let Some(plan) = slot {
+            Some(routed::Start::Slot {
+                from_stop: (clock.as_ref()).is_some_and(|clock| clock.host_time().is_none()),
+                count_in: plan.count_in_frames,
+                looped: plan.looped_frames,
+            })
+        } else if let Some(plan) = &rolling {
+            Some(routed::Start::Rolling {
+                retake: plan.is_retake(),
+            })
+        } else {
+            (count_in.as_ref()).map(|plan| routed::Start::CountIn {
+                frames: plan.frames.unsigned_abs(),
+            })
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi_plan = if midi_routes.is_empty() {
             None
         } else {
@@ -963,6 +993,11 @@ impl Capture {
                 gamepad_tracks: pad_masks,
                 virtual_tracks: virtual_masks,
                 automated: automated_controllers(tracks),
+                routed: routed_start.map(|start| routed::Plan {
+                    lanes: routed_lanes,
+                    start,
+                    automated: automated_controllers(tracks),
+                }),
             })
         };
         let config = RecordingConfig {
@@ -1881,6 +1916,14 @@ impl Capture {
         }
     }
 
+    /// What the tracks behind other tracks' MIDI In sent since the last tick.
+    pub(super) fn routed_midi(&mut self, _batch: &crate::playback::routed_midi::Batch) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.routed_midi(_batch);
+        }
+    }
+
     pub(super) fn gamepad_notes(
         &mut self,
         _sampled_at: u64,
@@ -2356,13 +2399,23 @@ impl Capture {
                 .is_some_and(|midi| midi.gamepad_pending_at(end));
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let gamepad_pending = false;
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let routed_pending = (self.midi.as_ref()).is_some_and(|midi| midi.routed_pending_at(end));
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let routed_pending = false;
         // A sealed bus can finish before the last latency-corrected input samples arrive.
-        if self.now >= end && self.recorder.audio_frames_ready(end) && !gamepad_pending {
+        if self.now >= end
+            && self.recorder.audio_frames_ready(end)
+            && !gamepad_pending
+            && !routed_pending
+        {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
                 if gamepad_pending {
                     "Gamepad input did not reach the stop frame. The recorded MIDI may be incomplete.".into()
+                } else if routed_pending {
+                    "MIDI from another track did not reach the stop frame. The recorded MIDI may be incomplete.".into()
                 } else {
                     "A recording source did not reach the stop frame. Missing audio is reported in the take.".into()
                 }
@@ -2394,7 +2447,9 @@ impl Capture {
             }
         }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        drop(self.midi.take());
+        if let Some(mut midi) = self.midi.take() {
+            midi.finish(self.stop.map(|(end, _)| end));
+        }
         if let Some(bus) = &self.bus {
             self.now = bus.end_frame();
         }
@@ -5980,3 +6035,9 @@ mod keyboard_tests;
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod held_tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod routed_tests;

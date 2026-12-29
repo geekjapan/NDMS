@@ -176,3 +176,74 @@ fn f0694_a_rolling_take_keeps_the_press_time_of_a_hardware_key() {
     assert!((start + pedal[0].0 - at(48)).abs() < 1e-9, "{clip}");
     assert!(at(48) > at(60) + 0.05, "{clip}");
 }
+
+/// A track that listens to another one and to the hardware.
+fn listening(bars: u8) -> (Context, Desktop, Subscription, tempfile::TempDir) {
+    let source = json!([{
+        "startBeat":4.0,"lengthBeats":4.0,
+        "notes":[{"pitch":67,"start":0.25,"length":0.25,"velocity":0.5}],
+        "controllers":[{"ctl":1,"beats":[0.5,4.0],"values":[0.25,0.25],"curves":[0.0,0.0]}]
+    }]);
+    let (ctx, mut app, port, root) = connected(json!([
+        {"type":1,"instrument":{"kind":0},"midiClips":source},
+        {"type":1,"armed":true,"instrument":{"kind":0},"midiFromTracks":[0]}
+    ]));
+    app.recording.settings.count_in_bars = bars;
+    app.playback.seek(4.0);
+    frame(&mut app, &ctx);
+    send(&port, &[0x2090_3c64, 0x20b0_017f]);
+    frame(&mut app, &ctx);
+    wait();
+    (ctx, app, port, root)
+}
+
+fn assert_source_note(clip: &Value) {
+    let notes = clip["notes"].as_array().unwrap();
+    let note = (notes.iter()).find(|note| note["pitch"] == 67).unwrap();
+    let start = number(&clip["startBeat"]) + number(&note["start"]);
+    assert!((start - 4.25).abs() < 1e-9, "{clip}");
+    assert!((number(&note["length"]) - 0.25).abs() < 1e-9, "{clip}");
+}
+
+#[test]
+fn f0694_hardware_down_before_a_take_joins_what_a_source_sends() {
+    let (ctx, mut app, port, _root) = listening(0);
+    record(&mut app, &ctx);
+    until_rolling(&mut app, &ctx, 0.35);
+    send(&port, &[0x2080_3c00]);
+    frame(&mut app, &ctx);
+    wait();
+    frame(&mut app, &ctx);
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][1]["midiClips"][0];
+    assert_eq!(clip["startBeat"], 4.0);
+    assert_source_note(clip);
+    let held = &clip["notes"][0];
+    assert_eq!((&held["pitch"], &held["start"]), (&json!(60), &json!(0.0)));
+    // The source moves the same controller later, so its value takes over.
+    let moves = points(clip, 1);
+    assert_eq!(moves[..2], [(0.0, 1.0), (0.5, 0.25)], "{clip}");
+}
+
+#[test]
+fn f0694_a_count_in_starts_with_the_controller_that_it_then_moves() {
+    let (ctx, mut app, port, _root) = listening(1);
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    let counting = Instant::now() + Duration::from_millis(400);
+    until_audio(&mut app, &ctx, |_| Instant::now() > counting);
+    send(&port, &[0x20b0_0100, 0x2080_3c00]);
+    until_rolling(&mut app, &ctx, 0.35);
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][1]["midiClips"][0];
+    assert_source_note(clip);
+    // RenderLiveMidi.cpp:645-659 begins the lane with the count-in, a bar before beat 4.
+    let start = number(&clip["startBeat"]);
+    assert!(start.abs() < 1e-9, "{clip}");
+    let moves = points(clip, 1);
+    assert_eq!(moves[0], (0.0, 1.0), "{clip}");
+    assert!(
+        moves[1].0 > 0.2 && moves[1].0 < 4.0 && moves[1].1 == 0.0,
+        "{clip}"
+    );
+    assert_eq!(moves[2], (4.5, 0.25), "{clip}");
+}

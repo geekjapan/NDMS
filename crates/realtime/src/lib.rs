@@ -2932,8 +2932,12 @@ impl AudioEndpoint {
                         .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
                 if let Some(graph) = &mut self.active {
-                    self.routed_midi
-                        .begin(&mut graph.renderer, graph.render_stamp, false);
+                    self.routed_midi.begin(
+                        &mut graph.renderer,
+                        graph.render_stamp,
+                        false,
+                        self.session.looped_frames,
+                    );
                 }
                 self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
             }
@@ -3033,8 +3037,12 @@ impl AudioEndpoint {
         let graph = self.active.as_mut().expect("active graph");
         let render_stamp = graph.render_stamp;
         let first_frame = graph.renderer.position();
-        self.routed_midi
-            .begin(&mut graph.renderer, render_stamp, playing);
+        self.routed_midi.begin(
+            &mut graph.renderer,
+            render_stamp,
+            playing,
+            self.session.looped_frames,
+        );
         if self.faulted
             || !self.shared.control_alive.load(Acquire)
             || !self.run_renderer(|renderer, session, stamp, bus| {
@@ -3167,8 +3175,12 @@ impl AudioEndpoint {
         hybrid_began: Option<std::time::Instant>,
     ) {
         let graph = self.active.as_mut().expect("active graph");
-        self.routed_midi
-            .begin(&mut graph.renderer, graph.render_stamp, self.playing);
+        self.routed_midi.begin(
+            &mut graph.renderer,
+            graph.render_stamp,
+            self.playing,
+            self.session.looped_frames,
+        );
         self.routed_midi.publish();
         while self.custom_fades_pending && self.retired.slots() > 2 {
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {

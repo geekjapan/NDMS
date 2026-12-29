@@ -278,6 +278,12 @@ impl RecordingState {
         }
     }
 
+    pub(crate) fn receive_routed_midi(&mut self, batch: &crate::playback::routed_midi::Batch) {
+        for capture in self.captures_mut() {
+            capture.routed_midi(batch);
+        }
+    }
+
     pub(crate) fn record_gamepad_notes(
         &mut self,
         sampled_at: u64,
@@ -968,12 +974,15 @@ impl Desktop {
             let bars = self.recording.settings.count_in_bars;
             let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
             // A zero-bar lead-in still starts all inputs on the first rendered sample.
-            let count_in = (bars != 0 || follow_session || source.is_some())
-                .then(|| {
-                    self.playback
-                        .plan_arrangement_count_in(&workspace.session, beat, bars)
-                })
-                .transpose()?;
+            let count_in = (bars != 0
+                || follow_session
+                || source.is_some()
+                || self.playback.plays_recorded_sources(&workspace.session))
+            .then(|| {
+                self.playback
+                    .plan_arrangement_count_in(&workspace.session, beat, bars)
+            })
+            .transpose()?;
             let monitor_rate = self.playback.record_monitor_rate();
             let bus = source
                 .map(|source| {
@@ -1088,6 +1097,7 @@ impl Desktop {
         open_slot: slot::OpenSlotCapture,
         mut finalize: impl FnMut(capture::Finalize, &Context) -> mpsc::Receiver<Finished>,
     ) {
+        self.pass_on_routed_midi();
         self.recording.poll_retired_slot_takes();
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
@@ -1679,6 +1689,7 @@ impl RecordingState {
         let mut disabled_armed = false;
         let mut midi_armed = false;
         let mut virtual_input = false;
+        let mut routed_input = false;
         let mut error = None;
         for track in &workspace.song.tracks {
             if !matches!(track.kind, "Audio" | "MIDI") {
@@ -1744,6 +1755,7 @@ impl RecordingState {
                         }
                     } else if armed {
                         midi_armed = true;
+                        routed_input |= crate::playback::routed_midi::listens(crate::song::array(&manifest["tracks"]), index);
                         virtual_input |= ndms_session::MidiInputRouting::from_track(data).channels_for(None) & 1 != 0;
                     }
                 });
@@ -1828,7 +1840,10 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !virtual_input
+        } else if midi_armed
+            && preferences.approved_midi_ports().next().is_none()
+            && !virtual_input
+            && !routed_input
         {
             Some("Select a MIDI source.")
         } else {

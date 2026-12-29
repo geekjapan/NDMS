@@ -31,6 +31,7 @@ pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
+pub(crate) mod routed_midi;
 mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
@@ -873,6 +874,7 @@ pub struct Playback {
     midi_input: midi_input::Inputs,
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
+    routed_midi: routed_midi::RoutedMidiHub,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
     diagnostics: diagnostics::Diagnostics,
@@ -3460,6 +3462,7 @@ impl Playback {
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
+        self.routed_midi.follow(session);
         self.custom_permissions.release_unused_samples();
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;

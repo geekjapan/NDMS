@@ -32,6 +32,8 @@ pub enum RoutedMidiKind {
     /// The transport starts, jumped or wrapped, and rolls on from this song frame.
     Rolling {
         frame: u64,
+        /// What song loop wraps have taken off the transport so far, as in `Snapshot`.
+        looped: u64,
     },
     Stopped,
     /// Clips lose their notes and controllers here, except for what follows on this clock.
@@ -120,14 +122,20 @@ impl Audio {
     }
 
     /// Report the graph and the transport as the next frame finds them.
-    pub(crate) fn begin(&mut self, renderer: &mut Renderer, stamp: GraphStamp, playing: bool) {
+    pub(crate) fn begin(
+        &mut self,
+        renderer: &mut Renderer,
+        stamp: GraphStamp,
+        playing: bool,
+        looped: u64,
+    ) {
         if self.stamp != Some(stamp) {
             self.stamp = Some(stamp);
             self.push(self.clock, RoutedMidiKind::Graph(stamp));
         }
         let frame = renderer.position();
         if playing && (!self.playing || frame != self.next_frame) {
-            self.push(self.clock, RoutedMidiKind::Rolling { frame });
+            self.push(self.clock, RoutedMidiKind::Rolling { frame, looped });
         } else if !playing && self.playing {
             self.push(self.clock, RoutedMidiKind::Stopped);
         }

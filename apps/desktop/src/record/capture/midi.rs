@@ -9,6 +9,7 @@ use ndms_midi::{
 };
 use ndms_recording::MidiInput as RecordingMidiInput;
 
+use super::routed;
 use crate::midi_inputs::{Delivery, Held, Input, Subscription};
 use crate::settings::MpeInputPreferences;
 
@@ -30,6 +31,7 @@ pub(super) struct Plan {
     pub virtual_tracks: Vec<(usize, u16)>,
     /// Controllers with an automation lane, which wins over the take's clip.
     pub automated: BTreeSet<(usize, u8)>,
+    pub(super) routed: Option<routed::Plan>,
 }
 
 enum VirtualTime {
@@ -121,7 +123,7 @@ impl HeldControllers {
 /// The take's side of the live inputs. Ports are read one after another, so their events
 /// are put in the order they were played before two inputs on one key become one note.
 struct Lanes {
-    sink: RecordingMidiInput,
+    sink: routed::Sink,
     played: Vec<Played>,
     held: BTreeMap<usize, Held>,
 }
@@ -142,9 +144,9 @@ impl Played {
 }
 
 impl Lanes {
-    fn new(sink: RecordingMidiInput) -> Self {
+    fn new(sink: impl Into<routed::Sink>) -> Self {
         Self {
-            sink,
+            sink: sink.into(),
             played: Vec::new(),
             held: BTreeMap::new(),
         }
@@ -164,7 +166,9 @@ impl Lanes {
                     kind,
                 }];
                 let accepted = match event.pickup {
-                    Some(before) => self.sink.push_pickup(event.generation, before, &events),
+                    Some(before) => {
+                        (self.sink).push_pickup(event.generation, before, event.frame, &events)
+                    }
                     None => self.sink.push(event.generation, event.frame, &events),
                 };
                 if accepted == 0
@@ -183,6 +187,9 @@ impl Lanes {
     fn close(&mut self, track: usize, generation: u64, frame: u64) {
         self.flush();
         self.held.remove(&track);
+        if self.sink.close(track, frame) {
+            return;
+        }
         for channel in 0..16 {
             let event = MidiEvent {
                 track,
@@ -429,12 +436,13 @@ impl Source {
         }
         if hardware.is_empty()
             && plan.gamepad_tracks.is_empty()
+            && plan.routed.is_none()
             && let Some(error) = unavailable
         {
             return Err(error);
         }
         Ok(Self {
-            lanes: Lanes::new(sink),
+            lanes: Lanes::new(routed::Sink::new(sink, plan.routed)),
             hardware,
             hardware_seeded: false,
             rolling_since: None,
@@ -490,12 +498,12 @@ impl Source {
                 held.observe(physical, channel, kind, false);
             }
         }
-        // A slot's take has not begun yet, and Nota seeds only its keys.
-        if self
-            .hardware
-            .iter()
-            .all(|(_, routes)| routes.gate.is_none())
-        {
+        // A slot's take has not begun yet, and Nota seeds only its keys, unless the track
+        // listens to others.
+        if self.hardware.iter().all(|(_, routes)| {
+            let listens = |&(track, _): &(usize, u16)| self.lanes.sink.listens(track);
+            routes.gate.is_none() || routes.tracks.iter().any(listens)
+        }) {
             self.held = Some(held);
         }
         for (host_time, index, channel, kind) in keys {
@@ -529,14 +537,17 @@ impl Source {
         Ok(())
     }
 
-    fn record_held_controllers(&mut self, generation: u64, frame: u64) {
-        let Some(held) = self.held.take() else {
+    /// The controllers that these tracks start with. A track that listens to others takes them
+    /// in where it begins, the rest record them at this frame.
+    fn record_held_controllers(&mut self, generation: u64, frame: u64, listening: bool) {
+        let Some(held) = &self.held else {
             return;
         };
         let tracks: BTreeSet<_> = self
             .hardware
             .iter()
             .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track))
+            .filter(|&track| self.lanes.sink.listens(track) == listening)
             .collect();
         for track in tracks {
             let accepts = |port, channel: u8| {
@@ -549,7 +560,9 @@ impl Source {
                 })
             };
             for controller in held.at_start(accepts) {
-                if !self.automated.contains(&(track, controller.number)) {
+                if listening {
+                    self.lanes.sink.seed(track, controller.kind);
+                } else if !self.automated.contains(&(track, controller.number)) {
                     self.lanes.played.push(Played {
                         generation,
                         frame,
@@ -567,11 +580,15 @@ impl Source {
     }
 
     pub(super) fn tracks(&self) -> impl Iterator<Item = usize> + '_ {
-        self.virtual_routes.keys().copied().chain(
-            self.hardware
-                .iter()
-                .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
-        )
+        self.virtual_routes
+            .keys()
+            .copied()
+            .chain(
+                self.hardware
+                    .iter()
+                    .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
+            )
+            .chain(self.lanes.sink.tracks())
     }
 
     pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
@@ -780,9 +797,28 @@ impl Source {
         punch_in: Option<u64>,
         punch_out: Option<u64>,
     ) -> Result<(), String> {
-        let read = self.read(status, rate, generation, stop, punch_in, punch_out);
+        let window = self.read(status, rate, generation, stop, punch_in, punch_out);
+        self.lanes
+            .sink
+            .enter(window.as_ref().ok().copied().flatten());
         self.lanes.flush();
-        read
+        window?;
+        self.lanes.sink.run()
+    }
+
+    /// What the tracks behind these tracks sent.
+    pub(super) fn routed_midi(&mut self, batch: &crate::playback::routed_midi::Batch) {
+        self.lanes.sink.receive(batch);
+    }
+
+    pub(super) fn routed_pending_at(&self, end: u64) -> bool {
+        self.lanes.sink.pending_at(end)
+    }
+
+    /// Record what is left of the take before its inputs close.
+    pub(super) fn finish(&mut self, end: Option<u64>) {
+        self.lanes.flush();
+        self.lanes.sink.finish(end);
     }
 
     fn read(
@@ -793,7 +829,7 @@ impl Source {
         stop: Option<u64>,
         punch_in: Option<u64>,
         punch_out: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<routed::Window>, String> {
         let rolling = self
             .output_clock
             .as_ref()
@@ -802,12 +838,12 @@ impl Source {
             status.filter(|_| self.arrangement_lead_in.is_none() && !rolling)
         {
             let Some(clock) = status.clock else {
-                return Ok(());
+                return Ok(None);
             };
             clock
         } else {
             let Some(clock) = self.clock() else {
-                return Ok(());
+                return Ok(None);
             };
             clock
         };
@@ -893,6 +929,10 @@ impl Source {
         let start = punch_in.unwrap_or(clock.frame).max(clock.frame);
         if !std::mem::replace(&mut self.hardware_seeded, true) {
             self.seed_hardware(&capture, rolling && start == clock.frame)?;
+            // A track that listens to others begins with the count-in.
+            if self.arrangement_lead_in.is_some() {
+                self.record_held_controllers(generation, start, true);
+            }
         }
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
@@ -946,9 +986,30 @@ impl Source {
             && (self.arrangement_lead_in.is_none()
                 || capture.frames_after(start, ndms_io::midi_host_time())? >= 0)
         {
-            self.record_held_controllers(generation, start);
+            self.record_held_controllers(generation, start, false);
+            if self.arrangement_lead_in.is_none() {
+                self.record_held_controllers(generation, start, true);
+            }
+            self.held = None;
         }
-        Ok(())
+        let mut reached = now.cast_signed();
+        if self.arrangement_lead_in.is_some()
+            && now <= clock.frame
+            && let Some(count) = self.preview_sample(rate)
+        {
+            reached = reached.min(i64::try_from(count).unwrap_or(reached));
+        }
+        if let Some(pad) = self.gamepad_drained_to {
+            reached = reached.min(pad.cast_signed());
+        }
+        Ok(Some(routed::Window {
+            generation,
+            start: clock.frame,
+            first: start,
+            now: reached,
+            end: capture.stop,
+            seeded: self.held.is_none() || self.arrangement_lead_in.is_some(),
+        }))
     }
 }
 
@@ -1267,6 +1328,7 @@ mod tests {
                 gamepad_tracks: vec![],
                 virtual_tracks: vec![],
                 automated: BTreeSet::new(),
+                routed: None,
             },
             stream.midi,
             0,

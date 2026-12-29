@@ -48,6 +48,13 @@ fn graph_stamp(
     }
 }
 
+impl ArrangementRolling {
+    /// Whether the song returns to where the last take began.
+    pub(crate) fn is_retake(&self) -> bool {
+        self.retake_frame.is_some()
+    }
+}
+
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,

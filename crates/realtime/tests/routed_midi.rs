@@ -73,6 +73,10 @@ fn open(source: Value) -> (Control, AudioEndpoint) {
     connect(prepared(&project(source)), STAMP)
 }
 
+fn rolling(frame: u64, looped: u64) -> Kind {
+    Kind::Rolling { frame, looped }
+}
+
 /// Device callbacks of 256 frames, which must not use the heap.
 fn render(audio: &mut AudioEndpoint, frames: usize) {
     let mut output = [0.0; 512];
@@ -161,7 +165,8 @@ fn the_clock_runs_on_where_the_song_wraps() {
     assert_eq!(passes, [0, 1, 2]);
     for marked in &marks[1..] {
         let frame = marked.clock % 24_000;
-        assert_eq!(marked.kind, Kind::Rolling { frame });
+        // Together they count the frames that a take runs on.
+        assert_eq!(marked.kind, rolling(frame, marked.clock - frame));
         assert!(frame < 256);
     }
 }
@@ -204,10 +209,7 @@ fn keys_played_while_stopped_and_during_a_count_in_keep_the_clock_going() {
     assert_eq!(keys(&items), [(512, None, 72, false)]);
     assert_eq!(
         transport(&items),
-        [
-            mark(512, Kind::Restarted),
-            mark(1_256, Kind::Rolling { frame: 0 })
-        ]
+        [mark(512, Kind::Restarted), mark(1_256, rolling(0, 0))]
     );
     assert_eq!(through, 1_536);
 }
@@ -253,7 +255,7 @@ fn a_seek_and_a_stop_say_that_clips_started_over() {
     assert_eq!(
         transport(&items),
         [
-            mark(1_024, Kind::Rolling { frame: 12_000 }),
+            mark(1_024, rolling(12_000, 0)),
             mark(1_024, Kind::Restarted)
         ]
     );
