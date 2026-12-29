@@ -160,6 +160,16 @@ parameters! {
     aenvexp: 1.0;
 }
 
+impl Params {
+    fn amp_contour(&self, sr: f64) -> voice::Contour {
+        voice::Contour::amp(
+            [self.aattack, self.adecay, self.asustain, self.arelease],
+            [self.adcurve, self.arcurve, self.aenvexp],
+            sr,
+        )
+    }
+}
+
 const SEQ_TYPES: [Parameter; 16] = [
     Parameter {
         id: "st1",
@@ -536,7 +546,27 @@ const fn registrations() -> [Parameter; PARAM_COUNT] {
 const PARAMETERS: [Parameter; PARAM_COUNT] = registrations();
 
 pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0..=6 | 9..=52 | 54..=60 | 107..=147)
+    matches!(index, 0..=6 | 9..=66 | 107..=150)
+}
+
+const MAX_ECHOES: f64 = 30.;
+const HANGOVER: u64 = 16_384;
+
+pub(super) fn automation_release(index: usize, peak: f32, sr: f64) -> u64 {
+    // The renderer takes the maximum across lanes, without the saved program.
+    // An amp curve may switch back to RC, and either endpoint can open the delay.
+    let release = match index {
+        53 => peak,
+        148..=150 => 1.,
+        63 | 64 if peak > 0. => 1.,
+        109..=144 if (index - 109).is_multiple_of(3) && steps(peak, 63.) > 0 => 1.,
+        110..=144 if (index - 110).is_multiple_of(3) && steps(peak, 63.) > DST_DELAY => 1.,
+        _ => return 0,
+    };
+    voice::Contour::amp([0., 0., 1., release], [0.5, 0.5, 1.], sr)
+        .tail()
+        .saturating_add((2. * sr * MAX_ECHOES).ceil() as u64)
+        .saturating_add(HANGOVER)
 }
 
 pub(crate) const REGISTRATION: Registration = Registration {
@@ -590,6 +620,12 @@ impl Patch {
         let field = &mut self.slots[index / 3][index % 3];
         self.dirty |= *field != value;
         *field = value;
+    }
+
+    fn connected(&self, destination: usize) -> bool {
+        self.slots.iter().any(|&[src, dst, _]| {
+            (1..SOURCES).contains(&steps(src, 63.)) && steps(dst, 63.) == destination
+        })
     }
 
     fn refresh(&mut self) {
@@ -823,13 +859,7 @@ impl Consort {
             noise_last: 0.0,
             pink: [0.0; 3],
             decimator: Decimator::default(),
-            delay: Delay::new(
-                sr,
-                exp_map(p.dlytime, 0.02, 1.5) as f32,
-                p.dlyspacing - 0.5,
-                p.dlydigital > 0.5,
-                p.dlyping > 0.5,
-            ),
+            delay: Delay::new(sr, &p),
             params: p,
         };
         synth.seed_voices();
@@ -1101,6 +1131,9 @@ impl VoiceEngine for Consort {
                 let field = Params::FIELDS[at](&mut self.params);
                 if *field != value {
                     *field = value;
+                    if matches!(index, 61 | 62 | 65 | 66) {
+                        self.delay.set_controls(&self.params);
+                    }
                     self.circuit_dirty |= matches!(
                         index, 6 | 10..=13 | 15 | 17..=30 | 38 | 39 | 44..=53 | 60 | 145..=150
                     );
@@ -1402,20 +1435,20 @@ impl VoiceEngine for Consort {
     }
 
     fn tail_frames(&self) -> u64 {
-        let mut tail = self.circuit.contours[1].tail();
-        if self.params.dlymix > 0.0 || self.patch.patched[DST_DELAY + 2] {
-            let repeats = if self.params.dlyfb >= 0.999 || self.patch.patched[DST_DELAY + 1] {
-                30.0
+        let mut tail = self.params.amp_contour(self.circuit.sample_rate).tail();
+        if self.params.dlymix > 0.0 || self.patch.connected(DST_DELAY + 2) {
+            let repeats = if self.params.dlyfb >= 0.999 || self.patch.connected(DST_DELAY + 1) {
+                MAX_ECHOES
             } else if self.params.dlyfb > 0.0 {
                 (1e-5_f64.ln() / f64::from(self.params.dlyfb).ln())
                     .ceil()
-                    .min(30.0)
+                    .min(MAX_ECHOES)
             } else {
                 1.0
             };
             tail = tail.saturating_add((2.0 * self.circuit.sample_rate * repeats) as u64);
         }
-        tail.saturating_add(16_384)
+        tail.saturating_add(HANGOVER)
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {

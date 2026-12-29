@@ -273,3 +273,97 @@ fn consort_reset_restores_automated_expression_after_temporary_midi_input() {
     live.process(&mut a, &[note(0, 63, 104)]);
     assert_eq!(a, b);
 }
+
+#[test]
+fn consort_updates_a_shaped_sustain_and_releases_a_running_voice() {
+    let mut live = prepared(15, &[(51, 0.), (52, 0.22), (53, 1.), (150, 0.)]);
+    let observer = live.observe_synth_scope().unwrap();
+    let mut scope = [0.; 29];
+    let mut audio = [[0.; 2]; 512];
+    no_allocations(|| {
+        live.process(&mut audio, &[note(0, 62, 127)]);
+        observer.read(&mut scope);
+        assert!((scope[11] - 0.22).abs() < 0.001);
+        live.set_automated_parameter(52, 0.9);
+        live.process(&mut audio, &[]);
+        observer.read(&mut scope);
+        assert!((scope[11] - 0.9).abs() < 0.001);
+        live.process(&mut audio, &[note(0, 62, 0)]);
+        assert_eq!(live.active_voices(), Some(1));
+        live.set_automated_parameter(149, 0.71);
+        live.set_automated_parameter(53, 0.);
+        live.process(&mut audio, &[]);
+        assert_eq!(live.active_voices(), Some(0));
+    });
+}
+
+#[test]
+fn consort_live_delay_uses_the_dry_history_and_slews_the_time() {
+    let settings = [(61, 0.), (62, 0.5), (63, 0.), (65, 0.), (66, 1.)];
+    let mut live = prepared(15, &settings);
+    let mut dry = prepared(15, &settings);
+    let observer = live.observe_synth_scope().unwrap();
+    let mut scope = [0.; 29];
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    no_allocations(|| {
+        live.process(&mut a, &[note(0, 62, 127)]);
+        dry.process(&mut b, &[note(0, 62, 127)]);
+        assert_eq!(a, b);
+        live.set_automated_parameter(64, 1.);
+        live.process(&mut a[..256], &[]);
+        dry.process(&mut b[..256], &[]);
+        assert!(
+            a[..256]
+                .iter()
+                .zip(&b)
+                .any(|(x, y)| (x[0] - y[0]).abs() > 0.001)
+        );
+        live.set_automated_parameter(61, 1.);
+        live.set_automated_parameter(62, 0.75);
+        live.process(&mut a, &[]);
+        observer.read(&mut scope);
+        assert!(scope[22] > 20. && scope[22] < 1500.);
+        assert!(scope[23] > scope[22] && scope[23] < 1750.);
+    });
+}
+
+#[test]
+fn consort_tails_account_for_automated_envelopes_and_delay_jacks() {
+    let mut live = prepared(15, &[]);
+    for (i, value) in [
+        (53, 0.9),
+        (148, 0.8),
+        (149, 0.2),
+        (150, 0.),
+        (64, 1.),
+        (63, 0.97),
+        (142, 14. / 63.),
+        (143, 17. / 63.),
+    ] {
+        live.set_automated_parameter(i, value);
+        assert!(
+            automation_release_frames(15, i, value, RATE.into()) >= live.tail_frames(),
+            "{i}"
+        );
+    }
+    let expected = prepared(
+        15,
+        &[
+            (53, 0.9),
+            (148, 0.8),
+            (149, 0.2),
+            (150, 0.),
+            (64, 1.),
+            (63, 0.97),
+            (142, 14. / 63.),
+            (143, 17. / 63.),
+        ],
+    );
+    assert_eq!(live.tail_frames(), expected.tail_frames());
+    assert!(live.tail_frames() > 60 * u64::from(RATE));
+    assert_eq!(
+        automation_release_frames(15, 110, 10. / 63., RATE.into()),
+        0
+    );
+}

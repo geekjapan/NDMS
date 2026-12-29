@@ -19,7 +19,11 @@ pub(super) struct Contour {
 }
 
 impl Contour {
-    pub(super) fn new(
+    pub(super) fn amp(adsr: [f32; 4], shape: [f32; 3], sr: f64) -> Self {
+        Self::new(adsr, shape, sr, 3e-5)
+    }
+
+    fn new(
         [a, d, s, r]: [f32; 4],
         [dc, rc, exponential]: [f32; 3],
         sr: f64,
@@ -80,10 +84,12 @@ impl Contour {
             }
         } else {
             if env.stage == Stage::Decay && env.level <= s + 1e-3 {
-                env.level = s;
                 env.stage = Stage::Sustain;
             }
             env.tick_tracked(&self.linear);
+            if env.stage == Stage::Sustain {
+                env.level += (s - env.level) * self.rc[1];
+            }
         }
     }
 
@@ -243,12 +249,7 @@ impl Circuit {
                     sr,
                     1e-6,
                 ),
-                Contour::new(
-                    [p.aattack, p.adecay, p.asustain, p.arelease],
-                    [p.adcurve, p.arcurve, p.aenvexp],
-                    sr,
-                    3e-5,
-                ),
+                p.amp_contour(sr),
             ],
             glide_samples: (f64::from(glide_time) * sr) as f32,
             glide_mode: steps(p.glidetype, 2.0),

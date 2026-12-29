@@ -191,6 +191,9 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
         }
+        (15, Some(_)) => {
+            return consort::automation_release(index, peak.clamp(0., 1.), sample_rate);
+        }
         (9, Some("arel" | "brel" | "crel" | "drel")) => (0.002, 8.0),
         _ => return 0,
     };
