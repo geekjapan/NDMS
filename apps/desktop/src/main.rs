@@ -1361,7 +1361,7 @@ impl Desktop {
         saved
     }
 
-    fn update_save_location(&mut self, new_location: bool) {
+    fn update_save_location(&mut self, capture_snapshot: bool) {
         if let Some(workspace) = &self.workspace {
             self.midi_monitor.project_saved(&workspace.session);
         }
@@ -1375,7 +1375,7 @@ impl Desktop {
             }
         }
         self.autosave_at = None;
-        if !new_location {
+        if !capture_snapshot {
             self.clear_snapshot();
         } else if self.recovery_offer.is_none()
             && let Some(recovery) = &mut self.recovery
@@ -1528,6 +1528,11 @@ impl Desktop {
                     .poll_import_graph(ctx, &workspace.session, &self.playback);
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
+                let complete = layout.is_ok() && arrangement_layout.is_ok();
+                if !complete {
+                    workspace.session.mark_recovered();
+                    self.dirty_since = Some(Instant::now());
+                }
                 if let Some(before) = &assistant_previous {
                     self.assistant
                         .project_saved(before, workspace.session.document());
@@ -1549,7 +1554,7 @@ impl Desktop {
                 self.reset_connections();
                 self.remember(path);
                 self.status(message);
-                self.update_save_location(new_location);
+                self.update_save_location(new_location || !complete);
                 if let Err(error) = layout {
                     self.error(
                         "Project saved, but routing layout could not be saved",
@@ -1562,7 +1567,7 @@ impl Desktop {
                         error,
                     );
                 }
-                true
+                complete
             }
             Err(error) => {
                 self.error(
