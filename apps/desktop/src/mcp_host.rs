@@ -17,6 +17,15 @@ pub(crate) mod appearance;
 pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod controllers;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, target_pointer_width = "64")
+    )
+))]
+mod device_reading_tests;
 mod factory_kit;
 pub(crate) mod history;
 mod midi;
