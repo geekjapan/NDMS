@@ -12,7 +12,7 @@ use ndms_session::ProjectSession;
 
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
-mod appearance;
+pub(crate) mod appearance;
 #[cfg(test)]
 pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -349,7 +349,7 @@ impl Desktop {
         }
         self.playback.withdraw_session_requests();
         self.playback.observe_mcp_meters(false);
-        self.playback.withdraw_device_action();
+        self.playback.withdraw_mcp_device_action();
         self.playback.allow_external_midi(None);
         self.settings.revert_mcp_theme();
         self.mcp.host.preview.stop(&mut self.playback);
@@ -386,6 +386,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_script_views(&mut self) {
+        self.scripts.sync_theme_catalog(&self.settings);
         self.device_editor
             .clear_stale_device_draft(self.workspace.as_ref().map(|w| w.session.stamp()));
         // A grant can be withdrawn during drawing, after this frame's MCP poll.
@@ -449,7 +450,7 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.sync_mcp_controllers();
         if !self.mcp.host.device_actions {
-            self.playback.withdraw_device_action();
+            self.playback.withdraw_mcp_device_action();
         }
         if !self.mcp.host.allow_recorder {
             self.revoke_mcp_recording();
@@ -548,7 +549,7 @@ impl Desktop {
                     .submit(request, stamp, self.recording.active_take_journal())
             }
             HostAction::Appearance(_) | HostAction::Theme(_) => {
-                let look = self.settings.mcp_appearance_view().worn;
+                let look = self.settings.offscreen_appearance();
                 self.mcp.host.appearance.submit(request, stamp, look)
             }
             HostAction::Analysis(_) => self

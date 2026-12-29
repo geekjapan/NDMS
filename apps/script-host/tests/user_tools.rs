@@ -1027,6 +1027,226 @@ fn script_history_can_discover_other_tools_but_not_invoke_them() {
 }
 
 #[test]
+fn script_device_commands_are_staged_for_a_single_reviewed_builtin() {
+    use ndms_scripts::{PlaybackAction, ScriptTransport};
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "master":{"devices":[{"builtinKind":14}]},
+                "tracks":[{"type":1, "instrument":{"kind":0},
+                    "devices":[{"builtinKind":3},{"builtinKind":3,"bypassed":true},
+                        {"builtinKind":18},{"builtinKind":3, "pluginId":"fixture.hosted"},
+                        {"builtinKind":15},{"builtinKind":10}],
+                    "midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{"kind":19},"midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{"kind":3},"midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{"kind":4},"midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{"kind":0,"pluginId":"fixture.hosted"},"midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{},"midiEffects":[{"kind":0}]},
+                    {"type":1, "instrument":{"kind":null},"midiEffects":[{"kind":0}]}]
+            }))
+            .unwrap(),
+    );
+    let host = host();
+    let token = Cancellation::default();
+    for (can, args, other, accepted) in [
+        ("change", "device:{track,chain:'audio'},id:0", "", true),
+        ("change", "device:{track:0,chain:'audio'},id:1", "", true),
+        (
+            "change",
+            "device:{track,chain:'midi'},action:'Restart'",
+            "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:5},id:1,intArg:2",
+            "",
+            true,
+        ),
+        ("read", "device:{track,chain:'audio'},id:0", "", false),
+        (
+            "change",
+            "device:{track,chain:' Audio ',rack:null},id:1",
+            "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track:tracks[5].id,chain:'Midi'},action:'restart'",
+            "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track:tracks[6].id,chain:'midi'},action:'restart'",
+            "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track:tracks[2].id,chain:'midi'},action:'restart'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track:tracks[3].id,chain:'midi'},action:'restart'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track:tracks[4].id,chain:'midi'},action:'restart'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track:other,chain:'midi'},action:'restart'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:1},id:0",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:2},id:1",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:2},action:'match'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:3},id:0",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:4},id:0",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:5},id:1",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',rack:{}},id:0",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'midi'},id:0,action:'restart'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0,action:false",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0,floatArg:'0'",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0,floatArg:1e50",
+            "",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0",
+            "nota.play();",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0",
+            "nota.set_tempo({bpm:99});",
+            false,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio'},id:0",
+            "nota.run_device_action({device:{track,chain:'audio'},id:0});",
+            false,
+        ),
+    ] {
+        let source = format!(
+            r#"tool({{can:'{can}',run(){{
+            const tracks=nota.get_overview().tracks,track=tracks[0].id,other=tracks[1].id;
+            if (!nota.describe('run_device_action')) throw new Error('not offered');
+            {other}
+            return nota.run_device_action({{{args}}});
+        }}}});"#
+        );
+        let tool = put(&mut session, 1, ScriptAssetKind::Tool, &source);
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let stage = |session: &ProjectSession| {
+            let run = host
+                .prepare_bundle(session, &tool, json!({}))
+                .unwrap()
+                .with_playback_controls(session, 7)
+                .unwrap();
+            host.execute(run, &token)
+        };
+        if !accepted {
+            assert!(stage(&session).is_err(), "{source}");
+            continue;
+        }
+        let plain = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        assert!(host.execute(plain, &token).is_err());
+        let pending = stage(&session).unwrap();
+        assert!(host.commit(&mut session, pending, &token).is_err());
+        for epoch in [8, 7] {
+            let pending = stage(&session).unwrap();
+            let expected = pending.transport_action().unwrap();
+            assert!(!matches!(expected, PlaybackAction::Transport(_)));
+            let mut seen = vec![];
+            let result = host.commit_transport_action(
+                &mut session,
+                pending,
+                &token,
+                epoch,
+                ScriptTransport::default(),
+                &mut |_, request| {
+                    seen.push(request);
+                    Ok(())
+                },
+            );
+            if epoch == 7 {
+                assert_eq!(result.unwrap().result, json!(null));
+                assert_eq!(seen, [expected]);
+            } else {
+                assert!(result.is_err() && seen.is_empty());
+            }
+        }
+        assert_eq!(session.stamp(), stamp);
+    }
+}
+
+#[test]
 fn script_rhythm_voice_preview_requires_a_direct_review_and_current_transport() {
     use ndms_scripts::{PlaybackAction, ScriptTransport};
     let mut tracks = vec![json!({"type":1,"instrument":{"kind":12,"bypassed":true}}); 8];
@@ -1735,5 +1955,77 @@ fn script_session_playback_can_discover_granted_tools_but_cannot_invoke_them() {
             ),
             "{body}"
         );
+    }
+}
+
+#[test]
+fn theme_actions_are_direct_only_and_cannot_be_combined_with_user_tool_calls() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let host = host();
+    let lease = Arc::new(());
+    let reader = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        r#"tool({name:'Inspect theme commands', can:'read', run() {
+            if (typeof nota.preview_theme !== 'undefined' || typeof nota.revert_try_on !== 'undefined') {
+                throw Error('nested scope inherited theme permission');
+            }
+            return 'theme commands hidden';
+        }});"#,
+    );
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        r#"tool({name:'Theme caller', run() {
+            const scope = nota.user_inspect_theme_commands();
+            if (scope !== 'theme commands hidden') throw Error('wrong nested scope');
+            nota.revert_try_on();
+        }});"#,
+    );
+    let reader_grant = grant(&host, &session, &reader);
+    host.approve(caller.fingerprint());
+    let inspect = host.prepare_bundle_inspection(&session, &caller).unwrap();
+    assert!(
+        inspect
+            .with_theme_actions(true, true, true, Arc::downgrade(&lease))
+            .is_err()
+    );
+
+    let cancel = Cancellation::default();
+    let inspect = host.prepare_bundle_inspection(&session, &caller).unwrap();
+    let staged = host.execute(inspect, &cancel).unwrap();
+    let declaration = host
+        .finish_inspection(staged, &cancel)
+        .unwrap()
+        .tool
+        .unwrap();
+    let published = host
+        .prepare_published_tool(&session, &caller, &declaration, json!({}))
+        .unwrap();
+    assert!(
+        published
+            .with_theme_actions(true, true, true, Arc::downgrade(&lease))
+            .is_err()
+    );
+
+    let run = host
+        .prepare_bundle_with_tools(
+            &session,
+            &caller,
+            json!({}),
+            std::slice::from_ref(&reader_grant),
+        )
+        .unwrap()
+        .with_theme_actions(true, false, true, Arc::downgrade(&lease))
+        .unwrap();
+    match host.execute(run, &cancel) {
+        Err(ScriptError::Rejected(reason)) => assert!(
+            reason.contains("theme request must be the only action"),
+            "{reason}"
+        ),
+        Err(error) => panic!("unexpected error for mixed theme request: {error}"),
+        Ok(_) => panic!("theme request mixed with user tool invocation was not rejected"),
     }
 }

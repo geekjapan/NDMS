@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::theme;
 
+mod appearance;
 mod authoring;
 mod code_editor;
 mod event_watch;
@@ -57,6 +58,7 @@ pub(crate) struct ScriptPanel {
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
     midi_runs: midi_runs::Runs,
+    theme_previews: crate::workspace_ui::ScriptPreviews,
 }
 
 pub(crate) struct ScriptAction {
@@ -209,8 +211,11 @@ struct Review {
     publication: Option<Arc<ScriptPublication>>,
     share_source: bool,
     share_versions: Option<Arc<()>>,
+    appearance: appearance::Access,
     share_samples: Option<Arc<SamplePublication>>,
     sample_import: Option<samples::Selection>,
+    mosaic_import: Option<crate::mcp_host::mosaic_import::Selection>,
+    device_command: Option<ndms_realtime::DeviceActionPermit>,
     audition: Option<ndms_io::SamplePreview>,
 }
 
@@ -240,7 +245,7 @@ enum CompletionEffect {
         source: Fingerprint,
         pcm: crate::playback::RhythmPreview,
     },
-    AwaitingSession(mpsc::Receiver<Result<(), String>>),
+    AwaitingPlayback(mpsc::Receiver<Result<(), String>>),
     None,
     ProjectEdit,
     VersionAnnotation,
@@ -278,6 +283,7 @@ struct RunConfirmation {
     run: Pending,
     staged: StagedRun,
     version_writer: Option<versions::Writer>,
+    theme: Option<Box<ndms_mcp::HostAction>>,
 }
 
 struct PendingApproval {
@@ -300,6 +306,7 @@ struct RunInputs {
 }
 
 struct Pending {
+    mosaic_label: Option<String>,
     sample: Option<samples::Selection>,
     stamp: Stamp,
     cancel: Cancellation,
@@ -447,6 +454,7 @@ impl Pending {
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            mosaic_label: None,
             sample: None,
             stamp: session.stamp(),
             cancel,
@@ -542,8 +550,11 @@ impl Review {
             publication: None,
             share_source: false,
             share_versions: None,
+            appearance: appearance::Access::default(),
             share_samples: None,
             sample_import: None,
+            mosaic_import: None,
+            device_command: None,
             audition: None,
         }
     }
@@ -686,8 +697,11 @@ impl Review {
         self.publication = None;
         self.share_source = false;
         self.share_versions = None;
+        self.appearance = appearance::Access::default();
         self.share_samples = None;
         self.sample_import = None;
+        self.mosaic_import = None;
+        self.device_command = None;
         self.audition = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
@@ -773,6 +787,42 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
         )
     };
     match action {
+        PlaybackAction::Device {
+            track,
+            slot,
+            command,
+        } => {
+            use ndms_scripts::ProcessorCommand;
+            let location = if track == ndms_session::TrackId::MASTER {
+                "master".into()
+            } else {
+                label(track)
+            };
+            let detail = match command {
+                ProcessorCommand::Audio {
+                    kind,
+                    id,
+                    int_arg,
+                    float_arg,
+                } => {
+                    let name = ndms_effects::builtin_actions(kind)
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or("Unknown action");
+                    format!(
+                        "{name} on {location}, audio insert {} (id {id}, intArg {int_arg}, floatArg {float_arg})",
+                        slot + 1
+                    )
+                }
+                ProcessorCommand::RestartArp => {
+                    format!("Restart the Arp on {location}, MIDI effect {}", slot + 1)
+                }
+            };
+            (
+                format!("{detail}? This changes live processing and cannot be undone."),
+                "Run command",
+            )
+        }
         PlaybackAction::SetLoopRecordMode { replace } => (
             if replace {
                 "Replace existing MIDI notes when recording in a loop?"
@@ -1023,11 +1073,22 @@ impl crate::Desktop {
                             review.audition = Some(sample.audition(playback)?);
                         }
                         PlaybackAction::StopPreview => review.audition = None,
+                        PlaybackAction::Device {
+                            track,
+                            slot,
+                            command,
+                        } => {
+                            let pending = playback
+                                .script_device_action(session, track, slot, command)
+                                .map_err(ScriptError::Rejected)?;
+                            review.device_command = Some(pending.permit);
+                            effect = CompletionEffect::AwaitingPlayback(pending.reply);
+                        }
                         PlaybackAction::Session(action) => {
                             let reply = playback
                                 .script_session_action(session, action, queue_revision)
                                 .map_err(ScriptError::Rejected)?;
-                            effect = CompletionEffect::AwaitingSession(reply);
+                            effect = CompletionEffect::AwaitingPlayback(reply);
                         }
                         PlaybackAction::Transport(TransportCommand::Play) => playback
                             .request_play(ctx, session, &workspace.song.tempo, end, can_play)
@@ -1286,11 +1347,13 @@ impl ScriptPanel {
         self.project_trust.close();
         self.stop_event_watch();
         self.confirmation = None;
+        self.theme_previews.clear();
         if self.preparing_voice() {
             self.feedback = None;
         }
         if let Some(review) = &mut self.review {
             review.audition = None;
+            review.appearance = appearance::Access::default();
             if review.share_samples.take().is_some() {
                 review.sample_import = None;
                 self.feedback = None;
@@ -1630,6 +1693,17 @@ impl ScriptPanel {
                 {
                     review.audition = None;
                 }
+                if review.bundle.kind() == BundleScriptKind::JavaScript {
+                    review.appearance.controls(ui);
+                    self.theme_previews.show(ui);
+                    ui.add_enabled_ui(enabled && !busy, |ui| {
+                        crate::mcp_host::mosaic_import::Selection::script_controls(
+                            ui,
+                            session.stamp(),
+                            &mut review.mosaic_import,
+                        );
+                    });
+                }
                 if let Some(publication) = mcp_server.and_then(McpServer::script_sample_publication)
                 {
                     let mut share = review.share_samples.is_some();
@@ -1736,7 +1810,11 @@ impl ScriptPanel {
                     });
                 }
             } else if let Some(confirmation) = &self.confirmation {
-                let labels = if let Some(action) = confirmation.staged.midi_controller_action() {
+                let labels = if let Some(request) = confirmation.theme.as_deref() {
+                    let (message, button) = crate::mcp_host::appearance::prompt(request);
+                    ui.strong(message);
+                    [button, "Cancel"]
+                } else if let Some(action) = confirmation.staged.midi_controller_action() {
                     use ndms_scripts::MidiControllerAction::*;
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     if let Some(index) = action.mapping_index()
@@ -1828,10 +1906,32 @@ impl ScriptPanel {
                     [if available { verb } else { "Continue" }, "Cancel"]
                 } else {
                     let operations = confirmation.staged.destructive_operations();
-                    ui.colored_label(
-                        theme::DANGER,
-                        format!("Destructive operations in this run: {}", operations.len()),
-                    );
+                    if let Some((track, zones)) = confirmation.staged.mosaic_destination() {
+                        if let Some(label) = &confirmation.run.mosaic_label {
+                            ui.strong(label);
+                        }
+                        ui.label(format!("Imported zones: {zones}"));
+                        if let Some(index) = session.track_index(track) {
+                            let name = session.document().manifest()["tracks"][index]["name"]
+                                .as_str()
+                                .unwrap_or("Mosaic");
+                            ui.colored_label(
+                                theme::DANGER,
+                                format!(
+                                    "Replace the Mosaic program on track {} ({name})?",
+                                    index + 1
+                                ),
+                            );
+                        } else {
+                            ui.strong("Import the selected instrument into a new Mosaic track?");
+                        }
+                    }
+                    if !operations.is_empty() {
+                        ui.colored_label(
+                            theme::DANGER,
+                            format!("Destructive operations in this run: {}", operations.len()),
+                        );
+                    }
                     let mut counts = BTreeMap::new();
                     for &operation in operations {
                         *counts.entry(operation).or_insert(0) += 1;
@@ -1842,7 +1942,11 @@ impl ScriptPanel {
                     ui.label(theme::secondary(
                         "Confirm to apply the entire run in one undo step.",
                     ));
-                    ["Confirm destructive edits", "Cancel destructive run"]
+                    if operations.is_empty() {
+                        ["Confirm import and edits", "Cancel"]
+                    } else {
+                        ["Confirm destructive edits", "Cancel destructive run"]
+                    }
                 };
                 ui.push_id(confirmation.id, |ui| {
                     ui.horizontal(|ui| {
@@ -2025,7 +2129,7 @@ impl ScriptPanel {
                 ui.colored_label(
                     if matches!(
                         completion.effect,
-                        CompletionEffect::AwaitingSession(_)
+                        CompletionEffect::AwaitingPlayback(_)
                             | CompletionEffect::PreparingVoice { .. }
                     ) {
                         theme::AMBER
@@ -2034,8 +2138,8 @@ impl ScriptPanel {
                     },
                     match completion.effect {
                         CompletionEffect::PreparingVoice { .. } => "Preparing Rhythm preview…",
-                        CompletionEffect::AwaitingSession(_) => {
-                            "Waiting for Session playback to respond…"
+                        CompletionEffect::AwaitingPlayback(_) => {
+                            "Waiting for the audio graph to respond…"
                         }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
@@ -2514,6 +2618,7 @@ impl ScriptPanel {
                     .clone()
                     .ok_or("Approve these bytes first.")?;
                 let mut sample = None;
+                let mut mosaic_label = None;
                 let run = if inspect {
                     review.inspection = None;
                     review.publication = None;
@@ -2529,7 +2634,15 @@ impl ScriptPanel {
                     if annotate {
                         run
                     } else {
-                        run.and_then(|run| samples::attach(run, review.share_samples.as_ref()))
+                        run.and_then(|run| review.appearance.attach(run))
+                            .and_then(|run| match review.mosaic_import.take() {
+                                Some(input) => {
+                                    mosaic_label = Some(input.script_label());
+                                    input.attach(session.stamp(), run)
+                                }
+                                None => Ok(run),
+                            })
+                            .and_then(|run| samples::attach(run, review.share_samples.as_ref()))
                             .and_then(|run| {
                                 sample = review.sample_import.take();
                                 match &sample {
@@ -2601,6 +2714,7 @@ impl ScriptPanel {
                     purpose,
                     inputs,
                 )?;
+                pending.mosaic_label = mosaic_label;
                 pending.sample = sample;
                 self.pending = Some(pending);
             }
@@ -2848,14 +2962,14 @@ impl ScriptPanel {
         self.poll_approval(session, ctx);
         self.poll_project_approval(session, ctx);
         if let Some(Ok(completion)) = &mut self.feedback
-            && let CompletionEffect::AwaitingSession(reply) = &completion.effect
+            && let CompletionEffect::AwaitingPlayback(reply) = &completion.effect
         {
             match reply.try_recv() {
                 Ok(Ok(())) => completion.effect = CompletionEffect::Playback,
                 Ok(Err(reason)) => self.feedback = Some(Err(reason)),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.feedback = Some(Err(
-                        "Session output disconnected before confirmation.".into()
+                        "Playback changed or disconnected before confirmation.".into(),
                     ))
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -2983,11 +3097,14 @@ impl ScriptPanel {
                         run: pending,
                         staged,
                         version_writer,
+                        theme: None,
                     });
                     Ok(None)
                 } else if staged.history_action().is_some()
                     || staged.transport_action().is_some()
                     || staged.midi_controller_action().is_some()
+                    || staged.mosaic_destination().is_some()
+                    || staged.theme_action().is_some()
                     || !staged.destructive_operations().is_empty()
                 {
                     if !matches!(pending.purpose, Purpose::Run) {
@@ -2997,6 +3114,7 @@ impl ScriptPanel {
                     }
                     self.confirmation = Some(RunConfirmation {
                         id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
+                        theme: self.theme_request(&staged)?,
                         run: pending,
                         staged,
                         version_writer: None,

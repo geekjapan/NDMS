@@ -76,6 +76,9 @@
       nota[name] = args => reference(name, args ?? {});
     }
   }
+  if (reads.some(([name]) => name === 'preview_theme')) {
+    nota.preview_theme = args => stage('preview_theme', args, checkNumber);
+  }
   nota.get_theme_catalogue = args => reference('get_theme_catalogue', args ?? {});
   nota.validate_theme = args => reference('validate_theme', args ?? {});
   nota.list_dsp_library = args => reference('list_dsp_library', args ?? {});

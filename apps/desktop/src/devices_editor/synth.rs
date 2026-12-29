@@ -312,7 +312,11 @@ fn oscillator(ui: &mut Ui, wave: usize, pulse_width: f64, unison: usize, cents: 
     let (bounds, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 104.0), Sense::hover());
     let painter = ui.painter_at(bounds);
-    painter.rect_filled(bounds, 3.0, theme::WELL);
+    painter.rect_filled(
+        bounds,
+        theme::radius(theme::RadiusStep::Field, 3),
+        theme::WELL,
+    );
     let plot = bounds.shrink(7.0);
     painter.hline(
         plot.x_range(),

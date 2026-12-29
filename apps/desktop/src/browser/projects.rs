@@ -152,8 +152,8 @@ impl BrowserState {
         let folder = path
             .canonicalize()
             .map_err(|error| format!("Could not open projects folder: {error}"))?;
-        if folder.parent().is_none() || !folder.is_dir() {
-            return Err("Choose a projects directory.".into());
+        if folder.parent().is_none() || !folder.is_dir() || folder.to_str().is_none() {
+            return Err("Choose a projects directory with a Unicode path.".into());
         }
         self.preferences.projects_folder = Some(folder);
         self.projects.refresh();
@@ -174,6 +174,18 @@ impl BrowserState {
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Projects folder…").clicked() {
                         self.requests.push(Request::ChooseProjectsFolder);
+                    }
+                    if self.preferences.projects_folder.is_none()
+                        && let Some(path) = self.projects_location()
+                        && ui
+                            .small_button("Use default folder")
+                            .on_hover_text(format!(
+                                "Use {} and create it if needed.",
+                                path.display()
+                            ))
+                            .clicked()
+                    {
+                        self.requests.push(Request::UseDefaultProjectsFolder);
                     }
                     if self.preferences.projects_folder.is_some()
                         && ui.small_button("Clear").clicked()

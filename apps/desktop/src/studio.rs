@@ -581,6 +581,10 @@ impl StudioState {
         self.routing.show_track_diagram();
     }
 
+    pub(crate) fn focus_detached_modular(&mut self) {
+        self.routing.focus_detached = true;
+    }
+
     pub(crate) fn show_modular(
         &mut self,
         ui: &mut egui::Ui,

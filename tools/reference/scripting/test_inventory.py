@@ -19,9 +19,10 @@ class InventoryTest(unittest.TestCase):
         self.source = self.root / "crates/scripts/src"
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
+        (self.source / "mosaic").mkdir()
         for file in ("prelude.js", "wire.rs", "worker.rs", "playback.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
                      "controller.rs", "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
-                     "sample_info/library.rs", "sample_info/import.rs"):
+                     "sample_info/library.rs", "sample_info/import.rs", "mosaic/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
     def test_current_conditional_registrations(self):
@@ -32,6 +33,19 @@ class InventoryTest(unittest.TestCase):
                      "list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
+            self.assertNotIn(name, advertised)
+        for name, kind, permission in (
+            ("set_look", "change", "appearance change permission"),
+            ("apply_theme", "change", "appearance change permission"),
+            ("try_on_theme", "change", "appearance change permission"),
+            ("revert_try_on", "change", "appearance change permission"),
+            ("save_theme", "destroy", "theme save permission and a declared destroy tool"),
+            ("preview_theme", "read", "synthetic preview permission"),
+        ):
+            self.assertEqual(inventory[name]["kind"], kind)
+            self.assertEqual(inventory[name]["source"], "crates/scripts/src/theme.rs")
+            self.assertIn(permission, inventory[name]["requires"])
+            self.assertIn("owner confirmation", inventory[name]["requires"])
             self.assertNotIn(name, advertised)
         for name in ("play", "stop", "seek", "preview_file", "stop_preview", "set_loop_record_mode", "audition_rhythm_voice", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
                      "stop_slot", "stop_all_session", "release_slot", "back_to_arrangement",
@@ -72,6 +86,10 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inventory["annotate_version"]["kind"], "change")
         self.assertIn("owner confirmation", inventory["annotate_version"]["requires"])
         self.assertNotIn("annotate_version", advertised)
+        for name in ("import_sfz", "import_sf2"):
+            self.assertEqual(inventory[name]["kind"], "change")
+            self.assertEqual(inventory[name]["source"], "crates/scripts/src/mosaic/import.rs")
+            self.assertIn("confirmation", inventory[name]["requires"])
         self.assertEqual(inventory["load_mosaic_preset"], {
             "kind": "change", "source": "crates/scripts/src/mosaic.rs",
             "requires": "local run with factory Mosaic presets",
@@ -128,6 +146,11 @@ class InventoryTest(unittest.TestCase):
             ("mosaic.rs", '"load_mosaic_preset"', '"replacement"'),
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
+            ("worker.rs", "theme_available(name)", "true"),
+            ("worker.rs", "!theme_available(&name)", "false"),
+            ("worker.rs", "ndms_mcp::bind_script_theme_arguments", "skip_binding"),
+            ("prelude.js", "name === 'preview_theme'", "true"),
+            ("theme.rs", "Some(ToolAccess::Destroy) => self.save", "Some(ToolAccess::Destroy) => true"),
             ("worker.rs", "view.provides(name)", "true"),
             ("worker.rs", ".filter(|(name, _)| midi_available(name))", ".filter(|_| true)"),
             ("worker.rs", "!destructive || can_midi_destroy", "true"),

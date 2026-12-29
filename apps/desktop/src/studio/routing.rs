@@ -136,6 +136,7 @@ pub(super) fn show(
             }
         }
     };
+    let focus_detached = std::mem::take(&mut editor.focus_detached);
     if editor.detached {
         let ctx = ui.ctx().clone();
         ui.label(theme::secondary(tr("Modular")));
@@ -160,6 +161,9 @@ pub(super) fn show(
                 } else {
                     let palette = detached_keys::palette_shortcut(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| content(editor, ui, &mut input));
+                    if focus_detached && editor.detached {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     if palette && editor.detached {
                         input.modular_palette = Some(ModularTarget {
                             track: selected_track,

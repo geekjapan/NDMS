@@ -16,7 +16,10 @@ import sys
 sys.dont_write_bytecode = True
 
 from inventory import release_version, sha256
-from package import ARTIFACT_CONTENT_CHECKS, MANIFEST, ROOT, TARGETS, appimage_architecture, file_names, layout
+from package import (
+    ARTIFACT_CONTENT_CHECKS, MANIFEST, ROOT, TARGETS, appimage_architecture, file_names, layout,
+    verify_appimage_runtime,
+)
 from update import digest_key, ordinary
 
 STATUSES = ("PASS", "FAIL", "BLOCKED", "NOT RUN", "SKIP")
@@ -189,11 +192,29 @@ def artifact_evidence(path, report, target, version):
         if signed_files[(resources / MANIFEST).as_posix()] != signed_digest:
             raise ValueError("signed payload has a different package manifest digest")
         result.update(manifest=signed_digest, signed_cli=digest_key(signed_files[(binaries / file_names(kind)[1]).as_posix()]))
+    runtime = report.get("appimage_runtime")
+    if runtime is not None:
+        filename = runtime["file"]
+        if (kind != "linux" or not filename.strip() or filename in (".", "..") or "/" in filename
+                or "\\" in filename or runtime["notice_review"] != "REQUIRED"):
+            raise ValueError("invalid AppImage runtime identity or notice review status")
+        identity = {
+            "file": filename, "sha256": digest_key(runtime["sha256"]),
+            "notice_review": runtime["notice_review"], "payload_verified": False,
+        }
+        if "embedded_sha256" in runtime:
+            identity["embedded_sha256"] = digest_key(runtime["embedded_sha256"])
+        result["appimage_runtime"] = identity
     try:
         artifact = local_file(path.parent, name, result["digest"])
     except FileNotFoundError:
         return result
-    if kind == "linux" and appimage_architecture(artifact) != arch:
+    if runtime is not None:
+        embedded = verify_appimage_runtime(artifact, arch, identity["sha256"])
+        if identity.get("embedded_sha256", embedded) != embedded:
+            raise ValueError("AppImage embedded runtime checksum differs from the artifact receipt")
+        identity.update(embedded_sha256=embedded, payload_verified=True)
+    elif kind == "linux" and appimage_architecture(artifact) != arch:
         raise ValueError("AppImage architecture differs from its receipt target")
     result["file_valid"] = True
     return result
@@ -221,6 +242,7 @@ def distribution_evidence(report, target):
         raise ValueError("distribution receipt differs from check_distribution.py's inventory")
     return {"manifest": digest_key(report["manifest_sha256"]), "status": report["status"],
             "unresolved": report["unresolved"],
+            "notice_inventory": report.get("notice_inventory"),
             "checkout_commit": checkout["checkout_commit"],
             "cargo_lock_sha256": digest_key(checkout["cargo_lock_sha256"])}
 
@@ -471,7 +493,7 @@ def main():
         evidence["ledger_status"] = operations["items"][evidence["operation"]]
     report = {
         "status": "COMPLETE" if complete else "UNRESOLVED",
-        "scope": "P30.10 receipt coverage and integrity; physical observations are recorded by the QA operator",
+        "scope": "P30.10 receipt coverage and integrity with P30.09 notice evidence; physical observations are recorded by the QA operator",
         "version": version, "operations": operations, "features": features, "targets": targets,
     }
     print(json.dumps(report, indent=2, sort_keys=True))

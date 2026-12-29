@@ -6,7 +6,7 @@ use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, RackKind, RackState};
-use ndms_session::ProjectSession;
+use ndms_session::{PreparedFactoryMosaicPreset, ProjectSession};
 use serde_json::json;
 
 #[test]
@@ -141,4 +141,37 @@ fn oversized_rack_mosaic_is_rejected_before_building_the_editor_layout() {
             "Mosaic program exceeds its size limit"
         ))
     ));
+}
+
+#[test]
+fn detached_mosaic_import_rejects_invalid_programs_and_overrides() {
+    let sample = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 16],
+        }),
+        1,
+    )
+    .unwrap();
+    for program in [
+        "",
+        "mosaic 1\nfile bundleSample:0\n",
+        "mosaic 1\nfile private.wav\nzone f=0\n",
+        "mosaic 1\nfile bundleSample:0\nzone f=1\n",
+    ] {
+        assert!(
+            PreparedFactoryMosaicPreset::from_import(program.into(), vec![sample.clone()], vec![],)
+                .is_err()
+        );
+    }
+    let valid = "mosaic 1\nfile bundleSample:0\nzone f=0\n";
+    for overrides in [
+        vec![("private_name", 0.5)],
+        vec![("volume", f32::NAN)],
+        vec![("volume", 0.5), ("volume", 0.25)],
+    ] {
+        assert!(PreparedFactoryMosaicPreset::from_import(
+            valid.into(), vec![sample.clone()], overrides,
+        ).is_err());
+    }
 }

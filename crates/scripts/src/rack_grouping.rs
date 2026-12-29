@@ -576,6 +576,7 @@ fn devices(chain: &mut DeviceChain) -> Result<&mut Vec<Device>, &'static str> {
 fn new_device(family: DeviceKind, kind: i32) -> Device {
     Device {
         id: None,
+        arp_cc_target: None,
         kind,
         hosted: false,
         name: None,

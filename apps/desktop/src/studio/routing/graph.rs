@@ -35,6 +35,7 @@ pub(super) enum View {
 pub(in crate::studio) struct Editor {
     pub(super) view: View,
     pub(super) detached: bool,
+    pub(in crate::studio) focus_detached: bool,
     layout: Option<Layout>,
     scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,

@@ -28,6 +28,22 @@ impl SessionRequestId {
     }
 }
 
+/// Keep until the approved command is consumed. Dropping an older permit cannot
+/// cancel a later request on the same stream.
+#[must_use]
+pub struct DeviceActionPermit {
+    id: SessionRequestId,
+    allowed: Arc<AtomicU64>,
+}
+
+impl Drop for DeviceActionPermit {
+    fn drop(&mut self) {
+        let _ = self
+            .allowed
+            .compare_exchange(self.id.0, 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
 /// Retain until the recording stops. A late drop cannot disarm a newer pass.
 #[must_use]
 pub struct SessionPass {
@@ -321,6 +337,7 @@ pub(crate) struct SessionControl {
     events: Consumer<SessionEvent>,
     last_transition: u64,
     event_loss: Arc<AtomicU64>,
+    device_action: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
     latest_pass: Option<SessionRequestId>,
 }
@@ -331,6 +348,7 @@ pub(crate) struct SessionAudio {
     events: Producer<SessionEvent>,
     last_transition: u64,
     event_loss: Arc<AtomicU64>,
+    device_action: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
     event_sequence: u64,
     capture_clock: Option<(GraphStamp, SessionRequestId)>,
@@ -341,6 +359,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
     let (request_out, request_in) = RingBuffer::new(REQUEST_CAPACITY);
     let (receipt_out, receipt_in) = RingBuffer::new(REQUEST_CAPACITY);
     let (event_out, event_in) = RingBuffer::new(SESSION_EVENT_CAPACITY);
+    let device_action = Arc::new(AtomicU64::new(0));
     let closed_through = Arc::new(AtomicU64::new(0));
     let event_loss = Arc::new(AtomicU64::new(0));
     (
@@ -352,6 +371,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             events: event_in,
             last_transition: 0,
             event_loss: Arc::clone(&event_loss),
+            device_action: Arc::clone(&device_action),
             closed_through: Arc::clone(&closed_through),
             latest_pass: None,
         },
@@ -361,6 +381,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             events: event_out,
             last_transition: 0,
             event_loss,
+            device_action,
             closed_through,
             event_sequence: 0,
             capture_clock: None,
@@ -370,6 +391,13 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
 }
 
 impl SessionControl {
+    pub fn device_action_permit(&self, id: SessionRequestId) -> DeviceActionPermit {
+        DeviceActionPermit {
+            id,
+            allowed: Arc::clone(&self.device_action),
+        }
+    }
+
     pub fn pass(&mut self, id: SessionRequestId) -> SessionPass {
         self.latest_pass = Some(id);
         SessionPass {
@@ -398,6 +426,9 @@ impl SessionControl {
             return Err(SessionSubmitError::Full);
         }
         let id = SessionRequestId::allocate()?;
+        if matches!(command, Command::DeviceAction(_)) {
+            self.device_action.store(id.0, Ordering::Release);
+        }
         self.requests
             .push(Request {
                 id,
@@ -650,7 +681,6 @@ impl SessionAudio {
         stamp: GraphStamp,
         request: Request,
         arrangement_running: bool,
-        device_action_allowed: bool,
         playing: bool,
     ) -> SessionOutcome {
         match request.command {
@@ -660,7 +690,11 @@ impl SessionAudio {
                     && matches!(action,
                         ndms_engine::BuiltinDeviceAction::Audio { kind: 15, action, .. } if action.id <= 1
                     );
-                if !device_action_allowed || stopped_take {
+                let allowed = self
+                    .device_action
+                    .compare_exchange(request.id.0, 0, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok();
+                if !allowed || stopped_take {
                     SessionOutcome::Superseded
                 } else {
                     SessionOutcome::DeviceAction {

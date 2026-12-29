@@ -121,6 +121,8 @@ pub(crate) struct Output {
     pub transport_action: Option<crate::PlaybackAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi_controller: Option<crate::MidiControllerAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_action: Option<crate::theme::Action>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.
@@ -174,6 +176,18 @@ fn default_midi_channel() -> String {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    ImportSf2 {
+        path: String,
+        #[serde(default = "negative_one")]
+        track_id: i64,
+        preset: Option<String>,
+    },
+    ImportSfz {
+        path: String,
+        #[serde(default = "negative_one")]
+        track_id: i64,
+        controllers: Option<String>,
+    },
     LoadMosaicPreset {
         name: String,
         #[serde(default = "negative_one")]
@@ -1174,6 +1188,10 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("play", &[]),
     ("stop", &[]),
     ("seek", &["beat"]),
+    (
+        "run_device_action",
+        &["device", "action", "id", "intArg", "floatArg"],
+    ),
     ("audition_rhythm_voice", &["trackId", "voice", "velocity"]),
     ("preview_file", &["path"]),
     ("stop_preview", &[]),
@@ -1821,7 +1839,9 @@ impl Edit {
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
-            Self::LoadMosaicPreset { .. }
+            Self::ImportSf2 { .. }
+                | Self::ImportSfz { .. }
+                | Self::LoadMosaicPreset { .. }
                 | Self::ApplyUserPreset { .. }
                 | Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
@@ -2121,7 +2141,9 @@ impl Edit {
             Self::AddPluginEffect { .. }
             | Self::AddPluginInstrument { .. }
             | Self::SetTrackInstrumentPlugin { .. } => unreachable!("handled catalog plug-in edit"),
-            Self::LoadMosaicPreset { .. } => unreachable!("handled factory Mosaic preset"),
+            Self::ImportSf2 { .. } | Self::ImportSfz { .. } | Self::LoadMosaicPreset { .. } => {
+                unreachable!("handled factory Mosaic preset")
+            }
             Self::ApplyUserPreset { .. }
             | Self::ApplyFactoryPreset { .. }
             | Self::ApplyFactoryPresetInPlace { .. } => {

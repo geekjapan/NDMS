@@ -12,6 +12,8 @@ mod installed;
 #[cfg(test)]
 #[path = "typography/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::mock_fonts;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Typography {
@@ -45,6 +47,34 @@ struct Worn {
     revision: u64,
 }
 
+#[derive(Default)]
+struct FontUpdates {
+    active_passes: usize,
+    pending: Option<FontDefinitions>,
+}
+
+impl egui::Plugin for FontUpdates {
+    fn debug_name(&self) -> &'static str {
+        "theme font updates"
+    }
+
+    fn on_begin_pass(&mut self, _: &egui::Context) {
+        self.active_passes += 1;
+    }
+
+    fn on_end_pass(&mut self, ctx: &egui::Context) {
+        self.active_passes = self.active_passes.saturating_sub(1);
+        // Immediate viewports share the atlas, and discarded passes still upload texture deltas.
+        if self.active_passes == 0
+            && !ctx.will_discard()
+            && let Some(fonts) = self.pending.take()
+        {
+            ctx.set_fonts(fonts);
+            ctx.request_repaint();
+        }
+    }
+}
+
 pub(super) fn code_family() -> FontFamily {
     FontFamily::Name(super::SCRIPT_REGULAR.into())
 }
@@ -70,7 +100,14 @@ pub(super) fn wear(ctx: &egui::Context, typography: Typography) {
         FontFamily::Name(format!("theme revision {revision}").into()),
         Vec::new(),
     );
-    ctx.set_fonts(fonts);
+    let updates = ctx.plugin_or_default::<FontUpdates>();
+    let mut updates = updates.lock();
+    if updates.active_passes == 0 {
+        ctx.set_fonts(fonts);
+        ctx.request_repaint();
+    } else {
+        updates.pending = Some(fonts);
+    }
     ctx.data_mut(|data| {
         data.insert_temp(
             Id::NULL,
@@ -80,7 +117,6 @@ pub(super) fn wear(ctx: &egui::Context, typography: Typography) {
             },
         )
     });
-    ctx.request_repaint();
 }
 
 fn definitions(ctx: &egui::Context, typography: &Typography) -> FontDefinitions {

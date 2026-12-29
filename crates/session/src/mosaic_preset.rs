@@ -152,6 +152,31 @@ impl PreparedFactoryMosaicPreset {
         })
     }
 
+    /// Prepare a detached import with bundled samples for a later command batch.
+    pub fn from_import(
+        program: String,
+        samples: Vec<PreparedAudio>,
+        overrides: Vec<(&'static str, f32)>,
+    ) -> Result<Self, SessionError> {
+        validate_install(&program, &samples)?;
+        ndms_instruments::mosaic_program_summary(&program)?;
+        program_state(None, "", &overrides)?;
+        Ok(Self {
+            program: Some(program),
+            samples: samples.into(),
+            overrides,
+        })
+    }
+
+    /// Return only the ordinals and numeric fields used by script edits.
+    pub fn script_snapshot(&self) -> Result<String, SessionError> {
+        script_mosaic_snapshot(self.program.as_deref().unwrap_or_default())
+    }
+
+    pub fn parameter_overrides(&self) -> &[(&'static str, f32)] {
+        &self.overrides
+    }
+
     pub(crate) fn install(
         &self,
         candidate: &mut Candidate<'_>,

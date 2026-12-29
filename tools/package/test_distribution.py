@@ -173,6 +173,16 @@ class DistributionTest(unittest.TestCase):
             "namespace": "io.github.geekjapan.ndms", "target": self.target,
         })
         self.assertEqual(report["unresolved"]["cargo_notices_missing"], ["missing 1.0.0"])
+        self.assertEqual(report["notice_inventory"]["cargo"], [
+            {"name": "fonts", "version": "1.0.0", "origin": {"source": "registry+fixture"},
+             "review_status": "REQUIRED",
+             "notices_sha256": {"notices/fonts-1.0.0/LICENSE": sha256(self.resources / "notices/fonts-1.0.0/LICENSE")}},
+            {"name": "missing", "version": "1.0.0", "origin": {"source": "registry+fixture"},
+             "review_status": "MISSING", "notices_sha256": {}},
+        ])
+        self.assertEqual(report["notice_inventory"]["other_sha256"]["notices/geist/OFL.txt"],
+                         sha256(self.resources / "notices/geist/OFL.txt"))
+        self.assertEqual(report["notice_inventory"]["other_sha256"]["LICENSE"], sha256(self.resources / "LICENSE"))
         self.assertEqual(report["unresolved"]["bundled_skill_assets_absent_from_desktop"], ["genre/missing.md"])
         self.assertIn("published_update_destination", report["unresolved"]["distribution_evidence_missing"])
 
@@ -356,6 +366,16 @@ class DistributionTest(unittest.TestCase):
         report = json.loads(stdout)
         self.assertEqual(report["source_checkout"]["binary_build_source"]["method"], LEGACY_METHOD)
         self.assertEqual(report["unresolved"]["cargo_notices_missing"], ["missing 1.0.0"])
+        self.assertEqual(report["notice_inventory"]["cargo"], [
+            {"name": "fonts", "version": "1.0.0", "origin": {"source": "registry+fixture"},
+             "review_status": "REQUIRED",
+             "notices_sha256": {"notices/fonts-1.0.0/LICENSE": sha256(self.resources / "notices/fonts-1.0.0/LICENSE")}},
+            {"name": "missing", "version": "1.0.0", "origin": {"source": "registry+fixture"},
+             "review_status": "MISSING", "notices_sha256": {}},
+        ])
+        self.assertEqual(report["notice_inventory"]["other_sha256"]["notices/geist/OFL.txt"],
+                         sha256(self.resources / "notices/geist/OFL.txt"))
+        self.assertEqual(report["notice_inventory"]["other_sha256"]["LICENSE"], sha256(self.resources / "LICENSE"))
 
     def test_archived_skills_are_verified_before_checkout_newline_conversion(self):
         subprocess.run(["git", "config", "--local", "core.autocrlf", "true"], cwd=self.repo, check=True)

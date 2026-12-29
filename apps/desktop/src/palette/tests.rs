@@ -628,6 +628,126 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
 }
 
 #[test]
+fn f1880_palette_commands_use_the_live_view_and_project_history() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let search = |app: &mut Desktop, query: &str| {
+        open(app, &ctx);
+        frame(app, &ctx, vec![egui::Event::Text(query.into())]).0
+    };
+    let enter = |app: &mut Desktop| frame(app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).1;
+    let dispatch = |app: &mut Desktop, actions: Vec<Action>| {
+        assert_eq!(actions.len(), 1);
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+    };
+    let metronome = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["metronomeOn"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    frame(&mut app, &ctx, vec![]);
+    let label = |name, shortcut| format!("{name} {}", app.settings.current.label(&ctx, shortcut));
+    let undo = label("Undo   ·   Edit", Shortcut::Undo);
+    let redo = label("Redo   ·   Edit", Shortcut::Redo);
+    let metronome_row = label("Metronome   ·   Transport", Shortcut::Metronome);
+    let show_playhead = label("Show playhead   ·   View", Shortcut::ShowPlayhead);
+    let nodes = search(&mut app, ">undo");
+    assert!(node(&nodes, &undo).is_disabled());
+    node(&nodes, "Nothing to undo");
+    assert!(enter(&mut app).is_empty());
+    assert!(app.palette.is_some());
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+
+    let nodes = search(&mut app, ">metronome");
+    assert!(!node(&nodes, &metronome_row).is_disabled());
+    let stale = enter(&mut app);
+    app.dispatch(Action::ToggleMetronome, &ctx);
+    dispatch(&mut app, stale);
+    assert!(metronome(&app));
+
+    for (query, label, expected) in [
+        (">undo", &undo, false),
+        (">redo", &redo, true),
+        (">metronome", &metronome_row, false),
+    ] {
+        let nodes = search(&mut app, query);
+        assert!(!node(&nodes, label).is_disabled());
+        let actions = enter(&mut app);
+        dispatch(&mut app, actions);
+        assert_eq!(metronome(&app), expected);
+        assert!(app.palette.is_none());
+    }
+    for (query, label, expected) in [
+        (">show session", "Show Session   ·   View", View::Session),
+        (">show modular", "Show Modular   ·   View", View::Modular),
+        (
+            ">show arrangement",
+            "Show Arrangement   ·   View",
+            View::Arrangement,
+        ),
+    ] {
+        let nodes = search(&mut app, query);
+        assert!(!node(&nodes, label).is_disabled());
+        let actions = enter(&mut app);
+        dispatch(&mut app, actions);
+        assert_eq!(app.view, expected);
+    }
+    let nodes = search(&mut app, ">show playhead");
+    assert!(!node(&nodes, &show_playhead).is_disabled());
+    let arrangement = &mut app.workspace.as_mut().unwrap().arrangement;
+    arrangement.follow = true;
+    assert!(!arrangement.piano_should_center());
+    let actions = enter(&mut app);
+    dispatch(&mut app, actions);
+    assert!(
+        app.workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .piano_should_center()
+    );
+
+    app.dispatch(Action::ShowWorkspaceView(View::Session), &ctx);
+    let nodes = search(&mut app, ">show playhead");
+    assert!(node(&nodes, &show_playhead).is_disabled());
+    assert!(enter(&mut app).is_empty());
+}
+
+#[test]
+fn f1880_palette_settings_commands_open_the_named_pages() {
+    for (query, label) in [
+        (">settings audio", "Settings: Audio   ·   Settings"),
+        (">hotkeys", "Settings: Shortcuts   ·   Settings"),
+    ] {
+        let ctx = Context::default();
+        let mut app = desktop(&ctx);
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        assert!(!node(&nodes, label).is_disabled());
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions.len(), 1);
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        assert!(app.settings.is_open());
+        assert!(app.palette.is_none());
+        if query == ">hotkeys" {
+            assert!(app.settings.showing_shortcuts());
+        } else {
+            let (nodes, _) = frame(&mut app, &ctx, vec![]);
+            node(&nodes, "Stream arrangement WAVs from disk");
+        }
+    }
+}
+
+#[test]
 fn f1880_palette_navigates_return_master_and_tracks_and_remembers_recent() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);

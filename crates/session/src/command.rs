@@ -217,6 +217,15 @@ impl DeviceKind {
         }
     }
 
+    pub fn accepts_processor_command(kind: u32, id: u32, index: i32, value: f32) -> bool {
+        // Level match needs a measurement and a separate persistent edit.
+        (kind, id) != (18, 1)
+            && ndms_effects::accepts_builtin_action(
+                kind,
+                ndms_effects::DeviceAction { id, index, value },
+            )
+    }
+
     pub fn builtin_sidechain(kind: i32) -> bool {
         u32::try_from(kind)
             .ok()
@@ -234,12 +243,13 @@ impl DeviceKind {
     }
 
     pub fn supports_builtin_instrument(kind: u32) -> bool {
-        matches!(kind, 3 | 4 | 19)
-            || i32::try_from(kind).is_ok_and(|kind| {
-                ndms_instruments::REGISTRATIONS
-                    .iter()
-                    .any(|entry| entry.kind == kind)
-            })
+        matches!(kind, 3 | 4 | 19) || i32::try_from(kind).is_ok_and(Self::is_instrument_leaf)
+    }
+
+    pub fn is_instrument_leaf(kind: i32) -> bool {
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .any(|entry| entry.kind == kind)
     }
 }
 

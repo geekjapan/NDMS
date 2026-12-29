@@ -2,12 +2,13 @@
 // Device transfer addresses follow Nota EngineDeviceTransfer.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use ndms_midi_effects::MidiEffectKind;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
 use crate::rack_transactions::midi_learn;
-use crate::{Command, DeviceId, DeviceKind, SessionError};
+use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError};
 
 use super::{
     Address, automation_address, code, decode_index, defaults, field, get, remap,
@@ -60,13 +61,19 @@ pub(super) fn transfer(
         ));
     }
     let effect = get(edit, source);
-    if defaults(source.kind, code(effect, source.kind)?).is_none() {
+    let builtin = code(effect, source.kind)?;
+    if defaults(source.kind, builtin).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
-    if source.kind == DeviceKind::Midi && has_cc_destination(effect) {
-        return Err(would_disconnect());
-    }
     let mut effect = effect.clone();
+    if source.kind == DeviceKind::Midi && has_cc_destination(&effect) {
+        if arp_cc_transfer_slot(&edit.manifest["tracks"][source.track], source.index).is_none() {
+            return Err(would_disconnect());
+        }
+        // The destination slot names an insert on the source track.
+        effect["ccDestDevice"] = json!(-1);
+        effect["ccDestParam"] = json!(-1);
+    }
     let linked = |raw: &Value, address: Address| {
         raw.as_i64().and_then(|value| decode_index(address, value))
             == Some((source.kind, source.index))
@@ -337,6 +344,64 @@ fn clear_self_key(row: &mut Value, source: &str, part: &str, destination: usize)
         row[source] = json!(-1);
         row[part] = json!(-1);
     }
+}
+
+impl ProjectSession {
+    /// The direct local audio insert whose Arp CC assignment would be cleared on transfer.
+    pub fn arp_cc_transfer_target(&self, device: DeviceId) -> Option<DeviceId> {
+        let source = self.arp_cc_source(device)?;
+        let slot = arp_cc_transfer_slot(
+            &self.document().manifest()["tracks"][source.track],
+            source.index,
+        )?;
+        self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)
+    }
+
+    /// The address a script can track while staging changes to the insert's mode.
+    pub fn arp_cc_transfer_candidate(&self, device: DeviceId) -> Option<(DeviceId, usize)> {
+        let source = self.arp_cc_source(device)?;
+        let track = &self.document().manifest()["tracks"][source.track];
+        let (slot, parameter) = arp_cc_transfer_address(track, source.index)?;
+        if !ndms_effects::builtin_parameter_mappable_in_default_mode(
+            &track["devices"][slot],
+            parameter,
+        ) {
+            return None;
+        }
+        let id = self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)?;
+        Some((id, parameter))
+    }
+
+    fn arp_cc_source(&self, device: DeviceId) -> Option<DevicePosition> {
+        self.current
+            .ids
+            .device_position(device)
+            .filter(|source| source.kind == DeviceKind::Midi)
+    }
+}
+
+fn arp_cc_transfer_slot(track: &Value, slot: usize) -> Option<usize> {
+    let (target, parameter) = arp_cc_transfer_address(track, slot)?;
+    ndms_effects::builtin_parameter_mappable(&track["devices"][target], parameter).then_some(target)
+}
+
+fn arp_cc_transfer_address(track: &Value, slot: usize) -> Option<(usize, usize)> {
+    let arp = &track["midiEffects"][slot];
+    if code(arp, DeviceKind::Midi).ok()? != MidiEffectKind::Arpeggiator as i32
+        || !arp["state"].is_null()
+        || !arp["ccDestChain"].is_null()
+        || !arp["ccDestSlot"].is_null()
+    {
+        return None;
+    }
+    let target_slot = usize::try_from(arp["ccDestDevice"].as_u64()?).ok()?;
+    let parameter = usize::try_from(arp["ccDestParam"].as_u64()?).ok()?;
+    let target = &track["devices"][target_slot];
+    let kind = u32::try_from(code(target, DeviceKind::Audio).ok()?).ok()?;
+    (target["state"].is_null()
+        && ndms_effects::builtin_is_supported(kind)
+        && ndms_effects::builtin_parameters(kind).is_some_and(|params| parameter < params.len()))
+    .then_some((target_slot, parameter))
 }
 
 fn has_cc_destination(row: &Value) -> bool {

@@ -106,8 +106,9 @@ def ndms_api(root):
             'can_control || !(crate::playback::is_transport_control(name) || is_session_playback_operation(name))',
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) "
             ".chain(SESSION_OPERATIONS.iter().filter(|_| can_control)) "
-            ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) .chain(local_kits) "
-            ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
+            ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
+            ".chain( crate::theme::CHANGE_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .chain(local_kits) "
+            ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(instrument) .chain(imports) "
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
             ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
             "let can_draft = tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();",
@@ -127,6 +128,7 @@ def ndms_api(root):
             'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
             "!available(&name) || (crate::controller::is_control(&name) "
             "&& !midi_available(&name)) "
+            "|| (crate::theme::is_action(&name) && !theme_available(&name)) "
             "|| (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0) "
             "|| (crate::plugin_edits::OPERATIONS .iter() .any(|(operation, _)| *operation == name) "
             "&& !plugin_edits.iter().any(|(operation, _)| *operation == name)) "
@@ -141,10 +143,17 @@ def ndms_api(root):
             'let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping"); '
             "can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings) };",
             "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() "
-            ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) .collect();",
+            ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
+            ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .collect();",
             "serialize(&(edits, reads, destructive, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
-            '"get_theme" => theme_file_available')
+            '"get_theme" => theme_file_available',
+            "let theme_offer = state .borrow() .project .theme_actions .filter(|_| direct) .unwrap_or_default();",
+            "let theme_available = move |name: &str| theme_offer.offers(name);",
+            ".chain( crate::theme::RENDER_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), )",
+            "(crate::theme::is_action(&name) && !theme_available(&name))",
+            "if !theme_offer.permits(&operation, access)",
+            "ndms_mcp::bind_script_theme_arguments(&operation, &mut arguments)")
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
     require(prelude, "const [edits, reads, destructive, userTools] = operations;",
             "for (const [name] of userTools)", "nota[name] = args => callUserTool(name, args ?? {}, checkNumber);",
@@ -170,7 +179,22 @@ def ndms_api(root):
             "live_snapshot .as_ref() .is_some_and(|view| view.provides(name)) })",
             ".chain(live_reads.clone())", "!live_names.contains(&name.as_str())",
             "if let Some(view) = live_snapshot.as_ref().filter(|v| v.provides(&name))")
-    themes = rust_entries((source / "theme.rs").read_text(encoding="utf-8"), "READ_OPERATIONS")
+    theme_wire = (source / "theme.rs").read_text(encoding="utf-8")
+    themes = rust_entries(theme_wire, "READ_OPERATIONS")
+    theme_changes = rust_entries(theme_wire, "CHANGE_OPERATIONS")
+    theme_destroys = rust_entries(theme_wire, "DESTROY_OPERATIONS")
+    theme_renders = rust_entries(theme_wire, "RENDER_OPERATIONS")
+    if (theme_changes != {"set_look", "apply_theme", "try_on_theme", "revert_try_on"}
+            or theme_destroys != {"save_theme"} or theme_renders != {"preview_theme"}):
+        raise ValueError("unexpected standalone theme operations")
+    require(theme_wire, "Some(ToolAccess::Change) => self.changes",
+            "Some(ToolAccess::Destroy) => self.save", "Some(ToolAccess::Read) => self.render",
+            "Some(ToolAccess::Destroy) => access == Some(ToolAccess::Destroy)")
+    require(" ".join(prelude.split()),
+            "if (reads.some(([name]) => name === 'preview_theme')) { "
+            "nota.preview_theme = args => stage('preview_theme', args, checkNumber); }")
+    changes = unique([*changes, *theme_changes])
+    destroys = unique([*destroys, *theme_destroys])
     source_wire = (source / "source_reads.rs").read_text(encoding="utf-8")
     shared = rust_entries(source_wire, "READ_OPERATIONS")
     require(source_wire, '"list_user_tools" | "read_user_tool" => self.tool.is_some()',
@@ -203,8 +227,9 @@ def ndms_api(root):
             or shared != {"list_user_tools", "read_user_tool", "read_custom_device", "get_plugin_state"}
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
-    reads = unique([*reads, *computed])
+    reads = unique([*reads, *computed, *theme_renders])
     imports = rust_entries((source / "sample_info/import.rs").read_text(encoding="utf-8"), "OPERATIONS")
+    instruments = rust_entries((source / "mosaic/import.rs").read_text(encoding="utf-8"), "OPERATIONS")
     mosaic = (source / "mosaic.rs").read_text(encoding="utf-8")
     require(" ".join(mosaic.split()), 'const LOAD_OPERATION: (&str, &[&str]) = ( "load_mosaic_preset", '
             '&["name", "trackId", "folder", "chain"], );')
@@ -217,9 +242,10 @@ def ndms_api(root):
     drafts = rust_entries((source / "tool_draft.rs").read_text(encoding="utf-8"), "OPERATIONS")
     playback = (source / "playback.rs").read_text(encoding="utf-8")
     require(" ".join(playback.split()),
-            'matches!( name, "play" | "stop" | "seek" | "preview_file" | "stop_preview" | "set_loop_record_mode" | "audition_rhythm_voice" )')
+            'matches!( name, "play" | "stop" | "seek" | "preview_file" | "stop_preview" | "set_loop_record_mode" | "run_device_action" | "audition_rhythm_voice" )',
+            '"run_device_action" => return device::parse(arguments, project),')
     session = rust_entries(playback, "SESSION_OPERATIONS")
-    edits = unique([*changes, *destroys, *kits, *imports, *plugins, *drafts, *session, "load_mosaic_preset", "apply_user_preset",
+    edits = unique([*changes, *destroys, *kits, *imports, *instruments, *plugins, *drafts, *session, "load_mosaic_preset", "apply_user_preset",
                     "annotate_version"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
@@ -266,11 +292,20 @@ def ndms_api(root):
         entries[name]["requires"] = "stopped local run with permission to edit the owner-selected MIDI output"
     entries["list_themes"]["requires"] = "local run with shared built-in appearance"
     entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
+    for name in theme_changes | theme_destroys | theme_renders:
+        permission = ("appearance change permission" if name in theme_changes else
+                      "theme save permission and a declared destroy tool" if name in theme_destroys else
+                      "synthetic preview permission")
+        entries[name].update(source="crates/scripts/src/theme.rs",
+                             requires=f"direct local run with {permission} and owner confirmation of one theme request")
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",
                                          requires="local run with factory Mosaic presets")
     for name in shared:
         target = {"read_custom_device": "Custom audio effect", "get_plugin_state": "saved plug-in insert state"}.get(name, "script")
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
+    for name in instruments:
+        entries[name].update(source="crates/scripts/src/mosaic/import.rs",
+                             requires="one selected instrument, direct local run and owner confirmation")
     for name in imports:
         entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
     for name in drafts:

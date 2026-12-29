@@ -93,6 +93,10 @@ impl Canvas {
         Ok(())
     }
 
+    pub(super) fn color_image(self) -> ColorImage {
+        ColorImage::from_rgb(self.size, &self.pixels)
+    }
+
     pub(super) fn png(self) -> RasterResult<Vec<u8>> {
         let mut output = Vec::new();
         let mut encoder = png::Encoder::new(&mut output, self.size[0] as u32, self.size[1] as u32);

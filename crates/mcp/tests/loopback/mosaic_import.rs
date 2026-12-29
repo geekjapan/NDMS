@@ -2,8 +2,13 @@
 
 use super::*;
 use ndms_engine::Renderer;
-use ndms_mcp::{HostAction, HostRequest, HostRequestError, MosaicImportFormat, MosaicImportGrant};
+use ndms_mcp::{
+    HostAction, HostRequest, HostRequestError, MosaicImportFormat, MosaicImportGrant,
+    MosaicImportOptions, prepare_local_mosaic_import, prepare_script_mosaic_import,
+};
 use ndms_media::Audio;
+use ndms_session::{DeviceKind, MosaicEdit, MosaicZoneEdit};
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -364,6 +369,179 @@ fn mosaic_import_rejects_missing_invalid_stale_and_revoked_inputs() {
         "Intervening edit"
     );
     assert!(session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"].is_null());
+}
+
+#[test]
+fn script_mosaic_import_stages_both_formats_for_one_undoable_batch() {
+    let folder = tempfile::tempdir().unwrap();
+    let sf2 = folder.path().join("private-input.sf2");
+    fs::write(&sf2, synthetic_sf2()).unwrap();
+    let sfz = folder.path().join("private-input.sfz");
+    let wav = write_sfz(folder.path(), &sfz);
+    let include = folder.path().join("maps.inc");
+    fs::write(
+        &include,
+        "<group> group_label=PrivateGroup <region> sample=private-sample.wav key=60 \
+         locc110=64 hicc110=64 locc9=19 hicc9=19 ampeg_sustain=25 private_opcode=private-value",
+    )
+    .unwrap();
+
+    for (path, options, expected_report) in [
+        (
+            &sf2,
+            MosaicImportOptions::Sf2("Synthetic".into()),
+            json!({"summary":"Imported 1 zone", "imported":1, "groups":1,
+                "samples":1, "skipped":0, "ignoredFamilies":0,
+                "preset":"000:005", "presets":["000:005"]}),
+        ),
+        (
+            &sfz,
+            MosaicImportOptions::Sfz("110=64,c9=19".into()),
+            json!({"summary":"Imported 1 zone", "imported":1, "groups":1,
+                "samples":1, "regions":2, "includes":1, "missing":0, "ignoredFamilies":1,
+                "controllers":["cc9=19", "cc110=64"]}),
+        ),
+    ] {
+        let open = |name: &str| match name {
+            "maps.inc" => File::open(&include).map(Some),
+            "private-sample.wav" => File::open(&wav).map(Some),
+            _ => panic!("Unexpected dependency requested"),
+        };
+        let mut session = fixture_session();
+        let track = session.track_id(0).unwrap();
+        let before = session.stamp();
+        let (preset, report) =
+            prepare_script_mosaic_import(&options, File::open(path).unwrap(), open, || false)
+                .unwrap();
+        assert_eq!(report, expected_report);
+        match options {
+            MosaicImportOptions::Sf2(_) => {
+                assert!(preset.parameter_overrides().contains(&("filtertype", 0.0)));
+            }
+            MosaicImportOptions::Sfz(_) => assert!(preset.parameter_overrides().is_empty()),
+        }
+        let mut snapshot = preset.script_snapshot().unwrap();
+        assert!(snapshot.contains("file x\n"));
+        assert!(snapshot.contains("root=60"));
+        for private in [
+            "Synthetic",
+            "Instrument",
+            "Articulation",
+            "PrivateGroup",
+            "private",
+            "bundleSample",
+        ] {
+            assert!(!snapshot.contains(private));
+        }
+        let edit = MosaicEdit::Zone {
+            index: 0,
+            changes: Some(MosaicZoneEdit {
+                root: Some(64),
+                ..MosaicZoneEdit::default()
+            }),
+        };
+        edit.stage_script(&mut snapshot).unwrap();
+        assert!(snapshot.contains("root=64"));
+        assert!(session.mosaic_zone_layout(track).unwrap().is_empty());
+        assert!(!session.can_undo());
+        let committed = session
+            .apply(
+                before,
+                &[
+                    Command::LoadFactoryMosaicPreset {
+                        track,
+                        chain: None,
+                        preset,
+                    },
+                    Command::EditMosaic { track, edit },
+                ],
+            )
+            .unwrap();
+        assert_eq!(committed.revision, before.revision + 1);
+        assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].root, 64);
+        assert_eq!(
+            session.script_mosaic_snapshot(track, 128 * 1024).unwrap(),
+            snapshot
+        );
+        assert_plays(&session);
+        session.undo(committed).unwrap();
+        assert!(session.mosaic_zone_layout(track).unwrap().is_empty());
+        assert!(!session.can_undo());
+        assert!(
+            session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"].is_null()
+        );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].root, 64);
+        assert_plays(&session);
+
+        if matches!(options, MosaicImportOptions::Sfz(_)) {
+            let sustain = ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|registration| registration.kind == 17)
+                .unwrap()
+                .parameters
+                .iter()
+                .position(|parameter| parameter.id == "sustain")
+                .unwrap();
+            let read_sustain = |owner: &ProjectSession| {
+                let doc = owner.document();
+                DeviceKind::Instrument
+                    .builtin_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+                    .unwrap()[sustain]
+            };
+            assert_ne!(read_sustain(&session), 0.25);
+            let target = session
+                .prepare_mosaic_program(session.stamp(), Some(track))
+                .unwrap();
+            let local = prepare_local_mosaic_import(
+                target,
+                &options,
+                File::open(path).unwrap(),
+                open,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(local.summary(), "Imported 1 zone; ignored: private_opcode");
+            local.commit(&mut session).unwrap();
+            assert_eq!(read_sustain(&session), 0.25);
+        }
+    }
+}
+
+#[test]
+fn script_mosaic_import_cancels_during_dependency_resolution() {
+    let folder = tempfile::tempdir().unwrap();
+    let sf2 = folder.path().join("private-input.sf2");
+    fs::write(&sf2, synthetic_sf2()).unwrap();
+    let cancelled_sf2 = prepare_script_mosaic_import(
+        &MosaicImportOptions::Sf2("0:5".into()),
+        File::open(&sf2).unwrap(),
+        |_| unreachable!(),
+        || true,
+    );
+    assert_eq!(cancelled_sf2.unwrap_err(), "The import is no longer active");
+
+    let sfz = folder.path().join("private-input.sfz");
+    write_sfz(folder.path(), &sfz);
+    let options = MosaicImportOptions::Sfz("110=64".into());
+    let stop = Cell::new(false);
+    let result = prepare_script_mosaic_import(
+        &options,
+        File::open(&sfz).unwrap(),
+        |name| {
+            assert_eq!(name, "maps.inc");
+            assert!(!stop.replace(true));
+            File::open(folder.path().join(name)).map(Some)
+        },
+        || stop.get(),
+    );
+    assert_eq!(result.unwrap_err(), "The import is no longer active");
+    let missing =
+        prepare_script_mosaic_import(&options, File::open(&sfz).unwrap(), |_| Ok(None), || false);
+    assert_eq!(
+        missing.unwrap_err(),
+        "Select every SFZ include referenced by the instrument"
+    );
 }
 
 fn write_sfz(root: &Path, source: &Path) -> std::path::PathBuf {

@@ -347,6 +347,80 @@ pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
 
+/// Whether a built-in insert accepts this raw control with its saved parameters.
+pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
+    authored_builtin_parameters(device).is_some_and(|(kind, params)| {
+        builtin_parameter_mappable_with(kind, parameter, |index| {
+            params.get(index).and_then(finite_parameter)
+        })
+    })
+}
+
+/// Whether a saved built-in address can be mapped in its default mode.
+pub fn builtin_parameter_mappable_in_default_mode(device: &Value, parameter: usize) -> bool {
+    authored_builtin_parameters(device)
+        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter, |_| None))
+}
+
+fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
+    if !device["pluginId"].is_null()
+        || !device["state"].is_null()
+        || device
+            .get("bypassed")
+            .is_some_and(|flag| !flag.is_boolean())
+    {
+        return None;
+    }
+    let kind = u32::try_from(device["builtinKind"].as_u64()?).ok()?;
+    let params = match device.get("params") {
+        None => &[][..],
+        Some(value) => value.as_array()?.as_slice(),
+    };
+    (params.len() <= builtin_parameters(kind)?.len()
+        && params.iter().all(|value| finite_parameter(value).is_some()))
+    .then_some((kind, params))
+}
+
+/// Whether the raw parameter is mappable with the provided finite authored controls.
+pub fn builtin_parameter_mappable_with(
+    kind: u32,
+    parameter: usize,
+    authored: impl FnOnce(usize) -> Option<f32>,
+) -> bool {
+    if builtin_parameters(kind)
+        .and_then(|params| params.get(parameter))
+        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
+    {
+        return false;
+    }
+    match builtin_id(kind) {
+        Some("eq") => eq::supports_authored_parameter(parameter, authored),
+        Some("compressor") => parameter != 7,
+        Some("utility") => parameter != 15,
+        Some("auto-shift") => !matches!(parameter, 8 | 9),
+        Some("dynamic-eq") => parameter != 135,
+        Some("ceiling") => !matches!(parameter, 5 | 7),
+        Some("auto-gain") => !matches!(parameter, 4 | 7),
+        Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
+        Some("chamber") => !matches!(parameter, 6..=10 | 13 | 14 | 42 | 44),
+        Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
+        Some("fusion") => !matches!(parameter, 4 | 5),
+        Some(
+            "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan" | "beat-repeat"
+            | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger" | "phaser"
+            | "chorus" | "vocoder" | "shifter",
+        ) => true,
+        _ => false,
+    }
+}
+
+fn finite_parameter(value: &Value) -> Option<f32> {
+    value
+        .as_f64()
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite())
+}
+
 type DspPrepareSpec = PrepareSpec<f64>;
 type Factory =
     fn(&str, &DeviceState<'_>, DspPrepareSpec) -> Result<Box<dyn Processor>, EffectError>;
@@ -498,13 +572,9 @@ impl Effect {
                 .iter()
                 .enumerate()
                 .map(|(index, value)| {
-                    value
-                        .as_f64()
-                        .map(|value| value as f32)
-                        .filter(|value| value.is_finite())
-                        .ok_or_else(|| {
-                            EffectError::Invalid(format!("parameter {index} must be finite"))
-                        })
+                    finite_parameter(value).ok_or_else(|| {
+                        EffectError::Invalid(format!("parameter {index} must be finite"))
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };

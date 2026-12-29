@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod device;
+pub use device::ProcessorCommand;
+
 use ndms_session::{SessionAction, TrackId, TransportCommand};
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +60,11 @@ impl QueuedLaunches {
 pub enum PlaybackAction {
     Transport(TransportCommand),
     Session(SessionAction),
+    Device {
+        track: TrackId,
+        slot: usize,
+        command: ProcessorCommand,
+    },
     AuditionRhythmVoice {
         track: TrackId,
         voice: u8,
@@ -112,6 +120,19 @@ impl PlaybackAction {
             valid.then_some(()).ok_or("invalid Session playback track")
         };
         match self {
+            Self::Device {
+                track,
+                slot,
+                command,
+            } => {
+                if (track != TrackId::MASTER
+                    && !script_track_id(track).is_some_and(|id| known_track(id, track)))
+                    || !command.valid(project, track, slot)
+                {
+                    return Err("invalid built-in device command");
+                }
+                Ok(())
+            }
             Self::AuditionRhythmVoice {
                 track: target,
                 voice,
@@ -177,6 +198,7 @@ pub(crate) fn is_transport_control(name: &str) -> bool {
             | "preview_file"
             | "stop_preview"
             | "set_loop_record_mode"
+            | "run_device_action"
             | "audition_rhythm_voice"
     )
 }
@@ -209,6 +231,7 @@ pub(crate) fn transport_action(
         "play" if arguments == "{}" => PlaybackAction::Transport(TransportCommand::Play),
         "stop" if arguments == "{}" => PlaybackAction::Transport(TransportCommand::Stop),
         "stop_preview" if arguments == "{}" => PlaybackAction::StopPreview,
+        "run_device_action" => return device::parse(arguments, project),
         "audition_rhythm_voice" => {
             let args =
                 serde_json::from_str(arguments).map_err(|_| "invalid Rhythm preview arguments")?;

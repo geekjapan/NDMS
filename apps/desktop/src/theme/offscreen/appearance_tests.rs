@@ -646,3 +646,64 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
         "keep the supplied ink and pressed fill when their paired accents change"
     );
 }
+
+#[test]
+fn f1916_offscreen_preview_rasterizes_both_font_roles_and_scaled_and_explicit_radii() {
+    let mut draft = theme::templates().studio.data().clone();
+    draft["id"] = json!("synthetic-offscreen-skin");
+    draft["formatVersion"] = json!(3);
+    let render = |draft: &serde_json::Value| {
+        let ctx = Context::default();
+        theme::mock_fonts(&ctx);
+        let file = ThemeDraft::parse(&draft.to_string()).unwrap();
+        let image = render_surface(
+            &ctx,
+            ThemePreviewSurface::TopBar,
+            AppearanceLook::New,
+            &file,
+            None,
+            &|| false,
+        )
+        .and_then(Canvas::png)
+        .unwrap();
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        image
+    };
+    let stock = render(&draft);
+    draft["font"] = json!({"family":"Example Words", "values":"Example Values"});
+    let words = render(&draft);
+    assert!(
+        stock != words,
+        "body font changes the PNG while readouts retain Geist"
+    );
+
+    draft["font"] = json!({"values":"Example Words"});
+    let values = render(&draft);
+    assert!(
+        stock != values,
+        "readout font changes the PNG while the body retains Geist"
+    );
+    assert!(
+        words != values,
+        "body and readout roles paint different text"
+    );
+
+    draft.as_object_mut().unwrap().remove("font");
+    draft["radius"] = json!({"scale":0});
+    let squared = render(&draft);
+    assert!(squared != stock, "scale zero squares the Top Bar controls");
+
+    draft["radius"]["steps"] = json!({"group":5});
+    let explicit = render(&draft);
+    assert!(
+        explicit != squared,
+        "the Group override rounds the Top Bar well"
+    );
+    assert!(explicit != stock, "controls outside Group remain square");
+
+    draft["radius"] = theme::templates().studio.data()["radius"].clone();
+    assert!(
+        render(&draft) == stock,
+        "clearing the changes restores the preview"
+    );
+}

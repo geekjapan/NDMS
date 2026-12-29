@@ -50,7 +50,8 @@ mod user_tool;
 
 pub use appearance::{
     AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReadPublication,
-    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates, UserThemeView,
+    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates, UserThemeView, bind_script_theme_arguments,
+    parse_script_theme_action,
 };
 pub use audio_analysis::{AnalysisAction, AnalysisKind};
 pub use host_request::{
@@ -66,6 +67,7 @@ pub use local_catalog::{
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
     MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, prepare_local_mosaic_import,
+    prepare_script_mosaic_import,
 };
 pub use plugin_tools::{ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions};
 pub use project_history::{

@@ -63,7 +63,7 @@ pub(crate) fn prepare(
     }
     let rate = spec.sample_rate;
     let bands = std::array::from_fn(|band| target_band(&params, band, rate));
-    let phase = match params[PHASE].round() as usize {
+    let phase = match phase_mode(params[PHASE]) {
         1 => Phase::Natural(Box::default()),
         2 => {
             let coefficients = build_bands(bands, rate, params[ADAPTIVE_Q] >= 0.5);
@@ -124,6 +124,26 @@ fn clamp_parameter(index: usize, value: f32) -> f32 {
         _ => (0.0, 1.0),
     };
     value.clamp(min, max)
+}
+
+fn phase_mode(value: f32) -> usize {
+    clamp_parameter(PHASE, value).round() as usize
+}
+
+pub(crate) fn supports_authored_parameter(
+    index: usize,
+    authored: impl FnOnce(usize) -> Option<f32>,
+) -> bool {
+    let phase = phase_mode(authored(PHASE).unwrap_or(DEFAULT_GLOBALS[PHASE - SCALE]));
+    supports_parameter(index, phase == 2)
+}
+
+fn supports_parameter(index: usize, linear: bool) -> bool {
+    if linear {
+        matches!(index, OUTPUT | AUTO_GAIN | CHARACTER)
+    } else {
+        index < PARAMS && index != PHASE && index != QUALITY
+    }
 }
 
 pub(crate) fn validate_annotations(state: &DeviceState<'_>) -> Result<(), EffectError> {
@@ -635,12 +655,7 @@ impl Processor for Eq {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        let index = index as usize;
-        if matches!(self.phase, Phase::Linear(_)) {
-            matches!(index, OUTPUT | AUTO_GAIN | CHARACTER)
-        } else {
-            index < PARAMS && index != PHASE && index != QUALITY
-        }
+        supports_parameter(index as usize, matches!(self.phase, Phase::Linear(_)))
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {

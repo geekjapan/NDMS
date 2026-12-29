@@ -13,7 +13,7 @@ use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
-use crate::{Action, Desktop, Workspace, theme};
+use crate::{Action, Desktop, View, Workspace, theme};
 
 mod devices;
 mod semantic;
@@ -234,6 +234,125 @@ pub(crate) enum PaletteCommand {
     UpdateSettings,
     ImportCustomDevice,
     Envelope(EnvelopeCommand),
+    Standard(StandardCommand),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SettingsPage {
+    Audio,
+    Graphics,
+    Shortcuts,
+    Updates,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandardCommand {
+    Undo,
+    Redo,
+    Metronome,
+    ShowPlayhead,
+    ShowView(View),
+    AudioSettings,
+    ShortcutSettings,
+}
+
+impl StandardCommand {
+    const ALL: [(
+        Self,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<Shortcut>,
+    ); 9] = [
+        (
+            Self::Undo,
+            "Undo",
+            "Edit",
+            "back revert",
+            Some(Shortcut::Undo),
+        ),
+        (Self::Redo, "Redo", "Edit", "forward", Some(Shortcut::Redo)),
+        (
+            Self::Metronome,
+            "Metronome",
+            "Transport",
+            "click",
+            Some(Shortcut::Metronome),
+        ),
+        (
+            Self::ShowPlayhead,
+            "Show playhead",
+            "View",
+            "find locate scroll reveal cursor position",
+            Some(Shortcut::ShowPlayhead),
+        ),
+        (
+            Self::ShowView(View::Arrangement),
+            "Show Arrangement",
+            "View",
+            "timeline linear",
+            None,
+        ),
+        (
+            Self::ShowView(View::Session),
+            "Show Session",
+            "View",
+            "clips grid launch",
+            None,
+        ),
+        (
+            Self::ShowView(View::Modular),
+            "Show Modular",
+            "View",
+            "graph patch cv",
+            None,
+        ),
+        (
+            Self::AudioSettings,
+            "Settings: Audio",
+            "Settings",
+            "preferences driver asio sample rate buffer latency cpu",
+            None,
+        ),
+        (
+            Self::ShortcutSettings,
+            "Settings: Shortcuts",
+            "Settings",
+            "preferences hotkeys keys keyboard",
+            None,
+        ),
+    ];
+
+    fn action(
+        self,
+        desktop: &Desktop,
+        workspace: &Workspace,
+        host: egui::ViewportId,
+    ) -> Result<Action, &'static str> {
+        if desktop.recording.busy() {
+            return Err("Finish recording before running this command.");
+        }
+        if desktop.after_export.is_some() {
+            return Err("Close the export result before running this command.");
+        }
+        Ok(match self {
+            Self::Undo if workspace.session.can_undo() || desktop.parameter_recording_pending() => {
+                Action::Undo
+            }
+            Self::Undo => return Err("Nothing to undo"),
+            Self::Redo if desktop.parameter_recording_pending() => {
+                return Err("Finish the automation recording before redoing a project edit.");
+            }
+            Self::Redo if workspace.session.can_redo() => Action::Redo,
+            Self::Redo => return Err("Nothing to redo"),
+            Self::Metronome => Action::ToggleMetronome,
+            Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
+            Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
+            Self::ShowView(view) => Action::ShowWorkspaceView(view),
+            Self::AudioSettings => Action::OpenPaletteSettings(SettingsPage::Audio, host),
+            Self::ShortcutSettings => Action::OpenPaletteSettings(SettingsPage::Shortcuts, host),
+        })
+    }
 }
 
 enum ResultItem<'a> {
@@ -243,6 +362,7 @@ enum ResultItem<'a> {
         category: &'a str,
         aliases: &'static str,
         enabled: bool,
+        disabled_reason: Option<&'a str>,
         shortcut: String,
     },
     Transform {
@@ -441,6 +561,63 @@ impl Desktop {
             && !self.exit_approved
     }
 
+    pub(crate) fn run_palette_command(
+        &mut self,
+        command: StandardCommand,
+        stamp: Stamp,
+        host: egui::ViewportId,
+        ctx: &Context,
+    ) {
+        if host != self.palette_host
+            || self.palette.is_some()
+            || !ctx.input_for(host, |input| {
+                input_focused(input) && !input.viewport().close_requested()
+            })
+            || !self.palette_available()
+            || host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
+        {
+            return;
+        }
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .filter(|ws| ws.session.stamp() == stamp)
+            && let Ok(action) = command.action(self, workspace, host)
+        {
+            self.palette_usage
+                .record(UsageKey::Command(PaletteCommand::Standard(command)), true);
+            self.dispatch(action, ctx);
+        }
+    }
+
+    pub(crate) fn open_palette_settings(
+        &mut self,
+        page: SettingsPage,
+        host: egui::ViewportId,
+        ctx: &Context,
+    ) {
+        if self.palette.is_some()
+            || host != self.palette_host
+            || !ctx.input_for(host, input_focused)
+            || !self.palette_available()
+        {
+            return;
+        }
+        match page {
+            SettingsPage::Audio => self.settings.open_audio(),
+            SettingsPage::Graphics => self.settings.open_graphics(),
+            SettingsPage::Shortcuts => self.settings.open_shortcuts(),
+            SettingsPage::Updates if self.can_open_updates() => {
+                self.settings.open_updates(ctx, false)
+            }
+            SettingsPage::Updates => return,
+        }
+        if host != egui::ViewportId::ROOT {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     pub(crate) fn toggle_palette(&mut self, ctx: &Context) {
         self.toggle_palette_from(ctx, PaletteOrigin::Current);
     }
@@ -576,6 +753,7 @@ impl Desktop {
                 name: tr("Tap tempo"),
                 aliases: "Tap tempo bpm beat tap",
                 enabled: self.can_tap_tempo(),
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -584,6 +762,7 @@ impl Desktop {
                 name: tr("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
                 enabled: self.recording.can_retry_take() && !ime,
+                disabled_reason: None,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
             },
             ResultItem::Command {
@@ -592,6 +771,7 @@ impl Desktop {
                 category: tr("View"),
                 aliases: "Toggle automation mode envelopes lanes",
                 enabled: true,
+                disabled_reason: None,
                 shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
             },
             ResultItem::Command {
@@ -600,6 +780,7 @@ impl Desktop {
                 category: tr("Piano roll"),
                 aliases: "Track mode whole track all clips every clip piano roll",
                 enabled: arrangement,
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -613,6 +794,7 @@ impl Desktop {
                         .arrangement
                         .additional_midi_selections(&workspace.session, &workspace.song)
                         .is_empty(),
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -626,6 +808,7 @@ impl Desktop {
                         .arrangement
                         .fade_selected_splits(&workspace.session, &workspace.song)
                         .is_empty(),
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -634,6 +817,7 @@ impl Desktop {
                 name: tr("Import custom device…"),
                 aliases: "Import custom DSP notadevice patch saved device library",
                 enabled: can_insert && self.browser.saved_devices.available(),
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -642,6 +826,7 @@ impl Desktop {
                 name: tr("Settings: Updates"),
                 aliases: "release version github updates",
                 enabled: true,
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -650,6 +835,7 @@ impl Desktop {
                 name: tr("Settings: Graphics"),
                 aliases: "graphics rendering opengl frame presentation vsync fps",
                 enabled: true,
+                disabled_reason: None,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -658,6 +844,7 @@ impl Desktop {
                 name: tr("Show scripts"),
                 aliases: "Show scripts scripting panel dock",
                 enabled: true,
+                disabled_reason: None,
                 shortcut: String::new(),
             },
         ];
@@ -667,6 +854,24 @@ impl Desktop {
                 .and_then(|palette| palette.envelope_target)
                 == Some(context.target)
         });
+        let standard_commands =
+            StandardCommand::ALL.map(|(command, name, category, aliases, shortcut)| {
+                let disabled_reason = command
+                    .action(self, workspace, ctx.viewport_id())
+                    .err()
+                    .map(tr);
+                ResultItem::Command {
+                    command: PaletteCommand::Standard(command),
+                    category: tr(category),
+                    name: tr(name),
+                    aliases,
+                    enabled: disabled_reason.is_none(),
+                    disabled_reason,
+                    shortcut: shortcut.map_or_else(String::new, |shortcut| {
+                        self.settings.current.label(ctx, shortcut)
+                    }),
+                }
+            });
         let envelope_commands =
             EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
                 command: PaletteCommand::Envelope(command),
@@ -674,6 +879,7 @@ impl Desktop {
                 name: tr(name),
                 aliases,
                 enabled: can_edit && envelope.is_some_and(|context| context.can(command)),
+                disabled_reason: None,
                 shortcut: self
                     .settings
                     .current
@@ -714,7 +920,10 @@ impl Desktop {
                     &tools,
                     can_edit.then_some(workspace),
                     can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
-                    commands.into_iter().chain(envelope_commands),
+                    commands
+                        .into_iter()
+                        .chain(standard_commands)
+                        .chain(envelope_commands),
                     &mut self.palette_usage,
                 )
             }
@@ -1195,6 +1404,13 @@ impl Palette {
                 && (enter_press || !matches!(selected, ResultItem::Command { .. })))
             .then_some(self.index)
         };
+        if let ResultItem::Command {
+            disabled_reason: Some(reason),
+            ..
+        } = selected
+        {
+            ui.label(*reason);
+        }
         if let (ResultItem::Device(entry), Some(workspace)) = (selected, workspace) {
             let target = self
                 .device_target
@@ -1266,6 +1482,13 @@ impl Palette {
                     if let Some(Err(reason)) = destination {
                         row = row.on_disabled_hover_text(reason);
                     }
+                    if let ResultItem::Command {
+                        disabled_reason: Some(reason),
+                        ..
+                    } = item
+                    {
+                        row = row.on_disabled_hover_text(*reason);
+                    }
                     if !reason.is_empty() {
                         row = row.on_hover_text(reason);
                     }
@@ -1287,9 +1510,18 @@ impl Palette {
             return None;
         }
         match item {
+            ResultItem::Command {
+                command: PaletteCommand::Standard(command),
+                ..
+            } => Some(Action::RunPaletteCommand(
+                *command,
+                workspace?.session.stamp(),
+                ui.ctx().viewport_id(),
+            )),
             ResultItem::Command { command, .. } => {
                 usage.record(UsageKey::Command(*command), true);
                 Some(match command {
+                    PaletteCommand::Standard(_) => unreachable!(),
                     PaletteCommand::Envelope(command) => {
                         Action::AudioEnvelopeCommand(self.envelope_target?, *command)
                     }
@@ -1298,8 +1530,12 @@ impl Palette {
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
-                    PaletteCommand::GraphicsSettings => Action::OpenGraphicsSettings,
-                    PaletteCommand::UpdateSettings => Action::OpenUpdates { check: false },
+                    PaletteCommand::GraphicsSettings => {
+                        Action::OpenPaletteSettings(SettingsPage::Graphics, ui.ctx().viewport_id())
+                    }
+                    PaletteCommand::UpdateSettings => {
+                        Action::OpenPaletteSettings(SettingsPage::Updates, ui.ctx().viewport_id())
+                    }
                     PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;

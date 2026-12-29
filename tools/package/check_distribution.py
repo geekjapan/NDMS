@@ -128,10 +128,21 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     }[kind])
     unclassified = sorted(document["files"].keys() - classified)
 
-    missing_notices, notice_review = [], []
+    missing_notices, notice_review, cargo_inventory = [], [], []
+    other_notices = {**notices, **{name: sha256(resources / name) for name in project_notices}}
     for dep in cargo:
-        category = notice_review if set(dep["notices"]) - notice_issues.keys() else missing_notices
+        has_notice = bool(set(dep["notices"]) - notice_issues.keys())
+        category = notice_review if has_notice else missing_notices
         category.append(f"{dep['name']} {dep['version']}")
+        cargo_inventory.append({
+            "name": dep["name"], "version": dep["version"],
+            "origin": {key: dep[key] for key in ("source", "repository", "local_manifest", "upstream_notice_source")
+                       if dep.get(key)},
+            "review_status": "REQUIRED" if has_notice else "MISSING",
+            "notices_sha256": {name: notices[name] for name in dep["notices"]},
+        })
+        for name in dep["notices"]:
+            other_notices.pop(name, None)
     unresolved = {
         "cargo_notices_missing": missing_notices,
         "cargo_notices_requiring_review": notice_review,
@@ -156,6 +167,7 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
         "target": target,
         "version": document["version"],
         "source_checkout": checkout,
+        "notice_inventory": {"cargo": cargo_inventory, "other_sha256": other_notices},
         "verified": {
             "payload_files": len(document["files"]) + int(bool(signed_artifact)),
             **({"signed_artifact_receipt_sha256": signed_artifact[1]} if signed_artifact else {}),

@@ -1670,6 +1670,111 @@ fn f1880_detached_palette_yields_to_ime_and_settings_and_closes_with_its_window(
 }
 
 #[test]
+fn f1880_detached_palette_commands_require_the_source_window_to_stay_focused() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let mixer = mixer_id();
+    let metronome = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["metronomeOn"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+
+    ui.frame(raw(mixer, true, palette_chord()));
+    ui.idle(mixer);
+    ui.frame(raw(mixer, true, vec![Event::Text(">metronome".into())]));
+    ui.shortcut(mixer, Key::Enter, Modifiers::NONE);
+    assert!(metronome(&ui));
+    assert!(!palette_drawn(&ui, mixer));
+
+    ui.frame(raw(
+        mixer,
+        true,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    ));
+    ui.frame(raw(mixer, true, palette_chord()));
+    ui.idle(mixer);
+    ui.frame(raw(mixer, true, vec![Event::Text(">metronome".into())]));
+    let mut queued = Vec::new();
+    ui.frame_with(
+        raw(mixer, true, vec![key(Key::Enter, Modifiers::NONE)]),
+        |_, action, _| queued.push(action),
+    );
+    assert_eq!(queued.len(), 1);
+    ui.idle(ROOT);
+    for action in queued {
+        ui.app.dispatch(action, &ui.ctx);
+    }
+    assert!(metronome(&ui));
+}
+
+#[test]
+fn f1880_detached_palette_settings_focus_the_main_window() {
+    for query in [
+        ">settings audio",
+        ">hotkeys",
+        ">settings graphics",
+        ">settings updates",
+    ] {
+        let mut ui = DesktopWindows::new();
+        ui.open_clip_and_mixer();
+        let mixer = mixer_id();
+        ui.frame(raw(mixer, true, palette_chord()));
+        ui.idle(mixer);
+        ui.frame(raw(mixer, true, vec![Event::Text(query.into())]));
+        ui.frame(raw(mixer, true, vec![key(Key::Enter, Modifiers::NONE)]));
+        assert!(ui.app.settings.is_open(), "{query}");
+        assert!(
+            ui.root.viewport_output[&ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn f1880_show_modular_focuses_the_detached_canvas_when_it_returns() {
+    let mut ui = DesktopWindows::new();
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Track diagram");
+    ui.click(ROOT, "Open Modular window");
+    let modular = *ui.children.borrow().output.keys().next().unwrap();
+    ui.click(ROOT, "Arrangement");
+    assert!(!ui.root.viewport_output.contains_key(&modular));
+
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text(">show modular".into())]));
+    ui.frame(raw(ROOT, true, vec![key(Key::Enter, Modifiers::NONE)]));
+    ui.idle(ROOT);
+    assert!(
+        ui.root.viewport_output[&modular]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    ui.idle(ROOT);
+    assert!(
+        !ui.root.viewport_output[&modular]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+}
+
+#[test]
 fn f1880_device_popout_palette_uses_main_host_and_original_track() {
     let mut ui = DesktopWindows::new();
     ui.app.dispatch(

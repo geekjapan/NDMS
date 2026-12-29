@@ -13,7 +13,9 @@ use ndms_instruments::soundfont::{
 };
 use ndms_media::{Audio, WavReader};
 use ndms_project::PreparedAudio;
-use ndms_session::{EditPreview, PreparedMosaicProgram, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    EditPreview, PreparedFactoryMosaicPreset, PreparedMosaicProgram, ProjectSession, Stamp, TrackId,
+};
 use serde_json::{Value, json};
 
 use crate::{HostAction, HostRequest, HostRequestError, protocol};
@@ -111,9 +113,7 @@ pub(crate) fn parse(
     } else {
         option.as_str().ok_or("Import selection must be a string")?
     };
-    if option.len() > 4096 || option.chars().any(char::is_control) {
-        return Err("Import selection exceeds its text limits".into());
-    }
+    validate_selection(option)?;
     Ok(MosaicImportRequest {
         reference: grant.reference.clone(),
         track,
@@ -122,6 +122,13 @@ pub(crate) fn parse(
             MosaicImportFormat::Sfz => MosaicImportOptions::Sfz(option.into()),
         },
     })
+}
+
+fn validate_selection(option: &str) -> Result<(), &'static str> {
+    if option.len() > 4096 || option.chars().any(char::is_control) {
+        return Err("Import selection exceeds its text limits");
+    }
+    Ok(())
 }
 
 impl MosaicImportRequest {
@@ -221,7 +228,7 @@ impl MosaicImportWork {
             &action.options,
             source,
             open_dependency,
-            false,
+            ImportAudience::Mcp,
             || cancelled() || request.is_cancelled(),
         ) {
             Ok(edit) => Ok(PreparedMosaicImport { request, edit }),
@@ -290,7 +297,21 @@ pub fn prepare_local_mosaic_import(
     open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<MosaicImportEdit, &'static str> {
-    prepare(target, options, source, open_dependency, true, cancelled)
+    prepare(
+        target,
+        options,
+        source,
+        open_dependency,
+        ImportAudience::Desktop,
+        cancelled,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ImportAudience {
+    Mcp,
+    Desktop,
+    Script,
 }
 
 fn prepare(
@@ -298,10 +319,71 @@ fn prepare(
     options: &MosaicImportOptions,
     source: File,
     open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
-    apply_sfz_parameters: bool,
+    audience: ImportAudience,
     cancelled: impl Fn() -> bool,
 ) -> Result<MosaicImportEdit, &'static str> {
+    let StagedMosaicImport {
+        program,
+        samples,
+        parameters,
+        report,
+    } = stage(options, source, open_dependency, audience, &cancelled)?;
+    let (preview, track) = target
+        .prepare("Mosaic", &program, samples, &parameters)
+        .map_err(|_| "Could not install the prepared Mosaic program")?;
+    Ok(MosaicImportEdit {
+        preview,
+        track,
+        report,
+    })
+}
+
+/// Prepare an import from approved handles for a later script command batch.
+pub fn prepare_script_mosaic_import(
+    options: &MosaicImportOptions,
+    source: File,
+    open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(PreparedFactoryMosaicPreset, Value), &'static str> {
+    match options {
+        MosaicImportOptions::Sf2(selection) | MosaicImportOptions::Sfz(selection) => {
+            validate_selection(selection)?;
+        }
+    }
+    let StagedMosaicImport {
+        program,
+        samples,
+        parameters,
+        report,
+    } = stage(
+        options,
+        source,
+        open_dependency,
+        ImportAudience::Script,
+        &cancelled,
+    )?;
+    let preset = PreparedFactoryMosaicPreset::from_import(program, samples, parameters)
+        .map_err(|_| "Could not install the prepared Mosaic program")?;
     check_cancelled(&cancelled)?;
+    Ok((preset, report))
+}
+
+struct StagedMosaicImport {
+    program: String,
+    samples: Vec<PreparedAudio>,
+    parameters: Vec<(&'static str, f32)>,
+    report: Value,
+}
+
+fn stage(
+    options: &MosaicImportOptions,
+    source: File,
+    open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    audience: ImportAudience,
+    cancelled: &impl Fn() -> bool,
+) -> Result<StagedMosaicImport, &'static str> {
+    check_cancelled(cancelled)?;
+    let script = matches!(audience, ImportAudience::Script);
     let (program, samples, parameters, report) = match options {
         MosaicImportOptions::Sf2(preset) => {
             let bytes = read_bytes(source, MAX_SF2_INPUT_BYTES)?;
@@ -315,6 +397,8 @@ fn prepare(
             let r = &import.report;
             let sample_count = import.samples.len();
             let ignored = ignored(r.ignored.iter().map(|(&k, &v)| (k, v)));
+            let label: fn(&Sf2Preset) -> String =
+                if script { preset_address } else { preset_label };
             (
                 import.program,
                 import
@@ -323,25 +407,28 @@ fn prepare(
                     .map(|sample| (sample, 1))
                     .collect(),
                 import.parameter_overrides,
-                json!({
-                    "summary": summary(r.imported, &ignored),
-                    "preset": preset_label(&import.preset),
-                    "imported": r.imported,
-                    "skipped": r.missing,
-                    "groups": r.groups,
-                    "samples": sample_count,
-                    "presets": import.presets.iter().map(preset_label).collect::<Vec<_>>(),
-                    "ignored": ignored_rows(&ignored),
-                }),
+                report_with_summary(
+                    json!({
+                        "preset": label(&import.preset),
+                        "imported": r.imported,
+                        "skipped": r.missing,
+                        "groups": r.groups,
+                        "samples": sample_count,
+                        "presets": import.presets.iter().map(label).collect::<Vec<_>>(),
+                    }),
+                    r.imported,
+                    &ignored,
+                    script,
+                ),
             )
         }
         MosaicImportOptions::Sfz(controllers) => {
-            prepare_sfz(source, controllers, open_dependency, &cancelled).map(
+            prepare_sfz(source, controllers, open_dependency, script, cancelled).map(
                 |(program, samples, parameters, report)| {
                     (
                         program,
                         samples,
-                        if apply_sfz_parameters {
+                        if matches!(audience, ImportAudience::Desktop) {
                             parameters
                         } else {
                             Vec::new()
@@ -358,18 +445,16 @@ fn prepare(
     let samples = samples
         .into_iter()
         .map(|(audio, channels)| {
-            check_cancelled(&cancelled)?;
+            check_cancelled(cancelled)?;
             PreparedAudio::stage(Arc::new(audio), channels)
                 .map_err(|_| "Could not stage Mosaic sample audio")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    check_cancelled(&cancelled)?;
-    let (preview, track) = target
-        .prepare("Mosaic", &program, samples, &parameters)
-        .map_err(|_| "Could not install the prepared Mosaic program")?;
-    Ok(MosaicImportEdit {
-        preview,
-        track,
+    check_cancelled(cancelled)?;
+    Ok(StagedMosaicImport {
+        program,
+        samples,
+        parameters,
         report,
     })
 }
@@ -380,6 +465,7 @@ fn prepare_sfz(
     source: File,
     controllers: &str,
     mut open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    script: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<ConvertedSfz, &'static str> {
     let text = read_text(source, MAX_SFZ_TEXT_BYTES)?;
@@ -464,27 +550,31 @@ fn prepare_sfz(
         .iter()
         .map(|(cc, value)| {
             let mut text = format!("cc{cc}={value}");
-            if let Some(label) = r.cc_labels.get(cc).and_then(|label| metadata_label(label)) {
+            if !script
+                && let Some(label) = r.cc_labels.get(cc).and_then(|label| metadata_label(label))
+            {
                 text.push(' ');
                 text.push_str(label);
             }
             text
         })
         .collect();
+    let mut report = json!({
+        "regions": r.regions,
+        "imported": r.imported,
+        "groups": r.groups,
+        "includes": r.includes,
+        "missing": r.missing,
+        "controllers": controllers,
+    });
+    if script {
+        report["samples"] = json!(samples.len());
+    }
     Ok((
         import.program,
         samples,
         import.parameter_overrides,
-        json!({
-            "summary": summary(r.imported, &ignored),
-            "regions": r.regions,
-            "imported": r.imported,
-            "groups": r.groups,
-            "includes": r.includes,
-            "missing": r.missing,
-            "ignored": ignored_rows(&ignored),
-            "controllers": controllers,
-        }),
+        report_with_summary(report, r.imported, &ignored, script),
     ))
 }
 
@@ -560,8 +650,12 @@ fn preset_label(preset: &Sf2Preset) -> String {
     if metadata_label(&preset.name).is_some() {
         preset.label()
     } else {
-        format!("{:03}:{:03}", preset.bank, preset.program)
+        preset_address(preset)
     }
+}
+
+fn preset_address(preset: &Sf2Preset) -> String {
+    format!("{:03}:{:03}", preset.bank, preset.program)
 }
 
 fn ignored<'a>(items: impl Iterator<Item = (&'a str, usize)>) -> Vec<(&'a str, usize)> {
@@ -575,6 +669,22 @@ fn ignored_rows(ignored: &[(&str, usize)]) -> Vec<String> {
         .iter()
         .map(|(key, count)| format!("{key} ({count})"))
         .collect()
+}
+
+fn report_with_summary(
+    mut report: Value,
+    imported: usize,
+    ignored: &[(&str, usize)],
+    script: bool,
+) -> Value {
+    if script {
+        report["summary"] = json!(summary(imported, &[]));
+        report["ignoredFamilies"] = json!(ignored.len());
+    } else {
+        report["summary"] = json!(summary(imported, ignored));
+        report["ignored"] = json!(ignored_rows(ignored));
+    }
+    report
 }
 
 fn summary(imported: usize, ignored: &[(&str, usize)]) -> String {

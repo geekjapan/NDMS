@@ -145,6 +145,10 @@ impl ThemePreview {
         )
     }
 
+    pub fn summary(&self) -> Value {
+        header(self.theme.validation(), &self.surfaces, &self.unknown)
+    }
+
     fn content(&self, images: Vec<Vec<u8>>) -> Result<Vec<Value>, HostRequestError> {
         if images.len() != self.surfaces.len()
             || images
@@ -153,9 +157,7 @@ impl ThemePreview {
         {
             return Err(HostRequestError::Failed);
         }
-        let mut content = vec![text(
-            header(self.theme.validation(), &self.surfaces, &self.unknown).to_string(),
-        )];
+        let mut content = vec![text(self.summary().to_string())];
         for (surface, png) in self.surfaces.iter().zip(images) {
             let (name, description) = surface.metadata();
             content.push(text(format!("{name} — {description}")));

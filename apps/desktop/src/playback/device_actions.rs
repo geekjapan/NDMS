@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::mpsc;
+
 use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, EffectId, NodeId};
 use ndms_mcp::{
     DeviceActionReadback, DeviceActionTarget, HostAction, HostRequest, HostRequestError,
@@ -9,15 +11,45 @@ use ndms_session::ProjectSession;
 
 use super::{Playback, stamp};
 
+pub(crate) struct ScriptCommand {
+    pub reply: mpsc::Receiver<Result<(), String>>,
+    pub permit: ndms_realtime::DeviceActionPermit,
+}
+
 pub(super) struct Pending {
     id: SessionRequestId,
-    request: HostRequest,
+    owner: Owner,
+}
+
+enum Owner {
+    Mcp(Box<HostRequest>),
+    Script {
+        stamp: ndms_session::Stamp,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
 }
 
 impl Pending {
-    pub(super) fn cancel_if_stale(&self, control: &mut Control, session: &ProjectSession) {
-        if self.request.is_cancelled() || self.request.expected_stamp() != session.stamp() {
-            control.cancel_device_action(self.id);
+    pub(super) fn poll_permission(
+        pending: &mut Option<Self>,
+        control: &mut Control,
+        session: &ProjectSession,
+        unavailable: bool,
+    ) {
+        let Some(action) = pending.as_ref() else {
+            return;
+        };
+        let expired = match &action.owner {
+            Owner::Mcp(request) => {
+                request.is_cancelled() || request.expected_stamp() != session.stamp()
+            }
+            Owner::Script { stamp, .. } => *stamp != session.stamp() || unavailable,
+        };
+        if expired {
+            control.cancel_device_action(action.id);
+            if matches!(action.owner, Owner::Script { .. }) {
+                *pending = None;
+            }
         }
     }
 
@@ -51,7 +83,22 @@ impl Pending {
             }
             _ => Err(HostRequestError::Unavailable),
         };
-        pending.request.finish_device_action(session, result);
+        match pending.owner {
+            Owner::Mcp(request) => request.finish_device_action(session, result),
+            Owner::Script {
+                stamp: expected,
+                reply,
+            } => {
+                let applied = expected == session.stamp()
+                    && receipt.stamp == stamp(session)
+                    && matches!(result, Ok(DeviceActionReadback::State { .. }));
+                let _ = reply.try_send(if applied {
+                    Ok(())
+                } else {
+                    Err("The audio graph did not confirm this device command.".into())
+                });
+            }
+        }
         true
     }
 }
@@ -60,7 +107,12 @@ impl Playback {
     pub(crate) fn submit_device_action(&mut self, session: &ProjectSession, request: HostRequest) {
         let result = self.queue_device_action(session, &request);
         match result {
-            Ok(id) => self.device_action = Some(Pending { id, request }),
+            Ok(id) => {
+                self.device_action = Some(Pending {
+                    id,
+                    owner: Owner::Mcp(Box::new(request)),
+                })
+            }
             Err(error) => request.finish(Err(error), session.stamp()),
         }
     }
@@ -80,6 +132,81 @@ impl Playback {
             .target(session)
             .map_err(|_| HostRequestError::Unavailable)?;
         self.queue_action_target(session, target)
+    }
+
+    pub(crate) fn script_device_action(
+        &mut self,
+        session: &ProjectSession,
+        track: ndms_session::TrackId,
+        slot: usize,
+        command: ndms_scripts::ProcessorCommand,
+    ) -> Result<ScriptCommand, String> {
+        use ndms_scripts::ProcessorCommand;
+        if self.external_midi.graph_dirty
+            || self
+                .output
+                .as_ref()
+                .is_none_or(|output| output.status().needs_reconnect)
+        {
+            return Err("Connect audio before sending a device command.".into());
+        }
+        let track = if track == ndms_session::TrackId::MASTER {
+            None
+        } else {
+            Some(
+                session
+                    .track_index(track)
+                    .ok_or("The device track disappeared.")?,
+            )
+        };
+        let target = match command {
+            ProcessorCommand::Audio {
+                kind,
+                id,
+                int_arg,
+                float_arg,
+            } if ndms_session::DeviceKind::accepts_processor_command(
+                kind, id, int_arg, float_arg,
+            ) =>
+            {
+                DeviceActionTarget::Audio {
+                    track,
+                    slot,
+                    kind,
+                    action: ndms_effects::DeviceAction {
+                        id,
+                        index: int_arg,
+                        value: float_arg,
+                    },
+                }
+            }
+            ProcessorCommand::RestartArp => DeviceActionTarget::RestartArp {
+                track: track.ok_or("The master has no Arp.")?,
+                slot,
+            },
+            _ => return Err("This built-in device command is unavailable.".into()),
+        };
+        let id = self
+            .queue_action_target(session, target)
+            .map_err(|_| "The audio graph is busy or changed. Review the command again.")?;
+        let (reply, result) = mpsc::sync_channel(1);
+        self.device_action = Some(Pending {
+            id,
+            owner: Owner::Script {
+                stamp: session.stamp(),
+                reply,
+            },
+        });
+        let permit = self
+            .output
+            .as_mut()
+            .expect("command was queued on this output")
+            .control()
+            .device_action_permit(id);
+        Ok(ScriptCommand {
+            reply: result,
+            permit,
+        })
     }
 
     pub(crate) fn submit_card_action(
@@ -156,15 +283,27 @@ impl Playback {
             .map_err(|_| HostRequestError::Unavailable)
     }
 
+    pub(crate) fn withdraw_mcp_device_action(&mut self) {
+        if matches!(
+            self.device_action,
+            Some(Pending {
+                owner: Owner::Mcp(_),
+                ..
+            })
+        ) {
+            self.withdraw_device_action();
+        }
+    }
+
     pub(crate) fn withdraw_device_action(&mut self) {
         if let Some(action) = self.device_action.take() {
             if let Some(output) = &mut self.output {
                 output.control().cancel_device_action(action.id);
             }
-            let stamp = action.request.expected_stamp();
-            action
-                .request
-                .finish(Err(HostRequestError::Disconnected), stamp);
+            if let Owner::Mcp(request) = action.owner {
+                let stamp = request.expected_stamp();
+                request.finish(Err(HostRequestError::Disconnected), stamp);
+            }
         }
     }
 }

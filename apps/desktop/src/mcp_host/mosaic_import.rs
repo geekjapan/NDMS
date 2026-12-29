@@ -49,6 +49,13 @@ impl Inputs {
         })
     }
 
+    fn options(&self, value: String) -> MosaicImportOptions {
+        match self.format {
+            MosaicImportFormat::Sf2 => MosaicImportOptions::Sf2(value),
+            MosaicImportFormat::Sfz => MosaicImportOptions::Sfz(value),
+        }
+    }
+
     fn name(&self) -> String {
         self.source
             .file_name()
@@ -160,14 +167,113 @@ fn open_file(_path: &Path) -> io::Result<File> {
 enum Purpose {
     Import,
     Grant,
+    Script,
 }
 
-struct Selection {
+pub(crate) struct Selection {
     inputs: Inputs,
     purpose: Purpose,
     stamp: Stamp,
     options: String,
     error: Option<&'static str>,
+}
+
+impl Selection {
+    fn choose(stamp: Stamp, purpose: Purpose) -> Option<Self> {
+        Some(Self {
+            inputs: Inputs::choose()?,
+            stamp,
+            purpose,
+            options: String::new(),
+            error: None,
+        })
+    }
+
+    fn fields(&mut self, ui: &mut Ui) {
+        ui.label(self.inputs.name());
+        if self.inputs.format == MosaicImportFormat::Sfz {
+            ui.label(format!(
+                "{} SFZ dependencies selected",
+                self.inputs.dependencies.len()
+            ));
+            if ui.button("Add WAV samples and include files…").clicked() {
+                let mut picker = crate::chooser::FileDialog::new()
+                    .set_title("Choose exact SFZ dependency files");
+                if let Some(root) = self.inputs.source.parent() {
+                    picker = picker.set_directory(root);
+                }
+                if let Some(files) = picker.pick_files() {
+                    self.error = self.inputs.add_dependencies(files).err();
+                }
+            }
+        }
+        if !matches!(self.purpose, Purpose::Grant) {
+            ui.label(match self.inputs.format {
+                MosaicImportFormat::Sf2 => "Preset bank:program or name (optional)",
+                MosaicImportFormat::Sfz => "Articulation controllers, e.g. 110=64 (optional)",
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.options).char_limit(512));
+            if matches!(self.purpose, Purpose::Import) {
+                ui.label("This adds a new Mosaic track.");
+            }
+        }
+        if let Some(error) = self.error {
+            ui.label(error);
+        }
+    }
+
+    pub(crate) fn script_controls(ui: &mut Ui, stamp: Stamp, selected: &mut Option<Self>) {
+        if let Some(input) = selected {
+            input.fields(ui);
+            ui.label("The next Run can import this instrument once using ndms-mosaic:selection. Only numeric instrument settings and import counts are shared. Confirm the target before applying the run.");
+            if ui.button("Forget instrument").clicked() {
+                *selected = None;
+            }
+        } else if ui.button("Select SF2 or SFZ for next Run…").clicked() {
+            *selected = Self::choose(stamp, Purpose::Script);
+        }
+    }
+
+    pub(crate) fn script_label(&self) -> String {
+        let mut label = self.inputs.name();
+        if !self.options.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&self.options);
+        }
+        label.retain(|c| !c.is_control());
+        label
+    }
+
+    pub(crate) fn attach(
+        self,
+        stamp: Stamp,
+        run: ndms_scripts::ScriptRun,
+    ) -> Result<ndms_scripts::ScriptRun, ndms_scripts::ScriptError> {
+        use ndms_scripts::ScriptError;
+        if stamp != self.stamp || !matches!(self.purpose, Purpose::Script) || self.error.is_some() {
+            return Err(ScriptError::Input(
+                "Select the instrument again for this project revision.",
+            ));
+        }
+        let op = match self.inputs.format {
+            MosaicImportFormat::Sf2 => "import_sf2",
+            MosaicImportFormat::Sfz => "import_sfz",
+        };
+        let options = self.inputs.options(self.options.clone());
+        run.with_mosaic_import(op, self.options, move |cancelled| {
+            let (source, dependencies) = self
+                .inputs
+                .open()
+                .map_err(|_| ScriptError::Input("Could not open the selected instrument."))?;
+            ndms_mcp::prepare_script_mosaic_import(
+                &options,
+                source,
+                |path| dependencies.open(path),
+                cancelled,
+            )
+            .map_err(ScriptError::Input)
+        })
+    }
 }
 
 struct Grant {
@@ -206,16 +312,10 @@ impl Imports {
         if self.selection.is_none()
             && self.pending.is_none()
             && self.job.is_none()
-            && let Some(inputs) = Inputs::choose()
+            && let Some(selection) = Selection::choose(stamp, purpose)
         {
             self.status = None;
-            self.selection = Some(Selection {
-                inputs,
-                stamp,
-                purpose,
-                options: String::new(),
-                error: None,
-            });
+            self.selection = Some(selection);
         }
     }
 
@@ -383,34 +483,7 @@ impl Imports {
             } else {
                 "Import a Mosaic instrument"
             });
-            ui.label(selection.inputs.name());
-            if selection.inputs.format == MosaicImportFormat::Sfz {
-                ui.label(format!(
-                    "{} SFZ dependencies selected",
-                    selection.inputs.dependencies.len()
-                ));
-                if ui.button("Add WAV samples and include files…").clicked() {
-                    let mut picker = crate::chooser::FileDialog::new()
-                        .set_title("Choose exact SFZ dependency files");
-                    if let Some(root) = selection.inputs.source.parent() {
-                        picker = picker.set_directory(root);
-                    }
-                    if let Some(files) = picker.pick_files() {
-                        selection.error = selection.inputs.add_dependencies(files).err();
-                    }
-                }
-            }
-            if !grant {
-                ui.label(match selection.inputs.format {
-                    MosaicImportFormat::Sf2 => "Preset bank:program or name (optional)",
-                    MosaicImportFormat::Sfz => "Articulation controllers, e.g. 110=64 (optional)",
-                });
-                ui.add(egui::TextEdit::singleline(&mut selection.options).char_limit(512));
-                ui.label("This adds a new Mosaic track.");
-            }
-            if let Some(error) = selection.error {
-                ui.label(error);
-            }
+            selection.fields(ui);
             buttons(ui, if grant { "Grant reference" } else { "Import" })
         });
         match response.inner {
@@ -440,10 +513,7 @@ impl Imports {
         let Ok(target) = session.prepare_mosaic_program(stamp, None) else {
             return;
         };
-        let options = match selection.inputs.format {
-            MosaicImportFormat::Sf2 => MosaicImportOptions::Sf2(selection.options),
-            MosaicImportFormat::Sfz => MosaicImportOptions::Sfz(selection.options),
-        };
+        let options = selection.inputs.options(selection.options);
         let inputs = selection.inputs;
         self.start(ctx, stamp, None, move |cancelled| {
             let cancel = || cancelled.load(Ordering::Acquire);
@@ -616,4 +686,4 @@ impl Desktop {
 
 #[cfg(all(test, any(unix, windows)))]
 #[path = "mosaic_import_tests.rs"]
-mod tests;
+pub(crate) mod tests;

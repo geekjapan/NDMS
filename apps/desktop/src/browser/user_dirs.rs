@@ -49,6 +49,43 @@ pub(super) fn picker_directory(path: &Path) -> Option<&Path> {
         .filter(|parent| parent.is_absolute() && parent.is_dir())
 }
 
+pub(super) fn create_default_folder(path: &Path) -> Result<(), String> {
+    use std::io::ErrorKind;
+
+    let location_error = |error| {
+        format!(
+            "Could not use the default folder {}: {error}",
+            path.display()
+        )
+    };
+    let unicode_error = || {
+        format!(
+            "The default folder must have a Unicode path: {}",
+            path.display()
+        )
+    };
+    if path.to_str().is_none() {
+        return Err(unicode_error());
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let target = ancestor.canonicalize().map_err(location_error)?;
+                if target.to_str().is_none() {
+                    return Err(unicode_error());
+                }
+                return std::fs::create_dir_all(path).map_err(location_error);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(location_error(error)),
+        }
+    }
+    Err(format!(
+        "Could not find a parent for the default folder {}.",
+        path.display()
+    ))
+}
+
 #[cfg(target_os = "macos")]
 fn platform_dirs(_home: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
     use objc2::{

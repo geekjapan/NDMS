@@ -4,12 +4,14 @@
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
 import plistlib
 import shutil
 from stat import S_IMODE
+import struct
 import subprocess
 import sys
 import tempfile
@@ -326,6 +328,43 @@ def appimage_architecture(path):
     return {62: "x86_64", 183: "aarch64"}.get(int.from_bytes(header[18:20], "little"))
 
 
+
+def verify_appimage_runtime(artifact, arch, expected):
+    if appimage_architecture(artifact) != arch:
+        raise ValueError(f"AppImage artifact architecture differs from {arch}")
+    with artifact.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if len(image) < 64:
+            raise ValueError("Truncated AppImage runtime header")
+        sections = struct.unpack_from("<Q", image, 40)[0]
+        stride, count, names_index = struct.unpack_from("<HHH", image, 58)
+        end = sections + stride * count
+        if (sections < 64 or stride != 64 or not 0 < names_index < count
+                or image[end:end + 4] != b"hsqs"):
+            raise ValueError("AppImage runtime boundary differs from the SquashFS offset")
+        with memoryview(image) as data:
+            embedded = hashlib.sha256(data[:end]).hexdigest()
+            if embedded == expected:
+                return embedded
+            names, names_size = struct.unpack_from("<QQ", image, sections + stride * names_index + 24)
+            if not 64 <= names < names + names_size <= sections:
+                raise ValueError("Invalid AppImage runtime section names")
+            for offset in range(sections, end, stride):
+                name = struct.unpack_from("<I", image, offset)[0]
+                if name + 12 > names_size or image[names + name:names + name + 12] != b".digest_md5\0":
+                    continue
+                digest, size = struct.unpack_from("<QQ", image, offset + 24)
+                if size != 16 or not 64 <= digest <= sections - size:
+                    raise ValueError("Invalid AppImage runtime .digest_md5 section")
+                # appimagetool fills the 16-byte slot in the otherwise unchanged runtime.
+                original = hashlib.sha256(data[:digest])
+                original.update(bytes(size))
+                original.update(data[digest + size:end])
+                if original.hexdigest() == expected:
+                    return embedded
+                break
+    raise ValueError("AppImage embedded runtime checksum differs from the recorded source")
+
+
 def container(triple, stage, artifact, runtime, document):
     kind, arch = TARGETS[triple]
     _, resources = layout(stage, kind)
@@ -359,13 +398,14 @@ def container(triple, stage, artifact, runtime, document):
         env = {key: value for key, value in os.environ.items() if key != "VERSION"}
         command("appimagetool", "--no-appstream", "--runtime-file", runtime, stage, artifact,
                 env={**env, "ARCH": arch})
-        if appimage_architecture(artifact) != arch:
-            raise ValueError(f"AppImage artifact architecture differs from {arch}")
+        runtime_digest = sha256(runtime)
+        embedded_digest = verify_appimage_runtime(artifact, arch, runtime_digest)
         with tempfile.TemporaryDirectory(prefix="appimage-", dir=artifact.parent) as scratch:
             extracted = Path(scratch) / "payload"
             command("unsquashfs", "-o", str(runtime.stat().st_size), "-d", extracted, artifact)
             check_extracted(extracted)
-        receipt["appimage_runtime"] = {"file": runtime.name, "sha256": sha256(runtime), "notice_review": "REQUIRED"}
+        receipt["appimage_runtime"] = {"file": runtime.name, "sha256": runtime_digest,
+                                       "embedded_sha256": embedded_digest, "notice_review": "REQUIRED"}
     if not artifact.is_file() or artifact.stat().st_size == 0:
         raise ValueError(f"Missing distribution artifact: {artifact}")
     receipt["sha256"] = sha256(artifact)

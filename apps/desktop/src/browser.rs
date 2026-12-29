@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use eframe::egui::{self, Context, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, AtomExt, Context, Sense, Stroke, Ui, vec2};
 #[cfg(test)]
 use eframe::egui::{Rect, pos2};
 use ndms_import::AudioMetadata;
@@ -192,6 +192,8 @@ enum Request {
     Relink,
     ChooseFolder,
     ChooseProjectsFolder,
+    UseDefaultSamplesFolder,
+    UseDefaultProjectsFolder,
     Refresh,
     StopAudition,
     DeviceAudition(u64, audition::Plan),
@@ -835,6 +837,7 @@ impl BrowserState {
                 Request::ChooseFile { .. }
                     | Request::Relink
                     | Request::ChooseProjectsFolder
+                    | Request::UseDefaultProjectsFolder
                     | Request::SavedDevice(_)
                     | Request::Prepare { .. }
             )
@@ -1530,6 +1533,7 @@ impl BrowserState {
         }
 
         let row_height = 28.0;
+        let metadata_width = FILE_METADATA_WIDTH + 2.0 * ui.spacing().item_spacing.x;
         let row_spacing = row_height + ui.spacing().item_spacing.y;
         let mut list = egui::ScrollArea::vertical()
             .id_salt("sample-browser-results")
@@ -1557,7 +1561,7 @@ impl BrowserState {
                         let width = ui.available_width();
                         let metadata = width >= 170.0;
                         let name_width = if metadata {
-                            width - 98.0 - 2.0 * ui.spacing().item_spacing.x
+                            width - metadata_width
                         } else {
                             width
                         };
@@ -1568,31 +1572,12 @@ impl BrowserState {
                                 .truncate(),
                         );
                         if metadata {
-                            let extension = row
-                                .path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .unwrap_or("");
-                            ui.add_sized(
-                                [32.0, row_height],
-                                egui::Label::new(theme::secondary(extension))
-                                    .selectable(false)
-                                    .truncate(),
-                            );
-                            let bytes = file.bytes;
-                            let size = if bytes < 1024 {
-                                format!("{bytes} B")
-                            } else if bytes < 1024 * 1024 {
-                                format!("{:.1} KiB", bytes as f64 / 1024.0)
-                            } else {
-                                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-                            };
-                            ui.add_sized(
-                                [66.0, row_height],
-                                egui::Label::new(theme::secondary(size))
-                                    .selectable(false)
-                                    .truncate(),
-                            );
+                            for (text, width) in file_metadata(row.path, file.bytes) {
+                                ui.add_sized(
+                                    [width, row_height],
+                                    egui::Label::new(text).selectable(false).truncate(),
+                                );
+                            }
                         }
                     });
                     continue;
@@ -1640,39 +1625,79 @@ impl BrowserState {
                         if !row.selectable() || self.folders.unavailable.contains(row.path) {
                             name = name.color(theme::MUTED);
                         }
-                        let button = if !row.selectable() {
-                            egui::Button::new(name).sense(Sense::hover())
+                        let sense = if !row.selectable() {
+                            Sense::hover()
                         } else if row.file.is_some() {
-                            egui::Button::new(name)
-                                .sense(Sense::click_and_drag() - Sense::focusable_noninteractive())
+                            Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
-                            egui::Button::new(name)
-                                .sense(Sense::click() - Sense::focusable_noninteractive())
+                            Sense::click() - Sense::focusable_noninteractive()
                         };
                         let facts = self.index.facts(row.path);
                         let caption = facts.map(sample_index::caption).unwrap_or_default();
                         let width = ui.available_width();
-                        let badge = if caption.is_empty() || width < 104. {
-                            0.
-                        } else {
-                            (width * 0.4).min(78.)
-                        };
+                        let bytes = row
+                            .file
+                            .and_then(|file| file.bytes)
+                            .filter(|_| self.files.mode == Mode::Browse && width >= 170.0);
+                        let text_width = width - if bytes.is_some() { metadata_width } else { 0.0 };
+                        let show_caption = !caption.is_empty() && text_width >= 104.0;
+                        let mut atoms =
+                            egui::Atoms::new(name.atom_grow(bytes.is_some() || show_caption));
+                        if bytes.is_some() || show_caption {
+                            let height =
+                                ui.fonts_mut(|fonts| fonts.row_height(&theme::readable(12.0)));
+                            if show_caption {
+                                let width = (text_width * 0.4).min(78.0);
+                                atoms.push_right(
+                                    theme::secondary(caption)
+                                        .atom_size(vec2(width, height))
+                                        .atom_max_width(width),
+                                );
+                            }
+                            if let Some(bytes) = bytes {
+                                for (text, width) in file_metadata(row.path, bytes) {
+                                    atoms.push_right(
+                                        text.atom_size(vec2(width, height)).atom_max_width(width),
+                                    );
+                                }
+                            }
+                        }
                         let response = ui.add_sized(
-                            [(width - badge).max(1.), row_height],
-                            button.selected(Some(index) == selected).truncate(),
+                            [width.max(1.0), row_height],
+                            egui::Button::new(atoms)
+                                .sense(sense)
+                                .selected(Some(index) == selected)
+                                .truncate(),
                         );
-                        if row.file.is_some() && self.clip_source.as_deref() == Some(row.path) {
+                        let source =
+                            row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
+                        if source {
                             ui.painter().vline(
                                 response.rect.left() + 2.0,
                                 response.rect.shrink(4.0).y_range(),
                                 Stroke::new(2.0, theme::AMBER),
                             );
-                            ui.ctx().accesskit_node_builder(response.id, |node| {
-                                node.set_description("Source of the selected audio clip");
-                            });
                         }
-                        if badge > 0. {
-                            ui.add(egui::Label::new(theme::secondary(caption)).truncate());
+                        if let Some(file) = row.file
+                            && (source || show_caption || bytes.is_some())
+                        {
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                // egui joins all text atoms into the button name, including metadata.
+                                let details = node
+                                    .label()
+                                    .and_then(|label| label.strip_prefix(file.name.as_str()))
+                                    .unwrap_or_default()
+                                    .trim();
+                                let description = match (source, details.is_empty()) {
+                                    (true, false) => {
+                                        format!("Source of the selected audio clip, {details}")
+                                    }
+                                    (true, true) => "Source of the selected audio clip".to_owned(),
+                                    (false, _) => details.to_owned(),
+                                };
+                                node.set_label(file.name.as_str());
+                                node.set_description(description);
+                            });
                         }
                         if response.clicked() {
                             focus_list = true;
@@ -2003,8 +2028,15 @@ impl BrowserState {
             } else if response.lost_focus() {
                 if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     let edited = text.clone();
-                    if let Some((folder, file)) = self.files.edit_target(&self.library, &edited) {
+                    if let Some((folder, file)) =
+                        self.files
+                            .edit_target(&self.library, &edited, std::env::home_dir)
+                    {
                         self.files.edit_path = None;
+                        self.notice = None;
+                        if file.is_some() || folder != self.files.location {
+                            self.index.reveal(file.as_deref());
+                        }
                         self.browse_to(folder);
                         if let Some(file) = file {
                             self.query.clear();
@@ -2641,6 +2673,26 @@ impl BrowserState {
                         .pick_folder()
                         .map_or(Ok(()), |folder| self.set_projects_folder(&folder))
                 }
+                Request::UseDefaultSamplesFolder => {
+                    if self.preferences.roots.is_empty()
+                        && let Some(folder) = self.library_locations().samples.clone()
+                    {
+                        user_dirs::create_default_folder(&folder)
+                            .and_then(|()| self.approve_folder(ctx, &folder))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Request::UseDefaultProjectsFolder => {
+                    if self.preferences.projects_folder.is_none()
+                        && let Some(folder) = self.library_locations().projects.clone()
+                    {
+                        user_dirs::create_default_folder(&folder)
+                            .and_then(|()| self.set_projects_folder(&folder))
+                    } else {
+                        Ok(())
+                    }
+                }
                 Request::StopAudition => {
                     self.stop_audition();
                     self.notice = None;
@@ -3216,6 +3268,23 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
     }
 }
 
+const FILE_METADATA_WIDTH: f32 = 98.0;
+
+fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let size = if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    };
+    [
+        (theme::secondary(extension), 32.0),
+        (theme::secondary(size), 66.0),
+    ]
+}
+
 fn files_focus() -> egui::Id {
     egui::Id::new("sample-browser-list-focus")
 }
@@ -3690,6 +3759,108 @@ mod tests {
     }
 
     #[test]
+    fn f1781_browse_shows_extension_and_size_from_the_approved_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (name, size) in [("Audio.WAV", 1536), ("Phrase.mid", 32), ("Notes.txt", 217)] {
+            fs::write(root.join(name), vec![0; size]).unwrap();
+        }
+        let scan = library::scan(&root).unwrap();
+        for entry in &scan.files {
+            fs::remove_file(&entry.path).unwrap();
+        }
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let session = ProjectSession::new(ProjectDocument::new());
+        let mut browser = BrowserState::default();
+        browser.preferences.sample_player.auto = false;
+        browser.preferences.roots.push(root.clone());
+        browser.library = scan.files;
+        browser.library.sort_by(|a, b| a.path.cmp(&b.path));
+        browser.rebuild_files();
+        browser.files.replace_other_files(&root, scan.other_files);
+        browser.files.change_mode(Mode::Browse, Some(root));
+        let draw = |browser: &mut BrowserState, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(280., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.show_files(ui, &session, None, 0.);
+                    });
+                },
+            )
+        };
+        let output = draw(&mut browser, vec![]);
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        for (name, size) in [("Audio.WAV", "1.5 KiB"), ("Phrase.mid", "32 B")] {
+            assert!(
+                nodes.iter().any(|(_, node)| {
+                    node.label() == Some(name)
+                        && node.supports_action(egui::accesskit::Action::Click)
+                        && node
+                            .description()
+                            .is_some_and(|details| details.contains(size))
+                }),
+                "missing accessible file {name}"
+            );
+        }
+        for text in [
+            "Audio.WAV",
+            "WAV",
+            "1.5 KiB",
+            "Phrase.mid",
+            "mid",
+            "32 B",
+            "Notes.txt",
+            "txt",
+            "217 B",
+        ] {
+            assert!(
+                label_position(&output, text).is_some(),
+                "missing row label {text}"
+            );
+        }
+        let click = |browser: &mut BrowserState, label| {
+            let output = draw(browser, vec![]);
+            let pos = label_position(&output, label).unwrap();
+            draw(
+                browser,
+                vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+            );
+            draw(browser, vec![pointer_button(pos, false)]);
+        };
+        click(&mut browser, "217 B");
+        assert!(browser.selected.is_none());
+        click(&mut browser, "WAV");
+        assert_eq!(
+            browser.selected.as_deref().and_then(Path::file_name),
+            Some("Audio.WAV".as_ref())
+        );
+        click(&mut browser, "32 B");
+        assert_eq!(
+            browser.selected.as_deref().and_then(Path::file_name),
+            Some("Phrase.mid".as_ref())
+        );
+        let output = draw(&mut browser, vec![]);
+        let pos = label_position(&output, "32 B").unwrap();
+        let highlight = ctx.style().visuals.selection.bg_fill;
+        assert!(output.shapes.iter().any(|paint| matches!(
+            &paint.shape,
+            egui::Shape::Rect(rect) if rect.fill == highlight && rect.rect.contains(pos)
+        )));
+    }
+
+    #[test]
     fn f0932_clip_source_mark_tracks_active_selection_without_selecting_or_auditioning() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -3737,7 +3908,8 @@ mod tests {
                 .nodes
                 .into_iter()
                 .filter_map(|(_, node)| {
-                    (node.description() == Some("Source of the selected audio clip"))
+                    node.description()
+                        .is_some_and(|text| text.starts_with("Source of the selected audio clip"))
                         .then(|| node.label().or(node.value()).unwrap().to_owned())
                 })
                 .collect::<Vec<_>>()

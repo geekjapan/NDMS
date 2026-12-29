@@ -28,8 +28,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
-    SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome, SessionPass,
-    SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError, SessionTempo,
+    DeviceActionPermit, SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome,
+    SessionPass, SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError,
+    SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -588,7 +589,6 @@ struct Shared {
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
-    device_action_allowed: AtomicBool,
 }
 
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
@@ -633,7 +633,6 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
         session_closed: AtomicBool::new(false),
-        device_action_allowed: AtomicBool::new(false),
     });
     (
         Control {
@@ -1711,17 +1710,17 @@ impl Control {
         if self.device_action_request.is_some() {
             return Err(SessionSubmitError::Full);
         }
-        // The callback acquires the request after the permission has been published.
-        self.shared.device_action_allowed.store(true, Release);
         let id = self.submit_session(stamp, SessionCommand::DeviceAction(action))?;
         self.device_action_request = Some(id);
         Ok(id)
     }
 
+    pub fn device_action_permit(&self, id: SessionRequestId) -> DeviceActionPermit {
+        self.session.device_action_permit(id)
+    }
+
     pub fn cancel_device_action(&mut self, id: SessionRequestId) {
-        if self.device_action_request == Some(id) {
-            self.shared.device_action_allowed.store(false, Release);
-        }
+        drop(self.device_action_permit(id));
     }
 
     fn submit_session(
@@ -2480,19 +2479,9 @@ impl AudioEndpoint {
                     self.midi_preview.restore(&mut graph.renderer);
                 }
                 let mut outcome = SessionOutcome::Closed;
-                let device_action_allowed =
-                    matches!(request.command, SessionCommand::DeviceAction(_))
-                        && self.shared.device_action_allowed.swap(false, Acquire);
                 let playing = self.playing;
                 self.run_renderer(|renderer, session, stamp, _| {
-                    outcome = session.apply(
-                        renderer,
-                        stamp,
-                        request,
-                        arrangement_running,
-                        device_action_allowed,
-                        playing,
-                    );
+                    outcome = session.apply(renderer, stamp, request, arrangement_running, playing);
                 });
                 outcome
             };

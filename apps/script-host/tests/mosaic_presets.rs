@@ -325,3 +325,131 @@ fn published_runs_and_listeners_get_the_catalog_without_the_loader() {
     assert_eq!(session.stamp(), stamp);
     assert!(session.track_id(0).is_none());
 }
+
+fn stage_selected(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    operation: &'static str,
+    source: &str,
+    cancel: &Cancellation,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source)?);
+    let run = host
+        .prepare(session, source, json!({}))?
+        .with_mosaic_import(operation, "0:4".into(), |cancelled| {
+            let preset = ndms_session::factory_mosaic_presets()
+                .iter()
+                .find(|p| p.name == "Music Box")
+                .unwrap();
+            Ok((
+                ndms_session::PreparedFactoryMosaicPreset::prepare(preset, cancelled)?,
+                json!({"groups":1, "imported":20}),
+            ))
+        })?;
+    host.execute(run, cancel)
+}
+
+#[test]
+fn selected_instrument_is_direct_one_shot_confirmed_and_undoable_with_followup_edits() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:'change',run(){
+        if (typeof nota.import_sfz !== 'undefined' || nota.list().some(r => r.name === 'import_sfz'))
+            throw Error("unselected import");
+        const desc = nota.describe('import_sf2');
+        const report = nota.import_sf2({path:'ndms-mosaic:selection',preset:'0:4'});
+        const trackId = report.trackId;
+        const edited = nota.set_mosaic_group({trackId, group:0, name:'Synthetic edit'});
+        const volume = nota.get_device_state({device:{track:trackId, chain:'instrument'},raw:true})
+            .parameters.find(row => row.id === 'release').value;
+        return [report, edited, Math.round(volume * 100), desc.properties.path.description.includes('ndms-mosaic:selection')];
+    }});"#;
+    assert!(stage(&host, &session, source, &cancel).is_err());
+    let run = stage_selected(&host, &session, "import_sf2", source, &cancel).unwrap();
+    assert!(run.mosaic_destination().is_some());
+    assert!(host.commit(&mut session, run, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    let run = stage_selected(&host, &session, "import_sf2", source, &cancel).unwrap();
+    let (target, zones) = run.mosaic_destination().unwrap();
+    assert_eq!(zones, 20);
+    assert!(session.track_index(target).is_none());
+    let track = u64::from(target);
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, run, &cancel)
+        .unwrap();
+    assert_eq!(
+        result.result,
+        json!([{"trackId":track,"groups":1,"imported":20},"10 roots · rr 2",78,true])
+    );
+    let after = session.document().manifest().clone();
+    assert_eq!(session.document().sample_files().count(), 20);
+    let undo = session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(undo).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let replace = format!(
+        r#"tool({{can:'change',run(){{
+        return nota.import_sfz({{path:'ndms-mosaic:selection',trackId:{track}}}).trackId;
+    }}}});"#
+    );
+    let run = stage_selected(&host, &session, "import_sfz", &replace, &cancel).unwrap();
+    assert_eq!(run.mosaic_destination(), Some((target, 20)));
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, run, &cancel)
+        .unwrap();
+    assert_eq!(result.result, json!(track));
+    assert!(session.track_id(1).is_none());
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn selected_instrument_rejects_foreign_paths_selection_and_second_use_without_partial_edits() {
+    let host = host();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let before = session.document().manifest().clone();
+    for body in [
+        "nota.import_sf2({path:'/synthetic/path.sf2'});",
+        "nota.import_sf2({path:'ndms-mosaic:selection',preset:'1:5'});",
+        "nota.import_sf2({path:'ndms-mosaic:selection',trackId:nota.add_audio_track()});",
+        "nota.import_sf2({path:'ndms-mosaic:selection'});nota.import_sf2({path:'ndms-mosaic:selection'});",
+    ] {
+        let source = format!("tool({{can:'change',run(){{nota.set_tempo({{bpm:119}});{body}}}}});");
+        assert!(
+            stage_selected(
+                &host,
+                &session,
+                "import_sf2",
+                &source,
+                &Cancellation::default()
+            )
+            .is_err(),
+            "{body}"
+        );
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn selected_instrument_also_supports_owner_run_plain_scripts_but_not_read_tools() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let cancel = Cancellation::default();
+    let source = "nota.import_sfz({path:'ndms-mosaic:selection'});";
+    let read = format!("tool({{can:'read',run(){{ {source} }}}});");
+    assert!(stage_selected(&host, &session, "import_sfz", &read, &cancel).is_err());
+    assert!(stage(&host, &session, source, &cancel).is_err());
+    let run = stage_selected(&host, &session, "import_sfz", source, &cancel).unwrap();
+    let (target, _) = run.mosaic_destination().unwrap();
+    assert!(session.track_id(0).is_none());
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, run, &cancel)
+        .unwrap();
+    assert_eq!(session.track_id(0), Some(target));
+    session.undo(result.stamp).unwrap();
+    assert!(session.track_id(0).is_none());
+}

@@ -836,6 +836,52 @@ pub(crate) fn apply_rack(
     Ok(true)
 }
 
+fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
+    ndms_instruments::mosaic_program_summary(text)?;
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut snapshot = String::from("mosaic 1\n");
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(record) = fields.next() else {
+            continue;
+        };
+        match record {
+            "file" => snapshot.push_str("file x\n"),
+            "group" | "zone" => {
+                snapshot.push_str(record);
+                // Keep only fields used to compute summaries or validate edits.
+                for field in fields {
+                    if let Some((key, value)) = field.split_once('=')
+                        && matches!(
+                            key,
+                            "f" | "g"
+                                | "klo"
+                                | "khi"
+                                | "vlo"
+                                | "vhi"
+                                | "root"
+                                | "gain"
+                                | "tune"
+                                | "seq"
+                                | "trig"
+                        )
+                        && value.parse::<f64>().is_ok_and(f64::is_finite)
+                    {
+                        snapshot.push(' ');
+                        snapshot.push_str(field);
+                    }
+                }
+                snapshot.push('\n');
+            }
+            _ => {}
+        }
+    }
+    Ok(snapshot)
+}
+
 impl ProjectSession {
     /// Capture Mosaic ordinals and numeric fields for script staging without handing
     /// the worker any file reference, source metadata or saved name.
@@ -860,49 +906,7 @@ impl ProjectSession {
             max_state_bytes,
         )?;
         let text = authoring_program(state.as_deref())?;
-        ndms_instruments::mosaic_program_summary(text)?;
-        if text.is_empty() {
-            return Ok(String::new());
-        }
-
-        let mut snapshot = String::from("mosaic 1\n");
-        for line in text.lines() {
-            let mut fields = line.split_ascii_whitespace();
-            let Some(record) = fields.next() else {
-                continue;
-            };
-            match record {
-                "file" => snapshot.push_str("file x\n"),
-                "group" | "zone" => {
-                    snapshot.push_str(record);
-                    // Keep only fields used to compute summaries or validate edits.
-                    for field in fields {
-                        if let Some((key, value)) = field.split_once('=')
-                            && matches!(
-                                key,
-                                "f" | "g"
-                                    | "klo"
-                                    | "khi"
-                                    | "vlo"
-                                    | "vhi"
-                                    | "root"
-                                    | "gain"
-                                    | "tune"
-                                    | "seq"
-                                    | "trig"
-                            )
-                            && value.parse::<f64>().is_ok_and(f64::is_finite)
-                        {
-                            snapshot.push(' ');
-                            snapshot.push_str(field);
-                        }
-                    }
-                    snapshot.push('\n');
-                }
-                _ => {}
-            }
-        }
-        Ok(snapshot)
+        script_mosaic_snapshot(text)
     }
 
     pub fn edit_mosaic_group(

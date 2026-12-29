@@ -99,43 +99,57 @@ fn mosaic_import_windows_rejects_unapproved_and_linked_files() {
     assert!(inputs.open().is_err());
 }
 
+pub(crate) fn synthetic_selection(
+    directory: &std::path::Path,
+    format: MosaicImportFormat,
+    stamp: Stamp,
+) -> Selection {
+    let root = fs::canonicalize(directory).unwrap();
+    let source = root.join(match format {
+        MosaicImportFormat::Sf2 => "original.sf2",
+        MosaicImportFormat::Sfz => "original.sfz",
+    });
+    let mut inputs = Inputs {
+        source,
+        format,
+        dependencies: BTreeMap::new(),
+    };
+    let options = match format {
+        MosaicImportFormat::Sf2 => {
+            fs::write(&inputs.source, soundfont_fixture::synthetic_sf2()).unwrap();
+            "Synthetic".into()
+        }
+        MosaicImportFormat::Sfz => {
+            fs::write(&inputs.source, "<region> sample=layers/original.wav key=60").unwrap();
+            let layers = root.join("layers");
+            fs::create_dir(&layers).unwrap();
+            let wav = layers.join("original.wav");
+            Audio {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| [((i % 96) as f32 - 48.0) * 0.005; 2])
+                    .collect(),
+            }
+            .write_wav_with_channels(&wav, 1)
+            .unwrap();
+            inputs.add_dependencies(vec![wav]).unwrap();
+            String::new()
+        }
+    };
+    Selection {
+        inputs,
+        stamp,
+        purpose: Purpose::Script,
+        options,
+        error: None,
+    }
+}
+
 #[test]
 fn mosaic_import_saved_projects_reopen_and_render_without_source_files() {
     let output = tempfile::tempdir().unwrap();
     for format in [MosaicImportFormat::Sf2, MosaicImportFormat::Sfz] {
         let fixture = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(fixture.path()).unwrap();
-        let source = root.join(match format {
-            MosaicImportFormat::Sf2 => "original.sf2",
-            MosaicImportFormat::Sfz => "original.sfz",
-        });
-        let mut inputs = Inputs {
-            source,
-            format,
-            dependencies: BTreeMap::new(),
-        };
-        let options = match format {
-            MosaicImportFormat::Sf2 => {
-                fs::write(&inputs.source, soundfont_fixture::synthetic_sf2()).unwrap();
-                MosaicImportOptions::Sf2("Synthetic".into())
-            }
-            MosaicImportFormat::Sfz => {
-                fs::write(&inputs.source, "<region> sample=layers/original.wav key=60").unwrap();
-                let layers = root.join("layers");
-                fs::create_dir(&layers).unwrap();
-                let wav = layers.join("original.wav");
-                Audio {
-                    sample_rate: 48_000,
-                    frames: (0..4800)
-                        .map(|i| [((i % 96) as f32 - 48.0) * 0.005; 2])
-                        .collect(),
-                }
-                .write_wav_with_channels(&wav, 1)
-                .unwrap();
-                inputs.add_dependencies(vec![wav]).unwrap();
-                MosaicImportOptions::Sfz(String::new())
-            }
-        };
         let document = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,
@@ -146,6 +160,9 @@ fn mosaic_import_saved_projects_reopen_and_render_without_source_files() {
             }))
             .unwrap();
         let mut session = ProjectSession::new(document);
+        let selection = synthetic_selection(fixture.path(), format, session.stamp());
+        let inputs = selection.inputs;
+        let options = inputs.options(selection.options);
         let target = session
             .prepare_mosaic_program(session.stamp(), session.track_id(0))
             .unwrap();

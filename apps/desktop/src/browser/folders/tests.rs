@@ -418,3 +418,149 @@ fn f2085_defaults_suggest_picker_locations_without_registering_folders() {
     );
     assert!(!reopened.state.in_approved_folder(&unrelated_sample));
 }
+
+#[test]
+fn f2085_using_default_folders_requires_a_click_and_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let projects = folder(&folder(&root, "書類"), "NDMS Projects");
+    let project = projects.join("Demo.nota");
+    ndms_storage::save_as(&ProjectDocument::new(), &project).unwrap();
+    let music = folder(&root, "Relocated audio");
+    let samples = music.join("Musik/NDMS Samples");
+    #[cfg(unix)]
+    let suggested_samples = {
+        let alias = root.join("Known Music folder");
+        std::os::unix::fs::symlink(&music, &alias).unwrap();
+        alias.join("Musik/NDMS Samples")
+    };
+    #[cfg(not(unix))]
+    let suggested_samples = samples.clone();
+    let state = root.join("state");
+    let open = |tab| {
+        let mut browser = Browser::open(&state, tab);
+        assert!(
+            browser
+                .state
+                .library_locations
+                .set(super::super::user_dirs::Locations {
+                    projects: Some(projects.clone()),
+                    samples: Some(suggested_samples.clone()),
+                })
+                .is_ok()
+        );
+        browser.state.set_known_projects(std::iter::empty(), true);
+        browser
+    };
+
+    let mut browser = open(Tab::Settings);
+    let frame = browser.frame(Vec::new());
+    assert!(!samples.exists());
+    assert!(!browser.state.can_open_project(&project, false));
+    assert!(!state.join("browser/settings.json").exists());
+
+    browser.click(&frame, "Use default folder", 0);
+    browser.wait_for_scans();
+    assert!(samples.is_dir());
+    assert!(browser.state.in_approved_folder(&samples.join("Drum.wav")));
+    assert!(!browser.state.can_open_project(&project, false));
+    let frame = browser.frame(Vec::new());
+    assert!(!has_label(&frame, "Use default folder"));
+    browser.click(&frame, "Projects", 0);
+
+    let frame = browser.frame(Vec::new());
+    assert!(has_label(&frame, "Projects folder…"));
+    assert!(!has_label(&frame, "Demo"));
+    browser.click(&frame, "Use default folder", 0);
+    assert!(browser.state.can_open_project(&project, false));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = browser.frame(Vec::new());
+        assert!(!has_label(&frame, "Use default folder"));
+        if has_label(&frame, "Demo") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "default project did not appear");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut reopened = open(Tab::Projects);
+    assert!(reopened.state.can_open_project(&project, false));
+    assert!(reopened.state.in_approved_folder(&samples.join("Drum.wav")));
+    assert!(!has_label(
+        &reopened.frame(Vec::new()),
+        "Use default folder"
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f2085_rejects_existing_non_unicode_symlink_targets() {
+    reject_invalid_library_target(true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f2085_rejects_dangling_symlink_to_non_unicode_path() {
+    reject_invalid_library_target(false);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reject_invalid_library_target(target_exists: bool) {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let invalid = root.join(std::ffi::OsStr::from_bytes(b"Relocated-\xff"));
+    if target_exists {
+        fs::create_dir(&invalid).unwrap();
+    }
+    let alias = root.join("Known Folder");
+    symlink(&invalid, &alias).unwrap();
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Settings);
+    assert!(
+        browser
+            .state
+            .library_locations
+            .set(super::super::user_dirs::Locations {
+                projects: Some(alias.join("NDMS Projects")),
+                samples: Some(alias.join("NDMS Samples")),
+            })
+            .is_ok()
+    );
+    for request in [
+        Request::UseDefaultProjectsFolder,
+        Request::UseDefaultSamplesFolder,
+    ] {
+        browser.state.requests.push(request);
+        let error = browser
+            .state
+            .pump(&browser.ctx, &mut browser.session, None, 0.0)
+            .unwrap_err();
+        if target_exists {
+            assert!(error.contains("must have a Unicode path"), "{error}");
+            assert!(fs::read_dir(&invalid).unwrap().next().is_none());
+        } else {
+            assert!(
+                error.contains("Could not use the default folder"),
+                "{error}"
+            );
+            assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+            assert!(!invalid.exists());
+        }
+    }
+    assert!(browser.state.preferences.projects_folder.is_none());
+    assert!(browser.state.preferences.roots.is_empty());
+    assert!(!state.join("browser/settings.json").exists());
+
+    let valid = folder(&root, "Valid projects");
+    browser.state.set_projects_folder(&valid).unwrap();
+    assert!(browser.state.set_projects_folder(&alias).is_err());
+    browser.frame(Vec::new());
+    let reopened = Browser::open(&state, Tab::Projects);
+    assert_eq!(
+        reopened.state.project_picker_directory(),
+        Some(valid.as_path())
+    );
+}

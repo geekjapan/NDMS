@@ -79,6 +79,17 @@ pub(super) fn prepare(
     }))
 }
 
+pub(crate) fn supports_authored_parameter(
+    index: usize,
+    authored: impl FnOnce(usize) -> Option<f32>,
+) -> bool {
+    supports_parameter(index, authored(24).unwrap_or(DEFAULTS[24]).clamp(0.0, 1.0))
+}
+
+fn supports_parameter(index: usize, pattern_retrigger: f32) -> bool {
+    index < DEFAULTS.len() && !matches!(index, 24 | 27) && (index != 16 || pattern_retrigger < 0.5)
+}
+
 struct Shutter {
     params: [f32; VIEW + 1],
     rate: f64,
@@ -835,9 +846,7 @@ impl Processor for Shutter {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count()
-            && !matches!(index, 24 | 27)
-            && (index != 16 || self.params[24] < 0.5)
+        supports_parameter(index as usize, self.params[24])
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {

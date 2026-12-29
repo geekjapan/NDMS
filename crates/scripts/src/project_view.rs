@@ -56,6 +56,8 @@ pub(crate) struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) midi_controller: Option<crate::controller::ControlOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) theme_actions: Option<crate::theme::ActionOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_live: Option<String>,
@@ -65,6 +67,8 @@ pub(crate) struct ProjectView {
     pub(crate) shared_sources: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sample_import: Option<crate::sample_info::import::Descriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mosaic_import: Option<crate::mosaic::import::Descriptor>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,
@@ -295,6 +299,16 @@ impl Track {
         ] {
             for (index, device) in devices.0.iter_mut().flatten().enumerate() {
                 device.id = session.device_id(track_id, family, index);
+                if family == DeviceKind::Midi
+                    && let Some(id) = device.id
+                    && let Some((target, parameter)) = session.arp_cc_transfer_candidate(id)
+                {
+                    device.arp_cc_target = Some(ArpCcTarget {
+                        target,
+                        parameter,
+                        initially_mappable: session.arp_cc_transfer_target(id).is_some(),
+                    });
+                }
             }
         }
         if self.kind == "instrument" && self.editable_instrument {
@@ -381,6 +395,8 @@ impl DeviceChain {
 pub(crate) struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arp_cc_target: Option<ArpCcTarget>,
     pub(crate) kind: i32,
     pub(crate) hosted: bool,
     pub(crate) name: Option<String>,
@@ -392,10 +408,18 @@ pub(crate) struct Device {
     pub(crate) rack: Option<InsertRack>,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct ArpCcTarget {
+    pub(crate) target: DeviceId,
+    pub(crate) parameter: usize,
+    pub(crate) initially_mappable: bool,
+}
+
 impl Device {
     pub(crate) fn capture(node: &Value, kind_field: &str) -> Self {
         Self {
             id: None,
+            arp_cc_target: None,
             kind: node[kind_field]
                 .as_i64()
                 .and_then(|value| i32::try_from(value).ok())
@@ -778,6 +802,7 @@ impl ProjectView {
             let index = devices.len();
             devices.push(Device {
                 id: None,
+                arp_cc_target: None,
                 kind,
                 hosted: false,
                 name: None,

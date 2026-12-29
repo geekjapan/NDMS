@@ -3204,9 +3204,12 @@ impl Playback {
                 self.mixer_levels.clear();
             }
         }
-        if let Some(action) = &self.device_action {
-            action.cancel_if_stale(output.control(), session);
-        }
+        device_actions::Pending::poll_permission(
+            &mut self.device_action,
+            output.control(),
+            session,
+            unavailable,
+        );
         let (launches, superseded_strata) = poll_studio(
             output.control(),
             session,

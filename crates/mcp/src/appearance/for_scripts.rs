@@ -8,6 +8,54 @@ use serde_json::{Value, json};
 use super::{AppearanceLook, AppearanceView, ThemeTemplates, theme_selection};
 use crate::{Toolsets, host_request::HostPublications, local_catalog::LocalCatalogs, tools};
 
+/// Bind just the six appearance operations offered to local scripts.
+pub fn bind_script_theme_arguments(name: &str, args: &mut Value) -> Result<(), String> {
+    if !matches!(
+        name,
+        "set_look"
+            | "apply_theme"
+            | "try_on_theme"
+            | "revert_try_on"
+            | "save_theme"
+            | "preview_theme"
+    ) {
+        return Err("Unknown script appearance operation".into());
+    }
+    let toolsets = Toolsets::default();
+    tools::catalog(&toolsets)
+        .find(|tool| tool.name == name)
+        .ok_or("Missing appearance tool")?
+        .bind(args)?;
+    if name == "save_theme" && args["overwrite"] == true {
+        return Err("Choose a new destination for the theme".into());
+    }
+    Ok(())
+}
+
+/// Recheck worker arguments against the same typed requests as the desktop MCP host.
+pub fn parse_script_theme_action(
+    name: &str,
+    args: &Value,
+    user_themes: Option<&super::UserThemeView>,
+) -> Result<crate::HostAction, String> {
+    use super::{AppearanceAction, ThemeAction};
+    use crate::HostAction;
+    let mut args = args.clone();
+    bind_script_theme_arguments(name, &mut args)?;
+    match name {
+        "set_look" | "apply_theme" => {
+            AppearanceAction::parse(name, &args, user_themes).map(HostAction::Appearance)
+        }
+        "preview_theme" => crate::ThemePreview::parse(&args)?
+            .map(|preview| HostAction::Theme(ThemeAction::Render(preview)))
+            .map_err(|report| format!("Invalid theme preview {report}")),
+        "try_on_theme" | "revert_try_on" | "save_theme" => ThemeAction::from_call(name, &args)
+            .map(HostAction::Theme)
+            .map_err(|report| format!("Invalid theme request {report}")),
+        _ => Err("Unknown script appearance operation".into()),
+    }
+}
+
 impl HostPublications {
     pub(crate) fn set_appearance_view(&mut self, view: Option<AppearanceView>) {
         if view.is_none() {
@@ -161,6 +209,52 @@ mod script_theme_tests {
             "formatVersion":1,"id":look.theme_id(),"name":look.label(),"kind":"dark","colors":colors,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn script_theme_actions_bind_and_parse_only_the_reviewed_contracts() {
+        use crate::{AppearanceAction, HostAction, ThemeAction};
+        let parse =
+            |operation: &str, args: Value| parse_script_theme_action(operation, &args, None);
+        let draft = stock_theme(AppearanceLook::New, "#253040");
+        let args = json!({"theme":draft.data().to_string()});
+        assert_eq!(
+            parse("set_look", json!({"look":"Classic"})).unwrap(),
+            HostAction::Appearance(AppearanceAction::SetLook(AppearanceLook::Classic))
+        );
+        assert_eq!(
+            parse("apply_theme", json!({"id":"ndms-studio"})).unwrap(),
+            HostAction::Appearance(AppearanceAction::ApplyTheme(AppearanceLook::New))
+        );
+        assert!(matches!(
+            parse("preview_theme", args.clone()),
+            Ok(HostAction::Theme(ThemeAction::Render(_)))
+        ));
+        assert!(matches!(
+            parse("try_on_theme", args.clone()),
+            Ok(HostAction::Theme(ThemeAction::TryOn(_)))
+        ));
+        assert!(matches!(
+            parse("save_theme", args.clone()),
+            Ok(HostAction::Theme(ThemeAction::Save(_)))
+        ));
+        assert_eq!(
+            parse("revert_try_on", json!({})).unwrap(),
+            HostAction::Theme(ThemeAction::Revert)
+        );
+        for (name, args) in [
+            ("apply_theme", json!({"id":"not-in-this-catalog"})),
+            (
+                "save_theme",
+                json!({"theme":args["theme"],"overwrite":true}),
+            ),
+            ("try_on_theme", json!({"theme":"unreadable"})),
+            ("set_look", json!({"look":"unknown"})),
+            ("revert_try_on", json!({"theme":"extra"})),
+            ("get_theme", json!({})),
+        ] {
+            assert!(parse(name, args).is_err(), "{name}");
+        }
     }
 
     #[test]

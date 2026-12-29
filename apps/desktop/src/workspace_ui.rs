@@ -48,7 +48,7 @@ mod transport_readouts_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
-pub(crate) use theme_offscreen::render_theme;
+pub(crate) use theme_offscreen::{ScriptPreviews, render_theme};
 
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
 
@@ -81,6 +81,17 @@ const MIXER_WINDOW_ID: &str = "detached-mixer";
 impl Desktop {
     pub(super) fn arrangement_visible(&self) -> bool {
         self.view == View::Arrangement && !self.clip_maximized && !self.show_welcome
+    }
+
+    pub(super) fn show_workspace_view(&mut self, view: View, ctx: &Context) {
+        self.clip_maximized = false;
+        self.view = view;
+        self.cancel_hidden_automation();
+        self.browser.set_modular_context(view == View::Modular);
+        if view == View::Modular {
+            self.studio.focus_detached_modular();
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     fn cancel_hidden_automation(&mut self) {

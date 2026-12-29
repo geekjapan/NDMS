@@ -2,11 +2,14 @@
 
 #[path = "offscreen/raster.rs"]
 mod raster;
+#[path = "offscreen/script_previews.rs"]
+mod script_previews;
+pub(crate) use script_previews::ScriptPreviews;
 
 use std::sync::Arc;
 
 use eframe::egui::{self, Context, Pos2, Rect, vec2};
-use ndms_mcp::{AppearanceLook, HostRequestError, ThemePreview, ThemePreviewSurface};
+use ndms_mcp::{AppearanceLook, HostRequestError, ThemeDraft, ThemePreview, ThemePreviewSurface};
 use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 use serde_json::json;
@@ -23,9 +26,19 @@ use self::raster::Canvas;
 
 pub(crate) fn render_theme(
     preview: &ThemePreview,
-    owner_look: AppearanceLook,
+    owner_look: (AppearanceLook, theme::Appearance),
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Vec<u8>>, HostRequestError> {
+    render_surfaces(preview, owner_look, cancelled, Canvas::png)
+}
+
+fn render_surfaces<T>(
+    preview: &ThemePreview,
+    owner_look: (AppearanceLook, theme::Appearance),
+    cancelled: impl Fn() -> bool,
+    finish: impl Fn(Canvas) -> Result<T, HostRequestError>,
+) -> Result<Vec<T>, HostRequestError> {
+    let (owner_look, appearance) = owner_look;
     let look = preview.look.unwrap_or(owner_look);
     let classic = look == AppearanceLook::Classic;
     let templates = theme::templates();
@@ -51,54 +64,77 @@ pub(crate) fn render_theme(
             if cancelled() {
                 return Err(HostRequestError::Disconnected);
             }
-            let ctx = Context::default();
-            theme::install_offscreen(&ctx, classic);
-            ctx.style_mut(|style| style.animation_time = 0.0);
-            let _skin = theme::SkinPreview::apply(&ctx, look, theme, preview.theme_accent)
-                .ok_or(HostRequestError::Unavailable)?;
-            let mut desktop = sample_desktop(classic, surface);
-            let [width, height] = dimensions(surface);
-            let mut canvas = Canvas::new([width, height], ctx.style().visuals.panel_fill);
-            let screen = Some(Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(width as f32, height as f32),
-            ));
-            for frame in 0..3 {
-                let output = ctx.run(
-                    egui::RawInput {
-                        screen_rect: screen,
-                        max_texture_side: Some(1024),
-                        time: Some(f64::from(frame) / 60.0),
-                        ..Default::default()
-                    },
-                    |ctx| draw(&mut desktop, ctx, surface),
-                );
-                canvas.update_textures(output.textures_delta)?;
-                if frame == 2 {
-                    canvas.paint(
-                        ctx.tessellate(output.shapes, output.pixels_per_point),
-                        &cancelled,
-                    )?;
-                }
-            }
-            canvas.png()
+            render_surface(
+                &Context::default(),
+                surface,
+                look,
+                theme,
+                if preview.theme_accent || appearance.accent == theme::Accent::Orange {
+                    None
+                } else {
+                    Some(appearance)
+                },
+                &cancelled,
+            )
+            .and_then(&finish)
         })
         .collect()
 }
 
-fn dimensions(surface: ThemePreviewSurface) -> [usize; 2] {
+fn render_surface(
+    ctx: &Context,
+    surface: ThemePreviewSurface,
+    look: AppearanceLook,
+    theme: &ThemeDraft,
+    accent: Option<theme::Appearance>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Canvas, HostRequestError> {
+    let classic = look == AppearanceLook::Classic;
+    theme::apply_appearance(ctx, classic, accent.unwrap_or_default());
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let _skin = theme::SkinPreview::apply(ctx, look, theme, accent.is_none())
+        .ok_or(HostRequestError::Unavailable)?;
+    let mut desktop = sample_desktop(classic, surface);
+    let (_, [width, height]) = surface_info(surface);
+    let mut canvas = Canvas::new([width, height], ctx.style().visuals.panel_fill);
+    let screen = Some(Rect::from_min_size(
+        Pos2::ZERO,
+        vec2(width as f32, height as f32),
+    ));
+    for frame in 0..3 {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                max_texture_side: Some(1024),
+                time: Some(f64::from(frame) / 60.0),
+                ..Default::default()
+            },
+            |ctx| draw(&mut desktop, ctx, surface),
+        );
+        canvas.update_textures(output.textures_delta)?;
+        if frame == 2 {
+            canvas.paint(
+                ctx.tessellate(output.shapes, output.pixels_per_point),
+                cancelled,
+            )?;
+        }
+    }
+    Ok(canvas)
+}
+
+fn surface_info(surface: ThemePreviewSurface) -> (&'static str, [usize; 2]) {
     use ThemePreviewSurface::*;
     match surface {
-        Overview => [1200, 710],
-        TopBar => [1200, 68],
-        Arrangement => [1200, 430],
-        Mixer => [900, 197],
-        DeviceRack => [550, 420],
-        PianoRoll => [1000, 385],
-        Browser => [260, 355],
-        Preferences => [570, 620],
-        Menu => [320, 360],
-        Dialog => [480, 240],
+        Overview => ("Overview", [1200, 710]),
+        TopBar => ("Top Bar", [1200, 68]),
+        Arrangement => ("Arrangement", [1200, 430]),
+        Mixer => ("Mixer", [900, 197]),
+        DeviceRack => ("Device Rack", [550, 420]),
+        PianoRoll => ("Piano Roll", [1000, 385]),
+        Browser => ("Browser", [260, 355]),
+        Preferences => ("Preferences", [570, 620]),
+        Menu => ("Menu", [320, 360]),
+        Dialog => ("Dialog", [480, 240]),
     }
 }
 

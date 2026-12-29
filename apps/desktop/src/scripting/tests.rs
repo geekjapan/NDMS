@@ -454,6 +454,7 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
         result,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller: None,
+        mosaic_label: None,
         sample: None,
     });
 
@@ -1678,6 +1679,7 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
         result,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller: None,
+        mosaic_label: None,
         sample: None,
     });
 
@@ -1754,6 +1756,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             result,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller: None,
+            mosaic_label: None,
             sample: None,
         }
     };
@@ -2765,7 +2768,7 @@ fn confirmed_script_cancels_only_the_matching_pending_launch_on_silent_output() 
             }
             if app.playback.playing
                 && app.scripts.pending.is_none()
-                && !matches!(&app.scripts.feedback,Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingSession(_)))
+                && !matches!(&app.scripts.feedback,Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingPlayback(_)))
                 && let Ok(state) = app.playback.studio_runtime(&ws.session, false).launch
                 && let Some(slots) = state.slots
                 && slots.active.is_empty()
@@ -2856,6 +2859,181 @@ fn confirmed_script_cancels_only_the_matching_pending_launch_on_silent_output() 
             json!(false)
         );
     }
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn confirmed_script_device_command_waits_for_the_matching_callback() {
+    let (_root, _, original) = fixture(
+        br#"tool({can:"change",params:{target:int(0,2,0)},run({target}){
+        const track = nota.get_overview().tracks[0].id;
+        if (target === 1) return nota.run_device_action({device:{track:0,chain:"audio"},id:1});
+        if (target === 2) return nota.run_device_action({device:{track,chain:"midi"},action:"restart"});
+        return nota.run_device_action({device:{track,chain:"audio"},id:0});
+    }});"#,
+    );
+    let mut manifest = original.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":3}],"midiEffects":[{"kind":0}]}]);
+    manifest["master"] = json!({"devices":[{"builtinKind":14}]});
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    let mut ws = crate::Workspace::new(
+        original.document().with_manifest(manifest).unwrap(),
+        &ctx,
+        false,
+    );
+    ws.assets.validation = Some(Ok(0));
+    let stamp = ws.session.stamp();
+    let track = ws.session.track_id(0).unwrap();
+    app.workspace = Some(ws);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    let review = |app: &mut crate::Desktop, target: usize, confirm| {
+        app.scripts.review.as_mut().unwrap().arguments = json!({"target":target}).to_string();
+        dispatch(app, Intent::Run);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.scripts.pending.is_some() {
+            app.scripts
+                .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let request = app.scripts.confirmation.as_ref().unwrap();
+        let action = request.staged.transport_action().unwrap();
+        let prompt = playback_prompt(&app.workspace.as_ref().unwrap().session, action).0;
+        assert!(
+            prompt.contains(
+                [
+                    "Clear the delay loop on track 1, audio insert 1",
+                    "Reset loudness on master, audio insert 1",
+                    "Restart the Arp on track 1, MIDI effect 1",
+                ][target]
+            ),
+            "{prompt}"
+        );
+        let id = request.id;
+        dispatch(app, Intent::ResolveEdits { id, confirm });
+        assert!(app.scripts.confirmation.is_none());
+    };
+    review(&mut app, 0, true);
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    app.playback
+        .prepare_test_output(&ctx, &app.workspace.as_ref().unwrap().session, None)
+        .unwrap();
+    let wait = |app: &mut crate::Desktop| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let ws = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.,
+                Default::default(),
+                |_| panic!("no launcher event"),
+            );
+            app.scripts.poll(&mut ws.session, &ctx);
+            if !app.playback.preparing
+                && app.playback.studio_ready(&ws.session)
+                && !matches!(app.scripts.feedback.as_ref(),Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingPlayback(_)))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&mut app);
+    review(&mut app, 0, false);
+    assert!(
+        !matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingPlayback(_)))
+    );
+    review(&mut app, 0, true);
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingPlayback(_)))
+    );
+    let command = ndms_scripts::ProcessorCommand::Audio {
+        kind: 3,
+        id: 0,
+        int_arg: 0,
+        float_arg: 0.0,
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(
+        app.playback
+            .script_device_action(session, track, 0, command)
+            .is_err()
+    );
+    app.playback.withdraw_mcp_device_action();
+    wait(&mut app);
+    if let Some(Err(message)) = &app.scripts.feedback {
+        panic!("{message}");
+    }
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect,CompletionEffect::Playback))
+    );
+    for target in [1, 2] {
+        review(&mut app, target, true);
+        wait(&mut app);
+        assert!(
+            matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect,CompletionEffect::Playback))
+        );
+    }
+    review(&mut app, 0, true);
+    app.playback.withdraw_device_action();
+    wait(&mut app);
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    // Hold the callback until after the owner revokes approval.
+    use ndms_engine::{BuiltinDeviceAction, DeviceAction, EffectId, NodeId, Renderer};
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let (mut control, mut callback) = ndms_realtime::connect(
+        Renderer::prepare(app.workspace.as_ref().unwrap().session.document(), 48000).unwrap(),
+        graph,
+    );
+    let id = control
+        .submit_device_action(
+            graph,
+            BuiltinDeviceAction::Audio {
+                effect: EffectId {
+                    node: NodeId::Track(0),
+                    slot: Some(0),
+                },
+                kind: 3,
+                action: DeviceAction {
+                    id: 0,
+                    index: 0,
+                    value: 0.0,
+                },
+            },
+        )
+        .unwrap();
+    let approval = app.scripts.review.as_mut().unwrap();
+    assert!(approval.device_command.is_some());
+    approval.device_command = Some(control.device_action_permit(id));
+    dispatch(&mut app, Intent::Revoke);
+    callback.process(&mut []);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, id);
+    assert_eq!(receipt.outcome, ndms_realtime::SessionOutcome::Superseded);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
 
@@ -2968,7 +3146,7 @@ fn confirmed_script_launches_and_returns_a_single_session_slot() {
     assert!(!app.playback.playing);
     review(&mut app, launch, true);
     assert!(
-        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect, CompletionEffect::AwaitingSession(_)))
+        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect, CompletionEffect::AwaitingPlayback(_)))
     );
     wait(&mut app, true);
     app.scripts
@@ -3067,5 +3245,140 @@ fn confirmed_loop_record_mode_changes_keep_transport_and_project_untouched() {
         let session = &desktop.workspace.as_ref().unwrap().session;
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_reviewed_mosaic_import_waits_for_confirmation_and_undoes_the_entire_run() {
+    use crate::mcp_host::mosaic_import::tests::synthetic_selection;
+    use ndms_mcp::MosaicImportFormat;
+
+    for (format, operation) in [
+        (MosaicImportFormat::Sf2, "import_sf2"),
+        (MosaicImportFormat::Sfz, "import_sfz"),
+    ] {
+        let source = format!(
+            r#"tool({{can:'change',run(){{
+            const trackId = nota.get_overview().tracks[1]?.id ?? nota.add_instrument_track({{kind:17}});
+            const report = nota.{operation}({{path:'ndms-mosaic:selection',trackId}});
+            nota.set_mosaic_zone({{trackId:report.trackId,zone:0,root:'65'}});
+            nota.set_tempo({{bpm:113}});
+            return report;
+        }}}});"#
+        );
+        let (_project, _, mut session) = fixture(source.as_bytes());
+        let replacing = format == MosaicImportFormat::Sfz;
+        if replacing {
+            let mut manifest = session.document().manifest().clone();
+            manifest["tracks"] = json!([{"type":0,"name":"Audio"},{"type":1,"name":"Reed","instrument":{"kind":17}}]);
+            session.replace(session.document().with_manifest(manifest).unwrap());
+        }
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut panel = ScriptPanel::default();
+        panel.sync_project(&session);
+        for intent in [Intent::Review(0), Intent::Approve] {
+            panel
+                .handle(intent, &mut session, &ctx, ScriptTransport::default())
+                .unwrap();
+        }
+        wait_for_approval(&mut panel, &mut session, &ctx);
+        for confirm in [false, true] {
+            let media = tempfile::tempdir().unwrap();
+            panel.review.as_mut().unwrap().mosaic_import =
+                Some(synthetic_selection(media.path(), format, stamp));
+            panel
+                .handle(Intent::Run, &mut session, &ctx, ScriptTransport::default())
+                .unwrap();
+            assert!(panel.review.as_ref().unwrap().mosaic_import.is_none());
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while panel.pending.is_some() {
+                assert!(Instant::now() < deadline);
+                panel.poll(&mut session, &ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(Err(error)) = &panel.feedback {
+                panic!("{error}")
+            }
+            let pending = panel.confirmation.as_ref().unwrap();
+            let (track, zones) = pending.staged.mosaic_destination().unwrap();
+            assert_eq!(zones, 1);
+            assert!(
+                pending
+                    .run
+                    .mosaic_label
+                    .as_deref()
+                    .unwrap()
+                    .contains("original.")
+            );
+            assert_eq!(session.track_index(track), replacing.then_some(1));
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+            drop(media);
+            let action = Intent::ResolveEdits {
+                id: pending.id,
+                confirm,
+            };
+            let analysis = crate::analysis::AnalysisPanel::default();
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui, &session, false, None, &analysis, None);
+                });
+            });
+            let expected = if replacing {
+                "Replace the Mosaic program on track 2 (Reed)?"
+            } else {
+                "Import the selected instrument into a new Mosaic track?"
+            };
+            let update = frame.platform_output.accesskit_update.unwrap();
+            for label in [expected, "Confirm import and edits"] {
+                assert!(
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label().or(node.value()) == Some(label)),
+                    "missing prompt: {label}"
+                );
+            }
+            let outcome = panel.handle(action, &mut session, &ctx, ScriptTransport::default());
+            assert!(panel.confirmation.is_none());
+            if !confirm {
+                assert!(outcome.is_err());
+                assert_eq!(session.stamp(), stamp);
+                assert!(!session.can_undo());
+                continue;
+            }
+            outcome.unwrap();
+            let report = &panel
+                .feedback
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .outcome
+                .result;
+            assert_eq!(report["trackId"], u64::from(track));
+            assert_eq!(report["imported"], 1);
+            assert!(!report.to_string().contains("Synthetic"));
+            assert!(!report.to_string().contains("original"));
+            let after = session.document().manifest().clone();
+            assert_eq!(after["transport"]["bpm"], 113.);
+            assert!(
+                session
+                    .script_mosaic_snapshot(track, 131072)
+                    .unwrap()
+                    .contains("root=65")
+            );
+            let undo = session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+            session.redo(undo).unwrap();
+            assert_eq!(session.document().manifest(), &after);
+        }
     }
 }

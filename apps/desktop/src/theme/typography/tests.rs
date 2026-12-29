@@ -9,7 +9,7 @@ use crate::theme;
 
 pub(super) type Lookup = fn(&str) -> Option<Arc<FontData>>;
 
-fn mock_fonts(ctx: &egui::Context) {
+pub(crate) fn mock_fonts(ctx: &egui::Context) {
     let lookup: Lookup = |name| {
         assert!(
             !name.contains('/'),
@@ -141,4 +141,177 @@ fn skin_fonts_apply_to_labels_headings_and_values_and_revert_live() {
     assert_eq!(widths(&ctx, root), [words, heading, words, code]);
     drop(active);
     assert_eq!(widths(&ctx, root), [words, heading, code, code]);
+}
+
+#[test]
+fn f1916_font_swaps_preserve_the_shared_atlas_between_root_and_detached_frames() {
+    use eframe::egui::{Align2, ColorImage, FullOutput, ImageData, Pos2, Shape, TextureId};
+    use ndms_mcp::AppearanceAction;
+
+    fn apply_atlas(atlas: &mut Option<ColorImage>, output: &FullOutput) {
+        for (_, delta) in output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| *id == TextureId::default())
+        {
+            let ImageData::Color(image) = &delta.image;
+            if let Some([x, y]) = delta.pos {
+                let atlas = atlas.as_mut().unwrap();
+                for row in 0..image.size[1] {
+                    let start = x + (y + row) * atlas.size[0];
+                    let source = row * image.size[0];
+                    atlas.pixels[start..start + image.size[0]]
+                        .copy_from_slice(&image.pixels[source..source + image.size[0]]);
+                }
+            } else {
+                *atlas = Some((**image).clone());
+            }
+        }
+    }
+
+    fn check_glyphs(output: &FullOutput, backend: &ColorImage, expected: &ColorImage) {
+        for shape in &output.shapes {
+            let Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            for glyph in text.galley.rows.iter().flat_map(|row| &row.glyphs) {
+                let [x, y] = glyph.uv_rect.min.map(usize::from);
+                let [right, bottom] = glyph.uv_rect.max.map(usize::from);
+                for row in y..bottom {
+                    let actual = row * backend.size[0];
+                    let wanted = row * expected.size[0];
+                    assert!(
+                        backend.pixels[actual + x..actual + right]
+                            == expected.pixels[wanted + x..wanted + right],
+                        "atlas pixels for glyph {:?}",
+                        glyph.chr,
+                    );
+                }
+            }
+        }
+    }
+
+    fn painted_widths(output: &FullOutput) -> Vec<f32> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "12.30 dB" => Some(text.galley.size().x),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let ctx = egui::Context::default();
+    mock_fonts(&ctx);
+    theme::install_offscreen(&ctx, false);
+
+    let root = ViewportId::ROOT;
+    let child = ViewportId::from_hash_of("detached-editor");
+    let fixtures = tempfile::tempdir().unwrap();
+    let path = fixtures.path().canonicalize().unwrap();
+    let themes = path.join("Themes");
+    std::fs::create_dir(&themes).unwrap();
+    let file_theme = |id: &str, font| {
+        let mut file = skin(font).data().clone();
+        file["id"] = json!(id);
+        let file = file.to_string();
+        std::fs::write(themes.join(format!("{id}.json")), &file).unwrap();
+        ThemeDraft::parse(&file).unwrap()
+    };
+    let active = file_theme(
+        "synthetic-fonts",
+        json!({"family":"Example Words", "values":"Example Values"}),
+    );
+    let reversed = file_theme(
+        "synthetic-fonts-reversed",
+        json!({"family":"Example Values", "values":"Example Words"}),
+    );
+    let mut settings = crate::settings::Settings::with_state_root(Some(&path));
+    settings.apply_stored_appearance(&ctx);
+    let paint = |ctx: &egui::Context| {
+        let painter = ctx.debug_painter();
+        for (y, font) in [(30., theme::readable(12.0)), (60., theme::numeric(12.0))] {
+            painter.text(
+                Pos2::new(30., y),
+                Align2::LEFT_TOP,
+                "12.30 dB",
+                font,
+                Color32::WHITE,
+            );
+        }
+    };
+    let reference = egui::Context::default();
+    theme::install_offscreen(&reference, false);
+    let [words, _, values, mono] = widths(&reference, root);
+
+    let mut backend_atlas = None;
+    let mut frame = |selection: Option<AppearanceAction>, relayout| {
+        let mut pending = selection;
+        let mut detached = Vec::new();
+        let mut input = RawInput::default();
+        input.viewports.entry(child).or_default().parent = Some(root);
+        let root_output = ctx.run(input.clone(), |ctx| {
+            let mut child_input = input.clone();
+            child_input.viewport_id = child;
+            let child_output = ctx.run(child_input, paint);
+            detached = painted_widths(&child_output);
+            apply_atlas(&mut backend_atlas, &child_output);
+            check_glyphs(
+                &child_output,
+                backend_atlas.as_ref().unwrap(),
+                &ctx.fonts(|fonts| fonts.image()),
+            );
+
+            paint(ctx);
+            if let Some(selection) = pending.take() {
+                ctx.debug_painter().text(
+                    Pos2::new(30., 90.),
+                    Align2::LEFT_TOP,
+                    "Settings glyphs in the switching pass",
+                    theme::readable(18.0),
+                    Color32::WHITE,
+                );
+                assert!(settings.apply_mcp_appearance(ctx, &selection));
+                if relayout {
+                    ctx.request_discard("settings layout changed");
+                }
+            }
+        });
+        apply_atlas(&mut backend_atlas, &root_output);
+        assert!(
+            backend_atlas.as_ref() == Some(&ctx.fonts(|fonts| fonts.image())),
+            "atlas used to paint root window"
+        );
+        let root = painted_widths(&root_output);
+        assert_eq!(root, detached, "root and detached text in the same frame");
+        root
+    };
+    let stock = frame(None, false);
+    assert_eq!(stock, [words, values]);
+    let mut previous = stock;
+    for (index, (selection, expected)) in [
+        (
+            AppearanceAction::ApplyUserTheme(active.clone()),
+            [mono, words],
+        ),
+        (AppearanceAction::ApplyUserTheme(reversed), [words, mono]),
+        (
+            AppearanceAction::ApplyTheme(AppearanceLook::New),
+            [words, values],
+        ),
+        (AppearanceAction::ApplyUserTheme(active), [mono, words]),
+        (
+            AppearanceAction::ApplyTheme(AppearanceLook::New),
+            [words, values],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(frame(Some(selection), index == 1), previous);
+        previous = frame(None, false);
+        assert_eq!(previous, expected);
+    }
 }

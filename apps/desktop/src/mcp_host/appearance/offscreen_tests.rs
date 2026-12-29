@@ -49,7 +49,7 @@ fn offscreen_theme_preview_through_mcp_sdk() {
             TransportView::default(),
             |_, _| unreachable!(),
             |_, _| unreachable!(),
-            |_, request| reviews.submit(request, stamp, AppearanceLook::New),
+            |_, request| reviews.submit(request, stamp, settings.offscreen_appearance()),
         );
         std::thread::sleep(Duration::from_millis(8));
     };
@@ -57,4 +57,48 @@ fn offscreen_theme_preview_through_mcp_sdk() {
     assert_eq!(owner.document().manifest(), &manifest);
     assert_eq!(owner.stamp(), stamp);
     assert_eq!(settings.mcp_preview_id(), None);
+}
+
+#[test]
+fn private_script_try_on_withdraws_shared_appearance_until_reverted() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let reviews = Reviews {
+        share: true,
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    let mut settings = Settings::default();
+    settings.current.appearance.accent = theme::Accent::Aqua;
+    theme::apply_appearance(&ctx, false, settings.current.appearance);
+    let accent = theme::worn_surface(theme::AMBER, false);
+    assert_ne!(accent, theme::AMBER);
+    reviews.sync_view(&mut server, &settings);
+    let before = server.script_appearance_publication().unwrap();
+    let mut data = theme::templates().studio.data().clone();
+    data["id"] = serde_json::json!("private-test");
+    data["colors"]["Accent"] = serde_json::json!("#CC3366");
+    let draft = ndms_mcp::theme_template(data).unwrap();
+    let grant = std::sync::Arc::new(());
+    assert!(settings.try_script_theme(&ctx, &draft, std::sync::Arc::downgrade(&grant)));
+    assert_eq!(theme::worn_surface(theme::AMBER, false), accent);
+    reviews.sync_view(&mut server, &settings);
+    assert!(!before.is_current());
+    assert!(server.script_appearance_publication().is_none());
+    drop(grant);
+    settings.sync_os_appearance(&ctx);
+    reviews.sync_view(&mut server, &settings);
+    assert!(!before.is_current());
+    assert!(server.script_appearance_publication().unwrap().is_current());
+    let (look, style) = settings.offscreen_appearance();
+    assert_eq!(style.accent, theme::Accent::Aqua);
+    assert_eq!(look, AppearanceLook::New);
+    let mut defaults = Settings::default();
+    theme::apply(&ctx, false);
+    let grant = std::sync::Arc::new(());
+    assert!(defaults.try_script_theme(&ctx, &draft, std::sync::Arc::downgrade(&grant)));
+    assert_eq!(
+        theme::worn_surface(theme::AMBER, false),
+        egui::Color32::from_rgb(0xcc, 0x33, 0x66)
+    );
 }

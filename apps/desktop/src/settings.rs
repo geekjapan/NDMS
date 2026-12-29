@@ -447,7 +447,26 @@ impl Language {
             "Settings…" => "設定…",
             "Settings" => "設定",
             "Graphics" => "グラフィックス",
+            "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Settings: Shortcuts" => "設定：ショートカット",
+            "Finish recording before running this command." => {
+                "録音を終了してから、このコマンドを実行してください。"
+            }
+            "Close the export result before running this command." => {
+                "書き出し結果を閉じてから、このコマンドを実行してください。"
+            }
+            "Nothing to undo" => "取り消す操作がありません",
+            "Nothing to redo" => "やり直す操作がありません",
+            "Finish the automation recording before redoing a project edit." => {
+                "オートメーションの録音を終了してから、操作をやり直してください。"
+            }
+            "Show Arrangement to find the playhead." => {
+                "アレンジを表示すると、再生ヘッドを確認できます。"
+            }
+            "Show Arrangement" => "アレンジを表示",
+            "Show Session" => "セッションを表示",
+            "Show Modular" => "モジュラーを表示",
             "Settings: Updates" => "設定：アップデート",
             "In use" => "使用中",
             "Renderer details unavailable" => "描画器の詳細を取得できません",
@@ -2270,6 +2289,7 @@ pub struct Settings {
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
+    script_preview: Option<(std::sync::Weak<()>, theme::SkinPreview)>,
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
@@ -2576,6 +2596,16 @@ impl Settings {
         self.page = Page::Graphics;
     }
 
+    pub(crate) fn open_audio(&mut self) {
+        self.open();
+        self.page = Page::AudioEngine;
+    }
+
+    pub(crate) fn open_shortcuts(&mut self) {
+        self.open();
+        self.page = Page::Shortcuts;
+    }
+
     pub(crate) fn open_midi(&mut self) {
         if !self.is_open() {
             self.open();
@@ -2586,6 +2616,7 @@ impl Settings {
 
     pub fn open(&mut self) {
         self.reveal_settings_page = true;
+        self.revert_script_theme();
         self.revert_mcp_theme();
         self.graphics.save_error = None;
         self.draft = Some(self.current.clone());
@@ -2615,6 +2646,18 @@ impl Settings {
             && self.page == Page::Connection(ConnectionPage::Gamepads)
     }
 
+    pub(crate) fn offscreen_appearance(&self) -> (ndms_mcp::AppearanceLook, theme::Appearance) {
+        let appearance = self.current.appearance;
+        (
+            self.mcp_appearance_view().worn,
+            theme::Appearance {
+                accent: appearance.accent,
+                custom_accent: appearance.custom_accent,
+                ..Default::default()
+            },
+        )
+    }
+
     pub(crate) fn mcp_appearance_view(&self) -> ndms_mcp::AppearanceView {
         ndms_mcp::AppearanceView {
             stored: ndms_mcp::AppearanceLook::from_classic(self.current.classic),
@@ -2626,6 +2669,7 @@ impl Settings {
         if self.is_open() {
             return false;
         }
+        self.revert_script_theme();
         self.revert_mcp_theme();
         self.current.classic = look == ndms_mcp::AppearanceLook::Classic;
         self.render_appearance(ctx);
@@ -2664,6 +2708,7 @@ impl Settings {
                 }
             }
         }
+        self.revert_script_theme();
         self.revert_mcp_theme();
         self.render_appearance(ctx);
         true
@@ -2681,6 +2726,7 @@ impl Settings {
         if !self.supports_mcp_theme(theme) {
             return false;
         }
+        self.revert_script_theme();
         self.revert_mcp_theme();
         self.mcp_preview =
             theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme, true);
@@ -2691,8 +2737,45 @@ impl Settings {
         self.mcp_preview = None;
     }
 
+    pub(crate) fn try_script_theme(
+        &mut self,
+        ctx: &Context,
+        draft: &ndms_mcp::ThemeDraft,
+        lease: std::sync::Weak<()>,
+    ) -> bool {
+        if lease.strong_count() == 0
+            || self.mcp_preview.is_some()
+            || !self.supports_mcp_theme(draft)
+        {
+            return false;
+        }
+        self.revert_script_theme();
+        self.script_preview = theme::SkinPreview::apply(
+            ctx,
+            self.mcp_appearance_view().stored,
+            draft,
+            self.current.appearance.accent == theme::Accent::Orange,
+        )
+        .map(|skin| (lease, skin));
+        self.script_preview.is_some()
+    }
+
+    pub(crate) fn has_script_preview(&self) -> bool {
+        self.script_preview.is_some()
+    }
+
+    pub(crate) fn revert_script_theme(&mut self) {
+        self.script_preview = None;
+    }
+
     pub(crate) fn sync_os_appearance(&mut self, ctx: &Context) {
         self.system_theme = ctx.system_theme();
+        if let Some((owner, _)) = &self.script_preview {
+            if owner.strong_count() != 0 {
+                return;
+            }
+            self.revert_script_theme();
+        }
         if self.mcp_preview.is_none() && self.catalog_themes.poll(ctx) {
             self.render_appearance(ctx);
         }

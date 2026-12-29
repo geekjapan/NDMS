@@ -228,6 +228,19 @@ impl Reviews {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (true, false);
         };
+        enum Decision {
+            Allow,
+            Locate,
+            Decline,
+        }
+
+        let can_locate = matches!(
+            action,
+            MosaicPackAction::Load {
+                preset: MosaicPresetSelection::Library(_),
+                ..
+            }
+        );
         let response = egui::Modal::new("mcp-mosaic-packs".into()).show(ctx, |ui| {
             ui.set_width(395.0);
             match action {
@@ -241,26 +254,56 @@ impl Reviews {
                     ui.label(destination(session, *track, *chain));
                 }
             }
+            if can_locate {
+                ui.label("To substitute samples for this load, choose a folder with matching WAV files.");
+            }
             ui.horizontal(|ui| {
                 if ui.button("Allow").clicked() {
-                    Some(true)
+                    Some(Decision::Allow)
+                } else if can_locate && ui.button("Locate samples and load…").clicked() {
+                    Some(Decision::Locate)
                 } else if ui.button("Decline").clicked() {
-                    Some(false)
+                    Some(Decision::Decline)
                 } else {
                     None
                 }
             }).inner
         });
         match response.inner {
-            Some(true) => self.approve(ctx, request, session),
-            Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
+            Some(Decision::Allow) => self.approve(ctx, request, session, None),
+            Some(Decision::Locate) => {
+                let path = crate::chooser::FileDialog::new()
+                    .set_title("Select replacement samples for this load")
+                    .pick_folder();
+                match path {
+                    _ if request.is_cancelled() => {
+                        request.finish(Err(HostRequestError::Disconnected), stamp);
+                    }
+                    Some(path) => match Directory::open(&path) {
+                        Ok(folder) => self.approve(ctx, request, session, Some(folder)),
+                        Err(_) => {
+                            self.message =
+                                Some("Could not open the replacement samples folder safely.");
+                            request.finish(Err(HostRequestError::Failed), stamp);
+                        }
+                    },
+                    None => self.pending = Some(request),
+                }
+            }
+            Some(Decision::Decline) => request.finish(Err(HostRequestError::Denied), stamp),
             None if response.should_close() => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.pending = Some(request),
         }
         (true, false)
     }
 
-    fn approve(&mut self, ctx: &Context, request: HostRequest, session: &ProjectSession) {
+    fn approve(
+        &mut self,
+        ctx: &Context,
+        request: HostRequest,
+        session: &ProjectSession,
+        replacement: Option<Directory>,
+    ) {
         let stamp = session.stamp();
         let HostAction::MosaicPack(action) = request.action() else {
             return;
@@ -299,9 +342,15 @@ impl Reviews {
                 self.launch(move || {
                     let prepared = if let Some(preset) = source {
                         preset.plan().ok().and_then(|plan| {
-                            let sources = library::prepare_audio(samples.as_deref(), &plan, || {
-                                work.is_cancelled()
-                            })
+                            let cancelled = || work.is_cancelled();
+                            let sources = match &replacement {
+                                Some(folder) => {
+                                    library::prepare_relocated_audio(folder, &plan, cancelled)
+                                }
+                                None => {
+                                    library::prepare_audio(samples.as_deref(), &plan, cancelled)
+                                }
+                            }
                             .ok()?;
                             Some((plan, sources))
                         })

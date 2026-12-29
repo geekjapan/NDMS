@@ -97,6 +97,10 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
                 !matches!(request.mode, RunMode::Run)
                     || snapshot.len() > crate::source_reads::MAX_BYTES
             })
+        || (request.project.theme_actions.is_some()
+            && (!matches!(request.mode, RunMode::Run) || request.project.can_annotate_versions))
+        || (request.project.mosaic_import.is_some()
+            && (!matches!(request.mode, RunMode::Run) || request.project.can_annotate_versions))
         || (request.project.sample_import.is_some()
             && (!matches!(request.mode, RunMode::Run) || request.project.shared_samples.is_none()))
         || request.project.tracks.len() > MAX_TRACKS
@@ -189,12 +193,31 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("a MIDI controller operation must be the only action in a run".into());
     }
+    if state.theme_action.is_some()
+        && (!state.edits.is_empty()
+            || state.history.is_some()
+            || state.transport_action.is_some()
+            || state.midi_controller.is_some()
+            || state.annotation.is_some()
+            || state.draft.is_some()
+            || state.user_tools.invoked()
+            || !state.listeners.is_empty()
+            || state.stop_mode.is_some())
+    {
+        return Err("a theme request must be the only action in a run".into());
+    }
     if state.draft.is_some() && (!state.edits.is_empty() || state.annotation.is_some()) {
         return Err("a draft must be the only edit in a run".into());
     }
     if state.project.can_annotate_versions && !state.edits.is_empty() {
         return Err("version annotation must be the only edit in a run".into());
     }
+    let result = result?;
+    let result = if state.theme_action.is_some() {
+        serde_json::Value::Null
+    } else {
+        result
+    };
     Ok(Output {
         edits: std::mem::take(&mut state.edits),
         annotation: state.annotation.take(),
@@ -202,13 +225,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         history: state.history.take(),
         transport_action: state.transport_action.take(),
         midi_controller: state.midi_controller.take(),
+        theme_action: state.theme_action.take(),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
             .used
             .take()
             .map(|used| used.into_iter().collect()),
-        result: result?,
+        result,
         log: std::mem::take(&mut state.log),
         declaration: state.declaration.take(),
         listeners: std::mem::take(&mut state.listeners),
@@ -253,6 +277,7 @@ struct Staging {
     history: Option<crate::HistoryAction>,
     transport_action: Option<PlaybackAction>,
     midi_controller: Option<crate::MidiControllerAction>,
+    theme_action: Option<crate::theme::Action>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -372,7 +397,9 @@ fn stage_edit<'js>(
     {
         return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
     }
-    if edit.requires_change_tool() && (state.listener || state.accepting_declarations) {
+    if edit.requires_change_tool()
+        && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
+    {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
     }
     if matches!(
@@ -383,8 +410,8 @@ fn stage_edit<'js>(
     ) {
         return stage_preset(ctx, state, edit);
     }
-    if matches!(edit, Edit::LoadMosaicPreset { .. }) {
-        return stage_factory_mosaic(ctx, state, edit);
+    if matches!(edit, Edit::LoadMosaicPreset { .. }) || edit.mosaic_import().is_some() {
+        return stage_mosaic_load(ctx, state, edit);
     }
     let assignment = crate::sample_info::import::Assignment::parse(&edit)
         .map_err(|reason| state.reject(&ctx, reason))?;
@@ -622,23 +649,20 @@ fn stage_edit<'js>(
 }
 
 #[inline(never)]
-fn stage_factory_mosaic<'js>(
+fn stage_mosaic_load<'js>(
     ctx: Ctx<'js>,
     state: &mut Staging,
     edit: Edit,
 ) -> rquickjs::Result<Value<'js>> {
-    if !state.local_run
-        || !matches!(
-            state.declaration.as_ref().map(|tool| tool.can),
-            Some(ToolAccess::Change | ToolAccess::Destroy)
-        )
-    {
-        return Err(state.reject(
-            &ctx,
-            "factory Mosaic presets require a local change tool run",
-        ));
+    let allowed = match state.declaration.as_ref().map(|tool| tool.can) {
+        None => edit.mosaic_import().is_some(),
+        Some(ToolAccess::Change | ToolAccess::Destroy) => !state.accepting_declarations,
+        Some(ToolAccess::Read) => false,
+    };
+    if !state.local_run || !allowed {
+        return Err(state.reject(&ctx, "Mosaic loads require local change permission"));
     }
-    let staged = crate::mosaic::FactoryLoad::stage(
+    let staged = crate::mosaic::Load::stage(
         &mut state.project,
         &mut state.arrangement,
         &edit,
@@ -650,7 +674,10 @@ fn stage_factory_mosaic<'js>(
         return (-1_i32).into_js(&ctx);
     };
     state.edits.push(edit);
-    staged.track.into_js(&ctx)
+    match staged.source {
+        crate::mosaic::Source::Factory(_) => staged.track.into_js(&ctx),
+        crate::mosaic::Source::Selected(report) => ctx.json_parse(serialize(&report)?),
+    }
 }
 
 // Keep the preset staging frame off other operations' QuickJS call paths.
@@ -731,7 +758,7 @@ fn stage_project_edit(
         state.edits.push(edit);
         return Ok(Some(result));
     }
-    if let Some((_, reply)) = edit.stage_device_move(project, arrangement)? {
+    if let Some((_, reply)) = edit.stage_device_move(project, arrangement, true)? {
         state.edits.push(edit);
         return Ok(Some(reply));
     }
@@ -1083,6 +1110,13 @@ fn install_bridge<'js>(
     let annotation = crate::project_history::ANNOTATE_OPERATION;
     let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;
     let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;
+    let theme_offer = state
+        .borrow()
+        .project
+        .theme_actions
+        .filter(|_| direct)
+        .unwrap_or_default();
+    let theme_available = move |name: &str| theme_offer.offers(name);
     let can_history = direct && state.borrow().project.history_actions.is_some();
     let can_control = direct && state.borrow().project.playback_epoch.is_some();
     let mut live_snapshot = state
@@ -1120,9 +1154,12 @@ fn install_bridge<'js>(
         let state = state.clone();
         let sources = source_snapshot.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
+            let theme_action = crate::theme::is_action(&operation);
             let midi_control = crate::controller::is_control(&operation);
             let transport_control = crate::playback::is_transport_control(&operation);
-            if !value.is_object() || ((midi_control || transport_control) && value.is_array()) {
+            if !value.is_object()
+                || ((midi_control || transport_control || theme_action) && value.is_array())
+            {
                 return Err(state
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
@@ -1149,6 +1186,7 @@ fn install_bridge<'js>(
                 .iter()
                 .any(|(name, _)| *name == operation);
             let arguments = if mosaic
+                || theme_action
                 || transport_control
                 || session_control
                 || is_draft
@@ -1173,6 +1211,8 @@ fn install_bridge<'js>(
                         | "set_instrument_sidechain"
                         | "move_device_to_track"
                         | "load_mosaic_preset"
+                        | "import_sf2"
+                        | "import_sfz"
                         | "apply_user_preset"
                         | "apply_factory_preset"
                         | "apply_factory_preset_in_place"
@@ -1192,6 +1232,31 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
+            if theme_action {
+                let access = state.declaration.as_ref().map(|tool| tool.can);
+                if !theme_offer.permits(&operation, access)
+                    || (state.accepting_declarations && state.declaration.is_some())
+                    || state.theme_action.is_some()
+                    || arguments.len() > MAX_RESPONSE
+                {
+                    return Err(state.reject(&ctx, "expected one permitted direct theme request"));
+                }
+                let Ok(mut arguments) = serde_json::from_str(&arguments) else {
+                    return Err(state.reject(&ctx, "invalid theme arguments"));
+                };
+                if ndms_mcp::bind_script_theme_arguments(&operation, &mut arguments).is_err() {
+                    return Err(state.reject(&ctx, "invalid theme arguments"));
+                }
+                let action = crate::theme::Action {
+                    name: operation,
+                    arguments,
+                };
+                if !action.valid() {
+                    return Err(state.reject(&ctx, "invalid theme arguments"));
+                }
+                state.theme_action = Some(action);
+                return Ok(Value::new_null(ctx));
+            }
             if midi_control {
                 let access = state.declaration.as_ref().map(|tool| tool.can);
                 if can_midi_control
@@ -1358,6 +1423,9 @@ fn install_bridge<'js>(
             if encoded.len() > MAX_METADATA_BYTES {
                 return Err(state.reject(&ctx, "tool declaration exceeds its size limit"));
             }
+            if state.theme_action.is_some() {
+                return Err(state.reject(&ctx, "stage the theme request inside the declared tool"));
+            }
             let Ok(mut declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
                 return Err(state.reject(&ctx, "invalid tool declaration"));
             };
@@ -1508,6 +1576,11 @@ fn install_bridge<'js>(
                     _ => false,
                 }),
         )
+        .chain(
+            crate::theme::RENDER_OPERATIONS
+                .iter()
+                .filter(|(name, _)| theme_available(name)),
+        )
         .chain(live_reads.clone())
         .chain(source_operations.clone())
         .chain(sample_operations)
@@ -1519,6 +1592,15 @@ fn install_bridge<'js>(
     } else {
         &[]
     };
+    let instrument = crate::mosaic::import::OPERATIONS.iter().find(|(name, _)| {
+        direct
+            && state
+                .borrow()
+                .project
+                .mosaic_import
+                .as_ref()
+                .is_some_and(|input| input.operation == *name)
+    });
     let imports = if samples_shared && state.borrow().project.sample_import.is_some() {
         crate::sample_info::import::OPERATIONS
     } else {
@@ -1528,7 +1610,10 @@ fn install_bridge<'js>(
         && !state.borrow().project.transport.playing
         && state.borrow().project.midi_roles.has_output();
     let available = move |name: &str| {
-        (midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
+        (!matches!(name, "import_sf2" | "import_sfz")
+            || instrument.is_some_and(|(op, _)| name == *op))
+            && (midi_output_edit
+                || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
             && (can_history || !matches!(name, "undo" | "redo"))
             && (!imports.is_empty() || name != "preview_file")
             && (can_control
@@ -1550,8 +1635,14 @@ fn install_bridge<'js>(
                 .iter()
                 .filter(|(name, _)| midi_available(name)),
         )
+        .chain(
+            crate::theme::CHANGE_OPERATIONS
+                .iter()
+                .filter(|(name, _)| theme_available(name)),
+        )
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
+        .chain(instrument)
         .chain(imports)
         .chain(plugin_edits.iter().copied())
         .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER))
@@ -1569,6 +1660,11 @@ fn install_bridge<'js>(
             crate::controller::DESTROY_OPERATIONS
                 .iter()
                 .filter(|(name, _)| midi_available(name)),
+        )
+        .chain(
+            crate::theme::DESTROY_OPERATIONS
+                .iter()
+                .filter(|(name, _)| theme_available(name)),
         )
         .collect();
     let operations = serialize(&(edits, reads, destructive, user_operations))?;
@@ -2025,6 +2121,7 @@ fn install_bridge<'js>(
         }
         if !available(&name)
             || (crate::controller::is_control(&name) && !midi_available(&name))
+            || (crate::theme::is_action(&name) && !theme_available(&name))
             || (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0)
             || (crate::plugin_edits::OPERATIONS
                 .iter()
@@ -2305,11 +2402,41 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         }.into();
         return Some(tool);
     }
+    if matches!(name, "import_sf2" | "import_sfz") {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = "Import the owner's selected Mosaic instrument once. Use ndms-mosaic:selection as path and omit preset or controllers to use the owner's choice. Returns trackId and counts. The owner confirms the whole run before it changes the project.".into();
+        let fields = &mut tool["inputSchema"]["properties"];
+        fields["path"]["description"] = "Only ndms-mosaic:selection is accepted.".into();
+        let option = if name == "import_sf2" {
+            "preset"
+        } else {
+            "controllers"
+        };
+        fields[option]["description"] = "If supplied, must match the owner's selection.".into();
+        return Some(tool);
+    }
     if name == crate::mosaic::LOAD_OPERATION.0 {
         let mut tool = catalog.definition(name)?;
         tool["description"] = "Load a bundled Mosaic factory preset by name in an approved local change tool. A missing or non-Mosaic top-level target creates a Mosaic track. A chain must already contain Mosaic. Returns the track ID, or -1 if the name or chain does not match.".into();
         tool["inputSchema"]["properties"]["folder"]["description"] =
             "Factory names are matched without using this argument.".into();
+        return Some(tool);
+    }
+    if crate::theme::is_action(name) {
+        let mut tool = catalog.definition(name)?;
+        let detail = match name {
+            "save_theme" => {
+                " Requires a declared destroy tool and permission to save to a new theme file. Overwrite is unavailable."
+            }
+            "preview_theme" => {
+                " The owner sees the requested supported views in the script panel. No image is returned to JavaScript."
+            }
+            _ => "",
+        };
+        tool["description"] = format!(
+            "{}{} Stages one local request for explicit owner confirmation. Returns null while awaiting approval.",
+            tool["description"].as_str()?.replace("offscreen PNGs", "offscreen views"), detail,
+        ).into();
         return Some(tool);
     }
     if crate::controller::is_control(name) {
@@ -2368,6 +2495,17 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
+    if name == "run_device_action" {
+        let fields = &mut tool["inputSchema"]["properties"];
+        let device = &mut fields["device"]["properties"];
+        device["rack"] = serde_json::json!({"type":"null","default":null});
+        device["chain"] = serde_json::json!({
+            "type":"string", "pattern":r"^\s*(?:[aA][uU][dD][iI][oO]|[mM][iI][dD][iI])\s*$",
+            "examples":["audio","midi"]
+        });
+        fields["action"] = serde_json::json!({"type":["string","null"],"pattern":"^[rR][eE][sS][tT][aA][rR][tT]$"});
+        tool["description"] = "Stage one numbered command on an enabled built-in audio insert, or action restart on an Arp feeding a built-in instrument. Requires a direct change tool and owner confirmation. Level matching, rack contents and external instruments are unavailable. Returns null before the audio graph responds.".into();
+    }
     if name == "audition_rhythm_voice" {
         tool["description"] = "Request a one-shot preview of a Rhythm voice by name or index (0–7) at velocity 0–1. Requires a direct change tool, active output and owner confirmation. The script receives no audio data.".into();
     }
@@ -2630,6 +2768,9 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::theme::CHANGE_OPERATIONS)
+        .chain(crate::theme::DESTROY_OPERATIONS)
+        .chain(crate::theme::RENDER_OPERATIONS)
         .chain(crate::live::READ_OPERATIONS)
         .chain(crate::plugin_edits::OPERATIONS)
         .chain(crate::source_reads::READ_OPERATIONS)
@@ -2643,6 +2784,7 @@ fn registered_argument_names_match_their_published_contracts() {
             DESTROY_OPERATIONS
                 .iter()
                 .chain(crate::controller::DESTROY_OPERATIONS)
+                .chain(crate::theme::DESTROY_OPERATIONS)
                 .any(|(operation, _)| *operation == name),
             "{name}"
         );

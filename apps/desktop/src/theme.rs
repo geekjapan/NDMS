@@ -11,6 +11,8 @@ mod japanese_fonts;
 mod preview;
 pub(crate) mod track_palette;
 mod typography;
+#[cfg(test)]
+pub(crate) use typography::mock_fonts;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
@@ -118,6 +120,7 @@ fn builtin_fonts() -> FontDefinitions {
     fonts
 }
 
+#[cfg(test)]
 pub(crate) fn install_offscreen(ctx: &egui::Context, classic: bool) {
     apply(ctx, classic);
 }

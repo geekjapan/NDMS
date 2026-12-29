@@ -49,14 +49,15 @@ impl Reviews {
             settings.revert_mcp_theme();
         }
         self.sync_view(server, settings);
-        server.set_appearance_requests_enabled(self.allow_changes);
         server.set_theme_save_enabled(self.allow_save);
         server.set_theme_render_enabled(self.allow_render);
     }
 
     pub(super) fn sync_view(&self, server: &mut McpServer, settings: &Settings) {
+        let private = settings.has_script_preview();
+        server.set_appearance_requests_enabled(self.allow_changes && !private);
         server.set_desktop_appearance(
-            self.share.then(|| {
+            (self.share && !private).then(|| {
                 (
                     settings.mcp_appearance_view(),
                     theme::templates(),
@@ -76,7 +77,12 @@ impl Reviews {
         }
     }
 
-    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, look: AppearanceLook) {
+    pub(super) fn submit(
+        &mut self,
+        request: HostRequest,
+        stamp: Stamp,
+        look: (AppearanceLook, theme::Appearance),
+    ) {
         if matches!(request.action(), HostAction::Theme(ThemeAction::Render(_))) {
             if !self.allow_render || self.render.as_ref().is_some_and(|job| !job.is_finished()) {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -107,47 +113,20 @@ impl Reviews {
             return false;
         };
         if !self.permitted(request.action())
+            || conflicts_with_script(request.action(), settings)
             || stamp != request.expected_stamp()
             || request.is_cancelled()
         {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return false;
         }
-        let (message, button) = match request.action() {
-            HostAction::Appearance(action) => (
-                match action {
-                    AppearanceAction::SetLook(look) => format!("Set the look to {}", look.label()),
-                    AppearanceAction::ApplyTheme(look) => {
-                        format!("Wear and store {}", look.label())
-                    }
-                    AppearanceAction::ApplyUserTheme(draft) => {
-                        format!("Wear and store {} ({})", name(draft), draft.id())
-                    }
-                },
-                "Apply appearance",
-            ),
-            HostAction::Theme(ThemeAction::TryOn(draft)) => {
-                if !settings.supports_mcp_theme(draft) {
-                    request.finish(Err(HostRequestError::Unavailable), stamp);
-                    return false;
-                }
-                (format!("Temporarily wear {}", name(draft)), "Try on")
-            }
-            HostAction::Theme(ThemeAction::Revert) => {
-                ("Restore the stored appearance".to_owned(), "Restore")
-            }
-            HostAction::Theme(ThemeAction::Save(draft)) => {
-                if filename(draft).is_none() {
-                    request.finish(Err(HostRequestError::Unavailable), stamp);
-                    return false;
-                }
-                (
-                    format!("Save {} as a new standalone theme file", name(draft)),
-                    "Choose location…",
-                )
-            }
-            _ => unreachable!("appearance review verified the request kind"),
-        };
+        if matches!(request.action(), HostAction::Theme(ThemeAction::TryOn(draft)) if !settings.supports_mcp_theme(draft))
+            || matches!(request.action(), HostAction::Theme(ThemeAction::Save(draft)) if filename(draft).is_none())
+        {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return false;
+        }
+        let (message, button) = prompt(request.action());
         let modal = egui::Modal::new("mcp-appearance-review".into()).show(ctx, |ui| {
             ui.set_width(380.);
             ui.heading("Review desktop appearance request");
@@ -161,19 +140,67 @@ impl Reviews {
             .inner
         });
         match modal.inner {
-            Some(true) => approve(ctx, stamp, settings, request, |filename| {
-                crate::chooser::FileDialog::new()
-                    .set_title("Save standalone theme")
-                    .set_file_name(filename)
-                    .add_filter("Theme JSON", &["json"])
-                    .save_file()
-            }),
+            Some(true) => approve(ctx, stamp, settings, request, choose_destination),
             Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
             None if modal.should_close() => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.pending = Some(request),
         }
         true
     }
+}
+
+pub(crate) fn prompt(action: &HostAction) -> (String, &'static str) {
+    match action {
+        HostAction::Appearance(action) => (
+            match action {
+                AppearanceAction::SetLook(look) => format!("Set the look to {}", look.label()),
+                AppearanceAction::ApplyTheme(look) => {
+                    format!("Wear and store {}", look.label())
+                }
+                AppearanceAction::ApplyUserTheme(draft) => {
+                    format!("Wear and store {} ({})", name(draft), draft.id())
+                }
+            },
+            "Apply appearance",
+        ),
+        HostAction::Theme(ThemeAction::TryOn(draft)) => {
+            (format!("Temporarily wear {}", name(draft)), "Try on")
+        }
+        HostAction::Theme(ThemeAction::Revert) => {
+            ("Restore the stored appearance".to_owned(), "Restore")
+        }
+        HostAction::Theme(ThemeAction::Save(draft)) => (
+            format!("Save {} as a new standalone theme file", name(draft)),
+            "Choose location…",
+        ),
+
+        HostAction::Theme(ThemeAction::Render(preview)) => (
+            format!(
+                "Render {} synthetic views using {} for this panel",
+                preview.surfaces().len(),
+                name(&preview.theme)
+            ),
+            "Show previews",
+        ),
+        _ => unreachable!("expected an appearance request"),
+    }
+}
+
+pub(crate) fn choose_destination(filename: &str) -> Option<PathBuf> {
+    crate::chooser::FileDialog::new()
+        .set_title("Save standalone theme")
+        .set_file_name(filename)
+        .add_filter("Theme JSON", &["json"])
+        .save_file()
+}
+
+fn conflicts_with_script(action: &HostAction, settings: &Settings) -> bool {
+    settings.has_script_preview()
+        && matches!(
+            action,
+            HostAction::Appearance(_)
+                | HostAction::Theme(ThemeAction::TryOn(_) | ThemeAction::Revert)
+        )
 }
 
 fn approve(
@@ -183,7 +210,7 @@ fn approve(
     request: HostRequest,
     choose_destination: impl FnOnce(&str) -> Option<PathBuf>,
 ) {
-    if request.is_cancelled() {
+    if request.is_cancelled() || conflicts_with_script(request.action(), settings) {
         request.finish(Err(HostRequestError::Disconnected), stamp);
         return;
     }
@@ -245,12 +272,12 @@ fn name(theme: &ThemeDraft) -> &str {
     theme.data()["name"].as_str().expect("validated theme name")
 }
 
-fn filename(theme: &ThemeDraft) -> Option<String> {
+pub(crate) fn filename(theme: &ThemeDraft) -> Option<String> {
     let id = theme.id();
     (id.len() <= 120 && !matches!(id, "ndms-studio" | "ndms-classic")).then(|| format!("{id}.json"))
 }
 
-fn save_fresh(path: &Path, draft: &ThemeDraft) -> bool {
+pub(crate) fn save_fresh(path: &Path, draft: &ThemeDraft) -> bool {
     let Some(filename) = filename(draft) else {
         return false;
     };

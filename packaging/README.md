@@ -118,6 +118,10 @@ python3 -B tools/package/check_rollup.py \
 - `--distribution` には `check_distribution.py`、`--project` には `check_project.py` の標準出力をそのまま保存して渡す。
 - `--device` には実機で確認した環境、各操作の結果と根拠を記す。Linux では起動した Nix の出力ディレクトリを名前ごと記録の隣へコピーする。`nix_launch` に出力名と、対象・版・ソースコミット・実行ファイル 5 本の SHA-256 を記した JSON を指定する。必要な項目と形式は `--help` で確認できる。未実施は `NOT RUN`、理由を明記して省いた試験は `SKIP` として扱う。
 
+Linux の `artifact.appimage_runtime` には、入力ランタイムのファイル名、SHA-256、告知レビュー状態が残る。AppImage があれば、SquashFS の手前にあるランタイムを照合して `embedded_sha256` と `payload_verified` を記録する。照合では、パッケージ生成時に書き込まれる `.digest_md5` 領域を考慮する。告知レビューは引き続き `REQUIRED` として扱う。
+
+`distribution.notice_inventory` には、Cargo 依存の名前、版、取得元、レビュー状態、同梱した告知ファイルの SHA-256 と、その他の同梱告知の SHA-256 が入る。既存の配布記録にこの目録がない場合は `null` になる。必要な対象では、同じ配布ステージとソースを指定して `check_distribution.py` を再実行する。
+
 引数は対象ごとに繰り返せる。終了コード 1 は不整合、2 は不足、0 は 6 対象の証拠が揃ったことを示す。配布の可否は、台帳に残る差異、告知や対応ソースの確認、実機の記録を含めて別に判断する。出力にはローカルパスや機器の情報が含まれるため、公開用には必要な結果だけを抜き出す。
 
 ## ローカル更新と切り戻しを試す

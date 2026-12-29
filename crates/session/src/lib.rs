@@ -101,6 +101,7 @@ pub use hosted::{
     read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
+pub use ndms_effects::builtin_parameter_mappable_with as arp_cc_parameter_mappable;
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;

@@ -366,7 +366,13 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    OpenGraphicsSettings,
+    OpenPaletteSettings(palette::SettingsPage, egui::ViewportId),
+    ShowWorkspaceView(View),
+    RunPaletteCommand(
+        palette::StandardCommand,
+        ndms_session::Stamp,
+        egui::ViewportId,
+    ),
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
@@ -1638,6 +1644,7 @@ impl Desktop {
                 .any(|command| hosted_insertion(command).is_some());
         let mut previous = None;
         let mut accepted = false;
+        let mut drops_arp_link = false;
         self.edit(ctx, |session| {
             if open {
                 previous = Some(
@@ -1646,6 +1653,13 @@ impl Desktop {
                         .collect::<std::collections::BTreeSet<_>>(),
                 );
             }
+            drops_arp_link = commands
+                .iter()
+                .all(|command| matches!(command, Command::MoveDeviceToTrack { .. }))
+                && commands.iter().any(|command| {
+                    matches!(*command, Command::MoveDeviceToTrack { device, .. }
+                        if session.arp_cc_transfer_target(device).is_some())
+                });
             let stamp = stamp.unwrap_or_else(|| session.stamp());
             let result = if manual {
                 session.apply_manual(stamp, commands)
@@ -1672,6 +1686,9 @@ impl Desktop {
                     break;
                 }
             }
+        }
+        if accepted && drops_arp_link && self.notice.is_none() {
+            self.status("Arp CC assignments to effects on the original track were cleared.");
         }
         accepted
     }
@@ -3137,7 +3154,11 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
-            Action::OpenGraphicsSettings => self.settings.open_graphics(),
+            Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
+            Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
+            Action::RunPaletteCommand(command, stamp, host) => {
+                self.run_palette_command(command, stamp, host, ctx);
+            }
             Action::ImportCustomDevice => self.browser.request_device_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
@@ -3237,6 +3258,18 @@ impl Desktop {
                     return;
                 }
                 self.sync_script_views();
+                if let Some(workspace) = &mut self.workspace
+                    && self.scripts.resolve_theme(
+                        &action,
+                        &mut workspace.session,
+                        ctx,
+                        &mut self.settings,
+                        confirmation_allowed,
+                        crate::mcp_host::appearance::choose_destination,
+                    )
+                {
+                    return;
+                }
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 let controller_allowed = self.scripts_visible && self.script_controller_idle();
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -5232,6 +5265,68 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn arp_transfer_notice_follows_successful_single_and_batch_panel_actions() {
+        let ctx = Context::default();
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":1,"devices":[{"builtinKind":4}],
+                     "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":0},{"kind":4}]},
+                    {"type":1}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::initialize_preferences(&ctx, None, Default::default(), None);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let source = session.track_id(0).unwrap();
+        let target = session.track_id(1).unwrap();
+        let command = |index, copy| Command::MoveDeviceToTrack {
+            device: session
+                .device_id(source, ndms_session::DeviceKind::Midi, index)
+                .unwrap(),
+            track: target,
+            index,
+            copy,
+        };
+        let copy = vec![command(0, true)];
+        let stale = vec![command(0, false)];
+        let batch = vec![command(0, false), command(1, false)];
+        app.dispatch(Action::PanelCommands(stamp, copy), &ctx);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| !notice.error && notice.message.contains("Arp CC"))
+        );
+        app.dispatch(Action::PanelCommands(stamp, stale), &ctx);
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session.undo(session.stamp()).unwrap();
+        let stamp = session.stamp();
+        app.dispatch(Action::PanelCommands(stamp, batch), &ctx);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| !notice.error && notice.message.contains("Arp CC"))
+        );
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"][1]["midiEffects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

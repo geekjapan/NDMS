@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use crate::{HostAction, HostRequest, HostRequestError, protocol};
 
 mod for_scripts;
-pub use for_scripts::{ThemeReadPublication, ThemeReadSnapshot};
+pub use for_scripts::{
+    ThemeReadPublication, ThemeReadSnapshot, bind_script_theme_arguments, parse_script_theme_action,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppearanceLook {
@@ -89,7 +91,14 @@ impl AppearanceAction {
         }
     }
 
-    fn receipt(&self, look: AppearanceLook, worn: &str) -> Result<Value, HostRequestError> {
+    pub fn receipt(
+        &self,
+        look: AppearanceLook,
+        themes: Option<&UserThemeView>,
+    ) -> Result<Value, HostRequestError> {
+        let worn = themes
+            .and_then(UserThemeView::worn_selector)
+            .unwrap_or(look.theme_id());
         match self {
             Self::SetLook(requested) if *requested == look => {
                 Ok(json!({"look":look.id(),"worn":worn}))
@@ -271,12 +280,7 @@ impl HostRequest {
         } else {
             apply(action).and_then(|(view, user_themes)| {
                 let shared = host.appearance_view.is_some();
-                let worn = user_themes
-                    .as_ref()
-                    .filter(|_| shared)
-                    .and_then(UserThemeView::worn_selector)
-                    .unwrap_or(view.worn.theme_id());
-                let receipt = action.receipt(view.worn, worn)?;
+                let receipt = action.receipt(view.worn, user_themes.as_ref().filter(|_| shared))?;
                 host.set_theme_preview(None);
                 if shared {
                     host.set_appearance_view(Some(view));
@@ -361,6 +365,28 @@ pub enum ThemeAction {
 }
 
 impl ThemeAction {
+    /// A confirmed desktop action. Render requests have a separate asynchronous image result.
+    pub fn receipt(&self, receipt: ThemeReceipt, themes: Option<&UserThemeView>) -> Value {
+        match self {
+            Self::TryOn(draft) => {
+                json!({"validation":draft.validation(), "wearing":receipt.preview.is_some()})
+            }
+            Self::Revert => {
+                let worn = themes
+                    .and_then(UserThemeView::worn_selector)
+                    .unwrap_or(receipt.worn.theme_id());
+                json!({"worn":worn})
+            }
+            Self::Render(_) => json!({"queued":true}),
+            Self::Save(draft) => json!({
+                "validation":draft.validation(),
+                "saved":receipt.saved,
+                "file":receipt.saved.then(|| format!("{}.json",draft.id())),
+                "reason":(!receipt.saved).then_some("the desktop could not save a new theme file")
+            }),
+        }
+    }
+
     pub(crate) fn from_call(name: &str, args: &Value) -> Result<Self, Value> {
         match name {
             "revert_try_on" => Ok(Self::Revert),
@@ -419,20 +445,7 @@ impl HostRequest {
         } else {
             apply(action).map(|receipt| {
                 publications.host.set_theme_preview(receipt.preview.clone());
-                match action {
-                    ThemeAction::TryOn(draft) => json!({"validation":draft.validation(),"wearing":receipt.preview.is_some()}),
-                    ThemeAction::Revert => {
-                        let worn = publications.host.user_theme_view.as_ref()
-                            .and_then(UserThemeView::worn_selector)
-                            .unwrap_or(receipt.worn.theme_id());
-                        json!({"worn":worn})
-                    }
-
-                    ThemeAction::Render(_) => unreachable!("render uses its own receipt"),
-                    ThemeAction::Save(draft) => json!({"validation":draft.validation(),"saved":receipt.saved,
-                        "file":receipt.saved.then(|| format!("{}.json",draft.id())),
-                        "reason":(!receipt.saved).then_some("the desktop could not save a new theme file")}),
-                }
+                action.receipt(receipt, publications.host.user_theme_view.as_ref())
             })
         };
         let response = outcome

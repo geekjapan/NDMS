@@ -42,6 +42,36 @@ fn clear_delay(kind: u32) -> BuiltinDeviceAction {
 }
 
 #[test]
+fn dropping_device_permission_only_withdraws_the_reviewed_request() {
+    let (mut control, mut audio) = connect(renderer(), FIRST);
+    let first = control.submit_device_action(FIRST, clear_delay(3)).unwrap();
+    let pending = control.device_action_permit(first);
+    drop(pending);
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Superseded
+    );
+    let second = control.submit_device_action(FIRST, clear_delay(3)).unwrap();
+    let previous = control.device_action_permit(second);
+    audio.process(&mut []);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, second);
+    let last = control.submit_device_action(FIRST, clear_delay(3)).unwrap();
+    drop(previous);
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, last);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::DeviceAction {
+            result: BuiltinDeviceOutcome::Applied,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn builtin_actions_acknowledge_stopped_processing_and_reject_stale_or_wrong_targets() {
     let (mut control, mut audio) = connect(renderer(), FIRST);
     let requested = control.submit_device_action(FIRST, clear_delay(3)).unwrap();

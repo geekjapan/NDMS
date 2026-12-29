@@ -9,7 +9,8 @@ use std::sync::Arc;
 use ndms_instruments::mosaic_sfz;
 use ndms_mcp::{
     MosaicPresetDocument, MosaicPresetPlan, MosaicPresetRow, MultisampleSource, mosaic_escape,
-    mosaic_pack_folders, valid_mosaic_label, valid_mosaic_storage_directory,
+    mosaic_pack_folders, valid_mosaic_label, valid_mosaic_sample_path,
+    valid_mosaic_storage_directory,
 };
 use ndms_media::{Audio, WavReader};
 use ndms_project::PreparedAudio;
@@ -81,15 +82,77 @@ pub(super) fn prepare_audio(
     plan: &MosaicPresetPlan,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Vec<PreparedAudio>> {
+    prepare_audio_with(plan, cancelled, |path, limit| {
+        root.ok_or_else(invalid)?.file(path, limit)
+    })
+}
+
+pub(super) fn prepare_relocated_audio(
+    root: &Directory,
+    plan: &MosaicPresetPlan,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<PreparedAudio>> {
+    if plan.sample_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut budget = SCAN_BUDGET;
+    let paths: BTreeSet<_> = root
+        .files(&cancelled, &mut budget)?
+        .into_iter()
+        .filter(|path| wav(path))
+        .collect();
+    let mut folded = BTreeMap::new();
+    for path in &paths {
+        folded
+            .entry(path.to_ascii_lowercase())
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(path));
+    }
+    let mut sources = BTreeMap::new();
+    prepare_audio_with(plan, cancelled, |path, limit| {
+        let selected = std::iter::successors(Some(path), |tail| {
+            tail.split_once('/').map(|(_, rest)| rest)
+        })
+        .find_map(|tail| {
+            paths.get(tail).map(Ok).or_else(|| {
+                folded
+                    .get(&tail.to_ascii_lowercase())
+                    .map(|candidate| candidate.ok_or_else(invalid))
+            })
+        })
+        .transpose()?
+        .or_else(|| {
+            let name = path.rsplit('/').next()?;
+            let mut matches = paths.iter().filter(|candidate| {
+                candidate
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            });
+            matches.next().filter(|_| matches.next().is_none())
+        })
+        .ok_or_else(invalid)?;
+        let original = sources.entry(selected).or_insert_with(|| path.to_owned());
+        if original != path {
+            return Err(invalid());
+        }
+        root.file(selected, limit)
+    })
+}
+
+fn prepare_audio_with(
+    plan: &MosaicPresetPlan,
+    cancelled: impl Fn() -> bool,
+    mut open: impl FnMut(&str, u64) -> io::Result<std::fs::File>,
+) -> io::Result<Vec<PreparedAudio>> {
     let mut samples = Vec::with_capacity(plan.sample_paths.len());
     let mut frames_left = MAX_PCM_FRAMES;
     let mut bytes_left = MAX_WAV;
     for path in &plan.sample_paths {
-        if cancelled() || !wav(path) {
+        if cancelled() || !valid_mosaic_sample_path(path) || !wav(path) {
             return Err(invalid());
         }
-        let root = root.ok_or_else(invalid)?;
-        let input = root.file(path, bytes_left)?;
+        let input = open(path, bytes_left)?;
         let size = input.metadata()?.len();
         bytes_left = bytes_left.checked_sub(size).ok_or_else(invalid)?;
         let reader = WavReader::open_bounded(input, size).map_err(|_| invalid())?;
@@ -639,5 +702,104 @@ mod tests {
             fs::read(target.join("Fixture/Fixture.notapreset")).unwrap(),
             b"owner's later edit"
         );
+    }
+
+    #[test]
+    fn mosaic_packs_load_saved_preset_from_owner_selected_replacement_folder() {
+        let (_temp, root) = fixture();
+        let native = root.join("Catalog");
+        let old = native.join(".package-abc123DEF456");
+        let new = native.join(".package-ghi567JKL890");
+        let target = root.join("Mosaic Packs");
+        fs::create_dir_all(old.join("Audio")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(
+            old.join("main.sfz"),
+            "<region> sample=Audio/Key.wav key=60\n",
+        )
+        .unwrap();
+        wave(&old.join("Audio/Key.wav"));
+        let receipt = |directory| {
+            fs::write(
+                native.join("installed.json"),
+                serde_json::to_vec(&serde_json::json!({"installed": [{
+                    "key": {"kind": "sample_pack", "id": "acoustic"},
+                    "name": "Fixture", "version": "1.0.0", "directory": directory,
+                }]}))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        receipt(".package-abc123DEF456");
+
+        let samples = Directory::open(&native).unwrap();
+        let presets = Directory::open(&target).unwrap();
+        assert_eq!(
+            Scan::generate(&samples, &presets, || false)
+                .unwrap()
+                .commit(&presets)
+                .unwrap(),
+            1
+        );
+        let saved = target.join("Fixture/Fixture.notapreset");
+        let original = fs::read(&saved).unwrap();
+        let plan = list(&presets).unwrap()[0].preset.plan().unwrap();
+        assert!(
+            (prepare_audio(Some(&samples), &plan, || false).unwrap()[0]
+                .audio()
+                .frames[0][0]
+                - 0.3)
+                .abs()
+                < 0.001
+        );
+
+        fs::rename(old, &new).unwrap();
+        receipt(".package-ghi567JKL890");
+        fs::remove_file(new.join("Audio/Key.wav")).unwrap();
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.75; 2]; 2048],
+        }
+        .write_wav_with_channels(&new.join("Audio/Key.wav"), 1)
+        .unwrap();
+        wave(&new.join("Key.wav"));
+        assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
+        let picked = Directory::open(&new).unwrap();
+        let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
+        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
+
+        fs::rename(new.join("Audio/Key.wav"), new.join("Audio/temporary.wav")).unwrap();
+        fs::rename(new.join("Audio/temporary.wav"), new.join("Audio/KEY.WAV")).unwrap();
+        let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
+        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+
+        fs::create_dir(new.join("Other")).unwrap();
+        fs::create_dir(new.join("Sibling")).unwrap();
+        fs::remove_file(new.join("Key.wav")).unwrap();
+        fs::rename(new.join("Audio/KEY.WAV"), new.join("Other/KEY.WAV")).unwrap();
+        let relocated = prepare_relocated_audio(&picked, &plan, || false).unwrap();
+        assert!((relocated[0].audio().frames[0][0] - 0.75).abs() < 0.001);
+
+        wave(&new.join("Sibling/key.wav"));
+        assert!(prepare_relocated_audio(&picked, &plan, || false).is_err());
+        fs::remove_file(new.join("Sibling/key.wav")).unwrap();
+        fs::remove_file(new.join("Other/KEY.WAV")).unwrap();
+        wave(&root.join("Key.wav"));
+        symlink(root.join("Key.wav"), new.join("Audio/Key.wav")).unwrap();
+        symlink(&root, new.join("Linked")).unwrap();
+        assert!(prepare_relocated_audio(&picked, &plan, || false).is_err());
+
+        fs::remove_file(new.join("Audio/Key.wav")).unwrap();
+        wave(&new.join("Audio/Key.wav"));
+        assert!(prepare_relocated_audio(&picked, &plan, || true).is_err());
+        let mut traversal = list(&presets).unwrap()[0].preset.plan().unwrap();
+        traversal.sample_paths[0] = "../Audio/Key.wav".into();
+        assert!(prepare_relocated_audio(&picked, &traversal, || false).is_err());
+        let mut ambiguous = list(&presets).unwrap()[0].preset.plan().unwrap();
+        ambiguous.sample_paths.push("Elsewhere/Key.wav".into());
+        assert!(prepare_relocated_audio(&picked, &ambiguous, || false).is_err());
+        assert_eq!(fs::read(&saved).unwrap(), original);
     }
 }

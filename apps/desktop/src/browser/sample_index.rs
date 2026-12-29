@@ -271,6 +271,13 @@ impl Index {
         self.similar = None;
     }
 
+    pub(super) fn reveal(&mut self, file: Option<&Path>) {
+        self.similar = None;
+        if file.is_some_and(|file| !self.accepts(file)) {
+            self.filter = Filter::default();
+        }
+    }
+
     pub(super) fn filtered(&self) -> bool {
         self.filter != Filter::default() || self.similar.is_some()
     }
@@ -531,6 +538,143 @@ mod tests {
     }
 
     #[test]
+    fn f1781_path_shortcut_reveals_the_indexed_file_with_similar_and_filters_active() {
+        use super::super::{files_focus, navigation::Mode};
+        use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, vec2};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("素材 Pack");
+        let target = folder.join("素材 Beat.mid");
+        let anchor = root.join("Loop_120_Am.wav");
+        let session = ProjectSession::new(ProjectDocument::new());
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut browser = BrowserState::default();
+        browser.preferences.sample_player.auto = false;
+        browser.preferences.roots.push(root.clone());
+        browser.library = vec![
+            Entry::new(anchor.clone(), String::new()),
+            Entry::new(target.clone(), String::new()),
+        ];
+        browser
+            .scanned_directories
+            .insert(root.clone(), vec![folder.clone()]);
+        browser.rebuild_files();
+        browser.files.change_mode(Mode::Browse, Some(root.clone()));
+        browser.index.similar = Some((anchor.clone(), vec![]));
+        browser.index.filter.kind = Some(SampleKind::Loop);
+        browser.query = "exclude the phrase".into();
+        browser.selected = Some(anchor.clone());
+        browser.files.cursor = Some(anchor.clone());
+        browser.files.focus_list = true;
+        let draw = |browser: &mut BrowserState, events, modifiers| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 600.))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    browser.handle_shortcuts(ctx, &crate::settings::Preferences::default());
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.show_files(ui, &session, None, 0.);
+                    });
+                },
+            )
+        };
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        draw(&mut browser, vec![], Modifiers::NONE);
+        assert!(browser.files_have_focus(&ctx));
+        draw(
+            &mut browser,
+            vec![key(Key::L, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        );
+        assert!(browser.files.edit_path.is_some());
+        draw(
+            &mut browser,
+            vec![Event::Paste(
+                root.join("not indexed.mid").display().to_string(),
+            )],
+            Modifiers::NONE,
+        );
+        draw(
+            &mut browser,
+            vec![key(Key::Enter, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        assert!(browser.files.edit_path.is_some());
+        assert_eq!(browser.files.location.as_ref(), Some(&root));
+        assert_eq!(browser.selected.as_ref(), Some(&anchor));
+        assert!(browser.files.back.is_empty());
+        assert_eq!(browser.query, "exclude the phrase");
+        assert_eq!(browser.index.similar(), Some(&[][..]));
+        assert_eq!(browser.index.filter.kind, Some(SampleKind::Loop));
+        assert!(!ctx.memory(|memory| memory.has_focus(files_focus())));
+
+        draw(
+            &mut browser,
+            vec![key(Key::A, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        );
+        draw(
+            &mut browser,
+            vec![Event::Paste(folder.display().to_string())],
+            Modifiers::NONE,
+        );
+        draw(
+            &mut browser,
+            vec![key(Key::Enter, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        assert!(browser.files.edit_path.is_none());
+        assert_eq!(browser.files.location.as_ref(), Some(&folder));
+        assert_eq!(browser.query, "exclude the phrase");
+        assert!(browser.index.similar().is_none());
+        assert_eq!(browser.index.filter.kind, Some(SampleKind::Loop));
+        assert!(browser.files_have_focus(&ctx));
+
+        draw(
+            &mut browser,
+            vec![key(Key::L, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        );
+        draw(
+            &mut browser,
+            vec![Event::Paste(target.display().to_string())],
+            Modifiers::NONE,
+        );
+        let output = draw(
+            &mut browser,
+            vec![key(Key::Enter, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        assert!(
+            output.shapes.iter().any(|paint| matches!(
+                &paint.shape,
+                Shape::Text(text) if text.galley.text() == "素材 Beat.mid"
+            )),
+            "path commit must reveal the requested row"
+        );
+        assert_eq!(browser.selected.as_ref(), Some(&target));
+        assert_eq!(browser.files.cursor.as_ref(), Some(&target));
+        assert_eq!(browser.files.location.as_ref(), Some(&folder));
+        assert_eq!(browser.files.back.back(), Some(&Some(root)));
+        assert!(browser.files.edit_path.is_none());
+        assert!(browser.query.is_empty());
+        assert!(!browser.index.filtered());
+        assert!(browser.files_have_focus(&ctx));
+    }
+
+    #[test]
     fn smart_sample_search_uses_name_relative_keys_same_kind_and_persistent_results() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -565,7 +709,10 @@ mod tests {
         b.index.find_similar(anchor.clone());
         assert_eq!(b.index.similar().unwrap(), std::slice::from_ref(&next));
         assert_eq!(b.matching_samples()[0].path, next);
-        b.index.similar = None;
+        b.index.filter.kind = Some(SampleKind::Loop);
+        b.index.reveal(Some(&next));
+        assert!(b.index.similar().is_none());
+        assert_eq!(b.index.filter.kind, Some(SampleKind::Loop));
         // A distinctive cached fingerprint must survive a restart without re-analysis.
         records.get_mut(&anchor).unwrap().timbre = [0.625; 16];
         save(&cache, &records, &Cancellation::default()).unwrap();

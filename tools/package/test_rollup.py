@@ -139,6 +139,55 @@ class EvidenceRollupTest(unittest.TestCase):
             self.assertEqual(evidence["distribution"]["status"], "UNRESOLVED")
         self.assertEqual(result["targets"]["x86_64-apple-darwin"]["ledger_status"], "NOT RUN")
 
+    def test_preserves_notice_inventory_and_verifies_packaged_runtime(self):
+        target = "x86_64-unknown-linux-gnu"
+        artifact, reports = self.build_receipts(target)
+        header = bytearray(64)
+        header[:20] = artifact.read_bytes()
+        names = b"\0.digest_md5\0.shstrtab\0"
+        sections = 64 + 16 + len(names)
+        struct.pack_into("<Q", header, 40, sections)
+        struct.pack_into("<HHH", header, 58, 64, 3, 2)
+        table = bytearray(3 * 64)
+        struct.pack_into("<I", table, 64, 1)
+        struct.pack_into("<QQ", table, 64 + 24, 64, 16)
+        struct.pack_into("<QQ", table, 128 + 24, 80, len(names))
+        runtime = bytes(header) + bytes(16) + names + table
+        embedded = runtime[:64] + b"x" * 16 + runtime[80:]
+        artifact.write_bytes(embedded + b"hsqs")
+        runtime_receipt = {"file": "runtime-x86_64", "notice_review": "REQUIRED",
+                           "sha256": hashlib.sha256(runtime).hexdigest()}
+        reports["artifact"].update(appimage_runtime=runtime_receipt, sha256=sha256(artifact))
+        reports["device"]["artifact_sha256"] = sha256(artifact)
+        inventory = {"cargo": [{"name": "fixture", "version": "1.0.0", "origin": {"source": "registry+fixture"},
+                                "review_status": "REQUIRED", "notices_sha256": {"LICENSE": "a" * 64}}],
+                     "other_sha256": {}}
+        reports["distribution"]["notice_inventory"] = inventory
+        result = self.run_rollup(self.arguments(artifact, reports), 2)["targets"][target]
+        embedded_digest = hashlib.sha256(embedded).hexdigest()
+        self.assertEqual(result["artifact"]["appimage_runtime"],
+                         {**runtime_receipt, "embedded_sha256": embedded_digest, "payload_verified": True})
+        self.assertEqual(result["distribution"]["notice_inventory"], inventory)
+        self.assertEqual(result["distribution"]["status"], "UNRESOLVED")
+
+        swapped = embedded[:65] + b"y" + embedded[66:]
+        artifact.write_bytes(swapped + b"hsqs")
+        reports["artifact"]["sha256"] = sha256(artifact)
+        reports["device"]["artifact_sha256"] = sha256(artifact)
+        runtime_receipt["embedded_sha256"] = embedded_digest
+        self.assertIn("checksum differs from the artifact receipt", self.run_rollup(self.arguments(artifact, reports), 1))
+
+        swapped = embedded[:16] + b"y" + embedded[17:]
+        artifact.write_bytes(swapped + b"hsqs")
+        reports["artifact"]["sha256"] = sha256(artifact)
+        reports["device"]["artifact_sha256"] = sha256(artifact)
+        self.assertIn("checksum differs from the recorded source", self.run_rollup(self.arguments(artifact, reports), 1))
+
+        artifact.unlink()
+        result = self.run_rollup(self.arguments(artifact, reports), 2)["targets"][target]
+        self.assertEqual(result["artifact"]["appimage_runtime"], {**runtime_receipt, "payload_verified": False})
+        self.assertIn("artifact_file_missing", result["gaps"])
+
     def test_skip_missing_artifact_nix_and_emulation_are_gaps(self):
         target = "x86_64-unknown-linux-gnu"
         artifact, reports = self.build_receipts(target)

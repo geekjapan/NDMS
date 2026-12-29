@@ -179,6 +179,23 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     theme["radius"] = json!({"scale":1.5,"steps":{"card":11}});
     theme["colors"]["SurfaceActive"] = json!("#114372");
     theme["colors"]["TextOnAccent"] = json!("#2A0128");
+    let private_theme = ndms_mcp::theme_template(theme.clone()).unwrap();
+    let lease = std::sync::Arc::new(());
+    assert!(
+        app.settings
+            .try_script_theme(&ctx, &private_theme, std::sync::Arc::downgrade(&lease))
+    );
+    for (name, args) in [
+        ("revert_try_on", json!({})),
+        ("apply_theme", json!({"id":"ndms-classic"})),
+        ("list_themes", json!({})),
+    ] {
+        assert_disabled(&read(&mut app, name, args));
+        assert!(app.settings.has_script_preview());
+    }
+    app.settings.revert_script_theme();
+    assert_eq!(appearance(&mut app)["tryOn"], false);
+
     let trial = json!({"theme":theme.to_string()});
     assert_declined(&call(
         &mut app,

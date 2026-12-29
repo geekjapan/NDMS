@@ -181,6 +181,15 @@ impl BrowserState {
             if ui.add(theme::quiet_button("Add folder…")).clicked() {
                 self.requests.push(Request::ChooseFolder);
             }
+            if self.preferences.roots.is_empty()
+                && let Some(path) = self.samples_location()
+                && ui
+                    .add(theme::quiet_button("Use default folder"))
+                    .on_hover_text(format!("Add {} and create it if needed.", path.display()))
+                    .clicked()
+            {
+                self.requests.push(Request::UseDefaultSamplesFolder);
+            }
             if ui
                 .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
                 .clicked()

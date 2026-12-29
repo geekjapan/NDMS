@@ -1225,6 +1225,7 @@ fn transfer_device(
                 || instrument && row["host"].as_i64().is_some_and(|host| host <= -100_000))
                 && row["source"].as_u64() == Some(track as u64)
         });
+    let links_dropped = session.arp_cc_transfer_target(device).is_some();
     let copy = args["copy"] == true;
     session
         .apply(
@@ -1238,7 +1239,7 @@ fn transfer_device(
         )
         .map_err(session_error)?;
     Ok(json!({"index":insert,"sidechainCleared":sidechain_cleared,
-        "linksDropped":false,"sourceTrackRemoved":instrument && !copy}))
+        "linksDropped":links_dropped,"sourceTrackRemoved":instrument && !copy}))
 }
 
 fn instrument_sidechain_edit(
@@ -1521,4 +1522,57 @@ fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
             "tapPre":true,"gainDb":24.0,"mix":0.5
         })
     );
+}
+
+#[cfg(test)]
+#[test]
+fn arp_transfer_reports_only_actual_cc_detachments() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":1,"devices":[{"builtinKind":4}],"midiEffects":[
+                        {"kind":0,"ccDestDevice":0,"ccDestParam":0,"ccDepth":0.375},
+                        {"kind":0,"ccDestDevice":0,"ccDestParam":i32::MAX},
+                        {"kind":0}
+                    ]},
+                    {"type":1,"devices":[{"builtinKind":4}]}
+                ]
+            }))
+            .unwrap(),
+    );
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let before = session.document().manifest().clone();
+    let call = |session: &mut ProjectSession, index, copy| {
+        let stamp = session.stamp();
+        edit(
+            "move_device_to_track",
+            &json!({
+                "trackId":source,"targetTrackId":target,"chain":"midi","index":index,"copy":copy
+            }),
+            session,
+            stamp,
+        )
+    };
+    assert!(call(&mut session, 1, true).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    for copy in [true, false] {
+        assert_eq!(
+            call(&mut session, 0, copy).unwrap(),
+            json!({
+                "index":0,"sidechainCleared":false,"linksDropped":true,"sourceTrackRemoved":false
+            })
+        );
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
+        assert_eq!(tracks[1]["midiEffects"][0]["ccDepth"], 0.375);
+        assert_eq!(
+            tracks[0]["midiEffects"].as_array().unwrap().len(),
+            if copy { 3 } else { 2 }
+        );
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(call(&mut session, 2, true).unwrap()["linksDropped"], false);
 }

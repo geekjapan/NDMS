@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     ScriptError,
     arrangement::Arrangement,
-    project_view::{Device, ProjectView, Track},
+    project_view::{ArpCcTarget, Device, DeviceChain, ProjectView, Track},
     track_order::{TrackOrder, resolve_track},
     wire::{Edit, MAX_REQUEST},
 };
@@ -38,6 +38,7 @@ impl Edit {
         &self,
         project: &mut ProjectView,
         arrangement: &mut Arrangement,
+        check_arp_mode: bool,
     ) -> Result<Option<(DeviceMove, Value)>, &'static str> {
         let Self::MoveDeviceToTrack {
             track_id,
@@ -68,6 +69,17 @@ impl Edit {
             .tracks
             .get_disjoint_mut([source, target])
             .map_err(|_| "device transfer requires two different tracks")?;
+        let mapped_insert = source
+            .midi_effects
+            .0
+            .as_deref()
+            .filter(|_| chain == DeviceKind::Midi)
+            .and_then(|midi| midi.get(index))
+            .and_then(|effect| effect.arp_cc_target);
+        let links_dropped = mapped_insert
+            .map(|route| arp_link_dropped(route, &source.audio_devices, check_arp_mode))
+            .transpose()?
+            .unwrap_or(false);
         let source = devices(source, chain)?;
         let target = devices(target, chain)?;
         let selected = source.get(index).ok_or("unknown source device index")?;
@@ -90,9 +102,10 @@ impl Edit {
         project
             .automation
             .transfer(chain, (track_id, index), (target_track_id, insert), copy)?;
-        let moved = if copy {
+        let mut moved = if copy {
             Device {
                 id: None,
+                arp_cc_target: None,
                 kind: selected.kind,
                 hosted: false,
                 name: selected.name.clone(),
@@ -104,6 +117,7 @@ impl Edit {
         } else {
             source.remove(index)
         };
+        moved.arp_cc_target = None;
         target.insert(insert, moved);
         let cleared = project.sidechains.transfer(
             &project.tracks,
@@ -121,10 +135,47 @@ impl Edit {
             },
             json!({
                 "index": insert, "sidechainCleared": cleared,
-                "linksDropped": false, "sourceTrackRemoved": false
+                "linksDropped": links_dropped, "sourceTrackRemoved": false
             }),
         )))
     }
+}
+
+fn arp_link_dropped(
+    route: ArpCcTarget,
+    inserts: &DeviceChain,
+    check_mode: bool,
+) -> Result<bool, &'static str> {
+    let target = if let Some(inserts) = &inserts.0 {
+        let Some(target) = inserts
+            .iter()
+            .find(|device| device.id == Some(route.target))
+        else {
+            return Ok(false);
+        };
+        Some(target)
+    } else {
+        None
+    };
+    // Owner replay validates the combined commands against the session.
+    if check_mode {
+        let mappable = target
+            .and_then(|target| {
+                target
+                    .parameters
+                    .as_ref()
+                    .map(|parameters| (target.kind, parameters))
+            })
+            .map_or(route.initially_mappable, |(kind, parameters)| {
+                ndms_session::arp_cc_parameter_mappable(kind as u32, route.parameter, |index| {
+                    parameters.get(index).map(|&value| value as f32)
+                })
+            });
+        if !mappable {
+            return Err("device transfer would disconnect a CC or modulation route");
+        }
+    }
+    Ok(true)
 }
 
 fn devices(track: &mut Track, chain: DeviceKind) -> Result<&mut Vec<Device>, &'static str> {
@@ -267,4 +318,198 @@ fn copy_snapshot<T: Serialize + DeserializeOwned>(
         return Err("instrument copies exceed the script snapshot limit");
     }
     serde_json::from_slice(&encoding).map_err(|_| "instrument snapshot is unavailable")
+}
+
+#[cfg(test)]
+#[test]
+fn arp_transfer_receipts_follow_the_staged_device_and_local_cc_target() {
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1,"devices":[{"builtinKind":4},{"builtinKind":3}],
+                 "midiEffects":[{"kind":0,"ccDestDevice":1,"ccDestParam":0,"ccDepth":0.375}]},
+                {"type":1,"devices":[{"builtinKind":4}]},
+                {"type":1}
+            ]
+        }))
+        .unwrap();
+    let mut session = ndms_session::ProjectSession::new(document);
+    let ids = [1, 2, 3].map(|id| (id, session.track_id(id as usize - 1).unwrap()));
+    let project = transfer_project_snapshot(&session, &ids);
+    let mut project: ProjectView =
+        serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+    let mut arrangement = Arrangement::default();
+    for (from, to, copy, dropped) in [
+        (1, 2, true, true),
+        (1, 3, false, true),
+        (3, 2, false, false),
+    ] {
+        let (transfer, receipt) = Edit::MoveDeviceToTrack {
+            track_id: from,
+            chain: DeviceKind::Midi,
+            index: 0,
+            target_track_id: to,
+            at_index: Some(0),
+            copy,
+        }
+        .stage_device_move(&mut project, &mut arrangement, true)
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt["linksDropped"], dropped);
+        session
+            .apply(session.stamp(), &[transfer.command(&ids).unwrap()])
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][to as usize - 1]["midiEffects"][0]["ccDestDevice"],
+            -1
+        );
+    }
+}
+
+#[cfg(test)]
+fn transfer_project_snapshot(
+    session: &ndms_session::ProjectSession,
+    ids: &[(u32, TrackId)],
+) -> ProjectView {
+    let nodes = session.document().manifest()["tracks"].as_array().unwrap();
+    let track_at = |index: usize| ids.get(index).map(|&(id, _)| id);
+    let mut budget = 32;
+    let mut parameter_budget = 512;
+    let tracks = nodes
+        .iter()
+        .zip(ids.iter().copied())
+        .map(|(node, (id, track_id))| {
+            let mut track = Track::new(id, node, track_at);
+            track.capture_devices(node, &mut budget, session, track_id, &mut parameter_budget);
+            track
+        })
+        .collect();
+    ProjectView {
+        tracks,
+        automation: crate::automation::AutomationView::capture(
+            session,
+            nodes
+                .iter()
+                .zip(ids.iter().copied())
+                .map(|(node, (id, track))| (id, Some(track), node)),
+        ),
+        sidechains: crate::sidechains::Sidechains::capture(session, ids),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "worker"))]
+#[test]
+fn arp_transfer_script_can_enable_a_control_before_reporting_detachment() {
+    let params = [vec![0.0; 24], vec![1.0]].concat();
+    let mut session = ndms_session::ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":1, "devices":[{"builtinKind":19,"params":params}],
+                     "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":16}]},
+                    {"type":1}
+                ]
+            }))
+            .unwrap(),
+    );
+    let ids = [1, 2].map(|id| (id, session.track_id(id as usize - 1).unwrap()));
+    let arp = session.device_id(ids[0].1, DeviceKind::Midi, 0).unwrap();
+    assert_eq!(session.arp_cc_transfer_target(arp), None);
+    let mut staging = transfer_project_snapshot(&session, &ids);
+    let request = crate::wire::Request {
+        mode: crate::wire::RunMode::Run,
+        source: r#"tool({can:'change', run() {
+            nota.set_device_params({device:{track:1, chain:'audio', index:0},raw:[{index:24,value:0}]});
+            return nota.move_device_to_track({trackId:1, targetTrackId:2, chain:'midi', index:0});
+        }});"#.into(),
+        arguments: json!({}),
+        project: transfer_project_snapshot(&session, &ids),
+        new_track_ids: None,
+        arrangement: Arrangement::default(),
+        user_tools: vec![],
+    };
+    let mut response = Vec::new();
+    crate::worker::serve(
+        serde_json::to_vec(&request).unwrap().as_slice(),
+        &mut response,
+    )
+    .unwrap();
+    let output: crate::wire::Outcome<crate::wire::Failure> =
+        serde_json::from_slice(&response).unwrap();
+    let output = output.unwrap();
+    assert_eq!(output.result["linksDropped"], true);
+    let [parameter, transfer]: [Edit; 2] = output.edits.try_into().ok().unwrap();
+    let mut arrangement = Arrangement::default();
+    let (transfer, _) = transfer
+        .stage_device_move(&mut staging, &mut arrangement, false)
+        .unwrap()
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                parameter.command(&ids).unwrap(),
+                transfer.command(&ids).unwrap(),
+            ],
+        )
+        .unwrap();
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["devices"][0]["params"][24], 0.0);
+    assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
+}
+
+#[cfg(all(test, feature = "worker"))]
+#[test]
+fn arp_transfer_script_rejects_an_unavailable_staged_mode() {
+    for (original, mode_edit) in [
+        (1.0, ""),
+        (
+            0.0,
+            "nota.set_device_params({device:{track:1, chain:'audio', index:0},raw:[{index:24,value:1}]});",
+        ),
+    ] {
+        let params = [vec![0.0; 24], vec![original]].concat();
+        let session = ndms_session::ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[
+                        {"type":1, "devices":[{"builtinKind":19,"params":params}],
+                         "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":16}]},
+                        {"type":1}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let ids = [1, 2].map(|id| (id, session.track_id(id as usize - 1).unwrap()));
+        let request = crate::wire::Request {
+            mode: crate::wire::RunMode::Run,
+            source: format!(
+                "tool({{can:'change', run() {{
+                    {mode_edit}
+                    return nota.move_device_to_track({{trackId:1,targetTrackId:2,chain:'midi',index:0}});
+                }}}});"
+            ),
+            arguments: json!({}),
+            project: transfer_project_snapshot(&session, &ids),
+            new_track_ids: None,
+            arrangement: Arrangement::default(),
+            user_tools: vec![],
+        };
+        let mut response = Vec::new();
+        crate::worker::serve(
+            serde_json::to_vec(&request).unwrap().as_slice(),
+            &mut response,
+        )
+        .unwrap();
+        let outcome: crate::wire::Outcome<crate::wire::Failure> =
+            serde_json::from_slice(&response).unwrap();
+        assert!(
+            matches!(outcome, Err(crate::wire::Failure::Rejected(message))
+            if message.contains("CC or modulation route"))
+        );
+    }
 }

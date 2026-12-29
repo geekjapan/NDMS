@@ -66,7 +66,7 @@ mod track_instrument;
 mod track_order;
 mod twin;
 mod wire;
-pub use playback::PlaybackAction;
+pub use playback::{PlaybackAction, ProcessorCommand};
 #[cfg(feature = "worker")]
 pub mod worker;
 #[cfg(feature = "worker")]
@@ -862,6 +862,7 @@ impl ScriptHost {
         let midi_roles = midi_roles::MidiRoles::capture(session, &views);
         Ok(ScriptRun {
             sample_import: None,
+            mosaic_import: None,
             tool_grants: ToolGrants::default(),
             command_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
             request: Request {
@@ -893,11 +894,13 @@ impl ScriptHost {
                     playback_epoch: None,
                     queued_launches: Default::default(),
                     midi_controller: None,
+                    theme_actions: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
                     shared_sources: None,
                     sample_import: None,
+                    mosaic_import: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     instrument_copy_bytes: 0,
@@ -917,6 +920,7 @@ impl ScriptHost {
             event_permit: None,
             version_publication: None,
             midi_controller_lease: None,
+            theme_action_lease: None,
             appearance_publication: None,
             live_publication: None,
             user_preset_resolver: None,
@@ -943,6 +947,13 @@ impl ScriptHost {
         let check = || {
             if cancel.is_cancelled() {
                 return Err(ScriptError::Cancelled);
+            }
+            if run
+                .theme_action_lease
+                .as_ref()
+                .is_some_and(|lease| lease.strong_count() == 0)
+            {
+                return Err(ScriptError::Input("theme action permission was withdrawn"));
             }
             run.tool_grants.check()?;
             project_history::check(run.version_publication.as_deref())?;
@@ -972,6 +983,12 @@ impl ScriptHost {
                     .and_then(|v: &serde_json::Value| v.pointer("/controller/mappings")),
             );
         }
+        let mut instrument = run
+            .mosaic_import
+            .take()
+            .map(|grant| grant.prepare(&mut run.request.project, || check().is_err()))
+            .transpose()?;
+        check()?;
         let sample = if let Some(grant) = run.sample_import.take() {
             let snapshot = run
                 .command_source
@@ -1023,6 +1040,40 @@ impl ScriptHost {
                 "history or playback must be the only action in a direct change run",
             ));
         }
+        let theme_action = if let Some(action) = output.theme_action {
+            let access = output.declaration.as_ref().map(|tool| tool.can);
+            if !matches!(run.request.mode, RunMode::Run)
+                || run.request.project.can_annotate_versions
+                || output.history.is_some()
+                || output.transport_action.is_some()
+                || output.midi_controller.is_some()
+                || output.annotation.is_some()
+                || output.draft.is_some()
+                || !output.edits.is_empty()
+                || !output.granted_edits.is_empty()
+                || !output.listeners.is_empty()
+                || output.stop_mode.is_some()
+                || !output.result.is_null()
+                || !action.valid()
+                || !run
+                    .request
+                    .project
+                    .theme_actions
+                    .is_some_and(|offer| offer.permits(&action.name, access))
+            {
+                return Err(ScriptError::Input(
+                    "a theme request must be the only action in an approved local run",
+                ));
+            }
+            let lease = run
+                .theme_action_lease
+                .clone()
+                .filter(|lease| lease.strong_count() != 0)
+                .ok_or(ScriptError::Input("theme action permission was withdrawn"))?;
+            Some((action, lease))
+        } else {
+            None
+        };
         let midi_controller = if let Some(action) = output.midi_controller {
             if !matches!(run.request.mode, RunMode::Run)
                 || run.request.project.can_annotate_versions
@@ -1141,6 +1192,7 @@ impl ScriptHost {
         let mut staged_kit_pads = 0;
         let mut staged_mosaic_programs = 0;
         let mut loaded_mosaic_preset = false;
+        let mut mosaic_destination = None;
         let mut sample_frames = 0;
         for mut edit in output.edits {
             if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
@@ -1196,14 +1248,16 @@ impl ScriptHost {
                     track: track_order::resolve_track(&ids, id)?,
                     destination,
                 });
-            } else if matches!(edit, wire::Edit::LoadMosaicPreset { .. }) {
+            } else if matches!(edit, wire::Edit::LoadMosaicPreset { .. })
+                || edit.mosaic_import().is_some()
+            {
                 if !matches!(run.request.mode, RunMode::Run) {
                     return Err(ScriptError::Input(
                         "factory Mosaic presets require a local tool run",
                     ));
                 }
                 let mut reservation = None;
-                let load = mosaic::FactoryLoad::stage(
+                let load = mosaic::Load::stage(
                     &mut project,
                     &mut arrangement,
                     &edit,
@@ -1215,9 +1269,7 @@ impl ScriptHost {
                     &mut staged_mosaic_programs,
                 )
                 .map_err(ScriptError::Input)?
-                .ok_or(ScriptError::Input(
-                    "expected a staged factory Mosaic preset",
-                ))?;
+                .ok_or(ScriptError::Input("expected a staged Mosaic instrument"))?;
                 let track = if let Some(reservation) = reservation {
                     let track = reservation.id();
                     commands.push(Command::CreateReservedInstrumentTrack {
@@ -1230,15 +1282,35 @@ impl ScriptHost {
                     track_order::resolve_track(&ids, load.track)?
                 };
                 check()?;
-                let preset =
-                    ndms_session::PreparedFactoryMosaicPreset::prepare(load.preset, || {
-                        check().is_err()
-                    });
+                let preset = match load.source {
+                    mosaic::Source::Factory(factory) => {
+                        ndms_session::PreparedFactoryMosaicPreset::prepare(factory, || {
+                            check().is_err()
+                        })?
+                    }
+                    mosaic::Source::Selected(report) => {
+                        let (preset, approved) = instrument
+                            .take()
+                            .ok_or(ScriptError::Input("Mosaic instrument is not selected"))?;
+                        let (_, _, _, selection) =
+                            edit.mosaic_import().expect("selected Mosaic edit");
+                        if selection.is_some_and(|value| value != approved) {
+                            return Err(ScriptError::Input(
+                                "use the owner's selected preset or controllers",
+                            ));
+                        }
+                        let count = report["imported"]
+                            .as_u64()
+                            .ok_or(ScriptError::Input("invalid Mosaic import count"))?;
+                        mosaic_destination = Some((track, count));
+                        preset
+                    }
+                };
                 check()?;
                 commands.push(Command::LoadFactoryMosaicPreset {
                     track,
                     chain: load.chain,
-                    preset: preset?,
+                    preset,
                 });
                 loaded_mosaic_preset = true;
             } else if let Some(request) = factory_presets::PresetRequest::from_edit(&edit) {
@@ -1443,7 +1515,7 @@ impl ScriptHost {
                 project.sidechains.device_edit(track_id, action);
                 commands.push(edit.command(&ids)?);
             } else if let Some((transfer, _)) = edit
-                .stage_device_move(&mut project, &mut arrangement)
+                .stage_device_move(&mut project, &mut arrangement, false)
                 .map_err(ScriptError::Input)?
             {
                 commands.push(transfer.command(&ids)?);
@@ -1652,7 +1724,7 @@ impl ScriptHost {
             check()?;
             Some(preview)
         };
-        let tool_grants = if !destructive_operations.is_empty()
+        let tool_grants = if (mosaic_destination.is_some() || !destructive_operations.is_empty())
             && let Some(used) = output.used_user_tools
         {
             if run.tool_grants.0.len() != run.request.user_tools.len() {
@@ -1672,6 +1744,7 @@ impl ScriptHost {
         };
         Ok(StagedRun {
             prepared,
+            mosaic_destination,
             destructive_operations,
             commands,
             stamp: run.stamp,
@@ -1692,6 +1765,7 @@ impl ScriptHost {
             history,
             playback,
             midi_controller,
+            theme_action,
             draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
@@ -1792,6 +1866,17 @@ impl ScriptHost {
         )
     }
 
+    /// Apply the single theme request after explicit owner confirmation.
+    pub fn commit_theme_action(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        apply: &mut ThemeActionOwner<'_>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, None, CommitKind::Theme(apply))
+    }
+
     /// Apply exactly the history step confirmed by the project owner.
     pub fn commit_history_action(
         &self,
@@ -1845,13 +1930,20 @@ impl ScriptHost {
             ));
         }
         if matches!(kind, CommitKind::Confirmed) {
-            if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
+            if !matches!(staged.mode, RunMode::Run)
+                || (staged.mosaic_destination.is_none() && staged.destructive_operations.is_empty())
+            {
                 return Err(ScriptError::Input("expected a destructive local tool run"));
             }
         } else {
             if !matches!(staged.mode, RunMode::Run | RunMode::Published { .. }) {
                 return Err(ScriptError::Input(
                     "result requires its inspection or listener owner",
+                ));
+            }
+            if staged.mosaic_destination.is_some() {
+                return Err(ScriptError::Input(
+                    "confirm the selected Mosaic import first",
                 ));
             }
             if !staged.destructive_operations.is_empty() {
@@ -1893,6 +1985,9 @@ impl ScriptHost {
             return Err(ScriptError::Input(
                 "confirm this run's MIDI controller request first",
             ));
+        }
+        if staged.theme_action.is_some() != matches!(kind, CommitKind::Theme(_)) {
+            return Err(ScriptError::Input("confirm this run's theme request first"));
         }
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
@@ -1956,6 +2051,16 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        if let CommitKind::Theme(apply) = kind {
+            let (action, lease) = staged.theme_action.take().expect("confirmed theme request");
+            if staged.stamp != session.stamp() || lease.strong_count() == 0 {
+                return Err(ScriptError::Input(
+                    "theme action permission or project changed",
+                ));
+            }
+            staged.result = apply(session, &action.name, &action.arguments)?;
+            return Ok(staged.into_result(session.stamp()));
+        }
         if let CommitKind::MidiController(apply) = kind {
             let (action, lease) = staged
                 .midi_controller
@@ -2046,12 +2151,16 @@ type TransportOwner<'a> =
 type MidiControllerOwner<'a> =
     dyn FnMut(&ProjectSession, &MidiControllerAction) -> Result<(), ScriptError> + 'a;
 
+type ThemeActionOwner<'a> =
+    dyn FnMut(&ProjectSession, &str, &Value) -> Result<Value, ScriptError> + 'a;
+
 enum CommitKind<'a> {
     Regular,
     Confirmed,
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
     MidiController(&'a mut MidiControllerOwner<'a>),
+    Theme(&'a mut ThemeActionOwner<'a>),
     Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
     Controller(Option<Stamp>),
 }
@@ -2102,6 +2211,18 @@ fn validate_edit_access(
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);
+        if edit.mosaic_import().is_some() {
+            // The one-shot owner selection also permits direct scripts without a tool declaration.
+            if !matches!(request.mode, RunMode::Run)
+                || request.project.mosaic_import.is_none()
+                || !granted_change
+                || grant.is_some()
+            {
+                return Err(denied());
+            }
+            validate_clip_edits = true;
+            continue;
+        }
         if (matches!(
             edit,
             wire::Edit::ApplyUserPreset { .. } | wire::Edit::AddPluginParamAutomation { .. }
@@ -2183,6 +2304,7 @@ pub struct ScriptRun {
     tool_grants: ToolGrants,
     command_source: Option<CommandSnapshot>,
     sample_import: Option<sample_info::import::Grant>,
+    mosaic_import: Option<mosaic::import::Grant>,
     request: Request,
     stamp: Stamp,
     fingerprint: Fingerprint,
@@ -2192,6 +2314,7 @@ pub struct ScriptRun {
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
     midi_controller_lease: Option<Weak<()>>,
+    theme_action_lease: Option<Weak<()>>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     live_publication: Option<Box<live::PublicationCheck>>,
@@ -2327,6 +2450,7 @@ pub struct StagedRun {
     tool_grants: ToolGrants,
     prepared: Option<EditPreview>,
     destructive_operations: Vec<&'static str>,
+    mosaic_destination: Option<(TrackId, u64)>,
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
@@ -2342,6 +2466,7 @@ pub struct StagedRun {
     history: Option<(HistoryAction, bool)>,
     playback: Option<PlaybackRequest>,
     midi_controller: Option<(MidiControllerAction, Weak<()>)>,
+    theme_action: Option<(theme::Action, Weak<()>)>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2369,12 +2494,33 @@ impl StagedRun {
         self.midi_controller.as_ref().map(|(action, _)| action)
     }
 
+    /// The pending owner request. Script results carry no theme action receipt.
+    /// Check the original request before opening a native chooser. Commit rechecks after it closes.
+    pub fn theme_action_is_current(&self, lease: &Weak<()>) -> bool {
+        !self.cancel.is_cancelled()
+            && self
+                .theme_action
+                .as_ref()
+                .is_some_and(|(_, granted)| granted.strong_count() > 0 && granted.ptr_eq(lease))
+    }
+
+    pub fn theme_action(&self) -> Option<(&str, &Value)> {
+        self.theme_action
+            .as_ref()
+            .map(|(action, _)| (action.name.as_str(), &action.arguments))
+    }
+
     pub fn history_action(&self) -> Option<(HistoryAction, bool)> {
         self.history
     }
 
     pub fn version_annotation(&self) -> Option<&VersionAnnotation> {
         self.annotation.as_ref()
+    }
+
+    /// Owner-side destination and number of imported zones, before subsequent edits.
+    pub fn mosaic_destination(&self) -> Option<(TrackId, u64)> {
+        self.mosaic_destination
     }
 
     pub fn destructive_operations(&self) -> &[&'static str] {

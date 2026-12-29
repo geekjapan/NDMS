@@ -491,3 +491,338 @@ fn transfer_rejects_retargeting_automated_children_or_dropping_third_party_links
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn arp_transfer_carries_step_values_and_depth_without_retargeting_its_cc_lane() {
+    let blob = b"synthetic insert state";
+    let (base, reference) = ProjectDocument::new().with_plugin_state(blob).unwrap();
+    let kind = ndms_midi_effects::MidiEffectKind::Arpeggiator;
+    let mut params = (0..kind.param_count())
+        .map(|index| kind.param(index).unwrap().default)
+        .collect::<Vec<_>>();
+    params[111] = 45.0;
+    params[126] = 1.0;
+    let arp = json!({"kind":0,"params":params,"ccDestDevice":1,"ccDestParam":0,
+                     "ccDepth":0.375,"folded":true,"bypassed":true,
+                     "opaque":{"extension":{"index":1}}});
+    let mut detached = arp.clone();
+    detached["ccDestDevice"] = json!(-1);
+    detached["ccDestParam"] = json!(-1);
+    let arp_lane = json!({"target":4,"deviceIndex":1,"paramIndex":111,
+                          "points":[{"beat":0,"value":64,"curve":0.25}],"opaque":42});
+    let neighbor = json!({"kind":4});
+    let mapped_arp = json!({"kind":0,"ccDestDevice":1,"ccDestParam":0,"ccDepth":0.25});
+    let extra_insert = json!({"builtinKind":4,"state":reference});
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":0},"devices":[extra_insert, {"builtinKind":3}],
+         "midiEffects":[neighbor,arp,mapped_arp],
+         "automation":[arp_lane,{"target":4,"deviceIndex":2,"paramIndex":0,"points":[]},
+                       {"target":0,"deviceIndex":1,"paramIndex":0,"points":[]}]},
+        {"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":4},{"builtinKind":3}],
+         "midiEffects":[mapped_arp,neighbor],
+         "automation":[{"target":4,"deviceIndex":0,"paramIndex":111,"points":[]},
+                       {"target":2,"deviceIndex":1,"paramIndex":0,"points":[]}]}
+    ]);
+    let base = base.with_manifest(manifest).unwrap();
+    let before = base.manifest();
+    let scratch = tempfile::tempdir().unwrap();
+
+    for copy in [true, false] {
+        let mut session = ProjectSession::new(base.clone());
+        let source = session.track_id(0).unwrap();
+        let target = session.track_id(1).unwrap();
+        let device = session.device_id(source, DeviceKind::Midi, 1).unwrap();
+        let audio = session.device_id(source, DeviceKind::Audio, 0).unwrap();
+        let target_arp = session.device_id(target, DeviceKind::Midi, 0).unwrap();
+        let surviving_arp = session.device_id(source, DeviceKind::Midi, 2).unwrap();
+        let transfer = |device| Command::MoveDeviceToTrack {
+            device,
+            track: target,
+            index: 0,
+            copy,
+        };
+        session
+            .apply(session.stamp(), &[transfer(device), transfer(audio)])
+            .unwrap();
+
+        let mut expected = before.clone();
+        let target_row = &mut expected["tracks"][1];
+        target_row["midiEffects"] = json!([detached, mapped_arp, neighbor]);
+        target_row["midiEffects"][1]["ccDestDevice"] = json!(2);
+        target_row["devices"] = json!([extra_insert, {"builtinKind":4}, {"builtinKind":3}]);
+        target_row["automation"][0]["deviceIndex"] = json!(1);
+        target_row["automation"][1]["deviceIndex"] = json!(2);
+        if !copy {
+            let mut moved_lane = arp_lane.clone();
+            moved_lane["deviceIndex"] = json!(0);
+            target_row["automation"]
+                .as_array_mut()
+                .unwrap()
+                .push(moved_lane);
+            let source_row = &mut expected["tracks"][0];
+            source_row["midiEffects"] = json!([neighbor, mapped_arp]);
+            source_row["midiEffects"][1]["ccDestDevice"] = json!(0);
+            source_row["devices"] = json!([{"builtinKind":3}]);
+            source_row["automation"].as_array_mut().unwrap().remove(0);
+            source_row["automation"][0]["deviceIndex"] = json!(1);
+        }
+        assert_eq!(session.document().manifest(), &expected);
+        assert_eq!(
+            session.device_id(target, DeviceKind::Midi, 0) == Some(device),
+            !copy
+        );
+        assert_eq!(
+            session.device_id(target, DeviceKind::Audio, 0) == Some(audio),
+            !copy
+        );
+        assert_eq!(
+            session.device_id(target, DeviceKind::Midi, 1),
+            Some(target_arp)
+        );
+        assert_eq!(
+            session.device_id(source, DeviceKind::Midi, if copy { 2 } else { 1 }),
+            Some(surviving_arp)
+        );
+
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), before);
+        assert_eq!(session.device_id(source, DeviceKind::Midi, 1), Some(device));
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &expected);
+
+        let path = scratch
+            .path()
+            .join(if copy { "copy.nota" } else { "move.nota" });
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
+        assert_eq!(
+            std::fs::read(reopened.resolve_bundle_file(&reference).unwrap()).unwrap(),
+            blob
+        );
+    }
+}
+
+#[test]
+fn arp_transfer_still_refuses_unsupported_and_dependent_routes_atomically() {
+    for (arp, extra, copy) in [
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":0,"ccDestChain":0}),
+            json!({}),
+            true,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":-1,"ccDestParam":0}),
+            json!({}),
+            false,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":0,"ccDestSlot":{"opaque":0}}),
+            json!({}),
+            true,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":i32::MAX}),
+            json!({}),
+            true,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":8,"ccDestParam":0}),
+            json!({}),
+            false,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":0}),
+            json!({"devices":[{"builtinKind":5}]}),
+            true,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":0}),
+            json!({"devices":[{"builtinKind":4,"pluginId":"synthetic"}]}),
+            false,
+        ),
+        (
+            json!({"kind":0,"ccDestDevice":0,"ccDestParam":0}),
+            json!({"cvLinks":[{"targetTrack":-1,"targetKind":2,"device":0,"opaque":42}]}),
+            false,
+        ),
+    ] {
+        let mut source = json!({"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":4}],
+                                "midiEffects":[arp]});
+        source
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut session = fixture(
+            json!([source,{"type":1,"instrument":{"kind":0}}]),
+            json!({}),
+        );
+        let from = session.track_id(0).unwrap();
+        let to = session.track_id(1).unwrap();
+        let device = session.device_id(from, DeviceKind::Midi, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let error = session
+            .apply(
+                stamp,
+                &[Command::MoveDeviceToTrack {
+                    device,
+                    track: to,
+                    index: 0,
+                    copy,
+                }],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("modulation route"), "{error}");
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.device_id(from, DeviceKind::Midi, 0), Some(device));
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn arp_transfer_refuses_controls_that_need_processor_validation() {
+    for (kind, parameter) in [
+        (4, 15),
+        (1, 7),
+        (10, 8),
+        (10, 9),
+        (13, 135),
+        (14, 5),
+        (14, 7),
+        (18, 4),
+        (18, 7),
+        (19, 24),
+        (19, 27),
+        (20, 6),
+        (20, 7),
+        (20, 8),
+        (20, 9),
+        (20, 10),
+        (20, 13),
+        (20, 14),
+        (20, 42),
+        (20, 44),
+        (27, 22),
+        (27, 24),
+        (27, 28),
+        (27, 31),
+        (29, 4),
+        (29, 5),
+        (0, 64),
+        (0, 65),
+    ] {
+        let mut session = fixture(
+            json!([
+                {"type":1,"devices":[{"builtinKind":kind}],
+                 "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":parameter}]},
+                {"type":1}
+            ]),
+            json!({}),
+        );
+        let from = session.track_id(0).unwrap();
+        let to = session.track_id(1).unwrap();
+        let device = session.device_id(from, DeviceKind::Midi, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        assert_eq!(
+            session.arp_cc_transfer_target(device),
+            None,
+            "built-in {kind}, parameter {parameter}"
+        );
+        for copy in [true, false] {
+            assert!(
+                session
+                    .apply(
+                        stamp,
+                        &[Command::MoveDeviceToTrack {
+                            device,
+                            track: to,
+                            index: 0,
+                            copy
+                        }]
+                    )
+                    .is_err(),
+                "built-in {kind}, parameter {parameter}, copy {copy}"
+            );
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn arp_transfer_validates_the_authored_eq_and_shutter_modes() {
+    for (kind, parameter, mode_slot, mode, allowed) in [
+        (0, 7, 64, None, true),
+        (0, 7, 64, Some(json!(1.49)), true),
+        (0, 7, 64, Some(json!(-2.0)), true),
+        (0, 7, 64, Some(json!(1.5)), false),
+        (0, 7, 64, Some(json!(9.0)), false),
+        (0, 57, 64, Some(json!(2.0)), true),
+        (0, 57, 64, Some(json!("linear")), false),
+        (19, 16, 24, None, true),
+        (19, 16, 24, Some(json!(0.499)), true),
+        (19, 16, 24, Some(json!(-2.0)), true),
+        (19, 16, 24, Some(json!(0.499999999)), false),
+        (19, 16, 24, Some(json!(0.5)), false),
+        (19, 16, 24, Some(json!(2.0)), false),
+        (19, 16, 24, Some(Value::Null), false),
+    ] {
+        let mut insert = json!({"builtinKind":kind});
+        if let Some(mode) = &mode {
+            let mut params = vec![json!(0.0); mode_slot + 1];
+            params[mode_slot] = mode.clone();
+            insert["params"] = json!(params);
+        }
+        let mut session = fixture(
+            json!([
+                {"type":1, "devices":[insert],
+                 "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":parameter}]},
+                {"type":1}
+            ]),
+            json!({}),
+        );
+        let source = session.track_id(0).unwrap();
+        let track = session.track_id(1).unwrap();
+        let device = session.device_id(source, DeviceKind::Midi, 0).unwrap();
+        let target = session.device_id(source, DeviceKind::Audio, 0).unwrap();
+        let before = session.document().manifest().clone();
+
+        for copy in [true, false] {
+            let stamp = session.stamp();
+            let outcome = session.apply(
+                stamp,
+                &[Command::MoveDeviceToTrack {
+                    device,
+                    track,
+                    index: 0,
+                    copy,
+                }],
+            );
+            assert_eq!(
+                outcome.is_ok(),
+                allowed,
+                "built-in {kind} parameter {parameter}, mode {mode:?}"
+            );
+            if allowed {
+                let tracks = &session.document().manifest()["tracks"];
+                assert_eq!(tracks[0]["devices"][0], insert);
+                assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
+                session.undo(session.stamp()).unwrap();
+            } else {
+                assert_eq!(session.stamp(), stamp);
+            }
+            assert_eq!(session.document().manifest(), &before);
+            assert_eq!(
+                session.arp_cc_transfer_target(device),
+                allowed.then_some(target)
+            );
+            assert!(!session.can_undo());
+        }
+    }
+}

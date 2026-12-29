@@ -274,3 +274,52 @@ fn drag(
     inspect_preview(&preview);
     frame(ctx, editor, session, width, vec![pointer(end, false)]).1
 }
+
+#[test]
+fn f1916_synth_oscillator_wears_field_radius_and_restores_its_bounds() {
+    use crate::theme;
+    use ndms_mcp::{AppearanceLook, ThemeDraft};
+
+    let mut session = legacy_project();
+    let mut editor = DeviceEditor::default();
+    let ctx = tests::test_context();
+    theme::install_offscreen(&ctx, false);
+    let width = 940.0;
+    let (shapes, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    frame(&ctx, &mut editor, &session, width, click(&shapes, "Synth"));
+    let (compact, _) = frame(&ctx, &mut editor, &session, width, Vec::new());
+    let (_, edits) = frame(&ctx, &mut editor, &session, width, click(&compact, "L"));
+    session.apply(session.stamp(), &edits).unwrap();
+
+    let mut oscillator = || {
+        frame(&ctx, &mut editor, &session, width, Vec::new())
+            .0
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.height() == 104.0 && rect.fill == theme::WELL =>
+                {
+                    Some((rect.rect, rect.corner_radius))
+                }
+                _ => None,
+            })
+            .expect("Synth oscillator plot")
+    };
+    let stock = oscillator();
+    assert_eq!(stock.1, egui::CornerRadius::same(3));
+
+    let mut draft = theme::templates().studio.data().clone();
+    draft["id"] = json!("synthetic-oscillator-roundness");
+    for (roundness, expected) in [
+        (json!({"scale":0}), 0),
+        (json!({"scale":2}), 6),
+        (json!({"scale":0,"steps":{"field":12}}), 12),
+    ] {
+        draft["radius"] = roundness;
+        let theme = ThemeDraft::parse(&draft.to_string()).unwrap();
+        let worn = theme::SkinPreview::wear_user(&ctx, AppearanceLook::New, &theme, true).unwrap();
+        assert_eq!(oscillator(), (stock.0, egui::CornerRadius::same(expected)));
+        drop(worn);
+        assert_eq!(oscillator(), stock);
+    }
+}

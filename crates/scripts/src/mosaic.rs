@@ -5,6 +5,8 @@ use ndms_session::{MosaicEdit, ProjectSession, TrackId};
 
 use crate::project_view::ProjectView;
 
+pub(crate) mod import;
+
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_TRACKS: usize = 8;
 
@@ -193,13 +195,18 @@ pub(crate) const LOAD_OPERATION: (&str, &[&str]) = (
 // Match the bounded off-thread factory kit preparation: at most two multisample renders.
 const MAX_FACTORY_PROGRAMS: usize = 2;
 
-pub(crate) struct FactoryLoad {
-    pub preset: &'static ndms_session::FactoryMosaicPreset,
+pub(crate) enum Source {
+    Factory(&'static ndms_session::FactoryMosaicPreset),
+    Selected(serde_json::Value),
+}
+
+pub(crate) struct Load {
+    pub source: Source,
     pub track: u32,
     pub chain: Option<usize>,
 }
 
-impl FactoryLoad {
+impl Load {
     pub(crate) fn stage(
         project: &mut ProjectView,
         arrangement: &mut crate::arrangement::Arrangement,
@@ -210,24 +217,32 @@ impl FactoryLoad {
         use crate::rack::RackKind;
         use ndms_session::TrackKind;
 
-        let crate::wire::Edit::LoadMosaicPreset {
-            name,
-            track_id,
-            chain,
-            ..
-        } = edit
-        else {
-            unreachable!("expected a factory Mosaic load");
-        };
-        let Some(preset) = ndms_session::factory_mosaic_presets()
-            .iter()
-            .find(|preset| preset.name.eq_ignore_ascii_case(name))
-        else {
-            return Ok(None);
-        };
-
-        let track = u32::try_from(*track_id).ok().filter(|&id| id > 0);
-        let chain = usize::try_from(*chain).ok();
+        let (track_id, chain, preset, selected) =
+            if let Some((op, path, track, _)) = edit.mosaic_import() {
+                let selected = project
+                    .mosaic_import
+                    .take()
+                    .filter(|input| input.operation == op && path == "ndms-mosaic:selection")
+                    .ok_or("expected the one selected Mosaic instrument")?;
+                (track, None, None, Some(selected))
+            } else if let crate::wire::Edit::LoadMosaicPreset {
+                name,
+                track_id,
+                chain,
+                ..
+            } = edit
+            {
+                let Some(preset) = ndms_session::factory_mosaic_presets()
+                    .iter()
+                    .find(|preset| preset.name.eq_ignore_ascii_case(name))
+                else {
+                    return Ok(None);
+                };
+                (*track_id, usize::try_from(*chain).ok(), Some(preset), None)
+            } else {
+                unreachable!("expected a Mosaic load");
+            };
+        let track = u32::try_from(track_id).ok().filter(|&id| id > 0);
         let existing = if let Some(chain) = chain {
             let Some(track) =
                 track.filter(|id| project.racks.get(id) == Some(&RackKind::Instrument))
@@ -249,11 +264,15 @@ impl FactoryLoad {
         } else {
             track.filter(|&id| project.native_instrument_kind(id) == Some(17))
         };
-        let program = preset.program();
-        if program.is_some() {
+        if track_id > 0 && existing.is_none() && matches!(edit, crate::wire::Edit::ImportSf2 { .. })
+        {
+            return Err("a positive SoundFont destination must be a native Mosaic track");
+        }
+        let program = preset.and_then(|preset| preset.program()).map(|p| p.text);
+        if program.is_some() || selected.is_some() {
             *staged_programs += 1;
             if *staged_programs > MAX_FACTORY_PROGRAMS {
-                return Err("factory Mosaic sample preparation exceeds its limit");
+                return Err("Mosaic sample preparation exceeds its limit");
             }
         }
 
@@ -281,25 +300,46 @@ impl FactoryLoad {
                 .as_mut()
                 .and_then(|device| device.parameters.as_mut())
             {
-                for ((id, value), slot) in preset.parameters().into_iter().zip(values) {
-                    if id != "view" {
-                        *slot = f64::from(value);
+                if let Some(preset) = preset {
+                    for ((id, value), slot) in
+                        preset.parameters().into_iter().zip(values.iter_mut())
+                    {
+                        if id != "view" {
+                            *slot = f64::from(value);
+                        }
+                    }
+                }
+                if let Some(input) = &selected {
+                    for &(index, value) in &input.overrides {
+                        *values.get_mut(index).ok_or("invalid Mosaic parameter")? =
+                            f64::from(value);
                     }
                 }
             }
-            if let Some(program) = program {
+            if let Some(text) =
+                program.or_else(|| selected.as_ref().map(|input| input.program.clone()))
+            {
                 project.mosaics.remove(&track);
                 let used_bytes: usize = project.mosaics.values().map(String::len).sum();
                 if project.mosaics.len() < MAX_TRACKS
-                    && used_bytes + program.text.len() <= MAX_SNAPSHOT_BYTES
+                    && used_bytes + text.len() <= MAX_SNAPSHOT_BYTES
                 {
-                    project.mosaics.insert(track, program.text);
+                    project.mosaics.insert(track, text);
+                } else if selected.is_some() {
+                    return Err("the selected instrument exceeds the Mosaic script snapshot limit");
                 }
             }
         }
-
+        let source = match (preset, selected) {
+            (Some(preset), None) => Source::Factory(preset),
+            (None, Some(mut input)) => {
+                input.report["trackId"] = track.into();
+                Source::Selected(input.report)
+            }
+            _ => unreachable!(),
+        };
         Ok(Some(Self {
-            preset,
+            source,
             track,
             chain,
         }))

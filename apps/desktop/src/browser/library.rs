@@ -293,6 +293,7 @@ pub(super) struct Entry {
     pub(super) path: PathBuf,
     pub(super) name: String,
     pub(super) detail: String,
+    pub(super) bytes: Option<u64>,
     query_text: String,
 }
 
@@ -308,6 +309,7 @@ impl Entry {
             path,
             name,
             detail,
+            bytes: None,
             query_text,
         }
     }
@@ -398,7 +400,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 continue;
             }
             #[cfg(windows)]
-            {
+            let metadata = {
                 use std::os::windows::fs::MetadataExt;
                 const HIDDEN: u32 = 0x2;
                 const SYSTEM: u32 = 0x4;
@@ -410,7 +412,8 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 if metadata.file_attributes() & (HIDDEN | SYSTEM | REPARSE_POINT) != 0 {
                     continue;
                 }
-            }
+                Some(metadata)
+            };
             let Ok(kind) = item.file_type() else {
                 unreadable += 1;
                 continue;
@@ -418,7 +421,17 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let path = item.path();
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file() && (supported(&path) || is_midi(&path)) {
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            #[cfg(not(windows))]
+            let metadata = item.metadata().ok();
+            let bytes = metadata
+                .filter(fs::Metadata::is_file)
+                .map(|info| info.len());
+            if supported(&path) || is_midi(&path) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()
@@ -428,15 +441,14 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 } else {
                     detail.display().to_string()
                 };
-                files.push(Entry::new(path, detail));
-            } else if kind.is_file()
-                && let Ok(metadata) = item.metadata()
-                && metadata.is_file()
-            {
+                let mut entry = Entry::new(path, detail);
+                entry.bytes = bytes;
+                files.push(entry);
+            } else if let Some(bytes) = bytes {
                 others.push(OtherFile {
                     search_name: normalize(&name),
                     name: name.into_owned(),
-                    bytes: metadata.len(),
+                    bytes,
                 });
             }
         }

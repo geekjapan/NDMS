@@ -2,7 +2,7 @@
 
 use ndms_effects::{
     Effect, Frame, ParameterInfo, ProcessContext, Sidechain, builtin_accepts_sidechain, builtin_id,
-    builtin_is_supported, builtin_parameters,
+    builtin_is_supported, builtin_parameter_mappable, builtin_parameters,
 };
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -78,6 +78,46 @@ fn assert_close(a: Frame, b: Frame, tolerance: f32) {
             .all(|(a, b)| (a - b).abs() <= tolerance),
         "{a:?} != {b:?}"
     );
+}
+
+#[test]
+fn authored_mappable_controls_match_prepared_builtin_modes() {
+    for kind in (0..31).filter(|&kind| builtin_is_supported(kind)) {
+        let mut configs = vec![json!({"builtinKind":kind})];
+        match kind {
+            0 => configs
+                .extend([-1.0, 1.0, 1.49, 1.5, 2.0, 4.0].map(|mode| config(kind, &[(64, mode)]))),
+            19 => configs.extend([-2.0, 0.499, 0.5, 2.0].map(|mode| config(kind, &[(24, mode)]))),
+            _ => {}
+        }
+        for device in configs {
+            let effect = Effect::prepare(&device, 48_000, 128).unwrap();
+            for (index, parameter) in builtin_parameters(kind).unwrap().iter().enumerate() {
+                assert_eq!(
+                    builtin_parameter_mappable(&device, index),
+                    parameter.flags & ParameterInfo::CONFIG == 0
+                        && effect.supports_parameter(index as u32),
+                    "built-in {kind}, parameter {index} ({})",
+                    parameter.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn authored_mappable_controls_reject_invalid_saved_parameters() {
+    for params in [
+        json!(null),
+        json!({}),
+        json!([null]),
+        json!([1e100]),
+        json!(vec![0; 76]),
+    ] {
+        let device = json!({"builtinKind":0,"params":params});
+        assert!(!builtin_parameter_mappable(&device, 57), "{device}");
+        assert!(Effect::prepare(&device, 48_000, 128).is_err());
+    }
 }
 
 #[test]

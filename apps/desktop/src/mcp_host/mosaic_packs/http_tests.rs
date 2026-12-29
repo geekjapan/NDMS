@@ -63,7 +63,7 @@ fn scan_sample_packs_http_requires_two_grants_and_owner_approval() {
                     &HostAction::MosaicPack(MosaicPackAction::Scan)
                 );
                 if approve {
-                    mosaic.approve(&ctx, request, session);
+                    mosaic.approve(&ctx, request, session, None);
                 } else {
                     request.finish(Err(HostRequestError::Denied), stamp);
                 }
