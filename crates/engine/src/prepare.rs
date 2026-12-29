@@ -393,7 +393,11 @@ pub(super) fn renderer(
             .as_array()
             .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
     });
-    let allow_audio_session = has_audio_slots && loop_window.is_none();
+    // A first audio take still needs a Session clock for count-in and retry boundaries.
+    let armed_audio = tracks
+        .iter()
+        .any(|track| track["armed"] == true && track["type"].as_u64().unwrap_or(0) == 0);
+    let allow_audio_session = (has_audio_slots || armed_audio) && loop_window.is_none();
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()

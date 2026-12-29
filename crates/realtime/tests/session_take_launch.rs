@@ -143,6 +143,30 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
 }
 
 #[test]
+fn f0152_armed_audio_tracks_can_retry_before_the_first_clip_is_recorded() {
+    let project = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39, "sceneCount":2, "transport":{"bpm":120}, "session":{"launchQuant":1},
+        "tracks":[{"type":0,"armed":true},{"type":0,"armed":true}]
+    })).unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut callback) = connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+    control.play();
+    callback.process(&mut [[0.; 2]; 128]);
+    let request = control
+        .queue_recording_boundaries(stamp, &[(0, 0), (1, 1)], Some(24_000))
+        .unwrap();
+    callback.process(&mut [[0.; 2]; 128]);
+    assert_eq!(control.poll_session_receipt().unwrap().id, request);
+    assert_eq!(
+        control.recording_boundary_outcome(request),
+        Some(SessionOutcome::SlotGroupQueued { frame: 24_000 })
+    );
+}
+
+#[test]
 fn f0152_recording_lanes_share_one_receipt_and_never_stop_a_partial_group() {
     let project = ProjectDocument::new()
         .with_manifest(json!({
