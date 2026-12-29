@@ -37,9 +37,42 @@ const MAX_LOG_BYTES: usize = 16 * 1024;
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
-const MAX_GROUP_OPERATION_BYTES: usize = MAX_EDITS * 11 + 16;
 const MAX_RHYTHM_OPERATION_BYTES: usize = 4 * 1024;
 const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
+
+// Array edits share the run's reply budget. Leave room for JSON field names,
+// decimal values and (for sections) escaped UTF-8 names.
+struct BatchLimit {
+    field: &'static str,
+    items: usize,
+    bytes: usize,
+}
+
+fn batch_limit(operation: &str) -> Option<BatchLimit> {
+    use crate::arrangement::{MAX_CONTROLLER_POINTS_PER_CLIP, MAX_NOTES_PER_CLIP};
+
+    let (field, items, bytes) = match operation {
+        "add_notes" | "set_clip_notes" | "set_session_notes" => {
+            ("notes", MAX_NOTES_PER_CLIP, MAX_RESPONSE)
+        }
+        "set_clip_controller" => ("points", MAX_CONTROLLER_POINTS_PER_CLIP, MAX_RESPONSE),
+        "set_automation_points" => (
+            "points",
+            ndms_session::MAX_BUILTIN_AUTOMATION_POINTS,
+            32 * 1024,
+        ),
+        "set_sections" => ("sections", MAX_EDITS, 256 * 1024),
+        "set_device_params" => ("raw", MAX_EDITS, 64 * 1024),
+        "group_tracks" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 16),
+        "consolidate_clips" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 128),
+        _ => return None,
+    };
+    Some(BatchLimit {
+        field,
+        items,
+        bytes,
+    })
+}
 
 /// Run a single framed job after the executable has entered its OS sandbox.
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -295,6 +328,7 @@ impl ExecutionBudget {
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
+    edit_argument_bytes: usize,
     version_request: Option<crate::VersionRequest>,
     history: Option<crate::HistoryAction>,
     transport_action: Option<PlaybackAction>,
@@ -962,20 +996,38 @@ fn stage_operation<'js>(
             | "set_twin_morph_side"
     );
     let rhythm = crate::rhythm::is_edit(&operation);
-    let max_bytes = match operation.as_str() {
-        _ if twin => MAX_TWIN_OPERATION_BYTES,
-        _ if rhythm => MAX_RHYTHM_OPERATION_BYTES,
-        "group_tracks" => MAX_GROUP_OPERATION_BYTES,
-        _ => MAX_OPERATION_BYTES,
+    let batch = batch_limit(&operation);
+    let max_bytes = if twin {
+        MAX_TWIN_OPERATION_BYTES
+    } else if rhythm {
+        MAX_RHYTHM_OPERATION_BYTES
+    } else {
+        batch
+            .as_ref()
+            .map_or(MAX_OPERATION_BYTES, |limit| limit.bytes)
     };
     if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
         return Err(state.reject(&ctx, "edit size or count limit reached"));
+    }
+    // All nested tools use the same staging area. Charge after any getters
+    // have finished and before allocating a second copy in the JSON parser.
+    state.edit_argument_bytes += arguments.len();
+    if state.edit_argument_bytes > MAX_RESPONSE {
+        return Err(state.reject(&ctx, "total edit argument size limit reached"));
     }
     let Ok(mut fields) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
     else {
         return Err(state.reject(&ctx, "expected plain edit arguments"));
     };
+    if let Some(limit) = batch
+        && fields
+            .get(limit.field)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| items.len() > limit.items)
+    {
+        return Err(state.reject(&ctx, "edit item count limit reached"));
+    }
     if crate::mosaic::is_edit(&operation) {
         if state.listener || state.accepting_declarations {
             return Err(state.reject(&ctx, "this edit requires a change tool run"));
@@ -2812,6 +2864,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
+    if let Some(limit) = batch_limit(name) {
+        tool["inputSchema"]["properties"][limit.field]["maxItems"] = limit.items.into();
+    }
     if name == "run_device_action" {
         let fields = &mut tool["inputSchema"]["properties"];
         let device = &mut fields["device"]["properties"];

@@ -35,6 +35,7 @@ fn fixture() -> (ScriptHost, ProjectSession) {
 fn stage(
     host: &ScriptHost,
     session: &ProjectSession,
+    cancel: &Cancellation,
     can: &str,
     body: &str,
 ) -> Result<StagedRun, ScriptError> {
@@ -50,18 +51,17 @@ fn stage(
     "#
     );
     host.approve(Fingerprint::of(&source).unwrap());
-    host.execute(
-        host.prepare(session, &source, json!({}))?,
-        &Cancellation::default(),
-    )
+    host.execute(host.prepare(session, &source, json!({}))?, cancel)
 }
 
 #[test]
 fn append_sixteen_notes_in_one_call() {
     let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
     let run = stage(
         &host,
         &session,
+        &cancel,
         "change",
         r#"
         const args = {...clip,notes:notes(16)};
@@ -70,9 +70,7 @@ fn append_sixteen_notes_in_one_call() {
     "#,
     )
     .unwrap();
-    let output = host
-        .commit(&mut session, run, &Cancellation::default())
-        .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
     assert!(output.result[0].as_u64().unwrap() > 512);
     assert_eq!(output.result[1], 16);
     let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
@@ -82,20 +80,22 @@ fn append_sixteen_notes_in_one_call() {
 #[test]
 fn clip_and_slot_replacements_read_back_in_the_same_and_next_worker() {
     let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
     let before = session.document().manifest().clone();
     let read = r#"
         const a = nota.get_clip_notes(clip), b = nota.get_session_notes(slot);
-        return [a.length, a[2047].start, b.length, b[1023].start];
+        return [a.length, a[2047].start, b.length, b[1023].start, b[0].start, b[0].velocity];
     "#;
     let body = format!(
         r#"
         nota.set_clip_notes({{...clip,notes:notes(2048)}});
-        nota.set_session_notes({{...slot,notes:nota.get_clip_notes(clip).slice(0,1024)}});
+        const copy = nota.get_clip_notes(clip).slice(0,1024);
+        copy[0].velocity = 1;
+        nota.set_session_notes({{...slot,notes:copy}});
         {read}
     "#
     );
-    let cancel = Cancellation::default();
-    let run = stage(&host, &session, "destroy", &body).unwrap();
+    let run = stage(&host, &session, &cancel, "destroy", &body).unwrap();
     assert_eq!(
         run.destructive_operations(),
         ["set_clip_notes", "set_session_notes"]
@@ -104,14 +104,14 @@ fn clip_and_slot_replacements_read_back_in_the_same_and_next_worker() {
     let output = host
         .commit_with_destroy_confirmation(&mut session, run, &cancel)
         .unwrap();
-    assert_eq!(output.result, json!([2048, 255.875, 1024, 127.875]));
+    assert_eq!(output.result, json!([2048, 255.875, 1024, 127.875, 0, 1]));
     let after = session.document().manifest().clone();
     session.undo(output.stamp).unwrap();
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
-    let run = stage(&host, &session, "read", read).unwrap();
+    let run = stage(&host, &session, &cancel, "read", read).unwrap();
     assert_eq!(
         host.commit(&mut session, run, &cancel).unwrap().result,
         output.result
@@ -133,10 +133,10 @@ fn controller_curve_survives_the_next_snapshot() {
         {read}
     "#
     );
-    let run = stage(&host, &session, "change", &body).unwrap();
+    let run = stage(&host, &session, &cancel, "change", &body).unwrap();
     let output = host.commit(&mut session, run, &cancel).unwrap();
     assert_eq!(output.result, json!([1,1024,{"beat":127.875,"value":1}]));
-    let run = stage(&host, &session, "read", read).unwrap();
+    let run = stage(&host, &session, &cancel, "read", read).unwrap();
     assert_eq!(
         host.commit(&mut session, run, &cancel).unwrap().result,
         output.result
@@ -146,9 +146,11 @@ fn controller_curve_survives_the_next_snapshot() {
 #[test]
 fn full_automation_lane_keeps_curve_and_sort_order() {
     let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
     let run = stage(
         &host,
         &session,
+        &cancel,
         "change",
         r#"
         const laneIndex = nota.add_automation_lane({trackId,target:'pan'});
@@ -158,9 +160,7 @@ fn full_automation_lane_keeps_curve_and_sort_order() {
     "#,
     )
     .unwrap();
-    let output = host
-        .commit(&mut session, run, &Cancellation::default())
-        .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
     assert_eq!(output.result.as_array().unwrap().len(), 256);
     assert_eq!(
         output.result[255],
@@ -173,14 +173,13 @@ fn full_automation_lane_keeps_curve_and_sort_order() {
 #[test]
 fn sections_keep_multibyte_names() {
     let (host, mut session) = fixture();
-    let run = stage(&host, &session, "change", r#"
+    let cancel = Cancellation::default();
+    let run = stage(&host, &session, &cancel, "change", r#"
         const sections = Array.from({length:256},(_,i)=>({startBeat:i,lengthBeats:1,name:'区間'+i}));
         nota.set_sections({sections});
         return nota.list_sections()[255].name;
     "#).unwrap();
-    let output = host
-        .commit(&mut session, run, &Cancellation::default())
-        .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
     assert_eq!(output.result, "区間255");
     assert_eq!(
         session.document().manifest()["sections"][255]["name"],
@@ -191,9 +190,11 @@ fn sections_keep_multibyte_names() {
 #[test]
 fn raw_device_parameter_batch_matches_readback() {
     let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
     let run = stage(
         &host,
         &session,
+        &cancel,
         "change",
         r#"
         const device = {track:trackId,chain:'instrument'};
@@ -203,8 +204,33 @@ fn raw_device_parameter_batch_matches_readback() {
     "#,
     )
     .unwrap();
-    let output = host
-        .commit(&mut session, run, &Cancellation::default())
-        .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
     assert_eq!(output.result, json!(vec![0.5; 24]));
+}
+
+#[test]
+fn script_catalog_limits_allow_a_full_clip_but_keep_lane_and_selection_limits() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let run = stage(
+        &host,
+        &session,
+        &cancel,
+        "change",
+        r#"
+        const max = (name, key) => nota.describe(name).properties[key].maxItems;
+        const count = max('add_notes','notes');
+        nota.add_notes({...clip, notes:notes(count)});
+        return [count,nota.get_clip_notes(clip).length,max('set_clip_notes','notes'),
+            max('set_session_notes','notes'),max('set_clip_controller','points'),
+            max('set_automation_points','points'),max('set_sections','sections'),
+            max('set_device_params','raw'),max('consolidate_clips','trackIds')];
+    "#,
+    )
+    .unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
+    assert_eq!(
+        output.result,
+        json!([4096, 4096, 4096, 4096, 4096, 256, 256, 256, 256])
+    );
 }

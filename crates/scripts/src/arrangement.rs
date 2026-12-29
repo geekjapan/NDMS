@@ -17,14 +17,14 @@ mod launcher;
 const MAX_CLIPS: usize = 2048;
 const MAX_COPY_METADATA_BYTES: usize = 128 * 1024;
 const MAX_NOTES: usize = 8192;
-const MAX_NOTES_PER_CLIP: usize = 512;
+pub(crate) const MAX_NOTES_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_POINTS: usize = 8192;
-const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 512;
+pub(crate) const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_CURVES_PER_CLIP: usize = 130 * 16;
 const MAX_SLOTS: usize = 512;
 const MAX_SCENES: usize = 65_536;
-const MAX_SLOT_NOTES: usize = 4096;
-const MAX_SLOT_CONTROLLER_POINTS: usize = 4096;
+const MAX_SLOT_NOTES: usize = MAX_NOTES_PER_CLIP;
+const MAX_SLOT_CONTROLLER_POINTS: usize = MAX_CONTROLLER_POINTS_PER_CLIP;
 const MAX_BEAT: f64 = 100_000_000.;
 
 type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
@@ -1221,9 +1221,10 @@ fn capture_notes(value: &Value, budget: &mut usize) -> Option<Vec<SessionNote>> 
         .map(|row| {
             Some(SessionNote {
                 pitch: u8::try_from(row["pitch"].as_u64()?).ok()?,
-                start: row["start"].as_f64()?,
+                // Session note writers omit the default start and velocity.
+                start: row.get("start").map_or(Some(0.), Value::as_f64)?,
                 length: row["length"].as_f64()?,
-                velocity: row["velocity"].as_f64()?,
+                velocity: row.get("velocity").map_or(Some(1.), Value::as_f64)?,
                 articulation: row["articulation"]
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
