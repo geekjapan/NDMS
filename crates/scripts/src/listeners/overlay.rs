@@ -114,7 +114,7 @@ impl ListenerSession {
         Ok(())
     }
 
-    fn after_keep(&mut self, session: &ProjectSession, targets: &[Target]) {
+    fn rebase(&mut self, session: &ProjectSession, targets: &[Target]) {
         let (retained, commands) = self.carry(session, targets);
         if !commands.is_empty()
             && let Ok(preview) = session.preview(session.stamp(), &commands)
@@ -123,6 +123,30 @@ impl ListenerSession {
         } else {
             self.clear_preview();
         }
+    }
+
+    /// An explicit edit back to the stored value can leave the revision unchanged.
+    /// Release only the controls the user touched, including the shared mute/solo state.
+    pub fn release_manual_controls(
+        &mut self,
+        session: &ProjectSession,
+        commands: &[Command],
+    ) -> bool {
+        if self.preview(session).is_none() {
+            return false;
+        }
+        let targets: Vec<_> = commands.iter().filter_map(Target::of).collect();
+        if !self.preview.as_ref().is_some_and(|overlay| {
+            overlay
+                .batches
+                .iter()
+                .flat_map(|batch| &batch.changes)
+                .any(|change| targets.contains(&change.target))
+        }) {
+            return false;
+        }
+        self.rebase(session, &targets);
+        true
     }
 
     /// Retain untouched live controls only within the project and review that created them.
@@ -135,7 +159,7 @@ impl ListenerSession {
             return Err(ScriptError::Cancelled);
         }
         self.review.verify_session(session)?;
-        self.after_keep(session, &[]);
+        self.rebase(session, &[]);
         Ok(())
     }
 
@@ -147,7 +171,7 @@ impl ListenerSession {
     ) -> Result<RunResult, ScriptError> {
         let targets: Vec<_> = staged.commands.iter().filter_map(Target::of).collect();
         let result = host.commit_run(session, staged, &self.cancel, None)?;
-        self.after_keep(session, &targets);
+        self.rebase(session, &targets);
         Ok(result)
     }
 }

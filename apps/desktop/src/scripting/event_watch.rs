@@ -208,11 +208,15 @@ impl EventWatch {
             self.active = None;
             self.stamp = session.stamp();
         }
+        self.update_controls(session);
+        Ok(())
+    }
+
+    fn update_controls(&mut self, session: &ProjectSession) {
         if let Some(preview) = self.listener.preview(session) {
             self.mix = mix_changes(session, preview);
             self.graph = ListenerGraph::changes(session, preview);
         }
-        Ok(())
     }
 
     pub(super) fn observe(
@@ -360,14 +364,41 @@ impl EventWatch {
         show_listeners(ui, self.listener.listeners(), Some(self));
         if let Some(preview) = self.listener.preview(session) {
             ui.label("Temporary project preview");
-            if !self.mix.is_empty() {
-                ui.label("Track volume and pan changes are live until playback stops.");
-            }
-            let tempo = &preview.manifest()["transport"]["bpm"];
-            if tempo != &session.document().manifest()["transport"]["bpm"]
-                && let Some(bpm) = tempo.as_f64()
+            ui.label("Temporary changes clear on playback start, stop or watch exit.");
+            let before = session.document().manifest();
+            let after = preview.manifest();
+            let transport = &after["transport"];
+            if transport["bpm"] != before["transport"]["bpm"]
+                && let Some(bpm) = transport["bpm"].as_f64()
             {
                 ui.label(format!("Preview tempo {bpm} BPM"));
+            }
+            if ["loopOn", "loopStart", "loopEnd"]
+                .iter()
+                .any(|&key| transport[key] != before["transport"][key])
+            {
+                if transport["loopOn"] == true {
+                    ui.label(format!(
+                        "Preview loop {} – {} beats",
+                        transport["loopStart"], transport["loopEnd"]
+                    ));
+                } else {
+                    ui.label("Preview loop off");
+                }
+            }
+            for (index, track) in crate::song::array(&after["tracks"]).iter().enumerate() {
+                let previous = &before["tracks"][index]["sends"];
+                for (bus, level) in crate::song::array(&track["sends"]).iter().enumerate() {
+                    if *level != previous[bus]
+                        && let Some(value) = level.as_f64()
+                    {
+                        ui.label(format!(
+                            "Track {} · Send {} · {value:.2}",
+                            index + 1,
+                            bus + 1
+                        ));
+                    }
+                }
             }
         }
         stop.then_some(Intent::StopWatch)
@@ -451,6 +482,46 @@ fn mix_changes(session: &ProjectSession, preview: &ProjectDocument) -> Vec<(Fade
 }
 
 impl ScriptPanel {
+    pub(crate) fn manual_controls(
+        &mut self,
+        session: &ProjectSession,
+        commands: &[ndms_session::Command],
+    ) {
+        if let Some(watch) = &mut self.watch
+            && watch.listener.release_manual_controls(session, commands)
+        {
+            watch.update_controls(session);
+        }
+    }
+
+    // Use the same read-only view as playback. The project, history, clip data
+    // and transport used for editing and saving stay on the original revision.
+    pub(crate) fn show_listener_controls(
+        &self,
+        workspace: &mut crate::Workspace,
+        was_visible: bool,
+    ) -> bool {
+        use crate::song::{array, track_palette_index, track_title};
+        let preview = self
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.listener.preview(&workspace.session));
+        if preview.is_none() && !was_visible {
+            return false;
+        }
+        let document = preview.unwrap_or_else(|| workspace.session.document());
+        let rows = array(&document.manifest()["tracks"]);
+        for (index, (track, row)) in workspace.song.tracks.iter_mut().zip(rows).enumerate() {
+            track.title = track_title(row, index);
+            track.color = track_palette_index(rows, index);
+            track.mute = row["mute"].as_bool().unwrap_or(false);
+            track.solo = row["solo"].as_bool().unwrap_or(false);
+            track.volume = row["volume"].as_f64().unwrap_or(1.);
+            track.pan = row["pan"].as_f64().unwrap_or(0.);
+        }
+        preview.is_some()
+    }
+
     pub(crate) fn midi_event(
         &mut self,
         ctx: &Context,

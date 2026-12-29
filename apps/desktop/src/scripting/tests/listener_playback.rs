@@ -319,7 +319,12 @@ fn f2337_manual_unmute_releases_only_the_gate_even_when_already_unmuted_on_disk(
     assert!(!session.can_undo() && !session.is_dirty());
     let saved = root.path().join("Manual.nota");
     ndms_storage::save_as(session.document(), &saved).unwrap();
-    assert_eq!(ProjectDocument::open(&saved).unwrap().manifest(), &original);
+    assert_eq!(session.document().manifest(), &original);
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    // Save As assigns a new project UID.
+    for key in ["tracks", "transport", "scripting"] {
+        assert_eq!(reopened.manifest()[key], original[key]);
+    }
     app.scripts.revoke_approval();
     wait_for(&mut app, &ctx, "revoked", |s| {
         audible(s) && s.session_bpm == 120.
