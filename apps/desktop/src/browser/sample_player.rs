@@ -794,11 +794,13 @@ pub(super) fn waveform(
             .find(|level| {
                 let columns = sample.waveform.frame_count.div_ceil(level.frames_per_peak);
                 columns <= limit as u64
-            })?;
+            });
         let channel_height = plot.height() / f32::from(sample.channels);
         for channel in 0..usize::from(sample.channels) {
             let middle = plot.top() + channel_height * (channel as f32 + 0.5);
             painter.hline(plot.x_range(), middle, Stroke::new(0.5, theme::LINE));
+            // Nothing of a long file has been read yet.
+            let Some(level) = level else { continue };
             for (index, peak) in level.peaks.iter().enumerate() {
                 let start = level.frames_per_peak * index as u64;
                 let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
@@ -1135,13 +1137,14 @@ mod tests {
         theme::install_offscreen(&ctx, false);
         let mut playback = Playback::default();
         // The columns painted, as places in the well from 0 to 1, and the text.
-        let mut draw = |player: &mut Player| {
+        let mut draw = |player: &mut Player, events: Vec<Event>| {
             player
                 .update(&ctx, &Preferences::default(), &mut playback)
                 .unwrap();
             let size = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 140.));
             let raw = RawInput {
                 screen_rect: Some(size),
+                events,
                 ..Default::default()
             };
             let output = ctx.run(raw, |ctx| {
@@ -1163,22 +1166,34 @@ mod tests {
                     _ => {}
                 }
             }
-            (columns, text)
+            (columns, text, well)
         };
-        let (columns, text) = draw(&mut player);
+        let (columns, text, _) = draw(&mut player, vec![]);
         assert!(columns.is_empty() && text.contains("Loading…"), "{text}");
         step.send(head).unwrap();
-        let (columns, text) = draw(&mut player);
+        let (columns, text, well) = draw(&mut player, vec![]);
         assert!(columns.is_empty(), "{columns:?}");
         for shown in ["1:00.00 · 48k · 16-bit · M", " / 1:00.00"] {
             assert!(text.contains(shown), "{text}");
         }
+        // A click plays from its place before any of the waveform is there.
+        for pressed in [true, false] {
+            let pos = well.center();
+            let press = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(&mut player, vec![Event::PointerMoved(pos), press]);
+        }
+        assert!((player.play_from.take().unwrap() - 0.5).abs() < 0.02);
         let mut half = decoded.waveform.clone();
         for level in &mut half.levels {
             level.peaks.truncate(level.peaks.len() / 2);
         }
         step.send(Progress::Waveform(half)).unwrap();
-        let (columns, _) = draw(&mut player);
+        let (columns, ..) = draw(&mut player, vec![]);
         let last = columns.iter().copied().fold(0.0, f32::max);
         assert!(columns.len() > 20 && (0.45..0.55).contains(&last), "{last}");
         assert!(player.sample.is_none());
