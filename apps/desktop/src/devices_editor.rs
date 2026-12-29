@@ -549,6 +549,9 @@ impl DeviceEditor {
             }
             playback.hosted_load_status(session)
         });
+        self.plugins.playback_facts = session.map_or_else(Default::default, |session| {
+            playback.track_hosted_facts(session)
+        });
         self.plugins.allowed.clear();
         if let Some(session) = session {
             self.plugins

@@ -27,6 +27,9 @@ use crate::custom_devices::SOURCE_LIMIT;
 use crate::theme;
 use crate::workspace_ui::project_focus;
 
+mod plugin;
+use plugin::PortablePlugin;
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum Family {
     Audio,
@@ -74,6 +77,8 @@ pub(super) struct Preset {
     sampler: Option<PortableSampler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<PortablePlugin>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -363,7 +368,8 @@ impl super::BrowserState {
 
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
-        if self.rack.is_some()
+        if self.plugin.is_some()
+            || self.rack.is_some()
             || self.grain.is_some()
             || self.sampler.is_some()
             || (self.family == Family::Instrument
@@ -402,6 +408,7 @@ impl Preset {
             grain: None,
             sampler: None,
             rack: None,
+            plugin: None,
         };
         preset.mcp_publication()?;
         Some(preset)
@@ -427,6 +434,9 @@ impl Preset {
     }
 
     fn device_label(&self) -> String {
+        if let Some(plugin) = &self.plugin {
+            return plugin.name.clone();
+        }
         if let Some(label) = self.rack_kind() {
             return label.into();
         }
@@ -455,7 +465,7 @@ impl Preset {
     }
 
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
-        if self.rack.is_some() {
+        if self.plugin.is_some() || self.rack.is_some() {
             return None;
         }
         preset::valid_preset_name(&self.name).then_some(())?;
@@ -577,6 +587,7 @@ impl Device<'_> {
                 grain: None,
                 sampler: None,
                 rack: Some(PortableRack(Arc::new(rack))),
+                plugin: None,
             });
         }
         let sampler = if self.family == Family::Sampler {
@@ -654,11 +665,15 @@ impl Device<'_> {
             grain,
             sampler,
             rack: None,
+            plugin: None,
         })
     }
 
     fn commands(&self, preset: &Preset) -> Option<Vec<Command>> {
-        if self.family != preset.family || i64::from(self.kind) != preset.kind {
+        if preset.plugin.is_some()
+            || self.family != preset.family
+            || i64::from(self.kind) != preset.kind
+        {
             return None;
         }
         if preset.rack.is_some() {
@@ -915,11 +930,13 @@ impl PresetState {
                     row.scroll_to_me(Some(egui::Align::Center));
                     revealed = true;
                 }
-                if row.drag_started_by(egui::PointerButton::Primary)
-                    && let Some(patch) = preset.load_patch()
-                {
-                    super::device_drop::Source::User(patch, preset.name.clone())
-                        .start(&row, session.stamp());
+                if !browser.blocked && row.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(source) = preset.plugin_source(browser) {
+                        source.start(&row, session.stamp());
+                    } else if let Some(patch) = preset.load_patch() {
+                        super::device_drop::Source::User(patch, preset.name.clone())
+                            .start(&row, session.stamp());
+                    }
                 }
                 let row = project_focus(ui, row);
                 row.context_menu(|ui| {
@@ -947,6 +964,56 @@ impl PresetState {
                 }
                 if self.active != Some(index) {
                     preview_rows.record(&row, super::audition::rows::Item::Saved(index), false);
+                    return;
+                }
+                if preset.plugin.is_some() {
+                    let source = preset.plugin_source(browser);
+                    let destination = super::device_drop::Target::preset_activation(
+                        browser,
+                        preset.family.kind(),
+                    )
+                    .filter(|_| !browser.master_selected || preset.family == Family::Instrument);
+                    let mut apply = false;
+                    ui.horizontal_wrapped(|ui| {
+                        apply = ui
+                            .add_enabled(
+                                source.is_some() && destination.is_some(),
+                                theme::primary_button("Apply preset"),
+                            )
+                            .clicked();
+                        let remove =
+                            ui.add_enabled(storage_available, theme::quiet_button("Remove preset"));
+                        if project_focus(ui, remove).clicked() {
+                            self.confirm_trash(preset);
+                        }
+                    });
+                    if source.is_none() {
+                        ui.label(theme::secondary(
+                            "This preset needs a matching approved plug-in in the browser.",
+                        ));
+                    } else if destination.is_none() && !browser.blocked {
+                        ui.label(theme::secondary(
+                            "Select an unfrozen track for this effect.",
+                        ));
+                    }
+                    preview_rows.record(
+                        &row,
+                        super::audition::rows::Item::Unavailable(
+                            "Plug-in presets are unavailable for preview.",
+                        ),
+                        false,
+                    );
+                    if let (Some(source), Some(destination)) = (source, destination)
+                        && (apply
+                            || (!ui.input(|i| {
+                                i.has_accesskit_action_request(
+                                    row.id,
+                                    egui::accesskit::Action::Click,
+                                )
+                            }) && preview_rows.activation(&row).is_some()))
+                    {
+                        source.queue(ui.ctx(), session.stamp(), destination);
+                    }
                     return;
                 }
                 let mut play = false;

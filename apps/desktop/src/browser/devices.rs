@@ -112,6 +112,7 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pages: [Page; 3],
+    last_instrument: Option<(u64, TrackId)>,
     notice: Option<String>,
     tag_editor: tags::Editor,
     confirm_trash: Option<SavedEntry>,
@@ -471,12 +472,55 @@ fn visible_rows(
     });
 }
 
+impl super::BrowserState {
+    pub(crate) fn remember_instrument(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        commands: &[Command],
+    ) {
+        // An instrument dropped into a rack can resolve to a chain edit on the same track.
+        if commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::CreateReservedInstrumentTrack { .. }
+                    | Command::ReplaceBuiltinInstrument { .. }
+                    | Command::InsertDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertCustomDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertNamedHostedPlugin { index: None, .. }
+                    | Command::ApplyHostedPreset {
+                        index: None,
+                        existing: None,
+                        ..
+                    }
+            )
+        }) {
+            self.remember_instrument_track(session.stamp(), track);
+        }
+    }
+
+    pub(crate) fn remember_instrument_track(&mut self, stamp: ndms_session::Stamp, track: TrackId) {
+        self.devices.last_instrument = Some((stamp.generation, track));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_instrument(&self) -> Option<(u64, TrackId)> {
+        self.devices.last_instrument
+    }
+}
+
 fn effect_destination(
     session: &ProjectSession,
     track: Option<TrackId>,
     stage: DeviceKind,
 ) -> Result<(TrackId, usize), &'static str> {
-    let track = track.ok_or("Select a track to add a device.")?;
+    let track = track.ok_or("Select an instrument track.")?;
     let node =
         device_drop::unfrozen_track_node(session, track).ok_or("Select an unfrozen track.")?;
     if stage == DeviceKind::Midi && node["type"] != 1 {
@@ -688,12 +732,32 @@ impl State {
                 ui.text_style_height(&egui::TextStyle::Body),
             ))
             .1;
+        self.last_instrument = self.last_instrument.filter(|&(generation, track)| {
+            generation == target.session.stamp().generation
+                && target.session.track_index(track).is_some()
+        });
+        let effect_track = target
+            .selected_track
+            .or(self.last_instrument.map(|(_, track)| track))
+            .filter(|_| !target.master_selected);
+        let new_audio = !target.blocked
+            && !target.master_selected
+            && stage == DeviceKind::Audio
+            && effect_track.is_none();
         let destination = if target.blocked {
             Err("Device editing is unavailable during the current operation.")
         } else {
-            effect_destination(target.session, target.selected_track, stage)
+            effect_destination(target.session, effect_track, stage)
         };
-        if stage != DeviceKind::Instrument || target.blocked {
+        if new_audio {
+            ui.label(theme::secondary(
+                "Activate an effect to add it on a new audio track.",
+            ));
+        } else if target.master_selected && stage == DeviceKind::Audio && !target.blocked {
+            ui.label(theme::secondary(
+                "Activate a built-in effect to add it to Master.",
+            ));
+        } else if stage != DeviceKind::Instrument || target.blocked {
             if let Err(reason) = destination {
                 ui.label(theme::secondary(reason));
             }
@@ -813,6 +877,12 @@ impl State {
                                         ui.ctx(),
                                         target.session.stamp(),
                                         device_drop::Target::Master,
+                                    );
+                                } else if new_audio {
+                                    row.drag_source(stage).queue(
+                                        ui.ctx(),
+                                        target.session.stamp(),
+                                        device_drop::Target::NewAudioTrack,
                                     );
                                 } else if let Ok((track, index)) = destination {
                                     match row.drag_source(stage).insert(

@@ -1501,6 +1501,18 @@ pub enum Command {
         track: TrackId,
         state: Option<ndms_engine::freeze_blob::FrozenState>,
     },
+    /// Insert a bypassed plug-in or recall a preset on an exact existing card.
+    /// An absent index addresses the instrument. No processing permission is granted.
+    #[serde(skip)]
+    ApplyHostedPreset {
+        track: TrackId,
+        index: Option<usize>,
+        existing: Option<DeviceId>,
+        plugin_id: ndms_plugins::PluginId,
+        plugin_name: String,
+        preset_name: String,
+        bytes: Vec<u8>,
+    },
     #[serde(skip)]
     SetHostedPluginState {
         device: DeviceId,

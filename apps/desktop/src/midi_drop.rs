@@ -195,6 +195,8 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 if let MidiImportTarget::Session { scene, .. } = target {
                     self.studio.select_slot(stamp, track, scene);
+                } else {
+                    self.browser.remember_instrument_track(stamp, track);
                 }
                 self.revision_changed(ctx);
                 self.status("MIDI imported");

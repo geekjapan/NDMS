@@ -1835,7 +1835,7 @@ impl Desktop {
                     .device_editor
                     .browser_plugin_catalog(workspace.session.stamp().generation)
                     .iter()
-                    .any(|descriptor| descriptor.id == id)
+                    .any(|descriptor| request.matches_plugin(descriptor))
         }) {
             self.status(
                 "The dropped plug-in is no longer available in the approved browser catalog.",
@@ -1872,7 +1872,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
-            Target::NewTrack { .. } => plan.created_track.map(|track| {
+            Target::NewAudioTrack | Target::NewTrack { .. } => plan.created_track.map(|track| {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
@@ -1882,6 +1882,8 @@ impl Desktop {
             }
         };
         if let Some((track, scene)) = selected {
+            self.browser
+                .remember_instrument(&workspace.session, track, &plan.commands);
             self.studio
                 .select_slot(workspace.session.stamp(), track, scene);
         }
@@ -2121,6 +2123,7 @@ impl Desktop {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
+        self.poll_plugin_preset(ctx);
         if let Some(workspace) = &self.workspace
             && let Some(released) = self
                 .playback

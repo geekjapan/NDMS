@@ -55,7 +55,7 @@ pub(super) fn info(
     ui: &mut Ui,
     plugin: PluginId,
     descriptor: Option<&PluginDescriptor>,
-    info: Option<&PluginInfo>,
+    facts: Option<super::hosted_loading::CardFacts>,
 ) {
     let vendor = descriptor
         .and_then(|descriptor| descriptor.vendor.as_deref())
@@ -67,17 +67,17 @@ pub(super) fn info(
         PluginId::Vst3(_) => "VST3",
     };
     ui.label(theme::secondary(format!("{vendor} · {format}")));
-    let summary = info.map_or_else(
-        || String::from("Parameters — · Latency —"),
-        |info| {
-            format!(
-                "{} parameters · {:.1} ms latency",
-                info.parameters.len(),
-                1000.0 * f64::from(info.latency_frames) / info.sample_rate
-            )
-        },
-    );
-    ui.label(theme::secondary(summary));
+    if let Some(facts) = facts {
+        let noun = if facts.parameters == 1 {
+            "parameter"
+        } else {
+            "parameters"
+        };
+        ui.label(theme::secondary(format!(
+            "{} {noun} · {:.1} ms latency",
+            facts.parameters, facts.latency_ms
+        )));
+    }
 }
 
 impl ParameterCard {
@@ -448,6 +448,48 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
         (response.drag_stopped() && value != original).then_some(value)
     };
     (change, response)
+}
+
+#[test]
+fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
+    let prepared = PluginInfo {
+        descriptor: PluginDescriptor {
+            sidechain: None,
+            id: PluginId::Vst2(42),
+            name: "Delay".into(),
+            vendor: Some("Synthetic".into()),
+            version: 1,
+            category: None,
+            instrument: false,
+        },
+        sample_rate: 44_100.,
+        latency_frames: 441,
+        parameter_timing: ndms_plugins::ParameterTiming::BlockStart,
+        supports_offline_info: false,
+        instrument: false,
+        parameters: vec![],
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            info(
+                ui,
+                prepared.descriptor.id,
+                Some(&prepared.descriptor),
+                Some((&prepared).into()),
+            );
+        });
+    });
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    for text in ["Synthetic · VST2", "0 parameters · 10.0 ms latency"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().or(node.value()) == Some(text)),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

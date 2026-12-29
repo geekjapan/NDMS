@@ -1131,6 +1131,42 @@ impl<'a> Candidate<'a> {
                         .remove("frozenState");
                 }
             }
+            ApplyHostedPreset {
+                track,
+                index,
+                existing,
+                plugin_id,
+                plugin_name,
+                preset_name,
+                bytes,
+            } => {
+                if existing.is_none() {
+                    match index {
+                        Some(index) => crate::hosted::insert(
+                            self,
+                            *track,
+                            *index,
+                            *plugin_id,
+                            Some(plugin_name),
+                        )?,
+                        None => crate::hosted::insert_instrument(
+                            self,
+                            *track,
+                            *plugin_id,
+                            Some(plugin_name),
+                        )?,
+                    }
+                }
+                crate::hosted::apply_preset(
+                    self,
+                    *track,
+                    *index,
+                    *existing,
+                    *plugin_id,
+                    preset_name,
+                    bytes,
+                )?;
+            }
             SetHostedPluginState {
                 device,
                 expected_state,

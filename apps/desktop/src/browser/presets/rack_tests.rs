@@ -934,6 +934,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             twin: None,
             grain: None,
             sampler: None,
+            plugin: None,
             rack: Some(PortableRack(Arc::new(RackPreset {
                 state: rack.encode().unwrap(),
                 samples: Vec::new(),
@@ -1251,6 +1252,7 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
         twin: None,
         grain: None,
         sampler: None,
+        plugin: None,
         rack: Some(PortableRack(Arc::new(RackPreset {
             state: incoming.encode().unwrap(),
             samples: vec![],

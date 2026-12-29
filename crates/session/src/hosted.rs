@@ -238,6 +238,43 @@ pub(crate) fn set_state(
     Ok(())
 }
 
+pub(crate) fn apply_preset(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    index: Option<usize>,
+    existing: Option<DeviceId>,
+    plugin: PluginId,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), SessionError> {
+    if !crate::preset::valid_preset_name(name) {
+        return Err(SessionError::InvalidEdit("invalid plug-in preset name"));
+    }
+    let kind = if index.is_some() {
+        DeviceKind::Audio
+    } else {
+        DeviceKind::Instrument
+    };
+    let track = edit.track_index(track)?;
+    let device = *edit.ids.0[track]
+        .devices(kind)
+        .get(index.unwrap_or_default())
+        .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
+    let pos = device::position(edit, device)?;
+    if existing.is_some_and(|expected| expected != device)
+        || id(device::get(edit, pos))? != Some(plugin)
+    {
+        return Err(SessionError::InvalidEdit("plug-in preset target changed"));
+    }
+    set_state(edit, device, None, bytes)?;
+    device::get_mut(edit, pos)?["preset"] = json!(crate::preset::PresetTag::new(
+        String::new(),
+        name.into(),
+        Vec::new()
+    ));
+    Ok(())
+}
+
 /// Read a bounded JPEG envelope for the desktop to decode on demand.
 pub fn read_hosted_plugin_preview(document: &ProjectDocument, reference: &str) -> Option<Vec<u8>> {
     document.read_plugin_preview(reference)

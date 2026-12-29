@@ -29,6 +29,7 @@ mod binaries;
 mod card;
 mod mcp;
 mod picture;
+mod presets;
 mod project_save;
 
 use project_save::{Capture, Snapshot};
@@ -60,9 +61,11 @@ pub(super) struct PluginInspector {
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
+    preset: Option<presets::Dialog>,
     save_card_pictures: bool,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
+    pub(super) playback_facts: HashMap<DeviceId, hosted_loading::CardFacts>,
     pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
     pub(super) playback_load_action: Option<(
         ndms_session::Stamp,
@@ -149,6 +152,7 @@ enum HostCommand {
     SetParameter { id: u32, value: f32 },
     SetMidiParameters(BTreeMap<u32, f32>),
     Save(Option<Vec<(u32, f32)>>),
+    ReadPreset(SyncSender<Result<PluginState, String>>),
     Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
     Close,
 }
@@ -1005,7 +1009,13 @@ impl PluginInspector {
                     .and_then(|catalog| catalog.as_ref().ok())
                     .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
             });
-            card::info(ui, plugin, descriptor, info);
+            let facts = self
+                .playback_facts
+                .get(&card.id)
+                .copied()
+                .filter(|_| self.processing_allowed(session, card))
+                .or_else(|| info.map(hosted_loading::CardFacts::from));
+            card::info(ui, plugin, descriptor, facts);
             let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
             let full = modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small);
             full_picture_bottom = info_bottom.filter(|_| full);
@@ -1091,6 +1101,7 @@ impl PluginInspector {
             if self.show_load_failure(ui, session, card.id) {
                 return;
             }
+            self.preset_controls(ui, session, track, card, plugin);
             let mut view = ViewState::load(ui);
             if let Some(small) = modular_small {
                 view.full = !small;
@@ -1114,7 +1125,16 @@ impl PluginInspector {
                         "Load plug-in parameters to use MIDI Learn mappings for this device.",
                     ));
                 }
-                let parameters = view.full && ui.button("Load plug-in parameters").clicked();
+                if facts.is_none() {
+                    ui.label(theme::secondary(
+                        "Load parameters to see the count and latency.",
+                    ));
+                }
+                let needs_state = !card.value["state"].is_string();
+                let parameters = (view.full || facts.is_none() || needs_state)
+                    && ui.button("Load plug-in parameters")
+                    .on_hover_text("Start the approved plug-in to read its parameters without enabling audio processing.")
+                    .clicked();
                 let native = supports_native_editor(plugin)
                     && open_editor_button(ui, self.pending_open.is_none());
                 if !parameters && !native {
@@ -1797,6 +1817,9 @@ fn run_editor(
                 if !send_parameters(&mut host, values.into_keys(), event)? {
                     break;
                 }
+            }
+            Ok(HostCommand::ReadPreset(reply)) => {
+                let _ = reply.send(host.save_state().map_err(|error| error.to_string()));
             }
             Ok(HostCommand::Snapshot(applied, reply)) => {
                 let mut closed_native = false;

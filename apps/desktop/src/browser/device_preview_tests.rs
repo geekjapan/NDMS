@@ -1005,3 +1005,329 @@ fn f1817_holding_space_does_not_retrigger_or_stop_the_preview() {
     assert_stopped(&ctx, &mut app);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
+
+fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
+    app.browser.tab = tab;
+    // Keep the query distinct from the result label when locating the button.
+    let query = match label {
+        "EQ-8" => "Master Til",
+        "Aurora" => "Auror",
+        "Arp" => "Ar",
+        "Fixture" => "Fixt",
+        _ => unreachable!(),
+    };
+    search_devices(ctx, app, query);
+    let frame = desktop_draw(ctx, app, vec![]);
+    let pos = text_position(&frame, label).unwrap_or_else(|| panic!("missing {label}"));
+    row_click(ctx, app, pos, false);
+    row_click(ctx, app, pos, false);
+}
+
+#[test]
+fn fx_without_selection_creates_only_an_audio_track_in_one_edit() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::MidiEffects);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.arrangement.selection = None;
+    let before = ws.session.document().manifest().clone();
+    let stamp = ws.session.stamp();
+    activate_device(&ctx, &mut app, Tab::MidiEffects, "Arp");
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    activate_device(&ctx, &mut app, Tab::AudioEffects, "EQ-8");
+    let ws = app.workspace.as_mut().unwrap();
+    assert_eq!(ws.session.stamp().revision, stamp.revision + 1);
+    let after = ws.session.document().manifest().clone();
+    let audio = &after["tracks"][1];
+    assert_eq!(ws.selected_track(), Some(ws.session.track_id(1).unwrap()));
+    assert_eq!(audio["type"], 0);
+    assert_eq!(audio["devices"][0]["builtinKind"], 0);
+    assert!(crate::song::array(&audio["midiClips"]).is_empty());
+    assert!(crate::song::array(&audio["audioClips"]).is_empty());
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    ws.session.undo(ws.session.stamp()).unwrap();
+    assert_eq!(*ws.session.document().manifest(), before);
+    ws.session.redo(ws.session.stamp()).unwrap();
+    assert_eq!(*ws.session.document().manifest(), after);
+}
+
+#[test]
+fn fx_without_selection_uses_the_last_successful_instrument_until_undone() {
+    for (tab, label, chain) in [
+        (Tab::AudioEffects, "EQ-8", "devices"),
+        (Tab::MidiEffects, "Arp", "midiEffects"),
+    ] {
+        for create in [false, true] {
+            let ctx = context();
+            let mut app = editable_target(&ctx, Tab::Instruments);
+            if create {
+                app.workspace.as_mut().unwrap().arrangement.selection = None;
+            }
+            activate_device(&ctx, &mut app, Tab::Instruments, "Aurora");
+            let ws = app.workspace.as_mut().unwrap();
+            let index = usize::from(create);
+            assert_eq!(
+                ws.selected_track(),
+                Some(ws.session.track_id(index).unwrap())
+            );
+            assert_eq!(
+                ws.session.document().manifest()["tracks"][index]["instrument"]["kind"],
+                5
+            );
+            ws.arrangement.selection = None;
+            let before = ws.session.document().manifest().clone();
+            activate_device(&ctx, &mut app, tab, label);
+            let ws = app.workspace.as_mut().unwrap();
+            let after = ws.session.document().manifest().clone();
+            assert_eq!(
+                crate::song::array(&after["tracks"][index][chain]).len(),
+                1,
+                "{label}"
+            );
+            assert_eq!(after["tracks"].as_array().unwrap().len(), index + 1);
+            ws.session.undo(ws.session.stamp()).unwrap();
+            assert_eq!(*ws.session.document().manifest(), before);
+            ws.session.redo(ws.session.stamp()).unwrap();
+            assert_eq!(*ws.session.document().manifest(), after);
+            if create && tab == Tab::MidiEffects {
+                app.dispatch(Action::Undo, &ctx);
+                app.dispatch(Action::Undo, &ctx);
+                app.workspace.as_mut().unwrap().arrangement.selection = None;
+                activate_device(&ctx, &mut app, Tab::AudioEffects, "EQ-8");
+                let ws = app.workspace.as_ref().unwrap();
+                assert_eq!(ws.session.document().manifest()["tracks"][1]["type"], 0);
+            }
+        }
+    }
+}
+
+fn hosted_descriptor(instrument: bool) -> PluginDescriptor {
+    PluginDescriptor {
+        sidechain: None,
+        id: if instrument {
+            PluginId::Vst3(*b"NDMSTESTNOTEV3T1")
+        } else {
+            PluginId::Vst2(0x4e444732)
+        },
+        name: "Fixture".into(),
+        vendor: Some("Synthetic".into()),
+        version: 1,
+        category: None,
+        instrument,
+    }
+}
+
+#[test]
+fn f1706_browser_restores_a_bypassed_plugin_and_state_without_audition_or_approval() {
+    use ndms_session::{DeviceKind, read_hosted_plugin_state};
+    for instrument in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Presets);
+        app.browser.preferences.preset_preview.auto = true;
+        let descriptor = hosted_descriptor(instrument);
+        let plugin = descriptor.id;
+        let stage = if instrument {
+            DeviceKind::Instrument
+        } else {
+            DeviceKind::Audio
+        };
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        app.browser.preferences.presets = serde_json::from_value(json!([{
+            "name":"Saved fixture", "family":format!("{stage:?}"), "kind":-1, "params":[],
+            "plugin":{"id":plugin, "name":"Fixture", "stateBase64":"AID+"}
+        }]))
+        .unwrap();
+        assert!(app.browser.mcp_user_presets().is_empty());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let row = text_position(&frame, "Saved fixture").unwrap();
+        row_click(&ctx, &mut app, row, false);
+        assert_stopped(&ctx, &mut app);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        if instrument {
+            key_click(&ctx, &mut app, "Apply preset");
+        } else {
+            row_click(&ctx, &mut app, row, false);
+        }
+        let ws = app.workspace.as_mut().unwrap();
+        assert_eq!(ws.session.stamp().revision, stamp.revision + 1);
+        let track = ws.session.track_id(usize::from(instrument)).unwrap();
+        assert_eq!(ws.selected_track(), Some(track));
+        let session = &mut ws.session;
+        let device = session.device_id(track, stage, 0).unwrap();
+        let (_, node) = session.hosted_device(track, device, plugin).unwrap();
+        assert_eq!(node["bypassed"], true);
+        assert_eq!(node["preset"]["name"], "Saved fixture");
+        let reference = node["state"].as_str().unwrap().to_owned();
+        assert_eq!(
+            read_hosted_plugin_state(session.document(), plugin, &reference)
+                .unwrap()
+                .as_bytes(),
+            [0, 128, 254]
+        );
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let after = session.document().manifest().clone();
+        if instrument {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert!(crate::song::array(&after["tracks"][1]["midiClips"]).is_empty());
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), after);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let copy = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            read_hosted_plugin_state(&copy, plugin, &reference)
+                .unwrap()
+                .as_bytes(),
+            [0, 128, 254]
+        );
+    }
+}
+
+#[test]
+fn fx_without_selection_skips_rack_chain_edits_and_inserts_plugins_dormant() {
+    use ndms_session::DeviceKind;
+    for instrument in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Instruments);
+        let descriptor = hosted_descriptor(false);
+        let id = descriptor.id;
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        if instrument {
+            activate_device(&ctx, &mut app, Tab::Instruments, "Aurora");
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 3 }],
+            )
+            .unwrap();
+        let rack = session.track_id(1).unwrap();
+        device_drop::Source::Builtin(DeviceKind::Instrument, 6).queue(
+            &ctx,
+            session.stamp(),
+            device_drop::Target::track(rack),
+        );
+        let drop = device_drop::Request::take(&ctx).unwrap();
+        app.browser_device_drop(&ctx, drop, true);
+        let ws = app.workspace.as_mut().unwrap();
+        assert_eq!(ws.selected_track(), Some(rack));
+        ws.arrangement.selection = None;
+        let before = ws.session.document().manifest().clone();
+        let stamp = ws.session.stamp();
+        activate_device(&ctx, &mut app, Tab::AudioEffects, "Fixture");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.document().manifest().clone();
+        assert_eq!(before["tracks"][1], after["tracks"][1]);
+        let destination = if instrument { 0 } else { 2 };
+        let track = session.track_id(destination).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, node) = session.hosted_device(track, device, id).unwrap();
+        assert_eq!(node["bypassed"], true);
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(!app.device_editor.has_plugin_editor());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1706_browser_requires_a_visible_approved_plugin_with_the_saved_role_at_commit() {
+    use ndms_session::DeviceKind;
+    for reason in ["unavailable", "wrong role", "hidden"] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Presets);
+        let descriptor = hosted_descriptor(false);
+        let id = descriptor.id;
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        let library = tempfile::tempdir().unwrap();
+        app.browser.configure(Some(library.path().into()));
+        app.browser.tab = Tab::Presets;
+        let state = ndms_plugins::PluginState::from_bytes(id, vec![0, 1, 2]).unwrap();
+        app.browser
+            .save_plugin_preset(
+                "Saved fixture",
+                DeviceKind::Audio,
+                "Fixture".into(),
+                state.clone(),
+            )
+            .unwrap();
+        let ws = app.workspace.as_ref().unwrap();
+        let before = ws.session.stamp();
+        let track = ws.selected_track().unwrap();
+        device_drop::Source::PluginPreset {
+            stage: DeviceKind::Audio,
+            plugin_name: "Fixture".into(),
+            preset_name: "Saved fixture".into(),
+            state: std::sync::Arc::new(state),
+        }
+        .queue(&ctx, before, device_drop::Target::track(track));
+        let drop = device_drop::Request::take(&ctx).unwrap();
+        match reason {
+            "unavailable" => app.device_editor.palette_catalog_fixture.clear(),
+            "wrong role" => app.device_editor.palette_catalog_fixture[0].instrument = true,
+            "hidden" => {
+                app.settings.current = serde_json::from_value(json!({
+                    "plugin_visibility":{"disabled":[id.to_string()]}
+                }))
+                .unwrap()
+            }
+            _ => unreachable!(),
+        }
+        app.browser_device_drop(&ctx, drop, true);
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let row = text_position(&frame, "Saved fixture").unwrap();
+        row_click(&ctx, &mut app, row, false);
+        row_click(&ctx, &mut app, row, false);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            before,
+            "{reason}"
+        );
+        assert_stopped(&ctx, &mut app);
+        assert!(!app.device_editor.has_plugin_editor());
+    }
+}
+
+#[test]
+fn fx_without_selection_follows_the_track_created_by_a_browser_kit() {
+    use crate::devices_editor::factory_kits::BrowserKit;
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::Instruments);
+    let ws = app.workspace.as_mut().unwrap();
+    let session = &mut ws.session;
+    let kit = ndms_instruments::factory_kits::factory_kits()
+        .first()
+        .unwrap();
+    BrowserKit::new(session.stamp(), kit, true).enqueue(&ctx, session, None);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !app.browser.pump(&ctx, session, None, 0.0).unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let added = app.browser.take_factory_kit_track().unwrap();
+    assert_eq!(session.track_id(1), Some(added));
+    ws.arrangement.selection = None;
+    let before = session.document().manifest().clone();
+    activate_device(&ctx, &mut app, Tab::MidiEffects, "Arp");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    assert_eq!(
+        crate::song::array(&after["tracks"][1]["midiEffects"]).len(),
+        1
+    );
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
