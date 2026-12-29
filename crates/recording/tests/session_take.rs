@@ -311,6 +311,36 @@ fn fixed_slot_length_uses_current_meter_and_overrides_global_length() {
     assert_eq!(plan.clip_length(&tempo, START + 9 * 24_000), Some(8.0));
 }
 
+/// EngineSessionSlots.cpp 537-542 counts bars with the base numerator, and 144-148
+/// rounds an unquantized take to 4 beats.
+#[test]
+fn fixed_slot_length_ignores_the_meter_markers_at_the_playhead() {
+    let document = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "sceneCount":2,
+        "transport":{"bpm":120,"timeSigNumerator":5,"timeSigDenominator":4,"meterMarkers":[
+            {"bar":0,"numerator":3,"denominator":4},
+            {"bar":2,"numerator":7,"denominator":8}
+        ]},
+        "session":{"launchQuant":0,"recordLength":8},
+        "tracks":[{"type":1,"armed":true,"sessionTakeLengths":[{"scene":0,"mode":2,"bars":2,"beats":1}]}]
+    })).unwrap();
+    let session = ProjectSession::new(document);
+    let tempo = TempoMap::from_manifest(session.document().manifest()).unwrap();
+    for start in [0, 8 * 24_000] {
+        let plan =
+            SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, start).unwrap();
+        assert_eq!(
+            plan.stop_frame,
+            Some(start + 11 * 24_000),
+            "from frame {start}"
+        );
+        assert_eq!(plan.clip_length(&tempo, start + 11 * 24_000), Some(11.0));
+        assert_eq!(plan.clip_length(&tempo, start + 7 * 24_000), Some(8.0));
+        assert_eq!(plan.clip_length(&tempo, start + 24_000), Some(4.0));
+    }
+}
+
 #[test]
 fn manual_tempo_is_used_for_session_quantization_and_note_placement() {
     let base = project(1);

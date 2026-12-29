@@ -1079,7 +1079,7 @@ impl Arrangement {
     }
 
     fn content_end(&self, song: &Song) -> f64 {
-        let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+        let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
         ((song.end_beat.max(self.sections.end) / bar).ceil() * bar + 16.0).max(64.0)
     }
 
@@ -1110,7 +1110,7 @@ impl Arrangement {
         let at_playhead = Scale::new(0.0, position, self.pixels_per_beat, &song.tempo);
         let right = at_playhead.beat(width);
         if right > self.content_end(song) {
-            let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+            let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
             self.follow_end = self.follow_end.max(((right + 16.0) / bar).ceil() * bar);
         }
         self.first_beat = at_playhead.beat(-offset).max(0.0);
@@ -1362,7 +1362,10 @@ impl Arrangement {
                 self.grid_settings.control(
                     ui,
                     self.pixels_per_beat,
-                    song.meter.at_beat(self.first_beat).marker.beats_per_bar(),
+                    song.grid_meter()
+                        .at_beat(self.first_beat)
+                        .marker
+                        .beats_per_bar(),
                     false,
                 );
                 if let Some(error) = self.clipboard_error {
@@ -1378,13 +1381,23 @@ impl Arrangement {
                 });
             });
         });
+        // A boundary drag draws on the tempo axis before the song has a tempo lane.
+        let meter = if tempo_mapping.active() {
+            &song.meter
+        } else {
+            song.grid_meter()
+        };
+        let edit_grid = EditGrid {
+            meter,
+            ..self.edit_grid(song)
+        };
         let grid = Grid(
-            self.edit_grid(song).lines(
+            edit_grid.lines(
                 scale.beat(ruler_canvas.left()).max(0.0),
                 scale.beat(ruler_canvas.right()).max(0.0),
                 self.phrase_bars,
             ),
-            &song.meter,
+            meter,
         );
         if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
             GridTarget::Arrangement.activate(ui.ctx());
@@ -1405,7 +1418,7 @@ impl Arrangement {
             grid.ruler(&ruler_painter, ruler_canvas, scale);
         }
         if loop_dragging {
-            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.meter);
+            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.bars);
         }
         let playhead_x = canonical_scale.x(position);
         if ruler_canvas.x_range().contains(playhead_x) {
@@ -1692,7 +1705,7 @@ impl Arrangement {
                         && track.kind == "MIDI"
                     {
                         let start = self.snap_beat(song, scale.beat(pointer.x));
-                        let meter = song.meter.at_beat(start).marker;
+                        let meter = song.bars.at_beat(start).marker;
                         result.commands.push(Command::CreateMidiClip {
                             track: track.id,
                             start_beat: start,
@@ -2171,7 +2184,7 @@ impl Arrangement {
 
     fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
         EditGrid {
-            meter: &song.meter,
+            meter: song.grid_meter(),
             settings: self.grid_settings,
             zoom: self.pixels_per_beat,
         }
@@ -4688,7 +4701,12 @@ impl Grid<'_> {
         let bar_ink = role_color("GridBar", grid);
         for beat in &self.0.subdivisions {
             let region = self.1.at_beat(*beat);
-            let pulses = (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0;
+            // Unmarked bars keep quarter-beat lines even in x/8 (ArrangementView.cs 3859-3877).
+            let pulses = if self.1.has_markers() {
+                (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0
+            } else {
+                *beat
+            };
             let color = if (pulses - pulses.round()).abs() < 1e-6 {
                 beat_ink
             } else {
