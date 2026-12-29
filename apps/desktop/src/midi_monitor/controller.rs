@@ -311,11 +311,12 @@ impl Controller {
         }
         let setup_available = !capture_active
             && self.verified_profile_port.is_some()
-            && self.verified_profile_port == self.preferences.source
-            && self.profile.choice.is_none()
-            && self.profile.active.is_none();
+            && self.verified_profile_port == self.preferences.source;
         if let Some(ProfileEditor::Setup(wizard)) = &self.profile_editor
-            && (!setup_available || Some(&wizard.port) != self.preferences.source.as_ref())
+            && (!setup_available
+                || Some(&wizard.port) != self.preferences.source.as_ref()
+                || wizard.editing() != self.profile.active.is_some()
+                || !wizard.editing() && self.profile.choice.is_some())
         {
             self.close_profile_editor();
         }
@@ -344,16 +345,42 @@ impl Controller {
             return false;
         };
         let id = ui.make_persistent_id("controller-profile-editor");
+        let mut relearn = false;
         let result = ui
             .scope_builder(egui::UiBuilder::new().id(id), |ui| match editor {
-                ProfileEditor::Assignments(editor) => editor.show(ui, overrides),
+                ProfileEditor::Assignments(editor) => {
+                    if editor.can_relearn() {
+                        relearn = ui
+                            .add_enabled(
+                                setup_available,
+                                egui::Button::new("Learn everything again…"),
+                            )
+                            .on_disabled_hover_text(
+                                "Finish recording and verify this MIDI input to start setup.",
+                            )
+                            .clicked();
+                    }
+                    editor.show(ui, overrides)
+                }
                 ProfileEditor::Setup(wizard) => wizard.show(ui, catalog, files, |port| {
                     verify_port(port)
                         && Self::drain_setup_input(&mut self.input, &mut self.input_head)
                 }),
             })
             .inner;
-        if let Some(saved) = result {
+        if relearn
+            && let Some(port) = &self.verified_profile_port
+            && let Some(ProfileEditor::Assignments(editor)) = self.profile_editor.take()
+        {
+            self.profile_editor = Some(ProfileEditor::Setup(Wizard::relearn(port.clone(), editor)));
+        } else if let Some(saved) = result {
+            if let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor
+                && let Some(editor) = wizard.finish_edit(saved)
+            {
+                self.profile_editor = Some(ProfileEditor::Assignments(editor));
+                self.sync_profile_learning(was_learning);
+                return false;
+            }
             self.close_profile_editor();
             return saved;
         }

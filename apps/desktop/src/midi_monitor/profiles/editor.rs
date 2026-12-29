@@ -47,9 +47,24 @@ struct SavedAssignments {
     extended_changes: Vec<Assignment<Address>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     commands: Vec<AddedCommand>,
+    // The same declarative format as a locally learned controller profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    learned: Vec<String>,
 }
 
 impl SavedAssignments {
+    fn added(&self) -> impl Iterator<Item = Option<(Address, Declaration)>> + '_ {
+        self.commands
+            .iter()
+            .map(|command| Some((command.control, command.declaration()?)))
+            .chain(self.learned.iter().map(|entry| {
+                let (address, declaration) =
+                    super::declaration(&serde_json::from_str(entry).ok()?, true).ok()?;
+                (!matches!(declaration.role, Role::Free | Role::Mode(Mode::Device)))
+                    .then_some((address, declaration))
+            }))
+    }
+
     fn changes(&self) -> impl Iterator<Item = Assignment<Address>> {
         self.changes
             .iter()
@@ -102,7 +117,7 @@ impl Overrides {
             .len()
             .saturating_add(saved.extended_changes.len())
             > MAX_CONTROLS
-            || originals.len().saturating_add(saved.commands.len()) > MAX_CONTROLS
+            || saved.commands.len().saturating_add(saved.learned.len()) > MAX_CONTROLS
         {
             return Err("Saved controller assignments exceed the control limit.");
         }
@@ -124,23 +139,20 @@ impl Overrides {
             }
         }
 
-        let mut ids = BTreeSet::new();
-        for command in &saved.commands {
-            let Some(declaration) = command.declaration() else {
-                return Err("Saved assignments contain an unknown controller command.");
-            };
-            if !ids.insert(&command.id)
-                || originals
-                    .values()
-                    .any(|original| covers(original.role, declaration.role))
-                || !can_assign(command.control, declaration)
-                || assignments
-                    .keys()
-                    .any(|used| used.conflicts(command.control))
+        for added in saved.added() {
+            let (control, declaration) =
+                added.ok_or("Saved assignments contain an unknown function.")?;
+            if assignments.len() >= MAX_CONTROLS
+                || !can_assign(control, declaration)
+                || assignments.iter().any(|(used, existing)| {
+                    used.conflicts(control)
+                        || covers(existing.role, declaration.role)
+                        || covers(declaration.role, existing.role)
+                })
             {
-                return Err("Saved commands conflict with an existing assignment.");
+                return Err("Added controls conflict with an existing assignment.");
             }
-            assignments.insert(command.control, declaration);
+            assignments.insert(control, declaration);
         }
 
         profile.controls.clear();
@@ -251,9 +263,10 @@ impl Editor {
             .map(|(original, _)| original.and_then(|a| changes.get(&a).copied().unwrap_or(Some(a))))
             .collect();
         if let Some(saved) = saved {
-            for command in &saved.commands {
-                rows.push((None, command.declaration()?));
-                assigned.push(Some(command.control));
+            for added in saved.added() {
+                let (control, declaration) = added?;
+                rows.push((None, declaration));
+                assigned.push(Some(control));
             }
         }
         Some(Self {
@@ -268,6 +281,51 @@ impl Editor {
             conflict: None,
             error: None,
         })
+    }
+
+    pub(super) fn controls(&self) -> impl Iterator<Item = (usize, Address, Declaration)> + '_ {
+        self.assigned
+            .iter()
+            .enumerate()
+            .filter_map(|(index, address)| Some((index, (*address)?, self.rows[index].1)))
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        retained: impl Iterator<Item = usize>,
+        learned: impl Iterator<Item = (Role, Address, Encoder)>,
+    ) {
+        // Keep the original rows so a reset can still recover the shipped addresses.
+        let retained: BTreeSet<_> = retained.collect();
+        for index in (0..self.rows.len()).rev() {
+            if retained.contains(&index) {
+                continue;
+            }
+            if self.rows[index].0.is_some() {
+                self.assigned[index] = None;
+            } else {
+                self.rows.remove(index);
+                self.assigned.remove(index);
+            }
+        }
+        for (role, address, encoder) in learned {
+            if let Some(index) = self.rows.iter().enumerate().position(|(index, (_, d))| {
+                self.assigned[index].is_none() && d.role == role && d.encoder == encoder
+            }) {
+                self.assigned[index] = Some(address);
+            } else {
+                self.rows.push((None, Declaration { role, encoder }));
+                self.assigned.push(Some(address));
+            }
+        }
+        self.selected = self.assigned.iter().position(Option::is_some).unwrap_or(0);
+        self.reveal = true;
+        self.error = None;
+        self.capture = None;
+    }
+
+    pub fn can_relearn(&self) -> bool {
+        self.picker.is_none() && !self.learning() && self.conflict.is_none()
     }
 
     fn assign(&mut self, address: Address) {
@@ -358,21 +416,47 @@ impl Editor {
     }
 
     fn save(&self, overrides: &mut Overrides) -> Result<(), &'static str> {
+        if self.controls().count() > MAX_CONTROLS {
+            return Err("At most 128 assigned controls can be saved.");
+        }
+        for (index, _, declaration) in self
+            .controls()
+            .filter(|(i, _, _)| self.rows[*i].0.is_none())
+        {
+            if self.controls().any(|(other, _, d)| {
+                other != index
+                    && (covers(d.role, declaration.role) || covers(declaration.role, d.role))
+            }) {
+                return Err("Clear the other assignment for this function before saving.");
+            }
+        }
         let mut saved = SavedAssignments {
             definition: self.key.definition.clone(),
             changes: Vec::new(),
             extended_changes: Vec::new(),
             commands: Vec::new(),
+            learned: Vec::new(),
         };
         for (&(original, declaration), &control) in self.rows.iter().zip(&self.assigned) {
             let Some(original) = original else {
                 if let Some(control) = control {
-                    let command =
-                        function(declaration.role).ok_or("Unknown controller command.")?;
-                    saved.commands.push(AddedCommand {
-                        id: command.id.to_owned(),
-                        control,
-                    });
+                    if let Some(command) = function(declaration.role).filter(|f| f.is_command())
+                        && declaration.encoder == Encoder::Absolute
+                    {
+                        saved.commands.push(AddedCommand {
+                            id: command.id.to_owned(),
+                            control,
+                        });
+                    } else {
+                        saved.learned.push(
+                            super::wizard::definition(
+                                declaration.role,
+                                control,
+                                declaration.encoder,
+                            )
+                            .to_string(),
+                        );
+                    }
                 }
                 continue;
             };
@@ -400,6 +484,7 @@ impl Editor {
         if saved.changes.is_empty()
             && saved.extended_changes.is_empty()
             && saved.commands.is_empty()
+            && saved.learned.is_empty()
         {
             overrides.0.remove(&self.key.location);
         } else {
@@ -466,7 +551,7 @@ impl Editor {
                         }
                         if row
                             .on_hover_text(original.map_or_else(
-                                || "Added command".into(),
+                                || "Added assignment".into(),
                                 |a| format!("Original assignment: {}", a.label()),
                             ))
                             .clicked()
@@ -504,7 +589,16 @@ impl Editor {
                     self.capture = None;
                     self.assign(original);
                 }
-            } else if ui.button("Remove command").clicked() {
+            } else if ui
+                .button(
+                    if function(self.rows[self.selected].1.role).is_some_and(|f| f.is_command()) {
+                        "Remove command"
+                    } else {
+                        "Remove control"
+                    },
+                )
+                .clicked()
+            {
                 self.capture = None;
                 self.conflict = None;
                 self.error = None;
@@ -829,6 +923,7 @@ mod tests {
                 }],
                 extended_changes: Vec::new(),
                 commands: Vec::new(),
+                learned: Vec::new(),
             },
         );
         catalog.apply_assignments(&overrides);
@@ -1337,6 +1432,95 @@ mod tests {
         assert_eq!(run(76, 1, false), Some(ProfileAction::Tempo(1)));
         assert_eq!(run(76, 127, false), Some(ProfileAction::Tempo(-1)));
     }
+
+    #[test]
+    fn f1055_relearning_switches_buttons_to_an_encoder_and_back_without_losing_a_pad() {
+        use super::super::{ProfileAction, ProfileFiles, Runtime, Wizard};
+        use crate::midi_monitor::mapping::Port;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let port = Port {
+            id: 13,
+            name: "Synthetic re-learn".into(),
+        };
+        let mut files = ProfileFiles::default();
+        files.learned.push(
+            serde_json::json!({
+                "format": 1, "id":"learned.synthetic", "name":port.name,
+                "match":{"portNames":[],"exactPortName":port.name,"portId":port.id},
+                "controls":[
+                    {"message":"cc","channel":1,"number":71,"role":"command","command":"edit.undo"},
+                    {"message":"cc","channel":1,"number":72,"role":"command","command":"edit.redo"},
+                    {"message":"note","channel":1,"number":42,"role":"pad","index":1}
+                ]
+            })
+            .to_string(),
+        );
+        let original = files.learned.clone();
+        let mut storage = TestStorage::default();
+        for encoder in [true, false] {
+            let mut catalog = Catalog::load(&files);
+            let mut overrides = Overrides::load(Some(&storage));
+            catalog.apply_assignments(&overrides);
+            let editor = Editor::new(catalog.matched_port(&port).unwrap(), &overrides).unwrap();
+            let mut wizard = Wizard::relearn(port.clone(), editor);
+            let mut setup = |wizard: &mut Wizard, label| {
+                let mut result = None;
+                click(&ctx, label, |ui| {
+                    result = wizard.show(ui, &catalog, &mut files, |_| true)
+                });
+                result
+            };
+            setup(&mut wizard, "Extra");
+            setup(&mut wizard, "Listen for control");
+            let gestures: &[(u8, &[u8])] = if encoder {
+                &[(74, &[1, 1, 127, 127])]
+            } else {
+                &[(75, &[127, 0]), (76, &[127, 0])]
+            };
+            for &(number, values) in gestures {
+                for &value in values {
+                    wizard.capture(signal(number, value), ndms_io::midi_host_time());
+                }
+                setup(&mut wizard, "Use control");
+                wizard.finish_capture();
+            }
+            setup(&mut wizard, "Review profile");
+            assert_eq!(setup(&mut wizard, "Apply to assignments"), Some(true));
+            let editor = wizard.finish_edit(true).unwrap();
+            editor.save(&mut overrides).unwrap();
+            overrides.save(&mut storage);
+            assert_eq!(files.learned, original);
+            let mut reloaded = Catalog::load(&files);
+            reloaded.apply_assignments(&Overrides::load(Some(&storage)));
+            assert!(reloaded.warnings.is_empty(), "{:?}", reloaded.warnings);
+            let profile = reloaded.matched_port(&port).unwrap();
+            let pad = Control {
+                kind: Kind::Note,
+                channel: 0,
+                number: 42,
+            };
+            assert!(matches!(profile.controls[&pad].role, Role::Free));
+            let mut runtime = Runtime::default();
+            assert!(runtime.rematch_input(&reloaded, &port.name, true, Some(&port)));
+            let mut run = |number, value| {
+                runtime
+                    .decode(signal(number, value), false, |_| false)
+                    .and_then(|x| x.action())
+            };
+            assert_eq!(run(71, 127), None);
+            assert_eq!(run(72, 127), None);
+            if encoder {
+                assert_eq!(run(74, 1), Some(ProfileAction::Redo));
+                assert_eq!(run(74, 127), Some(ProfileAction::Undo));
+            } else {
+                assert_eq!(run(74, 1), None);
+                assert_eq!(run(75, 127), Some(ProfileAction::Undo));
+                assert_eq!(run(76, 127), Some(ProfileAction::Redo));
+            }
+        }
+    }
+
     #[test]
     fn f1055_command_picker_learns_nrpn_reopens_and_removes_only_the_added_command() {
         use super::super::{ProfileAction, Runtime};
