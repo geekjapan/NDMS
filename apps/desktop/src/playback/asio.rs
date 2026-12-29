@@ -62,9 +62,10 @@ impl Playback {
         session: &ProjectSession,
         selection: Selection,
     ) -> Result<(), String> {
+        let resume = self.playing.then_some(self.beat);
         self.asio_fallback = None;
         self.asio_recovery = None;
-        self.release_output();
+        self.release_output_to_reopen();
         self.preferred.asio = Some(device_settings::Driver {
             id: selection.driver.id.clone(),
             input_pair: selection.input_pair,
@@ -81,7 +82,8 @@ impl Playback {
         saved.main = settings.pair;
         settings.cue_pair = saved.available(u16::MAX).cue;
         self.route = settings.clone().into();
-        self.open_asio(ctx, session, &selection, settings, None)?;
+        self.open_asio(ctx, session, &selection, settings, resume)
+            .inspect_err(|_| self.retire_unconnected_loads())?;
         if self.asio_fallback.is_none() {
             self.asio_recovery = Some(selection);
         }
@@ -175,7 +177,7 @@ impl Playback {
         } else {
             None
         };
-        self.release_output();
+        self.release_output_to_reopen();
         if failure.rate_changed {
             self.route.settings.sample_rate = None;
             self.preferred.sample_rate = None;

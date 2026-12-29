@@ -439,16 +439,10 @@ pub(super) fn waveform(
     tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
     out: &mut Vec<Command>,
-) {
+) -> Option<crate::edit_grid::GridScale> {
     let meter = audio_tools::local_meter(target);
-    settings.control(
-        ui,
-        f64::from(ui.available_width()) * tools.view.zoom() / timing.warp.beats,
-        meter.at_beat(0.).marker.beats_per_bar(),
-        false,
-    );
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
-        return;
+        return None;
     };
     let (adsr_drag, adsr_handles, value_preview) = adsr;
     let [begin, end] = timing.window();
@@ -462,6 +456,14 @@ pub(super) fn waveform(
         },
         wave.frames,
         tools.envelope() || adsr_handles,
+        |ui, pixels| {
+            settings.control(
+                ui,
+                pixels / timing.warp.beats,
+                meter.at_beat(0.).marker.beats_per_bar(),
+                true,
+            );
+        },
     );
     let rect = response.rect;
     let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
@@ -936,6 +938,7 @@ pub(super) fn waveform(
             warp: Some(timing.warp),
         });
     }
+    (!adsr_handles).then(|| grid.scale(0.))
 }
 
 pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {

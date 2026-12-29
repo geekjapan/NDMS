@@ -9,6 +9,13 @@ use ndms_session::TrackId;
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+#[derive(Clone, Copy, Hash)]
+pub(super) enum Bus {
+    Track(TrackId),
+    Master,
+    Cue,
+}
+
 #[derive(Clone, Copy, Default)]
 struct PeakHold {
     peak: [f32; 2],
@@ -19,7 +26,7 @@ pub(super) fn meter(
     ui: &mut Ui,
     rect: Rect,
     rails: [Rect; 2],
-    identity: (u64, Option<TrackId>),
+    identity: (u64, Bus),
     name: &str,
     reading: Option<MixerLevel>,
     playing: bool,
@@ -39,7 +46,7 @@ pub(super) fn meter(
 pub(super) fn paint(
     ui: &Ui,
     rails: [Rect; 2],
-    identity: (u64, Option<TrackId>),
+    identity: (u64, Bus),
     reading: Option<MixerLevel>,
     playing: bool,
     clear_hold: bool,
@@ -207,7 +214,7 @@ mod tests {
                     paint(
                         ui,
                         [rail, rail.translate(vec2(0., 12.))],
-                        (0, None),
+                        (0, Bus::Master),
                         Some(MixerLevel {
                             peak: [2., 0.],
                             ..Default::default()
@@ -245,7 +252,7 @@ mod tests {
                     paint(
                         ui,
                         [rail, rail.translate(vec2(0.0, 12.0))],
-                        (0, None),
+                        (0, Bus::Master),
                         Some(MixerLevel {
                             peak: [2.0, 0.0],
                             ..Default::default()

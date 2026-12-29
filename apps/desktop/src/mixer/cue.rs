@@ -83,10 +83,10 @@ pub(crate) fn track_key(
 pub(super) fn strip(
     ui: &mut Ui,
     layout: StripLayout,
-    mixer: &Value,
+    session: &ProjectSession,
     output: &Output,
     sources: &[&str],
-    stamp: Stamp,
+    monitor: crate::playback::CueMonitor,
     input: &mut MixerInput,
 ) {
     ui.push_id("cue-strip", |ui| {
@@ -103,7 +103,7 @@ pub(super) fn strip(
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
-                    let pair = format!("{}/{}", pair.left + 1, pair.right + 1);
+                    let pair = crate::playback::channel_label(*pair);
                     (
                         secondary(format!("{pair} unavailable")).color(WARNING),
                         format!("Cue output {pair} is configured but unavailable."),
@@ -122,11 +122,30 @@ pub(super) fn strip(
             ui.add(egui::Label::new(secondary(source_label)).truncate())
                 .on_hover_text(sources.join(", "));
 
+            if monitor.click {
+                ui.label(secondary("Click"));
+            }
+
+            let stamp = session.stamp();
             let label = ui.label(secondary("Cue gain"));
-            let volume = mixer["cueVolume"].as_f64().unwrap_or(1.0);
+            let volume = session.document().manifest()["mixer"]["cueVolume"]
+                .as_f64()
+                .unwrap_or(1.0);
             if let Some(value) = slider(ui, layout, volume, label.id, stamp) {
                 input.commands.push(Command::SetCueVolume { value });
             }
+            let level = match output {
+                Output::Active(_) => monitor.level,
+                _ => None,
+            };
+            horizontal_meter(
+                ui,
+                (stamp.generation, levels::Bus::Cue),
+                "Cue",
+                level,
+                monitor.playing,
+                16.0,
+            );
         });
     });
 }

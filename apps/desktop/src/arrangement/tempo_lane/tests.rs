@@ -664,4 +664,5 @@ fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
 }
 
 mod automation;
+mod device_preview;
 mod hosted;

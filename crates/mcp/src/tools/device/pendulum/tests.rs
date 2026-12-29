@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::super::{DeviceParameterEdit, edit_parameters, instrument_raw};
+use super::*;
+use ndms_instruments::{Instrument, PENDULUM_SCOPE_VALUES};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, ProjectSession, TrackId};
+
+#[test]
+fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument() {
+    use ndms_engine::{LiveMidiKind, MidiWireEvent};
+    use ndms_transport::MeterMarker;
+    let params = instrument_raw(8, &[]).unwrap();
+    let mut synth = Instrument::prepare(
+        &ndms_project::ProjectDocument::new(),
+        &json!({"type":1,"instrument":{"kind":8}}),
+        48000,
+    )
+    .unwrap();
+    let scope = synth.observe_synth_scope().unwrap();
+    let meter = MeterMap::new(&[MeterMarker::new(0, 3, 4)]).unwrap();
+    let read = |synth: &Instrument| {
+        let mut data = [0.; PENDULUM_SCOPE_VALUES];
+        let n = scope.read(&mut data);
+        let snapshot = PendulumSnapshot::read(&data[..n]).unwrap();
+        readouts(
+            &params,
+            Some(Live {
+                snapshot: &snapshot,
+                meter: &meter,
+                voices: synth.active_voices().unwrap(),
+                playing: true,
+            }),
+        )
+    };
+    synth.set_transport(2.5, 12000., true);
+    synth.set_automated_parameter(1, 0.25);
+    synth.set_automated_parameter(6, 0.);
+    let mut frames = [[0.; 2]; 4800];
+    synth.process(
+        &mut frames,
+        &[MidiWireEvent {
+            track: 0,
+            role: 0,
+            frame_offset: 0,
+            channel: 0,
+            kind: LiveMidiKind::NoteOn {
+                note_id: 1,
+                pitch: 61,
+                velocity: 0.8,
+            },
+        }],
+    );
+    let live = read(&synth);
+    assert_eq!(live["live"], true);
+    assert_eq!(live["transportRolling"], true);
+    assert_eq!(live["lastNote"], "C#4");
+    assert_eq!(live["heldChord"], json!(["C#4"]));
+    assert_eq!(live["activeVoices"], 4);
+    assert_eq!(live["swingSeconds"], 0.5);
+    assert_eq!(live["stepsPerBar"], 12);
+    assert_eq!(live["barPosition"], 0.967);
+    assert_eq!(
+        live["balls"][0],
+        json!({"index":0,"phase":0.8,"position":0.345,
+        "note":"C#4","direction":"up","ratePercent":-50.,"secondsToWall":0.15,"justFired":true})
+    );
+    assert_eq!(
+        live["barNotes"],
+        json!([{"step":10,"note":"C#4","bar":"this"}])
+    );
+    synth.set_transport(3., 12000., true);
+    synth.set_automated_parameter(1, 0.5);
+    synth.process(&mut frames, &[]);
+    let still = read(&synth);
+    assert_eq!(still["balls"][0]["direction"], "still");
+    assert_eq!(still["balls"][0]["secondsToWall"], -1.);
+    assert_eq!(still["balls"][0]["justFired"], false);
+    assert_eq!(
+        still["barNotes"],
+        json!([{"step":10,"note":"C#4","bar":"last"}])
+    );
+}
+
+fn session() -> (ProjectSession, TrackId) {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":8}}]}))
+        .unwrap();
+    let session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    (session, track)
+}
+
+fn stage(session: &mut ProjectSession, track: TrackId) -> DeviceParameterEdit {
+    let mut staged = None;
+    let args = json!({"device":{"track":track,"chain":"instrument"},
+        "values":{"hold":true,"restart":true}});
+    edit_parameters(
+        &args,
+        session,
+        session.stamp(),
+        crate::TransportView::default(),
+        &Default::default(),
+        |_, edit| {
+            staged = Some(edit);
+            Ok(())
+        },
+    )
+    .unwrap();
+    staged.unwrap()
+}
+
+#[test]
+fn f2204_reset_fires_on_the_current_processor_and_never_on_a_replacement() {
+    let (mut session, track) = session();
+    let doc = session.document();
+    let mut instrument = Instrument::prepare(doc, &doc.manifest()["tracks"][0], 48000).unwrap();
+    let actions = instrument.enable_actions().unwrap();
+    let observer = instrument.observe_synth_scope().unwrap();
+    let phase = || {
+        let mut scope = [0.; PENDULUM_SCOPE_VALUES];
+        let n = observer.read(&mut scope);
+        PendulumSnapshot::read(&scope[..n]).unwrap().balls[0].phase
+    };
+    let mut frames = [[0.; 2]; 1024];
+    instrument.process(&mut frames, &[]);
+    let first = phase();
+    assert!(first > 0.);
+    instrument.process(&mut frames, &[]);
+    assert!(phase() > first);
+    stage(&mut session, track)
+        .commit_with_playback(
+            &mut session,
+            None,
+            |_| false,
+            |_, id| {
+                assert_eq!(id, track);
+                (Some(actions.clone()), None)
+            },
+        )
+        .unwrap();
+    instrument.process(&mut frames, &[]);
+    assert_eq!(phase(), first);
+    let stale = stage(&mut session, track);
+    for kind in [2, 8] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ReplaceBuiltinInstrument { track, kind }],
+            )
+            .unwrap();
+    }
+    let stamp = session.stamp();
+    assert!(
+        stale
+            .commit_with_playback(
+                &mut session,
+                None,
+                |_| false,
+                |_, _| panic!("a stale edit must not resolve another queue")
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    instrument.process(&mut frames, &[]);
+    assert!(phase() > first);
+}
+
+#[test]
+fn f2204_reset_records_one_frame_with_other_edits_and_rejects_a_busy_queue() {
+    let (mut session, track) = session();
+    let before = session.document().manifest().clone();
+    let original = session.stamp();
+    let mut synth = Instrument::prepare(session.document(), &before["tracks"][0], 48000).unwrap();
+    let sender = synth.enable_actions().unwrap();
+    let commit = |session: &mut ProjectSession, end| {
+        stage(session, track).commit_with_playback(
+            session,
+            Some(0.25),
+            |_| false,
+            |_, _| (Some(sender.clone()), Some(end)),
+        )
+    };
+    for _ in 0..20 {
+        assert!(commit(&mut session, 0.25).is_err());
+    }
+    assert_eq!(session.stamp(), original);
+    let end = 6001. / 24000.;
+    commit(&mut session, end).unwrap();
+    let after = session.document().manifest().clone();
+    let lanes = after["tracks"][0]["automation"].as_array().unwrap();
+    assert_eq!(lanes.len(), 2);
+    let reset = lanes
+        .iter()
+        .find(|lane| lane["pluginParamId"] == "reset")
+        .unwrap();
+    let points = reset["points"].as_array().unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[1]["beat"], 0.25);
+    assert_eq!(points[1]["value"], 1.);
+    assert_eq!(points[2]["beat"], end);
+    assert_eq!(points[2]["value"], 0.);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    for _ in 0..32 {
+        if !sender.enqueue(ndms_instruments::PENDULUM_RESET_PHASE, 0, 1.) {
+            break;
+        }
+    }
+    assert!(commit(&mut session, end).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}

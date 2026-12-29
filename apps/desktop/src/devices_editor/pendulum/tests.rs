@@ -8,6 +8,8 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+mod mcp;
+
 struct Harness {
     ctx: egui::Context,
     editor: DeviceEditor,

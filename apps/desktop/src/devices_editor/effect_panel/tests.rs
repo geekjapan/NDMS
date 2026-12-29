@@ -9,7 +9,9 @@ use ndms_session::{DeviceKind, ProjectSession};
 use super::*;
 use crate::devices_editor::{parameters::parameters, tests as editor};
 
-pub(super) fn session(kind: u32) -> ProjectSession {
+mod authoring;
+
+pub(in crate::devices_editor) fn session(kind: u32) -> ProjectSession {
     ProjectSession::new(
         ProjectDocument::new()
             .with_manifest(serde_json::json!({
@@ -19,7 +21,7 @@ pub(super) fn session(kind: u32) -> ProjectSession {
     )
 }
 
-pub(super) fn reopen(song: &ProjectSession) -> ProjectSession {
+pub(in crate::devices_editor) fn reopen(song: &ProjectSession) -> ProjectSession {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("effect.nota");
     ndms_storage::save_as(song.document(), &path).unwrap();

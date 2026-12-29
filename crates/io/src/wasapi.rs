@@ -83,12 +83,12 @@ impl OutputNegotiation {
         if !matches!(self.device, asio::Device::WasapiExclusive(_)) {
             return Err(IoError::UnsupportedOutputConfig);
         }
-        OutputSettings {
+        let (pair, cue_pair) = OutputSettings {
             pair,
             cue_pair,
             ..Default::default()
         }
-        .validate_channels(self.config.channels)?;
+        .stream_pairs(self.config.channels)?;
         self.config.pair = pair;
         self.config.cue_pair = cue_pair;
         Ok(())
@@ -307,13 +307,14 @@ fn prepare_client(
     let id = DeviceId::new(HostId::Wasapi, &endpoint_id).to_string();
     let name = friendly_name(&device).unwrap_or(endpoint_id);
     client._default_watch = watch;
+    let (pair, cue_pair) = settings.stream_pairs(format.wave.Format.nChannels)?;
     let config = OutputConfig {
         device_id: id,
         device_name: name,
         sample_rate: format.rate(),
         channels: format.wave.Format.nChannels,
-        pair: settings.pair,
-        cue_pair: settings.cue_pair,
+        pair,
+        cue_pair,
         buffer_frames: Some(client.frames),
         latency_frames: client.latency,
         sample_format: format.pcm.name.into(),

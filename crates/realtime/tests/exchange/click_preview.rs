@@ -120,3 +120,44 @@ fn stopped_click_obeys_cue_route_and_count_in_and_project_changes_cancel_it() {
     assert_eq!(run(), [0.0; 4 * 128]);
     assert_eq!(control.click_preview_step(), None);
 }
+
+#[test]
+fn f0418_mono_cue_meter_keeps_callback_heap_free_and_rejects_invalid_outputs() {
+    let mut renderer = silent();
+    let mut meter = renderer.observe_mixer_levels().unwrap();
+    let mut tracks = Vec::new();
+    meter.set_visible(true);
+    meter.poll(&mut tracks);
+    let (mut control, mut callback) = connect(renderer, FIRST);
+    control.set_click_output(ClickDestination::Cue, 0.5);
+    assert!(control.preview_click(FIRST.generation, Some(pattern())));
+    let mut pcm = [f32::NAN; 5 * 257];
+    for routes in [[0, 1, 1, 1], [0, 1, 5, 5], [0, 1, 4, 4]] {
+        assert_eq!(
+            memory_operations(|| {
+                callback.process_interleaved_with_cue(
+                    &mut pcm,
+                    5,
+                    routes,
+                    std::convert::identity,
+                    |_, _, _, _| {},
+                );
+            }),
+            (0, 0)
+        );
+        meter.poll(&mut tracks);
+        if routes[2] != 4 {
+            assert_eq!(pcm, [0.0; 5 * 257]);
+            assert_eq!(meter.cue_level(), None);
+            continue;
+        }
+        assert!(pcm.chunks_exact(5).all(|frame| frame[..4] == [0.0; 4]));
+        let peak = pcm
+            .chunks_exact(5)
+            .map(|frame| frame[4].abs())
+            .fold(0.0, f32::max);
+        assert!(peak > 0.2);
+        assert_eq!(meter.cue_level().unwrap().peak, [peak; 2]);
+        assert_eq!(control.snapshot().position, 0);
+    }
+}

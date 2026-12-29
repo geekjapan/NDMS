@@ -7,10 +7,7 @@ use eframe::egui::{
     self, ColorImage, Id, Painter, Rect, Shape, Stroke, TextureHandle, TextureOptions, Ui,
 };
 
-use super::{
-    CURVE, Panel, choice, choices, mark, message, note, on, read, sample, text, toggle, x_at,
-    x_fraction,
-};
+use super::{CURVE, Panel, choice, mark, message, note, on, read, sample, text, x_at, x_fraction};
 use crate::theme::{AMBER, GRID, INK, MUTED, WELL};
 
 const GRID_HZ: [f32; 9] = [
@@ -59,11 +56,6 @@ fn frequency_label(hz: f32) -> String {
     } else {
         format!("{hz:.0}")
     }
-}
-
-fn axis_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
-    toggle(ui, panel, 34, "Log frequency");
-    toggle(ui, panel, 35, "Note grid");
 }
 
 fn frequency_grid(painter: &Painter, rect: Rect, axis: Axis, note_grid: bool, vertical: bool) {
@@ -115,25 +107,10 @@ fn frequency_grid(painter: &Painter, rect: Rect, axis: Axis, note_grid: bool, ve
     }
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    ui.horizontal_wrapped(|ui| {
-        choices(ui, panel, 4, &["512", "2048", "4096", "16384"]);
-        choices(ui, panel, 5, &["Hann", "Blackman-Harris", "Flat top"]);
-    });
-    ui.horizontal_wrapped(|ui| {
-        axis_controls(ui, panel);
-        toggle(ui, panel, 11, "Peak hold");
-        if on(panel, 11)
-            && ui
-                .add_enabled(panel.observer.is_some(), egui::Button::new("Reset peak"))
-                .clicked()
-        {
-            panel.device_action(1, 0, 0.0);
-        }
-    });
+pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     let Some(plot) = panel.plot(
         ui,
-        140.0,
+        height,
         "Lens spectrum · Hover for frequency, note and level",
     ) else {
         return;
@@ -183,6 +160,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
     draw(&curve, 1.6, INK);
     let scope = panel.scope;
+    ui.small(format!(
+        "FFT {:.0} · {:.2} ms · {:.2} Hz/bin",
+        scope[14], scope[15], scope[13]
+    ));
     ui.label(format!(
         "Peak {:.1} Hz · {:.1} dB · {:.1} dB crest · {:.1} LUFS",
         scope[0], scope[1], scope[4], scope[6]
@@ -194,8 +175,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     {
         mark(&painter, rect, pos.x);
         let hz = axis.hz(x_fraction(rect, pos.x));
+        let bin = if scope[13] > 0. { hz / scope[13] } else { 0. };
         ui.label(format!(
-            "{hz:.1} Hz · {} · {:.1} dB",
+            "{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}",
             note(hz),
             sample(&curve, axis.curve(hz))
         ));
@@ -270,12 +252,8 @@ impl Waterfall {
     }
 }
 
-pub(super) fn waterfall(ui: &mut Ui, panel: &mut Panel<'_>, id: Id) {
-    ui.horizontal_wrapped(|ui| {
-        choices(ui, panel, 29, &["4 s", "12 s", "60 s"]);
-        axis_controls(ui, panel);
-    });
-    let Some(plot) = panel.plot(ui, 154.0, "Lens waterfall · Hover for frequency and age") else {
+pub(super) fn waterfall(ui: &mut Ui, panel: &Panel<'_>, id: Id, height: f32) {
+    let Some(plot) = panel.plot(ui, height, "Lens waterfall · Hover for frequency and age") else {
         return;
     };
     let rect = plot.rect.shrink(4.0);
@@ -290,6 +268,12 @@ pub(super) fn waterfall(ui: &mut Ui, panel: &mut Panel<'_>, id: Id) {
         message(&painter, rect, "Waiting for signal");
         return;
     }
+    ui.small(format!(
+        "{BINS} bins · {:.1} ms/row · Peak {:.1} Hz · {:.1} dB",
+        1000. * duration / HISTORY as f64,
+        panel.scope[0],
+        panel.scope[1]
+    ));
     let instance = panel.scope[21].to_bits();
     let mut state = ui
         .data_mut(|data| data.remove_temp::<Option<Waterfall>>(id).flatten())
