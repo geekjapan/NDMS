@@ -533,6 +533,118 @@ fn an_edit_that_moves_the_tempo_continues_nothing() {
     assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
 }
 
+/// Every device keeps its state while another track comes and goes in front of its own.
+#[test]
+fn every_built_in_device_plays_on_through_edits_of_another_track() {
+    #[derive(Clone, Copy, Debug)]
+    enum Device {
+        Instrument(i64),
+        Midi(i64),
+        Effect(u32),
+    }
+    let instruments = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
+    // The racks and the Custom effect have tests of their own.
+    let effects = (0..).take_while(|&kind| ndms_effects::builtin_parameters(kind).is_some());
+    let devices: Vec<_> = (instruments.into_iter().map(Device::Instrument))
+        .chain((0..6).map(Device::Midi))
+        .chain(
+            effects
+                .filter(|kind| ![5, 28].contains(kind))
+                .map(Device::Effect),
+        )
+        .collect();
+    assert!(devices.len() > 45, "{}", devices.len());
+    let (document, clip) = song(true);
+    let other = json!({"type":1,"testId":77,"instrument":{"kind":0,"testId":77}});
+    each_case(&devices, |device| {
+        let mut track = match *device {
+            Device::Instrument(kind) => {
+                let mut track = held(json!({"kind":kind,"testId":1,
+                    "sampler":{"sample":clip[0]["sample"],"root":60}}));
+                // A drum rings for a moment only, so some play right before each edit.
+                let hits = (0..64).map(|step| {
+                    json!({"pitch":36 + step % 4,"start":f64::from(step) * 0.11,"length":0.1})
+                });
+                let notes = track["midiClips"][0]["notes"].as_array_mut().unwrap();
+                notes.extend(hits);
+                track
+            }
+            Device::Midi(kind) => {
+                let mut track = held(json!({"kind":0,"testId":1}));
+                track["midiEffects"] = json!([{"kind":kind,"testId":2}]);
+                track
+            }
+            Device::Effect(kind) => json!({"type":0,"audioClips":clip,
+                "devices":[{"builtinKind":kind,"testId":2}]}),
+        };
+        track["testId"] = json!(1);
+        let song = |tracks: Value| {
+            (document.with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},"tracks":tracks})))
+            .unwrap()
+        };
+        let alone = song(json!([track]));
+        let joined = song(json!([other, track]));
+        let expected = play_through(&[&alone]);
+        let actual = play_through(&[&alone, &joined, &alone]);
+        let expected = expected.concat();
+        assert_same(&actual.concat()[..expected.len()], &expected, "device");
+    });
+}
+
+#[test]
+fn an_edit_of_one_rhythm_voice_leaves_the_ringing_voices_alone() {
+    // Nota sets the control on the running kit (devices/EngineDeviceParams.cpp 116). The last
+    // voice is first hit after the edit, so the edited kit sounds as if it always had the value.
+    const LAST_VOICE_LEVEL: usize = 7 * 7 + 5;
+    let song = |level| {
+        let state = ndms_instruments::with_parameter_value(12, None, LAST_VOICE_LEVEL, level);
+        let (document, state) = ProjectDocument::new()
+            .with_plugin_state(&state.unwrap())
+            .unwrap();
+        let mut track = held(json!({"kind":12,"state":state}));
+        track["midiClips"][0]["notes"] = json!([
+            {"pitch":36,"start":0.5,"length":0.1},
+            {"pitch":41,"start":0.75,"length":0.1},
+            {"pitch":36,"start":0.9,"length":0.1},
+        ]);
+        with_track(&document, track)
+    };
+    let (loud, quiet) = (song(0.8), song(0.1));
+    let actual = play_through(&[&loud, &quiet]);
+    assert_same(&actual[0], &render_plain(&loud)[..EDIT_AT], "before");
+    let expected = &render_plain(&quiet)[EDIT_AT..];
+    assert_ne!(
+        expected,
+        &render_plain(&loud)[EDIT_AT..],
+        "the voice is heard"
+    );
+    assert_same(&actual[1], expected, "after");
+}
+
+#[test]
+fn another_rate_or_another_song_continues_nothing_and_leaves_the_old_graph_alone() {
+    let song = with_tracks(json!([held(json!({"kind":0}))]));
+    let prepare = |document, rate| Renderer::prepare(document, rate).unwrap();
+    let play = |renderer: &mut Renderer| renderer.render(EDIT_AT, BLOCK).unwrap().frames;
+    let mut plain = prepare(&song, RATE);
+    let mut playing = prepare(&song, RATE);
+    assert_eq!(play(&mut playing), play(&mut plain));
+
+    let kept = GraphMap::in_place(&song, &song);
+    let mut slower = prepare(&song, 44_100);
+    assert!(!slower.continue_from(&mut playing, &kept));
+    assert_eq!(play(&mut slower), play(&mut prepare(&song, 44_100)));
+
+    let other = with_tracks(json!([]));
+    assert!(!prepare(&other, RATE).continue_from(&mut playing, &kept));
+    assert_eq!(
+        play(&mut playing),
+        play(&mut plain),
+        "the old graph plays on"
+    );
+}
+
 /// Nota does not chase the held notes (render/RenderBlockLoop.cpp 477-499).
 #[test]
 fn a_replaced_instrument_waits_for_its_next_note() {
