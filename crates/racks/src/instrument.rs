@@ -99,6 +99,8 @@ fn macro_target(
             if let AudioChild::Hosted(host) = effect {
                 host.bind_macro_parameter(parameter).then_some(())?;
                 host.set_macro_parameter(parameter, mapping.value(initial));
+            } else if let AudioChild::Custom(custom) = effect {
+                custom.set_parameter(parameter, mapping.value(initial));
             } else if !effect.supports_parameter(parameter) {
                 return None;
             }
@@ -128,7 +130,7 @@ impl Branch {
             && !self
                 .effects
                 .iter()
-                .any(|effect| matches!(effect, AudioChild::Hosted(_)))
+                .any(|effect| matches!(effect, AudioChild::Hosted(_) | AudioChild::Custom(_)))
     }
 
     fn update_gains(&mut self) {
@@ -317,6 +319,9 @@ impl InstrumentRack {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
                         next.continue_observed_runtime_from(old)
                     }
+                    (AudioChild::Custom(next), AudioChild::Custom(old)) if hosted => {
+                        std::mem::swap(next, old)
+                    }
                     (AudioChild::Hosted(next), AudioChild::Hosted(old)) if hosted => {
                         next.continue_from(old.as_mut())
                     }
@@ -341,6 +346,13 @@ impl InstrumentRack {
 
     pub fn grouped_midi_chain_mut(&mut self) -> Option<&mut MidiChain> {
         self.branches.first_mut()?.midi.as_mut()
+    }
+
+    pub fn custom_faulted(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            branch.effects.iter().any(AudioChild::custom_faulted)
+                || matches!(&branch.source, Some(Source::Drum(rack)) if rack.custom_faulted())
+        })
     }
 
     pub fn is_builtin(&self) -> bool {
@@ -490,7 +502,7 @@ impl InstrumentRack {
             track.map(|track| (track, None)),
             &mut hosts,
         )?;
-        if !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
+        if !hosts.custom.is_empty() || !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack binding"));
         }
         Ok(rack)
@@ -610,7 +622,7 @@ impl InstrumentRack {
                     AudioChild::prepare_hosted(
                         child,
                         spec,
-                        &mut hosts.effects,
+                        hosts,
                         HostedEffectAddress {
                             drum: address.and_then(|address| address.drum),
                             chain: index,
