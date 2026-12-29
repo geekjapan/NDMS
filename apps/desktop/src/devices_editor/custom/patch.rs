@@ -6,6 +6,7 @@ mod edit;
 mod history;
 mod inspector;
 mod palette;
+mod parameters;
 
 use edit::Edit;
 use ndms_custom::Kind;
@@ -89,11 +90,21 @@ impl Editor {
         };
         let mut document: Value = serde_json::from_str(source).expect("parsed patch");
         let definitions = definitions(kind);
-        let add = self.palette.show(ui, &patch, &definitions);
+        let script = patch.blocks.iter().any(|b| b.block_type == "script");
+        let add = if script {
+            ui.strong(patch.name());
+            ui.label("A Script box runs alone. Select it to edit its code.");
+            None
+        } else {
+            self.palette.show(ui, &patch, &definitions)
+        };
         let mut edit = self.board(ui, &patch, &ports, add, &document);
 
         if let Some(inspection) = self.inspect(ui, &patch, &ports, &definitions, &document) {
             edit = Some(inspection);
+        }
+        if !script && let Some(parameter) = parameters::show(ui, &document) {
+            edit = Some(Edit::Parameter(parameter));
         }
         if !patch.wires.is_empty() {
             egui::CollapsingHeader::new("Patch wires").show(ui, |ui| {

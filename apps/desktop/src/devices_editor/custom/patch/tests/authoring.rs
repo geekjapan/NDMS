@@ -166,3 +166,81 @@ fn f2379_edit_formula_ports_values_and_wires_without_losing_other_fields() {
     ui.replace("level.value value", "−0.75");
     assert_eq!(ui.graph()["blocks"][1]["params"]["value"], -0.75);
 }
+
+#[test]
+fn f2379_rename_and_remove_parameters_keep_card_endpoints_and_unknown_data_consistent() {
+    use serde_json::json;
+    let graph = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"audioEffect",
+        "blocks":[{"id":"control.one","type":"param.out","params":{"ids":["level"]}},
+                  {"id":"out","type":"audio.out"}],
+        "params":[{"id":"level","default":0.5,"curve":"linear","future":true}],
+        "wires":[{"from":"control.one.level","to":"out.in","future":42}],
+        "card":{"controls":[{"type":"knob","param":"level","x":8,"y":8,"future":"keep"},
+                           {"type":"label","text":"dB","x":96,"y":8}],
+                "sections":[{"title":"Volume","params":["level"]}]}
+    });
+    let mut ui = Headless::new(&graph.to_string());
+    ui.replace("level name", "amount");
+    ui.replace("amount min", "-30");
+    ui.replace("amount max", "12");
+    ui.replace("amount default", "-6");
+    ui.replace("amount unit", "dB");
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    let edited = ui.graph();
+    assert_eq!(edited["blocks"][0]["params"]["ids"], json!(["amount"]));
+    assert_eq!(edited["wires"][0]["from"], "control.one.amount");
+    assert_eq!(edited["wires"][0]["future"], 42);
+    assert_eq!(edited["card"]["controls"][0]["param"], "amount");
+    assert_eq!(edited["card"]["controls"][0]["future"], "keep");
+    assert_eq!(edited["card"]["sections"][0]["params"][0], "amount");
+    assert_eq!(edited["params"][0]["future"], true);
+    ui.click("Convert to code");
+    assert!(ui.draft().source.contains("amount: db(-6, -30, 12)"));
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    ui.click("Back to the patch");
+    ui.click("Remove parameter amount");
+    assert_eq!(ui.graph()["wires"], json!([]));
+    assert_eq!(ui.graph()["blocks"][0]["params"]["ids"], json!([]));
+    assert_eq!(
+        ui.graph()["card"]["controls"],
+        json!([graph["card"]["controls"][1]])
+    );
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    ui.click("Undo patch edit");
+    assert_eq!(ui.graph(), edited);
+    ui.click("Add parameter");
+    assert_eq!(ui.graph()["params"][1]["id"], "p1");
+    assert!(ui.control("Redo patch edit").1.is_disabled());
+    ui.click("Add box");
+    ui.click("Add Parameters");
+    assert!(ui.find("out1.p1 output").is_some());
+}
+
+#[test]
+fn f2379_new_parameter_drives_the_parameters_box_and_has_a_recoverable_limit() {
+    let mut ui = Headless::new(super::SOURCE);
+    ui.click("Add box");
+    ui.click("Add Parameters");
+    ui.click("Add parameter");
+    ui.click("out1.p1 output");
+    ui.click("gain.amount input");
+    ui.replace("p1 name", "mix");
+    let edited = ui.graph();
+    assert!(edited.get("card").is_none());
+    assert!(edited["blocks"][4].get("params").is_none());
+    assert_eq!(edited["wires"][1]["from"], "out1.mix");
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    let mut full = edited;
+    full["params"] = (1..=64)
+        .map(|n| serde_json::json!({"id": format!("p{n}")}))
+        .collect();
+    let mut ui = Headless::new(&full.to_string());
+    ui.click("Add parameter");
+    assert_eq!(ui.graph(), full);
+    assert!(ui.control("Undo patch edit").1.is_disabled());
+}

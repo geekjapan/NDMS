@@ -21,6 +21,7 @@ pub(super) enum PortChange {
 }
 
 pub(super) enum Edit {
+    Parameter(super::parameters::ParameterEdit),
     Value {
         index: usize,
         name: String,
@@ -77,6 +78,7 @@ impl Editor {
         patch: &DevicePatch,
     ) -> Result<(), String> {
         match edit {
+            Edit::Parameter(param) => param.apply(document)?,
             Edit::Text {
                 index, key, code, ..
             } => document["blocks"][index][key] = code.into(),
@@ -127,10 +129,10 @@ impl Editor {
             Edit::Remove(index) => {
                 let id = &patch.blocks[index].id;
                 array(&mut document["blocks"]).remove(index);
-                if let Some(layout) = document["layout"].as_object_mut() {
+                if let Some(layout) = document.get_mut("layout").and_then(Value::as_object_mut) {
                     layout.remove(id);
                 }
-                if let Some(wires) = document["wires"].as_array_mut() {
+                if let Some(wires) = document.get_mut("wires").and_then(Value::as_array_mut) {
                     wires.retain(|wire| {
                         !["from", "to"].iter().any(|side| {
                             wire[*side]
@@ -156,7 +158,7 @@ pub(super) fn update_wires(
 ) {
     let key = if side == Side::Input { "to" } else { "from" };
     let endpoint = format!("{id}.{old}");
-    if let Some(wires) = document["wires"].as_array_mut() {
+    if let Some(wires) = document.get_mut("wires").and_then(Value::as_array_mut) {
         wires.retain_mut(|wire| {
             if wire[key] != endpoint {
                 return true;
