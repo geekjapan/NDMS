@@ -7,6 +7,7 @@ pub(crate) mod audio_tools;
 pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 pub(crate) mod audio_view;
 mod clip_set;
+mod field;
 mod fold;
 mod lanes;
 mod note_handles;
@@ -2775,9 +2776,7 @@ impl Editor {
                     start_beat: beat - 1.0,
                 });
             }
-            if let Some(length_beats) =
-                numeric_edit(ui, "Clip length", length, MIN_LENGTH..=1e6, 0.125)
-            {
+            if let Some(length_beats) = field::length(ui, target, length) {
                 out.push(Command::ResizeMidiClip { clip, length_beats });
             }
             let duplicate = ui.button("Duplicate linked").clicked();

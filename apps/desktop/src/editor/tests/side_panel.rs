@@ -231,3 +231,104 @@ fn f0661_audio_and_midi_share_the_panel_side_but_remember_separate_visibility() 
     assert!(notes.right() > view.size.x - 30.0);
     assert!(!view.session.can_undo());
 }
+
+fn typed_readout(view: &mut ClipView, label: &str, text: &str, key: Key) -> Vec<Command> {
+    let at = buttons(&view.idle(), label)
+        .next()
+        .unwrap_or_else(|| panic!("missing field {label}"))
+        .1
+        .center();
+    let alt = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::ALT,
+        pressed,
+    };
+    assert!(
+        view.frame(vec![Event::PointerMoved(at), alt(true)])
+            .1
+            .is_empty()
+    );
+    assert!(view.frame(vec![alt(false)]).1.is_empty());
+    view.idle();
+    assert!(view.frame(vec![Event::Text(text.to_string())]).1.is_empty());
+    view.frame(vec![press(key)]).1
+}
+
+#[test]
+fn length_uses_bars_beats_sixteenths_and_refuses_overlap_without_changing_the_loop() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(3);
+    manifest["tracks"] = json!([{"type":1,"midiClips":[
+        {"startBeat":1.,"lengthBeats":4.,"loop":{"begin":0.25,"end":2.,"offset":0.5},"notes":[]},
+        {"startBeat":12.,"lengthBeats":4.,"notes":[]},
+        {"startBeat":6.25,"lengthBeats":2.,"notes":[]}
+    ]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    assert!(painted(&view.idle(), "1.1.0"));
+    let before = view.session.document().manifest().clone();
+    for input in [
+        "1.3.0", "1.0.4", "0.0.0", "-1", "1.", "0.1.1.1", "2", "1:2:2", "1.1.0",
+    ] {
+        assert!(
+            typed_readout(&mut view, "Clip length", input, Key::Enter).is_empty(),
+            "{input}"
+        );
+    }
+    assert!(typed_readout(&mut view, "Clip length", "1.2", Key::Escape).is_empty());
+    assert!(!view.session.can_undo());
+    let commands = typed_readout(&mut view, "Clip length", "1:2:1", Key::Enter);
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    assert!(painted(&view.idle(), "1.2.1"));
+    let after = view.session.document().manifest().clone();
+    let mut expected = before.clone();
+    expected["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(5.25);
+    assert_eq!(after, expected);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+}
+
+#[test]
+fn length_drag_is_one_edit_and_escape_or_lost_focus_does_not_resize() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let at = buttons(&view.idle(), "Clip length")
+        .next()
+        .unwrap()
+        .1
+        .center();
+    let to = at - vec2(0., 12.);
+    for cancel in [
+        Some(press(Key::Escape)),
+        Some(Event::WindowFocused(false)),
+        None,
+    ] {
+        assert!(
+            view.frame(vec![Event::PointerMoved(at), click(at, true)])
+                .1
+                .is_empty()
+        );
+        assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let mut events = vec![click(to, false)];
+        if let Some(cancel) = cancel {
+            events.push(cancel);
+            assert!(view.frame(events).1.is_empty());
+            view.frame(vec![Event::WindowFocused(true)]);
+        } else {
+            assert!(matches!(
+                view.frame(events).1.as_slice(),
+                [Command::ResizeMidiClip {
+                    length_beats: 6.,
+                    ..
+                }]
+            ));
+        }
+    }
+}
