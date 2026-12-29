@@ -585,9 +585,7 @@ impl InstrumentAutomation {
                 points[..passed]
                     .iter()
                     .rev()
-                    .take_while(|point| {
-                        frame as f64 - clock.sample(point.beat) < 1. - 1e-7
-                    })
+                    .take_while(|point| frame as f64 - clock.sample(point.beat) < 1. - 1e-7)
                     .fold(value, |value, point| value.max(point.value))
             } else {
                 value
