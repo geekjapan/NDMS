@@ -3,7 +3,7 @@
 // Wire shapes follow RemoteHub.State.cs at Nota ea4778c2.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 
 use crate::{
     Workspace,
-    playback::Playback,
+    devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands},
+    playback::{DeviceMeters, Playback},
     record::RemoteSlotTake,
     settings::{SessionGridOrientation, Settings},
     song::{Assets, track_palette_index},
@@ -40,6 +41,41 @@ pub(super) struct Presentation {
     packets: Option<(Stamp, Appearance, SceneStatus)>,
     clips: Option<((Stamp, u64), ClipGrid)>,
     live_clip: Option<(RecordingSlot, Instant)>,
+    spectra: BTreeMap<DeviceId, Spectrum>,
+}
+
+/// One instrument's output on a phone display. It rises at once and falls slowly.
+struct Spectrum {
+    bands: [f32; 64],
+    at: Duration,
+}
+
+impl Spectrum {
+    const FLOOR: f32 = -120.0;
+
+    fn new(at: Duration) -> Self {
+        Self {
+            bands: [Self::FLOOR; 64],
+            at,
+        }
+    }
+
+    /// `samples` is empty while no engine is running.
+    fn update(&mut self, at: Duration, rate: f64, samples: &[f32]) -> [i8; 64] {
+        // Nota steps this once per 33 ms display tick.
+        let ticks = at.saturating_sub(self.at).as_secs_f32() / 0.033;
+        self.at = at;
+        let (heard, fall) = if samples.len() < SPECTRUM_SAMPLES {
+            ([Self::FLOOR; 64], 3.0)
+        } else {
+            let bands = spectrum_bands(rate, samples, |x| 20.0 * 1000_f64.powf(x));
+            (bands.unwrap_or([Self::FLOOR; 64]), 2.5)
+        };
+        for (band, heard) in self.bands.iter_mut().zip(heard) {
+            *band = heard.max(*band - fall * ticks);
+        }
+        self.bands.map(|db| db.round() as i8)
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -200,7 +236,12 @@ impl Presentation {
         }
         let elapsed =
             Duration::try_from_secs_f64(ctx.input(|input| input.time)).unwrap_or_default();
-        hub.set_display_readbacks(stamp, display_readbacks(hub, session, playback, elapsed));
+        let watched = hub.watched_displays(stamp);
+        let meters = (!watched.is_empty())
+            .then(|| playback.device_meters(session))
+            .flatten();
+        let readbacks = self.display_readbacks(&watched, session, meters.as_ref(), elapsed);
+        hub.set_display_readbacks(stamp, readbacks);
         let appearance = Appearance::from_settings(settings, ctx);
         let appearance_changed = self
             .packets
@@ -279,6 +320,70 @@ impl Presentation {
             &[theme_packet(&appearance), scene_packet(session, &status)],
         );
         self.packets = Some((stamp, appearance, status));
+    }
+
+    fn display_readbacks(
+        &mut self,
+        watched: &BTreeSet<(TrackId, DeviceId, DisplayDevice)>,
+        session: &ProjectSession,
+        meters: Option<&DeviceMeters>,
+        elapsed: Duration,
+    ) -> BTreeMap<DeviceId, DisplayReadback> {
+        self.spectra
+            .retain(|id, _| watched.iter().any(|(_, device, _)| device == id));
+        watched
+            .iter()
+            .filter_map(|&(track, device, display)| {
+                let slot = |kind| {
+                    (0..32).find(|&index| session.device_id(track, kind, index) == Some(device))
+                };
+                let reading = match display {
+                    // Nota animates the preview from UI time, including when audio is idle.
+                    DisplayDevice::Audio("forge") => DisplayReadback::ForgeElapsed(elapsed),
+                    DisplayDevice::Audio("compressor") => {
+                        let (_, observer) =
+                            meters?.effect(session, track, slot(DeviceKind::Audio)?)?;
+                        let reduction = observer.gain_reduction_db();
+                        if reduction <= 0.0 || !reduction.is_finite() {
+                            return None;
+                        }
+                        DisplayReadback::GainReduction(reduction.round() as u8)
+                    }
+                    DisplayDevice::Audio("reverb") => {
+                        let (_, observer) =
+                            meters?.effect(session, track, slot(DeviceKind::Audio)?)?;
+                        const WET_END: usize = 11 + 2 * 1536;
+                        let mut scope = [0.0; WET_END];
+                        let count = observer.read_scope(&mut scope);
+                        DisplayReadback::ReverbTail(measured_tail(&scope[..count])?)
+                    }
+                    DisplayDevice::Midi(_) => {
+                        let observer =
+                            meters?.midi_effect(session, track, slot(DeviceKind::Midi)?)?;
+                        let midi = |pitch| u8::try_from(pitch).ok().filter(|pitch| *pitch <= 127);
+                        let (input, output) = (midi(observer.last_in()), midi(observer.last_out()));
+                        if input.is_none() && output.is_none() {
+                            return None;
+                        }
+                        DisplayReadback::MidiNotes { input, output }
+                    }
+                    DisplayDevice::Instrument(_) => {
+                        let mut audio = [0.0; SPECTRUM_SAMPLES];
+                        // The empty scope leaves the desktop card's peak holds alone.
+                        let (_, rate, samples) = meters
+                            .and_then(|meters| meters.read(session, track, &mut [], &mut audio))
+                            .unwrap_or_default();
+                        let spectrum = self
+                            .spectra
+                            .entry(device)
+                            .or_insert_with(|| Spectrum::new(elapsed));
+                        DisplayReadback::Spectrum(spectrum.update(elapsed, rate, samples))
+                    }
+                    _ => return None,
+                };
+                Some((device, reading))
+            })
+            .collect()
     }
 
     pub(super) fn clear(&mut self) {
@@ -894,65 +999,6 @@ fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlD
     })
 }
 
-fn display_readbacks(
-    hub: &RemoteHub,
-    session: &ProjectSession,
-    playback: &Playback,
-    elapsed: Duration,
-) -> BTreeMap<DeviceId, DisplayReadback> {
-    let watched = hub.watched_displays(session.stamp());
-    if watched.is_empty() {
-        return BTreeMap::new();
-    }
-    let meters = playback.device_meters(session);
-    watched
-        .into_iter()
-        .filter_map(|(track, device, display)| {
-            let slot =
-                |kind| (0..32).find(|&index| session.device_id(track, kind, index) == Some(device));
-            let reading = match display {
-                // Nota animates the preview from UI time, including when audio is idle.
-                DisplayDevice::Audio("forge") => DisplayReadback::ForgeElapsed(elapsed),
-                DisplayDevice::Audio("compressor") => {
-                    let (_, observer) =
-                        meters
-                            .as_ref()?
-                            .effect(session, track, slot(DeviceKind::Audio)?)?;
-                    let reduction = observer.gain_reduction_db();
-                    if reduction <= 0.0 || !reduction.is_finite() {
-                        return None;
-                    }
-                    DisplayReadback::GainReduction(reduction.round() as u8)
-                }
-                DisplayDevice::Audio("reverb") => {
-                    let (_, observer) =
-                        meters
-                            .as_ref()?
-                            .effect(session, track, slot(DeviceKind::Audio)?)?;
-                    const WET_END: usize = 11 + 2 * 1536;
-                    let mut scope = [0.0; WET_END];
-                    let count = observer.read_scope(&mut scope);
-                    DisplayReadback::ReverbTail(measured_tail(&scope[..count])?)
-                }
-                DisplayDevice::Midi(_) => {
-                    let observer =
-                        meters
-                            .as_ref()?
-                            .midi_effect(session, track, slot(DeviceKind::Midi)?)?;
-                    let midi = |pitch| u8::try_from(pitch).ok().filter(|pitch| *pitch <= 127);
-                    let (input, output) = (midi(observer.last_in()), midi(observer.last_out()));
-                    if input.is_none() && output.is_none() {
-                        return None;
-                    }
-                    DisplayReadback::MidiNotes { input, output }
-                }
-                _ => return None,
-            };
-            Some((device, reading))
-        })
-        .collect()
-}
-
 fn measured_tail(scope: &[f32]) -> Option<[Option<u8>; 64]> {
     // Reverb scope history follows the desktop graph: 11 header values, 1536 input and wet levels.
     let input = scope.get(11..11 + 1536)?;
@@ -1448,11 +1494,20 @@ mod tests {
     }
 
     fn f0808_display(session: &ProjectSession, page: usize) -> Vec<u8> {
+        f0808_display_with(session, page, BTreeMap::new())
+    }
+
+    fn f0808_display_with(
+        session: &ProjectSession,
+        page: usize,
+        readbacks: BTreeMap<DeviceId, DisplayReadback>,
+    ) -> Vec<u8> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let hub = RemoteHub::new();
         let track = session.track_id(0).unwrap();
         let (tracks, displays) = device_controls(session);
         hub.set_controls_with_displays(session.stamp(), tracks, displays);
+        hub.set_display_readbacks(session.stamp(), readbacks);
         let packet = hub.render_display(track, 0, page).unwrap();
         assert_eq!(packet["pg"], page);
         assert_eq!(packet["enc"], "rle4");
@@ -1613,6 +1668,147 @@ mod tests {
             .flat_map(|row| &row[x0..x1])
             .copied()
             .collect()
+    }
+
+    /// A project with one held note, and a function that plays the next 170 ms of it.
+    fn f0808_playing(instrument: Value) -> (ProjectSession, DeviceMeters, impl FnMut()) {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "instrument": instrument,
+                        "midiClips": [{"startBeat": 0, "lengthBeats": 4, "active": true, "notes": [
+                            {"pitch": 60, "start": 0, "length": 4, "velocity": 0.9}
+                        ]}]}
+                ]}))
+                .unwrap(),
+        );
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let stamp = ndms_realtime::GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        };
+        let meters = DeviceMeters::observe(&mut renderer, stamp)
+            .unwrap()
+            .unwrap();
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+        control.play();
+        let play = move || {
+            let _playing = &control;
+            for _ in 0..64 {
+                audio.process(&mut [[0.0; 2]; 128]);
+            }
+        };
+        (session, meters, play)
+    }
+
+    #[test]
+    fn f0808_instrument_filter_pages_show_the_sounding_spectrum_and_let_it_fall() {
+        use DisplayDevice::Instrument;
+        let tick = Duration::from_millis(33);
+        // Middle C is band 23 of 64. Nota Bass sounds an octave lower.
+        for (kind, slug, page, end, root) in [
+            (0, "synth", 0, 75, 23),
+            (6, "volt", 0, 75, 23),
+            (7, "bass", 0, 75, 17),
+            (5, "aurora", 3, 128, 23),
+            (13, "monolith", 0, 75, 23),
+        ] {
+            let (session, meters, mut play) = f0808_playing(json!({"kind": kind}));
+            let track = session.track_id(0).unwrap();
+            let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            let watched = BTreeSet::from([(track, device, Instrument(slug))]);
+            let silent = f0808_display(&session, page);
+
+            let mut presentation = Presentation::default();
+            let mut read = |meters, at| {
+                presentation.display_readbacks(&watched, &session, meters, at)[&device].clone()
+            };
+            assert_eq!(
+                read(Some(&meters), Duration::ZERO),
+                DisplayReadback::Spectrum([-120; 64])
+            );
+            play();
+            let live = read(Some(&meters), tick);
+            let DisplayReadback::Spectrum(bands) = live.clone() else {
+                panic!("{slug}: {live:?}");
+            };
+            let peak = *bands.iter().max().unwrap();
+            assert!(peak > -60 && bands[root] >= peak - 3, "{slug}: {bands:?}");
+            assert!(bands[63] < peak - 30, "{slug}: {bands:?}");
+            let DisplayReadback::Spectrum(falling) = read(None, tick * 3) else {
+                panic!("{slug} lost its spectrum")
+            };
+            for (was, now) in bands.into_iter().zip(falling) {
+                let expected = (f32::from(was) - 6.0).max(-120.0);
+                assert!(
+                    (f32::from(now) - expected).abs() <= 1.0,
+                    "{slug}: {was} fell to {now}"
+                );
+            }
+
+            let picture = f0808_display_with(&session, page, BTreeMap::from([(device, live)]));
+            let added = |x: usize| {
+                (9..48)
+                    .filter(|y| silent[y * 128 + x] == 0 && picture[y * 128 + x] == 3)
+                    .count()
+            };
+            let bars: Vec<_> = (0..end).map(added).collect();
+            assert!(
+                bars.iter().sum::<usize>() > 40,
+                "{slug} page {page} draws no spectrum: {bars:?}"
+            );
+            assert!(bars.iter().skip(1).step_by(2).all(|&height| height == 0));
+            assert_eq!(
+                f0808_columns(&silent, end, 128),
+                f0808_columns(&picture, end, 128),
+                "{slug}: the envelope half keeps its picture"
+            );
+        }
+    }
+
+    #[test]
+    fn f0808_instrument_filter_pages_follow_the_type_slope_and_drive() {
+        for (kind, page, end, edits) in [
+            (0, 0, 75, &[("filtype", 1.0), ("resonance", 0.9)][..]),
+            (1, 0, 75, &[("filtertype", 1.0)]),
+            (6, 0, 75, &[("fil1type", 1.0 / 3.0), ("fil1slope", 1.0)]),
+            (7, 0, 75, &[("filtype", 1.0), ("filtype", 0.0)]),
+            (5, 3, 128, &[("fil1type", 0.25), ("fxdrive", 1.0)]),
+            (18, 2, 75, &[("lo.a.mmmode", 1.0 / 3.0)]),
+        ] {
+            let mut session = ProjectSession::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({"formatVersion": 39, "tracks": [
+                        {"type": 1, "instrument": {"kind": kind}}
+                    ]}))
+                    .unwrap(),
+            );
+            for cutoff in ["cutoff", "fil1freq", "filfreq", "lo.a.mmcut"] {
+                let known = ndms_instruments::REGISTRATIONS
+                    .iter()
+                    .find(|item| item.kind == kind)
+                    .is_some_and(|item| item.parameters.iter().any(|p| p.id == cutoff));
+                if known {
+                    f0808_set_instrument(&mut session, kind, cutoff, 0.5);
+                }
+            }
+            let mut before = f0808_display(&session, page);
+            for &(name, value) in edits {
+                f0808_set_instrument(&mut session, kind, name, value);
+                let after = f0808_display(&session, page);
+                assert_ne!(
+                    f0808_columns(&before, 0, end),
+                    f0808_columns(&after, 0, end),
+                    "{kind}: {name} leaves the filter picture alone"
+                );
+                assert_eq!(
+                    f0808_columns(&before, end, 128),
+                    f0808_columns(&after, end, 128),
+                    "{kind}: {name} moves the envelope"
+                );
+                before = after;
+            }
+        }
     }
 
     #[test]

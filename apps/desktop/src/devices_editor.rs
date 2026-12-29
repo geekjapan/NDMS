@@ -27,7 +27,7 @@ mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
 mod fields;
-mod filter_graph;
+pub(crate) mod filter_graph;
 mod flux;
 mod grain;
 mod parameters;

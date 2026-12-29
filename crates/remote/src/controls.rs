@@ -195,6 +195,8 @@ pub enum DisplayReadback {
     ForgeElapsed(std::time::Duration),
     GainReduction(u8),
     ReverbTail([Option<u8>; 64]),
+    /// An instrument's output in whole dB, in equal steps of pitch from 20 Hz to 20 kHz.
+    Spectrum([i8; 64]),
     MidiNotes {
         input: Option<u8>,
         output: Option<u8>,
