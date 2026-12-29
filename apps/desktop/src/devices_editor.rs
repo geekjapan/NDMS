@@ -1777,7 +1777,12 @@ impl DeviceEditor {
                             chain,
                             &params,
                             commands,
-                            sampler::Target::Track { live },
+                            sampler::Target::Track {
+                                live,
+                                actions: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.sampler_actions(chain.session, chain.track)
+                                }),
+                            },
                         ),
                         Some(aurora::KIND) => {
                             self.aurora.show(

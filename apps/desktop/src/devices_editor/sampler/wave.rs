@@ -97,7 +97,7 @@ pub(super) struct Wave<'a> {
     pub(super) looping: bool,
     pub(super) crossfade: f64,
     pub(super) cuts: &'a [i64],
-    pub(super) warps: &'a [[f64; 2]],
+    pub(super) warps: Option<&'a [[f64; 2]]>,
     pub(super) sliced: bool,
     pub(super) playhead: Option<f32>,
 }
@@ -106,17 +106,23 @@ pub(super) enum Change {
     Bounds(Bounds),
     Cut { index: usize, frame: Option<usize> },
     InsertCut(usize),
+    Audition(usize),
     Warp { index: usize, frame: usize },
+    InsertWarp(usize),
+    RemoveWarp(usize),
 }
 
 pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> {
     let n = wave.sample.frames();
+    let warps = wave.warps.unwrap_or_default();
     let id = ui.id().with("sampler-wave");
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(1.0), 116.0),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_text("Drag range and loop markers. Scroll to zoom, Shift-scroll to pan. In Slice mode, double-click to add a cut and right-click it to remove.");
+    let response = response.on_hover_text(
+        "Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Scroll to zoom, Shift-scroll to pan.",
+    );
     let mut view = ui.data(|data| data.get_temp::<View>(id).unwrap_or_default());
     if response.hovered() {
         let (scroll, shift, zoom) = ui.input(|input| {
@@ -154,37 +160,49 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             .iter()
             .enumerate()
             .filter_map(|(i, cut)| {
+                let frame = cut.unsigned_abs() as usize;
+                if frame <= wave.bounds.0[0] || frame >= wave.bounds.0[1] {
+                    return None;
+                }
                 let distance = (x(cut.abs() as f64) - px).abs();
                 (distance <= 8.0).then_some((i, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     };
+    let closest_warp = |px: f32| {
+        warps
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (i, (x(m[0]) - px).abs()))
+            .filter(|(_, distance)| *distance < 7.)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
     let marker_at = |pos: egui::Pos2| {
-        if pos.y >= rect.top() + 21.0 && pos.y < rect.bottom() - 21.0 {
-            if let Some(cut) = closest_cut(pos.x) {
-                return Some(Marker::Cut(cut));
-            }
-            if let Some(warp) = wave
-                .warps
-                .iter()
-                .position(|marker| (x(marker[0]) - pos.x).abs() <= 8.0)
-            {
-                return Some(Marker::Warp(warp));
-            }
+        let warp = closest_warp(pos.x).map(Marker::Warp);
+        if pos.y <= rect.top() + 18. && warp.is_some() {
+            return warp;
         }
         let markers = if wave.looping && pos.y >= rect.center().y {
             2..4
         } else {
             0..2
         };
-        markers
+        let edge = markers
             .filter_map(|i| {
                 let distance = (x(wave.bounds.0[i] as f64) - pos.x).abs();
                 (distance <= 10.0).then_some((i, distance))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| Marker::Edge(i))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some(cut) = closest_cut(pos.x)
+            && edge.is_none_or(|(_, distance)| {
+                (x(wave.cuts[cut].abs() as f64) - pos.x).abs() < distance
+            })
+        {
+            return Some(Marker::Cut(cut));
+        }
+        edge.map(|(i, _)| Marker::Edge(i)).or(warp)
     };
     let drag_id = id.with("drag");
     let mut drag = ui
@@ -237,15 +255,32 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     } else {
         drag = None;
     }
-    if wave.sliced
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        if response.double_clicked_by(PointerButton::Primary) {
-            edit = Some(Change::InsertCut(frame_at(pos.x)));
-        } else if response.secondary_clicked()
-            && let Some(index) = closest_cut(pos.x)
-        {
-            edit = Some(Change::Cut { index, frame: None });
+    let mut reset_view = false;
+    if let Some(pos) = response.interact_pointer_pos() {
+        if response.secondary_clicked() {
+            edit = closest_cut(pos.x)
+                .map(|index| Change::Cut { index, frame: None })
+                .or_else(|| closest_warp(pos.x).map(Change::RemoveWarp));
+        } else if response.clicked_by(PointerButton::Primary) {
+            let double = waveform_double_click(ui, id, stamp, pos);
+            let reset = double || ui.input(|i| i.modifiers.alt);
+            let frame = frame_at(pos.x).min(n);
+            edit = match marker_at(pos) {
+                Some(Marker::Edge(i)) if reset => {
+                    let value = wave.bounds.at(i, if i % 2 == 0 { 0 } else { n }, n);
+                    (value != wave.bounds).then_some(Change::Bounds(value))
+                }
+                Some(Marker::Cut(index)) if double => Some(Change::Cut { index, frame: None }),
+                Some(Marker::Warp(index)) if reset => Some(Change::RemoveWarp(index)),
+                None if double && wave.sliced => Some(Change::InsertCut(frame)),
+                None if double && wave.warps.is_some() && n > 1 => Some(Change::InsertWarp(frame)),
+                None if wave.sliced => Some(Change::Audition(frame)),
+                None if double => {
+                    reset_view = true;
+                    None
+                }
+                _ => None,
+            };
         }
     }
     ui.data_mut(|data| {
@@ -346,7 +381,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             Stroke::new(1.0, AMBER),
         );
     }
-    for (index, &[frame, _]) in wave.warps.iter().enumerate() {
+    for (index, &[frame, _]) in warps.iter().enumerate() {
         let frame = drag
             .filter(|drag| matches!(drag.marker, Marker::Warp(i) if i == index))
             .map_or(frame, |drag| drag.frame as f64);
@@ -356,7 +391,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             rect.top() + 19.0..=rect.bottom(),
             Stroke::new(1.0, SOLO),
         );
-        painter.circle_filled(egui::pos2(px, rect.center().y), 3.0, SOLO);
+        painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, SOLO);
     }
     if let Some(position) = wave
         .playhead
@@ -376,7 +411,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         if ui.button("Zoom out").clicked() {
             view.zoom(2.0, 0.5, n);
         }
-        if ui.button("Fit").clicked() {
+        if ui.button("Fit").clicked() || reset_view {
             view = View::default();
         }
     });
@@ -396,4 +431,24 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     ));
     ui.data_mut(|data| data.insert_temp(id, view));
     edit
+}
+
+fn waveform_double_click(ui: &Ui, id: egui::Id, stamp: Stamp, pos: egui::Pos2) -> bool {
+    let now = ui.input(|input| input.time);
+    let options = ui.ctx().options(|o| o.input_options);
+    let key = id.with("last-wave-click");
+    ui.data_mut(|data| {
+        let previous = data.get_temp::<(Stamp, egui::Pos2, f64)>(key);
+        if previous.is_some_and(|(at, origin, time)| {
+            at == stamp
+                && now - time < options.max_double_click_delay
+                && origin.distance(pos) <= options.max_click_dist
+        }) {
+            data.remove::<(Stamp, egui::Pos2, f64)>(key);
+            true
+        } else {
+            data.insert_temp(key, (stamp, pos, now));
+            false
+        }
+    })
 }

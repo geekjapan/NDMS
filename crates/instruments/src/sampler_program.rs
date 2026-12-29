@@ -185,7 +185,7 @@ impl Program {
         ))
     }
 
-    /// Signed source-frame cuts. Negative values retain Nota's manual-cut flag.
+    /// Nota stores manual cuts as positive frames and generated cuts as negative frames.
     pub fn cuts(&self) -> &[i64] {
         &self.cuts
     }
