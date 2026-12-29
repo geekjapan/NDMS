@@ -4052,21 +4052,11 @@ pub(crate) fn clip_document<'a>(
 }
 
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
-    clip["adsr"].is_null() && audio_split_supported(clip)
+    ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
-    [
-        "loop",
-        "loopTiming",
-        "retainedTiming",
-        "takeId",
-        "volumeEnvelope",
-        "panEnvelope",
-    ]
-    .iter()
-    .all(|field| clip[*field].is_null())
-        && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+    audio_trim_supported(clip) && clip["volumeEnvelope"].is_null() && clip["panEnvelope"].is_null()
 }
 
 struct TrimEdit<'a> {
