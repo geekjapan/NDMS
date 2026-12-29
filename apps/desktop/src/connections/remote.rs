@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{io, net::Ipv4Addr, time::Duration};
+use std::{
+    io,
+    net::Ipv4Addr,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
@@ -62,6 +67,8 @@ struct ListenSettings {
     port: String,
     address_choice: AddressChoice,
     interfaces: Option<io::Result<LocalInterfaces>>,
+    refresh_at: Option<Instant>,
+    refreshing: Option<mpsc::Receiver<io::Result<LocalInterfaces>>>,
     address_changed: bool,
     private_ip: String,
     client_ips: String,
@@ -140,6 +147,57 @@ impl ListenSettings {
             .map_or(&[], LocalInterfaces::suggestions)
     }
 
+    // Only refresh while the private settings are visible. Never use a suggestion
+    // to start a new listener, and never queue a second read behind a stuck OS call.
+    fn refresh_suggestions(&mut self, ctx: &egui::Context) {
+        let interval = Duration::from_secs(1);
+        let now = Instant::now();
+        if self.interfaces.is_none() {
+            self.refresh_at = None;
+            return;
+        }
+        if let Some(pending) = &self.refreshing {
+            let result = match pending.try_recv() {
+                Ok(snapshot) => snapshot,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err(io::ErrorKind::Interrupted.into()),
+            };
+            self.refreshing = None;
+            // Closing the panel or manually refreshing supersedes a pending observation.
+            if self.refresh_at.is_some() {
+                if self.accepted
+                    && !self.private_network().is_ok_and(|(_, approved)| {
+                        result
+                            .as_ref()
+                            .is_ok_and(|snapshot| approved.matches(snapshot))
+                    })
+                {
+                    self.address_changed = true;
+                    self.accepted = false;
+                }
+                self.interfaces = Some(result);
+                ctx.request_repaint();
+            }
+        }
+        let next = self.refresh_at.get_or_insert(now + interval);
+        if now >= *next {
+            *next = now + interval;
+            let (send, pending) = mpsc::channel();
+            let repaint = ctx.clone();
+            if std::thread::Builder::new()
+                .name("remote-link-suggestions".into())
+                .spawn(move || {
+                    let _ = send.send(local_interfaces());
+                    repaint.request_repaint();
+                })
+                .is_ok()
+            {
+                self.refreshing = Some(pending);
+            }
+        }
+        ctx.request_repaint_after(next.saturating_duration_since(now));
+    }
+
     fn address_controls(
         &mut self,
         ui: &mut Ui,
@@ -147,6 +205,7 @@ impl ListenSettings {
     ) {
         let address_label = ui.label("This computer’s private IPv4 address");
         if ui.button("Refresh local addresses").clicked() || self.interfaces.is_none() {
+            self.refresh_at = None;
             self.interfaces = Some(read_interfaces());
             self.address_changed = false;
             self.accepted = false;
@@ -287,6 +346,7 @@ impl ListenSettings {
                 self.address_changed = !refreshed
                     .as_ref()
                     .is_ok_and(|snapshot| approved.matches(snapshot));
+                self.refresh_at = None;
                 self.interfaces = Some(refreshed);
                 if !self.address_changed {
                     return Some(Intent::StartPrivate(network, port, approved));
@@ -371,6 +431,7 @@ impl RemotePanel {
         self.pairing_qr = None;
         self.listen.accepted = false;
         self.listen.interfaces = None;
+        self.listen.refresh_at = None;
         self.presentation.clear();
     }
 
@@ -470,6 +531,7 @@ impl RemotePanel {
                     return;
                 }
                 action = self.listen.controls(ui, session.is_some(), local_interfaces);
+                self.listen.refresh_suggestions(ui.ctx());
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
                 }
@@ -910,6 +972,54 @@ mod tests {
             };
             assert_eq!(approved.matches(&LocalInterfaces::new(links)), matches);
         }
+    }
+
+    #[test]
+    fn network_suggestions_follow_usb_changes_without_transferring_approval() {
+        use ndms_remote::LocalAddressKind::{Usb, Wifi};
+        let wifi = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 1, 10),
+            interface_index: 3,
+            kind: Some(Wifi),
+        };
+        let usb = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 42, 1),
+            interface_index: 6,
+            kind: Some(Usb),
+        };
+        let ctx = egui::Context::default();
+        let mut listen = ListenSettings {
+            interfaces: Some(Ok(LocalInterfaces::new(vec![wifi]))),
+            client_ips: "192.168.1.20".into(),
+            accepted: true,
+            ..Default::default()
+        };
+        let deliver = |settings: &mut ListenSettings, links, superseded| {
+            let (send, receive) = mpsc::channel();
+            settings.refreshing = Some(receive);
+            settings.refresh_at = if superseded {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs(1))
+            };
+            send.send(Ok(LocalInterfaces::new(links))).unwrap();
+            settings.refresh_suggestions(&ctx);
+        };
+        deliver(&mut listen, vec![wifi], false);
+        assert!(listen.accepted);
+        deliver(&mut listen, vec![wifi, usb], false);
+        assert_eq!(listen.addresses()[0].address, usb.address);
+        assert!(!listen.accepted && listen.address_changed);
+        listen.address_choice = AddressChoice::Listed(wifi.address);
+        listen.accepted = true;
+        deliver(&mut listen, vec![wifi], false);
+        assert!(listen.accepted);
+        deliver(&mut listen, vec![usb], true);
+        assert_eq!(listen.addresses()[0].address, wifi.address);
+        assert!(listen.accepted);
+        deliver(&mut listen, vec![usb], false);
+        assert!(!listen.accepted);
+        assert!(listen.private_network().is_err());
     }
 
     #[test]
