@@ -27,6 +27,7 @@ mod binaries;
 mod card;
 mod mcp;
 mod picture;
+mod presets;
 mod project_save;
 
 use project_save::{Capture, Snapshot};
@@ -58,6 +59,7 @@ pub(super) struct PluginInspector {
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
+    preset: Option<presets::Dialog>,
     save_card_pictures: bool,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
@@ -148,6 +150,7 @@ enum HostCommand {
     SetParameter { id: u32, value: f32 },
     SetMidiParameters(BTreeMap<u32, f32>),
     Save(Option<Vec<(u32, f32)>>),
+    ReadPreset(SyncSender<Result<PluginState, String>>),
     Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
     Close,
 }
@@ -1072,6 +1075,7 @@ impl PluginInspector {
             if self.show_load_failure(ui, session, card.id) {
                 return;
             }
+            self.preset_controls(ui, session, track, card, plugin);
             let mut view = ViewState::load(ui);
             if let Some(small) = modular_small {
                 view.full = !small;
@@ -1782,6 +1786,9 @@ fn run_editor(
                 if !send_parameters(&mut host, values.into_keys(), event)? {
                     break;
                 }
+            }
+            Ok(HostCommand::ReadPreset(reply)) => {
+                let _ = reply.send(host.save_state().map_err(|error| error.to_string()));
             }
             Ok(HostCommand::Snapshot(applied, reply)) => {
                 let mut closed_native = false;

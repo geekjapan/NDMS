@@ -76,13 +76,21 @@ impl Screen {
     }
 
     fn wait(&mut self, text: &str) -> TreeUpdate {
+        self.wait_for(text, |_| true)
+    }
+
+    fn wait_for(
+        &mut self,
+        text: &str,
+        accepts: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> TreeUpdate {
         let start = Instant::now();
         loop {
             let tree = self.draw(vec![]);
             if tree
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label().or(node.value()) == Some(text))
+                .any(|(_, node)| node.label().or(node.value()) == Some(text) && accepts(node))
             {
                 return tree;
             }
@@ -104,7 +112,9 @@ impl Screen {
         } else {
             Input::Click
         };
-        let tree = self.wait(label);
+        let tree = self.wait_for(label, |node| {
+            node.supports_action(action) && !node.is_disabled()
+        });
         let target = tree
             .nodes
             .iter()
@@ -133,6 +143,7 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     let name = descriptor.name.clone();
     let ctx = Context::default();
     ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
     let mut app = Desktop::empty(None, Vec::new());
     app.replace(crate::project_template::new(), &ctx);
     let library = tempfile::tempdir().unwrap();
@@ -167,7 +178,7 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     assert!(screen.app.device_editor.plugins.editor.is_none());
     screen.input("Open editor", None);
     screen.wait("50 %");
-    screen.wait("1 parameters · 0.0 ms latency");
+    screen.wait("1 parameter · 0.0 ms latency");
     screen.input(parameter, Some(0.25));
     screen.wait("25 %");
     screen.input("Close editor", None);
@@ -214,12 +225,6 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
             .is_null()
     );
     screen.app.dispatch(Action::Redo, &screen.ctx);
-    screen.input("Open editor", None);
-    screen.wait("25 %");
-    screen.input(parameter, Some(0.5));
-    screen.wait("50 %");
-    screen.input("Save plug-in settings", None);
-    screen.wait("Open editor");
     let state = |screen: &Screen| {
         let doc = screen.app.workspace.as_ref().unwrap().session.document();
         let node = &doc.manifest()["tracks"][1]["devices"][0];
@@ -231,9 +236,37 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
                 .to_vec()
         })
     };
+    let loaded = state(&screen).unwrap();
+    let check_audio = |state: &ndms_plugins::PluginState, gain: f32| {
+        let mut host = PluginHost::open_binary(
+            &super::super::editor_worker().unwrap(),
+            plugin,
+            &binary,
+            48_000,
+            WORKER_TIMEOUT,
+        )
+        .unwrap();
+        host.restore_state(state).unwrap();
+        assert_eq!(
+            host.process(&[[1., -0.5]; BLOCK_FRAMES], &[]).unwrap(),
+            [[gain, -0.5 * gain]; BLOCK_FRAMES]
+        );
+        host.close().unwrap();
+    };
+    check_audio(
+        &ndms_plugins::PluginState::from_bytes(plugin, loaded.clone()).unwrap(),
+        0.25,
+    );
+    screen.input("Open editor", None);
+    screen.wait("25 %");
+    screen.input(parameter, Some(0.5));
+    screen.wait("50 %");
+    screen.input("Save plug-in settings", None);
+    screen.wait("Open editor");
     let saved = state(&screen).unwrap();
     screen.app.dispatch(Action::Undo, &screen.ctx);
-    assert_ne!(state(&screen).unwrap(), saved);
+    assert_eq!(state(&screen).unwrap(), loaded);
+    assert_ne!(loaded, saved);
     screen.app.dispatch(Action::Redo, &screen.ctx);
     assert_eq!(state(&screen).as_ref(), Some(&saved));
     screen.input("Open editor", None);
@@ -264,20 +297,7 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     let device = &restored.manifest()["tracks"][1]["devices"][0];
     assert_eq!(device["bypassed"], true);
     let preset = read_hosted_state(&restored, plugin, device["state"].as_str().unwrap()).unwrap();
-    let mut host = PluginHost::open_binary(
-        &super::super::editor_worker().unwrap(),
-        plugin,
-        &binary,
-        48_000,
-        WORKER_TIMEOUT,
-    )
-    .unwrap();
-    host.restore_state(&preset).unwrap();
-    assert_eq!(
-        host.process(&[[1., -0.5]; BLOCK_FRAMES], &[]).unwrap(),
-        [[0.75, -0.375]; BLOCK_FRAMES]
-    );
-    host.close().unwrap();
+    check_audio(&preset, 0.75);
     screen.app.device_editor.plugins.binaries.approved.clear();
     screen.wait("Plug-in unavailable. Saved state is retained.");
     assert!(!screen.app.device_editor.has_plugin_editor());

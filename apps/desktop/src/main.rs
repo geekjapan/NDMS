@@ -1945,6 +1945,14 @@ impl Desktop {
             Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
             None => {}
         }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.poll_plugin_preset(ctx);
         if let Some((approval, enable)) = self.device_editor.poll_runtime_approval() {
             deferred.push(Action::HostedApproval { approval, enable });
         }

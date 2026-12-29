@@ -68,8 +68,13 @@ pub(super) fn info(
     };
     ui.label(theme::secondary(format!("{vendor} · {format}")));
     if let Some(facts) = facts {
+        let noun = if facts.parameters == 1 {
+            "parameter"
+        } else {
+            "parameters"
+        };
         ui.label(theme::secondary(format!(
-            "{} parameters · {:.1} ms latency",
+            "{} {noun} · {:.1} ms latency",
             facts.parameters, facts.latency_ms
         )));
     }
