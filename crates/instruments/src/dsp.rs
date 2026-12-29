@@ -216,7 +216,12 @@ impl Envelope {
                     } else {
                         self.progress.powf(exponent)
                     };
-                    self.level = self.from + (target - self.from) * progress;
+                    self.level = if self.stage == Stage::Release {
+                        // Match EnvShape.h's rounding before the signal modulates other operators.
+                        self.from * (1.0 - progress)
+                    } else {
+                        self.from + (target - self.from) * progress
+                    };
                     return;
                 }
             }
