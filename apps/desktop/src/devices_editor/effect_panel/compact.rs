@@ -27,6 +27,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        26 => super::vocoder::small,
         _ => return None,
     })
 }
@@ -200,6 +201,15 @@ impl Controls {
             })
             .inner
         })
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let mut enabled = panel.value(index) >= 0.5;
+        let response = ui.checkbox(&mut enabled, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.changed() {
+            panel.set(index, f64::from(enabled));
+        }
     }
 
     pub(super) fn segments(

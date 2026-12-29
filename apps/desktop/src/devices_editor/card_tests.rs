@@ -115,6 +115,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     let audio_scaled = match (stage, kind) {
         (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0)),
         (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0)),
+        (DeviceKind::Audio, 26) => Some(("Bands", 0, 8.0, 32.0)),
         _ => None,
     };
     let midi_scaled = match (stage, kind) {

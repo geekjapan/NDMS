@@ -31,6 +31,7 @@ mod prism;
 mod reverb;
 mod shifter;
 pub(super) mod shutter;
+mod spectral;
 mod strata;
 #[cfg(test)]
 pub(super) mod tests;

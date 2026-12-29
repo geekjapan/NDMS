@@ -1936,7 +1936,7 @@ impl DeviceEditor {
                 }
                 let has_parameter_controls = card.stage == DeviceKind::Midi
                     || compact_effect
-                    || (card.stage == DeviceKind::Audio && kind(card) == Some(19))
+                    || (card.stage == DeviceKind::Audio && matches!(kind(card), Some(19 | 26)))
                     || matches!(
                         instrument_kind,
                         Some(

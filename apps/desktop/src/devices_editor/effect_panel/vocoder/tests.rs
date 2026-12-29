@@ -118,6 +118,13 @@ fn synthetic_modulator_and_carrier_draw_live_bands_and_track_passthrough() {
     text_position(&output.shapes, "16 bands");
     text_position(&output.shapes, "Modulator");
     text_position(&output.shapes, "Carrier");
+    let wide = frame_with_live(&ctx, &song, vec![], 700., live).0;
+    text_position(&wide.shapes, "-6.0 dB");
+    let mut readings = [0.; 100];
+    assert_eq!(observer.read_scope(&mut readings), 100);
+    let out = readings[1].max(readings[2]);
+    assert!(out > 0.);
+    text_position(&wide.shapes, &format!("{:.1} dB", 20. * out.log10()));
     let bars = output.shapes.iter().filter(|shape| {
         matches!(&shape.shape, Shape::Rect(rect) if rect.fill == SOLO && rect.rect.height() > 1.0)
     }).count();
@@ -292,4 +299,48 @@ fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
     song.apply(song.stamp(), &edits).unwrap();
     assert_eq!(state(&song)["sidechainSource"], -1);
     assert_eq!(state(&song)["params"][8], 1.);
+}
+
+#[test]
+fn f1547_voice_controls_preserve_settings_across_carriers() {
+    use crate::devices_editor::effect_panel::{color::tests::click, tests::reopen};
+    let ctx = test_context();
+    let mut song = session(26);
+    let before = song.document().manifest().clone();
+    for (name, index, value) in [
+        ("Noise", 8, 0.5),
+        ("Hold", 14, 1.),
+        ("Track", 8, 1.),
+        ("Saw", 8, 0.),
+    ] {
+        let panel = frame(&ctx, &song, vec![]).0;
+        for label in [
+            "Key",
+            "Out",
+            "Attack ms",
+            "Release ms",
+            "Formant st",
+            "Mod gain dB",
+            "Dry/wet %",
+        ] {
+            text_position(&panel.shapes, label);
+        }
+        let edits = frame(&ctx, &song, click(text_position(&panel.shapes, name))).1;
+        assert!(
+            matches!(edits[..], [Command::SetDeviceParameter {index:i,value:v,..}] if i==index && v==value),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    let loaded = reopen(&song);
+    let panel = frame(&ctx, &loaded, vec![]).0;
+    text_position(&panel.shapes, "C3");
+    assert_eq!(
+        loaded.document().manifest()["tracks"][0]["devices"][0]["params"][14],
+        1.
+    );
+    for _ in 0..4 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &before);
 }
