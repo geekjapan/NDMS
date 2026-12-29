@@ -736,3 +736,53 @@ fn cv_reaches_midi_effects_and_midi_rack_macros_before_synthesis() {
     );
     compare(&tap(&doc, 0, 1024, 73), baseline);
 }
+
+#[test]
+fn operator_curves_reach_held_notes_in_song_and_rack_exports() {
+    let folder = tempfile::tempdir().unwrap();
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 9,
+            payload: Payload::Bytes(init.to_vec()),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let states = [("op.bin", init.as_slice()), ("rack.bin", bytes.as_slice())];
+    let notes = json!([note(69, 127, 0, 5800)]);
+    for (kind, file) in [(9, "op.bin"), (3, "rack.bin")] {
+        let mut track = instrument(kind, file, notes.clone());
+        let make = |track: &Value| project(folder.path(), json!([track]), &states);
+        let original = make(&track);
+        let plain = tap(&original, 0, 8192, 128);
+        let mut lane = json!({"target":3,"deviceIndex":-1,"pluginParamId":"filfreq",
+            "points":[{"beat":0,"value":0.0},{"beat":0.2,"value":1.0}]});
+        if kind == 3 {
+            lane["chain"] = json!(0);
+            lane["slot"] = json!(-1);
+        }
+        track["automation"] = json!([lane]);
+        let doc = make(&track);
+        let signal = tap(&doc, 0, 8192, 128);
+        assert!(
+            signal
+                .iter()
+                .zip(&plain)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.1),
+            "kind {kind} ignored filfreq"
+        );
+        assert_eq!(signal, tap(&doc, 0, 8192, 73));
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut main = vec![[0.0; 2]; 8192];
+        let mut offline = main.clone();
+        for (main, out) in main.chunks_mut(97).zip(offline.chunks_mut(97)) {
+            renderer.process_offline_track_tap(main, 0, out).unwrap();
+        }
+        assert_eq!(signal, offline);
+        track["automation"][0]["suppressRead"] = json!(true);
+        assert_eq!(plain, tap(&make(&track), 0, 8192, 128));
+    }
+}

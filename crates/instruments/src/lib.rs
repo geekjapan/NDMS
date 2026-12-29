@@ -120,7 +120,7 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
-        _ => false,
+        _ => named_automation_parameter(kind, index).is_some(),
     }
 }
 
@@ -133,6 +133,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
+        (9, _) if operator::automatable(index) => Some(id),
         (5, "bend" | "cutoff")
         | (6, "fil1freq")
         | (12, "bank" | "bank_switch" | "volume")
@@ -144,7 +145,15 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
 
 /// Normalized CV targets with a voice-safe setter and a fixed render tail.
 pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
-    named_automation_parameter(kind, index).filter(|id| (kind, *id) != (16, "pedal"))
+    named_automation_parameter(kind, index).filter(|id| {
+        matches!(
+            (kind, *id),
+            (5, "bend" | "cutoff")
+                | (6, "fil1freq")
+                | (12 | 18, _)
+                | (16, "sym" | "dist" | "tremdepth")
+        )
+    })
 }
 
 pub(crate) trait VoiceEngine: Send {
@@ -167,7 +176,9 @@ pub(crate) trait VoiceEngine: Send {
     fn can_continue_midi_routing(&self) -> bool {
         true
     }
-    fn set_live_parameter(&mut self, _: usize, _: f32) {}
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.set_automated_parameter(index, value);
+    }
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
 

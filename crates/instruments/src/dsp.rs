@@ -186,6 +186,9 @@ impl Envelope {
             if TRACK && self.stage != self.previous && params.bends != [0.0; 3] {
                 self.previous = self.stage;
                 self.from = self.level;
+            }
+            if TRACK {
+                // A bend reintroduced after a straight span starts at the current level.
                 self.progress = -1.0;
             }
             self.level += rate;
@@ -199,7 +202,11 @@ impl Envelope {
                 self.progress = 0.0;
                 self.from = self.level;
             }
-            let distance = (target - self.from).abs();
+            let distance = if rate > 0.0 {
+                target - self.from
+            } else {
+                self.from - target
+            };
             if distance > 1e-6 {
                 self.progress += rate.abs() / distance;
                 if self.progress < 1.0 {
