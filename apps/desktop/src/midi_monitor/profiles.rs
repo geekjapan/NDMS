@@ -22,13 +22,13 @@ mod editor;
 mod feedback;
 mod functions;
 mod high_resolution;
-use high_resolution::Address;
+pub(super) use high_resolution::Address;
 mod runtime;
 mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
 pub(super) use editor::{Editor, Overrides};
 pub(super) use feedback::Transport;
-pub(super) use runtime::{Pickup, Runtime, Target};
+pub(super) use runtime::{Pickup, ProfileInput, Runtime, Target};
 pub(super) use wizard::Wizard;
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
@@ -177,17 +177,10 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub fn pinnable(&self, control: Control) -> bool {
-        self.protocol.is_none()
-            && matches!(control.kind, Kind::Cc | Kind::Note)
-            && self
-                .controls
-                .get(&control)
-                .is_some_and(|decl| decl.encoder == Encoder::Absolute)
-    }
-
-    pub fn pinnable_controls(&self) -> impl Iterator<Item = Control> + '_ {
-        self.controls.keys().copied().filter(|&c| self.pinnable(c))
+    pub fn pinnable_controls(&self) -> impl Iterator<Item = Address> + '_ {
+        self.assignments()
+            .filter(|_| self.protocol.is_none())
+            .map(|(address, _)| address)
     }
 
     pub fn has_editable_assignments(&self) -> bool {

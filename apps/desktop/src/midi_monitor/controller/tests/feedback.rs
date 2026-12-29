@@ -842,7 +842,7 @@ fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() 
     poll(&mut c, &project, &[]);
     assert_eq!(
         std::mem::take(&mut output(&mut c).packets),
-        [[0xe1, 17, 2], [0xb3, 16, 109]]
+        [[0xb3, 16, 109], [0xe1, 17, 2]]
     );
     let bind = |number| {
         super::super::song::bind(

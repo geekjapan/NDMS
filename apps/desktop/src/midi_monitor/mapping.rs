@@ -197,7 +197,7 @@ impl Parameter {
         }
     }
 
-    fn is_button(self) -> bool {
+    pub(super) fn is_button(self) -> bool {
         matches!(self, Self::Mute | Self::Solo | Self::Cue)
     }
 
@@ -426,7 +426,7 @@ mod bare_optional {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct MappingRange {
     pub min: f64,
     pub max: f64,
@@ -1211,24 +1211,23 @@ impl Destination<'_> {
 
 pub(super) fn apply_pin(
     target: LearnTarget,
-    signal: Signal,
-    was_pressed: bool,
+    normalized: f64,
+    pressed: bool,
     session: &ProjectSession,
     edits: &mut Edits,
 ) {
     let Some(target) = target.song_destination() else {
         return;
     };
-    let range = MappingRange::default();
     apply(
         target,
-        range,
+        MappingRange::default(),
         session,
         ValueChange {
-            normalized: signal.value,
-            source: signal.control.launch_source(),
-            edges: Some((was_pressed, signal.pressed())),
-            write_continuous: signal.learnable(),
+            normalized,
+            source: None,
+            edges: Some((false, pressed)),
+            write_continuous: true,
         },
         edits,
     );

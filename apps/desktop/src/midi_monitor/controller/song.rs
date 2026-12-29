@@ -7,6 +7,7 @@ use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 use super::*;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
+use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
 use ndms_session::{SongMidiMapping, SongMidiTarget};
 
 const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
@@ -40,31 +41,35 @@ fn mixer(target: Target) -> Option<(TrackId, Parameter)> {
     })
 }
 
-pub(super) fn pickup(
-    target: Target,
-    session: &ProjectSession,
-) -> Option<(crate::midi_monitor::profiles::Target, f64)> {
-    use crate::midi_monitor::profiles::Target as Key;
-    if target == Target::Master {
-        return Some((Key::Master, surface::master(session)));
+fn position(target: Target, session: &ProjectSession) -> Option<(Key, f64)> {
+    match target {
+        Target::Master => Some((Key::Master, surface::master(session))),
+        Target::Send(track, bus) => Some((
+            Key::Send(track, bus),
+            surface::send_level(session, track, bus)?,
+        )),
+        _ => {
+            let (track, param) = mixer(target)?;
+            Some((
+                Key::Track(track, param),
+                mapping::current(session, track, param)?,
+            ))
+        }
     }
-    let (track, param) = mixer(target)?;
-    if !matches!(param, Parameter::Gain | Parameter::Pan) {
-        return None;
-    }
-    Some((
-        Key::Track(track, param),
-        mapping::current(session, track, param)?,
-    ))
 }
 
 fn label(target: Target, session: &ProjectSession) -> String {
-    if let Some((track, param)) = mixer(target) {
+    let strip = match target {
+        Target::Arm(t) => Some((t, "Arm".into())),
+        Target::Select(t) => Some((t, "Select".into())),
+        Target::Send(t, bus) => Some((t, format!("Send {}", char::from(b'A' + bus)))),
+        _ => mixer(target).map(|(track, param)| (track, param.label().to_string())),
+    };
+    if let Some((track, name)) = strip {
         return format!(
-            "{} · {} · {}",
+            "{} · {} · {name}",
             session.track_index(track).unwrap_or_default() + 1,
-            track_name(session, track).unwrap_or_default(),
-            param.label()
+            track_name(session, track).unwrap_or_default()
         );
     }
     match target {
@@ -78,15 +83,6 @@ fn label(target: Target, session: &ProjectSession) -> String {
     .into()
 }
 
-fn key(control: Control) -> String {
-    let message = if control.kind == Kind::Cc {
-        "cc"
-    } else {
-        "note"
-    };
-    format!("{message}:{}:{}", control.channel + 1, control.number)
-}
-
 #[derive(Default)]
 pub(super) struct Song {
     changes: Vec<(Target, Change)>,
@@ -95,6 +91,7 @@ pub(super) struct Song {
     pub(super) routes: mapping::SongRoutes,
     picker: Option<Target>,
     allow_transport: bool,
+    allow_arm: bool,
 }
 
 impl Song {
@@ -103,7 +100,7 @@ impl Song {
             .into_iter()
             .flat_map(ProjectSession::song_midi_mappings)
             .collect();
-        self.routes.clear();
+        let previous = std::mem::take(&mut self.routes);
         if let Some(session) = session {
             for row in &self.learned {
                 let m = row.mapping;
@@ -141,14 +138,15 @@ impl Song {
         }
         if changed_project || self.changes != changes {
             self.changes = changes;
-            self.allow_transport = false;
+            self.revoke();
             return true;
         }
-        false
+        previous != self.routes
     }
 
     pub(super) fn revoke(&mut self) {
         self.allow_transport = false;
+        self.allow_arm = false;
     }
 
     fn unbound(&self, target: Target) -> bool {
@@ -160,6 +158,11 @@ impl Song {
     }
 
     pub(super) fn blocks_action(&self, action: ProfileAction) -> bool {
+        match action {
+            ProfileAction::ArmStrip(t) => return self.unbound(Target::Arm(t)),
+            ProfileAction::SelectStrip(t) => return self.unbound(Target::Select(t)),
+            _ => {}
+        }
         TRANSPORT
             .iter()
             .any(|&(target, role, _)| action == role && self.unbound(target))
@@ -169,15 +172,12 @@ impl Song {
         self.unbound(Target::Master)
     }
 
-    pub(super) fn pin(&self, runtime: &Runtime, control: Control) -> Option<Target> {
+    pub(super) fn pin(&self, runtime: &Runtime, address: Address) -> Option<Target> {
         if self.changes.is_empty() {
             return None;
         }
         let active = runtime.active.as_ref()?;
-        if !active.pinnable(control) {
-            return None;
-        }
-        let message = key(control);
+        let message = address.key();
         self.changes
             .iter()
             .find_map(|(target, change)| match change {
@@ -191,19 +191,73 @@ impl Song {
     pub(super) fn apply_pin(
         &self,
         target: Target,
-        signal: Signal,
-        was_pressed: bool,
+        input: ProfileInput,
+        profile: &mut Runtime,
         session: &ProjectSession,
         edits: &mut Edits,
         enabled: bool,
     ) -> Option<ProfileAction> {
         if let Some(&(_, action, _)) = TRANSPORT.iter().find(|row| row.0 == target) {
-            return (self.allow_transport && signal.pressed() && !was_pressed).then_some(action);
+            return (self.allow_transport && input.pressed).then_some(action);
         }
-        if enabled && let Some(target) = mixer_target(target) {
-            mapping::apply_pin(target, signal, was_pressed, session, edits);
+        match target {
+            Target::Arm(track) => {
+                let node = &mapping::tracks(session)[session.track_index(track)?];
+                return (self.allow_arm
+                    && input.pressed
+                    && matches!(node["type"].as_u64().unwrap_or(0), 0 | 1))
+                .then_some(ProfileAction::ArmStrip(track));
+            }
+            Target::Select(track) => {
+                return input.pressed.then_some(ProfileAction::SelectStrip(track));
+            }
+            _ => {}
         }
+        if !enabled
+            || matches!(input.address,Address::Plain(Control{kind:Kind::Note,..}) if !input.pressed)
+        {
+            return None;
+        }
+        let value = if target == Target::CueLevel {
+            input.position(mapping::cue_level(session))
+        } else {
+            let (key, current) = position(target, session)?;
+            let pending = match key {
+                Key::Send(track, bus) => {
+                    let level = edits
+                        .sends
+                        .entry((track, bus))
+                        .or_insert((current, current));
+                    level.1 = profile.knob_position(input, key, level.1)?;
+                    return None;
+                }
+                Key::Track(_, param) if param.is_button() => None,
+                Key::Track(t, param) => edits.tracks.get(&(t, param)).copied(),
+                Key::Master => edits.master,
+                _ => None,
+            };
+            if matches!(key,Key::Track(_,p) if p.is_button()) {
+                0.0
+            } else {
+                profile.knob_position(input, key, pending.map_or(current, |p| p.1))?
+            }
+        };
+        mapping::apply_pin(mixer_target(target)?, value, input.pressed, session, edits);
         None
+    }
+
+    pub(super) fn feedback(
+        &self,
+        runtime: &Runtime,
+        address: Address,
+        session: &ProjectSession,
+    ) -> Option<Option<f64>> {
+        let target = self.pin(runtime, address)?;
+        Some(if target == Target::CueLevel {
+            Some(mapping::cue_level(session))
+        } else {
+            position(target, session).map(|(_, v)| v)
+        })
     }
 
     pub(super) fn claims(&self, control: Control) -> bool {
@@ -362,7 +416,17 @@ impl Controller {
                     Target::Mute(track),
                     Target::Solo(track),
                     Target::Cue(track),
+                    Target::Select(track),
                 ]);
+                let node = &mapping::tracks(session)[session.track_index(track).unwrap()];
+                if matches!(node["type"].as_u64().unwrap_or(0), 0 | 1) {
+                    targets.push(Target::Arm(track));
+                }
+                targets.extend(
+                    (0..4)
+                        .filter(|&bus| surface::send_level(session, track, bus).is_some())
+                        .map(|bus| Target::Send(track, bus)),
+                );
             }
             targets.extend([Target::Master, Target::CueLevel]);
             targets.extend(TRANSPORT.map(|t| t.0));
@@ -402,7 +466,7 @@ impl Controller {
                                                 target,
                                                 Change::Pin {
                                                     profile: profile.id.clone(),
-                                                    control: key(control),
+                                                    control: control.key(),
                                                     label: control.label(),
                                                 },
                                             ));
@@ -414,9 +478,7 @@ impl Controller {
                     });
                 })
                 .response
-                .on_hover_text(
-                    "Connect a generic controller profile to pin an absolute CC or note.",
-                );
+                .on_hover_text("Connect a generic controller profile to pin one of its controls.");
             });
             if self.song.changes.iter().any(|(t, c)| {
                 matches!(c, Change::Pin { .. }) && TRANSPORT.iter().any(|entry| entry.0 == *t)
@@ -424,6 +486,17 @@ impl Controller {
                 ui.checkbox(
                     &mut self.song.allow_transport,
                     "Allow pinned transport buttons this session",
+                );
+            }
+            if self
+                .song
+                .changes
+                .iter()
+                .any(|(t, c)| matches!((t, c), (Target::Arm(_), Change::Pin { .. })))
+            {
+                ui.checkbox(
+                    &mut self.song.allow_arm,
+                    "Allow pinned arm buttons this session",
                 );
             }
             for (i, (t, change)) in self.song.changes.iter().enumerate() {

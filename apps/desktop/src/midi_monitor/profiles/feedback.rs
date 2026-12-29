@@ -151,6 +151,7 @@ impl Runtime {
         session: &ProjectSession,
         knobs: &[DeviceKnob],
         claimed: impl Fn(Control) -> bool,
+        pin: impl Fn(Address) -> Option<Option<f64>>,
         target_learned: impl Fn(TrackId, Parameter) -> bool,
         values: &mut BTreeMap<Control, u16>,
     ) {
@@ -178,7 +179,7 @@ impl Runtime {
                 Address::Plain(source) if claimed(source) => {
                     values.get(&source).map(|&value| f64::from(value) / 127.0)
                 }
-                _ => match decl.role {
+                _ => pin(address).unwrap_or_else(|| match decl.role {
                     Role::MasterFader => Some(
                         session.document().manifest()["transport"]["masterVolume"]
                             .as_f64()
@@ -198,7 +199,7 @@ impl Runtime {
                             .map(|level| level / 2.0),
                     },
                     _ => None,
-                },
+                }),
             };
             if let Some(position) = normalized {
                 let value = (position.clamp(0.0, 1.0) * 16383.0).round() as u16;

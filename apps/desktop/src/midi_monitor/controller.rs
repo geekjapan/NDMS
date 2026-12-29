@@ -1401,6 +1401,7 @@ impl Controller {
         self.project_stamp = stamp;
         self.preferences.sync(session, changed_project);
         if self.song.sync(session, changed_project) {
+            self.profile.clear_decoder();
             self.profile.reset_pickup();
             self.surface.reset_pickup();
         }
@@ -1645,6 +1646,8 @@ impl Controller {
         let mut edits = Edits::default();
         edits.read_latches(ctx, session);
         if let Some((_, command)) = song_mapping_edit {
+            *budget = 0;
+            ctx.request_repaint();
             edits.song_mappings.push(command);
         }
         if let Some(routing) = launch_routing {
@@ -2008,22 +2011,14 @@ impl Controller {
                                 else {
                                     continue;
                                 };
-                                if self.test.is_none()
+                                if song_input
                                     && let Some(target) =
-                                        self.song.pin(&self.profile, signal.control)
+                                        self.song.pin(&self.profile, profile_input.address)
                                 {
-                                    if let Some((key, current)) = song::pickup(target, session)
-                                        && self
-                                            .profile
-                                            .knob_position(profile_input, key, current)
-                                            .is_none()
-                                    {
-                                        continue;
-                                    }
                                     if let Some(action) = self.song.apply_pin(
                                         target,
-                                        signal,
-                                        was_pressed,
+                                        profile_input,
+                                        &mut self.profile,
                                         session,
                                         &mut edits,
                                         mapping,
@@ -2228,6 +2223,11 @@ impl Controller {
                         session,
                         &page,
                         claimed,
+                        |address| {
+                            song_input
+                                .then(|| self.song.feedback(&self.profile, address, session))
+                                .flatten()
+                        },
                         |track, parameter| {
                             self.preferences
                                 .has_target(source, session, selected, track, parameter)

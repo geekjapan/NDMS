@@ -68,14 +68,20 @@ impl Pickup {
 
 #[derive(Clone, Copy)]
 pub(in crate::midi_monitor) struct ProfileInput {
-    address: Address,
+    pub address: Address,
     declaration: Declaration,
     value: f64,
     steps: Option<i16>,
-    pressed: bool,
+    pub pressed: bool,
 }
 
 impl ProfileInput {
+    pub fn position(self, current: f64) -> f64 {
+        self.steps.map_or(self.value, |steps| {
+            (current + f64::from(steps) / 128.0).clamp(0.0, 1.0)
+        })
+    }
+
     pub fn master_fader(self) -> bool {
         self.declaration.role == Role::MasterFader
     }
@@ -174,12 +180,8 @@ impl Runtime {
         target: Target,
         current: f64,
     ) -> Option<f64> {
-        if let Some(steps) = input.steps {
-            Some((current + f64::from(steps) / 128.0).clamp(0.0, 1.0))
-        } else {
-            self.accepts_value(input.address, input.value, target, current)
-                .then_some(input.value)
-        }
+        (input.steps.is_some() || self.accepts_value(input.address, input.value, target, current))
+            .then(|| input.position(current))
     }
 
     fn accepts_value(
