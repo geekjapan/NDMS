@@ -4455,10 +4455,10 @@ mod library_presets;
 
 #[path = "loopback/device_contract.rs"]
 mod device_contract;
-#[path = "loopback/keys.rs"]
-mod keys;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/keys.rs"]
+mod keys;
 
 #[path = "loopback/script_tools.rs"]
 mod script_tools;
