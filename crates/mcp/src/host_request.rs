@@ -413,6 +413,7 @@ pub enum HostRequestError {
     NoLevelMeasurement,
     PresetLibraryFull,
     TakeNotAdded,
+    LoopNotStored,
     Failed,
 }
 
@@ -431,6 +432,9 @@ impl HostRequestError {
             Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::TakeNotAdded => {
                 "Playback stopped, but the take was not added to the project. The owner can review its recovery journal."
+            }
+            Self::LoopNotStored => {
+                "Playback stopped, but the Strata loop was not stored in the project."
             }
             Self::Failed => "The project owner could not complete the request",
         }

@@ -41,7 +41,7 @@ fn manifest(app: &Desktop) -> &Value {
         .manifest()
 }
 
-fn text(reply: &Value) -> &str {
+pub(super) fn text(reply: &Value) -> &str {
     reply["result"]["content"][0]["text"].as_str().unwrap()
 }
 
@@ -49,7 +49,7 @@ fn journal(app: &Desktop) -> Option<&Path> {
     app.recording.active_take_journal()
 }
 
-fn under_review(app: &Desktop) -> bool {
+pub(super) fn under_review(app: &Desktop) -> bool {
     app.mcp.host.recorder.0.is_some()
 }
 
@@ -93,7 +93,7 @@ fn reviewed_with(
     reviewed_args(app, ctx, (name, json!({})), answer, tick)
 }
 
-fn reviewed_args(
+pub(super) fn reviewed_args(
     app: &mut Desktop,
     ctx: &Context,
     (name, args): (&str, Value),
@@ -534,11 +534,11 @@ fn slot_pitches(app: &Desktop) -> Vec<Option<u64>> {
         .collect()
 }
 
-fn reply_stamp(reply: &Value) -> &Value {
+pub(super) fn reply_stamp(reply: &Value) -> &Value {
     &reply["result"]["_meta"]["ndms.dev/projectStamp"]
 }
 
-fn stamp(app: &Desktop) -> Value {
+pub(super) fn stamp(app: &Desktop) -> Value {
     json!(app.workspace.as_ref().unwrap().session.stamp())
 }
 

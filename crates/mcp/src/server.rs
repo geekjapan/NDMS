@@ -83,6 +83,10 @@ pub struct McpServer {
 enum Recording {
     Idle,
     Session,
+    /// Strata owns the running processor. `open` until its loop stops recording.
+    Loop {
+        open: bool,
+    },
     Automation,
 }
 
@@ -1356,6 +1360,30 @@ impl McpServer {
         );
     }
 
+    /// Answer reads, Play and Stop while a Strata loop records or is being stored. The owner
+    /// reviews a stop that would end the loop, so `open` says whether it still records.
+    pub fn poll_during_loop_recording(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        open: bool,
+        owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) {
+        self.poll_owner(
+            session,
+            transport,
+            owner,
+            |session, request| request.finish(Err(LOOP_RECORDING.into()), session.stamp()),
+            host,
+            Recording::Loop { open },
+        );
+    }
+
     /// Only the owner thread knows that a take is live, so this is where `stop` turns into a
     /// request to stop playback and finish the recording.
     fn review_take_stop(&self, target: &mut Target) {
@@ -1460,18 +1488,25 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
-                if recording == Recording::Session {
+                if matches!(
+                    recording,
+                    Recording::Session | Recording::Loop { open: true }
+                ) {
                     self.review_take_stop(&mut pending.call.target);
                 }
-                if recording == Recording::Session
-                    && !allowed_during_session_recording(&pending.call.target)
-                {
+                let refused = match recording {
+                    Recording::Session => (!allowed_during_session_recording(&pending.call.target))
+                        .then_some(SESSION_RECORDING),
+                    Recording::Loop { open } => {
+                        (!allowed_during_loop_recording(&pending.call.target, open))
+                            .then_some(LOOP_RECORDING)
+                    }
+                    Recording::Idle | Recording::Automation => None,
+                };
+                if let Some(reason) = refused {
                     let _ = pending.reply.send(protocol::tool_response(
                         pending.call.id,
-                        Err(
-                            "Only reads, Session playback and recording controls are available during an active take"
-                                .into(),
-                        ),
+                        Err(reason.into()),
                         Some(session.stamp()),
                     ));
                     continue;
@@ -1672,12 +1707,32 @@ impl McpServer {
     }
 }
 
+const SESSION_RECORDING: &str =
+    "Only reads, Session playback and recording controls are available during an active take";
+const LOOP_RECORDING: &str = "Only reads, play and stop are available while Strata records a loop";
+
 fn stops_transport(target: &Target) -> bool {
     matches!(target, Target::Builtin(tool)
         if tool.access == crate::tools::Access::Transport && tool.name == "stop")
 }
 
-fn allowed_during_session_recording(target: &Target) -> bool {
+fn allowed_during_loop_recording(target: &Target, open: bool) -> bool {
+    reads(target)
+        || match target {
+            Target::Builtin(tool) if tool.access == crate::tools::Access::Transport => {
+                tool.name == "play" || tool.name == "stop" && !open
+            }
+            Target::Host {
+                action:
+                    HostAction::Recorder(crate::RecorderAction::StopTransport)
+                    | HostAction::FilePreview(crate::FilePreviewAction::Stop),
+                ..
+            } => true,
+            _ => false,
+        }
+}
+
+fn reads(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
         Target::Builtin(tool) | Target::Automation(tool, _) | Target::Sidechain(tool, _) => {
@@ -1699,6 +1754,12 @@ fn allowed_during_session_recording(target: &Target) -> bool {
                     | Access::SampleInstrumentInfo
             )
         }
+        _ => false,
+    }
+}
+
+fn allowed_during_session_recording(target: &Target) -> bool {
+    match target {
         Target::Host {
             action:
                 HostAction::Recorder(
@@ -1715,7 +1776,7 @@ fn allowed_during_session_recording(target: &Target) -> bool {
             action: HostAction::Session(_) | HostAction::FilePreview(crate::FilePreviewAction::Stop),
             ..
         } => true,
-        _ => false,
+        _ => reads(target),
     }
 }
 

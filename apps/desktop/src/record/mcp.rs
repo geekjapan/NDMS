@@ -29,6 +29,8 @@ pub(super) struct TakeStop {
     track: Option<TrackId>,
     /// Journals of its takes that have not settled yet. Any left at the end were lost.
     takes: Vec<PathBuf>,
+    /// It also ends a Strata loop that the project does not hold yet.
+    strata: bool,
 }
 
 pub(super) enum Request {
@@ -173,6 +175,12 @@ impl RecordingState {
         }
     }
 
+    pub(crate) fn strata_settled(&mut self) {
+        for stop in &mut self.mcp_stops {
+            stop.strata = false;
+        }
+    }
+
     pub(crate) fn share_slot_capture(&self, view: &mut SessionRuntimeView) {
         for take in self
             .live_slot_takes()
@@ -219,7 +227,7 @@ impl Desktop {
     }
 
     fn stop_take_for_mcp(&mut self, ctx: &Context, request: HostRequest) {
-        if request.is_cancelled() || !self.recording.can_stop() {
+        if request.is_cancelled() || !(self.recording.can_stop() || self.strata_take().is_some()) {
             let stamp = request.expected_stamp();
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
@@ -237,6 +245,7 @@ impl Desktop {
             request,
             track,
             takes,
+            strata: track.is_none() && self.strata_take().is_some(),
         });
     }
 
@@ -248,17 +257,19 @@ impl Desktop {
         let stops = std::mem::take(&mut self.recording.mcp_stops);
         for stop in stops {
             let settling = stop.track.map_or_else(
-                || self.recording.capturing(),
+                || self.recording.capturing() || self.strata_busy(),
                 |track| self.recording.slot_unsettled(track),
             );
             if settling {
                 self.recording.mcp_stops.push(stop);
                 continue;
             }
-            let outcome = if stop.takes.is_empty() {
-                Ok(HostOutcome::RecorderDone)
-            } else {
+            let outcome = if !stop.takes.is_empty() {
                 Err(HostRequestError::TakeNotAdded)
+            } else if stop.strata {
+                Err(HostRequestError::LoopNotStored)
+            } else {
+                Ok(HostOutcome::RecorderDone)
             };
             stop.request.finish_at(outcome, stamp);
         }
