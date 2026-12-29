@@ -143,3 +143,119 @@ const PHYSICAL_NATIVE: [(usize, f32); 20] = [
     (3000, 0.0005585875),
     (4095, 6.212385e-06),
 ];
+
+#[test]
+fn keys_retains_the_struck_pickup_and_updates_the_cabinet_and_pedal() {
+    let mut k = prepare(16, &defaults(16));
+    let mut pcm = [[0.; 2]; 4096];
+    no_allocations(|| {
+        k.process(&mut pcm[..256], &[note(0, 69, 127)]);
+        controls(&mut k, &[(0, 1.), (20, 0.9), (21, 0.23), (32, 0.33)]);
+        k.process(&mut pcm[256..512], &[]);
+        controls(&mut k, &[(13, 1.), (10, 1.), (14, 0.63), (22, 1.)]);
+        k.process(&mut pcm[512..1024], &[note(0, 69, 127)]);
+        controls(&mut k, &[(27, 1.), (30, 1.)]);
+        k.process(&mut pcm[1024..1536], &[note(0, 69, 0)]);
+        controls(&mut k, &[(13, 0.), (18, 0.)]);
+        k.process(&mut pcm[1536..], &[]);
+    });
+    compare_native(&pcm, &KEYS_NATIVE, 2e-5);
+    assert_controls(16, 36);
+}
+
+#[test]
+fn keys_latched_timbre_and_effect_bypasses_match_combined_edits() {
+    let mut values = defaults(16);
+    let mut active = prepare(16, &values);
+    let changes = [
+        (19, 0.91),
+        (18, 0.),
+        (25, 0.03),
+        (24, 1.),
+        (26, 0.9),
+        (22, 1.),
+        (23, 0.),
+        (31, 0.9),
+        (30, 1.),
+        (27, 1.),
+        (4, 0.92),
+        (5, 0.76),
+        (6, 0.95),
+        (0, 0.33),
+        (11, 0.),
+        (17, 0.),
+    ];
+    for &(i, v) in &changes {
+        values[i] = v;
+    }
+    let mut saved = prepare(16, &values);
+    let mut a = [[0.; 2]; 2048];
+    let mut b = a;
+    let events = [note(0, 62, 110), note(530, 62, 0)];
+    no_allocations(|| {
+        controls(&mut active, &changes);
+        active.process(&mut a, &events);
+        saved.process(&mut b, &events);
+        assert!(a == b);
+    });
+    assert!(automation_release_frames(16, 11, 1., RATE.into()) >= saved.tail_frames());
+    saved.set_automated_parameter(13, 1.);
+    assert!(automation_release_frames(16, 13, 1., RATE.into()) >= saved.tail_frames());
+}
+const KEYS_NATIVE: [(usize, f32); 20] = [
+    (16, 0.005940299),
+    (17, 0.006650544),
+    (60, 0.02381674),
+    (255, 0.1161844),
+    (256, 0.006974596),
+    (275, 0.1079585),
+    (511, -0.0370334),
+    (512, -0.0463219),
+    (515, -0.0806194),
+    (740, -0.2235935),
+    (1023, 0.1619324),
+    (1024, 0.1681333),
+    (1025, 0.1738345),
+    (1055, -0.1119403),
+    (1535, -0.006680563),
+    (1536, -0.004674039),
+    (1600, -0.03658167),
+    (2047, 0.000347056),
+    (3000, -0.01334558),
+    (4095, -0.0157806),
+];
+
+#[test]
+fn keys_voice_limit_applies_at_the_next_strike_and_cc64_keeps_the_pedal_down() {
+    let mut k = prepare(16, &defaults(16));
+    let events = std::array::from_fn::<_, 8, _>(|i| note(0, 50 + i as u8, 113));
+    let mut a = [[0.; 2]; 512];
+    no_allocations(|| {
+        k.process(&mut a, &events);
+        k.set_automated_parameter(17, 0.);
+        k.process(&mut a, &[note(0, 69, 111)]);
+        assert_eq!(k.active_voices(), Some(8));
+        k.set_automated_parameter(17, 1.);
+        k.process(&mut a, &[note(0, 77, 111)]);
+        assert_eq!(k.active_voices(), Some(9));
+    });
+    let mut k = prepare(16, &defaults(16));
+    let mut other = prepare(16, &defaults(16));
+    let mut b = a;
+    no_allocations(|| {
+        for instrument in [&mut k, &mut other] {
+            instrument.set_automated_parameter(13, 1.);
+            instrument.process(
+                &mut a,
+                &[note(0, 69, 127), support::pedal(1, 127), note(300, 69, 0)],
+            );
+        }
+        k.set_automated_parameter(13, 0.);
+        k.process(&mut a, &[]);
+        other.process(&mut b, &[]);
+        assert_eq!(a, b);
+        k.process(&mut a, &[support::pedal(0, 0)]);
+        other.process(&mut b, &[support::pedal(0, 0)]);
+        assert_ne!(a, b);
+    });
+}

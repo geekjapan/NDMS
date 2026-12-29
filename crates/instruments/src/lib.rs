@@ -151,12 +151,8 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
             | "sustain" | "release" | "dcurve" | "rcurve" | "env2attack" | "env2decay"
             | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
         )
-        | (12, "bank" | "bank_switch" | "volume")
-        | (
-            16,
-            "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
-            | "drive" | "tremrate" | "phaserrate" | "phaserdepth" | "chorusmix",
-        ) => Some(id),
+        | (12, "bank" | "bank_switch" | "volume") => Some(id),
+        (16, id) if id != "view" => Some(id),
         (17, _) if mosaic::automatable(index) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
@@ -170,6 +166,10 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
         (1 | 17, Some("release")) => (0.002, 6.),
         // The lane peak cannot bound an inverted release time.
         (2, Some("noteoff")) => return physical::longest_release(sample_rate),
+        (16, Some("damper")) => return keys::release_frames(false, 0., 0., 0., sample_rate),
+        (16, Some("pedal")) if peak >= 0.5 => {
+            return keys::release_frames(true, 1., 1., 0., sample_rate);
+        }
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
         // Listen and Space can open the three-second reverb even on a dry preset.
