@@ -275,3 +275,102 @@ fn midi_clip_volume_multiplies_arrangement_audio_on_the_mapped_sample_clock() {
     match_pcm(&render(&shaped, 257), &expected);
     match_pcm(&render(&shaped, 128), &expected);
 }
+
+fn constant_lane(param: usize, value: f32) -> Value {
+    json!({"target":4, "deviceIndex":0, "paramIndex":param, "points":[{"beat":0.0,"value":value}]})
+}
+
+fn duration(doc: &ProjectDocument) -> u64 {
+    Renderer::prepare(doc, 48_000).unwrap().duration_frames()
+}
+
+#[test]
+fn automated_length_keeps_each_scheduled_off_and_reserves_the_longest_release() {
+    let doc = ProjectDocument::new();
+    let ms = json!([{"kind":3,"params":[1,1,1,10]}]);
+    let lane = json!([{"target":4,"deviceIndex":0,"paramIndex":3,"points":[
+        {"beat":0,"value":25},{"beat":0.01,"value":25},{"beat":0.01,"value":50}
+    ]}]);
+    let automated = fixture(&doc, ms.clone(), lane, 64);
+    let mut expected = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
+    let notes = &mut expected["tracks"][0]["midiClips"][0]["notes"];
+    notes[0]["length"] = json!(0.05);
+    notes[1]["length"] = json!(0.1);
+    let expected = render(&doc.with_manifest(expected).unwrap(), 128);
+    for block in [23, 128, 257] {
+        match_pcm(&render(&automated, block), &expected);
+    }
+    let dry = duration(&fixture(&doc, json!([]), json!([]), 64));
+    assert_eq!(duration(&automated), dry + 2400);
+    let mut suppressed = constant_lane(3, 2000.);
+    suppressed["suppressRead"] = json!(true);
+    assert_eq!(
+        duration(&fixture(&doc, ms, json!([suppressed]), 64)),
+        dry + 480
+    );
+
+    // The longest division (one bar) lies between the two endpoints.
+    let lanes = json!([
+        constant_lane(2, 0.),
+        automation(11, 7., false)[0],
+        constant_lane(5, 1.)
+    ]);
+    let sync = fixture(&doc, json!([{"kind":3,"params":[1,1,1,10]}]), lanes, 64);
+    assert_eq!(duration(&sync), dry + 96_000);
+}
+
+#[test]
+fn automated_timing_and_groove_match_the_same_saved_settings() {
+    use ndms_midi_effects::MidiEffectKind as Kind;
+    let doc = ProjectDocument::new();
+    for (kind, edits) in [
+        (
+            Kind::Arpeggiator,
+            &[
+                (1, 0.),
+                (2, 25.),
+                (11, 1.),
+                (13, 0.5),
+                (29, 1.5),
+                (45, 1.),
+                (61, 3.),
+                (77, 12.),
+                (93, 1.),
+                (109, 96.),
+            ][..],
+        ),
+        (Kind::Chord, &[(6, 5.)][..]),
+        (Kind::Random, &[(0, 1.), (3, 0.25)][..]),
+        (
+            Kind::NoteLength,
+            &[
+                (2, 2.),
+                (4, 150.),
+                (5, 1.),
+                (6, 0.1),
+                (7, -0.2),
+                (8, 0.25),
+                (9, 0.),
+                (10, 1.),
+            ][..],
+        ),
+    ] {
+        let mut params = ndms_midi_effects::parameter_values(&json!({"kind":kind as u8})).unwrap();
+        let mut lanes = Vec::new();
+        for &(param, value) in edits {
+            params[param] = value;
+            lanes.push(constant_lane(param, value));
+        }
+        let saved = fixture(
+            &doc,
+            json!([{"kind":kind as u8,"params":params}]),
+            json!([]),
+            64,
+        );
+        let automated = fixture(&doc, json!([{"kind":kind as u8}]), json!(lanes), 64);
+        let expected = render(&saved, 128);
+        assert!(expected.iter().flatten().any(|v| v.abs() > 0.01));
+        assert_eq!(duration(&automated), duration(&saved), "{kind:?}");
+        match_pcm(&render(&automated, 37), &expected);
+    }
+}
