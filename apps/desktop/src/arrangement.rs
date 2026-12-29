@@ -37,6 +37,7 @@ use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod meter_track;
 mod sections;
+pub(crate) use sections::ArrangementCommand;
 mod sizing;
 mod takes;
 mod tempo_lane;

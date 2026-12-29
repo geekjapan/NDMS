@@ -83,7 +83,9 @@ impl Arrangement {
                 .add_enabled(!section.automatic, Button::new("Reset to default name"))
                 .clicked()
             {
-                rename::set_name(section, index, "", result);
+                result
+                    .commands
+                    .extend(rename::rename_command(section, index, ""));
             }
             ui.separator();
             if ui.button("Loop section").clicked() {

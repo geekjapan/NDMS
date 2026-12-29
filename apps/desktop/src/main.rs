@@ -398,6 +398,7 @@ enum Action {
     ToggleMetronome,
     ToggleFollowPlayhead,
     ShowPlayhead,
+    ArrangementCommand(arrangement::ArrangementCommand),
     ArrangementNotice(String),
     ToggleAutomationMode,
     MetronomePreset {
@@ -3752,6 +3753,7 @@ impl Desktop {
                     self.error("Plug-in settings applied without the card picture", error);
                 }
             }
+            Action::ArrangementCommand(command) => command.run(self, ctx),
             Action::ArrangementNotice(message) => {
                 if !self.notice.as_ref().is_some_and(|n| n.error) {
                     self.status(message);

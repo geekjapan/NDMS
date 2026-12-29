@@ -597,3 +597,61 @@ fn section_visibility_is_an_app_preference_and_does_not_dirty_the_project() {
     assert!(!ui.workspace().session.is_dirty());
     assert!(!reopened.workspace().session.can_undo());
 }
+
+fn palette_command(ui: &mut Harness, name: &str) {
+    ui.app.dispatch(Action::TogglePalette, &ui.ctx);
+    ui.frame(vec![]);
+    ui.frame(vec![Event::Text(format!(">{name}"))]);
+    press_key(ui, egui::Key::Enter);
+    assert!(ui.app.palette.is_none(), "{name}");
+}
+
+#[test]
+fn section_palette_edits_follow_the_playhead_and_report_unavailable_moves() {
+    for (command, names) in [
+        ("Move section earlier", "BAC"),
+        ("Move section later", "ACB"),
+        ("Duplicate section with content", "ABBC"),
+        ("Delete section with content", "AC"),
+        ("Reset section name", "AC"),
+    ] {
+        let (mut ui, _) = project(spans());
+        let before = ui.workspace().session.document().manifest().clone();
+        ui.app.dispatch(Action::Seek(4.), &ui.ctx);
+        palette_command(&mut ui, command);
+        let after = ui.workspace().session.document().manifest().clone();
+        let actual: String = after["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, names, "{command}");
+        if command == "Reset section name" {
+            assert_eq!(after["sections"][1]["name"], "");
+            assert_eq!(after["tracks"], before["tracks"]);
+        }
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(ui.workspace().session.document().manifest(), &before);
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(ui.workspace().session.document().manifest(), &after);
+    }
+    let (mut ui, _) = project(spans());
+    palette_command(&mut ui, "Move section earlier");
+    assert!(ui.app.notice.as_ref().unwrap().message.contains("first"));
+    ui.app.dispatch(Action::Seek(12.), &ui.ctx);
+    palette_command(&mut ui, "Delete section with content");
+    assert!(
+        ui.app
+            .notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("No section")
+    );
+    assert!(!ui.workspace().session.can_undo());
+    palette_command(&mut ui, "Toggle sections");
+    assert!(!ui.app.settings.current.arrangement_show_sections);
+    palette_command(&mut ui, "Lock envelopes");
+    assert!(ui.workspace().session.automation_locked());
+}

@@ -12,18 +12,18 @@ pub(super) struct Rename {
     focus: bool,
 }
 
-pub(super) fn set_name(section: &Section, index: usize, text: &str, result: &mut ArrangementInput) {
+pub(super) fn rename_command(section: &Section, index: usize, text: &str) -> Option<Command> {
     let name = text.trim();
-    if section.name != name && !(section.automatic && name.is_empty()) {
-        result.commands.push(Command::UpdateSectionMarker {
+    (section.name != name && !(section.automatic && name.is_empty())).then(|| {
+        Command::UpdateSectionMarker {
             index,
             section: Section {
                 name: name.into(),
                 automatic: name.is_empty(),
                 ..section.clone()
             },
-        });
-    }
+        }
+    })
 }
 
 impl Lane {
@@ -101,7 +101,11 @@ impl Lane {
                 })
                 .inner;
             if reset || (enter && (field.response.has_focus() || field.response.lost_focus())) {
-                set_name(section, index, if reset { "" } else { &edit.text }, result);
+                result.commands.extend(rename_command(
+                    section,
+                    index,
+                    if reset { "" } else { &edit.text },
+                ));
                 ui.close();
             }
         });

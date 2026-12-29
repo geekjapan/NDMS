@@ -2,7 +2,9 @@
 // Section gestures follow Nota ArrangementView.Sections.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod commands;
 mod menu;
+pub(crate) use commands::ArrangementCommand;
 mod rename;
 
 use super::*;
@@ -48,6 +50,13 @@ fn display_name(section: &Section, index: usize) -> String {
     } else {
         section.name.clone()
     }
+}
+
+fn overlap_note(section: &Section, index: usize) -> String {
+    format!(
+        "{} overlaps another section. Separate them to move the content.",
+        display_name(section, index)
+    )
 }
 
 fn overlaps(sections: &[Section], index: usize) -> bool {
@@ -320,10 +329,7 @@ impl Arrangement {
                 && drag.warn_overlap
                 && let Mode::Marker { index, .. } = drag.mode
             {
-                result.notice = Some(format!(
-                    "{} overlaps another section. Separate them to move the content.",
-                    display_name(&sections[index], index)
-                ));
+                result.notice = Some(overlap_note(&sections[index], index));
             }
             if drag.moved {
                 preview = drag.advance(&mut sections, &song.meter, scale.beat(p.x));
