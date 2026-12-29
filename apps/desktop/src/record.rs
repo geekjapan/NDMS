@@ -69,6 +69,7 @@ pub(crate) struct RecordingState {
     slot_landings: Vec<slot::Landing>,
     mcp_authorization: Option<mcp::Authorization>,
     mcp_slots: Vec<TrackId>,
+    mcp_stop: Option<mcp::TakeStop>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
 }
@@ -943,6 +944,7 @@ impl Desktop {
             });
             receive
         });
+        self.finish_mcp_stop();
         self.update_loop_preview(ctx);
     }
 

@@ -15,6 +15,14 @@ struct Pending {
     take: Vec<PathBuf>,
 }
 
+/// The owner approves these for the take on screen, never for a later one.
+fn bound_to_take(action: &HostAction) -> bool {
+    matches!(
+        action,
+        HostAction::Recorder(RecorderAction::RetryTake | RecorderAction::StopTransport)
+    )
+}
+
 impl Review {
     pub(super) fn submit(
         &mut self,
@@ -25,10 +33,7 @@ impl Review {
         if self.0.is_some() {
             request.finish(Err(HostRequestError::Unavailable), stamp);
         } else {
-            let take = if matches!(
-                request.action(),
-                HostAction::Recorder(RecorderAction::RetryTake)
-            ) {
+            let take = if bound_to_take(request.action()) {
                 recording
                     .active_take_journals()
                     .map(Path::to_owned)
@@ -68,10 +73,11 @@ impl Review {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         };
-        if matches!(action, RecorderAction::RetryTake)
+        if bound_to_take(request.action())
             && recording
                 .active_take_journals()
                 .ne(expected_take.iter().map(PathBuf::as_path))
+            || matches!(action, RecorderAction::StopTransport) && !recording.can_stop()
         {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
@@ -99,6 +105,9 @@ impl Review {
                 format!("Stop Session recording on {}?", track_label(*track))
             }
             RecorderAction::Stop => "Stop Session recording?".into(),
+            RecorderAction::StopTransport => {
+                "Stop playback and add the current recording to the project?".into()
+            }
             RecorderAction::RetryTake if expected_take.len() > 1 => {
                 format!(
                     "Restart all {} recording slots? Their recovery journals will be kept.",
@@ -402,3 +411,12 @@ mod tests {
         assert_eq!(session.document().manifest(), &manifest);
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )
+))]
+mod transport_tests;

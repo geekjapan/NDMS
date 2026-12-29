@@ -55,6 +55,7 @@ pub enum RecorderAction {
     RecordScene { scene: usize },
     StopSlot { track: TrackId },
     Stop,
+    StopTransport,
 }
 
 impl RecorderAction {
@@ -393,6 +394,7 @@ pub enum HostRequestError {
     NoAnalysisNotes,
     NoLevelMeasurement,
     PresetLibraryFull,
+    TakeNotAdded,
     Failed,
 }
 
@@ -409,6 +411,9 @@ impl HostRequestError {
             Self::NoAnalysisNotes => "No notes were found in that audio clip",
             Self::NoLevelMeasurement => "Nota Level has no measurement to match yet",
             Self::PresetLibraryFull => "The shared Browser preset library is full",
+            Self::TakeNotAdded => {
+                "Playback stopped, but the take was not added to the project. The owner can review its recovery journal."
+            }
             Self::Failed => "The project owner could not complete the request",
         }
     }
@@ -525,7 +530,7 @@ impl HostPublications {
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
         }
-        if matches!(name, "retry_take" | "set_loop_record_mode") {
+        if matches!(name, "retry_take" | "set_loop_record_mode" | "stop") {
             return self.take_controls;
         }
         if let Some(kind) = crate::AnalysisKind::tool(name) {
@@ -620,13 +625,36 @@ impl HostRequest {
 
     /// Check before queuing playback, opening an approval prompt and finalizing approved work.
     pub fn is_cancelled(&self) -> bool {
-        if self.reply.is_closed() {
-            return true;
-        }
         let published = self.publications.lock().expect("MCP catalog lock");
-        published.host.version != self.version
-            || !published.host.enabled(self.tool)
-            || *self.owner_stamp.lock().expect("MCP stamp lock") != Some(self.stamp)
+        let owner_stamp = *self.owner_stamp.lock().expect("MCP stamp lock");
+        !self.active(&published.host, owner_stamp)
+    }
+
+    fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
+        !self.reply.is_closed()
+            && published.version == self.version
+            && published.enabled(self.tool)
+            && owner_stamp == Some(self.stamp)
+    }
+
+    /// Answer approved work that may have moved the project to a newer revision.
+    pub fn finish_at(self, outcome: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
+        // The waiting client gives up when the revision moves, so reply before releasing it.
+        let published = self.publications.lock().expect("MCP catalog lock");
+        let mut owner_stamp = self.owner_stamp.lock().expect("MCP stamp lock");
+        let result = if stamp.generation == self.stamp.generation
+            && self.active(&published.host, *owner_stamp)
+        {
+            *owner_stamp = Some(stamp);
+            outcome
+                .map_err(|error| error.message().to_owned())
+                .and_then(|outcome| encode_outcome(&self.action, outcome))
+        } else {
+            Err(HostRequestError::Disconnected.message().into())
+        };
+        let _ = self
+            .reply
+            .send(protocol::tool_response(self.rpc_id, result, Some(stamp)));
     }
 
     pub fn finish(self, outcome: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
@@ -939,6 +967,7 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
                 RecorderAction::RecordSlot { .. }
                 | RecorderAction::StopSlot { .. }
                 | RecorderAction::Stop
+                | RecorderAction::StopTransport
                 | RecorderAction::SetLoopRecordMode { .. },
             ),
             HostOutcome::RecorderDone,
