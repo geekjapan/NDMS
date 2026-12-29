@@ -887,6 +887,13 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     assert.equal((await readTheme()).background, '#141619');
+    const returning = await context.newPage();
+    await returning.emulateMedia({ colorScheme: 'light' });
+    await returning.goto(origin);
+    await returning.getByText('Awaiting pairing', { exact: true }).waitFor();
+    assert.equal(await returning.locator('#theme-mode').inputValue(), 'phone');
+    assert.equal(await returning.locator('meta[name="theme-color"]').getAttribute('content'), '#f7f9f0');
+    await returning.close();
     await themePreference.selectOption('host');
     await page.locator('#appearance-options summary').click();
 
@@ -1197,12 +1204,12 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
       'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-macro-follow', 'ndms-remote-open-groups',
-      'ndms-remote-pads', 'ndms-remote-session-grid',
+      'ndms-remote-pads', 'ndms-remote-session-grid', 'ndms-remote-theme',
     ]);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
     assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');
-    assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).sort()), ['ndms-remote-pairing', 'ndms-remote-theme']);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('ndms-remote-theme'))), {
+    assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).sort()), ['ndms-remote-pairing']);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-theme'))), {
       theme: {
         on: {
           dark: true,
@@ -1215,8 +1222,9 @@ test('remote gestures follow one connection and one project generation', { timeo
     });
     const freshTab = await context.newPage();
     await freshTab.goto(origin);
+    await freshTab.getByText('Awaiting pairing', { exact: true }).waitFor();
     assert.deepEqual(await freshTab.evaluate(() => Object.keys(sessionStorage)), []);
-    assert.equal(await freshTab.locator('meta[name="theme-color"]').getAttribute('content'), '#141619');
+    assert.equal(await freshTab.locator('meta[name="theme-color"]').getAttribute('content'), '#0B0A09');
     await freshTab.close();
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-keys'))), {
       mode: 'Chords', octave: 3, expressive: true, key: null,
@@ -1237,6 +1245,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('Access revoked.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Reconnect' }).count(), 0);
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-theme')), null);
     assert.equal((await readTheme()).background, '#141619');
 
     resumed = null;
@@ -1250,6 +1259,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
     assert.equal(await video.evaluate(v => v.paused), true);
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-theme')), null);
     assert.equal((await readTheme()).background, '#141619');
     await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {
       get() { throw new DOMException('Disabled', 'SecurityError'); },
@@ -1262,6 +1272,21 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.deepEqual(errors, []);
     assert.equal(sessionEdits().length, expected.length);
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+
+    rejectPair = false;
+    await page.locator('#code').fill(code);
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    await page.getByText('123.0 BPM').waitFor();
+    await page.locator('#appearance-options summary').click();
+    await themePreference.selectOption('phone');
+    await page.close();
+    const reopened = await context.newPage();
+    await reopened.goto(origin);
+    await reopened.getByText('Awaiting pairing', { exact: true }).waitFor();
+    assert.equal(await reopened.locator('#theme-mode').inputValue(), 'phone');
+    await reopened.goto(new URL(`/?scan#p=${code}`, origin).href);
+    await reopened.getByText('123.0 BPM').waitFor();
+    assert.equal(await reopened.locator('#theme-mode').inputValue(), 'phone');
   } finally {
     for (const socket of websocket.clients) socket.terminate();
     websocket.close();

@@ -12,7 +12,7 @@ const variables = block => Object.fromEntries([...block.matchAll(/(--[a-z-]+): (
 const [darkDefaults, lightDefaults] = [...css.matchAll(/^:root(?:\[data-theme="light"\])? \{([^}]+)\}/gm)]
   .map(([, block]) => variables(block));
 
-function phone(saved, dark, hash = '') {
+function phone(saved, dark) {
   const properties = new Map();
   const root = {
     dataset: {},
@@ -27,8 +27,7 @@ function phone(saved, dark, hash = '') {
   const fill = property => properties.get(property) ??
     (root.dataset.theme === 'light' ? lightDefaults[property] : undefined) ?? darkDefaults[property] ?? '';
   const theme = runInNewContext(script + '\nremoteTheme', {
-    URLSearchParams, location: { hash },
-    sessionStorage: {
+    localStorage: {
       getItem: key => saved.get(key) ?? null,
       setItem: (key, value) => saved.set(key, value),
       removeItem: key => saved.delete(key),
@@ -55,8 +54,8 @@ function phone(saved, dark, hash = '') {
   };
 }
 
-test('Follow NDMS and Follow phone select different live themes and restore the paired tab first paint', () => {
-  const saved = new Map([['ndms-remote-pairing', 'synthetic-pairing']]);
+test('Follow NDMS and Follow phone select different live themes and restore the first paint after closing the paired tab', () => {
+  const saved = new Map();
   const theme = phone(saved, true);
   theme.bind();
   assert.deepEqual(theme.appearance(), ['dark', '#141619']);
@@ -96,14 +95,14 @@ test('Follow NDMS and Follow phone select different live themes and restore the 
   assert.deepEqual(theme.appearance(), ['dark', '#0B0A09']);
   theme.setDark(false);
   assert.deepEqual(theme.appearance(), ['light', '#DCD6C5']);
-  assert.deepEqual(phone(saved, false).appearance(), ['light', '#DCD6C5']);
-  assert.deepEqual(phone(saved, true).appearance(), ['dark', '#0B0A09']);
-  assert.deepEqual(phone(saved, false, '#p=0000').appearance(), ['dark', '#141619']);
-  assert.equal(saved.has('ndms-remote-theme'), false);
+  const returning = phone(saved, false);
+  assert.deepEqual(returning.appearance(), ['light', '#DCD6C5']);
+  returning.setDark(true);
+  assert.deepEqual(returning.appearance(), ['dark', '#0B0A09']);
 });
 
 test('A paired phone applies all user corners and locally available typeface choices across live theme switches', () => {
-  const saved = new Map([['ndms-remote-pairing', 'synthetic-pairing']]);
+  const saved = new Map();
   const phoneTheme = phone(saved, true);
   phoneTheme.bind();
   const th = {
