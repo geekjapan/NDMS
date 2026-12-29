@@ -240,6 +240,7 @@ struct Voice {
     start: f64,
     end: f64,
     cursor: f64,
+    warp_beat: Option<f64>,
     stretch_prime: bool,
     note: f64,
     velocity: f32,
@@ -560,8 +561,12 @@ impl Sampler {
 
     pub(super) fn continue_from(&mut self, previous: &mut Self) {
         self.voices = previous.voices;
+        let markers_changed = self.program.warp_markers() != previous.program.warp_markers();
         for voice in &mut self.voices {
             voice.control_frame = 0;
+            if markers_changed {
+                voice.warp_beat = None;
+            }
         }
         std::mem::swap(&mut self.held, &mut previous.held);
         self.pending_audition = previous.pending_audition.take();
@@ -1066,7 +1071,7 @@ impl crate::VoiceEngine for Sampler {
                     && (frame_index == wet_end || voice.stretch_prime)
                 {
                     let chunk = (CONTROL_RATE - voice.control_frame).min(frame_count - frame_index);
-                    let ratio = self.program.stretch_ratio(
+                    let ratio = self.program.next_stretch_ratio(
                         (f64::from(audio.sample_rate), self.sample_rate),
                         self.samples_per_beat,
                         if voice.direction > 0.0 {
@@ -1076,6 +1081,7 @@ impl crate::VoiceEngine for Sampler {
                         },
                         voice.direction,
                         chunk,
+                        &mut voice.warp_beat,
                     );
                     wet_advance = source_ratio * ratio;
                     stretch.render(

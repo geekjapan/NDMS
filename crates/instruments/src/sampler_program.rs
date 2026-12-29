@@ -261,11 +261,30 @@ impl Program {
 
     pub fn stretch_ratio(
         &self,
+        rates: (f64, f64),
+        samples_per_beat: f64,
+        position: f64,
+        direction: f64,
+        chunk: usize,
+    ) -> f64 {
+        self.next_stretch_ratio(
+            rates,
+            samples_per_beat,
+            position,
+            direction,
+            chunk,
+            &mut None,
+        )
+    }
+
+    pub(super) fn next_stretch_ratio(
+        &self,
         (source_rate, output_rate): (f64, f64),
         samples_per_beat: f64,
         position: f64,
         direction: f64,
         chunk: usize,
+        warp_beat: &mut Option<f64>,
     ) -> f64 {
         let bpm = if self.source_bpm > 0.0 {
             self.source_bpm
@@ -290,13 +309,15 @@ impl Program {
         } else {
             spb * source_rate / output_rate
         };
-        let beat = self.warp_position(position, 0, source_frames_per_beat.recip());
-        let next = self.warp_position(
-            beat + direction * chunk as f64 / spb,
-            1,
-            source_frames_per_beat,
-        );
-        ((next - position) * direction / (chunk as f64 * source_rate / output_rate))
+        // Sampler.cpp advances musical time independently of the speed-limited PCM cursor.
+        let base = self.warp[0][1];
+        let beat = warp_beat.get_or_insert_with(|| {
+            self.warp_position(position, 0, source_frames_per_beat.recip()) - base
+        });
+        let first = self.warp_position(base + *beat, 1, source_frames_per_beat);
+        *beat += direction * (chunk as f64 / spb);
+        let next = self.warp_position(base + *beat, 1, source_frames_per_beat);
+        ((next - first) * direction / (chunk as f64 * (source_rate / output_rate)))
             .clamp(*STRETCH_RATIO.start(), *STRETCH_RATIO.end())
     }
 

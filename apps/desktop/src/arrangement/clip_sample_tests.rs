@@ -288,7 +288,7 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
     let project = document.with_manifest(manifest).unwrap();
     ndms_engine::Renderer::prepare(&project, 48_000)
         .unwrap()
-        .render(45_000, 128)
+        .render(52_000, 128)
         .unwrap()
         .frames
 }
@@ -730,7 +730,10 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
 
         let output = render_sampler_drop(reopened.document(), 90);
         assert!(output.iter().flatten().all(|sample| sample.is_finite()));
-        let peak = output[..44_000]
+        // After a speed-limited segment, Sampler.cpp follows the remaining
+        // markers in beat time and completes any leftover PCM at source BPM.
+        let end = if frame == 20_000. { 50_134 } else { 31_597 };
+        let peak = output[..end]
             .iter()
             .flatten()
             .map(|sample| sample.abs())
@@ -740,7 +743,7 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
             "peak {peak} for clip mode {clip_mode}, marker {frame}/{beat}"
         );
         assert!(
-            output[44_000..]
+            output[end + 100..]
                 .iter()
                 .flatten()
                 .all(|sample| sample.abs() < 0.001)
