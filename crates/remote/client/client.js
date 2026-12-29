@@ -879,10 +879,12 @@ function refresh() {
   byId('player-name').disabled = !live();
   showTrackInfo(current);
   showLearn();
-  for (const id of ['previous-track', 'next-track']) {
-    // Macros has its own arrows, which also reach groups.
-    byId(id).hidden = model.screen === 'Macros';
-    byId(id).disabled = !live() || !items.some(item => item.id !== current?.id) || Boolean(xySelection || ccSelection);
+  // Macros has its own arrows, which also reach groups.
+  const elsewhere = model.screen === 'Macros';
+  for (const step of [byId('previous-track'), byId('next-track')]) {
+    step.hidden = elsewhere;
+    step.disabled = elsewhere || !live() || !items.some(item => item.id !== current?.id) ||
+      Boolean(xySelection || ccSelection);
   }
   tracks.value = current?.id ?? '';
   tracks.disabled = !live() || !items.length || Boolean(xySelection || ccSelection);
