@@ -60,6 +60,15 @@ impl ProcessContext {
         }
     }
 
+    fn span(self, signal: &mut Signal<'_>, rate: f64, start: usize, frames: usize) {
+        signal.frames = frames;
+        let step = self.beat_step(rate);
+        for (i, beat) in signal.beat[..frames].iter_mut().enumerate() {
+            *beat = self.beat + (start + i) as f64 * step;
+        }
+        signal.globals[2] = signal.beat[0];
+    }
+
     fn valid(self) -> bool {
         self.beat.is_finite() && self.bpm.is_finite() && self.bpm > 0.0 && self.bpm <= MAX_BPM
     }
@@ -715,7 +724,8 @@ impl Instance {
             &mut signal,
             &mut budget,
         )?;
-        for (index, (input, output)) in frames.iter().zip(&mut self.scratch).enumerate() {
+        let width = self.machine.width();
+        for (chunk, inputs) in frames.chunks(width).enumerate() {
             if !self
                 .program
                 .approval
@@ -723,14 +733,17 @@ impl Instance {
             {
                 return Err(Error::Unapproved);
             }
-            let [l, r] = input.map(f64::from);
-            let [key_l, key_r] = sidechain
-                .map_or([0.0; 2], |input| input[index])
-                .map(f64::from);
-            signal.input = [l, r, key_l, key_r];
-            signal.output = [l, r];
-            signal.globals[2] = context.beat + index as f64 * context.beat_step(self.rate);
-            self.machine.smooth(image);
+            let start = chunk * width;
+            context.span(&mut signal, self.rate, start, inputs.len());
+            for (i, input) in inputs.iter().enumerate() {
+                let [l, r] = input.map(f64::from);
+                let [key_l, key_r] = sidechain
+                    .map_or([0.0; 2], |input| input[start + i])
+                    .map(f64::from);
+                signal.input[i] = [l, r, key_l, key_r];
+                signal.output[i] = [l, r];
+            }
+            self.machine.smooth(image, inputs.len());
             vm::run(
                 &mut self.machine,
                 image,
@@ -739,8 +752,10 @@ impl Instance {
                 None,
                 &mut budget,
             )?;
-            *output = valid_output(signal.output)?;
-            self.machine.advance_buffers();
+            for (i, output) in signal.output[..inputs.len()].iter().enumerate() {
+                self.scratch[start + i] = valid_output(*output)?;
+            }
+            self.machine.advance_buffers(inputs.len());
         }
         Ok(())
     }
@@ -805,7 +820,8 @@ impl Instance {
         let quiet_frames = (self.rate / 20.0).max(1.0) as usize;
         let release_frames = (self.rate * 10.0).ceil() as usize;
         let mut events = instrument_events(events).peekable();
-        for (index, output) in self.scratch[..frames].iter_mut().enumerate() {
+        let mut index = 0;
+        while index < frames {
             if !self
                 .program
                 .approval
@@ -821,12 +837,18 @@ impl Instance {
                 let event = events.next().ok_or(Error::Fault("event iteration"))?;
                 inst.event(&mut self.machine, image, &mut signal, event.kind)?;
             }
-            self.machine.smooth(image);
-            let mut sum = [0.0; 2];
+            let end = events
+                .peek()
+                .map_or(frames, |e| e.frame_offset as usize)
+                .min(index + self.machine.width());
+            let count = end - index;
+            context.span(&mut signal, self.rate, index, count);
+            self.machine.smooth(image, count);
+            let mut sums = [[0.0; 2]; vm::CHUNK];
             for voice in &mut inst.voices {
                 let Some(note) = voice.note else { continue };
                 signal.event = note.fields();
-                signal.output = [0.0; 2];
+                signal.output[..count].fill([0.0; 2]);
                 vm::run(
                     &mut self.machine,
                     image,
@@ -835,21 +857,27 @@ impl Instance {
                     Some(&mut voice.memory),
                     &mut budget,
                 )?;
-                let samples = valid_output(signal.output)?;
-                for (target, sample) in sum.iter_mut().zip(samples) {
-                    *target += f64::from(sample);
-                }
-                if note.release {
-                    let quiet = samples[0].abs().max(samples[1].abs()) < 1e-5;
-                    voice.quiet = if quiet { voice.quiet + 1 } else { 0 };
-                    voice.released += 1;
-                    if voice.quiet >= quiet_frames || voice.released >= release_frames {
-                        voice.note = None;
+                for (sum, &output) in sums[..count].iter_mut().zip(&signal.output) {
+                    let samples = valid_output(output)?;
+                    for (target, sample) in sum.iter_mut().zip(output) {
+                        *target += sample;
+                    }
+                    if note.release {
+                        let quiet = samples[0].abs().max(samples[1].abs()) < 1e-5;
+                        voice.quiet = if quiet { voice.quiet + 1 } else { 0 };
+                        voice.released += 1;
+                        if voice.quiet >= quiet_frames || voice.released >= release_frames {
+                            voice.note = None;
+                            break;
+                        }
                     }
                 }
             }
-            *output = valid_output(sum)?;
-            self.machine.advance_buffers();
+            for (output, &sum) in self.scratch[index..end].iter_mut().zip(&sums) {
+                *output = valid_output(sum)?;
+            }
+            self.machine.advance_buffers(count);
+            index = end;
         }
         Ok(())
     }
