@@ -42,7 +42,8 @@ pub use delay::reverb_comb_wrap_selftest;
 pub use dynamics::ceiling::{TruePeak as TruePeakMeter, TruePeakCoeffs, true_peak_coeffs};
 pub use metadata::{
     MidiKeyMode, ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain,
-    builtin_default_sidechain_tap_pre, builtin_midi_key_mode, builtin_parameters,
+    builtin_default_sidechain_tap_pre, builtin_midi_key_controls, builtin_midi_key_mode,
+    builtin_parameters,
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,

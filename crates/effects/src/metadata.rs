@@ -81,6 +81,11 @@ pub fn builtin_midi_key_mode(
     }
 }
 
+/// The controls that switch the insert's MIDI key on and off. Nota asks again for every block.
+pub fn builtin_midi_key_controls(kind: u32) -> &'static [usize] {
+    if kind == 19 { &[16, 24] } else { &[] }
+}
+
 /// Whether the control sets up the effect's delay. Only an edit by a person changes it. Lanes,
 /// macros, CV links and controllers leave it alone, as in Nota's `isLatencyConfigurationParam`.
 pub(crate) fn configures_latency(id: &str, parameter: usize) -> bool {

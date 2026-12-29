@@ -1688,6 +1688,16 @@ fn prepare_insert(
             return Err(unsupported(location, "effect rack host sidechain"));
         }
         let state = rack::load(doc, device, RackKind::Audio, location)?;
+        let child_key = |chain: usize, slot: usize, child: &ndms_racks::Child| {
+            crate::midi_keys::key_mode(
+                doc,
+                owner,
+                (id.slot, Some((chain, slot))),
+                child.kind as u32,
+                |index| child.params.get(index).copied(),
+                &state.mappings,
+            )
+        };
         for route in array(owner, "nestedSidechains")? {
             let host = route["host"]
                 .as_u64()
@@ -1703,9 +1713,7 @@ fn prepare_insert(
                 .get(chain)
                 .and_then(|chain| chain.effects.get(child))
                 .ok_or_else(|| invalid(location, "nested sidechain child does not exist"))?;
-            if let Some(mode) = ndms_effects::builtin_midi_key_mode(leaf.kind as u32, |index| {
-                leaf.params.get(index).copied()
-            }) {
+            if let Some(mode) = child_key(chain, child, leaf) {
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
@@ -1717,12 +1725,9 @@ fn prepare_insert(
         }
         for (chain, branch) in state.chains.iter().enumerate() {
             for (slot, child) in branch.effects.iter().enumerate() {
-                let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
-                    child.params.get(index).copied()
-                });
                 if let Some(
                     mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
-                ) = mode
+                ) = child_key(chain, slot, child)
                     && !child.bypassed
                     && !midi_keys.at(id).any(|key| key.child == Some((chain, slot)))
                 {
@@ -1749,9 +1754,15 @@ fn prepare_insert(
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
-    if let Some(mode) = ndms_effects::builtin_midi_key_mode(kind, |index| {
-        device["params"][index].as_f64().map(|value| value as f32)
-    }) {
+    let key = crate::midi_keys::key_mode(
+        doc,
+        owner,
+        (id.slot, None),
+        kind,
+        |index| device["params"][index].as_f64().map(|value| value as f32),
+        &[],
+    );
+    if let Some(mode) = key {
         midi_keys.connect(id, None, device, doc, mode)?;
     }
     let id = ndms_effects::builtin_id(kind);
