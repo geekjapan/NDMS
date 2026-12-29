@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "support/journal.rs"]
+mod journal;
+
 use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
@@ -364,16 +367,7 @@ fn interrupted_count_in_recovers_released_pickups_only_after_callback_acknowledg
         }
         let directory = recorder.directory().to_owned();
         drop(recorder);
-        let recovered = (0..100)
-            .find_map(|_| match recover(&directory) {
-                Ok(recording) => Some(recording),
-                Err(RecordingError::Io { .. }) => {
-                    thread::sleep(Duration::from_millis(5));
-                    None
-                }
-                Err(error) => panic!("{error}"),
-            })
-            .expect("writer releases journal");
+        let recovered = journal::recover_after_drop(&directory).unwrap();
         assert!(recovered.interrupted());
         assert_eq!(recovered.takes().len(), usize::from(completed));
         if completed {
@@ -391,18 +385,13 @@ fn interrupted_take_recovers_complete_audio_without_overwriting_a_bundle() {
     let (mut stream, recorder) = open(scratch.path(), config()).unwrap();
     assert_eq!(stream.audio[0].push(7, 0, &[[0.75; 2]; 8]), 8);
     let directory = recorder.directory().to_owned();
-    assert!(recover(&directory).is_err());
+    assert!(matches!(
+        recover(&directory),
+        Err(RecordingError::Io { path, source })
+            if path == directory.join("lock") && source.kind() == std::io::ErrorKind::WouldBlock
+    ));
     drop(recorder);
-    let recording = (0..100)
-        .find_map(|_| match recover(&directory) {
-            Ok(recording) => Some(recording),
-            Err(RecordingError::Io { .. }) => {
-                thread::sleep(Duration::from_millis(5));
-                None
-            }
-            Err(error) => panic!("{error}"),
-        })
-        .expect("writer releases journal");
+    let recording = journal::recover_after_drop(&directory).unwrap();
     assert!(recording.interrupted());
     assert_eq!(recording.takes()[0].frame_count, 8);
     assert_eq!(
@@ -789,16 +778,7 @@ fn recovery_retains_streamed_gaps_across_multiple_reopens() {
     assert_eq!(stream.audio[1].push(7, 0, &[[0.5; 2]; 5]), 5);
     let journal = recorder.directory().to_owned();
     drop(recorder);
-    let first = (0..100)
-        .find_map(|_| match recover(&journal) {
-            Ok(take) => Some(take),
-            Err(RecordingError::Io { .. }) => {
-                thread::sleep(Duration::from_millis(5));
-                None
-            }
-            Err(error) => panic!("{error}"),
-        })
-        .unwrap();
+    let first = journal::recover_after_drop(&journal).unwrap();
     let second = recover(&journal).unwrap();
     for recording in [first, second] {
         let take = &recording.takes()[0];
@@ -1487,18 +1467,7 @@ fn interrupted_project_loop_recovery_leaves_unrecorded_space_between_partial_pas
         .collect::<Vec<_>>();
     assert_eq!(stream.audio[0].push(7, 300, &samples), 150);
     drop(recorder);
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let recovered = loop {
-        match recover(&journal) {
-            Err(RecordingError::Io { path, .. })
-                if path == journal.join("lock") && std::time::Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(1));
-            }
-            result => break result.unwrap(),
-        }
-    };
+    let recovered = journal::recover_after_drop(&journal).unwrap();
     assert!(recovered.interrupted());
     assert!(!journal.join("stop.json").exists());
     let spans = recovered

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "support/journal.rs"]
+mod journal;
+
 use ndms_project::ProjectDocument;
 use ndms_recording::{RecordingConfig, RecordingError, open, open_with_manual_tempo, recover};
 use ndms_session::ProjectSession;
@@ -351,15 +354,7 @@ fn interrupted_writer_persists_detected_session_loss_without_a_stop_marker() {
     assert!(stream.session.change(GENERATION, 0, 0, Some(0)));
     stream.session.invalidate();
     drop(recorder);
-    let result = (0..100)
-        .find_map(|_| match recover(&directory) {
-            Err(RecordingError::Io { .. }) => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                None
-            }
-            result => Some(result),
-        })
-        .expect("writer releases journal");
+    let result = journal::recover_after_drop(&directory);
     assert!(!directory.join("stop.json").exists());
     assert!(
         matches!(result, Err(RecordingError::EventLoss(stats)) if stats.dropped_session_events == 1)
@@ -440,17 +435,7 @@ fn interrupted_mixed_recording_journals_midi_overflow_after_session_loss() {
     assert!(recorder.stats().dropped_midi_events > 0);
     let midi_loss_written_while_recording = loss_written("dropped_midi_events");
     drop(recorder);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let result = loop {
-        match recover(&directory) {
-            Err(RecordingError::Io { path, .. })
-                if path == directory.join("lock") && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(1));
-            }
-            result => break result,
-        }
-    };
+    let result = journal::recover_after_drop(&directory);
     assert!(!directory.join("stop.json").exists());
     assert!(matches!(result, Err(RecordingError::EventLoss(stats))
             if stats.dropped_session_events == 1 && stats.dropped_midi_events > 0));
