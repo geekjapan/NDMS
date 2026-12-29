@@ -390,10 +390,7 @@ impl Snapshot {
                 DeviceKind::Midi => {
                     let kind =
                         *ndms_midi_effects::MidiEffectKind::ALL.get(usize::try_from(code).ok()?)?;
-                    if !kind.automation_parameter_supported(param)
-                        || (kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                            && matches!(param, 0 | 3))
-                    {
+                    if !kind.automation_parameter_supported(param) {
                         return None;
                     }
                 }
