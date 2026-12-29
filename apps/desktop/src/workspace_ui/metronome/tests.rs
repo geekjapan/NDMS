@@ -141,6 +141,7 @@ fn transport_fit_leaves_a_live_click_preview_request_alone() {
                 app: &mut app,
                 clock,
                 blocked: false,
+                tempo_blocked: false,
                 collapsed: false,
                 overrides: 0,
                 now: 0.0,

@@ -318,7 +318,7 @@ impl super::RecordingState {
 impl Desktop {
     /// Whether the running take continues through a tempo change. Every other recording keeps
     /// the revision it started from until it has landed.
-    fn take_follows_tempo(&self) -> bool {
+    pub(crate) fn take_follows_tempo(&self) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -446,7 +446,8 @@ impl Desktop {
         gesture: Option<Gesture>,
         ctx: &Context,
     ) -> bool {
-        if self.recording.busy() || self.modal.is_some() || self.settings.is_open() {
+        let held = self.recording.busy() && !self.take_follows_tempo();
+        if held || self.modal.is_some() || self.settings.is_open() {
             self.tempo_recording.cancel();
             return false;
         }

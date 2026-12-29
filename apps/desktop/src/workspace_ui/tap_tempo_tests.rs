@@ -295,6 +295,68 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
 }
 
 #[test]
+fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_tempo() {
+    for held in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "transport":{"bpm":120,"loopOn":held,"loopStart":0,"loopEnd":64},
+                "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+            }))
+            .unwrap();
+        let mut ui = TransportUi::new(document);
+        ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        ui.app.playback.connect_recording_test_clock(session);
+        ui.app.dispatch(
+            Action::Recording(crate::record::RecordingAction::Start),
+            &ui.ctx,
+        );
+        assert!(ui.app.recording.capturing());
+        // The take opens on the first callback.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while (ui.app.playback.input_clock()).is_none_or(|(_, frame)| frame < 4_800) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        ui.app.recording_tick(&ui.ctx);
+
+        let output = ui.frame(0.0, vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let (_, field) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Tempo in BPM"))
+            .unwrap();
+        assert_eq!(field.is_disabled(), held);
+        let rect = field.bounds().unwrap();
+        let from = pos2(
+            (rect.x0 + rect.x1) as f32 / 2.0,
+            (rect.y0 + rect.y1) as f32 / 2.0,
+        );
+        let to = from - vec2(0.0, 40.0);
+        ui.frame(0.1, vec![Event::PointerMoved(from), pointer(from, true)]);
+        ui.frame(0.2, vec![Event::PointerMoved(to)]);
+        ui.app.recording_tick(&ui.ctx);
+        ui.frame(0.3, vec![pointer(to, false)]);
+        ui.app.recording_tick(&ui.ctx);
+        assert!(ui.app.recording.capturing());
+        let bpm = ui.bpm();
+        assert_eq!(bpm > 120.0, !held, "{bpm} BPM");
+
+        ui.app.dispatch(Action::Stop, &ui.ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while ui.app.recording.capturing() {
+            ui.app.recording_tick(&ui.ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(ui.bpm(), bpm);
+    }
+}
+
+#[test]
 fn f2090_transport_menu_scale_applies_and_round_trips_the_appearance_preference() {
     fn node(output: &FullOutput, label: &str) -> (NodeId, Rect) {
         let (id, node) = output
