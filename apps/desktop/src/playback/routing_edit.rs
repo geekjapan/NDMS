@@ -114,7 +114,14 @@ impl RoutingEdit {
             && same_except(
                 before,
                 after,
-                &["tracks", "transport", "master", "mixer", "session"],
+                &[
+                    "tracks",
+                    "transport",
+                    "master",
+                    "mixer",
+                    "session",
+                    "midiOutputRoles",
+                ],
             )
             && same_session(&before["session"], &after["session"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
@@ -122,10 +129,19 @@ impl RoutingEdit {
             && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
             && same_cv_links(&before["master"]["cvLinks"], &after["master"]["cvLinks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                // Replacing an External MIDI destination changes only its output wire.
+                let instrument = &old["instrument"];
+                if instrument != &next["instrument"]
+                    && (instrument["kind"] != 19
+                        || !same_except(instrument, &next["instrument"], &["externalMidi"]))
+                {
+                    return false;
+                }
                 same_except(
                     old,
                     next,
                     &[
+                        "instrument",
                         "volume",
                         "pan",
                         "mute",

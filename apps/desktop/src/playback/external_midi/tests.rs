@@ -388,3 +388,80 @@ fn routing_mute_keeps_the_other_port_playing_without_retriggering() {
     until(|| log.lock().unwrap().contains(&(-7, 0x208f_3e00)));
     assert_eq!(log.lock().unwrap().len(), 4);
 }
+
+#[test]
+fn editing_a_destination_and_undoing_it_leave_the_other_track_sounding() {
+    let ctx = Context::default();
+    let mut session = session();
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    for id in [2, -7] {
+        playback.set_midi_output_enabled(&session, Some(&inventory()), id, true);
+    }
+    playback
+        .prepare_test_output(&ctx, &session, Some(0.))
+        .unwrap();
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    until(|| log.lock().unwrap().len() == 2);
+    let track = session.track_id(0).unwrap();
+    let destination = ExternalMidiDestination::Port {
+        uid: "-7".into(),
+        name: "Twin".into(),
+        channel: 4,
+    };
+    let mut expected_off = (2, 0x2082_3c00);
+    for (step, (port, channel)) in [(-7, 3u32), (2, 2), (-7, 3)].into_iter().enumerate() {
+        let before = super::super::RoutingEdit::before(&session);
+        match step {
+            0 => session
+                .apply_manual(
+                    session.stamp(),
+                    &[Command::SetExternalMidi {
+                        track,
+                        destination: destination.clone(),
+                    }],
+                )
+                .unwrap(),
+            1 => session.undo(session.stamp()).unwrap(),
+            _ => session.redo(session.stamp()).unwrap(),
+        };
+        let change = crate::Desktop::classify_edit(Some(before), &session, playback.playing, false);
+        playback.update_graph_for_change(&ctx, &session, change);
+        wait_for_graph(&mut playback, &ctx, &mut session);
+        until(|| log.lock().unwrap().contains(&expected_off));
+        let pitch = 72 + step as u8;
+        let live = LiveMidiEvent::new(MidiWireEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::NoteOn {
+                note_id: 500 + step as u64,
+                pitch,
+                velocity: 1.,
+            },
+        });
+        playback
+            .output
+            .as_mut()
+            .unwrap()
+            .control()
+            .enqueue_live_midi(stamp(&session), &[live])
+            .unwrap();
+        let data = (channel << 16) | (u32::from(pitch) << 8);
+        until(|| log.lock().unwrap().contains(&(port, 0x2090_007f | data)));
+        expected_off = (port, 0x2080_0000 | data);
+        let words = log.lock().unwrap().clone();
+        assert!(
+            !words.contains(&(-7, 0x208f_3e00)),
+            "unexpected release {words:x?}"
+        );
+        assert_eq!(words.len(), 4 + 2 * step, "unexpected replay {words:x?}");
+    }
+    playback.stop();
+    until(|| {
+        let words = log.lock().unwrap();
+        words.contains(&expected_off) && words.contains(&(-7, 0x208f_3e00))
+    });
+    assert_eq!(log.lock().unwrap().len(), 10);
+}
