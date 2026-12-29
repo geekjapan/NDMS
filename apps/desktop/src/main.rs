@@ -407,6 +407,7 @@ enum Action {
     ToggleFollowPlayhead,
     ShowPlayhead,
     ArrangementCommand(arrangement::ArrangementCommand),
+    MoveSession(palette::SessionStep),
     ArrangementNotice(String),
     ToggleAutomationMode,
     MetronomePreset {
@@ -587,6 +588,7 @@ struct Desktop {
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
     palette: Option<palette::Palette>,
+    session_bus_scene: Option<(u64, usize)>,
     palette_usage: palette::Usage,
     palette_host: egui::ViewportId,
     palette_return_focus: Option<egui::Id>,
@@ -810,6 +812,7 @@ impl Desktop {
             script_scene_capture: None,
             scripts_visible: false,
             palette: None,
+            session_bus_scene: None,
             palette_usage: Default::default(),
             palette_host: egui::ViewportId::ROOT,
             palette_return_focus: None,
@@ -3310,6 +3313,7 @@ impl Desktop {
             Action::OpenScripts => self.scripts_visible = true,
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
+            Action::MoveSession(step) => self.move_session_selection(step, ctx),
             Action::RunPaletteCommand(command, stamp, host) => {
                 self.run_palette_command(command, stamp, host, ctx);
             }
@@ -5136,6 +5140,17 @@ impl Desktop {
                 }
             }
             if let Some(workspace) = &mut self.workspace {
+                if self.view == View::Session
+                    && !popup_open
+                    && input.focused
+                    && !input.events.contains(&Event::WindowFocused(false))
+                {
+                    for (step, shortcut, ..) in palette::SessionStep::ALL {
+                        if shortcuts.consume(input, shortcut) {
+                            actions.push(Action::MoveSession(step));
+                        }
+                    }
+                }
                 if arrangement_visible
                     && !popup_open
                     && input.focused

@@ -1104,7 +1104,10 @@ impl crate::Desktop {
                 return;
             }
             SessionTrack(_) | Scene(_) | SurfaceChannel(_) if self.view != View::Session => return,
-            Track(direction) | SessionTrack(direction) | SurfaceChannel(direction) => {
+            SessionTrack(direction) => {
+                Action::MoveSession(crate::palette::SessionStep::Track(direction))
+            }
+            Track(direction) | SurfaceChannel(direction) => {
                 let (order, selection) = if self.view == View::Session {
                     (
                         self.studio.controller_track_order(ctx, &workspace.session),
@@ -1157,37 +1160,10 @@ impl crate::Desktop {
                 return;
             }
             Scene(direction) => {
-                self.dispatch_profile_action(ctx, Jog(i16::from(direction)));
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(direction.into()))
             }
             Jog(steps) if self.view == View::Session => {
-                let move_scene = |scene: usize| {
-                    scene
-                        .saturating_add_signed(isize::from(steps.clamp(-8, 8)))
-                        .min(studio::scene_count(&workspace.session).saturating_sub(1))
-                };
-                let target = match self.studio.session_selection(&workspace.session) {
-                    Some(SessionSelection::Slot { track, scene }) => SessionSelection::Slot {
-                        track,
-                        scene: move_scene(scene),
-                    },
-                    Some(SessionSelection::Scene(scene)) => {
-                        SessionSelection::Scene(move_scene(scene))
-                    }
-                    None => {
-                        let Some(track) = workspace.selected_track() else {
-                            return;
-                        };
-                        SessionSelection::Slot {
-                            track,
-                            scene: move_scene(0),
-                        }
-                    }
-                };
-                self.studio
-                    .set_session_selection(&workspace.session, target);
-                ctx.request_repaint();
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(steps.clamp(-8, 8)))
             }
             ToggleSlot if self.view == View::Session => {
                 self.toggle_profile_session_selection(ctx);

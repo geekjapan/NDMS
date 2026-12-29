@@ -378,7 +378,6 @@ impl StudioState {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn controller_track_order(
         &mut self,
         ctx: &egui::Context,

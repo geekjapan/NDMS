@@ -5,6 +5,7 @@ use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
 mod replacement;
+mod session;
 
 fn desktop(ctx: &Context) -> Desktop {
     theme::install_offscreen(ctx, false);

@@ -18,7 +18,9 @@ use crate::{Action, Desktop, View, Workspace, theme};
 mod devices;
 mod search;
 mod semantic;
+mod session;
 pub(crate) use devices::{Insert, UndoNotice};
+pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
     generation: u64,
@@ -257,6 +259,7 @@ pub(crate) enum SettingsPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandardCommand {
     Arrangement(crate::arrangement::ArrangementCommand),
+    MoveSession(SessionStep),
     Undo,
     Redo,
     Metronome,
@@ -384,6 +387,8 @@ impl StandardCommand {
             Self::Redo if workspace.session.can_redo() => Action::Redo,
             Self::Redo => return Err("Nothing to redo"),
             Self::Arrangement(command) => Action::ArrangementCommand(command),
+            Self::MoveSession(step) if desktop.view == View::Session => Action::MoveSession(step),
+            Self::MoveSession(_) => return Err("Open the Session view first."),
             Self::Metronome => Action::ToggleMetronome,
             Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
             Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
@@ -1015,6 +1020,15 @@ impl Desktop {
             }
         };
         let standard_commands = StandardCommand::ALL.map(standard_item);
+        let session_commands = SessionStep::ALL.map(|(step, shortcut, name, aliases)| {
+            standard_item((
+                StandardCommand::MoveSession(step),
+                name,
+                "Session",
+                aliases,
+                Some(shortcut),
+            ))
+        });
         let arrangement_commands =
             crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
                 standard_item((
@@ -1054,6 +1068,7 @@ impl Desktop {
                 .into_iter()
                 .chain(standard_commands)
                 .chain(arrangement_commands)
+                .chain(session_commands)
                 .chain(envelope_commands)
                 .filter(|item| {
                     !settings_only

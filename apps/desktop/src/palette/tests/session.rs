@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::settings::SessionGridOrientation;
+use crate::studio::SessionSelection::{self, Scene, Slot};
+
+fn grid(ctx: &Context) -> Desktop {
+    let mut app = desktop(ctx);
+    let document=ndms_project::ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"sceneCount":3,
+        "tracks":[{"type":1,"name":"First"},{"type":0,"name":"Second"},{"type":2,"name":"Reverb","returnIndex":0}]
+    })).unwrap();
+    app.workspace = Some(Workspace::new(document, ctx, false));
+    app.view = View::Session;
+    frame(&mut app, ctx, vec![]);
+    app
+}
+
+fn command(app: &mut Desktop, ctx: &Context, query: &str) {
+    open(app, ctx);
+    frame(app, ctx, vec![egui::Event::Text(format!(">{query}"))]);
+    let (_, actions) = frame(app, ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1, "{query}");
+    for action in actions {
+        app.dispatch(action, ctx);
+    }
+}
+
+fn selected(app: &Desktop) -> Option<SessionSelection> {
+    app.studio
+        .session_selection(&app.workspace.as_ref().unwrap().session)
+}
+
+#[test]
+fn session_commands_follow_tracks_and_scenes_in_both_orientations_without_launching() {
+    for orientation in [SessionGridOrientation::Down, SessionGridOrientation::Across] {
+        let ctx = Context::default();
+        let mut app = grid(&ctx);
+        app.settings.current.session_grid = orientation;
+        let workspace = app.workspace.as_ref().unwrap();
+        let before = workspace.session.stamp();
+        let first = workspace.session.track_id(0).unwrap();
+        let second = workspace.session.track_id(1).unwrap();
+        let bus = workspace.session.track_id(2).unwrap();
+        for (query, expected) in [
+            (
+                "session.selectDown",
+                Slot {
+                    track: first,
+                    scene: 1,
+                },
+            ),
+            ("session.selectLeft", Scene(1)),
+            ("Select previous scene", Scene(0)),
+            ("session.selectUp", Scene(0)),
+            ("Select next scene", Scene(1)),
+            (
+                "Select next track",
+                Slot {
+                    track: first,
+                    scene: 1,
+                },
+            ),
+            (
+                "session.selectRight",
+                Slot {
+                    track: second,
+                    scene: 1,
+                },
+            ),
+        ] {
+            command(&mut app, &ctx, query);
+            assert_eq!(selected(&app), Some(expected), "{query}");
+        }
+        for (query, expected) in [
+            ("session.selectRight", Some(bus)),
+            ("session.selectDown", Some(bus)),
+            ("session.selectRight", None),
+            ("session.selectRight", None),
+            ("session.selectLeft", Some(bus)),
+        ] {
+            command(&mut app, &ctx, query);
+            let workspace = app.workspace.as_ref().unwrap();
+            assert_eq!(workspace.selected_track(), expected, "{query}");
+            assert_eq!(workspace.arrangement.master_selected, expected.is_none());
+            assert_eq!(selected(&app), None);
+        }
+        command(&mut app, &ctx, "session.selectLeft");
+        assert_eq!(
+            selected(&app),
+            Some(Slot {
+                track: second,
+                scene: 1
+            })
+        );
+        command(&mut app, &ctx, "Select previous track");
+        assert_eq!(
+            selected(&app),
+            Some(Slot {
+                track: first,
+                scene: 1
+            })
+        );
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+        assert!(!app.playback.playing);
+    }
+}
+
+#[test]
+fn session_steps_require_session_view_at_search_and_dispatch() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">session.selectRight".into())],
+    );
+    assert!(!node(&nodes, "Select next track   ·   Session").is_disabled());
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1);
+    app.view = View::Arrangement;
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert_eq!(selected(&app), None);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">session.selectRight".into())],
+    );
+    assert!(node(&nodes, "Select next track   ·   Session").is_disabled());
+    node(&nodes, "Open the Session view first.");
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn remapped_session_steps_use_primary_and_alternative_and_yield_to_palette_and_ime() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+    let chord = |key| egui::KeyboardShortcut::new(modifiers, key);
+    app.settings.current = serde_json::from_value(json!({
+        "shortcuts":{"session.selectDown":chord(Key::K),"session.selectRight":chord(Key::L),
+            "session.selectUp":chord(Key::I)},
+        "alternate_shortcuts":{"session.selectLeft":chord(Key::J)}
+    }))
+    .unwrap();
+    let workspace = app.workspace.as_ref().unwrap();
+    let first = workspace.session.track_id(0).unwrap();
+    let second = workspace.session.track_id(1).unwrap();
+    for (letter, track, scene) in [
+        (Key::L, second, 0),
+        (Key::K, second, 1),
+        (Key::J, first, 1),
+        (Key::I, first, 0),
+    ] {
+        let (_, actions) = frame(&mut app, &ctx, vec![key(letter, modifiers)]);
+        assert_eq!(actions.len(), 1, "{letter:?}");
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        assert_eq!(selected(&app), Some(Slot { track, scene }));
+    }
+    app.ime_active = true;
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::L, modifiers)])
+            .1
+            .is_empty()
+    );
+    app.ime_active = false;
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">session.selectLeft".into())],
+    );
+    node(
+        &nodes,
+        &format!(
+            "Select previous track   ·   Session {}",
+            ctx.format_shortcut(&chord(Key::J))
+        ),
+    );
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::L, modifiers)])
+            .1
+            .is_empty()
+    );
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    app.view = View::Arrangement;
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::L, modifiers)])
+            .1
+            .is_empty()
+    );
+}
