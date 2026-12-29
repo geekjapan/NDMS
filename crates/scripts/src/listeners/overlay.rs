@@ -33,6 +33,21 @@ impl Overlay {
 }
 
 impl ListenerSession {
+    /// An explicit tempo write takes over automation even at the nominal project BPM.
+    pub fn preview_tempo(&self, session: &ProjectSession) -> Option<f64> {
+        self.preview(session)?;
+        self.preview
+            .as_ref()?
+            .batches
+            .iter()
+            .rev()
+            .flat_map(|batch| batch.changes.iter().rev())
+            .find_map(|change| match change.command {
+                Command::SetTempo { bpm } => Some(bpm),
+                _ => None,
+            })
+    }
+
     // Keep commands in invocation order. Solo can depend on an earlier mute.
     // A manual edit to the underlying control always takes precedence.
     fn carry(
@@ -114,7 +129,7 @@ impl ListenerSession {
         Ok(())
     }
 
-    fn after_keep(&mut self, session: &ProjectSession, targets: &[Target]) {
+    fn rebase(&mut self, session: &ProjectSession, targets: &[Target]) {
         let (retained, commands) = self.carry(session, targets);
         if !commands.is_empty()
             && let Ok(preview) = session.preview(session.stamp(), &commands)
@@ -123,6 +138,30 @@ impl ListenerSession {
         } else {
             self.clear_preview();
         }
+    }
+
+    /// An explicit edit back to the stored value can leave the revision unchanged.
+    /// Release only the controls the user touched, including the shared mute/solo state.
+    pub fn release_manual_controls(
+        &mut self,
+        session: &ProjectSession,
+        commands: &[Command],
+    ) -> bool {
+        if self.preview(session).is_none() {
+            return false;
+        }
+        let targets: Vec<_> = commands.iter().filter_map(Target::of).collect();
+        if !self.preview.as_ref().is_some_and(|overlay| {
+            overlay
+                .batches
+                .iter()
+                .flat_map(|batch| &batch.changes)
+                .any(|change| targets.contains(&change.target))
+        }) {
+            return false;
+        }
+        self.rebase(session, &targets);
+        true
     }
 
     /// Retain untouched live controls only within the project and review that created them.
@@ -135,7 +174,7 @@ impl ListenerSession {
             return Err(ScriptError::Cancelled);
         }
         self.review.verify_session(session)?;
-        self.after_keep(session, &[]);
+        self.rebase(session, &[]);
         Ok(())
     }
 
@@ -147,7 +186,7 @@ impl ListenerSession {
     ) -> Result<RunResult, ScriptError> {
         let targets: Vec<_> = staged.commands.iter().filter_map(Target::of).collect();
         let result = host.commit_run(session, staged, &self.cancel, None)?;
-        self.after_keep(session, &targets);
+        self.rebase(session, &targets);
         Ok(result)
     }
 }

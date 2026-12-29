@@ -769,6 +769,7 @@ impl Desktop {
         } else {
             intent
         };
+        let listener_faders = !self.scripts.mix_previews(&workspace.session).is_empty();
         let hardware = match intent {
             Intent::Existing | Intent::Rolling => {
                 if self.recording.settings.session_slots {
@@ -790,10 +791,21 @@ impl Desktop {
             }
         };
         self.midi_monitor.cancel_profile_setup();
-        if !hardware {
-            return self.start_intent(stamp, intent);
+        if listener_faders {
+            self.playback.clear_mix_previews();
         }
-        let receive = self.request_recording_permission(ctx)?;
+        self.scripts.stop_event_watch();
+        let receive = if hardware {
+            self.request_recording_permission(ctx)?
+        } else if self.playback.listener_restore_pending() {
+            // No input permission is required. Wait only for the original playback clock.
+            self.recording.permission_attempt = self.recording.permission_attempt.wrapping_add(1);
+            let (send, receive) = mpsc::channel();
+            let _ = send.send(Ok(()));
+            receive
+        } else {
+            return self.start_intent(stamp, intent);
+        };
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
     }
@@ -1054,6 +1066,19 @@ impl Desktop {
             };
         }
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
+            if self.playback.listener_restore_pending() {
+                if !self.playback.preparing
+                    && let Some(error) = &self.playback.error
+                {
+                    self.recording.message =
+                        Some(format!("Could not restore playback for recording. {error}"));
+                    self.recording.phase = Phase::Idle;
+                    self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Unavailable));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                }
+                return;
+            }
             let (expected, intent) = (*expected, *intent);
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1453,7 +1478,7 @@ impl RecordingState {
                 ui.label(if matches!(self.phase, Phase::Preparing(..)) {
                     "Preparing the armed track…"
                 } else {
-                    "Waiting for microphone permission…"
+                    "Preparing recording…"
                 });
                 if ui.add(quiet_button("Cancel recording")).clicked() {
                     actions.push(Action::Recording(RecordingAction::Stop));

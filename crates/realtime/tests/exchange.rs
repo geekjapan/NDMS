@@ -69,11 +69,15 @@ fn revision(revision: u64) -> GraphStamp {
 }
 
 fn session_renderer() -> Renderer {
+    session_renderer_at(120)
+}
+
+fn session_renderer_at(bpm: u32) -> Renderer {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
             "sceneCount": 2,
-            "transport": { "bpm": 120 },
+            "transport": { "bpm": bpm },
             "session": { "launchQuant": 0.01, "scenes": [{ "index": 1, "tempo": 90 }] },
             "tracks": [{
                 "type": 1,
@@ -1531,6 +1535,103 @@ fn full_queues_preserve_transport_and_allow_retry() {
         Err(PublishError::Closed)
     );
     assert_eq!(control.snapshot().rejected, 2);
+}
+
+#[test]
+fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    let mut frames = [[0.; 2]; 512];
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut frames);
+    let before = control.snapshot();
+    assert!(before.session_slots_active);
+    while control.poll_session_receipt().is_some() {}
+    let mut beat = before.session_beat;
+    for (bpm, stamp) in [(180, FIRST), (120, FIRST), (160, revision(1))] {
+        if stamp == FIRST {
+            control
+                .publish_listener_preview(stamp, session_renderer_at(bpm), true)
+                .unwrap();
+        } else {
+            control
+                .publish_listener_tempo(stamp, session_renderer_at(bpm))
+                .unwrap();
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        let after = control.snapshot();
+        beat += frames.len() as f64 * f64::from(bpm) / (60. * f64::from(RATE));
+        eprintln!(
+            "listener bpm={bpm} beat={} position={} peak={:?}",
+            after.session_beat, after.position, after.peak
+        );
+        assert_eq!(after.stamp, stamp);
+        assert_eq!(after.session_bpm, f64::from(bpm));
+        assert!((after.session_beat - beat).abs() < 1e-9);
+        assert!(after.session_slots_active);
+        assert!(after.peak[0] > 1e-3);
+        let read = control.read_slot(stamp, 0).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, read);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::SlotState {
+                track: 0,
+                pending: None,
+                active: Some(0),
+                position_millibeats: Some((beat * 1000.).round() as u64),
+                frame: after.position,
+            }
+        );
+    }
+    // A normal project replacement still drops the outgoing launches.
+    control
+        .publish_preserving_beat(revision(2), session_renderer_at(150))
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(!control.snapshot().session_slots_active);
+    assert_eq!(control.snapshot().peak, [0.; 2]);
+}
+
+#[test]
+fn listener_preview_requires_the_current_idle_graph_and_preserves_a_held_slot() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    let mut frames = [[0.; 2]; 512];
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut frames);
+    assert!(control.snapshot().session_slots_active);
+    assert_eq!(
+        control.publish_listener_preview(revision(1), session_renderer(), false),
+        Err(PublishError::Stale)
+    );
+    control
+        .publish_listener_preview(FIRST, session_renderer(), false)
+        .unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), false),
+        Err(PublishError::Stale)
+    );
+    assert!(control.listener_preview_pending());
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(!control.listener_preview_pending());
+    let continued = control.snapshot();
+    assert_eq!(continued.stamp, FIRST);
+    assert_eq!(continued.position, 1024);
+    assert!(continued.session_slots_active && continued.peak[0] > 1e-3);
+    let _capture = control
+        .start_bus_capture(FIRST, NodeId::Master, 4096)
+        .unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), true),
+        Err(PublishError::Recording)
+    );
+    control.publish(revision(1), session_renderer()).unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), false),
+        Err(PublishError::Stale)
+    );
 }
 
 #[test]

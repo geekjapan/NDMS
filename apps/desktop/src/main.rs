@@ -645,6 +645,7 @@ struct Desktop {
     scripts: scripting::ScriptPanel,
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
+    listener_controls_visible: bool,
     palette: Option<palette::Palette>,
     session_bus_scene: Option<(u64, usize)>,
     palette_usage: palette::Usage,
@@ -875,6 +876,7 @@ impl Desktop {
             scripts: scripting::ScriptPanel::with_state_root(state_root),
             script_scene_capture: None,
             scripts_visible: false,
+            listener_controls_visible: false,
             palette: None,
             session_bus_scene: None,
             palette_usage: Default::default(),
@@ -1809,6 +1811,12 @@ impl Desktop {
             accepted = result.is_ok();
             result
         });
+        if accepted
+            && manual
+            && let Some(workspace) = &self.workspace
+        {
+            self.scripts.manual_controls(&workspace.session, commands);
+        }
         if accepted
             && let Some(previous) = previous
             && let Some(workspace) = self.workspace.as_ref()
@@ -4426,6 +4434,22 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        self.poll_panel_events(ctx);
+        if let Some(workspace) = &mut self.workspace {
+            self.listener_controls_visible = self
+                .scripts
+                .show_listener_controls(workspace, self.listener_controls_visible);
+            let session = &workspace.session;
+            self.playback.sync_listener_graph(
+                ctx,
+                session,
+                &workspace.song.tempo,
+                self.scripts.listener_graph(session),
+            );
+        }
+    }
+
+    fn poll_panel_events(&mut self, ctx: &Context) {
         let browser = self.poll_browser(ctx);
         // Browser actions can withdraw a preset without changing the project stamp.
         self.sync_script_views();
@@ -4444,7 +4468,8 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
-        self.scripts.poll_with_transport(
+        let before_script = workspace.session.stamp();
+        let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
             ScriptTransport {
@@ -4458,7 +4483,14 @@ impl Desktop {
             &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
-            self.revision_changed(ctx);
+            self.revision_changed_for_graph(
+                ctx,
+                if previous == before_script {
+                    change
+                } else {
+                    GraphChange::Replace
+                },
+            );
         }
         if let Some(landed) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace

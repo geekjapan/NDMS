@@ -215,6 +215,7 @@ struct Graph {
     render_stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
+    listener_applied: Option<Arc<AtomicBool>>,
     hosted_attach: Option<Arc<AttachClaim>>,
     external_routes_from: Option<GraphStamp>,
     notes_from: Option<GraphStamp>,
@@ -226,6 +227,7 @@ struct Graph {
 enum GraphPosition {
     Sample,
     Beat,
+    ListenerTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -624,6 +626,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         render_stamp: stamp,
         renderer,
         position: GraphPosition::Sample,
+        listener_applied: None,
         hosted_attach: None,
         external_routes_from: None,
         notes_from: None,
@@ -675,6 +678,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             intent,
             hosted_attach: None,
             pending_hosted_attach: None,
+            listener_applied: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -726,6 +730,7 @@ pub struct Control {
     intent: Intent,
     hosted_attach: Option<Arc<()>>,
     pending_hosted_attach: Option<PendingHostedAttach>,
+    listener_applied: Option<Arc<AtomicBool>>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -903,6 +908,55 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Replace a listener's temporary mix or transport on the current revision.
+    /// The caller keeps track order, devices and media unchanged. A changed loop
+    /// needs a seek at the current beat to arm the replacement window.
+    pub fn publish_listener_preview(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        transport_changed: bool,
+    ) -> Result<(), PublishError> {
+        self.finish_hosted_attach();
+        self.check_current_graph(stamp)?;
+        if self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        let position = if transport_changed {
+            GraphPosition::ListenerTempo
+        } else {
+            GraphPosition::Routing
+        };
+        self.queue_graph(
+            stamp,
+            renderer,
+            position,
+            None,
+            Some(Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    /// A listener replacement has the same stamp as its predecessor. A recorder
+    /// needs the first completed block on the restored clock before it can arm.
+    pub fn listener_preview_pending(&self) -> bool {
+        self.listener_applied
+            .as_ref()
+            .is_some_and(|applied| !applied.load(Acquire))
+    }
+
+    /// A kept listener changes the revision. Its transport changes leave the
+    /// launched slots intact, unlike an arbitrary project edit at the same beat.
+    pub fn publish_listener_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.recording_blocks_hosted_attach() || self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+    }
+
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
     pub fn publish_strata_tempo(
         &mut self,
@@ -1025,7 +1079,7 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<HostedAttachRequest, PublishError> {
         self.finish_hosted_attach();
-        self.check_hosted_attach(stamp)?;
+        self.check_current_graph(stamp)?;
         let identity = Arc::new(());
         self.hosted_attach = Some(identity.clone());
         Ok(HostedAttachRequest {
@@ -1048,7 +1102,7 @@ impl Control {
             return Err(PublishError::Stale);
         }
         self.hosted_attach = None;
-        self.check_hosted_attach(request.stamp)?;
+        self.check_current_graph(request.stamp)?;
         let receipt = HostedAttachReceipt {
             claim: Arc::new(AttachClaim {
                 outcome: AtomicU8::new(ATTACH_PENDING),
@@ -1061,6 +1115,7 @@ impl Control {
             renderer,
             GraphPosition::Sample,
             Some(receipt.clone()),
+            None,
         )?;
         Ok(receipt)
     }
@@ -1095,7 +1150,7 @@ impl Control {
                 .is_some_and(|(_, outcome)| outcome.is_none())
     }
 
-    fn check_hosted_attach(&self, stamp: GraphStamp) -> Result<(), PublishError> {
+    fn check_current_graph(&self, stamp: GraphStamp) -> Result<(), PublishError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(PublishError::Closed);
         }
@@ -1126,7 +1181,7 @@ impl Control {
                 PublishError::Closed
             });
         }
-        self.queue_graph(stamp, renderer, position, None)
+        self.queue_graph(stamp, renderer, position, None, None)
     }
 
     fn queue_graph(
@@ -1135,6 +1190,7 @@ impl Control {
         renderer: Renderer,
         position: GraphPosition,
         hosted_attach: Option<HostedAttachReceipt>,
+        listener_applied: Option<Arc<AtomicBool>>,
     ) -> Result<(), PublishError> {
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
@@ -1170,6 +1226,7 @@ impl Control {
                 render_stamp,
                 renderer,
                 position,
+                listener_applied: listener_applied.clone(),
                 hosted_attach: hosted_attach
                     .as_ref()
                     .map(|receipt| Arc::clone(&receipt.claim)),
@@ -1186,6 +1243,7 @@ impl Control {
                 return Ok(());
             }
             self.pending_hosted_attach = None;
+            self.listener_applied = listener_applied;
             self.live.receipts = controllers;
             Ok(())
         } else {
@@ -2198,14 +2256,15 @@ impl AudioEndpoint {
             } else {
                 Ok(true)
             };
-            let cold_strata = can_defer
-                && matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+            let cold_tempo = can_defer
+                && (matches!(graph.position, GraphPosition::ListenerTempo)
+                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
-                        && current.renderer.has_strata(effect))
+                        && current.renderer.has_strata(effect)))
                 && !graph
                     .renderer
                     .strata_tempo_session_pages_ready(&current.renderer);
-            if can_defer && (matches!(attach_ready, Ok(false)) || cold_strata) {
+            if can_defer && (matches!(attach_ready, Ok(false)) || cold_tempo) {
                 // Polling commands does not consume a device buffer.
                 self.graph_page_wait += u8::from(frames != 0);
                 break;
@@ -2379,6 +2438,13 @@ impl AudioEndpoint {
                                     !matches!(graph.position, GraphPosition::Session),
                                 );
                             }
+                        }),
+                    )),
+                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph
+                                .renderer
+                                .continue_session_tempo_from(&mut current.renderer);
                         }),
                     )),
                     GraphPosition::StrataTempo {
@@ -2918,6 +2984,11 @@ impl AudioEndpoint {
         let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
         self.shared.snapshot.write(snapshot.words());
+        if let Some(applied) = &graph.listener_applied
+            && !applied.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            applied.store(true, Release);
+        }
         self.count_in.report();
         if let Some(began) = hybrid_began {
             // A stop, count-in or render fault can finish the callback without
