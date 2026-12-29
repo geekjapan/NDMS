@@ -136,6 +136,15 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     }
     let remaining = frame(&mut app, vec![]);
     assert!(!text_is_painted(&remaining, "C4"));
+
+    click(&mut app, &remaining, "Cancel");
+    app.settings.current.gamepad_octave = 2;
+    app.settings.open();
+    let settings = frame(&mut app, vec![]);
+    let defaults = click(&mut app, &settings, "Restore defaults");
+    click(&mut app, &defaults, "Apply");
+    assert!(!app.settings.current.gamepad_enabled);
+    assert_eq!(app.settings.current.gamepad_octave, 0);
 }
 
 #[test]

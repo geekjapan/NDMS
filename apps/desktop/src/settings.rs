@@ -3041,6 +3041,15 @@ impl Settings {
         self.is_open() && self.page == Page::Shortcuts
     }
 
+    pub(crate) fn set_gamepad_octave(&mut self, octave: i8) {
+        if octave != self.current.gamepad_octave {
+            self.current.gamepad_octave = octave;
+            if let Some(draft) = &mut self.draft {
+                draft.gamepad_octave = octave;
+            }
+        }
+    }
+
     pub(crate) fn showing_gamepads(&self) -> bool {
         self.current.gamepad_supported()
             && self.is_open()
@@ -3472,7 +3481,6 @@ impl Settings {
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 last_update_check: self.current.last_update_check,
-                gamepad_octave: self.current.gamepad_octave,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),

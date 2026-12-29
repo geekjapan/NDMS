@@ -620,14 +620,9 @@ impl Desktop {
                 _ => {}
             }
         }
-        typing.gamepad_events(
-            &mut output,
-            receiving,
-            &mut self.settings.current.gamepad_octave,
-            poll,
-            mapped,
-            now,
-        );
+        let mut octave = self.settings.current.gamepad_octave;
+        typing.gamepad_events(&mut output, receiving, &mut octave, poll, mapped, now);
+        self.settings.set_gamepad_octave(octave);
         self.recording
             .record_gamepad_notes(sampled_at.unwrap_or(now), output.notes, overrun);
         if let Some(error) = output.error {
