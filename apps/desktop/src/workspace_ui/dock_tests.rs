@@ -1022,6 +1022,86 @@ fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
 }
 
 #[test]
+fn f0666_session_muted_hits_stay_silent_through_history_and_reopen() {
+    use ndms_midi::{MidiEventKind, MidiTimeline};
+    use serde_json::json;
+
+    let mut app = Harness::new(Preferences::default());
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"session":{"launchQuant":0},
+            "tracks":[{"type":1,"name":"Keys","instrument":{"kind":0},
+                "sessionSlots":[{"scene":1,"lengthBeats":4,"loop":true,"notes":[
+                    {"pitch":36,"start":0,"length":0.5,"velocity":0.5,"muted":true,
+                        "mpe":{"pressure":[0.0,0.5,0.125,0.7]}},
+                    {"pitch":40,"start":0,"length":0.5,"velocity":0.8}
+                ]}]}]
+        }))
+        .unwrap();
+    app.app.workspace = Some(Workspace::new(document, &app.context, false));
+    app.app.view = View::Session;
+    app.app.editor_visible = true;
+    app.app.devices_detail_visible = false;
+    app.app.show_mixer = false;
+    app.size.y = 1040.;
+    let workspace = app.app.workspace.as_mut().unwrap();
+    workspace.editor.select_detail_tab(true);
+    let session = &workspace.session;
+    let track = session.track_id(0).unwrap();
+    let tempo = session.playback_tempo().unwrap();
+    app.app.studio.set_session_selection(
+        session,
+        crate::studio::SessionSelection::Slot { track, scene: 1 },
+    );
+    let notes = |app: &Harness| app.manifest()["tracks"][0]["sessionSlots"][0]["notes"].clone();
+    let before = notes(&app);
+    for label in ["C2 · Source beat 2.000", "D2 · Source beat 1.250"] {
+        let frame = app.frame(vec![]);
+        let cell = rect(&frame, label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .center();
+        app.click_at(cell);
+    }
+    let painted = notes(&app);
+    assert_eq!(painted[0], before[0]);
+    assert_eq!(painted[1], before[1]);
+    for (index, pitch) in [(2, 36), (3, 38)] {
+        assert_eq!(painted[index]["pitch"], pitch);
+        assert_eq!(painted[index]["muted"], true);
+        assert!(painted[index].get("mpe").is_none());
+    }
+    app.app.dispatch(Action::Undo, &app.context);
+    app.app.dispatch(Action::Undo, &app.context);
+    assert_eq!(notes(&app), before);
+    app.app.dispatch(Action::Redo, &app.context);
+    app.app.dispatch(Action::Redo, &app.context);
+    assert_eq!(notes(&app), painted);
+    let root = tempfile::tempdir().unwrap();
+    let saved = ndms_storage::save_as(
+        app.app.workspace.as_ref().unwrap().session.document(),
+        &root.path().join("pattern-slot.nota"),
+    )
+    .unwrap();
+    let document = ndms_project::ProjectDocument::open(saved.root()).unwrap();
+    assert_eq!(
+        document.manifest()["tracks"][0]["sessionSlots"][0]["notes"],
+        painted
+    );
+    let timeline = MidiTimeline::prepare(&document, &tempo, 1000.).unwrap();
+    let mut player = timeline.new_player();
+    player.queue_slot(&timeline, 0, 1).unwrap();
+    let mut pitches = Vec::new();
+    player
+        .process(&timeline, 1800, |event| {
+            if let MidiEventKind::NoteOn { pitch, .. } = event.kind {
+                pitches.push(pitch);
+            }
+        })
+        .unwrap();
+    assert_eq!(pitches, [40]);
+}
+
+#[test]
 fn f1992_session_clip_detail_has_keyboard_access() {
     let mut app = Harness::new(Preferences::default());
     let workspace = app.app.workspace.as_mut().unwrap();
