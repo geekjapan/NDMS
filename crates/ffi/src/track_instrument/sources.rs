@@ -399,3 +399,49 @@ fn rhythm_scope_revision_is_per_track_and_ignores_selection_and_preview() {
     }
     crate::nota_engine_destroy(handle);
 }
+
+// The card reloads its pattern view when this number moves (`TwinInstrumentCard.cs:815`).
+// Nota counts every publication of the patterns (`Twin.cpp:808-812`).
+#[test]
+fn twin_scope_revision_counts_pattern_changes_and_ignores_controls_and_selection() {
+    use super::{nota_engine_add_twin_track, sounding::nota_track_instrument_scope};
+
+    let handle = crate::nota_engine_create();
+    let first = nota_engine_add_twin_track(handle);
+    let second = nota_engine_add_twin_track(handle);
+    let revision = |id| {
+        let mut values = [0.0; 4];
+        let count = unsafe { nota_track_instrument_scope(handle, id, values.as_mut_ptr(), 4) };
+        assert_eq!(count, 4);
+        values[3]
+    };
+    let start = revision(first);
+    let other = revision(second);
+    // Selecting a pattern (0) and arming a recorder (7, 14) publish nothing.
+    for (action, argument, value, edits) in [
+        (0, 2, 0.0, 0.0),
+        (1, 8, 0.0, 1.0),
+        (3, (1 << 8) | 60, 0.8, 2.0),
+        (3, (2 << 8) | 64, 0.8, 3.0),
+        (7, 1, 0.0, 3.0),
+        (7, 0, 0.0, 3.0),
+        (14, 0, 0.0, 3.0),
+        (14, -1, 0.0, 3.0),
+    ] {
+        nota_track_instrument_action(handle, first, action, argument, value);
+        assert_eq!(revision(first), start + edits, "action {action}");
+        assert_eq!(revision(second), other);
+    }
+    // Two edits between two frames of the card count as two.
+    for pitch in [67, 71] {
+        nota_track_instrument_action(handle, first, 3, (3 << 8) | pitch, 0.8);
+    }
+    assert_eq!(revision(first), start + 5.0);
+    crate::plugin_host::device::nota_plugin_param_set(handle, first, -1, 0, 0.75);
+    assert_eq!(revision(first), start + 5.0);
+    while crate::history::nota_engine_undo(handle) == crate::NotaResult::Ok
+        && revision(first) == start + 5.0
+    {}
+    assert_eq!(revision(first), start + 6.0);
+    crate::nota_engine_destroy(handle);
+}
