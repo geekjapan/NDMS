@@ -668,6 +668,8 @@ fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
     let mut frames = vec![[0.0; 2]; 32_768];
     let count = capture.read(&mut frames);
     assert!(count > 0);
+    // Count the blocks missed up to the end of this reading.
+    rig.frame();
     if rig.underruns() == underruns {
         assert_eq!(capture.dropped_frames(), 0);
         assert!(frames[..count].iter().all(|frame| *frame == frames[0]));
