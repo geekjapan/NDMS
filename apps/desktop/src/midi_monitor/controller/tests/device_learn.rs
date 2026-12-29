@@ -1906,7 +1906,7 @@ fn f1037_a_learned_rack_macro_records_into_its_lane() {
 
     for on_master in [false, true] {
         let rack = RackState::empty(RackKind::Audio).encode().unwrap();
-        let (document, state) = ndms_project::ProjectDocument::new()
+        let (blank, state) = ndms_project::ProjectDocument::new()
             .with_plugin_state(&rack)
             .unwrap();
         let rack = json!([{"builtinKind": 5, "params": [], "state": state}]);
@@ -1915,7 +1915,7 @@ fn f1037_a_learned_rack_macro_records_into_its_lane() {
         } else {
             (rack, json!([]))
         };
-        let document = document
+        let song = blank
             .with_manifest(json!({
                 "formatVersion": 39, "uid": UID, "transport": {"bpm": 120},
                 "tracks": [{"type": 0, "name": "Audio", "devices": on_track}],
@@ -1924,7 +1924,7 @@ fn f1037_a_learned_rack_macro_records_into_its_lane() {
             .unwrap();
         let ctx = Context::default();
         let mut app = Desktop::empty(None, vec![]);
-        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.workspace = Some(Workspace::new(song, &ctx, false));
         app.show_welcome = false;
         let session = &app.workspace.as_ref().unwrap().session;
         let place = if on_master {
