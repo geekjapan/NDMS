@@ -14,6 +14,7 @@ use super::{
     Action, Command, DesktopTest, DeviceKind, Duration, Event, Instant, Language, Modifiers,
     ProjectDocument, ProjectSession, RackEdit, egui,
 };
+use crate::control_automation::Request;
 use crate::devices_editor::{Card, DeviceEditor, take_effect_previews};
 
 const TRACK: NodeId = NodeId::Track(0);
@@ -269,6 +270,8 @@ fn hold(test: &mut DesktopTest, from: egui::Pos2, to: egui::Pos2) -> Vec<EffectT
         match actions.first() {
             None => {}
             Some(Action::PanelCommands(_, commands)) => panic!("saved while held: {commands:?}"),
+            // The lane display follows the control that is touched. It changes no project data.
+            Some(Action::ControlAutomation(_, Request::Follow(_))) if actions.len() == 1 => {}
             Some(_) => panic!("another action while held"),
         }
         touches = values;
