@@ -237,6 +237,7 @@ struct Reference {
     pre: u64,
     post: u64,
     copy: Option<usize>,
+    imported: bool,
 }
 
 impl Reference {
@@ -297,7 +298,8 @@ impl Reference {
                 Ok(Some(canonical))
             }
             (Err(ProjectError::MissingSample(_)), None)
-                if self.copy.is_some()
+                if self.imported
+                    || self.copy.is_some()
                     || self.reference.starts_with("samples:")
                     || (self.index >= 0 && !self.reference.starts_with(MOSAIC_SAMPLE_PREFIX)) =>
             {
@@ -389,6 +391,7 @@ impl Program {
         }
         let mut program = Self::default();
         let mut references = Vec::new();
+        let mut imported = false;
         for line in text.lines() {
             let mut fields = line.split_ascii_whitespace();
             let Some(record) = fields.next() else {
@@ -423,6 +426,7 @@ impl Program {
                 Ok(range)
             };
             match record {
+                "source" => imported = matches!(fields.next(), Some("sf2" | "sfz")),
                 "file" => {
                     if references.len() >= MAX_FILES {
                         return Err(InstrumentError::Invalid("Mosaic file count exceeds limit"));
@@ -450,6 +454,7 @@ impl Program {
                         pre: values("pre", 0.0)?.max(0.0) as u64,
                         post: values("post", 0.0)?.max(0.0) as u64,
                         copy,
+                        imported,
                     });
                 }
                 "group" => program.groups.push(Group {
@@ -505,7 +510,7 @@ impl Program {
                         return Err(InstrumentError::Unsupported("Mosaic program version"));
                     }
                 }
-                "name" | "source" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
+                "name" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
                 _ => return Err(InstrumentError::Unsupported("Mosaic program record")),
             }
         }
