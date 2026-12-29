@@ -160,7 +160,7 @@ pub(crate) fn dispatch(
             Access::CpuLoad => catalogs
                 .diagnostics
                 .is_some_and(|view| view.cpu_load.is_some()),
-            Access::MonitorControl => catalogs.monitor_control,
+            Access::MonitorControl => catalogs.monitor_control && catalogs.audio_inputs.is_some(),
             Access::AutomationChange => catalogs
                 .host
                 .automation
@@ -530,8 +530,11 @@ impl Call {
                 .as_ref()
                 .map(|presets| presets.apply(&self.arguments, session, session.stamp()))
                 .ok_or_else(|| "User presets are not shared".into()),
-            Access::MonitorControl if !published.monitor_control => {
-                Err("Input monitoring control is disabled".into())
+            Access::MonitorControl
+                if !published.monitor_control
+                    || !tools::mixer::can_monitor(session, &self.arguments, published) =>
+            {
+                Err("Monitoring requires a currently shared physical input".into())
             }
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {

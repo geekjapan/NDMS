@@ -98,7 +98,7 @@ impl Playback {
         if !tracks.iter().any(capture_monitor) {
             return Ok(document);
         }
-        // Physical sources require a recording-authorized input. Master is silenced in the live graph.
+        // Physical sources require an authorized input. Master is silenced in the live graph.
         let mut manifest = document.manifest().clone();
         if let Some(tracks) = manifest["tracks"].as_array_mut() {
             for track in tracks.iter_mut().filter(|track| capture_monitor(track)) {
@@ -126,8 +126,53 @@ impl Playback {
             .collect()
     }
 
-    pub(super) fn hardware_monitor_routes(
+    pub(crate) fn monitor_ready(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(ndms_io::Output::monitor_ready)
+    }
+
+    pub(crate) fn monitor_destination(&self, synthetic: bool) -> Option<(u64, u32)> {
+        let output = self.output.as_ref()?;
+        if output.status().needs_reconnect
+            || (output.config().is_silent() && !(cfg!(test) && synthetic))
+        {
+            return None;
+        }
+        Some((output.monitor_connection(), output.sample_rate()))
+    }
+
+    pub(crate) fn hardware_monitor_routes(
         session: &ndms_session::ProjectSession,
+    ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
+        Self::hardware_input_routes(session, |track| track["monitor"] == true)
+    }
+
+    pub(crate) fn armed_input_meters(
+        session: &ndms_session::ProjectSession,
+    ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
+        Self::hardware_input_routes(session, |track| {
+            track["armed"] == true && track["monitor"] != true && track["frozenState"].is_null()
+        })
+    }
+
+    pub(crate) fn show_armed_input_level(
+        &mut self,
+        stamp: ndms_session::Stamp,
+        index: usize,
+        level: Option<ndms_engine::MixerLevel>,
+    ) {
+        if self.mixer_reader.as_ref().is_some_and(|(graph, _)| {
+            graph.generation == stamp.generation && graph.revision == stamp.revision
+        }) && let Some(track) = self.mixer_levels.get_mut(index)
+        {
+            *track = level;
+        }
+    }
+
+    fn hardware_input_routes(
+        session: &ndms_session::ProjectSession,
+        selected: impl Fn(&Value) -> bool,
     ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
         session.document().manifest()["tracks"]
             .as_array()
@@ -135,7 +180,7 @@ impl Playback {
             .flatten()
             .enumerate()
             .filter(|(_, track)| {
-                track["monitor"] == true
+                selected(track)
                     && track["type"].as_i64().unwrap_or_default() == 0
                     && (track["recordInput"].is_null() || track["recordInput"].as_i64() == Some(0))
             })
@@ -281,7 +326,11 @@ impl Playback {
         let stamp = super::stamp(session);
         let negotiation = ndms_io::Output::negotiate_silent();
         let rate = negotiation.config().sample_rate;
-        let renderer = ndms_engine::Renderer::prepare(session.document(), rate).unwrap();
+        let doc = Self::live_recording_document(session).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
+        renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
+        renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
+        self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
         self.graph_target = Some(stamp);
     }
@@ -382,6 +431,7 @@ impl Playback {
 }
 
 impl Playback {
+    #[cfg(test)]
     pub(crate) fn capture_active_session_slots(
         &mut self,
     ) -> Result<ndms_realtime::SessionPass, String> {
