@@ -173,8 +173,23 @@ struct Settings {
     phase_increment: f64,
     attack: f32,
     release: f32,
-    /// The hold time in frames. `u64::MAX` holds until a louder peak.
-    hold: Option<u64>,
+    hold: Hold,
+}
+
+/// How long the envelope keeps its value before it falls (`AutoFilter.cpp:254`).
+#[derive(Clone, Copy)]
+struct Hold {
+    on: bool,
+    /// Keeps the value until something louder arrives.
+    endless: bool,
+    /// Each rise starts this time again, whether or not the hold is on.
+    frames: u64,
+}
+
+impl Hold {
+    fn keeps(self, left: u64) -> bool {
+        self.on && (self.endless || left > 0)
+    }
 }
 
 impl Voice {
@@ -307,13 +322,11 @@ impl AutoFilter {
             phase_increment: exp_map(self.params[10], 0.01, 40.) / self.sr,
             attack: ballistics(exp_map(self.params[6], 0.1, 500.)),
             release: ballistics(exp_map(self.params[7], 1., 2000.)),
-            hold: on(8).then(|| {
-                if self.params[22] >= 0.995 {
-                    u64::MAX
-                } else {
-                    (0.4 * p[22].powi(2) * self.sr) as u64
-                }
-            }),
+            hold: Hold {
+                on: on(8),
+                endless: self.params[22] >= 0.995,
+                frames: (400. * p[22] * p[22] * 0.001 * self.sr) as u64,
+            },
         }
     }
 
@@ -396,6 +409,7 @@ impl AutoFilter {
         let drive_comp = 1. / (1. + drive * 1.5);
         let State { voice, meter, .. } = &mut self.state;
         let mut peaks = [0.0_f32; 2];
+        let mut held = false;
         let mut i = 0;
         while i < frames.len() {
             if voice.control_left == 0 {
@@ -410,11 +424,10 @@ impl AutoFilter {
                     sc.map_or_else(|| peak(*frame), |sc| sc_gain * peak(sc.frames[i + j]));
                 if detector > voice.envelope {
                     voice.envelope = detector + attack * (voice.envelope - detector);
-                    voice.hold_left = hold.unwrap_or(0);
-                } else if voice.hold_left > 0 && hold.is_some() {
-                    if *hold != Some(u64::MAX) {
-                        voice.hold_left -= 1;
-                    }
+                    voice.hold_left = hold.frames;
+                } else if hold.keeps(voice.hold_left) {
+                    voice.hold_left = voice.hold_left.saturating_sub(1);
+                    held = true;
                 } else {
                     voice.envelope = detector + release * (voice.envelope - detector);
                 }
@@ -450,6 +463,9 @@ impl AutoFilter {
                 voice.advance(settings.phase_increment * count as f64);
             }
             i += count;
+        }
+        if let Some(meter) = meter {
+            meter.holding = held;
         }
         self.hold_peaks(peaks, frames.len());
         peaks[1]
@@ -586,15 +602,15 @@ impl Processor for AutoFilter {
         if silent_input && silent_key && self.state.gate.sleeps() {
             if self.state.gate.call.starts() {
                 // The whole call sees the envelope of its end.
-                match settings.hold {
-                    Some(_) if voice.hold_left > 0 => {
-                        voice.hold_left = voice.hold_left.saturating_sub(remaining as u64);
-                    }
-                    Some(u64::MAX) => {}
-                    _ => {
-                        let fall = f64::from(settings.release).powf(remaining as f64);
-                        voice.envelope = (f64::from(voice.envelope) * fall) as f32;
-                    }
+                let held = settings.hold.keeps(voice.hold_left);
+                if !held {
+                    let fall = f64::from(settings.release).powf(remaining as f64);
+                    voice.envelope = (f64::from(voice.envelope) * fall) as f32;
+                } else if !settings.hold.endless {
+                    voice.hold_left = voice.hold_left.saturating_sub(remaining as u64);
+                }
+                if let Some(meter) = &mut self.state.meter {
+                    meter.holding = held;
                 }
                 voice.detect_onset(settings.control.retrig, self.state.meter.as_mut());
             }
@@ -617,9 +633,6 @@ impl Processor for AutoFilter {
             self.state.gate.observe(silent_input && output_peak <= 1e-5);
         }
         if let Some(meter) = &mut self.state.meter {
-            meter.holding = settings
-                .hold
-                .is_some_and(|hold| hold == u64::MAX || self.state.voice.hold_left > 0);
             meter.wave.end();
         }
     }

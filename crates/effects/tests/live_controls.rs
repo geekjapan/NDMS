@@ -374,3 +374,106 @@ fn a_divided_call_glides_the_linear_phase_eq_once() {
     };
     assert_eq!(render(&[100, 28, 128]), render(&[256]));
 }
+
+/// A loud start, then noise 26 dB lower: settings, moves and samples.
+type Hold = (
+    &'static str,
+    [(usize, f32); 4],
+    &'static [(usize, u32, f32)],
+    [(usize, Frame); 6],
+);
+
+/// Controls 8 and 22 are Env Hold and Env Hold Time, whose top is endless.
+const HOLDS: [Hold; 4] = [
+    (
+        "an endless hold uses up the time that a finite one then has",
+        [(5, 1.0), (7, 0.5), (8, 1.0), (22, 1.0)],
+        &[(32_768, 22, 0.5)],
+        [
+            (8_000, [-0.012_653_2, 0.020_193_8]),
+            (24_000, [0.001_081_3, -0.030_741_8]),
+            (32_700, [-0.003_069_2, -0.000_568_5]),
+            (32_800, [0.032_586_8, -0.022_909_5]),
+            (34_000, [-0.007_203_3, -0.041_310_8]),
+            (40_000, [-0.013_934_3, 0.012_828_9]),
+        ],
+    ),
+    (
+        "a finite hold ends when the rest of that time has passed",
+        [(5, 1.0), (7, 0.5), (8, 1.0), (22, 1.0)],
+        &[(12_288, 22, 0.5)],
+        [
+            (8_000, [-0.012_653_2, 0.020_193_8]),
+            (12_300, [-0.007_156_9, 0.021_065_3]),
+            (20_000, [-0.031_974_8, 0.037_924]),
+            (23_200, [0.003_808_6, -0.019_257_7]),
+            (24_000, [0.008_681_8, 0.042_890_5]),
+            (26_000, [0.013_693_7, 0.011_499]),
+        ],
+    ),
+    (
+        "an endless hold keeps the value it finds when it is turned on",
+        [(5, 1.0), (7, 0.8), (8, 0.0), (22, 1.0)],
+        &[(6_144, 8, 1.0), (32_768, 8, 0.0)],
+        [
+            (6_100, [0.018_527_8, 0.015_537_7]),
+            (6_200, [-0.017_322_4, 0.007_516_3]),
+            (12_000, [-0.019_510_1, -0.026_375]),
+            (32_700, [-0.002_852_4, -0.000_649_8]),
+            (33_000, [0.037_708_1, -0.015_419_5]),
+            (36_000, [-0.021_224_2, 0.009_938_5]),
+        ],
+    ),
+    (
+        "a finite hold also keeps the value it finds",
+        [(5, 1.0), (7, 0.8), (8, 0.0), (22, 0.8)],
+        &[(6_144, 8, 1.0)],
+        [
+            (6_100, [0.018_527_8, 0.015_537_7]),
+            (6_200, [-0.017_322_4, 0.007_516_3]),
+            (12_000, [-0.019_510_1, -0.026_375]),
+            (16_000, [0.031_184_1, 0.001_649_6]),
+            (20_000, [-0.041_331_3, 0.006_112_9]),
+            (30_000, [0.010_263_5, -0.003_699_6]),
+        ],
+    ),
+];
+
+#[test]
+fn auto_filter_holds_its_envelope_like_nota_when_hold_changes_while_it_runs() {
+    for (name, settings, moves, samples) in &HOLDS {
+        let mut effect = Effect::prepare(&config(7, settings), 48_000, 128).unwrap();
+        let mut audio = noise(samples[5].0 + 1);
+        for frame in &mut audio[4_096..] {
+            *frame = frame.map(|sample| sample * 0.05);
+        }
+        play(&mut effect, moves, 128, &mut audio);
+        for &(at, expected) in samples {
+            for (actual, expected) in audio[at].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 1.0e-5,
+                    "{name}, frame {at}: {actual} instead of {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_filter_reports_a_hold_only_while_it_keeps_the_envelope() {
+    // The meter behind the card's "(held)", with Hold off and then on and endless.
+    for (hold, expected) in [(0.0, 0.0), (1.0, 1.0)] {
+        let settings = [(5, 1.0), (7, 0.8), (8, hold), (22, 1.0)];
+        let mut effect = Effect::prepare(&config(7, &settings), 48_000, 128).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut held = |frames: &mut [Frame]| {
+            play(&mut effect, &[], 128, frames);
+            let mut scope = [0.0; 16];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            scope[12]
+        };
+        assert_eq!(held(&mut [[0.5; 2]; 128]), 0.0, "rising");
+        assert_eq!(held(&mut [[0.1; 2]; 128]), expected, "quieter");
+        assert_eq!(held(&mut [[0.0; 2]; 128]), expected, "silent");
+    }
+}
