@@ -286,25 +286,40 @@ fn saved_eq_labels_keep_eligible_automation_lanes() {
 
 #[test]
 fn unrecognized_effect_state_keeps_automation_editing_unavailable() {
-    let mut bytes = b"NEQ1".to_vec();
-    bytes.extend([0; 32]);
-    for (kind, bytes) in [(13, b"Unknown state".as_slice()), (1, bytes.as_slice())] {
-        let (document, state) = ProjectDocument::new().with_plugin_state(bytes).unwrap();
+    let controls = |kind: i32, bytes: Option<&[u8]>| {
+        let mut document = ProjectDocument::new();
+        let mut device = json!({"builtinKind":kind});
+        if let Some(bytes) = bytes {
+            let (with_state, state) = document.with_plugin_state(bytes).unwrap();
+            document = with_state;
+            device["state"] = json!(state);
+        }
         let session = ProjectSession::new(
             document
                 .with_manifest(json!({
                     "formatVersion":39,
-                    "tracks":[{"type":0,"devices":[{"builtinKind":kind,"state":state}]}],
+                    "tracks":[{"type":0,"devices":[device]}],
                 }))
                 .unwrap(),
         );
         let view = song(&session);
-        assert!(
-            Owner::new(&session, view.tracks.first())
-                .controls(DeviceKind::Audio, 0)
-                .next()
-                .is_none()
-        );
+        Owner::new(&session, view.tracks.first())
+            .controls(DeviceKind::Audio, 0)
+            .map(|(key, control)| (key, control.name))
+            .collect::<Vec<_>>()
+    };
+    let mut bytes = b"NEQ1".to_vec();
+    bytes.extend([0; 32]);
+    // Strata and Chamber take their recordings from the state.
+    for kind in [15, 20] {
+        assert!(controls(kind, Some(b"Unknown state")).is_empty(), "{kind}");
+    }
+    // Nota stops reading EQ text at the damage (SlotAnnotationState.h:89-115), and drops every
+    // state of a compressor (Device.h:92-93). Both play on, so their controls stay available.
+    for (kind, bytes) in [(13, b"Unknown state".as_slice()), (1, bytes.as_slice())] {
+        let plain = controls(kind, None);
+        assert!(!plain.is_empty());
+        assert_eq!(controls(kind, Some(bytes)), plain, "{kind}");
     }
 }
 
