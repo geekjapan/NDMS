@@ -229,7 +229,11 @@ fn seek_out_of_loop_drains_each_capture_region_at_its_own_beat() {
         })
         .collect();
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert_eq!(placed, [(1., 2400), (2., 1200), (8., 4800)]);
+    // The part outside the loop is its whole file (EngineRecordingAudio.cpp:292).
+    assert_eq!(placed, [(1., 2400), (2., 1200), (8., 0)]);
+    let linear = clips.iter().find(|clip| clip["startBeat"] == 8.).unwrap();
+    let path = std::path::Path::new(linear["sample"].as_str().unwrap());
+    assert_eq!(engine.sample_by_path(path).unwrap().frame_count(), 4800);
 }
 
 #[test]

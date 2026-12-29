@@ -2066,6 +2066,7 @@ impl Desktop {
                         .then_some(&self.settings.current),
                 );
                 workspace.editor.show_time = self.settings.current.transport_show_time;
+                workspace.editor.playhead = self.playback.beat;
                 workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
                 workspace

@@ -1584,7 +1584,7 @@ impl EffectClock {
             if end > beat {
                 60.0 * self.sample_rate * (end - beat) / span as f64
             } else {
-                self.tempo.bpm_at(beat)
+                self.tempo.clock_bpm(beat)
             }
         } else {
             self.tempo.bpm_at(beat)

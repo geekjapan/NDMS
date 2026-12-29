@@ -151,8 +151,9 @@ fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
     operator["instrument"]["kind"] = json!(9);
     manifest["tracks"].as_array_mut().unwrap().push(operator);
     let doc = doc.with_manifest(manifest).unwrap();
-    let exact = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
-    assert!(exact.sample_at(step, RATE) > 3548.01);
+    let clock = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    // Every conversion reads the one table (TempoMap.h:111), so the step is on the frame.
+    assert!((clock.sample_at(step, RATE) - 3548.).abs() < 1e-9);
     for (frames, expected) in [(3548, 0.125), (3549, 0.875)] {
         for block in [73, 256] {
             let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
@@ -166,7 +167,7 @@ fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
             assert_eq!(renderer.instrument_automation_value(1, 43), Some(expected));
             assert_eq!(
                 renderer.session_beat(),
-                exact.frame_to_beat(frames as u64, RATE)
+                clock.frame_to_beat(frames as u64, RATE)
             );
         }
     }

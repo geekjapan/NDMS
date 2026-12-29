@@ -501,7 +501,6 @@ pub(super) fn renderer(
             // The loop's frames follow the song tempo.
             || loop_window.is_some());
     let midi_sources = midi_sources(tracks, &prepared)?;
-    let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
         let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;

@@ -11,7 +11,6 @@ use ndms_instruments::{
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
 use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
-use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -897,7 +896,7 @@ pub(crate) fn slice_to_drum_rack(
         })
         .unwrap_or("Slice");
 
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = edit.audio_clock()?;
     let seconds = tempo.seconds_at(start_beat);
     let offset = |frame: usize| {
         let elapsed = (frame - start) as f64 / f64::from(audio.sample_rate);
