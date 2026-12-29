@@ -7,7 +7,7 @@ use ndms_effects::{ShifterReadback, shifter_lfo_preview};
 
 use super::{Panel, auto_shift::note_name, physical::Dial, tabs};
 use crate::devices_editor::parameters::{graph_entry::option_clicked, units::BEATS};
-use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, color as themed};
+use crate::theme::role;
 
 const MODE: usize = 0;
 const WIDE: usize = 5;
@@ -277,16 +277,17 @@ fn wave(
     painter.hline(
         graph.x_range(),
         graph.center().y,
-        Stroke::new(1.0, themed(GRID)),
+        Stroke::new(1.0, role("VizGrid")),
     );
     for i in 1..4 {
         painter.vline(
             egui::lerp(graph.x_range(), i as f32 / 4.0),
             graph.y_range(),
-            Stroke::new(1.0, themed(GRID)),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
-    for (channel, color) in [(1, themed(SOLO)), (0, themed(AMBER))] {
+    // ShifterWave.cs:35-44
+    for (channel, color) in [(1, role("VizInk")), (0, role("Accent"))] {
         painter.add(Shape::line(
             samples
                 .iter()
@@ -305,7 +306,7 @@ fn wave(
         painter.vline(
             egui::lerp(graph.x_range(), phase / 2.0),
             graph.y_range(),
-            Stroke::new(1.0, themed(INK)),
+            Stroke::new(1.0, role("TextSecondary")),
         );
     }
     if rect.width() < 60.0 {
@@ -317,13 +318,13 @@ fn wave(
         format!("{:.2} Hz", 0.01 * 4000.0_f32.powf(params[RATE]))
     };
     for (pos, align, label, color) in [
-        (rect.left_top(), Align2::LEFT_TOP, "L", themed(AMBER)),
-        (rect.right_top(), Align2::RIGHT_TOP, "R", themed(SOLO)),
+        (rect.left_top(), Align2::LEFT_TOP, "L", role("Accent")),
+        (rect.right_top(), Align2::RIGHT_TOP, "R", role("VizInk")),
         (
             rect.right_bottom(),
             Align2::RIGHT_BOTTOM,
             rate.as_str(),
-            themed(MUTED),
+            role("TextAxis"),
         ),
     ] {
         painter.text(pos, align, label, FontId::monospace(9.0), color);
@@ -339,7 +340,7 @@ fn wave(
             Align2::LEFT_BOTTOM,
             stereo_text,
             FontId::monospace(9.0),
-            themed(MUTED),
+            role("TextAxis"),
         );
     }
     let center = rect.center();
