@@ -174,6 +174,21 @@ fn node<'a>(
         .map(|(id, node)| (*id, node))
 }
 
+/// Menu rows naming `names`, from top to bottom. The project bar shows the open project's name
+/// as plain text, so only buttons count.
+fn offered<'a>(output: &'a FullOutput, names: &[&str]) -> Vec<&'a str> {
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let mut rows: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == accesskit::Role::Button)
+        .filter_map(|(_, node)| Some((node.bounds()?.y0, node.label()?)))
+        .filter(|(_, label)| names.contains(label))
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, label)| label).collect()
+}
+
 /// Start window rows from top to bottom, with the selected ones marked.
 fn rows(output: &FullOutput) -> Vec<(&str, bool)> {
     let tree = output.platform_output.accesskit_update.as_ref().unwrap();
@@ -416,10 +431,12 @@ fn f0112_saving_a_copy_lists_it_first_and_keeps_hidden_projects_up_to_ten() {
 
     screen.open_recent_menu();
     let menu = screen.until("the saved copy is missing", |output| {
-        node(output, "Copy").is_some() && node(output, "Unplugged 1").is_none()
+        !offered(output, &["Copy"]).is_empty()
     });
-    let top = |label| node(&menu, label).unwrap().1.bounds().unwrap().y0;
-    assert!(top("Copy") < top("Current"));
+    assert_eq!(
+        offered(&menu, &["Current", "Unplugged 1", "Copy"]),
+        ["Copy", "Current"]
+    );
 }
 
 #[test]
@@ -498,13 +515,18 @@ fn f0112_a_check_that_began_before_a_save_never_hides_the_saved_project() {
     let recent = [bundle(&root, "Current"), root.join("Copy.nota")];
     let mut screen = Screen::new(&recent, Some(&recent[0]));
     screen.frame(vec![]);
+    let settle = Duration::from_millis(100);
     screen.open_recent_menu();
-    std::thread::sleep(Duration::from_millis(100));
+    screen.frame(vec![]);
+    std::thread::sleep(settle);
+    assert!(offered(&screen.frame(vec![]), &["Copy"]).is_empty());
+    screen.frame(vec![Event::WindowFocused(true)]);
+    std::thread::sleep(settle);
     files::TEST_DESTINATION.with_borrow_mut(|value| *value = Some(recent[1].clone()));
     screen
         .app
         .dispatch(Action::SaveAs { version: false }, &screen.ctx);
     assert_eq!(screen.app.path(), Some(recent[1].as_path()));
     let menu = screen.frame(vec![]);
-    assert!(node(&menu, "Copy").is_some());
+    assert_eq!(offered(&menu, &["Current", "Copy"]), ["Copy", "Current"]);
 }

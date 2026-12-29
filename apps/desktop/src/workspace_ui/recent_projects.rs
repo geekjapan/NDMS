@@ -23,9 +23,8 @@ struct Folder {
 
 impl Folder {
     fn read(path: &Path) -> Option<Self> {
-        path.is_dir().then(|| Self {
-            modified: ndms_history::project_modified_date(path),
-        })
+        let modified = ndms_history::project_modified_date(path);
+        (modified.is_some() || path.is_dir()).then_some(Self { modified })
     }
 }
 
