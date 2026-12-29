@@ -347,6 +347,8 @@ pub(super) fn targets(text: &str) -> Vec<String> {
 
 pub(super) fn inline(ui: &mut Ui, line: &str, strong: bool) -> Option<String> {
     let mut target = None;
+    // A wrapped row starts as high as a button, which would set the text below its list marker.
+    let button = std::mem::take(&mut ui.spacing_mut().interact_size.y);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut job = egui::text::LayoutJob::default();
@@ -402,5 +404,6 @@ pub(super) fn inline(ui: &mut Ui, line: &str, strong: bool) -> Option<String> {
             ui.label(job);
         }
     });
+    ui.spacing_mut().interact_size.y = button;
     target
 }

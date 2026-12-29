@@ -367,6 +367,26 @@ fn f2024_each_table_row_stands_on_its_own_stripe() {
     }
 }
 
+/// Nota gives the marker and its text one line height (MarkdownView.cs 117-122).
+#[test]
+fn f2024_a_list_marker_stands_beside_its_first_line() {
+    let page = Page::new(
+        "- the dot turns into a hollow grey ring\n- the lane turns grey\n\n1. Open the lane\n2. Draw a point",
+    );
+    let middle = |text: &str| {
+        let (_, place) = page.texts.iter().find(|(drawn, _)| drawn == text).unwrap();
+        place.center().y
+    };
+    for (marker, text) in [
+        ("•", "the dot turns into a hollow grey ring"),
+        ("1.", "Open the lane"),
+        ("2.", "Draw a point"),
+    ] {
+        let apart = middle(text) - middle(marker);
+        assert!(apart.abs() <= 1.0, "{marker} {text}: {apart}");
+    }
+}
+
 #[test]
 fn bare_addresses_link_only_where_the_reply_may_open_them() {
     let mut page = Page::new(
