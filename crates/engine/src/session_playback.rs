@@ -166,11 +166,23 @@ impl Renderer {
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
+        let seam = self
+            .loop_window
+            .as_ref()
+            .filter(|_| self.loop_armed)
+            .map(|window| window.end_frame(self.tempo.sample_phase()));
         let scheduled = self
             .midi
             .as_mut()
             .ok_or(SceneError::Unavailable)?
-            .queue_empty_recording(self.position, track, scene, boundary, arrangement_running)?;
+            .queue_empty_recording(
+                self.position,
+                track,
+                scene,
+                boundary,
+                arrangement_running,
+                seam,
+            )?;
         self.arrangement_running &= arrangement_running;
         Ok(scheduled)
     }

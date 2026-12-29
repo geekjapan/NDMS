@@ -1657,13 +1657,22 @@ mod tests {
         opening: Vec<usize>,
         check: impl FnOnce(&mut Desktop, &Context, SteppedClock, usize),
     ) {
+        retake_two_slots_in(json!({"bpm":120}), 1, opening, check);
+    }
+
+    fn retake_two_slots_in(
+        transport: serde_json::Value,
+        quantum: u32,
+        opening: Vec<usize>,
+        check: impl FnOnce(&mut Desktop, &Context, SteppedClock, usize),
+    ) {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         let root = tempfile::tempdir().unwrap();
         let document = ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
-                "session":{"launchQuant":1},
+                "formatVersion":39,"transport":transport,"sceneCount":1,
+                "session":{"launchQuant":quantum},
                 "tracks":[
                     {"type":1,"armed":true,"instrument":{"kind":0}},
                     {"type":0,"armed":true,"inputFirst":1,"inputWidth":1}
@@ -1743,6 +1752,21 @@ mod tests {
         ] {
             retake_two_slots(opening, |app, ctx, clock, _| {
                 land_both_retakes(app, ctx, clock, start);
+            });
+        }
+    }
+
+    #[test]
+    fn f0152_retake_in_a_song_loop_records_from_the_next_seam() {
+        // The song wraps after 24,000 frames and never reaches the four-beat quantum.
+        // SessionPlayer.cpp:47 starts a waiting slot at the seam.
+        let transport = json!({"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1});
+        for (opening, laps) in [(vec![0, 0], 0), (vec![0, 50], 1), (vec![0, 100], 2)] {
+            retake_two_slots_in(transport.clone(), 4, opening, |app, ctx, clock, _| {
+                for take in app.recording.live_slot_takes() {
+                    assert_eq!(take.plan.looped_frames, laps * 24_000);
+                }
+                land_both_retakes(app, ctx, clock, 24_000);
             });
         }
     }

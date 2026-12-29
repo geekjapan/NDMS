@@ -816,14 +816,27 @@ impl MidiRender {
         scene: usize,
         boundary: ndms_midi::RecordingBoundary,
         arrangement_running: bool,
+        seam: Option<u64>,
     ) -> Result<u64, SceneError> {
+        use ndms_midi::RecordingBoundary::{Next, Reserved};
         self.ensure_clock(frame, arrangement_running);
+        // A song that wraps before the quantum starts every waiting slot at the seam. The seam
+        // moves by one frame when the loop is not a whole number of frames long.
+        let at_seam = match (boundary, seam) {
+            (Reserved(frame), Some(seam))
+                if frame.abs_diff(seam) <= 1 && self.player.recording_quantum() > seam =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        };
+        let boundary = at_seam.map_or(boundary, |_| Next);
         let scheduled = self
             .player
             .queue_recording(&self.timeline, track, scene, boundary)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
-        Ok(scheduled)
+        Ok(at_seam.unwrap_or(scheduled))
     }
 
     pub fn queue_slot_immediate(

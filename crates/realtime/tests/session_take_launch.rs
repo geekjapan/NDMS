@@ -366,3 +366,63 @@ fn the_snapshot_counts_the_frames_that_song_loops_take_off_the_transport() {
     audio.process(&mut [[0.0; 2]; 64]);
     assert_eq!(control.snapshot().looped_frames, 5 * 960);
 }
+
+#[test]
+fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantum() {
+    use ndms_engine::SceneError;
+
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let playing = json!({"type":1,"armed":true,"instrument":{"kind":0},
+        "sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[]}]});
+    // One pass is one beat at 120 BPM, or a fraction of a frame longer at 130 BPM.
+    for (bpm, seam) in [(120.0, 24_000), (130.0, 22_154)] {
+        let project = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "sceneCount": 2, "session": {"launchQuant":4},
+                "transport": {"bpm":bpm,"loopOn":true,"loopStart":0,"loopEnd":1},
+                "tracks": [playing, playing]
+            }))
+            .unwrap();
+        let (mut control, mut audio) = connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+        control.play();
+        for track in 0..2 {
+            control.queue_slot_immediate(stamp, track, 0).unwrap();
+        }
+        audio.process(&mut vec![[0.0; 2]; 1_000]);
+        while control.poll_session_receipt().is_some() {}
+        while control.poll_session_event().is_some() {}
+        let slots = [(0, 1), (1, 1)];
+        let missed = SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed);
+        for (frame, outcome) in [
+            (seam - 2, missed),
+            (seam + 2, missed),
+            (seam, SessionOutcome::SlotGroupQueued { frame: seam }),
+        ] {
+            let id = control
+                .queue_recording_boundaries(stamp, &slots, Some(frame))
+                .unwrap();
+            audio.process(&mut [[0.0; 2]; 1]);
+            let receipt = control.poll_session_receipt().unwrap();
+            assert_eq!(
+                (receipt.id, receipt.outcome),
+                (id, outcome),
+                "{bpm} {frame}"
+            );
+        }
+        assert_eq!(control.snapshot().looped_frames, 0);
+        audio.process(&mut vec![[0.0; 2]; 24_000]);
+        assert!(control.snapshot().looped_frames > 0);
+        // The takes replace the playing slots at the seam.
+        let mut stopped = Vec::new();
+        while let Some(event) = control.poll_session_event() {
+            if let SessionEventKind::Transition(change) = event.kind {
+                assert!(!change.started && change.scene == 0);
+                stopped.push(change.track);
+            }
+        }
+        assert_eq!(stopped, [0, 1], "{bpm}");
+    }
+}
