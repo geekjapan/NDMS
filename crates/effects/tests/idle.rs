@@ -177,13 +177,15 @@ fn beat_repeat_stays_awake_for_clock_hold_and_manual_trigger() {
 #[test]
 fn strata_waits_for_pending_commands_recording_and_silent_playback() {
     let mut fx = effect(15);
+    let observer = fx.enable_observation().unwrap();
     fx.set_parameter(3, 0.0);
     silence(&mut fx, 16_385);
     assert!(fx.is_idle());
     assert!(fx.device_action(0, 0, 0.0));
     assert!(!fx.is_idle());
     silence(&mut fx, 32_768);
-    assert!(fx.save_state().is_none());
+    assert!(observer.strata_status().unwrap().recording);
+    assert!(observer.read_strata_loop(usize::MAX).is_none());
     assert!(!fx.is_idle());
     assert!(fx.device_action(2, 0, 0.0));
     silence(&mut fx, 32_768);

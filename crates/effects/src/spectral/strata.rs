@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 use super::parameter_index;
+use crate::idle::QuietFrames;
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 8] = [100.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
@@ -74,6 +75,7 @@ impl Layer {
 }
 
 struct Strata {
+    quiet: QuietFrames,
     shared: Arc<StrataReadback>,
     params: [f32; 8],
     layers: [Layer; LAYERS],
@@ -175,6 +177,7 @@ pub(super) fn prepare(
         }
     }
     let mut result = Strata {
+        quiet: QuietFrames::default(),
         params: DEFAULTS,
         layers,
         shared,
@@ -354,7 +357,12 @@ impl Strata {
 }
 
 impl Processor for Strata {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(0)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let silent = crate::quiet_audio(frames);
         let gain = 10.0_f32.powf(self.params[1] / 20.0);
         let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
         let quantize = self.params[3].round() as u32;
@@ -369,7 +377,7 @@ impl Processor for Strata {
         let mut gains = self.gains();
         let recording_at_start = self.recording();
         let mut editing = false;
-        for frame in frames {
+        for frame in frames.iter_mut() {
             if let Some(command) = self.command
                 && self.should_apply(command, quantize, step, bar, beats)
             {
@@ -432,6 +440,11 @@ impl Processor for Strata {
                 }
             }
         }
+        let still = matches!(self.mode, Mode::Empty | Mode::Stopped) || self.layer_count == 0;
+        self.quiet.observe(
+            frames.len(),
+            silent && still && self.command.is_none() && crate::quiet_audio(frames),
+        );
         if editing || recording_at_start {
             self.shared.publish(self, editing);
         }
@@ -442,6 +455,7 @@ impl Processor for Strata {
     }
 
     fn reset(&mut self) {
+        self.quiet = QuietFrames::default();
         self.shared.begin_edit();
         if self.first_pass() {
             if self.recorded > 0 {
@@ -589,6 +603,7 @@ impl Processor for Strata {
             }
             _ => return false,
         };
+        self.quiet = QuietFrames::default();
         self.shared.publish(self, false);
         true
     }
@@ -605,6 +620,7 @@ impl Processor for Strata {
         if let Some(parameter) = self.params.get_mut(index as usize) {
             let (lo, hi) = RANGES[index as usize];
             *parameter = value.clamp(lo, hi);
+            self.quiet = QuietFrames::default();
         }
     }
 }

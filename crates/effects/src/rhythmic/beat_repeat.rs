@@ -4,6 +4,7 @@
 
 use std::f64::consts::PI;
 
+use crate::idle::QuietFrames;
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
 
 use super::{exp_map, parameter_index, parameters, steps};
@@ -48,6 +49,7 @@ pub(super) fn prepare(
         .map_err(|_| EffectError::Invalid("Beat Repeat capture buffer too large".into()))?;
     ring.resize(ring_len, [0.0; 2]);
     Ok(Box::new(BeatRepeat {
+        quiet: QuietFrames::default(),
         params,
         rate,
         ring,
@@ -65,6 +67,7 @@ pub(super) fn prepare(
 }
 
 struct BeatRepeat {
+    quiet: QuietFrames,
     params: [f32; 21],
     rate: f64,
     ring: Vec<Frame>,
@@ -229,6 +232,10 @@ impl RepeatFilter {
 }
 
 impl Processor for BeatRepeat {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(0)
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use std::fmt::Write;
         if id != 0 {
@@ -322,6 +329,7 @@ impl Processor for BeatRepeat {
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let silent = crate::quiet_audio(frames);
         let bar = if context.beats_per_bar.is_finite() && context.beats_per_bar > 0.0 {
             context.beats_per_bar
         } else {
@@ -486,6 +494,10 @@ impl Processor for BeatRepeat {
             }
             self.write = (self.write + 1) & mask;
         }
+        self.quiet.observe(
+            frames.len(),
+            silent && !context.playing && self.burst.is_none(),
+        );
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -567,6 +579,7 @@ impl Processor for BeatRepeat {
     }
 
     fn reset(&mut self) {
+        self.quiet = QuietFrames::default();
         self.ring.fill([0.0; 2]);
         self.write = 0;
         self.interval = None;
@@ -595,6 +608,7 @@ impl Processor for BeatRepeat {
             1 => self.manual = true,
             _ => return false,
         }
+        self.quiet = QuietFrames::default();
         true
     }
 
@@ -618,6 +632,7 @@ impl Processor for BeatRepeat {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
+        self.quiet = QuietFrames::default();
     }
 }
 
