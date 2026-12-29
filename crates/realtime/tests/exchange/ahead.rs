@@ -206,6 +206,28 @@ fn a_launched_slot_leaves_the_other_tracks_ahead_and_unchanged() {
 }
 
 #[test]
+fn a_track_that_returns_to_the_arrangement_renders_ahead_again() {
+    // HybridBufferController.cpp:250 refuses a track only while its slot plays.
+    let mut device = Device::new(&song(|_| {}), true);
+    let ahead = |device: &Device| {
+        let stats = device.observer.as_ref().unwrap().stats(true);
+        assert_eq!(stats.drop_ticks, 0);
+        stats.anticipative_tracks
+    };
+    device.run(EDIT);
+    assert_eq!(ahead(&device), 4);
+    device.control.queue_slot(FIRST, 0, 0).unwrap();
+    device.run(EDIT);
+    assert_eq!(ahead(&device), 3);
+    device
+        .control
+        .return_track_to_arrangement(FIRST, 0)
+        .unwrap();
+    device.run(EDIT);
+    assert_eq!(ahead(&device), 4);
+}
+
+#[test]
 fn transport_changes_take_effect_in_the_callback_that_sees_them() {
     // The clip would go on reading its own cache of the disk.
     let doc = song(|manifest| manifest["tracks"].as_array_mut().unwrap().truncate(3));

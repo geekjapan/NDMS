@@ -443,6 +443,7 @@ impl Renderer {
         };
         self.waves = waves;
         self.ahead = ahead.map(Box::new);
+        self.share_activity_ahead();
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))

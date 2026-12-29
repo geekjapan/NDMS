@@ -11,6 +11,9 @@ use std::{
 
 use crate::{Frame, NodeId, Renderer, TrackSource};
 
+/// The block number of whatever the look-ahead worker measures.
+const AHEAD: u32 = u32::MAX;
+
 /// Serials follow an authored endpoint across immutable renderer publications.
 #[derive(Default)]
 pub struct RoutingEndpointSerials {
@@ -137,6 +140,10 @@ impl Peak {
         self.0.store(stamp, Ordering::Release);
     }
 
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
     fn read(&self, block: u32) -> f32 {
         let stamp = self.0.load(Ordering::Acquire);
         if block != 0 && (stamp >> 32) as u32 == block {
@@ -148,6 +155,7 @@ impl Peak {
 }
 
 struct Endpoint {
+    ahead: Arc<AtomicBool>,
     key: Peak,
     output: Peak,
     serials: Arc<RoutingEndpointSerials>,
@@ -171,6 +179,8 @@ impl Endpoint {
 
 #[derive(Default)]
 struct Strip {
+    /// The callback plays what the worker rendered and measured before.
+    ahead: Arc<AtomicBool>,
     audio_boundary: bool,
     boundary: Option<Arc<Endpoint>>,
     instrument: Option<Arc<Endpoint>>,
@@ -204,8 +214,20 @@ impl RoutingActivityReadback {
     pub fn peak(&self, identity: u64, key: bool) -> f32 {
         self.endpoints.get(&identity).map_or(0.0, |endpoint| {
             let value = if key { &endpoint.key } else { &endpoint.output };
-            value.read(self.completed.load(Ordering::Acquire))
+            let completed = self.completed.load(Ordering::Acquire);
+            if completed != 0 && endpoint.ahead.load(Ordering::Relaxed) {
+                value.read(AHEAD)
+            } else {
+                value.read(completed)
+            }
         })
+    }
+
+    /// Say whether the track plays what the worker measured.
+    pub(crate) fn set_ahead(&self, track: usize, ahead: bool) {
+        if let Some(strip) = self.tracks.get(track) {
+            strip.ahead.store(ahead, Ordering::Relaxed);
+        }
     }
 
     fn strip(&self, node: NodeId) -> Option<&Strip> {
@@ -223,9 +245,11 @@ impl Renderer {
     ) -> Arc<RoutingActivityReadback> {
         let mut endpoints = BTreeMap::new();
         let mut bind = |plan: ActivityStripPlan, audio_boundary| {
+            let ahead = Arc::<AtomicBool>::default();
             let mut slot = |entry: ActivityEndpoint| {
                 entry.map(|(id, serials)| {
                     let endpoint = Arc::new(Endpoint {
+                        ahead: Arc::clone(&ahead),
                         key: Peak::default(),
                         output: Peak::default(),
                         serials,
@@ -242,6 +266,7 @@ impl Renderer {
                 instrument: slot(plan.instrument),
                 audio: plan.audio.into_iter().map(&mut slot).collect(),
                 midi: plan.midi.into_iter().map(slot).collect(),
+                ahead,
             }
         };
         let master = bind(plan.master, true);
@@ -271,6 +296,7 @@ impl Renderer {
             sequence: 0,
             active: false,
         });
+        self.share_activity_ahead();
         readback
     }
 
@@ -283,8 +309,16 @@ impl Renderer {
 
 impl RoutingRenderActivity {
     pub(crate) fn begin(&mut self, nframes: usize, sample_rate: f64) {
-        self.sequence = self.sequence.wrapping_add(1).max(1);
+        self.sequence = self.sequence % (AHEAD - 1) + 1;
         self.active = self.requested.begin(nframes, sample_rate);
+    }
+
+    pub(crate) fn readback(&self) -> &Arc<RoutingActivityReadback> {
+        &self.readback
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
     }
 
     pub(crate) fn block(&self) -> ActivityBlock<'_> {
@@ -296,7 +330,30 @@ impl RoutingRenderActivity {
     }
 }
 
-impl ActivityBlock<'_> {
+impl<'a> ActivityBlock<'a> {
+    /// One chunk of the look-ahead. It replaces what the chunk before it measured.
+    pub(crate) fn ahead(readback: &'a RoutingActivityReadback, track: usize, active: bool) -> Self {
+        if let Some(strip) = readback.tracks.get(track) {
+            let inserts = strip.audio.iter().flatten();
+            for endpoint in strip
+                .boundary
+                .iter()
+                .chain(&strip.instrument)
+                .chain(inserts)
+            {
+                endpoint.key.clear();
+                endpoint.output.clear();
+                endpoint.output_pulse_block.store(0, Ordering::Relaxed);
+                endpoint.post_pulse_block.store(0, Ordering::Relaxed);
+            }
+        }
+        Self {
+            readback,
+            active,
+            sequence: AHEAD,
+        }
+    }
+
     pub(crate) fn finish(self, master: &[Frame]) {
         self.audio_boundary(NodeId::Master, master);
         if self.active {

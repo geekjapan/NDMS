@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    ExternalMidiEvent, HybridObserver, LiveMidiEvent, MidiEventKind,
+    ActivityStripPlan, ExternalMidiEvent, HybridObserver, LiveMidiEvent, MidiEventKind,
+    RoutingActivityPlan, RoutingActivityRequest, RoutingEndpointSerials,
     strands::tests::{Taps, notes},
     test_heap::HEAP_OPERATIONS,
 };
@@ -198,8 +199,14 @@ fn only_tracks_the_reference_accepts_render_ahead() {
         away(&renderer)
     };
     let without = |track| AHEAD.into_iter().filter(move |&other| other != track);
-    let cases: [(&str, usize, Value); 9] = [
+    let cases: [(&str, usize, Value); 10] = [
         ("armed", 0, json!(true)),
+        // ExternalMidi.h:76.
+        (
+            "instrument",
+            0,
+            json!({"kind":19, "externalMidi":{"channel":1}}),
+        ),
         ("monitor", 6, json!(true)),
         ("midiEffects", 0, json!([{"kind":0, "bypassed":true}])),
         ("midiFromTracks", 2, json!([4])),
@@ -308,6 +315,82 @@ fn a_played_track_turns_live_at_once_and_runs_ahead_again_after_the_release() {
     play(&mut parallel, 1, 128);
     assert_eq!(away(&parallel), AHEAD);
     assert_eq!(observer.stats(true).drop_ticks, 0);
+}
+
+#[test]
+fn a_track_rendered_ahead_still_reports_its_routing_activity() {
+    // RenderSessionAndMonitor.cpp:396-428. The pinned worker measures in the same way.
+    let doc = song(|manifest| {
+        manifest["tracks"][7]["devices"] = json!([{"builtinKind":3}]);
+        // The short clips sound after the rings have filled, one chunk at a time.
+        for track in [6, 7] {
+            manifest["tracks"][track]["audioClips"][0]["startBeat"] = json!(0.5);
+        }
+    });
+    let rows = doc.manifest()["tracks"].as_array().unwrap();
+    let mut results = [false, true].map(|hybrid| {
+        let mut renderer = if hybrid {
+            ahead(&doc).0
+        } else {
+            Renderer::prepare(&doc, RATE).unwrap()
+        };
+        let requested = Arc::new(RoutingActivityRequest::default());
+        let mut serials = vec![];
+        let mut identity = 0;
+        let mut endpoint = || {
+            serials.push(Arc::<RoutingEndpointSerials>::default());
+            identity += 1;
+            Some((identity, Arc::clone(serials.last().unwrap())))
+        };
+        let tracks = rows
+            .iter()
+            .map(|row| ActivityStripPlan {
+                boundary: endpoint(),
+                instrument: endpoint(),
+                audio: row["devices"].as_array().map_or_else(Vec::new, |devices| {
+                    devices.iter().map(|_| endpoint()).collect()
+                }),
+                ..ActivityStripPlan::default()
+            })
+            .collect();
+        let readback = renderer.observe_routing_activity(RoutingActivityPlan {
+            requested: Arc::clone(&requested),
+            master: ActivityStripPlan::default(),
+            tracks,
+        });
+        let mut peaks = vec![0.0_f32; serials.len()];
+        // The live graph also hears what the worker has already measured by then.
+        for _ in 0..if hybrid { 160 } else { 200 } {
+            requested.request();
+            play(&mut renderer, 1, 128);
+            for (peak, identity) in peaks.iter_mut().zip(1..) {
+                *peak = peak.max(readback.peak(identity, false));
+            }
+        }
+        let read = |serial: fn(&RoutingEndpointSerials) -> u64| -> Vec<u64> {
+            serials.iter().map(|serials| serial(serials)).collect()
+        };
+        let midi = read(|serials| serials.midi_output_serial());
+        let input = read(|serials| serials.activity_serial(false));
+        // Nothing is left on display when the track sleeps or nobody looks.
+        play(&mut renderer, 160, 128);
+        let left = (1..).zip(&serials).map(|(id, _)| readback.peak(id, false));
+        assert_eq!(left.fold(0.0, f32::max), 0.0);
+        (peaks, midi, input, renderer)
+    });
+    let ((live, live_midi, live_input, _), (peaks, midi, input, renderer)) = {
+        let [live, ahead] = &mut results;
+        (live, ahead)
+    };
+    assert_eq!(away(renderer).len(), AHEAD.len() + 1);
+    for (index, (&live, &peak)) in live.iter().zip(&*peaks).enumerate() {
+        assert_eq!(peak > 0.0, live > 0.0, "endpoint {index}: {live} {peak}");
+        assert!(peak <= live, "endpoint {index}: {live} {peak}");
+    }
+    let sounds = |serials: &[u64]| -> Vec<bool> { serials.iter().map(|&s| s > 0).collect() };
+    assert_eq!(sounds(midi), sounds(live_midi));
+    assert_eq!(sounds(input), sounds(live_input));
+    assert!(live_midi.iter().any(|&serial| serial > 0));
 }
 
 #[test]

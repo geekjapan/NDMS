@@ -263,9 +263,10 @@ impl Song<'_> {
         }
     }
 
-    fn boundary(&self, node: NodeId, frames: &[Frame]) {
+    pub fn boundary(&self, node: NodeId, frames: &[Frame]) {
         if let Some(activity) = self.activity
-            && node != NodeId::Master
+            && let NodeId::Track(track) = node
+            && !self.is_ahead(track)
         {
             activity.audio_boundary(node, frames);
         }

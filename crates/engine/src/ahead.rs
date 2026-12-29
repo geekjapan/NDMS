@@ -12,7 +12,7 @@ use std::{
     mem::{replace, swap, take},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{
             AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -36,6 +36,7 @@ use crate::{
     live_midi::SoundingTrack,
     midi_effects::CcRoute,
     parallel::ParallelRenderError,
+    routing_activity::{ActivityBlock, RoutingActivityReadback, RoutingRenderActivity},
     strands::{Aid, Faults, Song, Tracks},
     workgroup,
 };
@@ -167,6 +168,10 @@ struct Shared {
     faulted: AtomicBool,
     eligible: AtomicUsize,
     workgroup: OnceLock<workgroup::DeviceWorkgroup>,
+    /// Where the worker reports activity. The callback never takes the lock.
+    activity: Mutex<Option<Arc<RoutingActivityReadback>>>,
+    /// Somebody looks at the activity.
+    observed: AtomicBool,
 }
 
 impl Shared {
@@ -307,6 +312,11 @@ impl Drop for Ahead {
             worker.thread().unpark();
             let _ = worker.join();
         }
+        if let Ok(Some(activity)) = self.shared.activity.lock().as_deref() {
+            for slot in &self.shared.slots {
+                activity.set_ahead(slot.track, false);
+            }
+        }
     }
 }
 
@@ -354,6 +364,8 @@ impl Ahead {
             faulted: AtomicBool::new(false),
             eligible: AtomicUsize::new(0),
             workgroup: OnceLock::new(),
+            activity: Mutex::default(),
+            observed: AtomicBool::new(false),
         });
         let lanes = tracks
             .iter()
@@ -416,6 +428,23 @@ impl Ahead {
 
     pub fn bind(&self, device: &workgroup::DeviceWorkgroup) {
         self.shared.workgroup.get_or_init(|| device.clone());
+    }
+
+    /// Report the activity of the tracks that render ahead to this readback.
+    pub fn share_activity(&self, activity: &Arc<RoutingActivityReadback>) {
+        *self.shared.activity.lock().unwrap() = Some(Arc::clone(activity));
+    }
+
+    /// Tell the readback which strips the last callback played from their rings.
+    pub fn publish_activity(&self, activity: &RoutingRenderActivity) {
+        let active = activity.is_active();
+        self.shared.observed.store(active, Relaxed);
+        if active {
+            for (lane, slot) in self.lanes.iter().zip(&self.shared.slots) {
+                let ahead = lane.service == Service::Ring;
+                activity.readback().set_ahead(slot.track, ahead);
+            }
+        }
     }
 
     /// Keep a track live while a take records it.
@@ -1080,6 +1109,11 @@ impl Worker {
         let inserts = strip.inserts.len();
         self.exchange(track, strip);
         let faults = Faults::default();
+        let readback = shared.activity.lock().unwrap().clone();
+        let observed = shared.observed.load(Relaxed);
+        let activity = readback
+            .as_deref()
+            .map(|readback| ActivityBlock::ahead(readback, track, observed));
         let mut offset = 0;
         while offset < frames {
             // The callback's blocks begin here. A loop's end can cut the last one.
@@ -1113,7 +1147,7 @@ impl Worker {
                     ahead: None,
                     session_audio: None,
                     silent_monitor_inputs: &[],
-                    activity: None,
+                    activity,
                     preview: false,
                     arrangement_running: true,
                     faults: &faults,
@@ -1127,6 +1161,7 @@ impl Worker {
                         song.source(&mut self.scratch, track, start, output, keys, Aid::None);
                     }
                 }
+                song.boundary(NodeId::Track(track), output);
                 for insert in 0..inserts {
                     let id = EffectId {
                         node: NodeId::Track(track),
@@ -1208,6 +1243,13 @@ impl Renderer {
             }
     }
 
+    /// Connect the worker and the activity readback, whichever was prepared last.
+    pub(crate) fn share_activity_ahead(&self) {
+        if let (Some(ahead), Some(activity)) = (&self.ahead, &self.routing_activity) {
+            ahead.share_activity(activity.readback());
+        }
+    }
+
     pub(crate) fn start_ahead(&mut self, callback: usize, preview: bool) {
         let position = self.position;
         let Some((ahead, mut home)) = self.lend() else {
@@ -1251,6 +1293,9 @@ impl Renderer {
                 .as_ref()
                 .and_then(|modulation| modulation.interval_after()),
         };
+        if let (Some(ahead), Some(activity)) = (&self.ahead, &self.routing_activity) {
+            ahead.publish_activity(activity);
+        }
         let edited = self.midi_preview;
         if let Some((ahead, mut home)) = self.lend() {
             if edited {

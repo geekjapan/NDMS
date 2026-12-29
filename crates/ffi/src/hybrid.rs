@@ -288,6 +288,35 @@ mod tests {
         assert!(!observer.stats(true).active);
     }
 
+    #[test]
+    fn tracks_render_in_parallel_without_the_lookahead() {
+        // The mode only selects the look-ahead, RenderGraphWaves.cpp:85-121.
+        let mut manifest = fixture().manifest().clone();
+        manifest["tracks"][1]["armed"] = json!(false);
+        let document = fixture().with_manifest(manifest).unwrap();
+        let config = Configuration {
+            threads: ndms_engine::RenderThreads::new(Some(2)),
+            ..Configuration::default()
+        };
+        let mut serial = Renderer::prepare(&document, 48_000).unwrap();
+        let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+        assert!(config.threads.cpu_seconds().is_empty());
+        let observer = config.attach(&mut renderer, &document, 0).unwrap();
+        assert!(observer.is_none());
+        assert_eq!(config.threads.cpu_seconds().len(), 2);
+        let mut peak = 0.0_f32;
+        for _ in 0..16 {
+            let mut expected = [[0.0; 2]; 256];
+            let mut actual = [[0.0; 2]; 256];
+            serial.process(&mut expected);
+            renderer.process(&mut actual);
+            assert_eq!(actual, expected);
+            let samples = actual.as_flattened().iter();
+            peak = samples.fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+        assert!(peak > 0.0);
+    }
+
     // Adapted from Nota MidiFanInTests.HybridOwnershipHandback at ea4778c2.
     // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
     #[test]
