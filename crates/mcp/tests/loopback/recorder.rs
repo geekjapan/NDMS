@@ -513,3 +513,83 @@ fn session_audio_import_uses_one_granted_sample_and_edits_the_audio_slot() {
     assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(session.document().manifest(), &before);
 }
+
+/// EngineSessionSlots.cpp 537-542: the base numerator, not the marker at the playhead.
+#[test]
+fn prepared_length_ignores_the_meter_marker_at_the_playhead() {
+    let mut manifest = project().document().manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"timeSigNumerator":5,"timeSigDenominator":4,
+        "meterMarkers":[{"bar":0,"numerator":3,"denominator":4},{"bar":2,"numerator":7,"denominator":8}]});
+    manifest["tracks"][1]["sessionTakeLengths"] = json!([{"scene":0,"mode":2,"bars":2,"beats":1}]);
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("session").unwrap()).unwrap();
+    for position_beats in [0.0, 8.0] {
+        server
+            .set_session_runtime(Some(SessionRuntimeView {
+                stamp: session.stamp(),
+                position_beats,
+                active_slots: Vec::new(),
+            }))
+            .unwrap();
+        owner(&mut server, &mut session, |client| {
+            let snapshot = result(&client.tool("get_session", json!({}), None));
+            assert_eq!(snapshot["preparedSlots"][0]["resolvedBeats"], 11.0);
+        });
+    }
+}
+
+/// TransportTools.cs 54-55 and EngineTransport.cpp 184-190.
+#[test]
+fn set_time_signature_changes_the_base_and_leaves_meter_markers_alone() {
+    let mut manifest = project().document().manifest().clone();
+    let markers = json!([{"bar":0,"numerator":3,"denominator":4,"extra":"keep"},
+        {"bar":2,"numerator":5,"denominator":8}]);
+    manifest["transport"]["meterMarkers"] = markers.clone();
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        result(&client.tool(
+            "set_time_signature",
+            json!({"numerator":6,"denominator":4}),
+            None,
+        ));
+    });
+    let transport = &session.document().manifest()["transport"];
+    assert_eq!(transport["timeSigNumerator"], 6);
+    assert_eq!(transport["timeSigDenominator"], 4);
+    assert_eq!(transport["meterMarkers"], markers);
+}
+
+/// MCP reports positions in quarter beats and counts a Session bar like the screens
+/// (EngineSessionSlots.cpp 537-542).
+#[test]
+fn unmarked_songs_resolve_a_session_bar_as_the_numerator() {
+    for (numerator, denominator) in [(3, 4), (4, 4), (6, 8), (7, 8)] {
+        let mut manifest = project().document().manifest().clone();
+        manifest["transport"] = json!({"bpm":120,"timeSigNumerator":numerator,
+            "timeSigDenominator":denominator});
+        manifest["tracks"][1]["sessionTakeLengths"] =
+            json!([{"scene":0,"mode":2,"bars":1,"beats":0}]);
+        let mut session =
+            ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("session").unwrap()).unwrap();
+        server
+            .set_session_runtime(Some(SessionRuntimeView {
+                stamp: session.stamp(),
+                position_beats: 0.0,
+                active_slots: Vec::new(),
+            }))
+            .unwrap();
+        owner(&mut server, &mut session, |client| {
+            let snapshot = result(&client.tool("get_session", json!({}), None));
+            assert_eq!(
+                snapshot["preparedSlots"][0]["resolvedBeats"],
+                f64::from(numerator),
+                "{numerator}/{denominator}"
+            );
+        });
+    }
+}

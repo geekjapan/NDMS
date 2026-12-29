@@ -956,7 +956,7 @@ impl Editor {
                             target.clip.title,
                             target
                                 .song
-                                .meter
+                                .bars
                                 .bar_at_beat(target.clip.start)
                                 .saturating_add(1)
                         ),

@@ -4,7 +4,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -142,10 +145,16 @@ fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginErr
     Ok(())
 }
 
+/// The longest that closing live playback waits for a worker to detach or close.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(40);
+
 /// A single in-progress control open. Cancellation interrupts a blocked worker
 /// without borrowing its IPC stream or retaining the process after it exits.
 #[derive(Default)]
-pub struct OpenCancellation(Mutex<Opening>);
+pub struct OpenCancellation {
+    state: Mutex<Opening>,
+    wait_for_shutdown: AtomicBool,
+}
 
 #[derive(Default)]
 enum Opening {
@@ -157,9 +166,23 @@ enum Opening {
 }
 
 impl OpenCancellation {
+    /// How long shutdown may wait for this worker's answer before it ends the process.
+    /// A test that reads what the worker recorded waits as long as the request itself may take.
+    pub(crate) fn shutdown_grace(&self) -> Duration {
+        if self.wait_for_shutdown.load(Ordering::Acquire) {
+            Duration::MAX
+        } else {
+            SHUTDOWN_GRACE
+        }
+    }
+
+    pub(crate) fn wait_for_shutdown(&self) {
+        self.wait_for_shutdown.store(true, Ordering::Release);
+    }
+
     fn check(&self) -> Result<(), PluginError> {
         if matches!(
-            *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             Opening::Idle
         ) {
             Ok(())
@@ -171,7 +194,7 @@ impl OpenCancellation {
     }
 
     fn register(&self, process: &Worker) -> Result<(), PluginError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, Opening::Idle) {
             return Err(PluginError::InvalidRequest(
                 "plugin open cancelled or reused",
@@ -208,7 +231,7 @@ impl OpenCancellation {
 
     fn take_child(&self, include_open_host: bool) -> Option<Arc<Mutex<Child>>> {
         let state = std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             Opening::Cancelled,
         );
         let child = match state {
@@ -389,7 +412,7 @@ impl PluginHost {
         };
         let info = opened.info;
         if let Some(cancellation) = cancellation {
-            let mut state = cancellation.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = cancellation.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(*state, Opening::Running(_)) {
                 return Err(PluginError::InvalidRequest("plugin open cancelled"));
             }

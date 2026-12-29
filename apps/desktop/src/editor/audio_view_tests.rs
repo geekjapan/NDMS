@@ -1514,7 +1514,14 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             if shaped && !warped {
                 view.editor.clip_panel.audio.shown = false;
                 let (output, _) = view.draw(&session, 0, 4.0, vec![]);
-                let (_, edits) = view.click(&session, 0, 4.0, &output, "Warp");
+                let (_, mut edits) = view.click(&session, 0, 4.0, &output, "Warp");
+                // The first Warp reads the source for its tempo before it edits the clip.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while edits.is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "warp did not follow");
+                    std::thread::yield_now();
+                    edits = view.draw(&session, 0, 4.0, vec![]).1;
+                }
                 assert_eq!(edits.len(), 1);
                 session.apply(session.stamp(), &edits).unwrap();
                 let current = &session.document().manifest()["tracks"][0]["audioClips"][0];
@@ -1837,6 +1844,14 @@ fn f0268_warp_markers_and_brackets_snap_unless_alt_is_held_and_raw_trim_stays_fr
             assert!(!session.can_undo());
             session.redo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &after);
+
+            let saved = temp.path().join(format!("alt-{}.nota", mods.alt));
+            ndms_storage::save_as(session.document(), &saved).unwrap();
+            let reopened = ProjectDocument::open(&saved).unwrap();
+            let saved = &reopened.manifest()["tracks"][0]["audioClips"][0];
+            for key in ["warpMarkers", "warpPlayEnd", "lengthFrames", "extra"] {
+                assert_eq!(saved[key], clip[key], "{key} {mods:?}");
+            }
             session.undo(session.stamp()).unwrap();
         }
     }

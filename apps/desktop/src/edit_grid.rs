@@ -439,10 +439,9 @@ pub(crate) struct EditGrid<'a> {
 
 /// Nota's clip editors count bars by the project numerator, whatever the meter track says.
 pub(crate) fn project_bar(session: &ndms_session::ProjectSession) -> u32 {
-    session.document().manifest()["transport"]["timeSigNumerator"]
-        .as_u64()
-        .unwrap_or(4)
-        .clamp(1, 32) as u32
+    MeterMarker::base(session.document().manifest())
+        .numerator
+        .clamp(1, 32)
 }
 
 struct GridSpan {

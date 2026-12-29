@@ -90,7 +90,7 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
+    let state_root = settings::storage::override_root();
     let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
     let safe_graphics = cli_safe_graphics
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
@@ -423,6 +423,7 @@ enum Action {
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
     ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
+    SessionEdit(ndms_session::Stamp, settings::Shortcut),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
@@ -643,8 +644,7 @@ struct Desktop {
     recovery_offer: Option<RecoveryInfo>,
     dirty_since: Option<Instant>,
     autosave_at: Option<Instant>,
-    recent: Vec<workspace_ui::RecentProject>,
-    recent_selection: usize,
+    recent: workspace_ui::RecentProjects,
     modal: Option<Modal>,
     inspector: Inspector,
     articulation: editor::articulation::Panel,
@@ -659,6 +659,7 @@ struct Desktop {
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
+    listener_restore: Option<connections::ListenerRestore>,
     assistant: connections::AssistantPanel,
     browser: browser::BrowserState,
     browser_visible: bool,
@@ -790,6 +791,7 @@ impl Desktop {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
+        app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
@@ -836,7 +838,7 @@ impl Desktop {
                 Ok(_) => {}
                 Err(error) => self.error("Plug-in load recovery unavailable", error),
             }
-            let store = RecoveryStore::new(&root.join("recovery"));
+            let store = RecoveryStore::new(&root.join(settings::storage::RECOVERY));
             let initialized = store
                 .discover()
                 .and_then(|offer| store.begin_session().map(|session| (offer, session)));
@@ -873,11 +875,7 @@ impl Desktop {
             recovery_offer: None,
             dirty_since: None,
             autosave_at: None,
-            recent: recent
-                .into_iter()
-                .map(workspace_ui::RecentProject::new)
-                .collect(),
-            recent_selection: 0,
+            recent: workspace_ui::RecentProjects::read(recent),
             modal: None,
             inspector: Inspector::default(),
             articulation: Default::default(),
@@ -889,9 +887,10 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
-            remote: connections::RemotePanel::default(),
+            remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
+            listener_restore: None,
             assistant: connections::AssistantPanel::new(state_root),
             browser: browser::BrowserState::default(),
             browser_visible: false,
@@ -988,11 +987,7 @@ impl Desktop {
     }
 
     fn remember(&mut self, path: PathBuf) {
-        self.recent.retain(|entry| entry.path != path);
-        self.recent
-            .insert(0, workspace_ui::RecentProject::new(path));
-        self.recent.truncate(10);
-        self.recent_selection = 0;
+        self.recent.record(path);
         self.browser.refresh_projects();
     }
 
@@ -1172,8 +1167,7 @@ impl Desktop {
     ) -> Result<std::fs::File, &'static str> {
         let original = target.original_path();
         let source = original.as_deref().unwrap_or(&target.path);
-        let known =
-            self.recent.iter().any(|entry| entry.path == source) || self.path() == Some(source);
+        let known = self.recent.contains(source) || self.path() == Some(source);
         self.browser.validate_project_target(target, known)
     }
 
@@ -1212,8 +1206,7 @@ impl Desktop {
         match attempt {
             Ok(()) => {
                 self.browser.project_location_changed(&target.path);
-                self.recent.retain(|entry| entry.path != target.path);
-                self.recent_selection = 0;
+                self.recent.forget(&target.path);
                 self.status(format!(
                     "Moved {} to Project Trash.",
                     files::title(&target.path)
@@ -1238,7 +1231,10 @@ impl Desktop {
                     }
                 }
             }
-            Err(error) => self.error("Could not open project", error),
+            Err(error) => {
+                self.recent.refresh();
+                self.error("Could not open project", error);
+            }
         }
     }
 
@@ -1885,7 +1881,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } => {
+            Target::Rack { track, .. } if track != TrackId::MASTER => {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -1893,7 +1889,7 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
-            Target::Master => {
+            Target::Master | Target::Rack { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -2447,24 +2443,40 @@ impl Desktop {
         if self.workspace.is_none() || self.mcp.server.is_some() {
             return;
         }
-        match Toolsets::parse(&self.mcp.toolsets)
-            .and_then(|toolsets| McpServer::start_with_toolsets(self.mcp.port, toolsets))
-        {
-            Ok(mut server) => {
-                server.enable_transport_commands(self.mcp.allow_transport);
-                self.mcp.error = None;
-                self.mcp.server = Some(server);
-                self.status("Local MCP server running");
-                self.tick_mcp(ctx);
-                if self.mcp.server.is_some() {
-                    self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
-                        port: self.mcp.port,
-                        toolsets: self.mcp.toolsets.clone(),
-                    });
-                }
-            }
-            Err(error) => self.mcp.error = Some(error.to_string()),
+        let port = self.mcp.port;
+        let toolsets = self.mcp.toolsets.clone();
+        if let Ok(bound) = self.listen_mcp(port, &toolsets, ctx) {
+            self.status("Local MCP server running");
+            self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                port,
+                toolsets,
+                keep_on: Some(bound),
+            });
         }
+    }
+
+    /// Open the MCP listener and return its port. A failure is also shown in the MCP settings.
+    fn listen_mcp(&mut self, port: u16, toolsets: &str, ctx: &Context) -> Result<u16, String> {
+        let started = Toolsets::parse(toolsets)
+            .and_then(|toolsets| McpServer::start_with_toolsets(port, toolsets));
+        let mut server = match started {
+            Ok(server) => server,
+            Err(error) => {
+                let message =
+                    connections::port_in_use(port, &error).unwrap_or_else(|| error.to_string());
+                self.mcp.error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let bound = server.local_addr().port();
+        server.enable_transport_commands(self.mcp.allow_transport);
+        self.mcp.error = None;
+        self.mcp.server = Some(server);
+        self.tick_mcp(ctx);
+        if self.mcp.server.is_none() {
+            return Err(self.mcp.error.clone().unwrap_or_default());
+        }
+        Ok(bound)
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
@@ -3183,6 +3195,7 @@ impl Desktop {
                     | Action::ClipClipboard(_)
                     | Action::PasteBounced(..)
                     | Action::ClipEdit(..)
+                    | Action::SessionEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3247,7 +3260,7 @@ impl Desktop {
             }
             Action::OpenBrowserProject(path) => {
                 if self.can_open_browser_project(ctx) && self.path() != Some(path.as_path()) {
-                    let known = self.recent.iter().any(|entry| entry.path == path);
+                    let known = self.recent.contains(&path);
                     if self.browser.can_open_project(&path, known) {
                         self.request_transition(
                             Transition::BrowserOpen {
@@ -3383,7 +3396,8 @@ impl Desktop {
             Action::Remote(action) => {
                 let running = self.remote.running();
                 let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-                self.remote.dispatch(action, session);
+                self.remote
+                    .dispatch(action, session, &mut self.settings.current.remote_listener);
                 if running && !self.remote.running() {
                     self.tick_remote(ctx, true);
                 }
@@ -3429,6 +3443,9 @@ impl Desktop {
             Action::StopMcp => {
                 self.stop_mcp();
                 self.mcp.error = None;
+                if let Some(listener) = &mut self.settings.current.mcp_listener {
+                    listener.keep_on = None;
+                }
                 self.status("Local MCP server stopped");
             }
             Action::LocateClip(stamp, location) => {
@@ -3542,6 +3559,26 @@ impl Desktop {
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
                     Err(error) => self.status(error),
+                }
+            }
+            Action::SessionEdit(stamp, id) => {
+                let Some(session) = self
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| &workspace.session)
+                    .filter(|session| session.stamp() == stamp)
+                else {
+                    return;
+                };
+                match self.studio.edit_selection(session, id, self.playback.beat) {
+                    Ok(commands) if !commands.is_empty() => {
+                        self.dispatch(Action::PanelCommands(stamp, commands), ctx)
+                    }
+                    Ok(_) if id != settings::Shortcut::Rename => {
+                        self.status(self.settings.current.ui_language().text("Clip copied"))
+                    }
+                    Ok(_) => ctx.request_repaint(),
+                    Err(reason) => self.status(self.settings.current.ui_language().text(reason)),
                 }
             }
             Action::TrackEdit(stamp, edit, tracks) => {
@@ -4874,6 +4911,7 @@ impl Desktop {
         self.remote.reset();
         self.remote_clock = None;
         self.assistant.reset();
+        self.listener_restore = Some(Default::default());
     }
 
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
@@ -4884,6 +4922,7 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.save_devices();
         let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
@@ -5253,6 +5292,7 @@ impl Desktop {
         {
             self.poll_midi_controller(ctx);
         }
+        self.restore_listeners(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_strata(ctx);
@@ -5656,9 +5696,13 @@ impl Desktop {
             && !self.show_welcome
             && !popup_open
             && text_active.is_none()
-            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+            && let Some(workspace) = &self.workspace
         {
-            Some(EditCopyAcross)
+            let keys = self.studio.edit_keys(ctx, &workspace.session);
+            if let Some(id) = ctx.input_mut(|input| shortcuts.cell_key(input, keys)) {
+                actions.push(Action::SessionEdit(workspace.session.stamp(), id));
+            }
+            None
         } else {
             None
         };
@@ -5990,6 +6034,8 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
+        let kept_listeners = self.settings.current.kept_listeners();
+        let remote_port = self.settings.current.remote_listener.last;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6038,7 +6084,10 @@ impl WindowApp for Desktop {
                 Ok(prepared) => self.finish_startup(prepared, launch.state_root, ctx),
                 Err(error) => {
                     self.finish_startup(
-                        startup::Prepared::read(Vec::new(), None),
+                        startup::Prepared {
+                            recent: workspace_ui::RecentProjects::unchecked(launch.recent),
+                            project: None,
+                        },
                         launch.state_root,
                         ctx,
                     );
@@ -6162,7 +6211,10 @@ impl WindowApp for Desktop {
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
-                || self.settings.current.show_graphics_fps != showed_fps;
+                || self.settings.current.show_graphics_fps != showed_fps
+                // Saved now, so a crash cannot turn a stopped listener back on.
+                || self.settings.current.kept_listeners() != kept_listeners
+                || self.settings.current.remote_listener.last != remote_port;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
@@ -6254,7 +6306,7 @@ impl eframe::App for Desktop {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.startup.is_none() {
-            let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
+            let recent: Vec<_> = self.recent.paths().collect();
             eframe::set_value(storage, "recent", &recent);
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::{Desktop, mcp_host::appearance::http_tests, settings::Settings};
+use std::time::{Duration, Instant};
+
+use crate::{
+    Desktop, Transition,
+    mcp_host::appearance::http_tests,
+    settings::{McpListenerPreferences, Settings},
+};
 use ndms_io::MidiInventory;
 use ndms_project::ProjectDocument;
 use serde_json::json;
@@ -367,6 +373,66 @@ fn f2269_scoped_port_picker_routes_twins_and_forgets_replaced_devices() {
     assert!(!http_tests::publishes(&mut app, "list_midi_outputs"));
     toggle(&mut app, &ctx, "Share saved MIDI routes");
     http_tests::assert_disabled(&call(&mut app, "list_midi_outputs", json!({})));
+    app.stop_mcp();
+}
+
+/// The listener comes back with the next project. The ports chosen for the last one do not.
+#[test]
+fn f2269_port_choices_end_with_the_project_while_the_listener_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = http_tests::start(
+        &ctx,
+        dir.path(),
+        "mixer,arrangement",
+        ProjectDocument::new(),
+    );
+    let address = app.mcp.server.as_ref().unwrap().local_addr();
+    app.settings.current.mcp_listener = Some(McpListenerPreferences {
+        port: 0,
+        toolsets: "mixer,arrangement".into(),
+        keep_on: Some(address.port()),
+    });
+    app.settings.set_midi_inventory(Ok(inventory()));
+    let choices = [
+        "Share saved MIDI routes",
+        "Share MIDI output Twin (11)",
+        "Share MIDI output Twin (12)",
+    ];
+    for label in choices {
+        toggle(&mut app, &ctx, label);
+    }
+    let list = |app: &mut Desktop| {
+        http_tests::result(&http_tests::call(
+            app,
+            &ctx,
+            "list_midi_outputs",
+            json!({}),
+            |_| {},
+        ))
+    };
+    let before = list(&mut app);
+    assert_eq!(before.as_array().unwrap().len(), 2);
+
+    app.perform(Transition::New, &ctx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.mcp.server.is_none() {
+        assert!(Instant::now() < deadline, "the listener did not return");
+        app.restore_listeners(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.mcp.server.as_ref().unwrap().local_addr(), address);
+    app.sync_mcp_grants().unwrap();
+    assert!(!http_tests::publishes(&mut app, "list_midi_outputs"));
+
+    // Choosing one port again shares that port only, under a new ID.
+    for label in &choices[..2] {
+        toggle(&mut app, &ctx, label);
+    }
+    let after = list(&mut app);
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_ne!(after[0]["uid"], before[0]["uid"]);
     app.stop_mcp();
 }
 

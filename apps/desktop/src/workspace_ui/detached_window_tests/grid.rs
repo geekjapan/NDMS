@@ -214,7 +214,7 @@ fn f0268_the_arrangement_grid_label_follows_the_meter_at_the_playhead() {
             session.stamp(),
             &[
                 Command::SetMeterMarker {
-                    from_bar: Some(0),
+                    from_bar: None,
                     bar: 0,
                     numerator: 2,
                     denominator: 4,

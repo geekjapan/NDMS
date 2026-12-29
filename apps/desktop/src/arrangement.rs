@@ -22,7 +22,9 @@ use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars
 use crate::editor::{audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::record::live_midi::MidiTake;
+use crate::settings::{Shortcut, shown_key};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
+use crate::theme::menu::Glyph;
 use crate::theme::{color as themed, *};
 use crate::workspace_ui::dock::TrackHeadersSide;
 use serde_json::Value;
@@ -698,9 +700,9 @@ impl Arrangement {
             (whole_clip || range.is_some()).then_some(true),
         );
         let delete = if whole_clip {
-            menu::delete(ui, "Delete clip", true)
+            menu::delete(ui, object, "Delete clip", true)
         } else {
-            range.is_some() && menu::delete(ui, "Delete selection", true)
+            range.is_some() && menu::delete(ui, object, "Delete selection", true)
         };
         if delete {
             self.apply_clip_edit(session, song, ClipEdit::Delete, commands);
@@ -1079,7 +1081,7 @@ impl Arrangement {
     }
 
     fn content_end(&self, song: &Song) -> f64 {
-        let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+        let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
         ((song.end_beat.max(self.sections.end) / bar).ceil() * bar + 16.0).max(64.0)
     }
 
@@ -1110,7 +1112,7 @@ impl Arrangement {
         let at_playhead = Scale::new(0.0, position, self.pixels_per_beat, &song.tempo);
         let right = at_playhead.beat(width);
         if right > self.content_end(song) {
-            let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+            let bar = song.bars.at_beat(0.0).marker.beats_per_bar().max(1.0);
             self.follow_end = self.follow_end.max(((right + 16.0) / bar).ceil() * bar);
         }
         self.first_beat = at_playhead.beat(-offset).max(0.0);
@@ -1374,13 +1376,23 @@ impl Arrangement {
                 });
             });
         });
+        // A boundary drag draws on the tempo axis before the song has a tempo lane.
+        let meter = if tempo_mapping.active() {
+            &song.meter
+        } else {
+            song.grid_meter()
+        };
+        let edit_grid = EditGrid {
+            meter,
+            ..self.edit_grid(song)
+        };
         let grid = Grid(
-            self.edit_grid(song).lines(
+            edit_grid.lines(
                 scale.beat(ruler_canvas.left()).max(0.0),
                 scale.beat(ruler_canvas.right()).max(0.0),
                 self.phrase_bars,
             ),
-            &song.meter,
+            meter,
         );
         if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
             GridTarget::Arrangement.activate(ui.ctx());
@@ -1401,7 +1413,7 @@ impl Arrangement {
             grid.ruler(&ruler_painter, ruler_canvas, scale);
         }
         if loop_dragging {
-            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.meter);
+            loop_region.paint_readout(&ruler_painter, ruler_canvas, scale, &song.bars);
         }
         let playhead_x = canonical_scale.x(position);
         if ruler_canvas.x_range().contains(playhead_x) {
@@ -1688,7 +1700,7 @@ impl Arrangement {
                         && track.kind == "MIDI"
                     {
                         let start = self.snap_beat(song, scale.beat(pointer.x));
-                        let meter = song.meter.at_beat(start).marker;
+                        let meter = song.bars.at_beat(start).marker;
                         result.commands.push(Command::CreateMidiClip {
                             track: track.id,
                             start_beat: start,
@@ -2135,18 +2147,15 @@ impl Arrangement {
         language: crate::settings::Language,
         paste: &mut Option<(TrackId, f64)>,
     ) {
-        if self.can_paste_bounced(session, track)
-            && ui
-                .add_enabled(
-                    self.freeze_availability
-                        .blocked(crate::freeze::Edit::Freeze)
-                        .is_none(),
-                    Button::new(language.text("Paste bounced audio")),
-                )
-                .clicked()
+        let able = self
+            .freeze_availability
+            .blocked(crate::freeze::Edit::Freeze)
+            .is_none();
+        let label = language.text("Paste bounced audio");
+        let key = shown_key(ui.ctx(), Shortcut::PasteBounced);
+        if self.can_paste_bounced(session, track) && menu::item(ui, Glyph::Paste, label, able, &key)
         {
             *paste = Some((track, self.paste_cursor));
-            ui.close();
         }
     }
 
@@ -2156,21 +2165,23 @@ impl Arrangement {
         } else {
             "Consolidate clips"
         };
-        if ui
-            .add_enabled(self.has_clip_or_range_selection(), Button::new(label))
-            .clicked()
-        {
+        let able = self.has_clip_or_range_selection();
+        let key = shown_key(ui.ctx(), Shortcut::Consolidate);
+        if menu::item(ui, Glyph::Consolidate, label, able, &key) {
             *consolidate = true;
-            ui.close();
         }
     }
 
     pub(crate) fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
         EditGrid {
-            meter: &song.meter,
+            meter: song.grid_meter(),
             settings: self.grid_settings,
             zoom: self.pixels_per_beat,
-            bar: song.meter.at_beat(self.playhead).marker.beats_per_bar(),
+            bar: song
+                .grid_meter()
+                .at_beat(self.playhead)
+                .marker
+                .beats_per_bar(),
         }
     }
 
@@ -3184,7 +3195,27 @@ impl Arrangement {
         };
         self.clip_keys(ui, &response, session, song, commands);
         response.context_menu(|ui| {
-            menu::header(ui, &clip.title, track.kind);
+            let picked = self.selected_scope(session, song);
+            if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
+                let count = language
+                    .text("{count} clips")
+                    .replace("{count}", &picked.len().to_string());
+                menu::header(ui, &count, None, "");
+            } else {
+                let name = if clip.title.is_empty() {
+                    language.text("Clip")
+                } else {
+                    &clip.title
+                };
+                let kind = if track.kind == "MIDI" {
+                    "MIDI clip"
+                } else {
+                    "Audio clip"
+                };
+                let chip = track_color(track.color);
+                menu::header(ui, name, Some(chip), language.text(kind));
+            }
+            drop(picked);
             let at = self.snap_beat(song, self.paste_cursor);
             let split = self.split_linked(
                 session,
@@ -3198,12 +3229,9 @@ impl Arrangement {
                 }],
                 at,
             );
-            if ui
-                .add_enabled(!split.is_empty(), Button::new("Split here"))
-                .clicked()
-            {
+            let key = shown_key(ui.ctx(), Shortcut::EditSplit);
+            if menu::item(ui, Glyph::Split, "Split here", !split.is_empty(), &key) {
                 commands.extend(split);
-                ui.close();
             }
             if let ClipContent::Audio { reverse, .. } = clip.content {
                 let mut targets = self.selected_scope(session, song);
@@ -3214,16 +3242,12 @@ impl Arrangement {
                 }
                 if self.time_range.is_none() {
                     let fades = clip_fades::commands(session, song, &targets);
-                    if ui
-                        .add_enabled(!fades.is_empty(), Button::new("Fade at splits"))
-                        .clicked()
-                    {
+                    if menu::item(ui, Glyph::Split, "Fade at splits", !fades.is_empty(), "") {
                         commands.extend(fades);
-                        ui.close();
                     }
                 }
                 let label = if reverse { "Un-reverse" } else { "Reverse" };
-                if ui.button(label).clicked() {
+                if menu::item(ui, Glyph::Reverse, label, true, "") {
                     let reversed = targets.iter().any(|target| {
                         matches!(
                             target.clip.content,
@@ -3241,7 +3265,6 @@ impl Arrangement {
                             _ => None,
                         },
                     ));
-                    ui.close();
                 }
                 if targets.len() == 1 {
                     crate::file_reveal::clip_menu(
@@ -3254,21 +3277,34 @@ impl Arrangement {
             }
             self.consolidation_menu(ui, &mut input.consolidate);
             self.bounce_menu(ui, session, track.id, language, &mut input.paste_bounced);
-            if ui.button("Loop selection").clicked() {
+            if self.time_range.is_none() {
+                let label = language.text(if clip.active {
+                    "Deactivate"
+                } else {
+                    "Activate"
+                });
+                let key = shown_key(ui.ctx(), Shortcut::EditToggleActive);
+                if menu::item(ui, Glyph::Bypass, label, true, &key) {
+                    self.apply_clip_edit(session, song, ClipEdit::ToggleActive, commands);
+                }
+            }
+            let key = shown_key(ui.ctx(), Shortcut::Loop);
+            if menu::item(ui, Glyph::Cycle, "Loop selection", true, &key) {
                 commands.push(self.clip_loop(session, song, clip));
-                ui.close();
             }
             if matches!(clip.content, ClipContent::Audio { .. }) {
                 use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
+                if menu::item(ui, Glyph::Stems, "Separate Stems", true, "") {
+                    input.clip_analysis = Some((track.id, index, ClipAnalysis::Stems));
+                }
                 let mut action = |ui: &mut Ui, label: &str, kind| {
                     if ui.button(label).clicked() {
                         input.clip_analysis = Some((track.id, index, kind));
                         ui.close();
                     }
                 };
-                action(ui, "Separate Stems", ClipAnalysis::Stems);
-                ui.menu_button("Convert", |ui| {
+                menu::submenu(ui, Glyph::Arrow, "Convert", |ui| {
                     if self.can_transcribe {
                         ui.strong("Melody and harmony · Basic Pitch");
                         action(
@@ -3302,7 +3338,7 @@ impl Arrangement {
                         }
                     }
                 });
-                ui.menu_button("Estimate MIDI (local DSP)", |ui| {
+                menu::submenu(ui, Glyph::Arrow, "Estimate MIDI (local DSP)", |ui| {
                     ui.label("Playback timing · Up to 30 seconds");
                     ui.label("Lower accuracy · No model required");
                     action(
@@ -3333,13 +3369,13 @@ impl Arrangement {
                 return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
+                let together = "Edit selected clips together";
                 if !self.additional_midi_selections(session, song).is_empty()
-                    && ui.button("Edit selected clips together").clicked()
+                    && menu::item(ui, Glyph::Edit, together, true, "")
                 {
                     input.selection_detail = Some(SelectionDetail::OpenSelectedMidi);
-                    ui.close();
                 }
-                if ui.button("Duplicate linked").clicked() {
+                if menu::item(ui, Glyph::ChainLink, "Duplicate linked", true, "") {
                     commands.extend(
                         self.selected_scope(session, song)
                             .into_iter()
@@ -3350,18 +3386,17 @@ impl Arrangement {
                                 linked: true,
                             }),
                     );
-                    ui.close();
                 }
-                if midi_loop(authored).is_some() && ui.button("Make this repeat unique").clicked() {
+                if midi_loop(authored).is_some()
+                    && menu::item(ui, Glyph::ChainLink, "Make this repeat unique", true, "")
+                {
                     let at_beat = self.paste_cursor.clamp(clip.start, clip.end.next_down());
                     self.pending_unique =
                         Some((track.id, at_beat, clip.end - clip.start, session.stamp()));
                     commands.push(Command::MakeMidiLoopOccurrenceUnique { clip: id, at_beat });
-                    ui.close();
                 }
-                if ui.button("Make unique").clicked() {
+                if menu::item(ui, Glyph::ChainLink, "Make unique", true, "") {
                     commands.push(Command::MakeClipUnique { clip: id });
-                    ui.close();
                 }
             }
             self.clip_menu_edits(ui, session, song, track.id, true, commands);
@@ -4685,7 +4720,12 @@ impl Grid<'_> {
         let bar_ink = role_color("GridBar", grid);
         for beat in &self.0.subdivisions {
             let region = self.1.at_beat(*beat);
-            let pulses = (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0;
+            // Unmarked bars keep quarter-beat lines even in x/8 (ArrangementView.cs 3859-3877).
+            let pulses = if self.1.has_markers() {
+                (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0
+            } else {
+                *beat
+            };
             let color = if (pulses - pulses.round()).abs() < 1e-6 {
                 beat_ink
             } else {
@@ -5313,6 +5353,7 @@ mod tests {
         let mut song = Song::read(&session, &assets);
         song.meter =
             MeterMap::new(&[MeterMarker::new(0, 4, 4), MeterMarker::new(4, 1, 4)]).unwrap();
+        song.bars = song.meter.screen_bars();
         let mut arrangement = Arrangement {
             pixels_per_beat: 8.0,
             ..Arrangement::default()
@@ -5367,6 +5408,15 @@ mod tests {
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
         }
+
+        // Without markers a 6/8 bar counts six beats, so one fixed bar is six beats too.
+        song.meter = MeterMap::from_manifest(&serde_json::json!({
+            "transport": {"timeSigNumerator": 6, "timeSigDenominator": 8}
+        }))
+        .unwrap();
+        song.bars = song.meter.screen_bars();
+        assert_eq!(arrangement.edit_grid(&song).step(), 6.0);
+        assert_eq!(arrangement.snap_beat(&song, 4.0), 6.0);
     }
 
     #[test]

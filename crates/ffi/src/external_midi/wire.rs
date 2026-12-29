@@ -47,6 +47,10 @@ impl WireState {
             replayed,
             addressed,
         } = routed;
+        let event = MidiEvent {
+            kind: event.kind.with_wire_controller(),
+            ..event
+        };
         let addressed = addressed || matches!(event.kind, MidiEventKind::AddressedPedal { .. });
         let channel = if addressed || matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
             event.channel
@@ -509,8 +513,8 @@ impl MpeChannels {
                 if ch != 0 {
                     self.dirty |= 1 << ch;
                     let unit = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
-                    let bend =
-                        ((value / 48.0).clamp(-1.0, 1.0).mul_add(8191.5, 8191.5)).round() as u16;
+                    // Two f32 roundings, as in Nota's bend14. A fused multiply-add can land one step away.
+                    let bend = (((value / 48.0).clamp(-1.0, 1.0) + 1.0) * 8191.5).round() as u16;
                     send(match dimension {
                         ExpressionDimension::Pitch => {
                             word(0xe0 | ch, bend as u8 & 127, (bend >> 7) as u8)
@@ -550,6 +554,47 @@ impl MpeChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_bend_leaves_on_the_same_14_bit_step_as_nota() {
+        // Expected words are bend14 from Nota's ExternalMidi.cpp, which rounds after `v + 1`.
+        for (semitones, value) in [
+            (-48.0, 0),
+            (-24.0, 4096),
+            (-0.029_300_451_f32, 8187),
+            (-0.017_580_27, 8188),
+            (0.0, 8192),
+            (24.0, 12287),
+            (48.0, 16383),
+        ] {
+            let mut channels = MpeChannels::default();
+            let mut sent = Vec::new();
+            for kind in [
+                MidiEventKind::NoteOn {
+                    note_id: 1,
+                    pitch: 60,
+                    velocity: 1.0,
+                },
+                MidiEventKind::Expression {
+                    note_id: 1,
+                    pitch: 60,
+                    dimension: ExpressionDimension::Pitch,
+                    value: semitones,
+                },
+            ] {
+                let event = MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                };
+                channels.submit(event, 0, |value| sent.push(value));
+            }
+            let bend = word(0xe1, (value & 127) as u8, (value >> 7) as u8);
+            assert_eq!(sent.last(), Some(&bend), "{semitones}");
+        }
+    }
 
     #[test]
     fn reconnect_resets_each_idle_channel_once_and_leaves_healthy_channels_alone() {

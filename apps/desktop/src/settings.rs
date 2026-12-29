@@ -11,6 +11,7 @@ use std::{
 mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
+pub(crate) use clip_keys::{default_key, shown_key};
 mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
@@ -18,6 +19,7 @@ pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
+pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use translations::Translation;
@@ -733,6 +735,46 @@ impl Language {
         }
         match english {
             "File" => "ファイル",
+            "Copy" => "コピー",
+            "Cut" => "カット",
+            "Paste" => "ペースト",
+            "Paste and replace" => "ペーストして置き換え",
+            "Launch" => "起動",
+            "Cancel launch" => "起動を取り消す",
+            "Stop scene" => "シーンを停止",
+            "Record here" => "ここに録音",
+            "Insert scene below" => "下にシーンを挿入",
+            "Capture playing clips below" => "再生中のクリップを下に取り込む",
+            "Copy scene to Arrangement" => "シーンをアレンジメントにコピー",
+            "Duplicate scene" => "シーンを複製",
+            "Delete scene" => "シーンを削除",
+            "Copy to Arrangement" => "アレンジメントにコピー",
+            "Bypass follow actions" => "フォローアクションを無効にする",
+            "Restore follow actions" => "フォローアクションを有効に戻す",
+            "New MIDI clip" => "MIDI クリップを作成",
+            "Add stop button" => "停止ボタンを追加",
+            "Remove stop button" => "停止ボタンを外す",
+            "Duplicate below" => "下に複製",
+            "Delete clip" => "クリップを削除",
+            "MIDI clip" => "MIDI クリップ",
+            "Audio clip" => "オーディオクリップ",
+            "{count} clips" => "{count} 個のクリップ",
+            "Activate" => "有効にする",
+            "Deactivate" => "無効にする",
+            "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
+            "Select a Session clip first." => "先にセッションのクリップを選んでください。",
+            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Paste onto another slot of the same kind of track." => {
+                "同じ種類のトラックにある別のスロットに貼り付けてください。"
+            }
+            "The slot below is taken." => "下のスロットは使用中です。",
+            "This scene has no clips." => "このシーンにはクリップがありません。",
+            "The Session has no room for another scene." => {
+                "セッションにはこれ以上シーンを追加できません。"
+            }
+            "A Session keeps at least one scene." => {
+                "セッションには少なくとも 1 つのシーンが必要です。"
+            }
             "Edit" => "編集",
             "Audio envelope" => "オーディオエンベロープ",
             "Select all envelope points" => "エンベロープの全点を選択",
@@ -774,6 +816,7 @@ impl Language {
             "Denominator" => "拍子の分母",
             "Delete marker" => "マーカーを削除",
             "Apply meter" => "拍子を適用",
+            "This bar already has a time signature." => "この小節にはすでに拍子があります。",
             "+ Add" => "+ 追加",
             "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
             "Edit time signature at bar" => "拍子を編集する小節",
@@ -1886,7 +1929,20 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history" => "プロジェクトの版履歴",
+            "Project version history and where files are kept" => {
+                "プロジェクトの版履歴とファイルの保存先"
+            }
+            "Where NDMS keeps its files" => "NDMS のファイルの保存先",
+            "No folder is available, so nothing is kept between launches." => {
+                "使えるフォルダーがないため、次の起動まで何も残りません。"
+            }
+            "Logs" => "ログ",
+            "Autosaves and crash recovery" => "自動保存と復旧",
+            "Unfinished recordings" => "途中で終わった録音",
+            "Show in {manager}" => "{manager} で表示",
+            "To keep all of these elsewhere, start NDMS with {variable} set to that folder." => {
+                "別の場所にまとめて移すには、{variable} にそのフォルダーを指定して NDMS を起動します。"
+            }
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
             "Output format, CPU check and audio playback" => {
                 "出力形式、CPU チェックとオーディオ再生"
@@ -1905,6 +1961,13 @@ impl Language {
             "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
             "Start the server to copy the automatically selected port." => {
                 "自動選択されたポートをコピーするにはサーバーを起動してください。"
+            }
+            "MCP is set to start with NDMS, but it is not running." => {
+                "MCP は NDMS と一緒に起動する設定ですが、停止しています。"
+            }
+            "Turn off MCP" => "MCP をオフにする",
+            "It stays on for each project you open and starts with NDMS until you stop it. Optional access is granted again each time." => {
+                "停止するまで、開いたプロジェクトごとに起動し、NDMS の起動時にも再開します。追加の許可は毎回設定し直してください。"
             }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
@@ -2102,6 +2165,31 @@ impl Language {
 pub(crate) struct McpListenerPreferences {
     pub(crate) port: u16,
     pub(crate) toolsets: String,
+    /// The port in use while the user leaves the server on, so it returns where clients expect
+    /// it even when `port` is zero. Settings saved before this existed stay off.
+    #[serde(default)]
+    pub(crate) keep_on: Option<u16>,
+}
+
+/// Remote on this computer. Private network access is approved for each start, so it is not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RemoteListenerPreferences {
+    pub(crate) port: u16,
+    pub(crate) keep_on: Option<u16>,
+    /// The port in use at the last start, tried first when `port` is zero.
+    pub(crate) last: Option<u16>,
+}
+
+impl RemoteListenerPreferences {
+    /// The port the user asked for and the address the listener got.
+    pub(crate) fn started(port: u16, address: std::net::SocketAddr) -> Self {
+        Self {
+            port,
+            keep_on: address.ip().is_loopback().then_some(address.port()),
+            last: Some(address.port()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2219,6 +2307,7 @@ pub struct Preferences {
     pub(crate) metronome_sounds: crate::workspace_ui::metronome::SoundFiles,
     pub(crate) metronome_patterns: BTreeMap<String, crate::workspace_ui::metronome::Preset>,
     pub(crate) mcp_listener: Option<McpListenerPreferences>,
+    pub(crate) remote_listener: RemoteListenerPreferences,
     pub(crate) arrangement_grid: crate::edit_grid::GridSettings,
     #[serde(default = "crate::edit_grid::GridSettings::clip_default")]
     pub(crate) clip_grid: crate::edit_grid::GridSettings,
@@ -2287,13 +2376,15 @@ impl Default for Preferences {
             metronome_sounds: Default::default(),
             metronome_patterns: BTreeMap::new(),
             mcp_listener: None,
+            remote_listener: Default::default(),
             arrangement_grid: crate::edit_grid::GridSettings::default(),
             clip_grid: crate::edit_grid::GridSettings::clip_default(),
             controller_lanes: Default::default(),
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             plugin_visibility: Default::default(),
             plugin_scan_paths: Default::default(),
-            open_plugin_editor_on_insert: false,
+            // On Linux this choice also lets the plug-in reach the user's X11 display.
+            open_plugin_editor_on_insert: !cfg!(target_os = "linux"),
             save_plugin_card_pictures: false,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -2393,6 +2484,15 @@ impl Preferences {
             return true;
         }
         cfg!(target_os = "macos")
+    }
+
+    /// The listeners to bring back at the next launch.
+    pub(crate) fn kept_listeners(&self) -> [Option<u16>; 2] {
+        let mcp = self.mcp_listener.as_ref();
+        [
+            mcp.and_then(|listener| listener.keep_on),
+            self.remote_listener.keep_on,
+        ]
     }
 
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
@@ -2894,7 +2994,11 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => ("Library", "Project version history", '☰'),
+            Self::Library => (
+                "Library",
+                "Project version history and where files are kept",
+                '☰',
+            ),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3245,6 +3349,7 @@ pub struct Settings {
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
+    storage_error: Option<String>,
     themes: theme::user::UserThemes,
     catalog_themes: theme::user::CatalogThemes,
 }
@@ -4019,7 +4124,7 @@ impl Settings {
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
-                                        self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
+                                        self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
                                     ) {
                                         self.plugin_scan_editor.search(roots, lang, true);
                                     }
@@ -4060,6 +4165,15 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                if self.page == Page::Library {
+                                    ui.separator();
+                                    storage::show(
+                                        ui,
+                                        &translation,
+                                        self.plugin_scan_root.as_deref(),
+                                        &mut self.storage_error,
+                                    );
+                                }
                                 if self.page == Page::Midi {
                                     refresh_midi = midi_input_choices(
                                         ui,
@@ -4179,6 +4293,7 @@ impl Settings {
             });
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),

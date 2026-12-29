@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use ndms_project::LockedFile;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LibraryDirectoryIdentity(u64, u64);
 
@@ -153,7 +155,7 @@ impl LibraryDirectory {
         Ok(file)
     }
 
-    pub fn update_lock(&self) -> io::Result<File> {
+    pub fn update_lock(&self) -> io::Result<LockedFile> {
         self.check_current()?;
         let name = ".ndms-script-library.lock";
         #[cfg(unix)]
@@ -198,9 +200,9 @@ impl LibraryDirectory {
         };
         #[cfg(not(any(unix, windows)))]
         let file: File = unsupported()?;
-        file.try_lock().map_err(io::Error::from)?;
+        let lock = LockedFile::try_exclusive(file)?;
         self.check_current()?;
-        Ok(file)
+        Ok(lock)
     }
 
     pub fn stage(&self, text: &str) -> io::Result<StagedLibraryFile<'_>> {
@@ -552,6 +554,9 @@ mod tests {
         let directory = LibraryDirectory::open(&path, true)?;
         let lock = directory.update_lock()?;
         assert!(directory.update_lock().is_err());
+        // A process launched during the update shares its open file until exec.
+        #[cfg(unix)]
+        let _inherited = lock.try_clone()?;
         drop(lock);
         assert!(directory.update_lock().is_ok());
 
