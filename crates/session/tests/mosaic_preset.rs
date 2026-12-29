@@ -333,3 +333,125 @@ fn replace_one_mosaic_pad_in_a_drum_or_nested_drum_rack_and_preserve_siblings() 
         assert_eq!(render(session.document()), updated);
     }
 }
+
+#[path = "../../mcp/tests/support/synthetic_sf2.rs"]
+mod soundfont;
+
+#[test]
+fn relink_nota_soundfont_preserves_edits_extents_and_unrelated_files() {
+    use ndms_instruments::{mosaic_program_text, with_mosaic_program};
+    use ndms_session::Command;
+    use std::fs::{self, File};
+
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Moved %=音.sf2");
+    let mut sf2 = soundfont::synthetic_sf2();
+    let header = sf2.windows(4).position(|w| w == b"shdr").unwrap() + 8;
+    sf2[header + 20..header + 24].copy_from_slice(&2_u32.to_le_bytes());
+    sf2[header + 24..header + 28].copy_from_slice(&4797_u32.to_le_bytes());
+    fs::write(&path, sf2).unwrap();
+    let previous = "mosaic 1\nname Edited\nsource sf2 C:\\Old\\Test%20Font.sf2 0:5\npidx 0\n\
+                    report file=original.sf2 imp=2\nrign sample 1\n\
+                    file C:\\Old\\Test%20Font.sf2 sf2=0 pre=2 post=3\n\
+                    file C:\\Old\\Test%20Font.sf2 sf2=0 pre=2 post=3\n\
+                    file C:\\Old\\Test%20Font.sf2 sf2=0\nfile data:Other.sf2 sf2=0\n\
+                    group gain=-5 name=Edited%20layer\nzone f=0 root=62 s=15 e=4200 lm=1 ls=81 le=980\n\
+                    zone f=1 root=64 trig=1\nzone f=2 root=72 klo=70\nzone f=3 root=80\n";
+    let state = with_mosaic_program(None, previous).unwrap();
+    let (doc, state) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":17,"state":state},"midiClips":[{
+            "startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8}]
+        }]}]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(2400, 120)
+            .unwrap()
+            .frames
+    };
+    let text = |doc: &ProjectDocument| {
+        let state = doc.manifest()["tracks"][0]["instrument"]["state"]
+            .as_str()
+            .unwrap();
+        let bytes = doc
+            .staged_plugin_bytes(state)
+            .map(Vec::from)
+            .unwrap_or_else(|| fs::read(doc.resolve_bundle_file(state).unwrap()).unwrap());
+        mosaic_program_text(Some(&bytes)).unwrap().to_owned()
+    };
+    let empty = render(session.document());
+    assert!(empty.iter().flatten().all(|&v| v == 0.));
+    let before = session.stamp();
+    let layout = Arc::new(session.mosaic_layout(track).unwrap());
+    assert_eq!(layout.soundfont_name(), Some("Test Font.sf2"));
+    let prepare = |cancel| {
+        PreparedFactoryMosaicPreset::relink_soundfont(
+            layout.clone(),
+            &path,
+            File::open(&path).unwrap(),
+            || cancel,
+        )
+    };
+    assert!(prepare(true).is_err());
+    let preset = prepare(false).unwrap();
+    assert_eq!(session.stamp(), before);
+    drop(source);
+    let command = Command::LoadFactoryMosaicPreset {
+        track,
+        chain: None,
+        preset,
+    };
+    session
+        .apply(before, std::slice::from_ref(&command))
+        .unwrap();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap(), layout.zones);
+    let pcm = render(session.document());
+    assert!(pcm.iter().flatten().any(|v| v.abs() > 0.001));
+    let edited = text(session.document());
+    assert!(edited.contains(
+        "Moved%20%25%3D音.sf2 0:5\npidx 0\nreport file=original.sf2 imp=2\nrign sample 1\n"
+    ));
+    assert_eq!(
+        edited
+            .matches("Moved%20%25%3D音.sf2 sf2=0 pre=2 post=3 copy=bundleSample:0")
+            .count(),
+        2
+    );
+    assert!(
+        edited.contains(
+            "Moved%20%25%3D音.sf2 sf2=0 copy=bundleSample:1\nfile data:Other.sf2 sf2=0\n"
+        )
+    );
+    assert!(edited.ends_with(&previous[previous.find("group gain").unwrap()..]));
+    assert!(session.apply(session.stamp(), &[command]).is_err());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(text(session.document()), previous);
+    assert_eq!(render(session.document()), empty);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(render(session.document()), pcm);
+    let output = tempfile::tempdir().unwrap();
+    let bundle = output.path().join("Moved.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    drop(session);
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(text(&reopened), edited);
+    let copies = reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"]
+        .as_array()
+        .unwrap();
+    assert_eq!(copies.len(), 2);
+    for (copy, frames) in copies.iter().zip([4800, 4795]) {
+        let path = reopened
+            .resolve_sample(copy["sample"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            ndms_media::WavReader::open(File::open(path).unwrap())
+                .unwrap()
+                .len(),
+            frames
+        );
+    }
+    assert_eq!(render(&reopened), pcm);
+}
