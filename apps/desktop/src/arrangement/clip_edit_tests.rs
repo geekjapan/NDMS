@@ -897,6 +897,8 @@ fn f0357_linked_track_marker_remains_visible_at_compact_height() {
         .sizing
         .set_heights(&[w.session.track_id(1).unwrap()], 42.);
     let frame = ui.frame(vec![]);
+    let lane = bounds(control(&frame, "Part arrangement lane").1);
+    // The mixer strip has the same mark, and the order of the nodes is not fixed.
     let marker = frame
         .platform_output
         .accesskit_update
@@ -904,18 +906,12 @@ fn f0357_linked_track_marker_remains_visible_at_compact_height() {
         .unwrap()
         .nodes
         .iter()
-        .find_map(|(_, node)| {
-            (node.value() == Some("Linked track Part") || node.label() == Some("Linked track Part"))
-                .then(|| bounds(node))
-        })
+        .filter(|(_, node)| [node.value(), node.label()].contains(&Some("Linked track Part")))
+        .map(|(_, node)| bounds(node))
+        .find(|mark| lane.y_range().contains(mark.center().y))
         .unwrap();
     assert!(marker.is_positive());
     assert!(paints_text(&frame, "🔗", marker));
-    assert!(
-        bounds(control(&frame, "Part arrangement lane").1)
-            .y_range()
-            .contains(marker.center().y)
-    );
 }
 
 #[test]
