@@ -286,6 +286,11 @@ pub trait Processor: Send + std::any::Any {
         false
     }
 
+    /// Move a running loop into a newly prepared device that opened the same saved loop.
+    fn continue_loop_from(&mut self, _previous: &mut dyn Processor) -> bool {
+        false
+    }
+
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
         self.has_pending_update()
@@ -810,6 +815,26 @@ impl Effect {
             (Some(next), Some(old)) => next.continue_morph_from(old.as_mut()),
             _ => false,
         }
+    }
+
+    /// Keep a loop playing across an edit that left its saved layers alone.
+    /// Observers of this effect read the running loop from now on.
+    pub fn continue_loop_from(&mut self, previous: &mut Self) -> bool {
+        if self.id != previous.id {
+            return false;
+        }
+        let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor) else {
+            return false;
+        };
+        if !next.continue_loop_from(old.as_mut()) {
+            return false;
+        }
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| {
+                next.device_action(action.id, action.index, action.value);
+            });
+        }
+        true
     }
 
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.

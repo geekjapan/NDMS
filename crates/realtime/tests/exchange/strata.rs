@@ -22,15 +22,25 @@ struct Device {
     effect: EffectId,
 }
 
+/// One audio track with Strata at the given feedback, holding `state` when a loop was saved.
+fn project(feedback: u8, state: Option<&[u8]>) -> ProjectDocument {
+    let mut strata = json!({"builtinKind":15,"params":[feedback,0,1,0,0,0,0,0]});
+    let mut doc = ProjectDocument::new();
+    if let Some(state) = state {
+        let (staged, reference) = doc.with_plugin_state(state).unwrap();
+        doc = staged;
+        strata["state"] = json!(reference);
+    }
+    doc.with_manifest(json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "tracks":[{"type":0,"devices":[strata]}]
+    }))
+    .unwrap()
+}
+
 fn device(playing: bool) -> Device {
-    let doc = ProjectDocument::new()
-        .with_manifest(json!({
-            "formatVersion":39,
-            "transport":{"bpm":120},
-            "tracks":[{"type":0,"devices":[{"builtinKind":15,"params":[100,0,1,0,0,0,0,0]}]}]
-        }))
-        .unwrap();
-    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut renderer = Renderer::prepare(&project(100, None), RATE).unwrap();
     renderer.set_hardware_monitor_routes(vec![(INPUT, 0)]);
     let observer = renderer.observe_effects().remove(0).observer.unwrap();
     let (mut control, audio) = connect(renderer, FIRST);
@@ -246,4 +256,56 @@ fn transport_changes_do_not_interrupt_a_take() {
     device.accepted();
     let state = device.observer.read_strata_loop(1 << 20).unwrap();
     assert_eq!(layer(&state, 0).len(), 1_000);
+}
+
+#[test]
+fn edits_that_leave_the_saved_loop_alone_keep_it_playing() {
+    // Strata.cpp keeps the loop in the device, and Nota edits parameters on that running device.
+    for playing in [false, true] {
+        let mut device = device(playing);
+        let mut undisturbed = self::device(playing);
+        for device in [&mut device, &mut undisturbed] {
+            device.action(0);
+            device.run(LOOP, Some(first_take));
+            device.accepted();
+            device.action(1);
+            device.run(LOOP, Some(second_take));
+            device.accepted();
+        }
+        let state = device.observer.read_strata_loop(1 << 20).unwrap();
+        let mut publish = |device: &mut Device, index, feedback, state: &[u8]| {
+            let doc = project(feedback, Some(state));
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            device.observer = renderer.observe_effects().remove(0).observer.unwrap();
+            device.control.publish(revision(index), renderer).unwrap();
+        };
+
+        publish(&mut device, 1, 100, &state);
+        assert_eq!(device.run(730, None), undisturbed.run(730, None));
+        assert_eq!(device.status(), (2, false));
+        assert_eq!(device.observer.read_strata_loop(1 << 20).unwrap(), state);
+
+        publish(&mut device, 2, 0, &state);
+        // Feedback 0 leaves only the newest layer, in time with the untouched loop.
+        let sound = device.run(LOOP, None);
+        undisturbed.run(LOOP, None);
+        let center = 0.5_f32.sqrt();
+        for (frame, sound) in sound.chunks(2).enumerate() {
+            let layer = second_take((730 + frame) % LOOP);
+            assert_eq!(sound, layer.map(|v| v * center), "frame {frame}");
+        }
+
+        publish(&mut device, 3, 100, &state);
+        assert_eq!(device.run(730, None), undisturbed.run(730, None));
+
+        // Undo restores another saved loop, which opens stopped like a loaded project.
+        let mut first = state.clone();
+        first[16..20].copy_from_slice(&1_i32.to_le_bytes());
+        first.drain(32..44);
+        first.truncate(32 + LOOP * 8);
+        publish(&mut device, 4, 100, &first);
+        assert_eq!(device.run(250, None), vec![0.0; 500]);
+        assert_eq!(device.status(), (1, false));
+        assert_eq!(device.observer.read_strata_loop(1 << 20).unwrap(), first);
+    }
 }

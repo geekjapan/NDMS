@@ -110,6 +110,7 @@ pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
         "utility" => |id, _| id == 1,
         "delay" | "reverb" | "auto-filter" | "auto-pan" | "beat-repeat" => |id, _| id <= 1,
         "shutter" => |id, index| matches!((id, index), (0, 0) | (1, 0..=2)),
+        "strata" => |id, index| id <= 5 || (matches!(id, 6 | 7) && (0..8).contains(&index)),
         "auto-shift" => |id, index| id == 0 || (id == 1 && matches!(index, 1 | 2)),
         _ => return None,
     })

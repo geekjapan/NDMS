@@ -2439,6 +2439,7 @@ impl AudioEndpoint {
                         graph
                             .renderer
                             .continue_click_sounds_from(&mut current.renderer);
+                        graph.renderer.continue_loops_from(&mut current.renderer);
                         self.custom_fades_pending = true;
                         slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
                         self.active
@@ -2612,6 +2613,9 @@ impl AudioEndpoint {
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
+            if same_generation {
+                graph.renderer.continue_loops_from(&mut current.renderer);
+            }
             self.custom_fades_pending = true;
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {

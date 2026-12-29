@@ -500,6 +500,14 @@ impl Effects {
         Some(effect)
     }
 
+    pub(crate) fn has_strata(&self, id: EffectId) -> bool {
+        match self.insert(id) {
+            Some(Insert::Leaf(effect)) => effect.id() == Some("strata"),
+            Some(Insert::Rack(rack)) => rack.contains_effect("strata"),
+            _ => false,
+        }
+    }
+
     pub(crate) fn effect_kind_id(&self, id: EffectId) -> Option<&'static str> {
         self.leaf_effect(id)?.id()
     }
@@ -898,6 +906,16 @@ impl Effects {
         };
         if next.id() == Some("strata") && old.id() == Some("strata") {
             std::mem::swap(next, old);
+        }
+    }
+
+    pub(crate) fn visit_effects(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        for insert in self.tracks.iter_mut().chain([&mut self.master]).flatten() {
+            match insert {
+                Some(Insert::Leaf(effect)) => visit(effect),
+                Some(Insert::Rack(rack)) => rack.visit_effects(visit),
+                _ => {}
+            }
         }
     }
 

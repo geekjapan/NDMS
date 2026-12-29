@@ -180,7 +180,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
-        shared.audio(index)
+        shared.live().audio(index)
     }
 
     /// Read completed commands and recording activity together, including after transport stops.
@@ -191,7 +191,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
-        shared.status()
+        shared.live().status()
     }
 
     /// Snapshot a closed Strata loop in the native v1 format, off the audio thread.
@@ -202,7 +202,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
             return None;
         };
-        shared.state(Some(max_bytes))
+        shared.live().state(Some(max_bytes))
     }
 
     /// Read the latest layer samples, excluding unwritten ring slots.
@@ -527,7 +527,7 @@ impl LayerWaves {
         let state = match &self.0 {
             LayerSource::Ring(state) => state,
             LayerSource::Static(read) => return read(layer, output),
-            LayerSource::Strata(state) => return state.wave(layer, output),
+            LayerSource::Strata(state) => return state.live().wave(layer, output),
         };
         let Some(ring) = state.layers.get(layer as usize) else {
             return 0;

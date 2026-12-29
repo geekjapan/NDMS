@@ -437,6 +437,26 @@ impl InstrumentRack {
         })
     }
 
+    /// Looks through every chain, nested Drum Racks included.
+    pub fn contains_effect(&self, id: &str) -> bool {
+        self.branches.iter().any(|branch| {
+            branch.effects.iter().any(|child| child.is_effect(id))
+                || matches!(&branch.source, Some(Source::Drum(rack)) if rack.contains_effect(id))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain, nested Drum Racks included.
+    pub fn visit_effects(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.visit_effects(visit);
+            }
+            for child in &mut branch.effects {
+                child.visit_effect(visit);
+            }
+        }
+    }
+
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
         if let Some(AudioChild::Effect(next)) = self
             .branches

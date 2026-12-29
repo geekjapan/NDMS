@@ -229,6 +229,22 @@ impl AudioRack {
         })
     }
 
+    pub fn contains_effect(&self, id: &str) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(|child| child.is_effect(id))
+    }
+
+    /// Visits the running built-in effects of every chain.
+    pub fn visit_effects(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        for chain in &mut self.chains {
+            for child in &mut chain.devices {
+                child.visit_effect(visit);
+            }
+        }
+    }
+
     pub fn readback(&self) -> Option<&RackReadback> {
         self.readback.as_ref()
     }
@@ -630,6 +646,16 @@ impl PreparedChain {
 }
 
 impl AudioChild {
+    pub(crate) fn is_effect(&self, id: &str) -> bool {
+        matches!(self, Self::Effect(effect) if effect.id() == Some(id))
+    }
+
+    pub(crate) fn visit_effect(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        if let Self::Effect(effect) = self {
+            visit(effect);
+        }
+    }
+
     pub(crate) fn prepare_offline_span(&mut self, span: &mut usize) {
         if let Self::Effect(effect) = self {
             effect.prepare_offline_span(span);
