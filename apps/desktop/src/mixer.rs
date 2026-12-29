@@ -299,7 +299,11 @@ pub(crate) fn show_with_stereo(
                 });
             },
         );
-        ui.separator();
+        // A plain separator takes all remaining height and pushes the footer out of view.
+        let divider = |ui: &mut Ui| {
+            ui.add_sized([6.0, track_height], egui::Separator::default().vertical());
+        };
+        divider(ui);
         master(
             ui,
             output_layout,
@@ -310,7 +314,7 @@ pub(crate) fn show_with_stereo(
             input,
         );
         if show_cue {
-            ui.separator();
+            divider(ui);
             cue::strip(
                 ui,
                 output_layout,

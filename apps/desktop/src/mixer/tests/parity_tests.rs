@@ -637,3 +637,21 @@ fn f2418_solo_over_mute_and_a_second_solo_leave_the_fader_as_the_only_step() {
     }
     assert!(!dock.session().can_redo());
 }
+
+#[test]
+fn a_tall_mixer_dock_keeps_its_footer_on_screen() {
+    let mut dock = Dock::new(
+        document(json!([{"type":1,"name":"Lead"}])),
+        vec2(1160., 760.),
+    );
+    dock.app.settings.current.dock_sizes = serde_json::from_value(json!({"mixer":310})).unwrap();
+    dock.frame(vec![]);
+    let frame = dock.frame(vec![]);
+    for label in ["Compact", "Stereo", "Balance", "Devices", "MIDI routes"] {
+        let visible = frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label
+                && shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())))
+        });
+        assert!(visible, "{label} is outside the dock");
+    }
+}
