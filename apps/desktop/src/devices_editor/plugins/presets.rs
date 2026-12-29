@@ -204,7 +204,7 @@ impl crate::Desktop {
                         }
                     }
                     if let Some(error) = error {
-                        ui.colored_label(theme::WARNING, error.as_str());
+                        ui.colored_label(theme::role("Warning"), error.as_str());
                     }
                 }
                 Action::Load => {
