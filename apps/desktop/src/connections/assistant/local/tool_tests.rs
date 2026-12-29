@@ -11,16 +11,25 @@ use super::super::{AssistantAction, AssistantPanel};
 use super::*;
 use crate::scripting::{ScriptPanel, assistant_fixture::publish};
 
-struct Fixture {
-    panel: AssistantPanel,
-    session: ProjectSession,
+fn model(address: &str) -> ChatModel {
+    let protocol = ModelProtocol::OpenAi;
+    let address = ModelAddress::parse(address, protocol).unwrap();
+    ModelServer::new(protocol, address, None, false)
+        .unwrap()
+        .model("fixture")
+        .unwrap()
+}
+
+pub(super) struct Fixture {
+    pub panel: AssistantPanel,
+    pub session: ProjectSession,
     scripts: ScriptPanel,
     scripts_visible: bool,
     ctx: egui::Context,
 }
 
 impl Fixture {
-    fn new(doc: ProjectDocument) -> Self {
+    pub(super) fn new(doc: ProjectDocument) -> Self {
         let ctx = egui::Context::default();
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
@@ -47,6 +56,7 @@ impl Fixture {
             &self.session,
             Published::collect(Some(&self.scripts), &self.session)
                 .shared(&self.panel.local.sharing),
+            self.panel.mode,
             track,
             self.panel.draft.device,
             query,
@@ -59,10 +69,11 @@ impl Fixture {
         self.panel.local.continuation = None;
         let run = Run {
             offer: self.offer(query),
-            chat: LocalModel::openai_compatible("127.0.0.1:1".parse().unwrap(), "fixture")
-                .unwrap()
-                .conversation(query)
+            chat: model("127.0.0.1:1")
+                .conversation("", Vec::new(), query, None)
                 .unwrap(),
+            grounding: Grounding::default(),
+            send: false,
         };
         self.panel.tool = Some(Box::new(run.proposal(None, name, arguments).unwrap()));
     }
@@ -76,7 +87,11 @@ impl Fixture {
         )
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+    pub(super) fn ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.ctx.clone().run(
             egui::RawInput {
                 events,
@@ -98,7 +113,7 @@ impl Fixture {
         )
     }
 
-    fn click(&mut self, text: &str) -> egui::FullOutput {
+    pub(super) fn click(&mut self, text: &str) -> egui::FullOutput {
         let frame = self.frame(vec![]);
         let nodes = &frame
             .platform_output
@@ -118,7 +133,7 @@ impl Fixture {
         })])
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.panel.tool.is_some() {
             self.frame(vec![]);
@@ -252,7 +267,7 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
     );
     fixture.scripts_visible = true;
     let (listener, stream, first) = fixture.start("Check tempo");
-    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    let prompt = first["messages"][1]["content"].as_str().unwrap();
     assert!(prompt.contains("00000000-0000-4000-8000-000000000001"));
     assert!(!first.to_string().contains("nota.set_tempo"));
     assert!(!first["tools"].to_string().contains("user_check_tempo"));
@@ -267,7 +282,7 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
     fixture.wait_for("Ready to check");
     fixture.click("Offer user_check_tempo");
     assert_eq!(user_names(&fixture), ["user_check_tempo"]);
-    fixture.click("Send to local model");
+    fixture.click("Send request");
     let (stream, shared) = read_model_request(&listener);
     assert!(shared["tools"].to_string().contains("user_check_tempo"));
     assert!(!shared.to_string().contains("user_adjust_tempo"));
@@ -367,7 +382,7 @@ use std::{
     net::{TcpListener, TcpStream},
 };
 
-fn reply(mut stream: TcpStream, message: Value) {
+pub(super) fn reply(mut stream: TcpStream, message: Value) {
     let body = json!({"choices":[{"message":message}]}).to_string();
     write!(
         stream,
@@ -378,7 +393,7 @@ fn reply(mut stream: TcpStream, message: Value) {
     .unwrap();
 }
 
-fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
+pub(super) fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
     reply(
         stream,
         json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
@@ -386,26 +401,26 @@ fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
 }
 
 impl Fixture {
-    fn prepare_connection(&mut self, question: &str) -> TcpListener {
+    pub(super) fn prepare_connection(&mut self, question: &str) -> TcpListener {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         self.panel.local.address = listener.local_addr().unwrap().to_string();
         self.panel.local.name = "fixture".into();
         self.panel.local.enable();
         self.panel.local.question = question.into();
-        self.click("Local model");
+        self.click("Assistant model");
         self.click("Offer tools");
         listener
     }
 
-    fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
+    pub(super) fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
         let listener = self.prepare_connection(question);
-        self.click("Send to local model");
+        self.click("Send request");
         let (stream, request) = read_model_request(&listener);
         (listener, stream, request)
     }
 
-    fn wait_for_model_idle(&mut self) {
+    pub(super) fn wait_for_model_idle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.panel.local.model.as_ref().unwrap().is_busy()
             || self.panel.local.pending.is_some()
@@ -416,7 +431,7 @@ impl Fixture {
         }
     }
 
-    fn wait_for(&mut self, name: &str) {
+    pub(super) fn wait_for(&mut self, name: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while control(&self.frame(vec![]), name).is_none() {
             assert!(Instant::now() < deadline, "Missing {name}");
@@ -453,9 +468,10 @@ fn reviewed_act_steps_continue_only_on_click_and_reopen_in_one_inert_chat() {
     f.click("Continue with result");
     let (stream, next) = read_model_request(&listener);
     assert_eq!(next["messages"][0], first["messages"][0]);
-    assert_eq!(next["messages"][2]["tool_call_id"], "first");
+    assert_eq!(next["messages"][1], first["messages"][1]);
+    assert_eq!(next["messages"][3]["tool_call_id"], "first");
     assert!(
-        next["messages"][2]["content"]
+        next["messages"][3]["content"]
             .as_str()
             .unwrap()
             .contains("Target")
@@ -472,8 +488,8 @@ fn reviewed_act_steps_continue_only_on_click_and_reopen_in_one_inert_chat() {
     assert_no_request(&listener);
     f.click("Continue with result");
     let (stream, last) = read_model_request(&listener);
-    assert_eq!(last["messages"][4]["tool_call_id"], "second");
-    assert_eq!(last["messages"].as_array().unwrap().len(), 5);
+    assert_eq!(last["messages"][5]["tool_call_id"], "second");
+    assert_eq!(last["messages"].as_array().unwrap().len(), 6);
     reply(stream, json!({"content":"Tempo confirmed"}));
     f.wait_for("Tempo confirmed");
     assert!(control(&f.frame(vec![]), "Continue with result").is_none());
@@ -648,7 +664,7 @@ fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_
     f.click("Audio 1 · Utility");
     let (listener, stream, request) = f.start("Read device and set gain");
     let device = json!({"track":track,"chain":"audio","index":0});
-    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
     assert!(prompt.contains(&device.to_string()));
     for name in ["get_device_state", "describe_device", "set_device_params"] {
         assert!(
@@ -672,7 +688,7 @@ fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_
     f.click("Continue with result");
     let (stream, next) = read_model_request(&listener);
     let before: Value =
-        serde_json::from_str(next["messages"][2]["content"].as_str().unwrap()).unwrap();
+        serde_json::from_str(next["messages"][3]["content"].as_str().unwrap()).unwrap();
     assert_eq!(before["parameters"][0]["value"], -6.);
     suggest(
         stream,
@@ -700,7 +716,7 @@ fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_
     f.click("Continue with result");
     let (stream, last) = read_model_request(&listener);
     let after: Value =
-        serde_json::from_str(last["messages"][4]["content"].as_str().unwrap()).unwrap();
+        serde_json::from_str(last["messages"][5]["content"].as_str().unwrap()).unwrap();
     assert_eq!(after["parameters"][0]["value"], 3.);
     reply(stream, json!({"content":"Updated the first insert"}));
     f.wait_for("Updated the first insert");

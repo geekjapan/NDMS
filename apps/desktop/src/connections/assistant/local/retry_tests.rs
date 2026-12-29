@@ -15,7 +15,7 @@ use super::super::{AssistantAction, AssistantPanel};
 use super::*;
 
 const QUESTION: &str = "How do I change the tempo?";
-const FAILURE: &str = "The local model could not answer. Retry or search the manual in Ask.";
+const FAILURE: &str = "The model could not answer. Retry or search the manual in Ask.";
 const REPLY: &str = r#"{"bpm":170}"#;
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -56,7 +56,7 @@ fn explicit_model_discovery_lists_metadata_and_discards_stale_responses() {
     let initial = frame(&mut panel, vec![]);
     let settings = frame(
         &mut panel,
-        vec![activate(&initial, "Local model", Action::Click)],
+        vec![activate(&initial, "Assistant model", Action::Click)],
     );
     assert_no_request(&listener);
     frame(
@@ -300,25 +300,20 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
         )
     };
     let initial = frame(vec![]);
-    let open = frame(vec![activate(&initial, "Local model", Action::Click)]);
-    frame(vec![activate(&open, "Enable local model", Action::Click)]);
+    let open = frame(vec![activate(&initial, "Assistant model", Action::Click)]);
+    frame(vec![activate(&open, "Connect", Action::Click)]);
     let enabled = frame(vec![]);
     let typed = frame(vec![
         activate(&enabled, "Your request", Action::Focus),
         egui::Event::Text(QUESTION.into()),
     ]);
     assert_no_request(&listener);
-    frame(vec![activate(&typed, "Send to local model", Action::Click)]);
+    frame(vec![activate(&typed, "Send request", Action::Click)]);
     drop(read_ask_request(&listener));
 
     let failed = wait_for(&mut frame, FAILURE);
     assert!(control(&failed, "Your request").unwrap().1.value() == Some(QUESTION));
-    assert!(
-        !control(&failed, "Send to local model")
-            .unwrap()
-            .1
-            .is_disabled()
-    );
+    assert!(!control(&failed, "Send request").unwrap().1.is_disabled());
     let manual = frame(vec![activate(
         &failed,
         "Search manual with this request",
@@ -334,11 +329,7 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
     );
     assert_no_request(&listener);
 
-    frame(vec![activate(
-        &results,
-        "Send to local model",
-        Action::Click,
-    )]);
+    frame(vec![activate(&results, "Send request", Action::Click)]);
     let mut stream = read_ask_request(&listener);
     let body = json!({"choices": [{"message": {"content": REPLY}}]}).to_string();
     write!(
@@ -361,10 +352,12 @@ fn local_ask_previews_focused_script_metadata_before_send() {
     let focus =
         "The user has a JavaScript script open (item ID 00000000-0000-4000-8000-000000000001).";
     let mut panel = LocalPanel {
-        enabled: true,
+        address: "127.0.0.1:1".into(),
+        name: "fixture".into(),
         question: QUESTION.into(),
         ..Default::default()
     };
+    panel.enable();
     let ctx = egui::Context::default();
     crate::theme::install_offscreen(&ctx, false);
     ctx.enable_accesskit();
@@ -401,7 +394,7 @@ fn local_ask_previews_focused_script_metadata_before_send() {
     };
     let initial = frame(vec![], None);
     frame(
-        vec![activate(&initial, "Local model", Action::Click)],
+        vec![activate(&initial, "Assistant model", Action::Click)],
         Some(focus),
     );
     let shows_focus = |frame: egui::FullOutput| {
@@ -436,7 +429,7 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
     const PRIVATE_PATH: &str = "ndms_p27_private_52179";
     const BEARER: &str = "ndms_p27_dummy_92175";
     const INVALID_EDIT: &str =
-        "The local model did not return a valid edit. Retry or prepare an edit manually.";
+        "The model did not return a valid edit. Retry or prepare an edit manually.";
 
     let scratch = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -501,12 +494,9 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
     let initial = frame(&mut app, vec![]);
     let open = frame(
         &mut app,
-        vec![activate(&initial, "Local model", Action::Click)],
+        vec![activate(&initial, "Assistant model", Action::Click)],
     );
-    frame(
-        &mut app,
-        vec![activate(&open, "Enable local model", Action::Click)],
-    );
+    frame(&mut app, vec![activate(&open, "Connect", Action::Click)]);
     let enabled = frame(&mut app, vec![]);
     let mut view = frame(
         &mut app,
@@ -522,7 +512,7 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
             "ask-denied",
             "401 Unauthorized",
             diagnostic.as_str(),
-            FAILURE,
+            "The server did not accept the API key. Disconnect and check the key.",
         ),
         ("ask-ok", "200 OK", &answer, &answer),
         ("act-rejected", "200 OK", &diagnostic, INVALID_EDIT),
@@ -537,10 +527,11 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
         view = frame(&mut app, vec![]);
         frame(
             &mut app,
-            vec![activate(&view, "Send to local model", Action::Click)],
+            vec![activate(&view, "Send request", Action::Click)],
         );
         let (mut stream, body) = read_model_request(&listener);
-        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        let prompt = body["messages"].as_array().unwrap().last().unwrap();
+        let prompt = prompt["content"].as_str().unwrap();
         assert!(
             prompt.contains(PROMPT),
             "fixture prompt did not reach the server"
@@ -577,7 +568,7 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
     assert!(!session.can_undo());
 }
 
-fn nodes(frame: &egui::FullOutput) -> &[(NodeId, Node)] {
+pub(super) fn nodes(frame: &egui::FullOutput) -> &[(NodeId, Node)] {
     &frame
         .platform_output
         .accesskit_update
@@ -592,7 +583,7 @@ pub(super) fn control<'a>(frame: &'a egui::FullOutput, text: &str) -> Option<&'a
     })
 }
 
-fn activate(frame: &egui::FullOutput, text: &str, action: Action) -> egui::Event {
+pub(super) fn activate(frame: &egui::FullOutput, text: &str, action: Action) -> egui::Event {
     egui::Event::AccessKitActionRequest(ActionRequest {
         target: control(frame, text)
             .unwrap_or_else(|| panic!("missing control {text}"))
@@ -625,20 +616,24 @@ pub(super) fn assert_no_request(listener: &TcpListener) {
 
 fn read_ask_request(listener: &TcpListener) -> TcpStream {
     let (stream, body) = read_model_request(listener);
+    let hits = search_manual_in_language(QUESTION, "en", 4, &Cancellation::default()).unwrap();
+    let instructions = Grounding::new(&hits).instructions(None);
     assert!(
         body == json!({
             "model": "fixture",
-            "messages": [{"role": "user", "content": QUESTION}],
-            "max_tokens": 48,
-            "temperature": 0,
-            "stream": false,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": QUESTION},
+            ],
+            "temperature": 0.2,
+            "stream": true,
         }),
         "the request included unexpected data"
     );
     stream
 }
 
-fn accept_request(listener: &TcpListener) -> TcpStream {
+pub(super) fn accept_request(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + DEADLINE;
     let stream = loop {
         match listener.accept() {
@@ -720,8 +715,8 @@ fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
         )
     };
     let first = frame(vec![]);
-    let open = frame(vec![activate(&first, "Local model", Action::Click)]);
-    frame(vec![activate(&open, "Enable local model", Action::Click)]);
+    let open = frame(vec![activate(&first, "Assistant model", Action::Click)]);
+    frame(vec![activate(&open, "Connect", Action::Click)]);
     let enabled = frame(vec![]);
     let typed = frame(vec![
         activate(&enabled, "Your request", Action::Focus),
@@ -729,11 +724,7 @@ fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
     ]);
     let preview = frame(vec![activate(&typed, "Offer tools", Action::Click)]);
     assert_no_request(&listener);
-    frame(vec![activate(
-        &preview,
-        "Send to local model",
-        Action::Click,
-    )]);
+    frame(vec![activate(&preview, "Send request", Action::Click)]);
     let (mut stream, request) = read_model_request(&listener);
     let prompt = request["tools"].to_string();
     assert!(

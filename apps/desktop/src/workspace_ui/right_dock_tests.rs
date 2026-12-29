@@ -222,12 +222,12 @@ fn f2024_visibility_and_user_width_survive_relaunch_and_explicit_close() {
             .iter()
             .any(|(_, node)| node.placeholder() == Some("Search manual"))
     );
-    reopened.activate("Local model");
+    reopened.activate("Assistant model");
     let nodes = reopened.frame(Vec::new());
     assert!(
         nodes
             .iter()
-            .any(|(_, node)| node.label() == Some("Enable local model"))
+            .any(|(_, node)| node.label() == Some("Connect"))
     );
     assert!(
         !nodes

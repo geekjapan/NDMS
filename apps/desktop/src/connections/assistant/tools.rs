@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    ActProposal, Cancellation, Decision, LocalConversation, Mode, ToolDescriptor, ToolSelector,
-    propose_act,
+    ActProposal, Cancellation, Conversation, Decision, Grounding, Mode, ToolDescriptor,
+    ToolSelector, propose_act,
 };
 use ndms_mcp::{Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
@@ -27,12 +27,13 @@ use crate::{
 static SELECTOR: LazyLock<ToolSelector> =
     LazyLock::new(|| ToolSelector::new(Toolsets::default().assistant_tools()));
 
-fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>, device: Option<Device>) -> bool {
+/// Act can work on the selected track and on tracks the request creates. Each call checks which.
+fn in_scope(tool: &ToolDescriptor, mode: Mode, device: Option<Device>) -> bool {
     if tool.group == "User" {
         return true;
     }
     let fields = &tool.schema["properties"];
-    (track.is_some() || fields.get("trackId").is_none())
+    (mode == Mode::Act || fields.get("trackId").is_none())
         && (device.is_some() || fields.get("device").is_none())
 }
 
@@ -173,7 +174,10 @@ pub(super) struct Offer {
     grants: HashMap<String, Grant>,
     stamp: Stamp,
     undo: UndoGroup,
+    mode: Mode,
     track: Option<TrackId>,
+    /// Tracks this request added. It may work on them like on the selected one.
+    created: Vec<TrackId>,
     device: Option<Device>,
     pub question: String,
     pub script_context: Option<String>,
@@ -183,24 +187,24 @@ pub(super) struct Offer {
 
 pub(super) struct Run {
     pub offer: Offer,
-    pub chat: LocalConversation,
+    pub chat: Conversation,
+    pub grounding: Grounding,
+    /// The user approved the latest result and its destination together with the edit.
+    pub send: bool,
 }
 
 impl Offer {
+    #[expect(clippy::too_many_arguments, reason = "one call from the request form")]
     pub fn new(
         session: &ProjectSession,
         mut published: Published,
+        mode: Mode,
         track: Option<TrackId>,
         device: Option<Device>,
         question: &str,
         previous: Option<&str>,
         pinned: &[String],
     ) -> Self {
-        let mode = if track.is_some() {
-            Mode::Act
-        } else {
-            Mode::Ask
-        };
         let pinned = pinned
             .iter()
             .map(String::as_str)
@@ -218,7 +222,7 @@ impl Offer {
         let mut tools = SELECTOR
             .pick(question, previous, mode, &pinned, &published.tools)
             .into_iter()
-            .filter(|tool| in_scope(tool, track, device))
+            .filter(|tool| in_scope(tool, mode, device))
             .cloned()
             .collect::<Vec<_>>();
         tools.push(ToolDescriptor {
@@ -244,7 +248,9 @@ impl Offer {
             grants: published.grants,
             stamp: session.stamp(),
             undo: UndoGroup::default(),
+            mode,
             track,
+            created: Vec::new(),
             device,
             question: question.into(),
             script_context: None,
@@ -301,7 +307,7 @@ impl Run {
         ui.label(theme::secondary(format!(
             "{} of {} steps complete · expires in {}:{:02}",
             self.chat.steps(),
-            LocalConversation::MAX_STEPS,
+            Conversation::MAX_STEPS,
             left / 60,
             left % 60,
         )));
@@ -346,8 +352,53 @@ impl Drop for Worker {
 }
 
 enum Edit {
-    Mix(ActProposal),
+    Project(ProjectEdit),
     Device(ndms_mcp::DeviceParameterEdit, Value),
+}
+
+impl Edit {
+    /// The result the model would get, known before the user applies the edit.
+    fn result(&self) -> &Value {
+        match self {
+            Self::Project(edit) => &edit.result,
+            Self::Device(_, state) => state,
+        }
+    }
+}
+
+struct ProjectEdit {
+    proposal: ActProposal,
+    result: Value,
+    /// The position and id of a track the edit adds.
+    created: Option<(usize, TrackId)>,
+}
+
+impl ProjectEdit {
+    fn new(name: &str, args: &Value, session: &ProjectSession, proposal: ActProposal) -> Self {
+        let before = session.document().manifest();
+        let after = proposal.preview_manifest();
+        let count = |value: &Value| value.as_array().map_or(0, Vec::len);
+        let mut result = json!({"changed": before != after});
+        let tracks = count(&before["tracks"]);
+        let created = (count(&after["tracks"]) > tracks)
+            .then(|| proposal.track_id(tracks))
+            .flatten()
+            .map(|id| (tracks, id));
+        if let Some((_, id)) = created {
+            result["trackId"] = json!(id);
+        }
+        if name == "add_midi_clip"
+            && let Ok(track) = serde_json::from_value(args["trackId"].clone())
+            && let Some(track) = session.track_index(track)
+        {
+            result["clipIndex"] = json!(count(&before["tracks"][track]["midiClips"]));
+        }
+        Self {
+            proposal,
+            result,
+            created,
+        }
+    }
 }
 
 enum Phase {
@@ -356,6 +407,8 @@ enum Phase {
         started: Instant,
         worker: Option<Worker>,
         approved: Option<Edit>,
+        /// The exact result the user agreed to send once the edit is in.
+        send: Option<Value>,
     },
     Preview {
         edit: Edit,
@@ -385,11 +438,17 @@ impl Call {
     }
 
     fn mode(&self) -> Mode {
-        if self.run.offer.track.is_some() {
-            Mode::Act
-        } else {
-            Mode::Ask
-        }
+        self.run.offer.mode
+    }
+
+    /// The tracks this request may change: the selected one and those it created.
+    fn scope(&self) -> Vec<TrackId> {
+        let offer = &self.run.offer;
+        offer
+            .track
+            .into_iter()
+            .chain(offer.created.iter().copied())
+            .collect()
     }
 
     fn execute(
@@ -409,13 +468,21 @@ impl Call {
             return Err("Review the tool call first.".into());
         };
         if let Some(edit) = approved.take() {
-            return self.run.offer.undo.commit(session, |session| match edit {
-                Edit::Mix(edit) => {
-                    edit.resolve(session, Decision::Confirm, &Cancellation::default())
+            let offer = &mut self.run.offer;
+            return offer.undo.commit(session, |session| match edit {
+                Edit::Project(edit) => {
+                    edit.proposal
+                        .resolve(session, Decision::Confirm, &Cancellation::default())
                         .map_err(|e| e.to_string())?;
-                    Ok(Some(
-                        json!({"changed":session.stamp()!=self.run.offer.stamp}),
-                    ))
+                    let mut result = edit.result;
+                    result["changed"] = json!(session.stamp() != offer.stamp);
+                    if let Some((index, track)) = edit.created {
+                        if session.track_id(index) != Some(track) {
+                            return Err("The new track could not be found.".into());
+                        }
+                        offer.created.push(track);
+                    }
+                    Ok(Some(result))
                 }
                 Edit::Device(edit, state) => {
                     edit.commit(session, None, |_| false)?;
@@ -505,9 +572,8 @@ impl Call {
             return Ok(None);
         }
         if !self.tool.read_only {
-            let track = self.run.offer.track.ok_or("Select a track first.")?;
-            let commands = tools.assistant_edits(name, args, track)?;
-            let edit = propose_act(
+            let commands = tools.assistant_edits(name, args, session, &self.scope())?;
+            let proposal = propose_act(
                 Mode::Act,
                 session,
                 self.run.offer.stamp,
@@ -515,13 +581,17 @@ impl Call {
                 &Cancellation::default(),
             )
             .map_err(|e| e.to_string())?;
+            let index = |track: &TrackId| session.track_index(*track);
+            let offer = &self.run.offer;
             let summary = model_summary(
                 session.document().manifest(),
-                edit.preview_manifest(),
-                session.track_index(track),
+                proposal.preview_manifest(),
+                offer.track.as_ref().and_then(index),
+                &offer.created.iter().filter_map(index).collect::<Vec<_>>(),
             );
+            let edit = ProjectEdit::new(name, &self.arguments, session, proposal);
             self.phase = Phase::Preview {
-                edit: Edit::Mix(edit),
+                edit: Edit::Project(edit),
                 summary,
             };
             return Ok(None);
@@ -552,7 +622,7 @@ impl Call {
                     .cloned()
                     .collect::<Vec<_>>();
                 let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &shared);
-                hits.retain(|tool| in_scope(tool, self.run.offer.track, self.run.offer.device));
+                hits.retain(|tool| in_scope(tool, self.run.offer.mode, self.run.offer.device));
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
                 for hit in &hits {
                     if hit.group != "User"
@@ -635,7 +705,7 @@ impl AssistantPanel {
                 ui.monospace(serde_json::to_string_pretty(&call.arguments).unwrap());
             });
         let label = match &call.phase {
-            Phase::Preview { summary, .. } => {
+            Phase::Preview { summary, edit } => {
                 egui::ScrollArea::vertical()
                     .max_height(150.)
                     .id_salt("edit-preview")
@@ -643,6 +713,11 @@ impl AssistantPanel {
                         for change in summary {
                             ui.label(change);
                         }
+                        ui.label(theme::secondary(format!(
+                            "Result for the model at {}",
+                            self.local.destination()
+                        )));
+                        ui.monospace(edit.result().to_string());
                     });
                 "Apply as one edit"
             }
@@ -650,7 +725,14 @@ impl AssistantPanel {
             _ if call.tool.group == "User" => "Run and apply approved tool",
             _ => "Preview tool edit",
         };
-        if ui.add(theme::primary_button(label)).clicked() {
+        let preview = matches!(call.phase, Phase::Preview { .. });
+        let apply = ui.add(theme::primary_button(label)).clicked();
+        let send = preview
+            && ui
+                .add(theme::quiet_button("Apply and send result"))
+                .on_hover_text("Apply this edit, then send the result shown above and the messages so far to the model.")
+                .clicked();
+        if apply || send {
             let approved = match std::mem::replace(&mut call.phase, Phase::Review) {
                 Phase::Preview { edit, .. } => Some(edit),
                 _ => None,
@@ -658,6 +740,10 @@ impl AssistantPanel {
             call.phase = Phase::Running {
                 started: Instant::now(),
                 worker: None,
+                send: approved
+                    .as_ref()
+                    .filter(|_| send)
+                    .map(|edit| edit.result().clone()),
                 approved,
             };
             ui.ctx().request_repaint();
@@ -708,10 +794,16 @@ impl AssistantPanel {
                 &rejected
             }
         };
+        // Send without another click only what the user already saw and approved.
+        call.run.send = matches!(
+            &call.phase,
+            Phase::Running { send: Some(approved), .. } if result.as_ref().ok() == Some(approved)
+        );
         let resume =
             call.run
                 .chat
                 .push_result(call.id.take(), &call.tool.name, &call.arguments, value);
+        call.run.chat.fit(&call.run.offer.tools);
         let Some(run) = self.record_step(result) else {
             return;
         };
@@ -721,7 +813,7 @@ impl AssistantPanel {
             "Result too large to send. Start a new request."
         } else if self.history.full() {
             "Chat full. Start a new chat to continue."
-        } else if run.chat.steps() >= LocalConversation::MAX_STEPS {
+        } else if run.chat.steps() >= Conversation::MAX_STEPS {
             "Tool step limit reached. Start a new request."
         } else {
             self.local.continuation = Some(run);

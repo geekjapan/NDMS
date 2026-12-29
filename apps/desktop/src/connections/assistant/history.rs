@@ -239,6 +239,28 @@ impl History {
         self.draft.turns.last().map(|turn| turn.question.as_str())
     }
 
+    /// The chat as the model reads it: questions, answers and a short note per tool step.
+    pub(super) fn for_model(&self) -> Vec<serde_json::Value> {
+        let mut messages = Vec::new();
+        let mut asked = None;
+        for turn in &self.draft.turns {
+            // The steps of one request share its question.
+            if asked != Some(&turn.question) {
+                asked = Some(&turn.question);
+                messages.push(serde_json::json!({"role":"user","content":turn.question}));
+            }
+            let answer = match &turn.step {
+                Some(step) => step.for_model(),
+                None => {
+                    asked = None;
+                    turn.answer.clone()
+                }
+            };
+            messages.push(serde_json::json!({"role":"assistant","content":answer}));
+        }
+        messages
+    }
+
     pub(super) fn full(&self) -> bool {
         self.draft.turns.len() >= MAX_TURNS
     }
@@ -528,6 +550,15 @@ fn checked_parent(path: &Path, create: bool) -> io::Result<PathBuf> {
     let chats = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let assistant = chats.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let state = assistant.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    checked_folders(state, &[assistant, chats], create)
+}
+
+/// Resolve nested folders below the state folder and refuse links that lead elsewhere.
+pub(super) fn checked_folders(
+    state: &Path,
+    folders: &[&Path],
+    create: bool,
+) -> io::Result<PathBuf> {
     let mut real = match state.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() && !redirected(&metadata) => state.canonicalize()?,
         Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -541,7 +572,7 @@ fn checked_parent(path: &Path, create: bool) -> io::Result<PathBuf> {
         }
         Err(error) => return Err(error),
     };
-    for folder in [assistant, chats] {
+    for folder in folders {
         real.push(folder.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         if create
             && let Err(error) = fs::create_dir(&real)
@@ -557,7 +588,7 @@ fn checked_parent(path: &Path, create: bool) -> io::Result<PathBuf> {
     Ok(real)
 }
 
-fn redirected(metadata: &fs::Metadata) -> bool {
+pub(super) fn redirected(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

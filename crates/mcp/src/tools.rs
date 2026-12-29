@@ -1256,13 +1256,9 @@ pub(crate) fn edit(
             Ok(json!(session.track_id(position)))
         }
         "add_instrument_track" => {
-            let kind = args["kind"]
-                .as_u64()
-                .and_then(|kind| u32::try_from(kind).ok())
-                .filter(|kind| DeviceKind::supports_builtin_instrument(*kind))
-                .ok_or("Unsupported built-in instrument kind")?;
+            let command = assistant::creation(name, args, session)?;
             let position = items(&session.document().manifest()["tracks"]).len();
-            apply(session, &[Command::CreateInstrumentTrack { kind }])?;
+            apply(session, &[command])?;
             Ok(json!(session.track_id(position)))
         }
         "group_tracks" => {
@@ -1279,16 +1275,10 @@ pub(crate) fn edit(
             Ok(json!(session.track_id(position)))
         }
         "add_midi_clip" => {
-            let (track, value) = track_at(session, args)?;
+            let (_, value) = track_at(session, args)?;
             let index = items(&value["midiClips"]).len();
-            apply(
-                session,
-                &[Command::CreateMidiClip {
-                    track,
-                    start_beat: number(&args["startBeat"], f64::NAN),
-                    length_beats: number(&args["lengthBeats"], f64::NAN),
-                }],
-            )?;
+            let command = assistant::creation(name, args, session)?;
+            apply(session, &[command])?;
             Ok(json!(index))
         }
         "move_clip" | "trim_clip" => {
@@ -1338,7 +1328,12 @@ pub(crate) fn edit(
             )?;
             Ok(Value::Null)
         }
-        "add_notes" | "set_clip_notes" | "clear_notes" => {
+        "add_notes" => {
+            let command = assistant::creation(name, args, session)?;
+            apply(session, &[command])?;
+            Ok(Value::Null)
+        }
+        "set_clip_notes" | "clear_notes" => {
             let (track, value) = track_at(session, args)?;
             let (kind, index, _) = clip_at(value, args)?;
             if kind != ClipKind::Midi {
@@ -1351,20 +1346,14 @@ pub(crate) fn edit(
                     |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
                 )?
             };
-            let command = if name == "add_notes" {
-                Command::AppendMidiNotes {
+            apply(
+                session,
+                &[Command::ReplaceMidiNotes {
                     track,
                     index,
                     notes,
-                }
-            } else {
-                Command::ReplaceMidiNotes {
-                    track,
-                    index,
-                    notes,
-                }
-            };
-            apply(session, &[command])?;
+                }],
+            )?;
             Ok(Value::Null)
         }
         "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {

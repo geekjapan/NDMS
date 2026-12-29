@@ -478,6 +478,11 @@ impl PreparedSampleAssignment {
 }
 
 impl EditPreview {
+    /// The id a track has in this preview and keeps when the preview is committed.
+    pub fn track_id(&self, index: usize) -> Option<TrackId> {
+        Some(self.snapshot.ids.0.get(index)?.id)
+    }
+
     pub fn rhythm_voice_fx(
         &self,
         track: TrackId,

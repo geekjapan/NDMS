@@ -11,7 +11,7 @@ use std::{
 mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
-mod connections;
+pub(crate) mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
