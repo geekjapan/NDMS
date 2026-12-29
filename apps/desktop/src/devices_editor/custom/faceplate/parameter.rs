@@ -111,6 +111,7 @@ pub(super) fn show(
     let label = control.caption();
     if kind == ControlKind::Switch {
         let mut on = original >= 0.5;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         let response = ui.checkbox(&mut on, label);
         return project_focus(ui, response)
             .changed()

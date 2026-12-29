@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Align2, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{self, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use ndms_custom::{Curve, Parameter, ProgramDescription};
 use ndms_engine::custom::CustomTelemetry;
 use ndms_session::device_patch::faceplate::{self, Control, ControlKind, GRID, HEIGHT, WIDTH};
@@ -111,7 +111,7 @@ impl Editor {
             self.selected.take_if(|i| *i >= controls.len());
             let inspected = self.selected;
             let (change, canvas, visible) =
-                design(ui, controls, session.stamp().revision, &mut self.selected);
+                design(ui, snapshot, session.stamp().revision, &mut self.selected);
             let values = snapshot.card["controls"]
                 .as_array()
                 .expect("loaded card controls");
@@ -376,12 +376,13 @@ fn keyboard(
 
 fn design(
     ui: &mut Ui,
-    controls: &[Control],
+    snapshot: &Snapshot,
     revision: u64,
     selected: &mut Option<usize>,
 ) -> (Option<Change>, Rect, Rect) {
+    let controls = &snapshot.controls;
     let (change, canvas, visible) = board(ui, |ui, canvas| {
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
         let stroke = Stroke::new(1.0, ui.visuals().faint_bg_color);
         for x in (0..WIDTH as usize).step_by(GRID as usize) {
             painter.vline(canvas.left() + x as f32, canvas.y_range(), stroke);
@@ -416,7 +417,7 @@ fn design(
                     controls,
                     i,
                     delta,
-                    painter,
+                    &painter,
                     canvas,
                     ui.visuals().selection.stroke,
                 );
@@ -451,20 +452,7 @@ fn design(
             if *selected == Some(i) {
                 selection = Some(rect);
             }
-            painter.rect(
-                rect,
-                3.0,
-                ui.visuals().widgets.inactive.bg_fill,
-                ui.visuals().widgets.inactive.bg_stroke,
-                StrokeKind::Inside,
-            );
-            painter.with_clip_rect(rect).text(
-                rect.left_top() + vec2(4.0, 4.0),
-                Align2::LEFT_TOP,
-                control.caption(),
-                FontId::proportional(12.0),
-                ui.visuals().text_color(),
-            );
+            draw_control(ui, rect, i, control, snapshot, Display::Preview);
         }
         if let Some(rect) = selection {
             let accent = ui.visuals().selection.stroke;
@@ -560,59 +548,105 @@ fn live(
     board(ui, |ui, canvas| {
         for (i, control) in control_order(controls) {
             let rect = control_rect(canvas, control, [control.x, control.y]);
-            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
-            child.set_clip_rect(rect.intersect(ui.clip_rect()));
-            child.spacing_mut().item_spacing.y = 0.0;
-            child.spacing_mut().interact_size.y = 16.0;
-            let label = control.caption();
-            match control.kind {
-                ControlKind::Label => {
-                    child.add(egui::Label::new(label).truncate());
-                }
-                ControlKind::Section => {
-                    child.painter().rect(
-                        rect,
-                        3.0,
-                        child.visuals().faint_bg_color,
-                        child.visuals().widgets.inactive.bg_stroke,
-                        StrokeKind::Inside,
-                    );
-                    child.add(egui::Label::new(label).truncate());
-                }
-                ControlKind::Meter | ControlKind::Scope => {
-                    tap(&mut child, rect, control, telemetry)
-                }
-                kind => {
-                    let Some(parameter) = snapshot
-                        .program()
-                        .parameters
-                        .iter()
-                        .find(|p| Some(p.name.as_str()) == control.param.as_deref())
-                    else {
-                        continue;
-                    };
-                    let original = snapshot.review.normalized(parameter);
-                    if let Some(normalized) =
-                        parameter::show(&mut child, kind, control, parameter, original)
-                        && normalized as f32 != original as f32
-                    {
-                        commands.push(Command::SetCustomDeviceParameter {
-                            device: snapshot.device.id,
-                            parameter_id: parameter.id,
-                            normalized: normalized as f32,
-                        });
-                    }
-                }
+            if let Some(command) =
+                draw_control(ui, rect, i, control, snapshot, Display::Live(telemetry))
+            {
+                commands.push(command);
             }
         }
     });
 }
 
-fn tap(ui: &mut Ui, rect: Rect, control: &Control, telemetry: Option<&CustomTelemetry>) {
+enum Display<'a> {
+    Preview,
+    Live(Option<&'a CustomTelemetry>),
+}
+
+fn draw_control(
+    ui: &mut Ui,
+    rect: Rect,
+    index: usize,
+    control: &Control,
+    snapshot: &Snapshot,
+    display: Display<'_>,
+) -> Option<Command> {
+    let preview = matches!(display, Display::Preview);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((preview, index))
+            .max_rect(rect),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.y = 0.0;
+    child.spacing_mut().interact_size.y = 16.0;
+    if preview {
+        child.disable();
+        child.set_opacity(ui.opacity());
+        child
+            .ctx()
+            .accesskit_node_builder(child.unique_id(), |node| node.set_hidden());
+    }
+    match control.kind {
+        ControlKind::Label => {
+            child.add(egui::Label::new(control.caption()).wrap());
+        }
+        ControlKind::Section => {
+            child.painter().rect(
+                rect,
+                3.0,
+                child.visuals().faint_bg_color,
+                child.visuals().widgets.inactive.bg_stroke,
+                StrokeKind::Inside,
+            );
+            child.add(egui::Label::new(control.caption()).truncate());
+        }
+        ControlKind::Meter | ControlKind::Scope => tap(&mut child, rect, control, display),
+        kind => {
+            let parameter = snapshot
+                .program()
+                .parameters
+                .iter()
+                .find(|p| Some(p.name.as_str()) == control.param.as_deref())?;
+            let original = if preview {
+                parameter.normalized(parameter.default)
+            } else {
+                snapshot.review.normalized(parameter)
+            };
+            if let Some(normalized) =
+                parameter::show(&mut child, kind, control, parameter, original)
+                && !preview
+                && normalized as f32 != original as f32
+            {
+                return Some(Command::SetCustomDeviceParameter {
+                    device: snapshot.device.id,
+                    parameter_id: parameter.id,
+                    normalized: normalized as f32,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn tap(ui: &mut Ui, rect: Rect, control: &Control, display: Display<'_>) {
     let mut samples = [0.0_f32; 128];
-    let count = telemetry.map_or(0, |source| source.read_tap(control.tap, &mut samples));
+    let count = match display {
+        Display::Live(telemetry) => {
+            telemetry.map_or(0, |source| source.read_tap(control.tap, &mut samples))
+        }
+        Display::Preview if control.kind == ControlKind::Meter => {
+            samples[0] = 0.5;
+            1
+        }
+        Display::Preview => {
+            for (index, value) in samples.iter_mut().enumerate() {
+                *value = (index as f32 * std::f32::consts::TAU / 64.0).sin() * 0.75;
+            }
+            samples.len()
+        }
+    };
     let response = ui.interact(rect, ui.make_persistent_id("tap"), Sense::hover());
-    response.on_hover_text(format!("{} · Tap {}", control.caption(), control.tap + 1));
+    response.on_hover_text(format!("{} · Tap {}", control.caption(), control.tap));
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
     let color = ui.visuals().selection.stroke.color;
@@ -623,11 +657,15 @@ fn tap(ui: &mut Ui, rect: Rect, control: &Control, telemetry: Option<&CustomTele
             .iter()
             .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
             .min(1.0);
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(rect.width() * peak, rect.height())),
-            3.0,
-            color,
-        );
+        let fill = if rect.height() > rect.width() {
+            Rect::from_min_max(
+                pos2(rect.left(), rect.bottom() - rect.height() * peak),
+                rect.max,
+            )
+        } else {
+            Rect::from_min_size(rect.min, vec2(rect.width() * peak, rect.height()))
+        };
+        painter.rect_filled(fill, 3.0, color);
     } else {
         for (i, pair) in samples[..count].windows(2).enumerate() {
             let point = |i: usize, sample: f32| {

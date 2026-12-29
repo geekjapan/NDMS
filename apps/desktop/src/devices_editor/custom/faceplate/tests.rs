@@ -114,7 +114,7 @@ impl Card {
             .nodes;
         let b = nodes
             .iter()
-            .find(|(_, n)| n.label() == Some(label))
+            .find(|(_, n)| n.label() == Some(label) && !n.is_disabled())
             .unwrap_or_else(|| panic!("missing control {label}"))
             .1
             .bounds()
@@ -232,7 +232,12 @@ fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
     card.resize("armed", vec2(-150.0, 60.0));
     assert_eq!(card.bounds("armed").size(), vec2(16.0, 30.0));
     assert_eq!(source(&card.session)["card"]["controls"][1]["h"], 77);
-    card.click("Scope");
+    let scope = card.bounds("Scope").center();
+    card.frame(vec![
+        Event::PointerMoved(scope),
+        button(scope, true),
+        button(scope, false),
+    ]);
     card.resize("Scope", vec2(1000.0, 500.0));
     let scope = &source(&card.session)["card"]["controls"][2];
     assert_eq!(scope["w"], 680.0);
@@ -376,7 +381,12 @@ fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
     let mut rebound = before.clone();
     rebound["card"]["controls"][0]["param"] = "gain".into();
     card.check_history(&before, &rebound);
-    card.click("Scope");
+    let scope = card.bounds("Scope").center();
+    card.frame(vec![
+        Event::PointerMoved(scope),
+        button(scope, true),
+        button(scope, false),
+    ]);
     card.type_in("1", "16");
     card.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(source(&card.session)["card"]["controls"][1]["tap"], 3);
@@ -513,4 +523,29 @@ fn custom_faceplate_auto_arrange_replaces_the_layout_as_one_undoable_edit() {
     assert_eq!(controls[4]["type"], "segments");
     assert_eq!(arranged["card"]["customKey"], 3);
     card.check_history(&before, &arranged);
+}
+
+#[test]
+fn custom_faceplate_preview_shows_widgets_without_changing_their_values() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"mix","x":8,"y":8,"size":44},
+        {"type":"segments","param":"mode","x":8,"y":100,"w":180}
+    ]));
+    card.click("Edit card");
+    let stamp = card.session.stamp();
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "25\u{2009}%");
+    card.click("High");
+    assert_eq!(card.session.stamp(), stamp);
+    let start = card.bounds("mix").center();
+    card.drag(start, vec2(24.0, 24.0));
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[2]), 0.25);
+    assert_eq!(review.normalized(&params[3]), 0.0);
+    assert_eq!(source(&card.session)["card"]["controls"][0]["x"], 32.0);
+    card.click("Done editing card");
+    card.click("High");
+    let review = Review::read(&card.session, card.target).unwrap();
+    assert_eq!(review.normalized(&params[3]), 1.0);
 }
