@@ -76,6 +76,12 @@ impl PluginInspector {
             let action = if load {
                 Action::Load
             } else if let Some(editor) = editor {
+                if !editor
+                    .target
+                    .matches(session, &self.binaries, &self.rack_approved)
+                {
+                    return Err("The open editor no longer matches this plug-in.".into());
+                }
                 let (send, reply) = mpsc::sync_channel(1);
                 editor
                     .request
@@ -182,9 +188,17 @@ impl crate::Desktop {
                 Action::Save { name, state, error } => {
                     ui.label("Preset name");
                     ui.add(egui::TextEdit::singleline(name).char_limit(120));
-                    ui.label(theme::secondary("Save a local copy of this sound. The plug-in may include file paths in its settings."));
-                    if ui.add_enabled(!name.trim().is_empty(), theme::primary_button("Save to Presets")).clicked() {
-                        match self.browser.save_plugin_preset(name, stage, dialog.plugin_name.clone(), state.clone()) {
+                    ui.label(theme::secondary(
+                        "Plug-in settings may include file paths. This preset stays on this device.",
+                    ));
+                    let save = theme::primary_button("Save to Presets");
+                    if ui.add_enabled(!name.trim().is_empty(), save).clicked() {
+                        match self.browser.save_plugin_preset(
+                            name,
+                            stage,
+                            dialog.plugin_name.clone(),
+                            state.clone(),
+                        ) {
                             Ok(()) => saved = true,
                             Err(reason) => *error = Some(reason),
                         }
@@ -203,9 +217,13 @@ impl crate::Desktop {
                         for (name, state) in presets {
                             if ui.button(format!("Load {name}")).clicked() {
                                 command = Some(Command::ApplyHostedPreset {
-                                    track: target.track, index, existing: Some(device),
-                                    plugin_id: target.plugin, plugin_name: dialog.plugin_name.clone(),
-                                    preset_name: name.to_owned(), bytes: state.as_bytes().to_vec(),
+                                    track: target.track,
+                                    index,
+                                    existing: Some(device),
+                                    plugin_id: target.plugin,
+                                    plugin_name: dialog.plugin_name.clone(),
+                                    preset_name: name.to_owned(),
+                                    bytes: state.as_bytes().to_vec(),
                                 });
                             }
                         }

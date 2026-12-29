@@ -1104,7 +1104,9 @@ impl PluginInspector {
                         "Load parameters to see the count and latency.",
                     ));
                 }
-                let parameters = (view.full || facts.is_none()) && ui.button("Load plug-in parameters")
+                let needs_state = !card.value["state"].is_string();
+                let parameters = (view.full || facts.is_none() || needs_state)
+                    && ui.button("Load plug-in parameters")
                     .on_hover_text("Start the approved plug-in to read its parameters without enabling audio processing.")
                     .clicked();
                 let native = supports_native_editor(plugin)

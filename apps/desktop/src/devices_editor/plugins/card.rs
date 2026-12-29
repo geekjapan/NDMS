@@ -450,9 +450,6 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
     (change, response)
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests;
-
 #[test]
 fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
     let prepared = PluginInfo {
@@ -493,3 +490,6 @@ fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
         );
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
