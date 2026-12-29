@@ -7,7 +7,8 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use crate::{settings::Language, theme};
 
 use super::{
-    Card, Chain, DeviceEditor, array, card_name, find_card, kind, mosaic, stage_values, track_name,
+    Card, Chain, DeviceEditor, array, card_name, device_owner, find_card, kind, mosaic,
+    stage_values,
 };
 
 mod child;
@@ -39,15 +40,14 @@ impl Target {
         }
     }
 
-    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, usize, &serde_json::Value)> {
+    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let node = array(&session.document().manifest()["tracks"]).get(index)?;
+        let (node, name) = device_owner(session, self.track)?;
         Some((
             find_card(session, self.track, node, self.device)?,
-            index,
+            name,
             node,
         ))
     }
@@ -180,6 +180,51 @@ impl DeviceEditor {
                 restore,
                 restore_mode,
             }),
+        );
+    }
+
+    pub(crate) fn script_target(
+        &self,
+        ws: &crate::Workspace,
+    ) -> Option<crate::custom_devices::Device> {
+        let track = ws.selected_track()?;
+        let session = &ws.session;
+        let row = session.track_index(track)?;
+        let stage = DeviceKind::Audio;
+        let focused = self.palette_anchor(session, track);
+        let device = array(&session.document().manifest()["tracks"][row]["devices"])
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                crate::custom_devices::kind(stage, value)?;
+                let id = session.device_id_at_track_index(row, stage, index)?;
+                session
+                    .plugin_id(id)
+                    .ok()?
+                    .is_none()
+                    .then_some(crate::custom_devices::Device { track, id, stage })
+            })
+            .min_by_key(|d| Some(d.id) != focused)?;
+        self.custom.can_edit_script(device).then_some(device)
+    }
+
+    pub(crate) fn edit_script(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        device: crate::custom_devices::Device,
+    ) {
+        self.select_palette_device(stamp, device.track, device.id);
+        self.custom.edit_script = Some((stamp, device));
+        self.open_detached(
+            ctx,
+            Target {
+                generation: stamp.generation,
+                track: device.track,
+                device: device.id,
+                child: None,
+            },
+            None,
         );
     }
 
@@ -325,7 +370,7 @@ impl DeviceEditor {
             EditorLocation::Detached { target, focus_dock } => (target, focus_dock),
         };
         let tracks = array(&session.document().manifest()["tracks"]);
-        let Some((card, index, node)) = target.resolve(session) else {
+        let Some((card, track_name, node)) = target.resolve(session) else {
             self.close_window();
             ctx.request_repaint();
             return;
@@ -353,7 +398,6 @@ impl DeviceEditor {
             ctx.request_repaint();
             return;
         }
-        let track_name = track_name(node, index);
         let (name, location, stage, builtin) = match child_page {
             Some((page, _)) => (
                 &page.name,

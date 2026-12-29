@@ -9,6 +9,7 @@ use crate::browser::BrowserState;
 #[derive(Default)]
 pub(super) struct PresetGrants {
     share: bool,
+    include_data: bool,
     scripts: bool,
     review: bool,
     pending: Option<HostRequest>,
@@ -17,6 +18,17 @@ pub(super) struct PresetGrants {
 impl PresetGrants {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, script_catalogs: Option<bool>) {
         ui.checkbox(&mut self.share, "Share saved Browser presets with MCP");
+        if self.share {
+            ui.checkbox(
+                &mut self.include_data,
+                "Include racks, samples, scripts, band notes and plug-ins",
+            )
+            .on_hover_text(
+                "This also shares tables, patterns and device state. External plug-ins and Custom scripts still need your approval before a preset can run them.",
+            );
+        } else {
+            self.include_data = false;
+        }
         if let Some(catalogs_shared) = script_catalogs {
             ui.add_enabled(
                 self.share && catalogs_shared,
@@ -34,7 +46,13 @@ impl PresetGrants {
 
     pub(super) fn sync(&self, server: &mut McpServer, browser: &BrowserState) {
         let available = browser.mcp_preset_store_available();
-        let catalog = (available && self.share).then(|| browser.mcp_user_presets());
+        let catalog = (available && self.share).then(|| {
+            if self.include_data {
+                browser.mcp_complete_presets()
+            } else {
+                browser.mcp_user_presets()
+            }
+        });
         server.set_user_presets(catalog.as_deref());
         server.set_preset_save_enabled(available && self.review);
     }
@@ -101,6 +119,9 @@ impl PresetGrants {
             ui.heading("Save this Browser preset?");
             ui.label(&save.display_name);
             ui.label(format!("{scope} on {}", track.unwrap_or("unknown track")));
+            if let Some(data) = BrowserState::mcp_preset_data(session, save) {
+                ui.label(data);
+            }
             ui.horizontal(|ui| {
                 if ui.button("Save preset").clicked() {
                     Some(true)

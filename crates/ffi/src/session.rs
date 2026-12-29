@@ -15,6 +15,9 @@ mod notes;
 pub(crate) mod playback;
 mod recording;
 
+#[cfg(test)]
+pub(crate) use metadata::take_beats;
+
 type Result<T = ()> = std::result::Result<T, NotaResult>;
 const INVALID: NotaResult = NotaResult::InvalidArg;
 const MAX_SCENES: i32 = 65_536;

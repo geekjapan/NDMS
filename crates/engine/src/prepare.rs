@@ -146,13 +146,10 @@ pub(super) fn renderer(
     }
     let manifest = doc.manifest();
     let transport = &manifest["transport"];
-    let meter_lane = transport["meterMarkers"]
-        .as_array()
-        .is_some_and(|markers| !markers.is_empty());
     let metronome = setting(transport, "metronomeOn", false)?
         .then(|| {
             MeterMap::from_manifest(manifest)
-                .map(|meter| Box::new(Metronome::new(meter, sample_rate, meter_lane)))
+                .map(|meter| Box::new(Metronome::new(meter, sample_rate)))
         })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;
@@ -439,7 +436,7 @@ pub(super) fn renderer(
     let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
     effects.midi_keys.prepare_scales(&mut prepared);
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
-    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared)?;
+    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;
     let instrument_mixer_doc =
         crate::instrument_automation::mixer_document(processing_doc, &prepared)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
@@ -689,6 +686,7 @@ pub(super) fn renderer(
         silent_monitor_inputs: Vec::new(),
         hardware_monitor_routes: Vec::new(),
         hybrid: None,
+        callback_left: 0,
         insert_waves: None,
         mixer,
         effects,
@@ -702,6 +700,7 @@ pub(super) fn renderer(
         faulted: false,
         custom_fault: false,
         loop_armed: loop_window.is_some(),
+        loop_fade: crate::loop_fade::LoopFade::new(sample_rate),
         loop_window,
         arrangement_running: true,
         offline_pool: None,

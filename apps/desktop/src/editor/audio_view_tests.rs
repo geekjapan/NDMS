@@ -114,7 +114,7 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1184,7 +1184,7 @@ fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
             Shape::LineSegment {
                 points: [a, b],
                 stroke,
-            } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
+            } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1514,7 +1514,14 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             if shaped && !warped {
                 view.editor.clip_panel.audio.shown = false;
                 let (output, _) = view.draw(&session, 0, 4.0, vec![]);
-                let (_, edits) = view.click(&session, 0, 4.0, &output, "Warp");
+                let (_, mut edits) = view.click(&session, 0, 4.0, &output, "Warp");
+                // The first Warp reads the source for its tempo before it edits the clip.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while edits.is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "warp did not follow");
+                    std::thread::yield_now();
+                    edits = view.draw(&session, 0, 4.0, vec![]).1;
+                }
                 assert_eq!(edits.len(), 1);
                 session.apply(session.stamp(), &edits).unwrap();
                 let current = &session.document().manifest()["tracks"][0]["audioClips"][0];
@@ -2510,10 +2517,10 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         assert!(commands.is_empty());
         assert!(has_line(&output, color(INK), 0.13));
         if warp {
-            assert!(has_line(&output, color(AMBER), 0.43));
+            assert!(has_line(&output, color(MUTED), 0.43));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
-        assert!(has_line(&output, color(SUBTLE), 0.0));
+        assert!(has_line(&output, color(AMBER), 0.0));
         let (output, _) = view.click(&session, 0, 4., &output, "Sample");
         assert!(has_line(&output, color(INK), 0.13));
         let start = at(0.13);
@@ -2724,7 +2731,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
                 assert!((beat - expected).abs() < 1e-6, "{beat} vs {expected}");
                 assert!(seeking.shapes.iter().any(|shape| {
                     matches!(&shape.shape, Shape::LineSegment { points: [a,b], stroke }
-                        if stroke.color == color(SUBTLE) && a.x == b.x && (a.x-ruler.x).abs() < 0.5
+                        if stroke.color == color(AMBER) && a.x == b.x && (a.x-ruler.x).abs() < 0.5
                         && a.y.min(b.y) <= rect.top()+1. && a.y.max(b.y) >= rect.bottom()-1.)
                 }));
                 let (_, edits) = view.draw(&session, index, beat, vec![button(ruler, false)]);
@@ -2768,7 +2775,7 @@ fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order()
                 )
             };
             let line = |output: &FullOutput, at: Pos2| {
-                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
+                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(AMBER) && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
             };
             assert!(line(&output, at(1.25)));
             let ruler = pos2(at(2.).x, rect.top() + 4.);
@@ -2861,7 +2868,7 @@ fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phas
         );
         let (preview, commands) = view.draw(&session, 0, 8., vec![Event::PointerMoved(to)]);
         assert!(commands.is_empty());
-        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-to.x).abs()<0.5)));
+        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(AMBER) && (a.x-to.x).abs()<0.5)));
         let mut events = vec![button(to, false)];
         if cancel {
             events.push(envelope_key(Key::Escape, Modifiers::NONE));

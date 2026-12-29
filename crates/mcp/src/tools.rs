@@ -463,7 +463,7 @@ static TOOLS: &[Tool] = &[
         "List owner-approved Browser presets. Use the returned opaque path value with apply_user_preset."
     ),
     tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
-    tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a built-in device as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
+    tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a device, rack or hosted plug-in as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
     tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?" = 20),

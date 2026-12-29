@@ -393,6 +393,30 @@ fn export_positions_preserve_fractional_beats_across_meter_changes() {
     }
 }
 
+/// ExportWindow.cs 217 and 294-311: a bar and the tail are the numerator in quarter beats.
+#[test]
+fn export_ranges_of_unmarked_songs_count_bars_by_the_numerator() {
+    for (numerator, denominator) in [(3, 4), (4, 4), (6, 8), (7, 8)] {
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(denominator);
+        let bar = f64::from(numerator);
+        manifest["transport"]["loopStart"] = json!(0.0);
+        manifest["transport"]["loopEnd"] = json!(4.0 * bar);
+        let workspace = Workspace::new(doc.with_manifest(manifest).unwrap(), &ctx, false);
+        let mut form = ExportForm::new(&workspace);
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        control(&tree, &format!("1.1.1 → 5.1.1 · {:.1} s", bar * 2.0));
+        assert_eq!(parse_position(&form.meter, "3.2.3"), Some(2.0 * bar + 1.5));
+        assert_eq!(position_text(&form.meter, 2.0 * bar + 1.5), "3.2.3");
+        assert_eq!(form.tail_beats, bar);
+    }
+}
+
 #[test]
 fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
     check_default_release(4, 4, 102_000, "2.1 s · ≈ 0.61 MB");
@@ -530,11 +554,20 @@ fn desktop_stem_job_uses_the_selected_folder_and_keeps_undo_redo_and_saved_mix()
     let workspace = app.workspace.as_mut().unwrap();
     load_arrangement(workspace);
     let session = &mut workspace.session;
-    let track = session.track_id(0).unwrap();
+    let [track, room] = [0, 3].map(|index| session.track_id(index).unwrap());
+    // One undoable step that these stems do not contain. A fader is a step in Nota
+    // (EngineHistory.cpp:464).
+    let fade = Command::SetVolume {
+        track: room,
+        value: 0.25,
+    };
+    session.apply(session.stamp(), &[fade]).unwrap();
     let before = session.document().manifest().clone();
-    let stamp = session
-        .apply_manual(session.stamp(), &[Command::SetSolo { track, value: true }])
-        .unwrap();
+    let press_solo = |session: &mut ndms_session::ProjectSession, value| {
+        let solo = Command::SetSolo { track, value };
+        session.apply_manual(session.stamp(), &[solo]).unwrap()
+    };
+    let stamp = press_solo(session, true);
     let edited = session.document().manifest().clone();
     assert_eq!(edited["tracks"][0]["muteBeforeSolo"], true);
     workspace.refresh();
@@ -597,9 +630,22 @@ fn desktop_stem_job_uses_the_selected_folder_and_keeps_undo_redo_and_saved_mix()
     let session = &mut app.workspace.as_mut().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &edited);
+    // Undo and Redo move the fader and leave Solo and the saved Mute alone. Nota writes both
+    // straight to the track (MixerView.cs:1188-1189, TrackLifecycle.cpp:48-53), without a step.
+    let mut unfaded = edited.clone();
+    unfaded["tracks"][3]["volume"] = json!(0.5);
     let undone = session.undo(stamp).unwrap();
-    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().manifest(), &unfaded);
+    assert!(!session.can_undo());
     session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    // Only another press takes Solo back, along with the original Mute.
+    press_solo(session, false);
+    let released = &session.document().manifest()["tracks"];
+    assert_eq!(released[0]["mute"], true);
+    assert!(released[0]["solo"] != true && released[0]["muteBeforeSolo"] != true);
+    assert_eq!(released[3], before["tracks"][3]);
+    press_solo(session, true);
     assert_eq!(session.document().manifest(), &edited);
     let copy = root.path().join("Saved.nota");
     files::save_copy(session.document(), &copy, false).unwrap();

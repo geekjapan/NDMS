@@ -18,6 +18,7 @@ pub(crate) const STATE_LIMIT: usize = 1024;
 const SLOT_MARKER: &str = "\n// nota:automation-slots ";
 
 mod sample;
+pub(crate) use sample::sample_bytes;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -520,7 +521,10 @@ pub(crate) fn split_slots(source: &str) -> Result<(&str, Vec<u32>), SessionError
     Ok((text, slots))
 }
 
-fn state(document: &ProjectDocument, row: &Value) -> Result<Option<SavedState>, SessionError> {
+pub(crate) fn state(
+    document: &ProjectDocument,
+    row: &Value,
+) -> Result<Option<SavedState>, SessionError> {
     if row["state"].is_null() {
         return Ok(None);
     }

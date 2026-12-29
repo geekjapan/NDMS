@@ -205,7 +205,6 @@ pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
     }
 }
 
-#[cfg(test)]
 pub fn show(
     ui: &mut Ui,
     song: &Song,
@@ -335,13 +334,13 @@ pub(crate) fn show_with_stereo(
         .data(|data| data.get_temp::<StripHeights>(height_id))
         .unwrap_or_default();
     let footer = previous.footer_space(ui.spacing());
+    let margin = if map { 2. * MAP_MARGIN } else { 0. };
     let strip_height = ui
         .available_height()
         .min(ui.clip_rect().bottom() - ui.cursor().top())
-        - if map { 2. * MAP_MARGIN } else { 0. };
-    // A scrollable host gives the row more room than its visible portion.
-    let track_height =
-        (ui.available_height() - footer - if map { 2. * MAP_MARGIN } else { 0. }).max(STRIP_MIN);
+        - margin;
+    let room = ui.available_height() - footer;
+    let track_height = (room - margin).max(previous.core.max(STRIP_MIN));
     let shown = sections.fit(layout, strip_height - bands_height);
     let curves = track_faders::curves(ui, session);
     let track_values = |track: &Track, index: usize| {
@@ -454,7 +453,11 @@ pub(crate) fn show_with_stereo(
                 });
             },
         );
-        ui.separator();
+        // A plain separator takes all remaining height and pushes the footer out of view.
+        let divider = |ui: &mut Ui| {
+            ui.add_sized([6.0, track_height], egui::Separator::default().vertical());
+        };
+        divider(ui);
         master(
             ui,
             output_layout,
@@ -465,7 +468,7 @@ pub(crate) fn show_with_stereo(
             input,
         );
         if show_cue {
-            ui.separator();
+            divider(ui);
             cue::strip(
                 ui,
                 output_layout,
@@ -524,35 +527,50 @@ pub(crate) fn show_with_stereo(
     let routes_id = routes_id();
     let mut show_routes =
         ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
-    if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
-        let routes_width = ROUTES_WIDTH;
-        let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
-        let height = track_height + if map { 2. * MAP_MARGIN } else { 0. };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(strips_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_max_width(strips_width);
-                    show_content(ui, &mut input);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                vec2(routes_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_max_width(routes_width);
-                    midi_routes::show(ui, song, session, selected, &mut input);
-                },
-            );
-        });
-    } else if show_routes {
-        stereo_map::cancel_gesture(ui.ctx());
-        ui.allocate_ui(vec2(ui.available_width(), track_height), |ui| {
-            midi_routes::show(ui, song, session, selected, &mut input);
-        });
+    let content = |ui: &mut Ui, input: &mut MixerInput| {
+        if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
+            let routes_width = ROUTES_WIDTH;
+            let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
+            let height = track_height + margin;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(strips_width, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(strips_width);
+                        show_content(ui, input);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(routes_width, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(routes_width);
+                        midi_routes::show(ui, song, session, selected, input);
+                    },
+                );
+            });
+        } else if show_routes {
+            stereo_map::cancel_gesture(ui.ctx());
+            ui.allocate_ui(vec2(ui.available_width(), track_height), |ui| {
+                midi_routes::show(ui, song, session, selected, input);
+            });
+        } else {
+            show_content(ui, input);
+        }
+    };
+    if room < track_height + margin {
+        // Nota scrolls short strips and keeps the footer in place (MixerView.cs:81-82).
+        egui::ScrollArea::vertical()
+            .id_salt("mixer-short")
+            .max_height(room)
+            .min_scrolled_height(0.)
+            .show(ui, |ui| {
+                ui.set_max_height(track_height + margin);
+                content(ui, &mut input);
+            });
     } else {
-        show_content(ui, &mut input);
+        content(ui, &mut input);
     }
     let footer = ui.horizontal_wrapped(|ui| {
         let mut compact = layout == StripLayout::Compact;
@@ -1467,14 +1485,16 @@ fn master(
         }
         for ordinate in [6, 0, -12, -24, -48, -60] {
             let y = meter.bottom() - levels::db_fraction(ordinate as f32) * meter.height();
-            let value = ordinate.to_string().replace('-', "−");
-            painter.text(
-                pos2(meter.right() + 3.0, y),
-                Align2::LEFT_CENTER,
-                value,
-                numeric(9.0),
-                color(MUTED),
-            );
+            // The label for +6 would cover 0 at this height, so only its tick shows.
+            if ordinate != 6 {
+                painter.text(
+                    pos2(meter.right() + 3.0, y),
+                    Align2::LEFT_CENTER,
+                    ordinate.to_string().replace('-', "−"),
+                    numeric(9.0),
+                    color(MUTED),
+                );
+            }
             painter.line_segment(
                 [pos2(meter.left() - 5.0, y), pos2(meter.left() - 1.0, y)],
                 Stroke::new(1.0, color(SUBTLE)),
@@ -1598,6 +1618,7 @@ mod tests {
                     .collect(),
                 tempo: TempoMap::constant(120.0).unwrap(),
                 meter: MeterMap::default(),
+                bars: MeterMap::default(),
                 base_bpm: 120.0,
                 automated_tempo: false,
                 end_beat: 0.0,

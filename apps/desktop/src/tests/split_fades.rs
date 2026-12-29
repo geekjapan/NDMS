@@ -223,3 +223,69 @@ fn persisted_editing_setting_controls_rendered_split_fades() {
         eframe::App::save(&mut app, &mut profile);
     }
 }
+
+#[test]
+fn splitting_warped_audio_on_a_tempo_ramp_fades_at_the_project_tempo() {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("Ramp.nota");
+    std::fs::create_dir_all(bundle.join("samples")).unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..96_000)
+            .map(|frame| [if frame % 700 < 350 { 0.25 } else { -0.5 }; 2])
+            .collect(),
+    };
+    audio.write_wav(&bundle.join(SAMPLE)).unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.0);
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0.0,"value":90.0},{"beat":1.0,"value":90.0,"curve":-0.4},{"beat":5.0,"value":163.0}
+    ]}]);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":SAMPLE, "startBeat":0.25, "warpEnabled":1, "warpMode":5, "warpBeats":6.0,
+        "warpMarkers":[{"beat":0.0,"src":0.0},{"beat":6.0,"src":96_000.0}]
+    }]}]);
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    assert!(app.settings.current.fade_audio_on_split);
+    let mut workspace = Workspace::new(ProjectDocument::open(&bundle).unwrap(), &ctx, false);
+    workspace.assets.waveforms.insert(
+        SAMPLE.into(),
+        Ok(Arc::new(song::Waveform::from_audio(audio))),
+    );
+    let track = workspace.session.track_id(0).unwrap();
+    let clip = workspace
+        .session
+        .clip_id(track, ClipKind::Audio, 0)
+        .unwrap();
+    let stamp = workspace.session.stamp();
+    app.workspace = Some(workspace);
+
+    let original = clips(&app).clone();
+    // The waveform's Split tool sends this; the preference decides the fade.
+    let split = Command::SplitAudioClipAtBeat {
+        clip,
+        beat: 1.5,
+        fade_at_cut: false,
+    };
+    app.dispatch(Action::PanelCommands(stamp, vec![split]), &ctx);
+    let halves = clips(&app).clone();
+    assert_eq!(halves.as_array().unwrap().len(), 2);
+    assert_eq!(halves[1]["startBeat"], 1.5);
+    assert_eq!(halves[0]["warpPlayEnd"], 1.25);
+    assert_eq!(halves[1]["warpPlayStart"], 1.25);
+    assert_near(halves[0]["adsr"]["release"].as_f64().unwrap(), 0.008);
+    assert_near(halves[1]["adsr"]["attack"].as_f64().unwrap(), 0.008);
+    let drawn = &app.workspace.as_ref().unwrap().song.tracks[0].clips;
+    assert_near(drawn[0].end, drawn[1].start);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(clips(&app), &original);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(clips(&app), &halves);
+}

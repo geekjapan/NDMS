@@ -9,8 +9,11 @@
 ## デスクトップ版を試す
 
 ```sh
+cargo build --locked --release -p ndms-plugin-host -p ndms-script-host
 cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 ```
+
+1 行目は、外部プラグインの走査と再生、スクリプトの実行に使うプログラムをビルドします。`cargo run` だけではデスクトップ版しかビルドされず、これらの機能は使えません。デスクトップ版は、自分と同じフォルダーにあるプログラムだけを起動します。
 
 引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Play」で再生し、「Export audio…」でミックスやステムを書き出せます。
 
@@ -18,9 +21,11 @@ cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 
 **空き容量に注意してください。** 同じ複製を更新するたびに、直前のバンドル全体を隣の `.ndms-previous-*/project.nota` に残します。自動削除はありません。30 秒ごとの復旧用スナップショットは別に管理し、異常終了後に新しい場所へ復元できます。
 
-macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
+macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。
 
-Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP や Remote の待受、添付スクリプトの実行には個別の操作が必要です。
+設定、ログ、自動保存、復旧情報の場所は「Settings」の「Library」に表示します。`NDMS_DESKTOP_STATE_DIR` にフォルダーを指定して起動すると、まとめてそこへ移ります。Music と Documents に作る既定のフォルダーは移らないので、実験では `HOME` も分けてください。
+
+Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP と Remote の待受は初期状態ではオフです。このパソコン向けに開始した待受は、停止するまで、次に開く曲と次回の起動でも再開します。Remote をプライベートネットワークに公開した待受は再開しないため、毎回開始の操作が必要です。添付スクリプトは、内容を確認して承認するまで動きません。
 
 ## CLI で曲を開く
 

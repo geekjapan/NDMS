@@ -21,6 +21,7 @@ mod placing;
 mod playhead;
 mod scale;
 mod side_panel;
+mod stretch;
 mod tools;
 mod velocity;
 mod velocity_wheel;
@@ -88,6 +89,13 @@ impl From<f64> for EditorTransport<'_> {
     }
 }
 
+pub(crate) type SessionSlot<'a> = (TrackId, usize, &'a Clip, &'a Value);
+
+pub(crate) enum DetachedClip<'a> {
+    Arrangement(Option<Selection>),
+    Session(Option<(SessionSlot<'a>, Option<f64>)>),
+}
+
 pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
@@ -130,6 +138,7 @@ pub(crate) struct Editor {
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_scale: Option<crate::edit_grid::GridScale>,
+    pub(crate) roll_grid_id: Option<egui::Id>,
     scale: scale::Scale,
     note_clipboard: tools::note_actions::Clipboard,
     note_menu: Option<(Stamp, NoteId, f64)>,
@@ -149,6 +158,7 @@ pub(crate) struct Editor {
     pub(crate) clip_panel: ClipPanelPreferences,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
+    warp_detector: warp::Detector,
     audio_tools: audio_tools::AudioTools,
     adsr_drag: Option<audio_view::AdsrDrag>,
     adsr_value_preview: Option<(ClipId, Stamp, ClipAdsr)>,
@@ -591,7 +601,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        selection: Option<Selection>,
+        selection: DetachedClip<'_>,
         transport: impl Into<EditorTransport<'a>>,
         devices: DetachedDevices<'_>,
         mut show_chain: impl FnMut(&mut Ui, Option<TrackId>, &mut Vec<Command>),
@@ -638,14 +648,34 @@ impl Editor {
             let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
             let mut clip_ui = ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
             clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-            let (edits, track) = self.content(
-                &mut clip_ui,
-                session,
-                song,
-                assets,
-                DetailSelection::Arrangement(selection),
-                &mut transport,
-            );
+            let (edits, track) = match selection {
+                DetachedClip::Arrangement(selection) => self.content(
+                    &mut clip_ui,
+                    session,
+                    song,
+                    assets,
+                    DetailSelection::Arrangement(selection),
+                    &mut transport,
+                ),
+                DetachedClip::Session(Some((slot, pattern_position))) => (
+                    self.show_session_slot(
+                        &mut clip_ui,
+                        session,
+                        song,
+                        assets,
+                        slot,
+                        pattern_position,
+                    ),
+                    Some(slot.0),
+                ),
+                DetachedClip::Session(None) => {
+                    self.cancel_gestures();
+                    self.grid_scale = None;
+                    self.audio_tools.context = None;
+                    clip_ui.label(secondary("Select a Session clip."));
+                    (Vec::new(), None)
+                }
+            };
             displayed_track = track;
             commands.extend(edits);
             if chain_height > 8.0 {
@@ -660,6 +690,12 @@ impl Editor {
                 chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
                 show_chain(&mut chain_ui, track, &mut commands);
             }
+            if track.is_some() {
+                for anchor in ["ui:clip-editor", "ui:pattern-editor", "ui:audio-editor"] {
+                    crate::connections::assistant_manual::outline_rect(ui, clip, anchor);
+                }
+            }
+            crate::connections::assistant_manual::outline_rect(ui, bounds, "ui:detail");
             ui.advance_cursor_after_rect(bounds);
             self.publish_shape_preview(ui.ctx());
         };
@@ -733,6 +769,7 @@ impl Editor {
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
             self.pattern = pattern::Pattern::default();
+            self.warp_detector = Default::default();
             self.follow_end = 0.0;
             self.follow_origin = None;
         }
@@ -1264,6 +1301,7 @@ impl Editor {
             None
         };
         let grid_id = ui.id().with("piano-roll-grid");
+        self.roll_grid_id = Some(grid_id);
         let keyboard = ui.memory(|memory| {
             memory.has_focus(grid_id) || self.lanes.cc_focus.is_some_and(|id| memory.has_focus(id))
         }) && ui.input(|input| input.focused)
@@ -1308,7 +1346,7 @@ impl Editor {
                 },
                 target
                     .song
-                    .meter
+                    .bars
                     .at_beat(clips.origin + editor.first)
                     .marker
                     .beats_per_bar(),
@@ -2691,7 +2729,7 @@ impl Editor {
 
     fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
         EditGrid {
-            meter: &target.song.meter,
+            meter: &target.song.bars,
             settings: self.grid_settings,
             zoom: self.zoom.max(4.0),
         }
@@ -3229,12 +3267,22 @@ impl Editor {
                 .map_or_else(|| source_length(length as f64), warp::Timing::length),
             retained.as_ref(),
         );
+        self.warp_detector.poll(
+            target,
+            source.clone(),
+            wave.map_or(0, |wave| wave.sample_rate),
+            material.length,
+            out,
+        );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
         } else {
+            // The cut plays the whole frames before the playhead, as Nota's split does
+            // (ClipHelpers.h:186, 217).
             wave.map_or(0, |wave| {
-                ((tempo.seconds_at(position) - begin) * f64::from(wave.sample_rate) * ratio).round()
-                    as u64
+                let elapsed =
+                    tempo.playback_sample_at(position, 1.) - tempo.playback_sample_at(anchor, 1.);
+                ndms_session::whole_frames(elapsed * f64::from(wave.sample_rate) * ratio) as u64
             })
         };
         let can_split = target.session_slot.is_none()
@@ -3316,8 +3364,15 @@ impl Editor {
                     Section::Playback => playback(ui, out),
                     Section::Warp => {
                         if let Some((source, wave)) = source.clone().zip(wave) {
-                            mapping =
-                                warp::controls(ui, target, wave, source, material.length, out);
+                            mapping = warp::controls(
+                                ui,
+                                target,
+                                wave,
+                                source,
+                                material.length,
+                                &mut self.warp_detector,
+                                out,
+                            );
                         } else {
                             ui.label(secondary("Source audio required for warp."));
                         }
@@ -3346,7 +3401,15 @@ impl Editor {
             clip_controls(ui, out, false);
             inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
-                mapping = warp::controls(ui, target, wave, source, material.length, out);
+                mapping = warp::controls(
+                    ui,
+                    target,
+                    wave,
+                    source,
+                    material.length,
+                    &mut self.warp_detector,
+                    out,
+                );
             }
             ui.available_rect_before_wrap()
         };
@@ -3582,7 +3645,7 @@ impl Editor {
             painter.vline(
                 edit_frame.x(local),
                 rect.y_range(),
-                Stroke::new(1.0, themed(SUBTLE)),
+                Stroke::new(1.0, themed(AMBER)),
             );
         }
         if self.anchor > 0.0 && (1..length).contains(&split_frame) {
@@ -3629,12 +3692,12 @@ fn paint_audio_ruler(
         );
         return;
     }
-    let from = song.meter.bar_at_beat(start);
-    let to = song.meter.bar_at_beat(end);
+    let from = song.bars.bar_at_beat(start);
+    let to = song.bars.bar_at_beat(end);
     let labels = (ruler.width() / 38.0).max(1.0) as u32;
     let every = to.saturating_sub(from).div_ceil(labels).max(1);
     for bar in (from..=to).step_by(every as usize) {
-        let x = x_at_beat(song.meter.beat_at_bar(bar));
+        let x = x_at_beat(song.bars.beat_at_bar(bar));
         if !ruler.x_range().contains(x) {
             continue;
         }
@@ -4087,7 +4150,7 @@ fn draw_time_grid(
     let target = clips.active.target;
     let origin = clips.origin;
     let lines = EditGrid {
-        meter: &target.song.meter,
+        meter: &target.song.bars,
         settings,
         zoom: grid.zoom,
     }
@@ -5769,7 +5832,7 @@ mod tests {
                                 &session,
                                 &changed,
                                 &assets,
-                                arrangement.selection,
+                                DetachedClip::Arrangement(arrangement.selection),
                                 0.0,
                                 DetachedDevices {
                                     shown: &mut false,
