@@ -359,6 +359,108 @@ fn partial_consolidation_preserves_remainders_and_uses_the_new_clip_indexes() {
 }
 
 #[test]
+fn script_consolidation_reads_loop_notes_and_curved_controls_before_commit() {
+    let mut session = session(json!([{"type":1,"midiClips":[
+        {"startBeat":2,"lengthBeats":4,"active":true,"name":"Loop",
+            "loop":{"begin":1,"end":2,"offset":-0.75},
+            "notes":[{"pitch":60,"start":1.5,"length":0.25,"velocity":0.75}],
+            "velocityEnvelope":[{"beat":0,"value":0.5,"curve":-0.25},{"beat":4,"value":1}],
+            "volumeEnvelope":[{"beat":0,"value":0.25,"curve":0.5},{"beat":4,"value":1}],
+            "events":[{"beat":1.625,"channel":3,"program":12,"extra":42}],
+            "controllers":[
+                {"ctl":1,"beats":[0,4],"values":[0,1],"curves":[0.5,0]},
+                {"ctl":64,"channel":4,"beats":[0.5],"values":[1]},
+                {"ctl":128,"beats":[0.5,2],"values":[-0.75,0.5]}
+            ]
+        },
+        {"startBeat":3,"lengthBeats":1,"active":false,"name":"Keep"}
+    ]}]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({can:'change',run(){
+            const {id:trackId} = nota.get_overview().tracks[0];
+            nota.set_clip_controller({trackId,clipIndex:0,ctl:'sustain',
+                points:[{beat:0.5,value:0.625},{beat:3.5,value:0}]});
+            const [placed] = nota.consolidate_clips({trackIds:[trackId],startBeat:2.25,endBeat:5.5});
+            const read = clipIndex => nota.get_clip_controllers({trackId,clipIndex});
+            const notes = nota.get_clip_notes(placed);
+            return {index:placed.clipIndex, notes, left:read(0), right:read(1), merged:read(placed.clipIndex)};
+        }})
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    let result = output.result;
+    assert_eq!(result["index"], 3);
+    assert_eq!(result["left"], result["right"]);
+    assert_eq!(result["right"][0]["points"][1]["beat"], 4);
+    let lanes = &result["merged"];
+    assert_eq!(lanes.as_array().unwrap().len(), 3);
+    assert_eq!(lanes[1]["points"], json!([{"beat":0.25,"value":0.625}]));
+    assert_eq!(
+        lanes[2]["points"],
+        json!([
+            {"beat":0.25,"value":-0.75},{"beat":1.75,"value":0.5},{"beat":3.25,"value":0}
+        ])
+    );
+    for (index, value) in [0.225326210, 0.987896562].into_iter().enumerate() {
+        assert!((lanes[0]["points"][index]["value"].as_f64().unwrap() - value).abs() < 1e-7);
+    }
+    let after = session.document().manifest().clone();
+    let clips = &after["tracks"][0]["midiClips"];
+    assert_eq!(clips[2], before["tracks"][0]["midiClips"][1]);
+    assert_eq!(clips[1]["loop"]["offset"], 2.75);
+    let merged = &clips[3];
+    assert_eq!(merged["controllers"][0]["curves"][0], 0.40625);
+    assert_eq!(merged["controllers"][2]["channel"], 4);
+    assert_eq!(merged["volumeEnvelope"][0]["curve"], 0.40625);
+    assert_eq!(merged["events"].as_array().unwrap().len(), 4);
+    assert_eq!(merged["events"][3]["extra"], 42);
+    assert_eq!(result["notes"].as_array().unwrap().len(), 4);
+    for index in 0..4 {
+        let note = &result["notes"][index];
+        assert_eq!(note["start"], index);
+        let velocity = note["velocity"].as_f64().unwrap();
+        assert!((velocity - 0.440561324).abs() < 1e-7);
+        assert_eq!(merged["notes"][index]["velocity"].as_f64(), Some(velocity));
+    }
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn script_trim_and_repeated_consolidation_keep_the_loop_phase_and_placement() {
+    let mut session = session(json!([{"type":1,"midiClips":[
+        {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":1},
+         "notes":[{"pitch":60,"start":0.5,"length":0.125,"velocity":1}],
+         "controllers":[{"ctl":64,"beats":[0.75],"values":[1]}]}
+    ]}]));
+    let host = host();
+    let cancel = Cancellation::default();
+    let source = r#"tool({run(){
+        const {id:trackId}=nota.get_overview().tracks[0];
+        nota.trim_clip({trackId,clipIndex:0,newStartBeat:0.25,newLengthBeats:3.75});
+        const merge=(startBeat,endBeat)=>nota.consolidate_clips({trackIds:[trackId],startBeat,endBeat})[0];
+        merge(0.25,1.25);
+        merge(1.25,4);
+        const clip=merge(0.25,4);
+        return [nota.get_clip_notes(clip).map(n=>n.start),nota.get_clip_controllers(clip)[0].points];
+    }})"#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        output.result,
+        json!([[0.25,1.25,2.25,3.25],[
+            {"beat":0.75,"value":1},{"beat":1.75,"value":1}
+        ]])
+    );
+}
+
+#[test]
 fn partial_consolidation_rejects_growth_past_the_clip_snapshot_limit() {
     let clip = json!({"startBeat":0,"lengthBeats":4,"active":true});
     let session = session(json!([{"type":1,"midiClips":vec![clip; 2048]}]));
@@ -381,7 +483,8 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
     let mut session = session(json!([
         {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":2}],
             "midiClips":[
-                {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":2}},
+                {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":0.001},
+                    "notes":[{"pitch":60,"start":0,"length":0.0005,"velocity":1}]},
                 {"startBeat":4,"lengthBeats":4,"active":true,"notes":[
                     {"pitch":60,"start":2,"length":1,"velocity":0.5,"mpe":{"bend":[0,0]}}
                 ]}
