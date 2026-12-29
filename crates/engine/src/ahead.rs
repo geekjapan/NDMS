@@ -637,10 +637,11 @@ impl Ahead {
     }
 
     /// The song position moves. The worker stopped at a loop's end, so a strip that
-    /// is still away then is late, and starts afresh when it returns.
-    pub fn jump(&mut self, home: &mut Home<'_>) {
+    /// is still away then is late, and starts afresh when it returns. As in the pinned
+    /// engine, whatever a strip has rendered ahead of the old position is a miss.
+    pub fn jump(&mut self, home: &mut Home<'_>, position: u64) {
         for (index, lane) in self.lanes.iter_mut().enumerate() {
-            if lane.away {
+            if lane.away || lane.lead > position {
                 self.counters.miss();
                 lane.cooldown = COOLDOWN;
             }
@@ -1286,8 +1287,9 @@ impl Renderer {
     }
 
     pub(crate) fn jump_ahead(&mut self) {
+        let position = self.position;
         if let Some((ahead, mut home)) = self.lend() {
-            ahead.jump(&mut home);
+            ahead.jump(&mut home, position);
         }
     }
 }
