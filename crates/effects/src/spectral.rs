@@ -7,6 +7,7 @@ mod accelerate;
 pub(crate) mod fft;
 mod fusion;
 mod lens;
+pub(crate) mod linear_fft;
 mod prism;
 mod shifter;
 pub use shifter::{ShifterReadback, shifter_lfo_preview};

@@ -160,11 +160,7 @@ impl Grant {
             name: self.name,
             detected: self.detected,
             sample_id: PreparedSampleInfo::id_for(info),
-            channels: if audio.chamber_right_input().is_some() {
-                4
-            } else {
-                info.channels
-            },
+            channels: audio.source_channels(),
             frames: info.frames,
             sample_rate: info.sample_rate,
             slot_bpm: project.transport.bpm,
@@ -343,10 +339,10 @@ fn approved_source<'a>(
         .as_ref()
         .filter(|source| source.reference == path)
         .ok_or("sample is not approved for this local run")?;
-    if source.channels == 4 && !chamber {
-        return Err("four-channel audio requires a Chamber device");
+    if source.channels > 2 && !chamber {
+        return Err("audio with more than two channels requires a Chamber device");
     }
-    let frames = if source.channels == 4 {
+    let frames = if source.channels >= 4 {
         source.frames * 2
     } else {
         source.frames

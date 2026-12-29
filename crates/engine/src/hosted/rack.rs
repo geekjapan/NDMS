@@ -420,55 +420,21 @@ struct RackPlugin {
 
 impl RackPlugin {
     fn bind_macro_parameter(&mut self, index: u32) -> bool {
-        let Some(info) = self.processor.host.info() else {
-            return false;
-        };
         // The rack saves an ordinal. The worker consumes the corresponding native ID.
-        let Some(parameter) = info.parameters.get(index as usize).filter(|parameter| {
-            parameter.min.is_finite() && parameter.max.is_finite() && parameter.min <= parameter.max
-        }) else {
+        let Some((id, min, max, _)) = self.processor.ranged_parameter(index) else {
             return false;
         };
-        if self.processor.automation.controls(parameter.id) {
+        if self.processor.automation.controls(id) {
             return true;
         }
-        let mapped = &mut self.processor.mapped_parameters;
-        if mapped.iter().any(|mapped| mapped.id == parameter.id) {
-            return true;
-        }
-        if mapped.len() >= self.processor.automation.spare_block_start_events() {
+        let mapped = &self.processor.mapped_parameters;
+        if mapped.iter().all(|mapped| mapped.id != id)
+            && mapped.len() >= self.processor.automation.spare_block_start_events()
+        {
             return false;
         }
-        mapped.push(MappedParameter {
-            id: parameter.id,
-            min: parameter.min,
-            max: parameter.max,
-            value: None,
-            dirty: false,
-        });
+        self.processor.map_parameter((id, min, max));
         true
-    }
-
-    fn set_macro_parameter(&mut self, index: u32, value: f32) {
-        if value.is_finite()
-            && let Some(id) = self
-                .processor
-                .host
-                .info()
-                .and_then(|info| info.parameters.get(index as usize))
-                .map(|info| info.id)
-            && let Some(parameter) = self
-                .processor
-                .mapped_parameters
-                .iter_mut()
-                .find(|parameter| parameter.id == id)
-        {
-            let value = value.clamp(parameter.min, parameter.max);
-            if parameter.value != Some(value) {
-                parameter.value = Some(value);
-                parameter.dirty = true;
-            }
-        }
     }
 
     fn capture_error(&mut self) {
@@ -509,7 +475,7 @@ impl HostedEffect for RackPlugin {
     }
 
     fn set_macro_parameter(&mut self, index: u32, value: f32) {
-        RackPlugin::set_macro_parameter(self, index, value);
+        self.processor.set_mapped_parameter(index, value);
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
@@ -537,12 +503,24 @@ impl HostedEffect for RackPlugin {
 }
 
 impl HostedInstrument for RackPlugin {
+    fn cv_default(&self, index: u32) -> Option<f32> {
+        self.processor.cv_default(index)
+    }
+
+    fn bind_cv(&mut self, index: u32, base: f32) {
+        self.processor.bind_cv(index, base);
+    }
+
+    fn set_cv(&mut self, index: u32, value: f32) {
+        self.processor.set_cv(index, value);
+    }
+
     fn bind_macro_parameter(&mut self, index: u32) -> bool {
         RackPlugin::bind_macro_parameter(self, index)
     }
 
     fn set_macro_parameter(&mut self, index: u32, value: f32) {
-        RackPlugin::set_macro_parameter(self, index, value);
+        self.processor.set_mapped_parameter(index, value);
     }
 
     fn can_continue_from(&self, previous: &dyn HostedInstrument) -> bool {

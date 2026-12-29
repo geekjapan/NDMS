@@ -28,7 +28,8 @@ fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
     let mut app = Desktop::empty(None, vec![]);
     let project = ProjectDocument::new().with_manifest(serde_json::json!({
         "formatVersion":39,
-        "tracks":[{"type":0, "devices":[{"builtinKind":-1}, {"builtinKind":4}]}]
+        "tracks":[{"type":0, "name":"Bass", "devices":[
+            {"builtinKind":-1, "pluginName":"Warm Tape"}, {"builtinKind":4}]}]
     }))?;
     app.replace(project, &ctx);
     let destination = root.path().join("Copy.nota");
@@ -50,7 +51,12 @@ fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
             "{}",
             notice.message
         );
-        assert!(notice.message.contains("tracks[0].devices[0]"));
+        // Nota names the track and the effect (ProjectService.cs 695).
+        assert!(
+            notice
+                .message
+                .contains("Track 1 \"Bass\": plug-in effect \"Warm Tape\"")
+        );
         // The saved version holds everything the last save did, so no copy stays.
         assert!(!notice.message.contains("Previous copy"));
         assert_eq!(copies(root.path()), [] as [PathBuf; 0]);

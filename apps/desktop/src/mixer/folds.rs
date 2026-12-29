@@ -12,11 +12,20 @@ pub(crate) fn fold_button(ui: &mut Ui, track: &Track, folded: bool, suffix: &str
         track.title,
     );
     let response = ui
-        .add_sized(
-            [15.0, 18.0],
-            egui::Button::new(if folded { "▸" } else { "▾" }).frame(false),
-        )
+        .add_sized([15.0, 18.0], egui::Button::new("").frame(false))
         .on_hover_text(&label);
+    // Drawn like Nota's chevron (Controls/Glyph.cs:165, 248-256), since not every font has one.
+    let at = response.rect.center();
+    let points = if folded {
+        [vec2(-1.26, -2.7), vec2(1.44, 0.), vec2(-1.26, 2.7)]
+    } else {
+        [vec2(-2.7, -1.26), vec2(0., 1.44), vec2(2.7, -1.26)]
+    };
+    let ink = ui.style().interact(&response).text_color();
+    ui.painter().line(
+        points.map(|point| at + point).to_vec(),
+        egui::Stroke::new(1., ink),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &label)
     });

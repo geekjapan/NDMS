@@ -8,8 +8,8 @@ use std::{ffi::OsStr, io, path::PathBuf};
 
 use ndms_custom::ProgramDigest;
 use ndms_effects::EqAnnotations;
+use ndms_import::{ImportError, decode_import};
 use ndms_mcp::{mosaic_escape, mosaic_unescape};
-use ndms_media::Audio;
 use ndms_scripts::LibraryDirectory;
 use ndms_session::preset::{CustomPreset, MosaicPreset};
 
@@ -165,11 +165,15 @@ fn band_state(rows: &[BandText]) -> Result<Vec<u8>, String> {
     Ok(state)
 }
 
+/// Read the samples that the program names. Nota plays the zones that it can and counts the others
+/// (PresetService.cs LoadMosaicProgram), so refuse only a preset that has no sample left.
 fn read_samples(program: &str) -> Result<MosaicPreset, String> {
     let mut samples = Vec::new();
     let mut slots = BTreeMap::new();
+    let mut files = Vec::new();
+    let mut missing = None;
     let mut remaining = ndms_project::MAX_STATE_BYTES;
-    let program = map_files(program, |reference, soundfont| {
+    map_files(program, |reference, soundfont| {
         let path = mosaic_unescape(reference)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && !soundfont)
@@ -177,35 +181,48 @@ fn read_samples(program: &str) -> Result<MosaicPreset, String> {
                 "This Mosaic preset uses a SoundFont or an installed sample pack. Import that first.",
             )?;
         if let Some(slot) = slots.get(&path) {
-            return Ok(format!("{BUNDLED}{slot}"));
+            files.push(*slot);
+            return Ok(String::new());
         }
-        let missing = |error: &dyn fmt::Display| {
-            format!(
-                "Could not read the Mosaic sample {}: {error}",
-                path.display()
-            )
+        const LIMIT: &str = "This Mosaic preset exceeds the sample size limit.";
+        let sample = open_regular(&path)
+            .map_err(ImportError::from)
+            .and_then(|file| {
+                if !file.metadata()?.is_file() {
+                    return Err(ImportError::Unsupported("not a file"));
+                }
+                decode_import(file, remaining / 8)
+            });
+        let slot = match sample {
+            Ok((audio, channels)) => {
+                let size = audio.frames.len() * 8 + 44;
+                remaining = remaining.checked_sub(size).ok_or(LIMIT)?;
+                let mut wav = Vec::new();
+                audio
+                    .write_wav_to(&mut wav, channels)
+                    .map_err(|error| error.to_string())?;
+                samples.push(wav);
+                Some(samples.len() - 1)
+            }
+            Err(ImportError::TooLarge) => return Err(LIMIT.into()),
+            Err(error) => {
+                missing.get_or_insert_with(|| {
+                    format!(
+                        "Could not read the Mosaic sample {}: {error}",
+                        path.display()
+                    )
+                });
+                None
+            }
         };
-        let file = open_regular(&path).map_err(|error| missing(&error))?;
-        if !file.metadata().is_ok_and(|data| data.is_file()) {
-            return Err(missing(&"not a file"));
-        }
-        let (audio, channels) =
-            Audio::read_wav_file_with_decoded_limit(&file, Some(remaining as u64))
-                .map_err(|error| missing(&error))?;
-        remaining = audio
-            .frames
-            .len()
-            .checked_mul(8)
-            .and_then(|size| remaining.checked_sub(size + 44))
-            .ok_or("This Mosaic preset exceeds the sample size limit.")?;
-        let mut wav = Vec::new();
-        audio
-            .write_wav_to(&mut wav, channels)
-            .map_err(|error| missing(&error))?;
-        samples.push(wav);
-        slots.insert(path, samples.len() - 1);
-        Ok::<_, String>(format!("{BUNDLED}{}", samples.len() - 1))
+        files.push(slot);
+        slots.insert(path, slot);
+        Ok::<_, String>(String::new())
     })?;
+    if let Some(missing) = missing.filter(|_| samples.is_empty()) {
+        return Err(missing);
+    }
+    let program = ndms_instruments::mosaic_program_with_samples(program, &files);
     Ok(MosaicPreset { program, samples })
 }
 

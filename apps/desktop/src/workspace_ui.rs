@@ -1221,7 +1221,6 @@ impl Desktop {
                                         .browser
                                         .arrangement_audio_imports(&workspace.session)
                                         .processing_tracks,
-                                    beat: self.playback.beat,
                                 }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),
