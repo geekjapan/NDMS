@@ -61,6 +61,7 @@ pub(crate) struct Store {
     directory: Option<PathBuf>,
     pub(super) revision: AtomicU64,
     pub(super) write_failed: AtomicBool,
+    pub(crate) log_failed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -75,6 +76,10 @@ impl Store {
             directory: root.map(|root| root.join("plugin-catalog-v1")),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn log_dir(&self) -> Option<PathBuf> {
+        Some(self.directory.as_ref()?.parent()?.join("logs"))
     }
 
     #[cfg(any(
@@ -215,11 +220,11 @@ impl View {
         }
         let revision = store.revision.load(Ordering::Acquire);
         if store.directory.is_some() && self.pending.is_none() && self.revision != Some(revision) {
+            let prune = prune && self.revision.is_none();
             self.revision = Some(revision);
             let (sender, receiver) = mpsc::channel();
             let store = store.clone();
             let roots = roots();
-            let prune = prune && self.history.records.is_empty();
             match std::thread::Builder::new()
                 .name("ndms-plugin-catalog".into())
                 .spawn(move || {
@@ -236,6 +241,9 @@ impl View {
         }
         if self.history.incomplete {
             ui.weak(language.text("Some previous plug-in scans could not be verified."));
+        }
+        if store.log_failed.load(Ordering::Acquire) {
+            ui.weak(language.text("The scan log could not be saved."));
         }
         if store.write_failed.load(Ordering::Acquire) {
             ui.weak(language.text("Some plug-in scan results could not be saved."));

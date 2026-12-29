@@ -251,16 +251,20 @@ fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() 
     screen.click(REVIEW);
     screen.click("Approve and scan");
     let session = &screen.app.workspace.as_ref().unwrap().session;
+    use std::os::unix::fs::PermissionsExt;
+    let failed = root.path().join("failed-scanner");
+    fs::write(&failed, b"#!/bin/sh\nexit 17\n").unwrap();
+    fs::set_permissions(&failed, fs::Permissions::from_mode(0o700)).unwrap();
     screen
         .app
         .device_editor
         .plugins
         .binaries
-        .poll_with_worker(&screen.ctx, Some(session), || {
-            Ok(root.path().join("unavailable"))
-        });
-    screen
-        .wait_for("Could not scan Synthetic.so. The scanner could not read the selected plug-in.");
+        .poll_with_worker(&screen.ctx, Some(session), || Ok(failed));
+    screen.wait_for("Could not scan Synthetic.so. plugin worker exited with exit status: 17");
+    let log = fs::read_to_string(root.path().join("logs/plugin-scan.log")).unwrap();
+    assert!(log.contains("completed=1 refreshed=0 removed=0 failed=1"));
+    assert!(!log.contains("Synthetic"));
     assert!(screen.live().is_empty());
     screen.click("Binaries included in rescan");
     screen.wait_for("Synthetic.so · VST2 · Saved folders only · Retry failed scan");
@@ -468,6 +472,9 @@ fn f1676_restart_skips_unchanged_failure_until_explicit_review_or_a_change() {
     let root = tempfile::tempdir().unwrap();
     let path = synthetic(root.path());
     fs::write(&path, b"synthetic broken module").unwrap();
+    let real = root.path().join("actual");
+    fs::rename(path.parent().unwrap(), &real).unwrap();
+    std::os::unix::fs::symlink(&real, path.parent().unwrap()).unwrap();
     let mut screen = Screen::open(root.path());
     screen.click(FIND);
     screen.click(REVIEW);

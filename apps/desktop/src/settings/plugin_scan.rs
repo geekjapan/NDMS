@@ -225,6 +225,13 @@ fn discover(Roots(roots): Roots, cancelled: &AtomicBool) -> Results {
             if cancelled.load(Ordering::Relaxed) {
                 return results;
             }
+            // Staging records the resolved parent, including aliases of a configured folder.
+            #[cfg(unix)]
+            let path = if depth == 0 && path.is_absolute() {
+                fs::canonicalize(&path).unwrap_or(path)
+            } else {
+                path
+            };
             if !path.is_absolute() || !visited.insert(path.clone()) {
                 continue;
             }
@@ -641,6 +648,9 @@ mod tests {
     fn plugin_scan_discovery_filters_nested_candidates_without_opening_bundles() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
         let nested = root.join("nested");
         let bundle = nested.join("実験.vst3");
         fs::create_dir_all(bundle.join("should-not-discover.vst3")).unwrap();

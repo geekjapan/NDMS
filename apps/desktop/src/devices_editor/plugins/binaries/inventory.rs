@@ -283,7 +283,12 @@ fn run_jobs(
     attempted
 }
 
-fn write_log(dir: &Path, counts: &Counts, retries: usize, cancelled: bool) -> io::Result<()> {
+pub(super) fn write_log(
+    dir: &Path,
+    counts: &Counts,
+    retries: usize,
+    cancelled: bool,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut log = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(

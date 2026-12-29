@@ -703,26 +703,50 @@ fn scan(
     std::thread::Builder::new()
         .name("ndms-approved-plugin-scan".into())
         .spawn(move || {
-            let result = (|| {
-                let mut descriptors = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT)
-                    .map_err(|error| match error {
-                        PluginError::Timeout | PluginError::WorkerExit(_) => error.to_string(),
-                        _ => "The scanner could not read the selected plug-in.".into(),
-                    })?;
-                if let Some(id) = expected {
-                    descriptors.retain(|plugin| plugin.id == id);
-                }
-                if descriptors.is_empty() {
-                    return Err(if expected.is_some() {
-                        "The selected binary does not supply the plug-in saved in this project."
-                    } else {
-                        "No VST plug-in was found in the selected binary."
+            let scanned = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT);
+            // A missing scanner is not evidence of a broken plug-in.
+            let launched = !matches!(
+                scanned,
+                Err(PluginError::Io(_) | PluginError::InvalidRequest(_))
+            );
+            let timed_out = matches!(scanned, Err(PluginError::Timeout));
+            if launched {
+                let found = scanned.as_deref().ok().filter(|items| !items.is_empty());
+                store.record(&binary, from_settings, found);
+            }
+            let result = scanned
+                .map_err(|error| match error {
+                    PluginError::Timeout | PluginError::WorkerExit(_) => error.to_string(),
+                    _ => "The scanner could not read the selected plug-in.".into(),
+                })
+                .and_then(|mut descriptors| {
+                    if let Some(id) = expected {
+                        descriptors.retain(|plugin| plugin.id == id);
                     }
-                    .into());
-                }
-                Ok(descriptors)
-            })();
-            store.record(&binary, from_settings, result.as_deref().ok());
+                    if descriptors.is_empty() {
+                        return Err(if expected.is_some() {
+                            "The selected binary does not supply the plug-in saved in this project."
+                        } else {
+                            "No VST plug-in was found in the selected binary."
+                        }
+                        .into());
+                    }
+                    Ok(descriptors)
+                });
+            if let Some(dir) = store.log_dir() {
+                let counts = Counts {
+                    total: 1,
+                    done: 1,
+                    refreshed: usize::from(result.is_ok()),
+                    timed_out: usize::from(timed_out),
+                    failed: usize::from(result.is_err() && !timed_out),
+                    ..Counts::default()
+                };
+                store.log_failed.store(
+                    inventory::write_log(&dir, &counts, 0, false).is_err(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             let _ = sender.send(result);
         })
         .map_err(|error| error.to_string())?;
