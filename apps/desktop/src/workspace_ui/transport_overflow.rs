@@ -300,13 +300,14 @@ impl Bar<'_> {
                     &workspace.song,
                     preferences,
                     false,
+                    false,
                 );
             }
             Group::Optional(LoopRecord) => {
                 ui.menu_button(loop_record_mode(app, &translation), |_| {});
             }
             Group::Optional(Tap) => {
-                tap_tempo_button(ui, false, 0, &translation, false);
+                tap_tempo_button(ui, false, 0, &translation, None);
             }
             Group::Optional(TimeSignature) => {
                 self.meter_well(ui, language, stamp);
@@ -614,6 +615,10 @@ impl Bar<'_> {
         let translation = self.app.settings.preview().translation();
         let tr = |label| translation.text(label);
         let stamp = workspace.session.stamp();
+        let keys = |shortcut| match menu_item {
+            true => self.app.settings.current.label(&ctx, shortcut),
+            false => String::new(),
+        };
 
         match part {
             Loop => {
@@ -623,6 +628,7 @@ impl Bar<'_> {
                     &workspace.song,
                     &self.app.settings.current,
                     !self.blocked,
+                    menu_item,
                 ) {
                     actions.push(Action::PanelCommands(stamp, vec![command]));
                     if menu_item {
@@ -670,7 +676,7 @@ impl Bar<'_> {
                     self.app.can_tap_tempo() && (menu_item || !egui::Popup::is_any_open(&ctx)),
                     taps,
                     &translation,
-                    menu_item,
+                    menu_item.then_some(self.clock.bpm),
                 ) {
                     actions.push(Action::TapTempo(time));
                 }
@@ -773,14 +779,22 @@ impl Bar<'_> {
                 });
             }
             Grid => {
-                ui.menu_button(tr("Grid"), |ui| {
+                let mut caption = tr("Grid").to_owned();
+                if menu_item {
+                    let scale = workspace.arrangement.edit_grid(&workspace.song).scale();
+                    let grid = self.app.settings.current.arrangement_grid;
+                    caption = format!("{caption} · {}", grid.resolution_label(scale, &translation));
+                }
+                ui.menu_button(caption, |ui| {
                     self.app.settings.current.arrangement_grid.menu(ui, false)
                 });
             }
             Snap => {
+                let keys = keys(Shortcut::GridSnap);
                 let snap = &mut self.app.settings.current.arrangement_grid.snap;
                 let label = tr("Snap to grid");
-                let toggle = ui.checkbox(snap, if menu_item { label } else { tr("Snap") });
+                let caption = if menu_item { label } else { tr("Snap") };
+                let toggle = ui.checkbox(snap, with_keys(caption, &keys));
                 toggle.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -796,10 +810,10 @@ impl Bar<'_> {
             Follow => {
                 let suspended = workspace.arrangement.follow_suspended();
                 let mut following = workspace.arrangement.follow && !suspended;
-                if ui
-                    .checkbox(&mut following, follow_label(workspace, &translation))
-                    .changed()
-                {
+                let label = follow_label(workspace, &translation);
+                let toggle = ui.checkbox(&mut following, with_keys(label, &keys(Shortcut::Follow)));
+                name_check(&toggle, following, label);
+                if toggle.changed() {
                     actions.push(Action::ToggleFollowPlayhead);
                     if menu_item {
                         ui.close();
@@ -808,7 +822,10 @@ impl Bar<'_> {
             }
             Automation => {
                 let mut automation = workspace.arrangement.automation_mode;
-                let toggle = ui.checkbox(&mut automation, tr("Automation"));
+                let label = tr("Automation");
+                let keys = keys(Shortcut::AutomationMode);
+                let toggle = ui.checkbox(&mut automation, with_keys(label, &keys));
+                name_check(&toggle, automation, label);
                 crate::connections::assistant_manual::outline(
                     ui,
                     &toggle,
@@ -842,7 +859,10 @@ impl Bar<'_> {
             }
             Mixer => {
                 let mut mixer_visible = self.mixer_visible();
-                let toggle = ui.checkbox(&mut mixer_visible, tr("Mixer"));
+                let label = tr("Mixer");
+                let keys = keys(Shortcut::ShowMixer);
+                let toggle = ui.checkbox(&mut mixer_visible, with_keys(label, &keys));
+                name_check(&toggle, mixer_visible, label);
                 crate::connections::assistant_manual::outline(ui, &toggle, "ui:transport.mixer");
                 if toggle.changed() {
                     self.app.show_mixer = mixer_visible;
@@ -871,7 +891,9 @@ impl Bar<'_> {
                 }
             }
             MidiLearn => {
-                if crate::midi_monitor::card_learn::button(ui, tr("MIDI Learn"), true) {
+                let keys = keys(Shortcut::MidiLearn);
+                let label = tr("MIDI Learn");
+                if crate::midi_monitor::card_learn::button_with_keys(ui, label, &keys, true) {
                     self.app
                         .browser
                         .reveal_manual_tab("ui:browser.tab.midi-map");
@@ -1064,6 +1086,21 @@ fn loop_record_mode<'a>(app: &Desktop, translation: &'a Translation) -> &'a str 
     })
 }
 
+/// The keys stand at the right edge of a menu entry (`MainWindow.TransportOverflow.cs` 285).
+fn with_keys<'a>(label: &'a str, keys: &'a str) -> egui::Atoms<'a> {
+    let mut entry = egui::Atoms::new(label);
+    if !keys.is_empty() {
+        entry.push_right(egui::Atom::grow());
+        entry.push_right(egui::RichText::new(keys).weak());
+    }
+    entry
+}
+
+fn name_check(toggle: &egui::Response, on: bool, label: &str) {
+    let kind = egui::WidgetType::Checkbox;
+    toggle.widget_info(|| egui::WidgetInfo::selected(kind, toggle.enabled(), on, label));
+}
+
 fn follow_label<'a>(workspace: &Workspace, translation: &'a Translation) -> &'a str {
     translation.text(if workspace.arrangement.follow_suspended() {
         "Follow paused"
@@ -1080,7 +1117,11 @@ fn remote_button(
     phones: Option<usize>,
 ) -> Button<'_> {
     if menu_item {
-        return Button::new(translation.text("Remote Control…"));
+        let button = Button::new(translation.text("Remote Control…"));
+        return match phones {
+            Some(count) => button.shortcut_text(count.to_string()),
+            None => button,
+        };
     }
     let mut atoms = egui::Atoms::new("↗");
     if remote_label {

@@ -4402,12 +4402,19 @@ fn tap_tempo_button(
     enabled: bool,
     taps: usize,
     translation: &crate::settings::Translation,
-    menu_item: bool,
+    // The tempo beside the entry of the menu, where taps are counted without the bar.
+    menu_tempo: Option<f64>,
 ) -> bool {
     let dots_id = ui.id().with("tap-dots");
     let dots = egui::Atom::custom(dots_id, vec2(22.0, 4.0));
-    let caption = translation.text(if menu_item { "Tap tempo" } else { "TAP" });
-    let button = Button::new((dots, secondary(caption))).min_size(vec2(0.0, 28.0));
+    let caption = translation.text(match menu_tempo {
+        Some(_) => "Tap tempo",
+        None => "TAP",
+    });
+    let mut button = Button::new((dots, secondary(caption))).min_size(vec2(0.0, 28.0));
+    if let Some(bpm) = menu_tempo {
+        button = button.shortcut_text(format!("{} BPM", (bpm * 100.0).round() / 100.0));
+    }
     let drawn = ui.add_enabled_ui(enabled, |ui| button.atom_ui(ui)).inner;
     if let Some(rect) = drawn.rect(dots_id) {
         let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);

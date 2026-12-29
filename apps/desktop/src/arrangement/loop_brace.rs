@@ -278,19 +278,19 @@ impl Arrangement {
         song: &Song,
         preferences: &Preferences,
         enabled: bool,
+        menu_item: bool,
     ) -> Option<Command> {
         let saved = LoopRegion::read(session);
         let range = saved.with_default_span(&song.bars).range_text(&song.bars);
         let label = preferences.ui_language().text("Loop");
+        let keys = preferences.label(ui.ctx(), Shortcut::Loop);
+        let mut button = quiet_button(format!("{label} {range}")).selected(saved.enabled);
+        if menu_item {
+            button = button.shortcut_text(keys.as_str());
+        }
         let response = ui
-            .add_enabled(
-                enabled,
-                quiet_button(format!("{label} {range}")).selected(saved.enabled),
-            )
-            .on_hover_text(format!(
-                "{label}  ·  {}",
-                preferences.label(ui.ctx(), Shortcut::Loop)
-            ));
+            .add_enabled(enabled, button)
+            .on_hover_text(format!("{label}  ·  {keys}"));
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Checkbox,
