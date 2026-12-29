@@ -399,55 +399,6 @@ fn f0100_switching_with_unsaved_edits_asks_and_can_save_discard_or_cancel() {
 }
 
 #[test]
-fn f0100_a_double_click_switches_and_the_open_version_stays() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = branch(temp.path()).root().to_path_buf();
-    let before = read_history(&root).unwrap();
-    let ctx = context();
-    let mut app = Desktop::empty(None, vec![]);
-    app.perform(Transition::Open(root.clone()), &ctx);
-    app.dispatch(Action::History, &ctx);
-    history_dialog(&mut app, &ctx, vec![]);
-    let twice = |app: &mut Desktop, label: &str| {
-        let output = history_dialog(app, &ctx, vec![]);
-        let center = nodes(&output)
-            .iter()
-            .find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some(label))
-            .and_then(|(_, node)| node.bounds())
-            .map(|bounds| {
-                Pos2::new(
-                    bounds.x0 as f32 + 12.0,
-                    (bounds.y0 + bounds.y1) as f32 / 2.0,
-                )
-            })
-            .unwrap();
-        history_dialog(app, &ctx, vec![Event::PointerMoved(center)]);
-        for pressed in [true, false, true, false] {
-            if app.modal.is_some() {
-                history_dialog(
-                    app,
-                    &ctx,
-                    vec![Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                );
-            }
-        }
-    };
-    twice(&mut app, "C  ·  Current version");
-    assert!(app.modal.is_some());
-    assert_eq!(read_history(&root).unwrap(), before);
-    twice(&mut app, "A");
-    assert!(app.modal.is_none());
-    assert_eq!(tempo(&app), 120.);
-    let after = read_history(&root).unwrap();
-    assert_eq!(after.head.as_ref(), Some(&before.versions[0].id));
-}
-
-#[test]
 fn f0100_versions_can_be_removed_while_the_song_has_unsaved_edits() {
     let temp = tempfile::tempdir().unwrap();
     let root = branch(temp.path()).root().to_path_buf();

@@ -27,7 +27,6 @@ pub(crate) struct HistoryBrowser {
     graph: graph::Graph,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
-    last_click: Option<(usize, f64)>,
     source: Option<(PathBuf, ndms_session::Stamp)>,
     remove: Option<Removal>,
     starred_only: bool,
@@ -146,7 +145,6 @@ impl HistoryBrowser {
             index,
             selected: BTreeSet::new(),
             anchor: None,
-            last_click: None,
             source: None,
             remove: None,
             starred_only: false,
@@ -317,7 +315,6 @@ impl HistoryBrowser {
         } else {
             self.confirm_switch &= can_switch;
             let browsing = self.draft.is_none() && !self.confirm_switch;
-            let mut chosen = None;
             ui.add_enabled_ui(browsing, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -353,7 +350,7 @@ impl HistoryBrowser {
                         });
                     }
                 });
-                chosen = self.rows(ui, language, can_switch, can_remove && browsing);
+                self.rows(ui, language, can_remove && browsing);
                 if can_remove && !self.selected.is_empty() {
                     let ids = self.deletable(self.selected.iter().copied());
                     if ids.len() < self.selected.len() {
@@ -371,9 +368,6 @@ impl HistoryBrowser {
                     }
                 }
             });
-            if chosen.is_some() {
-                return chosen;
-            }
         }
 
         if self.remove.is_some() {
@@ -438,13 +432,7 @@ impl HistoryBrowser {
         chosen
     }
 
-    fn rows(
-        &mut self,
-        ui: &mut Ui,
-        language: &Translation,
-        can_switch: bool,
-        can_remove: bool,
-    ) -> Option<Choice> {
+    fn rows(&mut self, ui: &mut Ui, language: &Translation, can_remove: bool) {
         const HEIGHT: f32 = 24.0;
         const TIME: f32 = 74.0;
         let tr = |s: &'static str| language.text(s);
@@ -460,7 +448,7 @@ impl HistoryBrowser {
         };
         if shown.is_empty() {
             ui.label(secondary(tr("No starred versions.")));
-            return None;
+            return;
         }
         let now = chrono::Local::now();
         let lane_width = if self.starred_only {
@@ -474,7 +462,6 @@ impl HistoryBrowser {
             lane_width * self.graph.lanes as f32
         };
         let mut clicked = None;
-        let mut entered = None;
         let mut remove = None;
         let stride = HEIGHT + ui.spacing().item_spacing.y;
         let mut list = egui::ScrollArea::vertical()
@@ -548,20 +535,6 @@ impl HistoryBrowser {
                     let response = super::project_focus(ui, response);
                     if response.clicked() {
                         clicked = Some(display_row);
-                        // A second click, or Return on the selected row, switches. egui also
-                        // counts clicks on the rows before, so remember which row had the last.
-                        let time = ui.input(|input| input.time);
-                        let delay =
-                            ui.memory(|memory| memory.options.input_options.max_double_click_delay);
-                        let again = self
-                            .last_click
-                            .replace((row, time))
-                            .is_some_and(|(last, at)| last == row && time - at < delay)
-                            || self.selected.iter().eq([&row])
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        if again && can_switch && !head && self.can_open(version) {
-                            entered = Some(version.id.clone());
-                        }
                     }
                     let response = response.on_hover_ui(|ui| {
                         let title = self.title(item.version, language);
@@ -630,10 +603,6 @@ impl HistoryBrowser {
             self.remove = Some(Removal::Selected(ids));
             self.error = None;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        return entered.map(Choice::Switch);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        entered.and(None)
     }
 
     fn details(&mut self, ui: &mut Ui, language: &Translation, can_switch: bool) -> Option<Choice> {
@@ -1052,8 +1021,7 @@ impl Desktop {
             );
             return;
         }
-        // Pin the top. The rows have to stay in place when a selection changes the details, or
-        // the second click of a double click lands on another version.
+        // Pin the top, so that the rows stay under the pointer when a selection adds details.
         let id = egui::Id::new("version-history");
         let top = ctx.content_rect().height() * 0.06;
         let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, vec2(0.0, top));
