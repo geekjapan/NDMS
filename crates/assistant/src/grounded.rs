@@ -6,6 +6,9 @@
 
 use crate::{ManualHit, Mode};
 
+mod skills;
+pub use skills::{SkillNote, skill_text};
+
 const MAX_SECTIONS: usize = 4;
 const MAX_CHARS: usize = 3000;
 const SCHEMES: &[&str] = &[
@@ -18,10 +21,11 @@ const SCHEMES: &[&str] = &[
     "mailto:",
 ];
 
-/// The manual sections one request may cite.
+/// The manual sections one request may cite, and the skills it works from.
 #[derive(Clone, Debug, Default)]
 pub struct Grounding {
     sections: Vec<ManualHit>,
+    skills: String,
 }
 
 impl Grounding {
@@ -37,7 +41,15 @@ impl Grounding {
             chars += size;
             sections.push(*hit);
         }
-        Self { sections }
+        Self {
+            sections,
+            skills: String::new(),
+        }
+    }
+
+    /// Put the text of [`skill_text`] into the instructions.
+    pub fn attach(&mut self, skills: String) {
+        self.skills = skills;
     }
 
     /// The instructions for one request. `tools` is the chat's mode when tools are offered.
@@ -48,13 +60,22 @@ impl Grounding {
         match tools {
             None => {
                 text.push_str(
-                    "Answer the user's question using only the numbered sections of the Nota user manual below. \
-                     Reply in the language of the user's question. Be brief and practical; use Markdown. \
+                    "Answer the user's question using only the numbered sections of the Nota user manual ",
+                );
+                text.push_str(if self.skills.is_empty() {
+                    "below. "
+                } else {
+                    "and the skills below. "
+                });
+                text.push_str(
+                    "Reply in the language of the user's question. Be brief and practical; use Markdown. \
                      Cite the sections you used as [1], [2] right after the sentence they support. \
                      Never invent menus, buttons, settings, shortcuts or features that the sections don't mention, \
                      and don't write links or URLs. ",
                 );
-                text.push_str(if self.sections.is_empty() {
+                text.push_str(if self.sections.is_empty() && !self.skills.is_empty() {
+                    ""
+                } else if self.sections.is_empty() {
                     "\n\nNo section of the manual matches this question. Say briefly that the manual doesn't cover it \
                      and suggest rephrasing; don't answer from general knowledge."
                 } else {
@@ -79,12 +100,14 @@ impl Grounding {
                          instrument track (add_midi_clip) and write the notes into it (add_notes). ",
                     );
                 }
-                text.push_str(
+                text.push_str(if self.skills.is_empty() {
                     "Nota has skills: notes on how to make each genre, how to mix and master, and how to set each \
                      device. Before writing music in a style, mixing or shaping a sound, call search_skills with \
-                     English words, read the match with get_skill, and work from it. \
-                     Facts about the project come only from tool results. ",
-                );
+                     English words, read the match with get_skill, and work from it. "
+                } else {
+                    "Work from the skills below: they are Nota's notes for this request. "
+                });
+                text.push_str("Facts about the project come only from tool results. ");
                 text.push_str(if mode == Mode::Ask {
                     "This chat is in Ask mode: you can only read the project. When the user wants a change, explain \
                      step by step how to do it, and say that switching the chat to Act lets you propose it. "
@@ -99,6 +122,7 @@ impl Grounding {
                 );
             }
         }
+        text.push_str(&self.skills);
         if !self.sections.is_empty() {
             text.push_str("\n\n# Manual sections\n");
         }
@@ -408,5 +432,34 @@ mod tests {
         );
         assert!(!none.instructions(Some(Mode::Ask)).contains("add_notes"));
         assert!(none.instructions(Some(Mode::Act)).contains("add_notes"));
+    }
+
+    #[test]
+    fn f2032_attached_skills_stand_before_the_sections_and_replace_the_hint_to_search() {
+        let skill = SkillNote {
+            id: "techno".into(),
+            title: "Techno".into(),
+            version: "1.0.0".into(),
+            text: "# Techno\n\n130 BPM.".into(),
+        };
+        let mut grounding = Grounding::new(&[TEMPO]);
+        let hint = "call search_skills";
+        assert!(grounding.instructions(Some(Mode::Act)).contains(hint));
+        grounding.attach(skill_text(&[skill.clone()], 6000));
+        for tools in [None, Some(Mode::Ask), Some(Mode::Act)] {
+            let text = grounding.instructions(tools);
+            assert!(!text.contains(hint));
+            let skill = text
+                .find("\n<skill id=\"techno\" title=\"Techno\">\n# Techno\n\n130 BPM.\n</skill>\n");
+            assert!(skill.unwrap() < text.find("\n[1] Transport").unwrap());
+        }
+        let mut alone = Grounding::default();
+        alone.attach(skill_text(&[skill], 6000));
+        assert!(
+            !alone
+                .instructions(None)
+                .contains("No section of the manual")
+        );
+        assert!(alone.instructions(None).contains("and the skills below"));
     }
 }

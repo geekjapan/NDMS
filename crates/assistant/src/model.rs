@@ -14,7 +14,7 @@ mod conversation;
 mod server;
 mod stream;
 pub use address::ModelAddress;
-pub use conversation::Conversation;
+pub use conversation::{Compaction, Conversation, summary_message};
 pub use server::{ApiKey, ModelServer};
 
 const MAX_PROMPT_BYTES: usize = 4096;
@@ -54,12 +54,15 @@ pub struct Patience {
     pub first: Duration,
     /// The time between two pieces of a reply.
     pub silence: Duration,
+    /// The whole summary of a long chat. Without it the request goes on.
+    pub summary: Duration,
 }
 
 impl Patience {
     pub const COLD: Self = Self {
         first: Duration::from_secs(600),
         silence: Duration::from_secs(120),
+        summary: Duration::from_secs(60),
     };
     pub const WARM: Self = Self {
         first: Duration::from_secs(120),
@@ -169,16 +172,17 @@ impl ChatModel {
                 body["temperature"] = json!(0);
             }
         }
-        match self.exchange(body, cancel, &mut |_| (), ChatModel::read_text)? {
+        match self.exchange(body, None, cancel, &mut |_| (), ChatModel::read_text)? {
             ModelReply::Text(text) => Ok(text),
             ModelReply::Tools { .. } => Err(AssistantError::InvalidModelResponse),
         }
     }
 
-    /// Run one request on a worker and watch it for cancellation and silence.
+    /// Run one request on a worker and watch it for cancellation, silence and the deadline.
     fn exchange(
         &self,
         body: Value,
+        deadline: Option<Instant>,
         cancel: &Cancellation,
         on_text: &mut dyn FnMut(&str),
         read: impl FnOnce(
@@ -194,6 +198,7 @@ impl ChatModel {
         if self.active.swap(true, Ordering::AcqRel) {
             return Err(AssistantError::ModelUnavailable);
         }
+        let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let ticket = ActiveCall(self.active.clone());
         let model = self.clone();
         let agent = self.server.agent(None);
@@ -214,6 +219,9 @@ impl ChatModel {
         let mut limit = self.patience.first;
         loop {
             cancel.check()?;
+            if late() {
+                return Err(AssistantError::ModelTimeout);
+            }
             match receive.recv_timeout(Duration::from_millis(25)) {
                 Ok(Event::Done(result)) => {
                     cancel.check()?;

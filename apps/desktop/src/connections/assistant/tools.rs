@@ -9,7 +9,7 @@ use ndms_assistant::{
     ActProposal, Cancellation, Conversation, Decision, Grounding, Mode, ToolCall, ToolDescriptor,
     ToolSelector, propose_act,
 };
-use ndms_mcp::{Toolsets, TransportView, UserTool};
+use ndms_mcp::{SkillSource, Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
 use ndms_session::{ProjectSession, Stamp, TrackId, UndoGroup};
 use serde::Deserialize;
@@ -552,6 +552,7 @@ impl Call {
         scripts: &ScriptPanel,
         transport: ScriptTransport,
         meters: Option<&DeviceMeters>,
+        skills: &SkillSource,
         pinned: &mut Vec<String>,
     ) -> Result<Option<Value>, String> {
         if let Phase::Refused(reason) = self.phase {
@@ -749,14 +750,17 @@ impl Call {
                         .collect(),
                 )
             }
-            _ => tools.assistant_read(
-                name,
-                args,
-                session,
-                view,
-                transport.loop_record_replace,
-                selection,
-            )?,
+            _ => match tools.assistant_reference(name, args.clone(), skills) {
+                Some(found) => found?,
+                None => tools.assistant_read(
+                    name,
+                    args,
+                    session,
+                    view,
+                    transport.loop_record_replace,
+                    selection,
+                )?,
+            },
         };
         Ok(Some(value))
     }
@@ -978,7 +982,9 @@ impl AssistantPanel {
             return false;
         }
         let stamp = session.stamp();
-        match call.execute(session, scripts, transport, meters, &mut self.local.pinned) {
+        let local = &mut self.local;
+        let (skills, pinned) = (&local.skills.source, &mut local.pinned);
+        match call.execute(session, scripts, transport, meters, skills, pinned) {
             Ok(None) => return false,
             Ok(Some(result)) => {
                 call.run.offer.stamp = session.stamp();

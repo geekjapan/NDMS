@@ -267,8 +267,15 @@ impl AssistantPanel {
                         self.local.show_unsaved_answer(answer);
                     }
                 }
+                local::Reply::Summary(before, text) => {
+                    self.history.insert_summary(before, text);
+                }
             }
             ui.ctx().request_repaint();
+        }
+        for skill in self.local.take_attached() {
+            // The chat shows what it can. The request is already on its way.
+            let _ = self.history.record(skill);
         }
         if !self.local.enabled()
             && self

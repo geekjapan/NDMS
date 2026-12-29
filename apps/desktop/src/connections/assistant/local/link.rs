@@ -3,7 +3,7 @@
 
 //! What the Assistant remembers about model servers: their addresses and models, the servers the
 //! user allowed, and which of them have an API key. The keys themselves stay in the system's
-//! password store.
+//! password store. The skills the user turned off are kept here too.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -79,6 +79,9 @@ struct Saved {
     allowed: BTreeSet<String>,
     /// Servers with a key in the password store, as `host:port`.
     keys: BTreeSet<String>,
+    /// Skills the user turned off. They go along with no request.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    skills_off: BTreeSet<String>,
 }
 
 impl Default for Saved {
@@ -91,6 +94,7 @@ impl Default for Saved {
             connected: false,
             allowed: BTreeSet::new(),
             keys: BTreeSet::new(),
+            skills_off: BTreeSet::new(),
         }
     }
 }
@@ -224,6 +228,20 @@ impl Link {
                 saved.allowed.insert(origin);
             } else {
                 saved.allowed.remove(&origin);
+            }
+        })
+    }
+
+    pub fn skill_off(&self, id: &str) -> bool {
+        self.saved.skills_off.contains(id)
+    }
+
+    pub fn set_skill_off(&mut self, id: &str, off: bool) -> Option<&'static str> {
+        self.change(|saved| {
+            if off {
+                saved.skills_off.insert(id.to_owned());
+            } else {
+                saved.skills_off.remove(id);
             }
         })
     }

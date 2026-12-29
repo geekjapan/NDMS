@@ -41,6 +41,7 @@ impl LocalPanel {
         let mut panel = Self::default();
         if let Some(state) = state {
             panel.link = Link::open(state);
+            panel.skills = Skills::new(crate::downloads::skill_source(state));
             panel.protocol = panel.link.protocol();
             panel.recall();
             panel.step = panel.link.connected().then_some(Step::Connect);

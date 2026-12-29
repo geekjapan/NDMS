@@ -2,6 +2,9 @@
 
 //! Choosing a server, keeping its key in a fake password store and chatting with loopback servers.
 
+mod long_chats;
+mod skills;
+
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},

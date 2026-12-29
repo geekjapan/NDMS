@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ndms_assistant::{
-    ApiKey, AssistantError, Cancellation, ChatModel, Conversation, ModelAddress, ModelProtocol,
-    ModelReply, ModelServer, Patience, ToolCall, ToolDescriptor, ToolSupport,
+    ApiKey, AssistantError, Cancellation, ChatModel, Compaction, Conversation, ModelAddress,
+    ModelProtocol, ModelReply, ModelServer, Patience, ToolCall, ToolDescriptor, ToolSupport,
 };
 use serde_json::{Value, json};
 
@@ -453,12 +453,14 @@ fn a_silent_server_times_out_and_a_dropped_reply_is_not_an_answer() {
     model.set_patience(Patience {
         first: short,
         silence: DEADLINE,
+        ..Patience::COLD
     });
     assert!(matches!(send(&model), (AssistantError::ModelTimeout, partial) if partial.is_empty()));
     settle(&model);
     model.set_patience(Patience {
         first: DEADLINE,
         silence: short,
+        ..Patience::COLD
     });
     assert!(matches!(send(&model), (AssistantError::ModelTimeout, partial) if partial == "Half"));
     settle(&model);
@@ -691,4 +693,170 @@ fn f2032_calls_count_only_when_tools_were_offered_and_stop_one_past_the_limit() 
     };
     assert_eq!(calls.len(), Conversation::MAX_STEPS + 1);
     fixture.join().unwrap();
+}
+
+/// Requests with short questions and answers of about 430 tokens.
+fn earlier(requests: usize) -> Vec<Value> {
+    (0..requests)
+        .flat_map(|n| {
+            [
+                json!({"role":"user","content":format!("Question {n}")}),
+                json!({"role":"assistant","content":format!("Answer {n} {}", "x".repeat(1500))}),
+            ]
+        })
+        .collect()
+}
+
+fn long_chat(model: &ChatModel, earlier: Vec<Value>) -> Conversation {
+    model
+        .conversation("Rules", earlier, "Question", Some(4096))
+        .unwrap()
+}
+
+fn plan(model: &ChatModel, earlier: Vec<Value>) -> Compaction {
+    long_chat(model, earlier).compaction(&[]).unwrap()
+}
+
+#[test]
+fn f2032_the_oldest_whole_requests_are_summarised_and_the_newest_stay() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    // 4096 tokens less the reserve hold six of these requests and not eight.
+    assert!(long_chat(&model, earlier(6)).compaction(&[]).is_none());
+    let all = earlier(8);
+    let plan = plan(&model, all.clone());
+    // Half of the room keeps three requests (ContextBudget.cs:69-88).
+    assert_eq!(plan.covers(), 10);
+    assert_eq!(plan.kept(), &all[10..]);
+    let sent = plan.messages();
+    assert_eq!(sent[..10], all[..10]);
+    assert_eq!(sent.len(), 11);
+    assert_eq!(sent[10]["role"], "user");
+    let wish = sent[10]["content"].as_str().unwrap();
+    assert!(wish.starts_with("Summarise this conversation so far for yourself"));
+    assert!(wish.ends_with("Plain text, at most 200 words."));
+    let chat = plan.with_summary("They want techno.", &[]);
+    let messages = chat.messages();
+    assert_eq!(messages.len(), 1 + 1 + 6 + 1);
+    assert_eq!(messages[0]["content"], "Rules");
+    assert_eq!(
+        messages[1],
+        json!({"role":"system","content":"Summary of the earlier conversation:\nThey want techno."})
+    );
+    assert_eq!(messages[2..8], all[10..]);
+    assert_eq!(messages[8]["content"], "Question");
+}
+
+#[test]
+fn f2032_a_later_summary_takes_in_the_one_before_it() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let mut all = vec![ndms_assistant::summary_message("They want techno.")];
+    all.extend(earlier(8));
+    let plan = plan(&model, all.clone());
+    assert_eq!(plan.covers(), 11);
+    assert_eq!(plan.messages()[0], all[0]);
+    // A long summary alone never leaves only itself to summarise.
+    let mut long = vec![ndms_assistant::summary_message(&"y".repeat(9000))];
+    long.extend(earlier(2));
+    let plan = self::plan(&model, long);
+    assert_eq!(plan.covers(), 3);
+    assert_eq!(plan.kept().len(), 2);
+}
+
+#[test]
+fn f2032_a_summary_that_could_not_be_used_is_not_asked_for() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let chat = |instructions: &str, earlier| {
+        model
+            .conversation(instructions, earlier, "Question", Some(4096))
+            .unwrap()
+    };
+    // The instructions leave less than a summary needs, so the old messages stay out unread.
+    assert!(
+        chat(&"r".repeat(9800), earlier(8))
+            .compaction(&[])
+            .is_none()
+    );
+    // One message larger than the whole context cannot be read either.
+    let huge = vec![
+        json!({"role":"user","content":"Question"}),
+        json!({"role":"assistant","content":"x".repeat(16_000)}),
+    ];
+    assert!(chat("Rules", huge).compaction(&[]).is_none());
+}
+
+#[test]
+fn f2032_a_summary_is_asked_for_without_tools_and_any_failure_leaves_the_model_free() {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
+        let (listener, mut model) = listen(protocol);
+        model.set_patience(Patience {
+            summary: Duration::from_millis(300),
+            ..Patience::COLD
+        });
+        let plan = plan(&model, earlier(8));
+        let expected = json!(plan.messages());
+        let whole = move |content: &str| match protocol {
+            ModelProtocol::OpenAi => json!({"choices":[{"message":{"content":content}}]}),
+            ModelProtocol::Ollama => json!({"message":{"content":content},"done":true}),
+        };
+        let fixture = thread::spawn(move || {
+            for (status, body) in [
+                ("200 OK", whole(" They want\u{7} techno. \n").to_string()),
+                ("200 OK", whole("  ").to_string()),
+                ("500 Error", "{}".into()),
+                ("200 OK", "not a reply".into()),
+            ] {
+                let (mut stream, request) = accept(&listener);
+                assert_eq!(request.body["messages"], expected);
+                assert!(request.body.get("tools").is_none());
+                answer(&mut stream, status, &body);
+            }
+            // The client gives up on a server that says nothing, and closes the connection.
+            let (mut silent, _) = accept(&listener);
+            assert_eq!(silent.read(&mut [0]).unwrap(), 0);
+            // Stop reaches a summary like any other request.
+            let (stopped, _) = accept(&listener);
+            stopped
+        });
+        let summarise = || plan.summarise(&Cancellation::default()).unwrap();
+        assert_eq!(summarise().as_deref(), Some("They want techno."));
+        for _ in 0..4 {
+            assert_eq!(summarise(), None);
+            assert!(!model.is_busy());
+        }
+        model.set_patience(Patience::COLD);
+        let plan = self::plan(&model, earlier(8));
+        let cancel = Cancellation::default();
+        let stop = cancel.clone();
+        let summary = thread::spawn(move || plan.summarise(&cancel));
+        let _held = fixture.join().unwrap();
+        stop.cancel();
+        assert!(matches!(
+            summary.join().unwrap(),
+            Err(AssistantError::Cancelled)
+        ));
+    }
+}
+
+#[test]
+fn f2032_a_full_context_takes_longer_results_and_skills() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let read = || call(None, "get_transport", json!({}));
+    for (context, chars) in [(None, 6_000), (Some(16_383), 6_000), (Some(32_768), 10_000)] {
+        let mut chat = model
+            .conversation("Rules", vec![], "Question", context)
+            .unwrap();
+        chat.push_results("", &[(read(), json!("y".repeat(12_000)))])
+            .unwrap();
+        let sent = chat.messages()[3]["content"].as_str().unwrap();
+        assert_eq!(sent.trim_end_matches("… (cut)").len(), chars, "{context:?}");
+        let room = ChatModel::skill_chars("Rules", "Question", &[tool()], context);
+        assert_eq!(room, chars, "{context:?}");
+    }
+    // Skills take at most half of what the rest leaves (ModelResponder.cs:124).
+    let room = ChatModel::skill_chars(&"r".repeat(14_000), "Question", &[], None);
+    assert!((5_400..=5_600).contains(&room), "{room}");
+    assert_eq!(
+        ChatModel::skill_chars(&"r".repeat(40_000), "Question", &[], None),
+        0
+    );
 }
