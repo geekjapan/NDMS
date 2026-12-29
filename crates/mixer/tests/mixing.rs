@@ -208,6 +208,43 @@ fn return_solo_only_opens_senders_on_the_main_graph() {
 }
 
 #[test]
+fn solo_gates_leaf_audio_but_keeps_unmuted_bus_processors_in_the_mix() {
+    for output in [Value::Null, json!(-2)] {
+        for (mute_group, mute_return, expected) in [
+            (false, false, 0.375),
+            (true, false, 0.25),
+            (false, true, 0.125),
+            (true, true, 0.0),
+        ] {
+            let mut mixer = mixer(json!([
+                {"solo":true,"mainOutput":output},
+                {"pan":-1},
+                {"type":3,"mute":mute_group,"devices":[{"sidechainSource":1}]},
+                {"type":2,"returnIndex":0,"pan":-1,"volume":2,"mute":mute_return,
+                 "devices":[{"sidechainSource":1}]},
+            ]));
+            let mut main = [[0.0; 2]];
+            mixer.process(
+                0,
+                &mut main,
+                None,
+                |track, _, frames| {
+                    if track == 1 {
+                        frames.fill([0.125, 0.0]);
+                    }
+                },
+                |node, _, frames, key| {
+                    if matches!(node, NodeId::Track(2 | 3)) {
+                        frames.copy_from_slice(key);
+                    }
+                },
+            );
+            assert_eq!(main[0], [expected, 0.0]);
+        }
+    }
+}
+
+#[test]
 fn explicit_solo_survives_routed_bus_without_its_own_source() {
     let mut mixer = mixer(json!([
         {"mainOutput":1,"solo":true,"mute":true},
