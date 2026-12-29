@@ -207,6 +207,25 @@ impl PlayedInstrument {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
 
+    /// Let every voice go without cutting its release.
+    pub(crate) fn release_voices(&mut self, (track, rate): (usize, f64), frame: u64) {
+        let event = MidiEvent {
+            track,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::AllNotesOff,
+        };
+        self.instrument.process(
+            (&mut [], InstrumentKeys::default()),
+            &[event],
+            rate,
+            frame,
+            0.0,
+            120.0,
+        );
+    }
+
     pub(crate) fn release_for_playback_seek(&mut self) {
         self.bypass_fade = None;
         self.chain.reset();
@@ -529,6 +548,7 @@ impl MidiRender {
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
+        (track_after, starts): (impl Fn(usize) -> Option<usize>, impl Fn(usize) -> bool),
     ) -> bool {
         if self.seam != Seam::None && self.mode != Schedule::Session {
             // At the landing sample, the outgoing schedule still owns every
@@ -548,19 +568,92 @@ impl MidiRender {
             }
             return true;
         }
-        // Clearing the last clip must still silence an isolated preview immediately.
-        let clear = !timeline.has_arrangement_notes()
-            && self.timeline.has_arrangement_notes()
-            && !self.live.has_engaged_input();
         self.mode == Schedule::Indexed
-            && !clear
             && player.reconcile_arrangement(
                 timeline,
                 &mut self.player,
                 &self.timeline,
                 frame..frame.saturating_add(MIX_FRAMES as u64),
                 phase,
+                (track_after, starts),
             )
+    }
+
+    /// Clearing the last clip must still silence an isolated preview immediately.
+    pub(crate) fn clears_last_note(&self, timeline: &MidiTimeline) -> bool {
+        self.mode == Schedule::Indexed
+            && self.seam == Seam::None
+            && !timeline.has_arrangement_notes()
+            && self.timeline.has_arrangement_notes()
+            && !self.live.has_engaged_input()
+    }
+
+    /// Take over the schedule of a graph whose tracks, clips or notes were edited.
+    pub(crate) fn continue_edit(
+        &mut self,
+        previous: &mut Self,
+        map: &crate::GraphMap,
+        frame: u64,
+        phase: f64,
+    ) -> bool {
+        let tracks = map.tracks();
+        match previous.mode {
+            Schedule::Session => return self.continue_session_tracks(previous, tracks),
+            Schedule::Chase if previous.player.has_articulation_holds() => return false,
+            // No block was rendered since the seek, so nothing sounds yet.
+            Schedule::Chase => self.player.seek_with_phase(frame, phase),
+            Schedule::Indexed => {
+                self.player.sync_arrangement_with_phase(frame, phase);
+                if !previous.reconcile_arrangement(
+                    &mut self.timeline,
+                    &mut self.player,
+                    frame,
+                    phase,
+                    (
+                        |track| map.notes_after(track),
+                        |track| tracks.previous(track).is_some(),
+                    ),
+                ) {
+                    return false;
+                }
+            }
+        }
+        self.mode = previous.mode;
+        self.seam = previous.seam;
+        self.dispatched_stops = previous.dispatched_stops;
+        self.take_releases(previous, tracks);
+        true
+    }
+
+    fn take_releases(&mut self, previous: &mut Self, tracks: &crate::TrackMap) {
+        std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
+        self.preview_releases.retain_mut(|event| {
+            let next = tracks.next(event.track);
+            next.map(|track| event.track = track).is_some()
+        });
+        let last = |event: &MidiEvent| event.kind == MidiEventKind::AllNotesOff;
+        self.preview_releases
+            .sort_unstable_by_key(|event| (event.track, event.channel, last(event)));
+    }
+
+    /// Move the owners of a track's routed notes and what its readers show.
+    pub(crate) fn continue_notes(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+        kept: bool,
+        map: &crate::GraphMap,
+    ) {
+        if !kept {
+            self.live
+                .continue_input_observation_from(&mut previous.live, (track, from));
+            return;
+        }
+        if let (Some(next), Some(old)) = (&mut self.routes, &mut previous.routes) {
+            next.continue_moved_notes(old, (track, from), |source| map.tracks().next(source));
+        }
+        self.live
+            .continue_observation_from(&mut previous.live, (track, from));
     }
 
     pub(crate) fn swap_preview(
@@ -571,11 +664,13 @@ impl MidiRender {
     ) -> bool {
         use std::mem::swap;
         let keep_voices = !prepared.chase_controllers
+            && !self.clears_last_note(&prepared.timeline)
             && self.reconcile_arrangement(
                 &mut prepared.timeline,
                 &mut prepared.player,
                 frame,
                 phase,
+                (Some, |_| true),
             );
         if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
             return false;
@@ -1115,13 +1210,13 @@ impl MidiRender {
     pub(crate) fn continue_track_notes(&mut self, previous: &mut Self, track: usize) {
         self.continue_route_notes(previous, track);
         self.live
-            .continue_observation_from(&mut previous.live, track);
+            .continue_observation_from(&mut previous.live, (track, track));
     }
 
     pub(crate) fn continue_replaced_track_notes(&mut self, previous: &mut Self, track: usize) {
         self.continue_route_notes(previous, track);
         self.live
-            .continue_input_observation_from(&mut previous.live, track);
+            .continue_input_observation_from(&mut previous.live, (track, track));
     }
 
     fn continue_route_notes(&mut self, previous: &mut Self, track: usize) {
@@ -1186,14 +1281,7 @@ impl MidiRender {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);
-        std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
-        self.preview_releases.retain_mut(|event| {
-            let next = tracks.next(event.track);
-            next.map(|track| event.track = track).is_some()
-        });
-        let last = |event: &MidiEvent| event.kind == MidiEventKind::AllNotesOff;
-        self.preview_releases
-            .sort_unstable_by_key(|event| (event.track, event.channel, last(event)));
+        self.take_releases(previous, tracks);
         self.mode = Schedule::Session;
         self.dispatched_stops = previous.dispatched_stops;
         self.seam = previous.seam;
@@ -1560,10 +1648,8 @@ impl MidiRender {
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
                         matches!(
-                            event.kind,
-                            MidiEventKind::ControlChange { .. }
-                                | MidiEventKind::PitchBend { .. }
-                                | MidiEventKind::ChannelPressure { .. }
+                            event.kind.with_normalized_controller(),
+                            MidiEventKind::Controller { .. }
                         )
                     }) {
                         if !push_bounded(

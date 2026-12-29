@@ -65,7 +65,9 @@ pub use routing_activity::{
     ActivityEndpoint, ActivityStripPlan, MixerPeaks, RoutingActivityPlan, RoutingActivityReadback,
     RoutingActivityRequest, RoutingEndpointSerials,
 };
+mod continuity;
 mod session_playback;
+pub use continuity::{GraphIdentity, GraphMap, StripIds};
 mod track_map;
 pub use track_map::TrackMap;
 mod stereo_measure;
@@ -1700,6 +1702,16 @@ impl Renderer {
         if let Some(modulation) = &mut self.modulation {
             modulation.reset(clear_scope_history);
         }
+        self.faulted = false;
+        self.custom_fault = false;
+        self.arrangement_running |= !session_seek;
+        self.position = frame;
+        self.locate_playhead(frame);
+    }
+
+    /// Point the click, the loop and the disk readers at a frame.
+    fn locate_playhead(&mut self, frame: u64) {
+        let phase = self.tempo.sample_phase();
         if let Some(metronome) = &mut self.metronome {
             metronome.seek(
                 self.tempo.frame_to_beat(frame, self.sample_rate),
@@ -1712,10 +1724,6 @@ impl Renderer {
             .loop_window
             .as_ref()
             .is_some_and(|window| frame < window.end_frame(phase));
-        self.faulted = false;
-        self.custom_fault = false;
-        self.arrangement_running |= !session_seek;
-        self.position = frame;
         if let Some(hybrid) = &self.hybrid {
             hybrid.seek(frame);
         }
@@ -1856,7 +1864,7 @@ impl Renderer {
         if let Some(old) = &mut previous.insert_waves {
             old.reclaim(&mut previous.effects);
             if let Some(next) = &mut self.insert_waves {
-                next.continue_from(old, &previous.effects);
+                next.continue_from(old, &previous.effects, Some);
             }
         }
         self.effects.continue_unchanged(&mut previous.effects);

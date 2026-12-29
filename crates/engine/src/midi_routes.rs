@@ -100,13 +100,43 @@ impl MidiRoutes {
         let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track]) else {
             return;
         };
-        // Retain the larger allocation, even when the prepared wire has grown.
-        if next.held.capacity() > old.held.capacity() {
-            next.held.clear();
-            next.held.append(&mut old.held);
-            std::mem::swap(&mut next.held, &mut old.held);
+        next.take(old);
+    }
+
+    /// Move the owners of a track's notes when its sources stayed connected in the same order.
+    /// The pair names the track here and in the previous graph.
+    pub(super) fn continue_moved_notes(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+        after: impl Fn(usize) -> Option<usize>,
+    ) {
+        let (inputs, old_inputs) = (&self.inputs[track], &previous.inputs[from]);
+        if inputs.len() != old_inputs.len()
+            || (inputs.iter())
+                .zip(old_inputs)
+                .any(|(&next, &old)| after(old) != Some(next))
+        {
+            return;
         }
-        std::mem::swap(next, old);
+        let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[from]) else {
+            return;
+        };
+        next.take(old);
+        // Every source is connected, or is the receiver itself, so each has a next index.
+        let moved = |source: &mut usize| *source = after(*source).unwrap_or(track);
+        for note in &mut next.held {
+            moved(&mut note.source);
+        }
+        for event in &mut next.opening {
+            moved(&mut event.track);
+        }
+        for (source, _) in &mut next.pedals {
+            moved(source);
+        }
+        for source in next.published.iter_mut().flatten().flatten() {
+            moved(source);
+        }
     }
 
     pub(super) fn continue_external_routes(
@@ -330,11 +360,12 @@ pub(super) fn is_replayed_note(event: MidiEvent, pending: &[LiveMidiEvent]) -> b
 }
 
 fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
-    match event.kind {
+    match event.kind.with_normalized_controller() {
         // A held pedal chased onto a newly connected wire applies before key-up.
-        MidiEventKind::ControlChange {
+        MidiEventKind::Controller {
             controller: 64 | 66 | 67,
-            value: 64..,
+            value: 0.5..,
+            ..
         } if replayed.iter().any(|queued| queued.replays(event)) => 0,
         MidiEventKind::NoteOff { .. } | MidiEventKind::AllNotesOff => 1,
         MidiEventKind::NoteOn { velocity: 0.0, .. } => 1,
@@ -393,7 +424,7 @@ impl SourceWire {
                     && matches!(held.kind, MidiEventKind::NoteOn { note_id: id, pitch: key, .. }
                         if note_id == id && pitch == key)
             };
-            match event.kind {
+            match event.kind.with_normalized_controller() {
                 MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0 => {
                     self.overflowed |= !push_bounded(&mut self.notes, (event, [None; 3]));
                 }
@@ -421,28 +452,11 @@ impl SourceWire {
                         expression[dimension as usize] = Some(value);
                     }
                 }
-                MidiEventKind::ControlChange { .. }
-                | MidiEventKind::PitchBend { .. }
-                | MidiEventKind::ChannelPressure { .. } => {
-                    if let Some(last) =
-                        self.controls
-                            .iter_mut()
-                            .find(|last| match (event.kind, last.kind) {
-                                (
-                                    MidiEventKind::ControlChange { controller: a, .. },
-                                    MidiEventKind::ControlChange { controller: b, .. },
-                                ) => a == b,
-                                (
-                                    MidiEventKind::PitchBend { .. },
-                                    MidiEventKind::PitchBend { .. },
-                                )
-                                | (
-                                    MidiEventKind::ChannelPressure { .. },
-                                    MidiEventKind::ChannelPressure { .. },
-                                ) => true,
-                                _ => false,
-                            })
-                    {
+                MidiEventKind::Controller { controller, .. } => {
+                    if let Some(last) = self.controls.iter_mut().find(|last| {
+                        matches!(last.kind.with_normalized_controller(),
+                            MidiEventKind::Controller { controller: other, .. } if controller == other)
+                    }) {
                         *last = event;
                     } else {
                         self.overflowed |= !push_bounded(&mut self.controls, event);
@@ -562,6 +576,16 @@ impl NoteOwners {
         })
     }
 
+    fn take(&mut self, old: &mut Self) {
+        // Retain the larger allocation, even when the prepared wire has grown.
+        if self.held.capacity() > old.held.capacity() {
+            self.held.clear();
+            self.held.append(&mut old.held);
+            std::mem::swap(&mut self.held, &mut old.held);
+        }
+        std::mem::swap(self, old);
+    }
+
     fn apply(
         &mut self,
         source: usize,
@@ -581,7 +605,7 @@ impl NoteOwners {
                 velocity: 0,
             };
         }
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -665,13 +689,14 @@ impl NoteOwners {
                     true
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: controller @ (64 | 66 | 67),
                 value,
+                ..
             } => {
                 let owner = (source, controller);
                 let prior = self.pedals.iter().position(|held| *held == owner);
-                if value >= 64 {
+                if value >= 0.5 {
                     if prior.is_some() {
                         return !self.external || push_bounded(merged, event);
                     }

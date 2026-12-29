@@ -96,13 +96,13 @@ impl LiveMidiEvent {
     /// Whether dropping this event could leave a note or pedal held.
     pub fn releases_hold(self) -> bool {
         matches!(
-            self.event.kind,
-            MidiEventKind::NoteOff { .. }
+            self.event.kind.with_normalized_controller(),
+            MidiEventKind::Controller {
+                controller: 64..=67,
+                value: 0.0..0.5,
+                ..
+            } | MidiEventKind::NoteOff { .. }
                 | MidiEventKind::NoteOn { velocity: 0.0, .. }
-                | MidiEventKind::ControlChange {
-                    controller: 64..=67,
-                    value: 0..=63
-                }
                 | MidiEventKind::AllNotesOff
         )
     }
@@ -120,6 +120,9 @@ impl LiveMidiEvent {
             MidiEventKind::NoteOff {
                 pitch, velocity, ..
             } => pitch <= 127 && velocity <= 127,
+            MidiEventKind::Controller {
+                controller, value, ..
+            } => ndms_midi::valid_controller_value(controller, value),
             MidiEventKind::ControlChange { controller, value } => controller <= 127 && value <= 127,
             MidiEventKind::PolyPressure { pitch, value } => pitch <= 127 && value <= 127,
             MidiEventKind::ChannelPressure { value } => value <= 127,
@@ -471,25 +474,34 @@ impl LiveMidi {
         self.engaged
     }
 
-    pub(crate) fn continue_input_observation_from(&mut self, previous: &mut Self, track: usize) {
+    /// The pair names the track here and in the previous graph.
+    pub(crate) fn continue_input_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
         self.pressed[track]
-            .continue_from(&mut previous.pressed[track], &self.receipts.pressed[track]);
+            .continue_from(&mut previous.pressed[from], &self.receipts.pressed[track]);
         for (slot, old) in self.receipts.values[track]
             .iter()
-            .zip(&previous.receipts.values[track])
+            .zip(&previous.receipts.values[from])
         {
             slot.store(old.load(Relaxed), Relaxed);
         }
     }
 
-    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
-        self.continue_input_observation_from(previous, track);
+    pub(crate) fn continue_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
+        self.continue_input_observation_from(previous, (track, from));
         let (Some(next), Some(old)) = (&mut self.instruments, &mut previous.instruments) else {
             return;
         };
-        std::mem::swap(&mut next.state[track], &mut old.state[track]);
+        std::mem::swap(&mut next.state[track], &mut old.state[from]);
         let next = &next.shared.tracks[track];
-        let old = &old.shared.tracks[track];
+        let old = &old.shared.tracks[from];
         for (slot, old) in next.sounding.iter().zip(&old.sounding) {
             slot.store(old.load(Relaxed), Relaxed);
         }
@@ -697,12 +709,10 @@ impl LiveMidi {
             .iter()
             .filter(|item| item.event.track == track);
         for event in events {
-            let (controller, value) = match event.kind {
-                MidiEventKind::ControlChange { controller, value } => {
-                    (controller, f32::from(value) / 127.0)
-                }
-                MidiEventKind::ChannelPressure { value } => (129, f32::from(value) / 127.0),
-                MidiEventKind::PitchBend { value } => (128, (f32::from(value) - 8192.0) / 8192.0),
+            let (controller, value) = match event.kind.with_normalized_controller() {
+                MidiEventKind::Controller {
+                    controller, value, ..
+                } => (controller, value),
                 MidiEventKind::AllNotesOff => {
                     for controller in [64, 65, 66, 67, 68, 69, 128] {
                         let slot = &self.receipts.values[track][controller];
@@ -976,6 +986,21 @@ impl Renderer {
             event.replayed = true;
             let _ = self.queue_live_midi(&[event]);
         }
+    }
+
+    /// Keep the stopped preview clock and the input that no block has read yet.
+    pub(crate) fn continue_live_preview_with(
+        &mut self,
+        previous: &mut Self,
+        track_after: impl Fn(usize) -> Option<usize>,
+    ) {
+        if let Some(midi) = &mut previous.midi {
+            midi.live.pending.retain_mut(|queued| {
+                let next = track_after(queued.event.track);
+                next.map(|track| queued.event.track = track).is_some()
+            });
+        }
+        self.continue_live_preview(previous);
     }
 
     pub(crate) fn continue_live_preview(&mut self, previous: &mut Self) {

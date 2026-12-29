@@ -379,6 +379,48 @@ impl Playback {
         self.unpublished_non_routing_edit = None;
     }
 
+    /// The transport moves only when the caller steps the returned clock.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_clock(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clock_position(&mut self) -> u64 {
+        self.output.as_mut().unwrap().control().snapshot().position
+    }
+
+    /// Block until the graph being prepared is ready, and leave it for the next tick.
+    #[cfg(test)]
+    pub(crate) fn wait_for_prepared_graph(&mut self) {
+        if let Some(job) = &mut self.pending {
+            crate::record::stepped::wait_for_result(&mut job.result);
+        }
+    }
+
+    /// Reserve a frame that the callback has already played.
+    #[cfg(test)]
+    pub(crate) fn reserve_passed_test_boundary(
+        &mut self,
+        slots: &[(usize, usize)],
+        frame: u64,
+    ) -> ndms_realtime::SessionRequestId {
+        let control = self.output.as_mut().unwrap().control();
+        let snapshot = control.snapshot();
+        assert!(snapshot.position >= frame);
+        control
+            .queue_recording_boundaries(snapshot.stamp, slots, Some(frame))
+            .unwrap()
+    }
+
     #[cfg(test)]
     pub(crate) fn play_recording_test_clock(&mut self) {
         self.output.as_mut().unwrap().control().play();

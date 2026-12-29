@@ -25,7 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap};
+use ndms_engine::{
+    GraphMap, HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -273,11 +275,14 @@ struct Graph {
     take_tracks: Option<TrackMap>,
     // The track that a running take records, if it exists in this graph.
     take_source: Option<usize>,
+    // What this graph takes over from the one published before it.
+    edit: Option<GraphMap>,
 }
 
 #[derive(Clone, Copy)]
 enum GraphPosition {
     Sample,
+    Edit,
     Beat,
     ListenerTempo,
     TakeTempo,
@@ -295,6 +300,17 @@ enum GraphPosition {
 }
 
 impl Graph {
+    /// Keep the slots, launches and scene clock of a running take. Its voices start again.
+    fn continue_take_slots(&mut self, previous: &mut Renderer) {
+        if let Some(tracks) = &self.take_tracks
+            && self.renderer.continue_session_tracks_from(previous, tracks)
+        {
+            for track in 0..self.renderer.session_track_count() {
+                self.renderer.chase_session_notes(track);
+            }
+        }
+    }
+
     fn snapshot(
         &self,
         peak: [f32; 2],
@@ -698,6 +714,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         effect_previews,
         take_tracks: None,
         take_source: None,
+        edit: None,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -748,6 +765,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             listener_applied: None,
             take_tracks: None,
             take_source: None,
+            edit: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -803,6 +821,7 @@ pub struct Control {
     // The track order that the next publication gives a running take.
     take_tracks: Option<(GraphStamp, TrackMap)>,
     take_source: Option<(GraphStamp, usize)>,
+    edit: Option<GraphMap>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -981,6 +1000,21 @@ impl Control {
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Sample)
+    }
+
+    /// Queue the graph of an edited project. Everything that the edit leaves alone plays on.
+    /// `map` starts from the graph published before it. Use `publish` for another project, or
+    /// when nothing may continue.
+    pub fn publish_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        map: GraphMap,
+    ) -> Result<(), PublishError> {
+        self.edit = Some(map);
+        let result = self.publish_graph(stamp, renderer, GraphPosition::Edit);
+        self.edit = None;
+        result
     }
 
     /// Install a different tempo map at the next block without moving the musical playhead.
@@ -1342,6 +1376,7 @@ impl Control {
                 effect_previews,
                 take_tracks,
                 take_source,
+                edit: self.edit.take(),
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
@@ -2673,18 +2708,22 @@ impl AudioEndpoint {
                                 .continue_instrument_parameter_from(&mut current.renderer, edit);
                         }),
                     )),
+                    GraphPosition::Edit => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            let continued = graph.edit.as_ref().is_some_and(|map| {
+                                graph.renderer.continue_from(&mut current.renderer, map)
+                            });
+                            if !continued {
+                                graph.renderer.seek_for_graph_install(position);
+                                graph.continue_take_slots(&mut current.renderer);
+                            }
+                        }),
+                    )),
                     GraphPosition::Sample | GraphPosition::Beat => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
-                            if let Some(tracks) = &graph.take_tracks
-                                && matches!(graph.position, GraphPosition::Sample)
-                                && graph
-                                    .renderer
-                                    .continue_session_tracks_from(&mut current.renderer, tracks)
-                            {
-                                for track in 0..graph.renderer.session_track_count() {
-                                    graph.renderer.chase_session_notes(track);
-                                }
+                            if matches!(graph.position, GraphPosition::Sample) {
+                                graph.continue_take_slots(&mut current.renderer);
                             }
                         }),
                     )),

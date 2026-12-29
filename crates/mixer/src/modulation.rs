@@ -468,6 +468,17 @@ impl Program {
         })
     }
 
+    /// Keep the envelope of a modulator that is in both programs.
+    pub fn continue_modulator(&mut self, index: usize, previous: &Self, from: usize) {
+        if self.modulators[index].kind != previous.modulators[from].kind {
+            return;
+        }
+        let (next, old) = (&mut self.states[index], &previous.states[from]);
+        next.value = old.value;
+        next.stage = old.stage;
+        next.gate = old.gate;
+    }
+
     pub fn has_links(&self) -> bool {
         !self.links.is_empty()
     }

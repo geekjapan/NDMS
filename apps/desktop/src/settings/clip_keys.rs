@@ -27,6 +27,65 @@ pub(super) const KEYS: &[(Shortcut, KeyboardShortcut)] = &[
     (MoveToTrackDown, KeyboardShortcut::new(Modifiers::ALT, Key::ArrowDown)),
 ];
 
+/// Commands that object menus list beside a key.
+const MENU_KEYS: [Shortcut; 17] = [
+    EditCopy,
+    EditCut,
+    EditPaste,
+    EditPasteLinked,
+    EditDuplicate,
+    EditDelete,
+    EditCopyAcross,
+    EditSplit,
+    EditDuplicateTime,
+    EditInsertSilence,
+    EditToggleActive,
+    Consolidate,
+    PasteBounced,
+    Loop,
+    Rename,
+    LaunchScene,
+    InsertScene,
+];
+
+type MenuBindings = [[Option<KeyboardShortcut>; 2]; MENU_KEYS.len()];
+
+fn menu_bindings() -> egui::Id {
+    egui::Id::new("menu keys")
+}
+
+pub(super) fn install_menu_keys(ctx: &Context, prefs: &Preferences) {
+    let bindings: MenuBindings = MENU_KEYS.map(|id| prefs.bindings(id));
+    ctx.data_mut(|data| data.insert_temp(menu_bindings(), bindings));
+}
+
+/// The key a menu lists for `id`, as the user bound it; empty when it has none.
+pub(crate) fn shown_key(ctx: &Context, id: Shortcut) -> String {
+    ctx.data(|data| data.get_temp::<MenuBindings>(menu_bindings()))
+        .zip(MENU_KEYS.iter().position(|&key| key == id))
+        .map_or_else(
+            || default_key(ctx, id),
+            |(bindings, index)| shown(ctx, id, bindings[index]),
+        )
+}
+
+/// The key a menu lists for a command whose keys are fixed.
+pub(crate) fn default_key(ctx: &Context, id: Shortcut) -> String {
+    shown(ctx, id, Slot::ALL.map(|slot| slot.default_binding(id)))
+}
+
+fn shown(ctx: &Context, id: Shortcut, mut bindings: [Option<KeyboardShortcut>; 2]) -> String {
+    // Backspace and Delete both delete: show the one this platform's keyboard calls Delete.
+    if id == EditDelete && !cfg!(target_os = "macos") {
+        bindings.reverse();
+    }
+    bindings
+        .into_iter()
+        .flatten()
+        .next()
+        .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
+}
+
 impl Shortcut {
     pub(crate) fn clip_default(self) -> Option<KeyboardShortcut> {
         KEYS.iter()
@@ -100,6 +159,25 @@ impl Preferences {
             ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         }
         pressed
+    }
+
+    /// The first of `keys` pressed, with the system clipboard's events read as their default keys.
+    pub(crate) fn cell_key(&self, input: &mut InputState, keys: &[Shortcut]) -> Option<Shortcut> {
+        let mut pressed = None;
+        input.events.retain(|event| {
+            let id = match event {
+                Event::Cut => EditCut,
+                Event::Copy => EditCopy,
+                Event::Paste(_) => EditPaste,
+                _ => return true,
+            };
+            let ours = keys.contains(&id) && self.bindings(id).contains(&id.clip_default());
+            if ours {
+                pressed = Some(id);
+            }
+            !ours
+        });
+        pressed.or_else(|| keys.iter().copied().find(|&id| self.consume(input, id)))
     }
 
     pub(crate) fn discard_replaced_clip_keys(&self, input: &mut InputState) {

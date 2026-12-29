@@ -30,6 +30,14 @@ impl TrackMap {
         self.previous.get(next).copied().flatten()
     }
 
+    pub(crate) fn previous_len(&self) -> usize {
+        self.next.len()
+    }
+
+    pub(crate) fn next_len(&self) -> usize {
+        self.previous.len()
+    }
+
     /// Whether both graphs have the same tracks in the same order.
     pub fn is_identity(&self) -> bool {
         self.next.len() == self.previous.len()

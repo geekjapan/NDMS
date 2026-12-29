@@ -507,7 +507,7 @@ impl Renderer {
     /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
     pub fn continue_gate_audio(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate && self.position == previous.position {
-            self.mixer.continue_delays(&mut previous.mixer);
+            self.mixer.continue_from(&mut previous.mixer, Some, Some);
             self.continue_insert_audio(previous);
         }
     }
@@ -739,7 +739,7 @@ impl Renderer {
                     }
                     next_midi
                         .live
-                        .continue_observation_from(&mut old_midi.live, track);
+                        .continue_observation_from(&mut old_midi.live, (track, track));
                 }
             }
         }
@@ -894,6 +894,14 @@ impl Renderer {
         }
         self.continue_playhead_from(previous);
         true
+    }
+
+    /// Place a freshly prepared graph at the playhead without resetting its devices.
+    pub(crate) fn continue_position_from(&mut self, previous: &Self, frame: u64) {
+        self.set_sample_phase(previous.tempo.sample_phase());
+        self.position = frame;
+        self.arrangement_running = previous.arrangement_running;
+        self.locate_playhead(frame);
     }
 
     fn continue_playhead_from(&mut self, previous: &mut Self) {

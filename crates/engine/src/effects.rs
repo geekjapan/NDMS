@@ -1039,6 +1039,92 @@ impl Effects {
         });
     }
 
+    /// Move every insert that the map links, with its tail. An edited control is set on the
+    /// running device, as Nota does (devices/EngineDeviceParams.cpp 116, `deviceSetParam`).
+    pub(crate) fn continue_from(&mut self, previous: &mut Self, map: &crate::GraphMap) {
+        self.midi_keys.continue_from(&mut previous.midi_keys, map);
+        for (index, parameter) in self.applied_rack_parameters.iter_mut().enumerate() {
+            let Some((effect, _)) = map.insert_before(parameter.effect) else {
+                continue;
+            };
+            let old = &previous.applied_rack_parameters;
+            let same = |old: &&AppliedRackParameter| {
+                (old.effect, old.child, old.parameter)
+                    == (effect, parameter.child, parameter.parameter)
+            };
+            // An unmoved row is at the same index.
+            let old = old
+                .get(index)
+                .filter(same)
+                .or_else(|| old.iter().find(same));
+            parameter.value = old.and_then(|old| old.value);
+        }
+        let strips = self.tracks.len();
+        for (strip, tails) in self.tails.iter_mut().enumerate() {
+            let node = if strip == strips {
+                NodeId::Master
+            } else {
+                NodeId::Track(strip)
+            };
+            let inserts = match node {
+                NodeId::Track(track) => &mut self.tracks[track],
+                NodeId::Master => &mut self.master,
+            };
+            for (slot, (insert, tail)) in inserts.iter_mut().zip(tails).enumerate() {
+                let id = EffectId {
+                    node,
+                    slot: Some(slot),
+                };
+                let Some((from, controls)) = map.insert_before(id) else {
+                    continue;
+                };
+                let old_slot = from.slot.expect("linked insert");
+                let (old, old_tail) = match from.node {
+                    NodeId::Track(track) => (
+                        &mut previous.tracks[track][old_slot],
+                        &mut previous.tails[track][old_slot],
+                    ),
+                    NodeId::Master => (
+                        &mut previous.master[old_slot],
+                        previous
+                            .tails
+                            .last_mut()
+                            .map(|strip| &mut strip[old_slot])
+                            .expect("Master"),
+                    ),
+                };
+                let kept = match (insert, old) {
+                    (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
+                        for &(index, value) in controls {
+                            old.set_parameter(index, value);
+                        }
+                        next.continue_with_prepared_observation_from(old);
+                        true
+                    }
+                    (Some(Insert::Rack(next)), Some(Insert::Rack(old)))
+                        if next.is_builtin() && old.is_builtin() =>
+                    {
+                        next.continue_hosted_from(old);
+                        true
+                    }
+                    (Some(Insert::Custom(next)), Some(Insert::Custom(old)))
+                        if next.has_same_grant(old) =>
+                    {
+                        std::mem::swap(next, old);
+                        true
+                    }
+                    _ => false,
+                };
+                if kept {
+                    std::mem::swap(tail, old_tail);
+                    if !controls.is_empty() && matches!(tail, Tail::Ringing(_)) {
+                        *tail = Tail::Fed;
+                    }
+                }
+            }
+        }
+    }
+
     fn continue_matching_inserts(
         &mut self,
         previous: &mut Self,
@@ -1104,7 +1190,7 @@ impl Effects {
         fallback: Option<SessionMeter>,
         points: &[crate::instrument::ClockPoint],
     ) {
-        if self.clock.meter_lane {
+        if self.clock.meter.has_markers() {
             return;
         }
         self.clock.session_meters.clear();
@@ -1383,7 +1469,6 @@ struct EffectClock {
     meter: MeterMap,
     sample_rate: f64,
     boundaries: Vec<f64>,
-    meter_lane: bool,
     session_meters: Vec<(u64, Option<SessionMeter>)>,
 }
 
@@ -1397,11 +1482,11 @@ impl EffectClock {
         let mut boundaries = Vec::new();
         let meter = if active {
             let meter = MeterMap::from_manifest(manifest)?;
-            let markers = array(&manifest["transport"], "meterMarkers")?;
-            let meter_beats = markers.iter().skip(1).map(|marker| {
-                let bar = marker["bar"].as_u64().expect("validated meter marker") as u32;
-                meter.beat_at_bar(bar)
-            });
+            let meter_beats = meter
+                .regions()
+                .iter()
+                .skip(1)
+                .map(|region| region.start_beat);
             boundaries.extend(
                 tempo
                     .change_beats()
@@ -1420,9 +1505,6 @@ impl EffectClock {
             meter,
             sample_rate,
             boundaries,
-            meter_lane: manifest["transport"]["meterMarkers"]
-                .as_array()
-                .is_some_and(|markers| !markers.is_empty()),
             session_meters: Vec::with_capacity(MIX_FRAMES),
         })
     }

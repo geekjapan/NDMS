@@ -122,10 +122,13 @@ fn persistent_studio_edits_are_atomic_and_share_one_history_step() {
     let transport = &changed["transport"];
     assert_eq!(transport["timeSigNumerator"], 7);
     assert_eq!(transport["timeSigDenominator"], 8);
-    assert_eq!(transport["meterMarkers"][0]["clickAccents"], 9);
-    assert_eq!(transport["meterMarkers"][0]["extra"], "keep");
+    // Nota's SetTimeSignature never touches the meter map (EngineTransport.cpp 184-190).
+    assert_eq!(
+        transport["meterMarkers"],
+        doc.manifest()["transport"]["meterMarkers"]
+    );
     let meter = MeterMap::from_manifest(&changed).unwrap();
-    assert_eq!(meter.beat_at_bar(2), 7.0);
+    assert_eq!(meter.beat_at_bar(2), 8.0);
     assert_eq!(meter.at_bar(2).marker.numerator, 5);
     assert_eq!(transport["loopOn"], true);
     assert_eq!(transport["loopStart"], 4.0);

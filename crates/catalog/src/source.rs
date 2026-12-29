@@ -148,11 +148,12 @@ pub(crate) fn index_url(kind: Kind) -> &'static str {
 }
 
 fn archive_url(kind: Kind, location: &str) -> Result<Url, Error> {
-    const BAD: Error = Error::Invalid("Expected a GitHub ZIP for this Nota registry");
+    const BAD: Error = Error::Invalid("Expected a GitHub archive for this Nota registry");
     let url = Url::parse(location).map_err(|_| BAD)?;
     let path = location.strip_prefix("https://github.com/").ok_or(BAD)?;
     if location != url.as_str()
-        || !path.ends_with(".zip")
+        || !(path.ends_with(".zip")
+            || kind == Kind::Plugin && crate::payload::plugin::Format::of(path).is_some())
         || url.query().is_some()
         || url.fragment().is_some()
     {

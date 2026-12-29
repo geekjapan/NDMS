@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_project::LockedFile;
 use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 
 use super::*;
@@ -79,7 +80,7 @@ impl SavedTheme {
         let identity = (directory.identity(), staged.file_identity().ok()?);
         if let Some(previous) = previous {
             let (file, current) = directory.open_file_with_identity(name.as_ref()).ok()?;
-            file.try_lock().ok()?;
+            let file = LockedFile::try_exclusive(file).ok()?;
             let metadata = file.metadata().ok()?;
             #[cfg(unix)]
             {

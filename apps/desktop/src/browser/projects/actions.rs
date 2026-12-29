@@ -184,9 +184,7 @@ impl BrowserState {
     }
 
     pub(crate) fn project_trash_root_contains(&self, path: &Path) -> bool {
-        self.preferences
-            .projects_folder
-            .as_deref()
+        self.projects_folder()
             .is_some_and(|folder| path.parent() == Some(folder))
     }
 
