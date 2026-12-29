@@ -2,6 +2,25 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Port, claim, and control surface behavior follows Nota ea4778c2.
 
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    )
+))]
+mod driver;
+#[cfg(not(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    )
+)))]
+use ndms_io as driver;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::mem::{align_of, offset_of, size_of};
@@ -96,7 +115,7 @@ struct PortRow {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct Input {
     source: i32,
-    device: ndms_io::MidiInput,
+    device: driver::MidiInput,
     parser: Parser,
 }
 
@@ -513,7 +532,7 @@ impl MidiState {
         drop(inventory);
         let mut live = Vec::new();
         for (source, id) in devices {
-            let device = ndms_io::MidiInput::open(id).map_err(|_| NotaResult::Unknown)?;
+            let device = driver::MidiInput::open(id).map_err(|_| NotaResult::Unknown)?;
             live.push(Input {
                 source,
                 device,
