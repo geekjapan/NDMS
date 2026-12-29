@@ -525,3 +525,35 @@ fn f0100_unnamed_cleanup_keeps_marked_versions_and_branch_tips() {
         Some(&after.versions[0].id)
     );
 }
+
+#[test]
+fn version_details_show_controller_assignments_and_midi_map_for_saved_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut doc = save_version(
+        &ProjectDocument::new(),
+        &temp.path().join("a.nota"),
+        Some("A"),
+    )
+    .unwrap();
+    doc.edit_midi_map()
+        .unwrap()
+        .push(serde_json::json!({"Kind":7,"Number":1}));
+    *doc.edit_controller_overrides().unwrap() =
+        serde_json::json!({"format":1,"global":true,"unbind":[{"kind":7}]});
+    let next = save_version(&doc, &temp.path().join("b.nota"), Some("B")).unwrap();
+    let mut browser = HistoryBrowser::new(read_history(next.root()).unwrap());
+    let ctx = context();
+    let mut run = |events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                browser.show(ui, &Translation::default(), false, false);
+            });
+        })
+    };
+    let output = run(vec![]);
+    let output = run(vec![click(&output, "B  ·  Current version")]);
+    assert!(has(&output, "Controller assignments"));
+    assert!(has(&output, "MIDI map"));
+    let output = run(vec![click(&output, "A")]);
+    assert!(!has(&output, "Controller assignments"));
+}
