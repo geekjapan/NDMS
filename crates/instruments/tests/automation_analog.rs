@@ -401,6 +401,35 @@ fn operator_matches_nota_during_shaped_release_in_serial_fm() {
 }
 
 #[test]
+fn operator_keeps_triangle_feedback_in_phase_when_retuned() {
+    // OperatorSynth ea4778c2, 48 kHz. Only A is audible, with full feedback.
+    let patch = [
+        ("algo", 1.),
+        ("feedback", 1.),
+        ("alevel", 1.),
+        ("awave", 0.33),
+        ("asus", 1.),
+        ("clevel", 0.),
+        ("dlevel", 0.),
+    ];
+    let mut synth = prepared(9, &patch);
+    let mut pcm = [[0.; 2]; 576];
+    no_allocations(|| {
+        synth.process(&mut pcm[..509], &[note(0, 69, 127)]);
+        synth.set_automated_parameter(index(9, "acoarse"), 0.2);
+        synth.set_automated_parameter(index(9, "asemi"), 0.75);
+        synth.process(&mut pcm[509..], &[]);
+    });
+    for (frame, expected) in [(508, 0.035079252), (530, 0.014469787), (550, -0.012915988)] {
+        assert!(
+            (pcm[frame][0] - expected).abs() < 2e-6,
+            "frame {frame}: {:?} vs {expected}",
+            pcm[frame]
+        );
+    }
+}
+
+#[test]
 fn operator_pitch_and_curves_compose_in_either_order_and_follow_an_existing_wheel() {
     use ndms_midi::MidiEventKind;
     let patch = [
