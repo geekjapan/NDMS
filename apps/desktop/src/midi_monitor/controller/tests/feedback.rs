@@ -639,6 +639,25 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
             [0xB3, 16, 95]
         ]
     );
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::SetControllerOverride {
+                target: ndms_session::ControllerTarget::Send(track, 1),
+                change: ndms_session::ControllerOverride::Unbind,
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut monitor, &project, &[[0xb0, 27, 127]]).is_empty());
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(
+        poll(&mut monitor, &project, &[[0xb0, 27, 127]]),
+        [Command::SetSend {
+            track,
+            bus: 1,
+            value: 2.0
+        }]
+    );
     monitor.controller.profile.step_surface_bank(&project, 1);
     assert!(poll(&mut monitor, &project, &[[0xB0, 27, 30]]).is_empty());
     cycle(&mut monitor, &project, "Device");
@@ -885,4 +904,55 @@ fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() 
     project.undo(project.stamp()).unwrap();
     let edits = poll(&mut c, &project, &[[0xb0, 7, 33], [0xb0, 39, 11]]);
     assert!(matches!(edits.as_slice(), [Command::SetPan { .. }]));
+}
+
+#[test]
+fn relative_pin_accumulates_each_step_at_the_pinned_track() {
+    use ndms_session::{ControllerOverride, ControllerTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::SetControllerOverride {
+                target: ControllerTarget::Pan(track),
+                change: ControllerOverride::Pin {
+                    profile: "test.ring".into(),
+                    control: "cc:1:40".into(),
+                    label: "Relative".into(),
+                },
+            }],
+        )
+        .unwrap();
+    let mut c = controller("Ring input", "Output", None);
+    c.rematch_profile(&ring_profile(serde_json::json!({
+        "role":"knob","index":2,"message":"cc","channel":1,"number":40,"encoder":"relative-twos"
+    })));
+    let ctx = Context::default();
+    c.poll(
+        &ctx,
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    for steps in [4, 2, 127] {
+        let word = u32::from_be_bytes([0x20, 0xb0, 40, steps]);
+        c.input_for_test()
+            .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+    }
+    let edits = c.poll(
+        &ctx,
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    assert_eq!(
+        edits,
+        [Command::SetPan {
+            track,
+            value: 5. / 64.
+        }]
+    );
 }
