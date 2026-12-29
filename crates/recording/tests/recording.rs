@@ -838,6 +838,110 @@ fn legacy_raw_journal_remains_recoverable() {
 }
 
 #[test]
+fn f0700_loop_preview_carries_expression_and_replaces_a_controller_only_lane_with_the_take() {
+    use ndms_midi::{ExpressionDimension, MidiEventKind::*};
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument, TrackKind::Instrument]);
+    let tempo = source.playback_tempo().unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(24_000);
+    plan.project_loop = Some(ndms_recording::ProjectLoop {
+        start_frame: 0,
+        audio_first_frame: 0,
+    });
+    plan.midi = (0..2)
+        .map(|track| MidiRoute {
+            track,
+            mode: MidiMode::Replace,
+        })
+        .collect();
+    let (mut stream, recorder) =
+        ndms_recording::open_arrangement_with_midi_previews(scratch.path(), plan, None, None)
+            .unwrap();
+    let snapshot = |now, ready: fn(&serde_json::Value) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(replay) = recorder.midi_replay(now) {
+                let candidate = replay.prepare(source.document(), &tempo, 48_000).unwrap();
+                if ready(&candidate.manifest()["tracks"]) {
+                    return candidate;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let cc = midi(
+        3_000,
+        1,
+        ControlChange {
+            controller: 74,
+            value: 127,
+        },
+    );
+    assert_eq!(stream.midi.push(7, 0, &[cc]), 1);
+    let controls = snapshot(12_000, |tracks| {
+        tracks[1]["midiClips"][0]["controllers"][0]["ctl"] == 74
+    });
+    assert!(
+        controls.manifest()["tracks"][1]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let events = [
+        midi(18_000, 0, on(123, 60)),
+        midi(
+            21_000,
+            0,
+            Expression {
+                note_id: 123,
+                pitch: 60,
+                dimension: ExpressionDimension::Pressure,
+                value: 0.75,
+            },
+        ),
+        midi(30_000, 0, off(123, 60)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), 3);
+    let sustained = snapshot(42_000, |tracks| {
+        tracks[0]["midiClips"][0]["notes"][1]["pitch"] == 60
+    });
+    let notes = &sustained.manifest()["tracks"][0]["midiClips"][0]["notes"];
+    assert_eq!(notes[0]["mpe"]["pressure"], json!([0.125, 0.75]));
+    assert_eq!(notes[1]["mpe"]["pressure"], json!([0.0, 0.75]));
+    assert_eq!(notes[1]["channel"], 3);
+    assert_eq!(
+        sustained.manifest()["tracks"][1]["midiClips"][0]["controllers"][0]["ctl"],
+        74
+    );
+    assert_eq!(
+        stream.midi.push(
+            7,
+            48_000,
+            &[midi(6_000, 0, on(125, 62)), midi(12_000, 0, off(125, 62))]
+        ),
+        2
+    );
+    let replaced = snapshot(66_000, |tracks| {
+        tracks[0]["midiClips"][0]["notes"][0]["pitch"] == 62
+    });
+    assert!(replaced.manifest()["tracks"][1]["midiClips"][0].is_null());
+    let recording = recorder.finish(72_000).unwrap();
+    let recovered = recover(recording.directory()).unwrap();
+    let saved = recovered
+        .commit(&source, source.stamp(), &scratch.path().join("loop.nota"))
+        .unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["midiClips"],
+        replaced.manifest()["tracks"][0]["midiClips"]
+    );
+    assert!(saved.manifest()["tracks"][1]["midiClips"][0].is_null());
+    assert!(source.document().manifest()["tracks"][0]["midiClips"][0].is_null());
+}
+
+#[test]
 fn cc_only_loop_pass_preserves_notes_and_restores_authored_curve() {
     let scratch = tempfile::tempdir().unwrap();
     let base = session(&[TrackKind::Instrument]);

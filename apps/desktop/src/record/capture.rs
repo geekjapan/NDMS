@@ -1672,6 +1672,10 @@ impl Capture {
             && self.arrangement_beat().is_some()
     }
 
+    pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
+        Some((self.recorder.midi_replay(self.now)?, self.rate))
+    }
+
     pub(super) fn arrangement_midi_previews(
         &self,
         session: &ProjectSession,

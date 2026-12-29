@@ -405,6 +405,34 @@ impl Recorder {
         Some(self.previews.as_ref()?.try_lock().ok()?.clone())
     }
 
+    /// A stable playback snapshot. A missed UI poll leaves the current schedule playing.
+    pub fn midi_replay(&self, now: u64) -> Option<crate::MidiReplay> {
+        let passes = self
+            .shared
+            .rolling
+            .get()
+            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let previews = self.previews.as_ref()?.try_lock().ok()?;
+        let lanes: Vec<_> = previews
+            .iter()
+            .filter_map(|p| p.replay.clone())
+            .filter(|events| !events.is_empty())
+            .collect();
+        let latest = previews.iter().filter_map(|p| p.latest_midi(now)).max()?;
+        let held = previews
+            .iter()
+            .flat_map(TakePreview::notes)
+            .any(|n| n.start <= now && n.end.is_none_or(|end| end > now));
+        let last = passes.pass_at(if held { now } else { latest });
+        Some(crate::MidiReplay {
+            lanes,
+            passes,
+            last,
+            latest,
+            replace: self.preview_replace_start(&previews, now),
+        })
+    }
+
     /// A Replace pass only supersedes earlier passes once a key goes down on any armed lane.
     pub fn preview_replace_start(&self, previews: &[TakePreview], now: u64) -> Option<u64> {
         let passes = self

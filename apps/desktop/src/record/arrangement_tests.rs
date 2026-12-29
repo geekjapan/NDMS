@@ -248,7 +248,17 @@ fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
 
 #[test]
 fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
+    verify_loop_replay(false);
+}
+
+#[test]
+fn f0700_a_silent_second_lap_plays_the_recorded_pedal_and_note_expression() {
+    verify_loop_replay(true);
+}
+
+fn verify_loop_replay(expressive: bool) {
     use super::live_midi::tests::event;
+    use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
     let document = ProjectDocument::new()
@@ -287,17 +297,41 @@ fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
     app.playback.play_recording_test_clock();
     let mut pcm = vec![[0.; 2]; 48_000];
     let mut read = 0;
-    let mut events = [(6_000, false), (12_000, true)].into_iter().peekable();
+    let mut events = vec![(6_000, event(0, false)), (12_000, event(0, true))];
+    if expressive {
+        let expression = |dimension, value| MidiEvent {
+            kind: MidiEventKind::Expression {
+                note_id: 1,
+                pitch: 61,
+                dimension,
+                value,
+            },
+            ..event(0, false)
+        };
+        let pedal = |value| MidiEvent {
+            kind: MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            },
+            ..event(0, false)
+        };
+        events.extend([
+            (7_500, expression(ExpressionDimension::Pitch, 12.0)),
+            (8_250, expression(ExpressionDimension::Pressure, 0.5)),
+            (9_000, expression(ExpressionDimension::Timbre, 0.75)),
+            (10_500, pedal(127)),
+            (18_000, pedal(0)),
+        ]);
+        events.sort_by_key(|e| e.0);
+    }
+    let mut events = events.into_iter().peekable();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while read < pcm.len() {
         read += bus.read(&mut pcm[read..]);
-        while let Some(&(frame, released)) = events.peek()
+        while let Some(&(frame, message)) = events.peek()
             && frame <= read as u64
         {
-            assert_eq!(
-                input.push(stamp.generation, frame, &[event(0, released)]),
-                1
-            );
+            assert_eq!(input.push(stamp.generation, frame, &[message]), 1);
             events.next();
         }
         let Phase::Capturing(capture) = &mut app.recording.phase else {
@@ -325,7 +359,7 @@ fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
     );
     assert!(app.recording.midi_takes(session)[0].has_midi_notes());
     stop_take(&mut app, &ctx);
-    let session = &app.workspace.as_ref().unwrap().session;
+    let session = &mut app.workspace.as_mut().unwrap().session;
     assert_eq!(
         session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
             .as_array()
@@ -333,6 +367,25 @@ fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
             .len(),
         1
     );
+    if expressive {
+        let recorded = session.document().manifest().clone();
+        let clip = &recorded["tracks"][0]["midiClips"][0];
+        assert_eq!(clip["controllers"][0]["ctl"], 64);
+        for dimension in ["bend", "pressure", "slide"] {
+            assert!(clip["notes"][0]["mpe"][dimension].is_array());
+        }
+        let reference = render(session.document());
+        for (label, range) in [("bend", 8_000..11_500), ("pedal", 15_000..17_500)] {
+            let difference = range
+                .map(|i| (pcm[24_000 + i][0] - reference[i][0]).abs())
+                .fold(0.0, f32::max);
+            assert!(difference < 0.00001, "{label} differed by {difference}");
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &recorded);
+    }
 }
 
 #[test]

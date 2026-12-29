@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Take and MIDI pass semantics follow Nota ea4778c2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -966,6 +967,90 @@ impl Timeline {
 }
 
 type NoteKey = (u8, u8, u64);
+
+/// Accepted loop events through a capture clock snapshot, shared with the preview worker.
+#[derive(Clone)]
+pub struct MidiReplay {
+    pub(crate) lanes: Vec<Arc<VecDeque<Event>>>,
+    pub(crate) passes: crate::passes::Passes,
+    pub(crate) last: u64,
+    pub(crate) latest: u64,
+    pub(crate) replace: Option<u64>,
+}
+
+impl MidiReplay {
+    pub fn replace_start(&self) -> Option<u64> {
+        self.replace
+    }
+
+    pub fn unchanged_since(&self, previous: &Self) -> bool {
+        self.last == previous.last
+            && self.latest == previous.latest
+            && self.replace == previous.replace
+            && self.lanes.len() == previous.lanes.len()
+            && self
+                .lanes
+                .iter()
+                .zip(&previous.lanes)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Build a temporary playback document. The session and recovery files are untouched.
+    pub fn prepare(
+        &self,
+        document: &ProjectDocument,
+        tempo: &TempoMap,
+        rate: u32,
+    ) -> Result<ProjectDocument, RecordingError> {
+        if self.last >= crate::spool::MAX_TAKES as u64 {
+            return Err(RecordingError::TakeSize);
+        }
+        let timeline = Timeline::new(tempo.clone(), rate);
+        let mut manifest = document.manifest().clone();
+        let tracks = array(&mut manifest["tracks"])?;
+        let mut pass = RecordedPass::default();
+        let mut takes = Vec::new();
+        for index in 0..=self.last {
+            let capture_start = self
+                .passes
+                .capture_start(index)
+                .ok_or(RecordingError::TakeSize)?;
+            takes.push(Take {
+                start_frame: self.passes.arrangement_start(index),
+                capture_start,
+                frame_count: self.passes.capacity(index),
+                audio: Vec::new(),
+            });
+        }
+        let cue = timeline.beat(takes[0].start_frame);
+        let first = self
+            .replace
+            .map_or(0, |frame| self.passes.pass_at(frame) as usize);
+        for lane in &self.lanes {
+            let mut events: Vec<_> = lane
+                .iter()
+                .copied()
+                .filter(|event| event.frame() <= self.latest)
+                .collect();
+            events.sort_by_key(|e| e.frame());
+            let Some(Event::Midi { event, .. }) = events.first() else {
+                continue;
+            };
+            let track = track_as(tracks, event.track, 1)?;
+            MidiLane {
+                events: &events,
+                takes: &takes,
+                timeline: &timeline,
+                first,
+                cue,
+                end: PassEnd::Open,
+            }
+            .place(event.track, track, &mut pass)?;
+        }
+        pass.apply_to(&mut manifest)?;
+        Ok(document.with_session_manifest(manifest)?)
+    }
+}
 
 fn event_range(events: &[Event], start: u64, end: u64) -> &[Event] {
     let first = events.partition_point(|event| event.frame() < start);
