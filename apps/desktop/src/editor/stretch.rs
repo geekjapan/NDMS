@@ -162,7 +162,7 @@ impl Editor {
             .collect();
         let notes: Vec<_> = members.iter().map(|&(_, member)| member).collect();
         let start = grabbed.note.start + offset;
-        let min_length = self.min_note_length(clips, start, false);
+        let min_length = self.min_note_length(clips, false);
         let stretch = Stretch::begin(&notes, start, left, min_length)?;
         let snap = self.grid_settings.snap && !ui.input(|input| input.modifiers.shift);
         let edit_grid = snap.then(|| self.edit_grid(clips.active.target));

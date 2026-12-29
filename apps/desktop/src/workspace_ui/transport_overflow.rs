@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
-use crate::settings::Translation;
+use crate::{midi_monitor::marks, settings::Translation};
 use egui::containers::menu::{MenuButton, MenuConfig};
 use std::sync::Arc;
 
@@ -27,6 +27,7 @@ enum Part {
     Automation,
     Mixer,
     MidiLearn,
+    Controller,
     Remote,
     Dsp,
     Master,
@@ -57,7 +58,7 @@ impl Part {
     }
 }
 
-const BAR_ORDER: [Part; 18] = [
+const BAR_ORDER: [Part; 19] = [
     Loop,
     LoopRecord,
     Tap,
@@ -70,6 +71,7 @@ const BAR_ORDER: [Part; 18] = [
     Automation,
     Mixer,
     MidiLearn,
+    Controller,
     Remote,
     Dsp,
     Master,
@@ -84,6 +86,7 @@ const SHED_ORDER: [Part; BAR_ORDER.len()] = [
     AutomationRecord,
     Tap,
     Key,
+    Controller,
     Remote,
     Follow,
     Automation,
@@ -144,6 +147,7 @@ pub(super) struct Bar<'a> {
     pub now: f64,
     pub mixer_fits: bool,
     pub reveal_mixer: bool,
+    pub readout: Option<Arc<marks::Readout>>,
 }
 
 impl Bar<'_> {
@@ -223,6 +227,7 @@ impl Bar<'_> {
                 .unwrap();
             shed_order[auto..].rotate_left(1);
         }
+        let absent = self.readout.is_none().then_some(Controller);
         let mut remote_label = true;
         let mut shed = 0;
         let rows = loop {
@@ -231,7 +236,7 @@ impl Bar<'_> {
             rows[row].push((Group::Secondary, essential[1]));
             let mut fits = true;
             for (part, width) in BAR_ORDER.into_iter().zip(part_widths) {
-                if shed_order[..shed].contains(&part) {
+                if absent == Some(part) || shed_order[..shed].contains(&part) {
                     continue;
                 }
                 if width_with(&rows[row]) + gap + width > limits[row] {
@@ -256,7 +261,11 @@ impl Bar<'_> {
         };
         Fit {
             rows,
-            hidden: shed_order[..shed].to_vec(),
+            hidden: shed_order[..shed]
+                .iter()
+                .copied()
+                .filter(|part| absent != Some(*part))
+                .collect(),
             remote_label,
             gap,
             quick_width,
@@ -322,6 +331,11 @@ impl Bar<'_> {
             }
             Group::Optional(MidiLearn) => {
                 let _ = ui.button(tr("MIDI Learn"));
+            }
+            Group::Optional(Controller) => {
+                if let Some(readout) = &self.readout {
+                    marks::chip_button(ui, &readout.text(&translation), |_| {});
+                }
             }
             Group::Optional(Remote) => {
                 let _ = ui.add(remote_button(
@@ -863,6 +877,11 @@ impl Bar<'_> {
                     if menu_item {
                         ui.close();
                     }
+                }
+            }
+            Controller => {
+                if let Some(readout) = self.readout.clone() {
+                    marks::chip(ui, self.app, &readout, menu_item);
                 }
             }
             Remote => {

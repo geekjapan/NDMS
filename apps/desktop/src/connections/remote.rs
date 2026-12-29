@@ -10,7 +10,7 @@ use std::{
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_engine::{EffectId, NodeId};
+use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_remote::{
     Access, ApprovedBinding, ArticulationSelection, Client, Fader, HostCapabilities, LocalAddress,
     LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
@@ -22,6 +22,7 @@ use ndms_transport::Transport;
 use super::port_in_use;
 use crate::{
     Workspace,
+    devices_editor::insert_id,
     playback::Playback,
     record::RemoteSlotTake,
     settings::{RemoteListenerPreferences, SessionGridOrientation},
@@ -1079,7 +1080,7 @@ pub(crate) fn preview_commands(
     session: &ProjectSession,
     commands: &[Command],
     mix: &mut Vec<(Fader, f64)>,
-    effects: &mut Vec<(EffectId, u32, f32)>,
+    effects: &mut Vec<EffectTouch>,
 ) {
     for command in commands {
         match *command {
@@ -1091,12 +1092,10 @@ pub(crate) fn preview_commands(
                 index,
                 value,
             } => {
-                if let Some((track, slot)) = session.audio_device_slot(device)
+                if let Some(id) = insert_id(session, device)
                     && let Ok(index) = u32::try_from(index)
                 {
-                    let node = NodeId::Track(track);
-                    let slot = Some(slot);
-                    effects.push((EffectId { node, slot }, index, value as f32));
+                    effects.push((EffectTarget::Insert(id), index, value as f32));
                 }
             }
             _ => {}

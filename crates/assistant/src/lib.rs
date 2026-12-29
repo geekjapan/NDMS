@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod act;
+mod grounded;
 mod manual;
 mod model;
 mod model_act;
@@ -11,12 +12,16 @@ use std::sync::{
 };
 
 pub use act::{ActProposal, Decision, Mode, propose_act};
+pub use grounded::Grounding;
 pub use manual::{
     ManualHit, ManualStep, ManualTopic, ToolDescriptor, ToolSelector, manual_home, manual_passages,
     manual_query_prefix, manual_topic, search_manual, search_manual_in_language,
     search_manual_with_vectors, search_manual_with_vectors_in_language,
 };
-pub use model::{LocalConversation, LocalModel, LocalModelInfo, LocalModelProtocol, ModelReply};
+pub use model::{
+    ApiKey, ChatModel, Conversation, ModelAddress, ModelInfo, ModelProtocol, ModelReply,
+    ModelServer, Patience, ToolSupport,
+};
 pub use model_act::{act_prompt, preview_model_act};
 
 #[derive(Debug, thiserror::Error)]
@@ -31,11 +36,27 @@ pub enum AssistantError {
     ReadOnly,
     #[error("operation is outside the assistant editing scope")]
     DisallowedEdit,
-    #[error("local model requires a numeric loopback socket and a valid model name")]
+    #[error("invalid model server address")]
+    InvalidAddress,
+    #[error("invalid API key")]
+    InvalidKey,
+    #[error("this model server is on another computer and is not allowed yet")]
+    NotAllowed,
+    #[error("invalid model name")]
     InvalidModel,
-    #[error("local model unavailable")]
+    #[error("model server unavailable")]
     ModelUnavailable,
-    #[error("invalid response from local model")]
+    #[error("the model server did not accept the API key")]
+    ModelUnauthorized,
+    #[error("the model server does not have this model")]
+    ModelNotFound,
+    #[error("the model did not answer in time")]
+    ModelTimeout,
+    #[error("the model does not take tools")]
+    ToolsUnsupported,
+    #[error("the model sent an empty reply")]
+    EmptyReply,
+    #[error("invalid response from the model")]
     InvalidModelResponse,
     #[error("the project rejected the proposed edit")]
     ProjectValidation,

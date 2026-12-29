@@ -8,6 +8,7 @@ use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::{GridScale, GridTarget};
+use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{
@@ -46,6 +47,11 @@ pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod transport_learn_tests;
 pub(super) mod transport_overflow;
 mod transport_readouts;
 #[cfg(test)]
@@ -231,18 +237,9 @@ impl Desktop {
         if let Some(scale) = workspace.editor.grid_scale.filter(|_| clip_active) {
             return Some((GridTarget::Clip, scale));
         }
-        let arrangement = &workspace.arrangement;
         Some((
             GridTarget::Arrangement,
-            GridScale {
-                zoom: arrangement.pixels_per_beat,
-                bar: workspace
-                    .song
-                    .meter
-                    .at_beat(arrangement.first_beat)
-                    .marker
-                    .beats_per_bar(),
-            },
+            workspace.arrangement.edit_grid(&workspace.song).scale(),
         ))
     }
 
@@ -254,7 +251,7 @@ impl Desktop {
         let grid = self.settings.current.grid_mut(target);
         grid.apply(id);
         let label = if grid.snap {
-            grid.resolution_label(scale)
+            grid.resolution_label(scale, &tr)
         } else {
             tr.text("Snap off").to_owned()
         };
@@ -279,7 +276,9 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
-        documentation::set_language(ctx, &self.settings.preview().translation());
+        let translation = self.settings.preview().translation();
+        documentation::set_language(ctx, &translation);
+        translation.share(ctx);
         if !self.assistant_visible() {
             self.assistant.end_manual_walk();
         }
@@ -917,6 +916,7 @@ impl Desktop {
             now,
             mixer_fits: false,
             reveal_mixer: false,
+            readout: crate::midi_monitor::marks::readout(ctx),
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
         transport.mixer_fits =
@@ -986,6 +986,7 @@ impl Desktop {
             ))
             .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
         crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
+        transport_menu(&play_button, Transport::Play);
         if play_button.clicked() {
             actions.push(if playing {
                 Action::PlayPause
@@ -1001,6 +1002,7 @@ impl Desktop {
                 self.settings.current.label(ctx, Shortcut::Stop)
             ));
         crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
+        transport_menu(&stop_button, Transport::Stop);
         if stop_button.clicked() {
             actions.push(Action::Stop);
         }
@@ -1037,6 +1039,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
+        transport_menu(&record, Transport::Record);
         crate::connections::assistant_manual::outline(ui, &record, "ui:transport.record");
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
@@ -2282,6 +2285,9 @@ impl Desktop {
             },
         );
         let active = workspace.editor.is_floating() && floating;
+        if active {
+            detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
+        }
         if active && editing {
             detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
@@ -2663,10 +2669,13 @@ impl Desktop {
     }
 
     pub(super) fn device_editing_blocked(&self) -> bool {
+        self.recording.capturing() || self.device_window_blocked()
+    }
+
+    pub(super) fn device_window_blocked(&self) -> bool {
         self.modal.is_some()
             || self.operation_modal_active()
             || self.settings.is_open()
-            || self.recording.capturing()
             || self.after_export.is_some()
             || self.exit_approved
     }
@@ -2720,7 +2729,10 @@ impl Desktop {
                         &mut window_actions,
                     );
                 } else if toggle.is_none() {
-                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    detached_keys::grid(ctx, shortcuts, &mut window_actions);
+                    if !blocked {
+                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    }
                     if let Some(contents) = &contents {
                         palette_action = contents.show(
                             ctx,
@@ -2737,13 +2749,15 @@ impl Desktop {
                                 true,
                             );
                         }
-                        crate::palette::UndoNotice::show(
-                            &mut self.palette_undo,
-                            ctx,
-                            &mut window_actions,
-                            workspace.session.stamp(),
-                            language,
-                        );
+                        if !blocked {
+                            crate::palette::UndoNotice::show(
+                                &mut self.palette_undo,
+                                ctx,
+                                &mut window_actions,
+                                workspace.session.stamp(),
+                                language,
+                            );
+                        }
                     }
                 }
             },
@@ -2752,7 +2766,7 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-        if target != self.device_editor.detached_target() || !palette_available || blocked {
+        if target != self.device_editor.detached_target() || !palette_available {
             if hosting {
                 self.forget_palette_host();
             }
@@ -3287,6 +3301,9 @@ impl Desktop {
 
     fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_monitor
+            .show_page_editor(ctx, session, &self.settings.preview().translation());
         let saved = self.settings.current.remote_listener;
         if self.remote_visible {
             egui::Window::new("Remote Control")
@@ -3301,7 +3318,12 @@ impl Desktop {
         }
     }
 
-    fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
+    pub(crate) fn settings_window(
+        &mut self,
+        ctx: &Context,
+        can_switch: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         if !self.settings.is_open() {
             return;
@@ -3321,6 +3343,8 @@ impl Desktop {
         let was_recording_versions = self.settings.current.record_version_history;
         let remote_listener = self.settings.current.remote_listener;
         let [mcp_kept, _] = self.settings.current.kept_listeners();
+        self.settings.downloads_available = self.downloads.installable_plugins().unwrap_or(0);
+        let mut open_downloads = false;
         self.settings.show(
             ctx,
             can_switch,
@@ -3366,8 +3390,19 @@ impl Desktop {
                     draft.ui_language(),
                     actions,
                 ),
+                ConnectionPage::Downloads => {
+                    open_downloads = self.downloads.show_settings_page(
+                        ui,
+                        self.downloads_visible,
+                        draft.ui_language(),
+                    );
+                }
             },
         );
+        if open_downloads {
+            self.downloads_visible = true;
+            self.settings.close_unchanged(ctx);
+        }
         if let Some(settings) = self.settings.take_settings_restart() {
             actions.push(Action::Transition(Transition::RestartSettings(settings)));
         } else if was_recording_versions && !self.settings.current.record_version_history {
@@ -3375,7 +3410,7 @@ impl Desktop {
         }
     }
 
-    fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    pub(crate) fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut visible = self.mcp.visible;
         if !visible {
             return;
@@ -4268,7 +4303,11 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
         Some(Ok(_)) => {}
     }
     for warning in &workspace.song.warnings {
-        ui.label(RichText::new(warning).size(12.0).color(WARNING));
+        ui.label(
+            RichText::new(language.text(warning))
+                .size(12.0)
+                .color(WARNING),
+        );
     }
     for (reference, error) in &workspace.assets.waveforms {
         if let Err(error) = error {
@@ -4457,11 +4496,11 @@ impl crate::McpSettings {
             "Local clients can read and edit the open project while the server is on.",
         ));
         ui.add_space(8.0);
-        let endpoint = if let Some(server) = &self.server {
+        let endpoint = if let Some(server) = &mut self.server {
             let endpoint = format!("http://{}/mcp", server.local_addr());
             property(ui, "Toolsets", &self.toolsets);
-            if self.allow_transport {
-                ui.label(secondary("Playback commands allowed"));
+            if allow_transport(ui, &mut self.allow_transport) {
+                server.enable_transport_commands(self.allow_transport);
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
@@ -4529,8 +4568,7 @@ impl crate::McpSettings {
                     });
                     ui.end_row();
                 });
-            ui.checkbox(&mut self.allow_transport, "Allow playback commands")
-                .on_hover_text("Allow local clients to play, stop, and seek.");
+            allow_transport(ui, &mut self.allow_transport);
             ui.label(secondary(tr(
                 "It stays on for each project you open and starts with NDMS until you stop it. \
                  Optional access is granted again each time.",
@@ -4561,6 +4599,12 @@ impl crate::McpSettings {
             ui.label(RichText::new(error).color(DANGER));
         }
     }
+}
+
+fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
+    ui.checkbox(allowed, "Allow playback commands")
+        .on_hover_text("Allow local clients to play, stop, and seek.")
+        .changed()
 }
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {

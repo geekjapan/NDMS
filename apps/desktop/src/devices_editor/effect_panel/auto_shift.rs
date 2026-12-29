@@ -461,11 +461,7 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.weak("No note held");
         }
     }
-    if let Some(track) = panel
-        .session
-        .audio_device_slot(panel.card.id)
-        .and_then(|(index, _)| panel.session.track_id(index))
-    {
+    if let Some(track) = panel.owner() {
         let label = ui.label("MIDI from");
         if let Some(command) = super::super::sidechain::effect(
             ui,
