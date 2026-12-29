@@ -61,11 +61,12 @@ fn f2204_physical_reports_the_patch_without_inventing_measured_partials() {
         );
         assert_eq!(bad["result"]["isError"], true);
         assert_eq!(recent(&bad), recent(&original));
-        let edited=result(&client.tool("set_device_params",json!({"device":device,"raw":[
+        let args = json!({"device":device,"raw":[
             {"id":"malletvol","value":0},{"id":"r2on","value":1},{"id":"r2type","value":1},
             {"id":"structure","value":0},{"id":"r2tune","value":0.25},{"id":"tune","value":0.75},
             {"id":"fine","value":0.625},{"id":"mono","value":1},{"id":"resmix","value":0.25}
-        ]}),Some(recent(&original))));
+        ]});
+        let edited = result(&client.tool("set_device_params", args, Some(recent(&original))));
         assert_eq!(
             edited["readouts"]["summary"],
             "Mono · no exciter (silent) → res 1 marimba ring 849 ms → res 2 pipe ring 849 ms -12.0 st (mix 100/50) · tune +12 st +25 c · note off 569 ms · vol 80 %"
@@ -120,6 +121,11 @@ fn f2204_pendulum_without_scope_matches_the_empty_managed_snapshot() {
     with_instrument(8, |client, device| {
         let profile = describe(client, &device, "nota-pendulum");
         assert_eq!(profile["readouts"].as_array().unwrap().len(), 13);
+        assert_eq!(profile["values"].as_array().unwrap().len(), 14);
+        assert_eq!(profile["values"][0]["type"], "integer");
+        assert_eq!(profile["values"][1]["type"], "number");
+        assert_eq!(profile["values"][3]["type"], "string");
+        assert_eq!(profile["values"][13]["type"], "boolean");
         let state = result(&client.tool("get_device_state", json!({"device":device}), None));
         assert!(state["parameters"].is_null());
         let r = &state["readouts"];
@@ -177,5 +183,187 @@ fn f2204_pendulum_reset_is_momentary_and_does_not_displace_undo_or_redo() {
         }
         result(&client.tool("redo", json!({}), None));
         assert_eq!(result(&read()), edited);
+    });
+}
+
+#[test]
+fn f2204_pendulum_named_edit_combines_clock_choices_with_raw_in_one_history_step() {
+    with_instrument(8, |client, device| {
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let original = read();
+        let edited = result(&client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{
+            "balls":6,"ratePercent":-64,"sync":false,"division":"1/16","freeSeconds":1.8,
+            "motion":"Bounce","quantize":"1/8","sort":"down","spreadPercent":37,
+            "hold":true,"firstNote":true,"wave":"Sqr","scale":"F# minor penta","restart":true
+        },"raw":[{"id":"fm","value":0.65},{"id":"tone","value":0.7}]}),
+            Some(recent(&original)),
+        ));
+        assert_eq!(
+            edited["readouts"]["summary"],
+            "6 balls · sync 1/16 · bounce · rate -64 % (reverse) · spread 37 % · sort down · quantize 1/8 · hold · restart on first note → sqr bright · bright 40 % · fm 65 % · env 3 ms / 109 ms / 148 ms, note 195 ms · detune 4 c · pan 35 % · humanize 20 % · scale F# minor penta · vol 80 %"
+        );
+        assert!(edited["parameters"].is_null());
+        let after = result(&read());
+        assert_eq!(after["readouts"], edited["readouts"]);
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(result(&read()), result(&original));
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(result(&read()), after);
+    });
+}
+
+fn param(state: &Value, id: &str) -> f32 {
+    state["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap()["value"]
+        .as_f64()
+        .unwrap() as f32
+}
+
+#[test]
+fn f2204_pendulum_clock_precedence_clamping_and_scale_off_preserve_other_controls() {
+    with_instrument(8, |client, device| {
+        let edit = |values: Value, raw: Value| {
+            let reply = result(&client.tool(
+                "set_device_params",
+                json!({"device":device,"values":values,"raw":raw}),
+                None,
+            ));
+            let state = result(&client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            ));
+            assert_eq!(reply["readouts"], state["readouts"]);
+            state
+        };
+        let free = edit(
+            json!({"freeSeconds":"0.5","division":"1/4","ratePercent":0,"balls":-1,"spreadPercent":110,
+            "firstNote":true,"scale":" G#  miNor pEnta ","wave":" GLAss ","motion":" ease ","sort":"DOWN","quantize":"off"}),
+            Value::Null,
+        );
+        assert_eq!(param(&free, "sync"), 0.);
+        assert_eq!(param(&free, "division"), 0.5);
+        assert_eq!(param(&free, "freerate"), (5_f64.ln() / 40_f64.ln()) as f32);
+        assert_eq!(param(&free, "scalemode"), 1.);
+        assert_eq!(param(&free, "root"), 8. / 11.);
+        assert!(free["readouts"]["summary"].as_str().unwrap().starts_with(
+            "2 balls · free 500 ms · ease · rate stopped · spread 100 % · sort down · quantize Off"
+        ));
+        let sync = edit(
+            json!({"sync":true,"freeSeconds":40,"scale":"off","wave":null,"balls":"77",
+            "ratePercent":-111,"firstNote":null}),
+            Value::Null,
+        );
+        for (id, v) in [
+            ("sync", 1.),
+            ("freerate", 1.),
+            ("rate", 0.),
+            ("balls", 1.),
+            ("wave", 0.25),
+            ("firstnote", 1.),
+            ("scalemode", 0.),
+            ("root", 8. / 11.),
+        ] {
+            assert_eq!(param(&sync, id), v, "{id}");
+        }
+        let raw = edit(
+            json!({"division":"1/8","freeSeconds":0,"sync":false,"wave":"Saw","ratePercent":113,"restart":true}),
+            json!([{"id":"wave","value":1.},{"index":2,"value":0.},{"id":"reset","value":0.}]),
+        );
+        for (id, v) in [
+            ("division", 0.75),
+            ("freerate", 0.),
+            ("sync", 0.),
+            ("rate", 1.),
+            ("wave", 1.),
+            ("reset", 0.),
+        ] {
+            assert_eq!(param(&raw, id), v, "{id}");
+        }
+    });
+}
+
+#[test]
+fn f2204_invalid_pendulum_batches_and_stale_restarts_do_not_change_history() {
+    with_instrument(8, |client, device| {
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let before = read();
+        for (values, raw, fields) in [
+            (
+                json!({"hold":true,"restart":true,"unknown":null,"sync":"yes","balls":2.5,"sort":" up ","wave":"Square",
+                "motion":"erratic","scale":"Eb minor","quantize":"1/4","division":"1/32","ratePercent":"NaN"}),
+                Value::Null,
+                &[
+                    "unknown",
+                    "sync",
+                    "balls",
+                    "sort",
+                    "wave",
+                    "motion",
+                    "scale",
+                    "quantize",
+                    "division",
+                    "ratePercent",
+                ][..],
+            ),
+            (
+                json!({"balls":7,"restart":true}),
+                json!([{"id":"tone","value":1.1}]),
+                &["raw[0]"][..],
+            ),
+            (
+                json!({"scale":"C off","restart":1,"firstNote":0}),
+                Value::Null,
+                &["scale", "restart", "firstNote"][..],
+            ),
+        ] {
+            let rejected = client.tool(
+                "set_device_params",
+                json!({"device":device,"values":values,"raw":raw}),
+                Some(recent(&before)),
+            );
+            assert_eq!(rejected["result"]["isError"], true);
+            let message = rejected["result"]["content"][0]["text"].as_str().unwrap();
+            for name in fields {
+                assert!(message.contains(name), "{message}")
+            }
+            assert_eq!(recent(&rejected), recent(&before));
+            assert_eq!(result(&read()), result(&before));
+        }
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+        let ok = client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{"balls":3}}),
+            Some(recent(&before)),
+        );
+        result(&ok);
+        let stale = client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{"balls":5,"restart":true}}),
+            Some(recent(&before)),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(recent(&stale), recent(&ok));
+        assert_eq!(param(&result(&read()), "balls"), 0.25);
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(result(&read()), result(&before));
     });
 }

@@ -93,9 +93,20 @@ fn session() -> (ProjectSession, TrackId) {
 
 fn stage(session: &mut ProjectSession, track: TrackId) -> DeviceParameterEdit {
     let mut staged = None;
-    edit_parameters(&json!({"device":{"track":track,"chain":"instrument"},"raw":[{"id":"hold","value":1},{"id":"reset","value":1}]}),
-        session,session.stamp(),crate::TransportView::default(),&Default::default(),
-        |_,edit|{staged=Some(edit);Ok(())}).unwrap();
+    let args = json!({"device":{"track":track,"chain":"instrument"},
+        "values":{"hold":true,"restart":true}});
+    edit_parameters(
+        &args,
+        session,
+        session.stamp(),
+        crate::TransportView::default(),
+        &Default::default(),
+        |_, edit| {
+            staged = Some(edit);
+            Ok(())
+        },
+    )
+    .unwrap();
     staged.unwrap()
 }
 

@@ -21,6 +21,9 @@ use super::{
     twin::{NAMES, note_name},
 };
 
+mod edit;
+pub(super) use edit::changes;
+
 const MODES: &[&str] = &[
     "Off",
     "Major",
@@ -39,6 +42,16 @@ const READ_GUIDE: &str = concat!(
     "direction, the note it sits on, seconds to the wall ahead (-1 = stopped), its own rate (% of full speed, negative ",
     "= reverse) and whether it just fired. BarNotes lists the generated notes on the bar's 1/16 grid (Bar = this or ",
     "last).",
+);
+const SET_GUIDE: &str = concat!(
+    "Shape a Nota Pendulum track (kind 8) in musical terms; every argument is optional and only the given ones change. ",
+    "balls 2..6; ratePercent -100..100 (0 stops, negative reverses); sync true = a swing takes a note division ",
+    "(division \"1/1\", \"1/2\", \"1/4\", \"1/8\", \"1/16\"), false = freeSeconds 0.1..4 per swing; motion Linear | Pendulum | ",
+    "Ease | Bounce; quantize Off | 1/16 | 1/8; sort up | down; spreadPercent 0..100 (the balls drift apart); hold / ",
+    "firstNote on/off; wave Keys | Glass | Saw | Sqr | Bell; scale \"Off\" or \"<root> <mode>\" with mode major | minor | ",
+    "dorian | mixolydian | minor penta (e.g. \"A minor penta\"); restart = restart every ball now. Returns the new ",
+    "summary, or an error line naming the value it could not use. Voice / envelope / spread details: set_device_params ",
+    "raw id with the get_device_state guide.",
 );
 const GUIDE: &str = concat!(
     "All params are normalized 0..1 (set_device_params raw id). Hold a chord: the balls swing across it and every chord ",
@@ -90,7 +103,13 @@ pub(super) fn take_restart(changes: &mut Vec<(usize, f64)>) -> bool {
 }
 
 pub(super) fn profile() -> Value {
-    Profile::Pendulum.info(READ_GUIDE, None, json!([]), READOUTS, json!([]))
+    Profile::Pendulum.info(
+        READ_GUIDE,
+        Some(SET_GUIDE),
+        edit::specs(),
+        READOUTS,
+        json!([]),
+    )
 }
 
 fn summary(get: impl Fn(&str) -> f64, count: usize) -> String {

@@ -1073,20 +1073,17 @@ pub(crate) fn edit_parameters(
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else {
-        let mut changes =
-            if target.instrument_profile() == Some(Profile::Keys) && !args["values"].is_null() {
-                keys::changes(&parameters, &args["values"], &args["raw"])?
-            } else {
-                parameter_changes(
-                    target.has_eq3_profile(),
-                    &parameters,
-                    &args["values"],
-                    &args["raw"],
-                )?
-            };
-        if target.instrument_profile() == Some(Profile::Pendulum)
-            && pendulum::take_restart(&mut changes)
-        {
+        let profile = target.instrument_profile();
+        let values = &args["values"];
+        let raw = &args["raw"];
+        let mut changes = match profile {
+            Some(Profile::Keys) if !values.is_null() => keys::changes(&parameters, values, raw)?,
+            Some(Profile::Pendulum) if !values.is_null() => {
+                pendulum::changes(&parameters, values, raw)?
+            }
+            _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
+        };
+        if profile == Some(Profile::Pendulum) && pendulum::take_restart(&mut changes) {
             restart = Some(target.address.track);
         }
         changes
@@ -1144,7 +1141,7 @@ pub(crate) fn edit_parameters(
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (!sampler::supports(&staged) || args["values"].is_null())
-        && (staged.instrument_profile() != Some(Profile::Keys) || args["values"].is_null());
+        && (staged.instrument_profile().is_none() || args["values"].is_null());
     let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
     if !commands.is_empty() {
         apply(
