@@ -327,6 +327,61 @@ fn compensation_is_sample_exact_across_partitions_and_reset() {
 }
 
 #[test]
+fn ordinary_compensation_reaches_cue_and_pre_fader_send_before_the_return() {
+    for explicit in [false, true] {
+        let mut tracks = json!([
+            {"volume":0, "cue":true, "sends":[0.5], "sendPre":[true]},
+            {"mute":true},
+            {"type":2, "returnIndex":0, "pan":-1}
+        ]);
+        if explicit {
+            tracks[0]["mainOutput"] = json!(-2);
+        }
+        for block in [1, 7, 64] {
+            let mut mixer = Mixer::prepare(
+                &document(tracks.clone()),
+                &TempoMap::constant(120.0).unwrap(),
+                48_000,
+                block,
+                |id| usize::from(id == NodeId::Track(1)) * 16,
+            )
+            .unwrap();
+            let cue_at = if explicit { 0 } else { 16 };
+            let wet_at = cue_at + 16;
+            assert_eq!(mixer.main_latency(), 16);
+            assert_eq!(mixer.output_latency(), wet_at);
+            assert_eq!(mixer.cue_latency(), cue_at);
+            let mut main = [[0.0; 2]; 48];
+            let mut cue = [[0.0; 2]; 48];
+            let pulse = |track, start, frames: &mut [Frame]| {
+                if track == 0 && start == 0 {
+                    frames[0] = [0.5, 0.0];
+                }
+            };
+            mixer.process(0, &mut main, Some(&mut cue), pulse, |_, _, _, _| {});
+            let mut expected = [[0.0; 2]; 48];
+            expected[wet_at] = [0.25, 0.0];
+            assert_eq!(main, expected);
+            expected[wet_at] = [0.0; 2];
+            expected[cue_at] = [0.5, 0.0];
+            assert_eq!(cue, expected);
+
+            mixer.process(0, &mut main[..1], None, pulse, |_, _, _, _| {});
+            mixer.reset();
+            mixer.process(
+                500,
+                &mut main,
+                Some(&mut cue),
+                |_, _, _| {},
+                |_, _, _, _| {},
+            );
+            assert_eq!(main, [[0.0; 2]; 48]);
+            assert_eq!(cue, [[0.0; 2]; 48]);
+        }
+    }
+}
+
+#[test]
 fn muted_and_solo_excluded_paths_still_set_the_main_arrival() {
     for tracks in [json!([{"mute":true}, {}]), json!([{}, {"solo":true}])] {
         for latency in [4, 0] {
