@@ -625,6 +625,8 @@ impl Instrument {
             instrument
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
         }
+        // The audio thread holds controls without allocating.
+        (instrument.previewed).reserve_exact(instrument.control_values.len());
         Ok(instrument)
     }
 

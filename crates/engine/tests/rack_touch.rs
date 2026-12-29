@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A value held in the editor must play like a project saved with that value,
-//! wherever the rack or the Rhythm voice sits in the graph.
+//! wherever the device, the rack or the Rhythm voice sits in the graph.
 
 use ndms_engine::{EffectTarget, NodeId, RackAddress, RackControl, Renderer};
 use ndms_instruments::with_parameter_value;
@@ -98,6 +98,8 @@ fn synth(parameter: usize, value: f32) -> Payload {
 struct Song {
     instrument: (i32, Vec<u8>),
     midi: Option<RackState>,
+    /// Parameters of one MIDI Velocity device in front of the instrument.
+    velocity: Option<Value>,
     insert: Option<RackState>,
     master: Option<RackState>,
     lanes: Value,
@@ -112,6 +114,7 @@ impl Song {
         Self {
             instrument: (kind, state),
             midi: None,
+            velocity: None,
             insert: None,
             master: None,
             lanes: json!([]),
@@ -134,7 +137,11 @@ impl Song {
                 .map(|rack| json!({key: kind, "state": store(&rack.encode().unwrap())}))
                 .collect()
         };
-        let midi = racks(&self.midi, "kind", 6);
+        let mut midi = racks(&self.midi, "kind", 6);
+        if let Some(params) = &self.velocity {
+            // A bypassed device in front keeps its place in the chain.
+            midi = json!([{"kind":2,"bypassed":true},{"kind":4,"params":params}]);
+        }
         let insert = racks(&self.insert, "builtinKind", 5);
         let master = racks(&self.master, "builtinKind", 5);
         let notes: Vec<_> = [60, 36]
@@ -273,6 +280,72 @@ fn held_controls_reach_racks_at_every_place_in_the_graph() {
             0,
             0.9,
         );
+    }
+}
+
+/// Synth's cutoff, both axes of the Flux vector pad and the Keys hardness.
+#[test]
+fn a_held_instrument_control_plays_like_the_saved_instrument() {
+    let target = EffectTarget::Instrument { track: 0 };
+    let index = |kind, id| {
+        let known = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .unwrap();
+        known.parameters.iter().position(|p| p.id == id).unwrap()
+    };
+    for (kind, id, value) in [
+        (0, "cutoff", 0.2),
+        (11, "vecx", 0.9),
+        (11, "vecy", 0.9),
+        (16, "hard", 0.95),
+    ] {
+        let parameter = index(kind, id);
+        let state = |value| with_parameter_value(kind, None, parameter, value).unwrap();
+        check(
+            id,
+            &Song::plain(kind, state(0.6)),
+            &Song::plain(kind, state(value)),
+            target,
+            parameter as u32,
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_held_midi_effect_control_plays_like_the_saved_device() {
+    let song = |drive: f32| Song {
+        velocity: Some(json!([drive])),
+        ..Song::plain(0, Vec::new())
+    };
+    let target = EffectTarget::Midi { track: 0, slot: 1 };
+    check("velocity", &song(1.), &song(4.), target, 0, 4.);
+}
+
+/// A lane goes on under the hold and is heard again after release.
+#[test]
+fn a_released_instrument_control_returns_to_its_lane() {
+    let mut song = Song::plain(0, Vec::new());
+    song.lanes = json!([{"target":3,"pluginParamId":"cutoff",
+        "points":[{"beat":0.,"value":0.1},{"beat":1.,"value":1.}]}]);
+    let mut live = song.prepare();
+    let mut lane = song.prepare();
+    let target = EffectTarget::Instrument { track: 0 };
+    let index = live
+        .effect_parameter_previews()
+        .position(|(id, parameter, _)| id == target && parameter == 5)
+        .unwrap();
+    assert_eq!(render(&mut live, 20), render(&mut lane, 20));
+    live.set_effect_parameter_preview(index, Some(0.));
+    assert_ne!(render(&mut live, 30), render(&mut lane, 30));
+    live.set_effect_parameter_preview(index, None);
+    // The filter needs a moment to forget the held value.
+    render(&mut live, 200);
+    render(&mut lane, 200);
+    let (live, lane) = (render(&mut live, 20), render(&mut lane, 20));
+    for (live, lane) in live.iter().flatten().zip(lane.iter().flatten()) {
+        assert!((live - lane).abs() < 1e-4, "{live} {lane}");
     }
 }
 

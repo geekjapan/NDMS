@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Editor holds on rack controls, rack children and Rhythm voice inserts.
+//! Editor holds on instruments, MIDI effects, rack controls, rack children and Rhythm voice
+//! inserts.
 
 use ndms_effects::Effect;
 use ndms_racks::RackControl;
@@ -43,6 +44,9 @@ impl Effects {
             };
             let node = NodeId::Track(track);
             if let TrackInstrument::Leaf(leaf) = &source.instrument {
+                for index in leaf.preview_controls() {
+                    register(EffectTarget::Instrument { track }, index as u32, 0.0..=1.0);
+                }
                 leaf.visit_rhythm_effects(|voice, slot, effect: &Effect| {
                     for (parameter, range) in effect.preview_controls() {
                         let target = EffectTarget::RhythmVoice { track, voice, slot };
@@ -62,6 +66,14 @@ impl Effects {
                     });
                 });
             }
+            source.chain.visit_leaves(|slot, kind| {
+                for (index, info) in
+                    (0..kind.param_count()).filter_map(|i| Some((i, kind.param(i)?)))
+                {
+                    let target = EffectTarget::Midi { track, slot };
+                    register(target, index as u32, info.min..=info.max);
+                }
+            });
             source.chain.visit_racks(|slot, rack| {
                 rack.visit_controls(|control, parameter, range| {
                     let target = target(node, RackAddress::Midi(slot), control);

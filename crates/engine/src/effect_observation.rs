@@ -19,6 +19,15 @@ pub enum EffectTarget {
         rack: RackAddress,
         control: RackControl,
     },
+    /// The built-in instrument of a track, which is not in a rack.
+    Instrument {
+        track: usize,
+    },
+    /// A built-in MIDI effect of a track, which is not in a rack.
+    Midi {
+        track: usize,
+        slot: usize,
+    },
     /// An insert on one voice of a track's Rhythm instrument.
     RhythmVoice {
         track: usize,

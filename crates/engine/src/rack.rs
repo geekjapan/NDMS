@@ -3,7 +3,7 @@
 use ndms_effects::{ProcessContext, Processor};
 use ndms_instruments::{Instrument, MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiTimeline};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind};
 use ndms_project::ProjectDocument;
 use ndms_racks::{InstrumentRack, MidiRack, RackKind, RackState};
 use ndms_transport::{MeterMap, TempoMap};
@@ -697,6 +697,17 @@ impl TrackMidi {
                 None
             }
         })
+    }
+
+    pub(crate) fn visit_leaves(&self, mut visit: impl FnMut(usize, MidiEffectKind)) {
+        for stage in &self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                let kinds = (0..).map_while(|index| chain.kind(index));
+                for (index, kind) in kinds.enumerate() {
+                    visit(first + index, kind);
+                }
+            }
+        }
     }
 
     pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
