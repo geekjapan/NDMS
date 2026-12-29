@@ -109,3 +109,20 @@ fn external_midi_channels_and_role_rebind_survive_history_and_reopen() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &moved);
 }
+
+#[test]
+fn external_midi_cannot_become_a_rack_chain_instrument() {
+    let document = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":19,"externalMidi":{"outputUid":"-7","channel":8}}}]
+    })).unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .group_devices(stamp, session.track_id(0), (-1, 0), true, (-1, 0))
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+}

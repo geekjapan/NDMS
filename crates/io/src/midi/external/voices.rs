@@ -4,19 +4,23 @@
 use ndms_engine::{ExpressionDimension, ExternalMidiEvent, MidiEventKind, PedalRoutes};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy)]
-struct Member {
-    note: u64,
-    released: bool,
+#[derive(Default)]
+pub(super) struct Zone {
+    configured: bool,
+    dirty: u16,
 }
 
 pub(super) struct Voices {
     pub(super) fixed: Option<u8>,
-    notes: BTreeMap<(u64, u8), u8>,
-    held: [[u8; 128]; 16],
+    notes: BTreeMap<(u64, u8), u16>,
+    held: [[u16; 128]; 16],
     pedals: [u8; 16],
     pedal_routes: [PedalRoutes; 2],
-    mpe: [Option<Member>; 16],
+    // Overlapping strikes of a pitch share one member until its last release.
+    member: [u8; 128],
+    uses: [u8; 16],
+    sustained: u16,
+    lru: [u8; 15],
 }
 
 impl Voices {
@@ -27,16 +31,19 @@ impl Voices {
             held: [[0; 128]; 16],
             pedals: [0; 16],
             pedal_routes: Default::default(),
-            mpe: [None; 16],
+            member: [0; 128],
+            uses: [0; 16],
+            sustained: 0,
+            lru: std::array::from_fn(|i| i as u8 + 1),
         }
     }
 
     pub(super) fn members(&self) -> u16 {
-        self.mpe
+        self.uses
             .iter()
             .enumerate()
-            .fold(0, |mask, (channel, member)| {
-                mask | (u16::from(member.is_some()) << channel)
+            .fold(self.sustained, |mask, (channel, &uses)| {
+                mask | (u16::from(uses != 0) << channel)
             })
     }
 
@@ -44,7 +51,7 @@ impl Voices {
         &mut self,
         event: ExternalMidiEvent,
         occupied: u16,
-        configured: &mut bool,
+        zone: &mut Zone,
         send: &mut impl FnMut(u32) -> bool,
     ) -> bool {
         use MidiEventKind::*;
@@ -65,11 +72,6 @@ impl Voices {
             kind => kind,
         };
         let master = self.fixed.unwrap_or(0);
-        let note_channel = |note| {
-            self.mpe.iter().position(|member| {
-                member.is_some_and(|member| member.note == note && !member.released)
-            })
-        };
         let (status, ch, a, b) = match kind {
             AllNotesOff => return self.release(send),
             NoteOn {
@@ -77,36 +79,47 @@ impl Voices {
                 pitch,
                 velocity,
             } if pitch < 128 && velocity > 0.0 => {
+                let member = self.member[usize::from(pitch)];
                 let channel = if let Some(channel) = self.fixed {
-                    let count = self.notes.entry((note_id, pitch)).or_default();
-                    *count = count.saturating_add(1);
                     channel
+                } else if member != 0 {
+                    member
                 } else {
-                    let available = !(occupied | self.members());
-                    if available == 0 {
+                    let busy = occupied | self.members();
+                    // If every member is in use, share the oldest one on this route.
+                    let Some(index) = self
+                        .lru
+                        .iter()
+                        .position(|&ch| busy & (1 << ch) == 0)
+                        .or_else(|| self.lru.iter().position(|&ch| occupied & (1 << ch) == 0))
+                    else {
                         return true;
-                    }
-                    if !*configured {
+                    };
+                    if !zone.configured {
                         for (cc, value) in [(101, 0), (100, 6), (6, 15), (101, 127), (100, 127)] {
                             if !send(word(0xb0, cc, value)) {
                                 return false;
                             }
                         }
-                        *configured = true;
+                        zone.configured = true;
                     }
-                    let channel = available.trailing_zeros() as u8;
-                    if !send(word(0xe0 | channel, 0, 64))
-                        || !send(word(0xd0 | channel, 0, 0))
-                        || !send(word(0xb0 | channel, 74, 64))
-                    {
-                        return false;
+                    let channel = self.lru[index];
+                    self.lru[index..].rotate_left(1);
+                    if busy & (1 << channel) == 0 && zone.dirty & (1 << channel) != 0 {
+                        if !send(word(0xe0 | channel, 0, 64))
+                            || !send(word(0xd0 | channel, 0, 0))
+                            || !send(word(0xb0 | channel, 74, 64))
+                        {
+                            return false;
+                        }
+                        zone.dirty &= !(1 << channel);
                     }
-                    self.mpe[usize::from(channel)] = Some(Member {
-                        note: note_id,
-                        released: false,
-                    });
+                    self.member[usize::from(pitch)] = channel;
+                    self.uses[usize::from(channel)] += 1;
                     channel
                 };
+                let count = self.notes.entry((note_id, pitch)).or_default();
+                *count = count.saturating_add(1);
                 (
                     0x90,
                     channel,
@@ -119,22 +132,14 @@ impl Voices {
                 pitch,
                 velocity,
             } if pitch < 128 => {
-                if self.fixed.is_some() {
-                    let Some(count) = self.notes.get_mut(&(note_id, pitch)) else {
-                        return true;
-                    };
-                    *count -= 1;
-                    if *count == 0 {
-                        self.notes.remove(&(note_id, pitch));
-                    }
-                }
-                let ch = match self
-                    .fixed
-                    .or_else(|| note_channel(note_id).map(|ch| ch as u8))
-                {
-                    Some(ch) => ch,
-                    None => return true,
+                let Some(count) = self.notes.get_mut(&(note_id, pitch)) else {
+                    return true;
                 };
+                *count -= 1;
+                if *count == 0 {
+                    self.notes.remove(&(note_id, pitch));
+                }
+                let ch = self.fixed.unwrap_or(self.member[usize::from(pitch)]);
                 (0x80, ch, pitch, velocity)
             }
             ControlChange { controller, value } | AddressedPedal { controller, value } => {
@@ -162,15 +167,20 @@ impl Voices {
                 value,
             } => {
                 let pressure = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
-                let Some(ch) = note_channel(note_id).map(|ch| ch as u8) else {
+                if self.fixed.is_some() {
                     return dimension != ExpressionDimension::Pressure
                         || send(word(0xa0 | master, pitch, pressure));
-                };
+                }
+                if !self.notes.contains_key(&(note_id, pitch)) {
+                    return true;
+                }
+                let ch = self.member[usize::from(pitch)];
+                zone.dirty |= 1 << ch;
                 match dimension {
                     ExpressionDimension::Pressure => (0xd0, ch, pressure, 0),
                     ExpressionDimension::Timbre => (0xb0, ch, 74, pressure),
                     ExpressionDimension::Pitch => {
-                        let bend = (8192.0 + (value / 48.0).clamp(-1.0, 1.0) * 8192.0)
+                        let bend = (((value / 48.0).clamp(-1.0, 1.0) + 1.0) * 8191.5)
                             .round()
                             .clamp(0.0, 16383.0) as u16;
                         (0xe0, ch, bend as u8 & 127, (bend >> 7) as u8)
@@ -187,23 +197,19 @@ impl Voices {
             0x90 => self.held[ch][usize::from(a)] = self.held[ch][usize::from(a)].saturating_add(1),
             0x80 => {
                 self.held[ch][usize::from(a)] = self.held[ch][usize::from(a)].saturating_sub(1);
-                if self.pedals[0] & 3 != 0 {
-                    if let Some(member) = &mut self.mpe[ch] {
-                        member.released = true;
+                if self.fixed.is_none() && self.held[ch][usize::from(a)] == 0 {
+                    self.member[usize::from(a)] = 0;
+                    self.uses[ch] -= 1;
+                    if self.pedals[0] & 3 != 0 {
+                        self.sustained |= 1 << ch;
                     }
-                } else {
-                    self.mpe[ch] = None;
                 }
             }
             0xb0 => {
                 if let Some(bit) = [64, 66, 67].iter().position(|cc| *cc == a) {
                     self.pedals[ch] = (self.pedals[ch] & !(1 << bit)) | (u8::from(b >= 64) << bit);
                     if ch == 0 && self.pedals[0] & 3 == 0 {
-                        for member in &mut self.mpe {
-                            if member.is_some_and(|member| member.released) {
-                                *member = None;
-                            }
-                        }
+                        self.sustained = 0;
                     }
                 } else if matches!(a, 120 | 123) {
                     // A channel-mode message on the MPE master also releases its members.
@@ -238,7 +244,9 @@ impl Voices {
                 }
             }
         }
-        self.mpe.fill(None);
+        self.member.fill(0);
+        self.uses.fill(0);
+        self.sustained = 0;
         self.notes.clear();
         self.pedal_routes.fill(PedalRoutes::default());
         true

@@ -20,7 +20,7 @@ use ndms_engine::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::{MidiEvent, MidiOutput};
-use voices::Voices;
+use voices::{Voices, Zone};
 
 const IDLE: Duration = Duration::from_millis(1);
 const PROBE: Duration = Duration::from_millis(250);
@@ -336,7 +336,7 @@ impl Recovery {
 
 struct Device<P> {
     output: Option<P>,
-    configured: bool,
+    zone: Zone,
     used: u16,
     probe: Instant,
     recovery: Recovery,
@@ -345,7 +345,7 @@ struct Device<P> {
 impl<P: ExternalMidiPort> Device<P> {
     fn disconnect(&mut self, gate: &Gate, routes: &mut [Route]) {
         self.output = None;
-        self.configured = false;
+        self.zone = Zone::default();
         self.probe = Instant::now() + PROBE;
         if gate.failed.swap(true, AcqRel) {
             return;
@@ -435,19 +435,26 @@ impl<P: ExternalMidiPort> Device<P> {
                 .iter()
                 .chain(after.iter())
                 .fold(fixed, |mask, other| mask | other.voices.members());
+            let mut emitted = false;
             let sent = self.output.as_mut().is_some_and(|port| {
                 route
                     .voices
-                    .deliver(message.event, occupied, &mut self.configured, &mut |word| {
+                    .deliver(message.event, occupied, &mut self.zone, &mut |word| {
                         if !port.send(word) {
                             return false;
                         }
+                        emitted = true;
                         self.used |= 1 << ((word >> 16) & 15);
                         true
                     })
             });
-            if !sent {
+            if !sent
+                || (!emitted
+                    && matches!(message.event.kind, MidiEventKind::NoteOn {velocity, ..} if velocity > 0.0))
+            {
                 route.status.dropped.fetch_add(1, Relaxed);
+            }
+            if !sent {
                 self.disconnect(gate, routes);
                 return;
             }
@@ -458,7 +465,7 @@ impl<P: ExternalMidiPort> Device<P> {
 fn dispatch<P: ExternalMidiPort>(gate: &Gate, mut open: impl FnMut() -> Option<P>) {
     let mut device = Device {
         output: None,
-        configured: false,
+        zone: Zone::default(),
         used: 0,
         probe: Instant::now(),
         recovery: Recovery::default(),
@@ -589,7 +596,7 @@ mod tests {
     #[test]
     fn mcp_external_midi_keep_preserves_mpe_member_for_note_expression_and_release() {
         let mut voices = Voices::new(0);
-        let mut configured = false;
+        let mut zone = Zone::default();
         let mut captured = Vec::new();
         let mut send = |word| {
             captured.push(word);
@@ -603,7 +610,7 @@ mod tests {
                     velocity: 100.0 / 127.0,
                 }),
                 1,
-                &mut configured,
+                &mut zone,
                 &mut send
             ));
         }
@@ -615,7 +622,7 @@ mod tests {
                 value: 1.0,
             }),
             1,
-            &mut configured,
+            &mut zone,
             &mut send
         ));
         assert!(voices.release(&mut send));

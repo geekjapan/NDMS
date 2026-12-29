@@ -121,3 +121,110 @@ fn external_midi_does_not_release_a_note_started_before_this_route() {
         &[0x2092_3e7f, 0x2092_3c7f]
     );
 }
+
+fn render_track(track: serde_json::Value, channel: u8, releases: usize) -> Vec<u32> {
+    let cable = Arc::new(Cable::default());
+    let device = cable.clone();
+    let mut sink = ExternalMidiSink::with_port(move || Some(Virtual(device.clone()))).unwrap();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":[track]
+        }))
+        .unwrap();
+    let mut graph = Renderer::prepare(&doc, 48_000).unwrap();
+    sink.attach(&mut graph, Arc::default(), [(0, channel)]);
+    sink.set_playing(true);
+    for _ in 0..8 {
+        graph.process(&mut [[0.; 2]; 128]);
+    }
+    until(|| {
+        cable
+            .words
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&word| (word >> 20) & 15 == 8)
+            .count()
+            >= releases
+    });
+    drop(sink);
+    Arc::try_unwrap(cable)
+        .ok()
+        .unwrap()
+        .words
+        .into_inner()
+        .unwrap()
+}
+
+#[test]
+fn external_midi_applies_articulations_and_note_length_before_fixed_output() {
+    let track = json!({
+        "type":1, "instrument":{"kind":19},
+        "midiEffects":[{"kind":3,"params":[1,1,2,250,25]}],
+        "articulationMap":{"format":"nota-articulation-map","version":1,
+            "articulations":[{"id":1,"actions":[{"kind":"programChange","data1":12}]}]},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+            {"pitch":65,"start":0.002,"length":0.125,"velocity":1.0,"articulation":1}]}]
+    });
+    assert_eq!(
+        render_track(track, 5, 1),
+        [0x20c4_0c00, 0x2094_417f, 0x2084_4100]
+    );
+}
+
+#[test]
+fn external_midi_keep_sends_bend_pressure_slide_and_releases_each_overlapping_press() {
+    let track = json!({
+        "type":1, "instrument":{"kind":19},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+            {"pitch":60,"start":0,"length":0.01,"velocity":1.0,
+             "mpe":{"bend":[0.,24.],"pressure":[0.,0.5],"slide":[0.,1.]}},
+            {"pitch":60,"start":0.005,"length":0.015,"velocity":0.5},
+            {"pitch":62,"start":0.013,"length":0.02,"velocity":1.0}]}]
+    });
+    let words = render_track(track, 0, 3);
+    assert!(words.contains(&0x20e1_7f5f), "{words:x?}");
+    assert!(words.contains(&0x20d1_4000), "{words:x?}");
+    assert!(words.contains(&0x20b1_4a7f), "{words:x?}");
+    let notes: Vec<_> = words
+        .into_iter()
+        .filter(|w| matches!((w >> 20) & 15, 8 | 9))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            0x2091_3c7f,
+            0x2091_3c40,
+            0x2081_3c00,
+            0x2092_3e7f,
+            0x2081_3c00,
+            0x2082_3e00
+        ]
+    );
+}
+
+#[test]
+fn external_midi_full_mpe_zone_shares_the_oldest_member_without_resetting_it() {
+    let notes = (0..16)
+        .map(|index| {
+            json!({
+                "pitch":50+index, "start":0.001*index as f64, "length":0.02, "velocity":1.
+            })
+        })
+        .collect::<Vec<_>>();
+    let words = render_track(
+        json!({
+            "type":1, "instrument":{"kind":19},
+            "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":notes}]
+        }),
+        0,
+        16,
+    );
+    assert_eq!(words.len(), 5 + 16 * 2);
+    for i in 0..16 {
+        let member = (i % 15 + 1) as u32;
+        let data = (member << 16) | ((50 + i as u32) << 8);
+        assert_eq!(words[5 + i], 0x2090_007f | data);
+        assert_eq!(words[5 + 16 + i], 0x2080_0000 | data);
+    }
+}
