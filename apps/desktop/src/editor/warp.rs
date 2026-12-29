@@ -779,7 +779,7 @@ pub(super) fn waveform(
     }
     let wave_area =
         Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
-    let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+    let shown = tools.envelopes(&response, target, edit_frame, position, out);
     let source = |x| source_at(&mapping.markers, mirror(played_at(x)));
     let (detail, base) = tools
         .detail
@@ -789,13 +789,13 @@ pub(super) fn waveform(
         wave_area,
         detail,
         (WaveformStyle::Smooth, track_color(target.track.color)),
-        edit.preview != ClipAdsr::default() || !volume.is_empty(),
+        edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
         |x| source(x) - base,
         |x| {
             let played = played_at(x) - played_start;
             let level = if (0.0..=length).contains(&played) {
                 material.gain(edit.preview, played, adsr_handles)
-                    * audio_tools::volume_at(&volume, played)
+                    * audio_tools::volume_at(&shown.volume, played)
             } else {
                 1.0
             };
@@ -926,9 +926,7 @@ pub(super) fn waveform(
             }
         }
     }
-    if envelope {
-        tools.interact(&response, target, edit_frame, position, out);
-    }
+    tools.paint(&response, edit_frame, &shown);
     if commit {
         out.push(Command::SetAudioClipWarp {
             clip: target.id,

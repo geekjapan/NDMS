@@ -16,7 +16,7 @@ pub(super) struct AudioWaveform<'a> {
     region: Option<ClipLoop>,
     loop_timing: Option<(f64, f64)>,
     pub(super) adsr: ClipAdsr,
-    volume: Vec<ClipEnvelopePoint>,
+    pub(super) volume: Vec<ClipEnvelopePoint>,
 }
 
 enum Source {

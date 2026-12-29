@@ -3537,7 +3537,10 @@ impl Arrangement {
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
                 {
-                    edit.preview = preview;
+                    match preview {
+                        audio_view::EditorShape::Adsr(adsr) => edit.preview = adsr,
+                        audio_view::EditorShape::Volume(points) => audio.volume = points.to_vec(),
+                    }
                 }
                 audio.adsr = edit.preview;
                 audio.paint(

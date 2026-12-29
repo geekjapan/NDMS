@@ -4,7 +4,7 @@ use super::*;
 use std::fs;
 
 fn project(root: &std::path::Path, track: Value, frames: Vec<[f32; 2]>) -> ProjectSession {
-    fs::create_dir(root.join("samples")).unwrap();
+    fs::create_dir_all(root.join("samples")).unwrap();
     ndms_media::Audio {
         sample_rate: 48_000,
         frames,
@@ -30,7 +30,6 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
     for warped in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("original.nota");
-        fs::create_dir(&root).unwrap();
         let mut frames = vec![[0.0; 2]; 96_000];
         frames[12_000..36_000].fill([0.125, 0.0]);
         frames[36_000..60_000].fill([0.75, 0.0]);
@@ -97,5 +96,96 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
         assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
         assert!(render(&reopened) == after);
         assert_eq!(fs::read(root.join(SAMPLE)).unwrap(), source);
+    }
+}
+
+#[test]
+fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() {
+    for warped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut clip = json!({
+            "sample":SAMPLE,"startBeat":0,"lengthFrames":96_000,"reversed":true,
+            "adsr":{"sustain":0.75},
+            "volumeEnvelope":[{"beat":2.0, "value":0.8}],
+            "panEnvelope":[{"beat":1.0, "value":0.0, "extra":"keep"}]
+        });
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(5);
+            clip["warpBeats"] = json!(4);
+            clip["warpMarkers"] =
+                json!([{"beat":0,"src":0},{"beat":1,"src":12000},{"beat":4,"src":96000}]);
+        }
+        let frames = vec![[0.8, -0.6]; 96_000];
+        let track = json!({"type":0, "pan":-1, "audioClips":[clip]});
+        let mut session = project(&temp.path().join("original.nota"), track, frames.clone());
+        let assets = assets(frames);
+        let song = Song::read(&session, &assets);
+        let color = track_color(song.tracks[0].color);
+        let mut draw = linked_canvas(song.tracks[0].id, assets, 420.);
+        let (sample, _) = draw(&session, vec![]);
+        draw(&session, click_tool(&sample, "Envelope"));
+        let (screen, _) = draw(&session, vec![]);
+        let start = screen
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(c) if c.fill == AMBER && c.center.y > 350. => Some(c.center),
+                _ => None,
+            })
+            .expect("volume point");
+        let area = wave_rect(&screen);
+        let end = start + vec2(0., (area.height() - TIME_HEADER - 10.) * 0.4);
+        let heights = |screen: &FullOutput| {
+            [true, false].map(|editor| waveform_height(screen, color, 0.5, editor))
+        };
+        let full = heights(&screen);
+        let before = render(session.document());
+        let stamp = session.stamp();
+        for cancel in [true, false] {
+            draw(
+                &session,
+                vec![Event::PointerMoved(start), button(start, true)],
+            );
+            let (held, edits) = draw(&session, vec![Event::PointerMoved(end)]);
+            assert!(edits.is_empty() && !session.can_undo());
+            let draft = heights(&held);
+            for (a, b) in draft.into_iter().zip(full) {
+                assert!(
+                    (a / b - 0.5).abs() < 0.07,
+                    "warp={warped} heights {full:?} -> {draft:?}"
+                );
+            }
+            if cancel {
+                let (escaped, edits) =
+                    draw(&session, vec![envelope_key(Key::Escape, Modifiers::NONE)]);
+                assert!(edits.is_empty());
+                assert_eq!(heights(&escaped), full);
+                assert!(draw(&session, vec![button(end, false)]).1.is_empty());
+                assert_eq!(session.stamp(), stamp);
+                continue;
+            }
+            let (released, edits) = draw(&session, vec![button(end, false)]);
+            assert_eq!(heights(&released)[0], draft[0]);
+            assert_eq!(edits.len(), 1);
+            session.apply(stamp, &edits).unwrap();
+            assert_eq!(heights(&draw(&session, vec![]).0), draft);
+        }
+        let edited = render(session.document());
+        assert!((before[48_000][0] - 0.48).abs() < 1e-4);
+        assert!((edited[48_000][0] - 0.24).abs() < 1e-4);
+        session.undo(session.stamp()).unwrap();
+        assert!(render(session.document()) == before);
+        assert_eq!(heights(&draw(&session, vec![]).0), full);
+        session.redo(session.stamp()).unwrap();
+        assert!(render(session.document()) == edited);
+        let saved = temp.path().join("edited.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        assert_eq!(
+            reopened.manifest()["tracks"][0]["audioClips"][0]["panEnvelope"][0]["extra"],
+            "keep"
+        );
+        assert!(render(&reopened) == edited);
     }
 }

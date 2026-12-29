@@ -74,6 +74,21 @@ pub(super) struct Frame<'a> {
     pub(super) clock: Option<(&'a ndms_transport::TempoMap, f64)>,
 }
 
+pub(super) struct Envelopes {
+    pub(super) volume: Vec<Point>,
+    pan: Vec<Point>,
+    guide: Option<Vec<Point>>,
+}
+
+impl Envelopes {
+    fn points(&self, lane: Lane) -> &Vec<Point> {
+        match lane {
+            Lane::Volume => &self.volume,
+            Lane::Pan => &self.pan,
+        }
+    }
+}
+
 struct Gesture {
     owner: (ClipId, Stamp),
     from: Pos2,
@@ -117,6 +132,25 @@ impl AudioTools {
     pub(super) fn preview(&self, stamp: Stamp) -> Option<(ClipId, u64, &Command)> {
         let ((clip, held), command) = self.preview.as_ref()?;
         (*held == stamp).then_some((*clip, self.revision, command))
+    }
+
+    pub(super) fn volume_preview(&self) -> Option<(ClipId, Stamp, audio_view::EditorShape)> {
+        let (
+            (clip, stamp),
+            Command::SetClipEnvelope {
+                lane: Lane::Volume,
+                points,
+                ..
+            },
+        ) = self.preview.as_ref()?
+        else {
+            return None;
+        };
+        Some((
+            *clip,
+            *stamp,
+            audio_view::EditorShape::Volume(points.as_slice().into()),
+        ))
     }
 
     pub(super) fn begin(
@@ -419,21 +453,57 @@ impl AudioTools {
             .then_some(beat)
     }
 
-    pub(super) fn interact(
+    // Resolve input before drawing the waveform. Playback and both waveform views
+    // need the same time-ordered draft, even while a point crosses a neighbour.
+    pub(super) fn envelopes(
         &mut self,
         response: &Response,
         target: SelectedClip<'_>,
         frame: Frame<'_>,
         playhead: f64,
         out: &mut Vec<Command>,
-    ) {
-        let (Some(lane), rect) = (self.lane, frame.rect) else {
-            return;
+    ) -> Envelopes {
+        let mut shown = Envelopes {
+            volume: read_points(target.data, Lane::Volume),
+            pan: Vec::new(),
+            guide: None,
         };
-        if !rect.is_positive() || frame.material.length <= 0.0 {
+        let Some(lane) = self.lane else { return shown };
+        if !frame.rect.is_positive() || frame.material.length <= 0.0 {
             self.cancel();
-            return;
+            return shown;
         }
+        if lane == Lane::Pan {
+            shown.pan = read_points(target.data, lane);
+        }
+        shown.guide = self.interact(response, target, frame, playhead, out, (lane, &shown));
+        let preview = self
+            .preview(target.session.stamp())
+            .map(|(_, _, command)| command);
+        for edit in preview.into_iter().chain(out.iter()) {
+            if let Command::SetClipEnvelope { clip, lane, points } = edit
+                && *clip == target.id
+            {
+                match lane {
+                    Lane::Volume => shown.volume.clone_from(points),
+                    Lane::Pan => shown.pan.clone_from(points),
+                }
+            }
+        }
+        shown
+    }
+
+    fn interact(
+        &mut self,
+        response: &Response,
+        target: SelectedClip<'_>,
+        frame: Frame<'_>,
+        playhead: f64,
+        out: &mut Vec<Command>,
+        (lane, shown): (Lane, &Envelopes),
+    ) -> Option<Vec<Point>> {
+        let authored = shown.points(lane);
+        let rect = frame.rect;
         let owner = (target.id, target.session.stamp());
         self.controls.finish_frame();
         let address = EnvelopeTarget {
@@ -446,17 +516,16 @@ impl AudioTools {
             .take()
             .filter(|(expected, _)| *expected == address);
         let previous_commands = out.len();
-        let authored = read_points(target.data, lane);
         let bounds = Bounds {
             lane,
             length: frame.material.length,
         };
-        self.sync_selection(&authored, bounds);
+        self.sync_selection(authored, bounds);
         self.controls.range = self
             .controls
             .range
             .and_then(|r| TimeRange::between(r.start, r.end, bounds));
-        let items = self.items(&authored, bounds);
+        let items = self.items(authored, bounds);
         self.context = response
             .enabled()
             .then(|| self.command_context(address, &items));
@@ -482,7 +551,7 @@ impl AudioTools {
             } else {
                 self.clear_target();
             }
-            return self.paint(response, frame, lane, &authored, None);
+            return None;
         } else if pressed
             && !self.scrubbing()
             && (response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary))
@@ -498,7 +567,7 @@ impl AudioTools {
                 split(target, frame.material.origin + at.beat, out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
-                let (nearest, curve) = frame.hits(&authored, bounds, pointer);
+                let (nearest, curve) = frame.hits(authored, bounds, pointer);
                 let range = self.controls.range;
                 let handle = if range.is_none() && self.primary == Tool::Select {
                     controls::selection_frame(frame, lane, &items)
@@ -506,7 +575,7 @@ impl AudioTools {
                 } else {
                     None
                 };
-                let mut draft = authored.clone();
+                let mut draft = authored.to_vec();
                 let kind = match self.primary {
                     Tool::Erase => {
                         self.controls.range = None;
@@ -523,7 +592,7 @@ impl AudioTools {
                         {
                             start.value = 0.0;
                         }
-                        Grab::Line(start, authored.clone())
+                        Grab::Line(start, authored.to_vec())
                     }
                     Tool::Select
                         if !toggle
@@ -539,7 +608,7 @@ impl AudioTools {
                             if !self.selected.insert(index) {
                                 self.selected.remove(&index);
                             }
-                            return self.paint(response, frame, lane, &authored, None);
+                            return None;
                         }
                         if !self.selected.contains(&index) {
                             if !mods.shift {
@@ -547,7 +616,7 @@ impl AudioTools {
                             }
                             self.selected.insert(index);
                         }
-                        Grab::Move(index, authored.clone(), self.selected.clone())
+                        Grab::Move(index, authored.to_vec(), self.selected.clone())
                     }
                     _ if let Some(handle) = handle => Grab::Handle(handle, items.clone()),
                     _ if let Some(index) = curve
@@ -633,7 +702,7 @@ impl AudioTools {
                             held.draft[*index].curve = curve;
                         }
                     }
-                    Grab::Bend(_) => held.draft.clone_from(&authored),
+                    Grab::Bend(_) => held.draft.clone_from(authored),
                     Grab::Time(before) => {
                         self.controls.range = if held.from.distance(pointer) > 3.0 {
                             TimeRange::between(
@@ -674,10 +743,10 @@ impl AudioTools {
                                 at.value - origin.value,
                             );
                             if held.draft == start {
-                                held.draft.clone_from(&authored);
+                                held.draft.clone_from(authored);
                             }
                         } else {
-                            held.draft.clone_from(&authored);
+                            held.draft.clone_from(authored);
                         }
                     }
                     Grab::Handle(handle, base) => {
@@ -704,7 +773,7 @@ impl AudioTools {
                                 .enumerate()
                                 .filter_map(|(i, item)| item.selected.then_some(i))
                                 .collect();
-                            held.draft.clone_from(&authored);
+                            held.draft.clone_from(authored);
                         }
                     }
                     Grab::Line(start, base) => {
@@ -729,14 +798,14 @@ impl AudioTools {
                     }
                 }
                 if matches!(held.kind, Grab::Line(..) | Grab::Erase) {
-                    self.selected = carry_selection(&authored, &held.before.0, &held.draft);
+                    self.selected = carry_selection(authored, &held.before.0, &held.draft);
                 }
                 held.last = pointer;
                 let mut ordering: Vec<_> = (0..held.draft.len()).collect();
                 ordering.sort_by(|&a, &b| held.draft[a].beat.total_cmp(&held.draft[b].beat));
                 let ordered: Vec<_> = ordering.iter().map(|&index| held.draft[index]).collect();
                 let draft =
-                    (ordered != authored).then(|| command(target.id, lane, ordered.clone()));
+                    (ordered != *authored).then(|| command(target.id, lane, ordered.clone()));
                 if release.is_some() {
                     let held = self.held.take().expect("active gesture");
                     if let Some(draft) = draft {
@@ -780,7 +849,7 @@ impl AudioTools {
             }
             self.controls
                 .context_menu(response, self.selected.len(), self.menu_beat);
-            let mut items = self.items(&authored, bounds);
+            let mut items = self.items(authored, bounds);
             let context = self.command_context(address, &items);
             let chosen = queued
                 .map(|(_, command)| command)
@@ -809,7 +878,7 @@ impl AudioTools {
                 let mut commands = self.activate_command(command, &context, response, target);
                 if !commands.is_empty() {
                     out.append(&mut commands);
-                    return self.paint(response, frame, lane, &authored, None);
+                    return None;
                 }
             } else if response.has_focus() {
                 self.controls.keyboard(response);
@@ -817,7 +886,7 @@ impl AudioTools {
             if let Some(action) = self.controls.pending.take() {
                 items = self.controls.apply(action, &items, frame, bounds, playhead);
                 response.request_focus();
-                visual = Some(self.write_items(target.id, lane, &authored, &items, out));
+                visual = Some(self.write_items(target.id, lane, authored, &items, out));
             } else if response.has_focus()
                 && (items.iter().any(|item| item.selected) || self.controls.range.is_some())
             {
@@ -859,7 +928,7 @@ impl AudioTools {
                             .map(|(item, point)| Item { point, ..*item })
                             .collect();
                         edits::sort(&mut items);
-                        visual = Some(self.write_items(target.id, lane, &authored, &items, out));
+                        visual = Some(self.write_items(target.id, lane, authored, &items, out));
                     }
                 }
             }
@@ -867,7 +936,7 @@ impl AudioTools {
                 && let Some((draft, live)) = self.controls.preview(&items, bounds, frame)
             {
                 let points = controls::points(&draft);
-                if points != authored {
+                if points != *authored {
                     if live {
                         self.set_preview(owner, Some(command(target.id, lane, points.clone())));
                     }
@@ -883,24 +952,11 @@ impl AudioTools {
         let resulting = visual
             .as_deref()
             .filter(|_| out.len() > previous_commands)
-            .unwrap_or(&authored);
+            .unwrap_or(authored);
         self.context =
             (response.enabled() && self.held.is_none() && !self.controls.holding_amount(owner))
                 .then(|| self.command_context(address, &self.items(resulting, bounds)));
-        let drawn = self.held.as_ref().map_or_else(
-            || visual.as_deref().unwrap_or(&authored),
-            |held| &held.draft,
-        );
-        let guide = visual
-            .as_deref()
-            .filter(|_| out.len() == previous_commands && self.preview.is_none());
-        self.paint(
-            response,
-            frame,
-            lane,
-            if guide.is_some() { &authored } else { drawn },
-            guide,
-        );
+        visual.filter(|_| out.len() == previous_commands && self.preview.is_none())
     }
 
     fn command_context(&self, target: EnvelopeTarget, items: &[Item]) -> EnvelopeContext {
@@ -1030,14 +1086,13 @@ impl AudioTools {
         points
     }
 
-    fn paint(
-        &self,
-        response: &Response,
-        frame: Frame<'_>,
-        lane: Lane,
-        points: &[Point],
-        guide: Option<&[Point]>,
-    ) {
+    pub(super) fn paint(&self, response: &Response, frame: Frame<'_>, shown: &Envelopes) {
+        let Some(lane) = self.lane else { return };
+        let points = self
+            .held
+            .as_ref()
+            .map_or(shown.points(lane), |held| &held.draft);
+        let guide = shown.guide.as_deref();
         let painter = response
             .ctx
             .layer_painter(response.layer_id)

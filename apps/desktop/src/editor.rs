@@ -454,7 +454,7 @@ impl Editor {
             audio_view::publish_editor_preview(ui.ctx(), None);
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         commands
     }
 
@@ -496,10 +496,10 @@ impl Editor {
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
             commands.into_iter().partition(|command| {
                 matches!(
@@ -603,7 +603,7 @@ impl Editor {
                 show_chain(&mut chain_ui, track, &mut commands);
             }
             ui.advance_cursor_after_rect(bounds);
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
         };
         if class == egui::ViewportClass::Embedded {
             egui::Window::new("Clip editor")
@@ -627,9 +627,14 @@ impl Editor {
         (commands, displayed_track)
     }
 
-    fn publish_adsr_preview(&self, ctx: &Context) {
-        let draft = self.adsr_drag.and_then(audio_view::AdsrDrag::draft);
-        audio_view::publish_editor_preview(ctx, draft.or(self.adsr_value_preview));
+    fn publish_shape_preview(&self, ctx: &Context) {
+        let draft = self
+            .adsr_drag
+            .and_then(audio_view::AdsrDrag::draft)
+            .or(self.adsr_value_preview)
+            .map(|(id, stamp, adsr)| (id, stamp, audio_view::EditorShape::Adsr(adsr)))
+            .or_else(|| self.audio_tools.volume_preview());
+        audio_view::publish_editor_preview(ctx, draft);
     }
 
     fn content(
@@ -3208,7 +3213,9 @@ impl Editor {
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, WELL);
-        let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+        let shown = self
+            .audio_tools
+            .envelopes(&response, target, edit_frame, position, out);
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
         painter.hline(
             wave_area.x_range(),
@@ -3228,7 +3235,7 @@ impl Editor {
             wave_area,
             detail,
             (WaveformStyle::Smooth, track_color(target.track.color)),
-            edit.preview != ClipAdsr::default() || !volume.is_empty(),
+            edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
             |x| source_at(x) - base,
             |x| {
                 let beat = beat_at(x) - material.origin;
@@ -3237,7 +3244,7 @@ impl Editor {
                 }
                 *gain as f32
                     * material.gain(edit.preview, beat, adsr_handles)
-                    * audio_tools::volume_at(&volume, beat)
+                    * audio_tools::volume_at(&shown.volume, beat)
             },
         );
         material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
@@ -3270,10 +3277,7 @@ impl Editor {
                 AMBER,
             );
         }
-        if envelope {
-            self.audio_tools
-                .interact(&response, target, edit_frame, position, out);
-        }
+        self.audio_tools.paint(&response, edit_frame, &shown);
         if response.has_focus() {
             painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
         }
