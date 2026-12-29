@@ -1325,6 +1325,37 @@ mod tests {
     use crate::VoiceEngine;
 
     #[test]
+    fn sampler_stretch_rounds_both_bounds_before_starting_the_voice() {
+        let mut program = Program::default();
+        program.playback = Playback::Stretch;
+        let audio = Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 48_004],
+        });
+        for (reverse, expected) in [(0, 6_001. + 16.), (1, 42_004. - 1. - 16.)] {
+            let params = serde_json::json!({"params":[1.,0.5,0.5,0.5,0.125,0.875,reverse]});
+            let mut sampler = Sampler::with_sample(
+                &params,
+                Some(Arc::clone(&audio)),
+                Some(&program.encode()),
+                48_000.,
+            )
+            .unwrap();
+            sampler.note_on(
+                Key {
+                    pitch: 60,
+                    ..Key::default()
+                },
+                1.,
+                false,
+            );
+            sampler.render(&mut [[0.; 2]; 16]);
+            let frame = sampler.sample_playheads().unwrap()[0] * 48_004.;
+            assert!((frame - expected).abs() < 0.01, "{frame}");
+        }
+    }
+
+    #[test]
     fn sampler_sync_keeps_the_beat_when_the_first_segment_hits_the_speed_limit() {
         let mut program = Program::default();
         program.playback = Playback::Sync;
