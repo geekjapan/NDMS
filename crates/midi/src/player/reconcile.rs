@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline, Scheduled, clip::snap_sample,
+    ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline, Scheduled,
+    clip::{Clock, snap_sample},
 };
 
 use super::MidiPlayer;
@@ -119,6 +120,7 @@ struct Attack {
     channel: u8,
     pitch: u8,
     velocity: u32,
+    expression: [Option<u32>; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +200,8 @@ impl MidiTimeline {
             let Some(index) = self.arrangement_notes[(note_id >> 32) as usize] else {
                 return false;
             };
-            let note = &self.tracks[index.track].arrangements[index.clip].notes[index.note];
+            let clip = &self.tracks[index.track].arrangements[index.clip];
+            let note = &clip.notes[index.note];
             if out.len() == MAX_BLOCK_EVENTS {
                 return false;
             }
@@ -212,6 +215,12 @@ impl MidiTimeline {
                     channel: on.event.channel,
                     pitch,
                     velocity: velocity.to_bits(),
+                    expression: clip.expression_at(
+                        note,
+                        note_id as u32,
+                        &Clock::new(&self.tempo, self.sample_rate),
+                        frame + phase,
+                    ),
                 },
                 id: note_id,
                 off,
@@ -251,9 +260,10 @@ impl MidiPlayer {
         timeline: &mut MidiTimeline,
         previous: &mut Self,
         old: &MidiTimeline,
-        frame: u64,
+        window: std::ops::Range<u64>,
         phase: f64,
     ) -> bool {
+        let frame = window.start;
         self.clear_note_edit();
         if old.has_articulations || timeline.has_articulations {
             return false;
@@ -269,15 +279,22 @@ impl MidiPlayer {
         if !timeline.held_before(frame, phase, &mut self.held) {
             return false;
         }
-        // Each held note can contribute at most one edge or two map entries.
+        // Reserve room for ordinary playback in the first block as well as
+        // attacks, chased expression and releases at the edit boundary.
+        let first = timeline
+            .arrangement
+            .partition_point(|event| event.frame < frame.saturating_sub(1));
+        let end = timeline
+            .arrangement
+            .partition_point(|event| event.frame <= window.end);
+        let available = MAX_BLOCK_EVENTS.saturating_sub(end - first);
         let count = self.held.len();
-        if previous.held.len() + count > MAX_BLOCK_EVENTS
-            || 2 * count
-                > timeline
-                    .edit
-                    .voices
-                    .capacity()
-                    .min(timeline.edit.sources.capacity())
+        if 2 * count
+            > timeline
+                .edit
+                .voices
+                .capacity()
+                .min(timeline.edit.sources.capacity())
         {
             return false;
         }
@@ -299,12 +316,40 @@ impl MidiPlayer {
                 _ => (after.next().unwrap(), true),
             };
             if !down || snap_sample(held.off - phase) >= frame as f64 + 1.0 {
-                self.changes_at_edit.push((held.order, held.edge(down)));
+                let expressions = if down { held.key.expression } else { [None; 3] };
+                if self.changes_at_edit.len() + 1 + expressions.iter().flatten().count() > available
+                {
+                    timeline.edit.voices.clear();
+                    timeline.edit.sources.clear();
+                    self.clear_note_edit();
+                    return false;
+                }
+                let edge = held.edge(down);
+                self.changes_at_edit.push((held.order, edge));
+                for (dimension, value) in [
+                    ExpressionDimension::Pitch,
+                    ExpressionDimension::Pressure,
+                    ExpressionDimension::Timbre,
+                ]
+                .into_iter()
+                .zip(expressions)
+                {
+                    if let Some(value) = value {
+                        let kind = MidiEventKind::Expression {
+                            note_id: held.id,
+                            pitch: held.key.pitch,
+                            dimension,
+                            value: f32::from_bits(value),
+                        };
+                        self.changes_at_edit
+                            .push((held.order, MidiEvent { kind, ..edge }));
+                    }
+                }
             }
         }
         timeline.edit.finish_ids();
         for (_, event) in &mut self.changes_at_edit {
-            if matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+            if !matches!(event.kind, MidiEventKind::NoteOff { .. }) {
                 *event = timeline.playback_event(*event);
             }
         }

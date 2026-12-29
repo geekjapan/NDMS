@@ -556,7 +556,7 @@ impl MidiRender {
                 timeline,
                 &mut self.player,
                 &self.timeline,
-                frame,
+                frame..frame.saturating_add(MIX_FRAMES as u64),
                 phase,
             )
     }
