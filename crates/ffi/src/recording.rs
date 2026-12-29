@@ -76,6 +76,7 @@ struct MidiLane {
     track: i32,
     capturing: bool,
     held: Vec<HeldNote>,
+    taps: Vec<TimedNote>,
     notes: Vec<TimedNote>,
     controllers: Vec<controller::Captured>,
 }
@@ -354,6 +355,7 @@ fn select_lanes(
                     track,
                     capturing: true,
                     held: Vec::new(),
+                    taps: Vec::new(),
                     notes: Vec::new(),
                     controllers: Vec::new(),
                 });
@@ -570,6 +572,7 @@ fn finish_take(engine: &mut Engine, input: Result<(), NotaResult>) -> Result<(),
     if input.is_ok() {
         drain_queued(engine)?;
     }
+    finish_taps(engine);
     let Some(mut take) = engine.recording.take.take() else {
         return input;
     };
@@ -697,6 +700,7 @@ pub(crate) fn drain_input(engine: &mut Engine) -> Result<(), NotaResult> {
     crate::transport::sync_device_count_in(engine)?;
     pump_capture(engine, false)?;
     drain_queued(engine)?;
+    finish_taps(engine);
     session::poll(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
@@ -1108,14 +1112,22 @@ fn record_midi_lane(
         .position(|held| held.on.pitch == note.pitch && held.on.source == note.source)
     {
         let held = lane.held.remove(index);
-        if beat > held.on.start_beat && beat > 0.0 {
-            take.midi_dirty = true;
-            lane.notes.push(TimedNote {
+        let tap =
+            !writing_note && beat >= 0.0 && beat == held.on.start_beat && take.slots.is_empty();
+        if tap || (beat > held.on.start_beat && beat > 0.0) {
+            let recorded = TimedNote {
                 on: held.on,
                 end: beat,
                 pass: take.pass,
                 expression: held.expression.finish(store),
-            });
+            };
+            if tap {
+                lane.taps.push(recorded);
+                lane.notes.reserve(lane.taps.len());
+            } else {
+                take.midi_dirty = true;
+                lane.notes.push(recorded);
+            }
         }
     }
     if writing_note {
@@ -1125,6 +1137,53 @@ fn record_midi_lane(
             down: true,
             expression: Default::default(),
         });
+    }
+}
+
+// Direct input has no sample timestamps. Its first rendered block determines
+// the length of a tap. Native output is polled on the control thread.
+pub(crate) fn finish_taps(engine: &mut Engine) {
+    if !engine.recording.active() {
+        return;
+    }
+    let now = crate::transport::record_position(engine);
+    let frames = engine
+        .runtime
+        .running_config()
+        .and_then(|c| c.buffer_frames);
+    let take = engine.recording.take.as_mut().unwrap();
+    let loop_end = take
+        .loop_window
+        .map(|w| take.beat_after_frames(w.beat, w.frames));
+    for lane in &mut take.midi {
+        let mut played = 0u128;
+        for tap in lane.taps.extract_if(.., |tap| {
+            let start = tap.on.start_beat;
+            let mut end = if now < start {
+                loop_end.unwrap_or(now)
+            } else {
+                now
+            };
+            if let Some(frames) = frames {
+                let seconds =
+                    take.tempo.seconds_at(start) + f64::from(frames) / f64::from(take.rate);
+                end = end.min(take.tempo.beat_at_seconds(seconds));
+            }
+            if end <= start {
+                return false;
+            }
+            let bit = 1u128 << tap.on.pitch;
+            if played & bit != 0 {
+                tap.on.start_beat = end;
+                return false;
+            }
+            played |= bit;
+            tap.end = end;
+            true
+        }) {
+            take.midi_dirty = true;
+            lane.notes.push(tap);
+        }
     }
 }
 

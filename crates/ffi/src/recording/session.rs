@@ -240,6 +240,7 @@ fn start_request(
             track,
             capturing: true,
             held,
+            taps: Vec::new(),
             notes: Vec::new(),
             controllers: Vec::new(),
         };

@@ -3754,6 +3754,7 @@ impl Engine {
                 }
                 let frame = renderer.position();
                 self.position.advance(frame, out.len(), loop_landing);
+                crate::recording::finish_taps(self);
                 self.renderer = None;
                 return Ok(());
             }
@@ -3802,6 +3803,7 @@ impl Engine {
             crate::recording::observe_session_clock(&mut self.recording, renderer)?;
         }
         let mut events = renderer.take_routed_capture();
+        crate::recording::finish_taps(self);
         for change in &session_changes {
             crate::recording::session_transition(self, change);
         }
