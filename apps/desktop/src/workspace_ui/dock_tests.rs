@@ -557,29 +557,47 @@ fn f1992_show_devices_uses_the_bottom_dock_and_keeps_the_inspector_independent()
 
 #[test]
 fn f1376_xl_dock_resizes_without_using_the_clip_height() {
-    use ndms_session::{Command, DeviceKind};
+    check_xl_dock(false);
+}
+
+#[test]
+fn f1376_the_master_xl_dock_resizes_like_a_track() {
+    check_xl_dock(true);
+}
+
+fn check_xl_dock(master: bool) {
+    use ndms_session::{Command, DeviceKind, TrackId};
 
     const XL: &str = "Reset XL editor height";
     let mut view = Harness::new(Preferences::default());
     view.size.y = 1140.0;
     view.app.settings.current.dock_sizes.clip = Some(280.0);
     view.app.show_devices_detail();
+    if master {
+        let arrangement = &mut view.app.workspace.as_mut().unwrap().arrangement;
+        arrangement.select_master();
+    }
     let large_top = view.edge("Close dock").top();
     assert!(rect(&view.frame(Vec::new()), XL).is_none());
 
     let session = &mut view.app.workspace.as_mut().unwrap().session;
-    let track = session.track_id(0).unwrap();
-    session
-        .apply(
-            session.stamp(),
-            &[Command::InsertDevice {
-                track,
-                kind: DeviceKind::Audio,
-                builtin_kind: 7,
-                index: 0,
-            }],
-        )
-        .unwrap();
+    let (track, insert) = if master {
+        let insert = Command::AppendMasterBuiltinEffect {
+            kind: 7,
+            preset: None,
+        };
+        (TrackId::MASTER, insert)
+    } else {
+        let track = session.track_id(0).unwrap();
+        let insert = Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 7,
+            index: 0,
+        };
+        (track, insert)
+    };
+    session.apply_manual(session.stamp(), &[insert]).unwrap();
     let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
     session
         .apply(
