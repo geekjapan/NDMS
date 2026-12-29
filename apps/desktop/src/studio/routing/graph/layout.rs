@@ -15,7 +15,7 @@ use ndms_session::TrackId;
 
 use super::{
     model::{Graph, Node, NodeId},
-    scope,
+    modulators, scope,
 };
 
 const SIDECAR: &str = "modular-global-layout.json";
@@ -78,6 +78,11 @@ impl Layout {
                     && let Some(device) = graph.devices.get(&id)
                 {
                     placement.size = card_dimensions(self.card_size(node.id, device.has_small));
+                }
+                if node.scope.is_none()
+                    && let Some(&kind) = graph.modulators.get(&node.id)
+                {
+                    placement.size = modulators::size(node, kind);
                 }
                 // Track edits keep offsets relative to the node's current chain position.
                 if let Some(edit) = self.track_positions.get(&node.id) {

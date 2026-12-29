@@ -87,6 +87,11 @@ pub(crate) fn parse_parameter_quantity(text: &str, unit: &str) -> Option<f64> {
         "" | "/16" => &[],
         _ => &[(unit, 1.0)],
     };
+    // The part of a bar, as in 1/8. The value is in quarter notes.
+    if unit == "note" {
+        let bars = text.trim_end_matches("bars").trim_end_matches("bar");
+        return quantity(bars.trim()).map(|bars| bars * 4.0);
+    }
     let (text, multiplier) = suffixes
         .iter()
         .find_map(|&(suffix, multiplier)| Some((text.strip_suffix(suffix)?, multiplier)))

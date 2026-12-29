@@ -14,7 +14,7 @@ use super::{
     Port, channel, integer, read_link,
 };
 use crate::{
-    Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId,
+    DeviceKind, ProjectSession, SessionError,
     edit::{Candidate, list},
     identity::{Identities, items},
 };
@@ -732,6 +732,7 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Command;
     #[test]
     fn midi_rack_macro_cv_uses_stored_macro_value() {
         let mut state = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);

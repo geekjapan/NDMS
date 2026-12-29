@@ -17,6 +17,7 @@ mod cv;
 mod layout;
 mod midi;
 mod model;
+mod modulators;
 mod scope;
 mod shortcuts;
 mod status;
@@ -643,6 +644,8 @@ impl Editor {
                     let mut title = header.shrink2(egui::vec2(8.0, 0.0));
                     if device.is_some() {
                         title.max.x -= 73.0;
+                    } else if graph.modulators.contains_key(&node.id) {
+                        title.max.x -= 22.0;
                     }
                     let text = painter.with_clip_rect(title);
                     text.text(
@@ -801,6 +804,21 @@ impl Editor {
                         }
                     }
 
+                    let mut readout = rect;
+                    if let Some(&kind) = graph.modulators.get(&node.id) {
+                        ui.add_enabled_ui(device_edits, |ui| {
+                            let keys = cards.shortcuts;
+                            modulators::remove(ui, node, &header_response, keys, language, input);
+                            if scope.is_some() && node.scope.is_none() {
+                                let node = (*node, kind);
+                                modulators::show(ui, session, node, rect, language, input);
+                            }
+                        });
+                        if scope.is_some() && node.scope.is_none() {
+                            readout = modulators::readout(node, rect);
+                        }
+                    }
+
                     if self.signals.cv && matches!(node.id, NodeId::Modulator(..)) {
                         let wired = node.scope.is_some()
                             && graph
@@ -810,7 +828,7 @@ impl Editor {
                         self.cv_scopes.draw(
                             ui,
                             node,
-                            rect,
+                            readout,
                             wired,
                             cv_readback,
                             (language, layout.scope_configs.get(&node.id).copied()),
@@ -1181,11 +1199,16 @@ impl Editor {
             }
         }
         if let Some((id, position)) = palette_node
-            && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
+            && let Some((node, current)) = nodes.iter().find(|(node, _)| node.id == id)
         {
             let center = position
                 .unwrap_or_else(|| (viewport.inner_rect.center() - viewport.inner).to_pos2());
-            let top_left = center - current.size * 0.5;
+            // The pointer holds the node at its header and ports, not at its settings.
+            let mut half = current.size * 0.5;
+            if node.scope.is_none() {
+                half.y = half.y.min(60.0);
+            }
+            let top_left = center - half;
             let positions = if scope.is_some() {
                 layout.canvas_placements.insert(id);
                 &mut layout.track_positions

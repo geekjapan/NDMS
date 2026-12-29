@@ -106,6 +106,7 @@ impl Graph {
             for (column, &(id, kind, title, entry)) in modulators.iter().enumerate() {
                 let id_key = NodeId::Modulator(track, id);
                 nodes.insert(id_key, self.nodes.len());
+                self.modulators.insert(id_key, kind as u8);
                 self.nodes.push(Node {
                     id: id_key,
                     key: format!("{key}/-1/-1/7/{id}"),

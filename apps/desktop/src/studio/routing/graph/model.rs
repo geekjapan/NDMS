@@ -144,6 +144,8 @@ pub(super) struct Graph {
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
+    /// The kind of each modulator.
+    pub(super) modulators: BTreeMap<NodeId, u8>,
     pub(super) cv_ports: CvPorts,
 }
 

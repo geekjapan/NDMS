@@ -12,6 +12,7 @@ use crate::studio::{StudioInput, StudioState};
 
 mod cables;
 mod cv;
+mod modulators;
 mod racks;
 mod scope;
 mod search;
