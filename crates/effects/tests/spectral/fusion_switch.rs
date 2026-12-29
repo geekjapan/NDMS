@@ -105,7 +105,7 @@ fn symmetric_mosaic_to_spectral_tracks_the_pinned_phase_through_retargeting() {
         (70_400, [-0.108_344_94, -0.000_873_672_95]),
         (71_040, [0.100_037_69, -0.038_347_133]),
     ] {
-        compare(&audio[frame..=frame], &[expected], 2.0e-3);
+        compare(&audio[frame..=frame], &[expected], 1.0e-6);
     }
 }
 
@@ -193,7 +193,8 @@ fn compare_pinned_fusion_switches() {
             eprintln!(
                 "asymmetric={asymmetric} aux={aux} mode={algorithm}/{resolution} [{start},{end}) peak={peak:e} rms={rms:e}"
             );
-            ok &= if aux {
+            // Only x86-64 shares the FFT and the rounding of a Linux reference build.
+            ok &= if aux && !cfg!(target_arch = "x86_64") {
                 peak < 2.0e-3 && rms < 4.0e-4
             } else {
                 peak < 1e-6
@@ -203,4 +204,223 @@ fn compare_pinned_fusion_switches() {
     }
     assert!(expected.next().is_none());
     assert!(ok, "native switch comparison failed");
+}
+
+struct Case {
+    rate: u32,
+    block: usize,
+    frames: usize,
+    aux: bool,
+    // Frame, parameter and value. Events split blocks, as in fusion_oracle.cpp.
+    events: Vec<(usize, u32, f32)>,
+}
+
+impl Case {
+    fn algorithm(rate: u32, algorithm: u8, resolution: u8, frames: usize) -> Self {
+        let events = [
+            (0, 4, f32::from(algorithm) / 14.0),
+            (0, 5, f32::from(resolution) / 2.0),
+            (0, 12, 1.0),
+        ];
+        Self {
+            rate,
+            block: 128,
+            frames,
+            aux: true,
+            events: events.into(),
+        }
+    }
+
+    fn voice(frame: usize, salt: u32, period: u32) -> f32 {
+        let frame = frame as u32;
+        let noise = frame
+            .wrapping_mul(1_664_525)
+            .wrapping_add(salt.wrapping_mul(1_013_904_223))
+            >> 24;
+        let cycle = frame % 9000;
+        if cycle >= 7500 {
+            return 0.0;
+        }
+        let tone = ((frame * salt % period) as f32 - (period / 2) as f32) / 256.0;
+        if cycle < 400 {
+            tone + (noise as f32 - 127.5) / 512.0
+        } else {
+            tone
+        }
+    }
+
+    fn render(&self) -> Vec<[f32; 2]> {
+        let mut effect = processor(29, self.rate);
+        let mut audio: Vec<_> = (0..self.frames)
+            .map(|i| [Self::voice(i, 17, 73), Self::voice(i, 13, 51)])
+            .collect();
+        let key: Vec<_> = (3000..self.frames + 3000)
+            .map(|i| [Self::voice(i, 15, 61), Self::voice(i, 9, 47)])
+            .collect();
+        let mut events = self.events.iter().peekable();
+        let mut start = 0;
+        while start < self.frames {
+            while let Some((_, index, value)) = events.next_if(|(frame, ..)| *frame <= start) {
+                effect.set_parameter(*index, *value);
+            }
+            let mut end = self.frames.min(start + self.block);
+            if let Some((frame, ..)) = events.peek() {
+                end = end.min(*frame);
+            }
+            effect.process(
+                &mut audio[start..end],
+                ProcessContext {
+                    start_frame: start as u64,
+                    beat: start as f64 * 2.0 / f64::from(self.rate),
+                    sidechain: self.aux.then_some(Sidechain {
+                        frames: &key[start..end],
+                        gain_db: -3.0,
+                        mix: 1.0,
+                    }),
+                    ..context()
+                },
+            );
+            start = end;
+        }
+        audio
+    }
+
+    fn reference(&self, oracle: &std::ffi::OsStr) -> Vec<[f32; 2]> {
+        let mut command = std::process::Command::new(oracle);
+        command.args([
+            self.rate.to_string(),
+            self.block.to_string(),
+            self.frames.to_string(),
+            u8::from(self.aux).to_string(),
+        ]);
+        for (frame, index, value) in &self.events {
+            command.args([frame.to_string(), index.to_string(), value.to_string()]);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let words = output.stdout.as_chunks::<4>().0;
+        words
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame.map(f32::from_le_bytes))
+            .collect()
+    }
+}
+
+/// Every algorithm and quality at each window scale, then random settings with
+/// changes while the audio runs. Discrete choices of the two configurations
+/// are also drawn at random, so transitions overlap.
+fn cases() -> Vec<(String, Case)> {
+    let mut result = Vec::new();
+    for rate in [44_100, 48_000, 96_000, 192_000] {
+        for algorithm in 0..15_u8 {
+            for resolution in 0..3_u8 {
+                result.push((
+                    format!("{rate} algorithm {algorithm}/{resolution}"),
+                    Case::algorithm(
+                        rate,
+                        algorithm,
+                        resolution,
+                        20_480 * (rate as usize / 48_000).max(1),
+                    ),
+                ));
+            }
+        }
+    }
+    let mut state = 0x9E37_79B9_u32;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for number in 0..120 {
+        let rate = [44_100, 48_000, 96_000, 192_000][number % 4];
+        let frames = 40_960;
+        let mut events: Vec<_> = (0..38)
+            .map(|index| (0, index, (random() % 1001) as f32 / 1000.0))
+            .collect();
+        let mut changes: Vec<_> = (0..12)
+            .map(|_| {
+                (
+                    random() as usize % frames,
+                    random() % 38,
+                    (random() % 1001) as f32 / 1000.0,
+                )
+            })
+            .collect();
+        changes.sort_by_key(|(frame, ..)| *frame);
+        events.extend(changes);
+        // Keep the output audible and the gains off the clamp of the final limiter.
+        events.retain(|(_, index, _)| !matches!(index, 1 | 2));
+        result.push((
+            format!("{rate} random {number}"),
+            Case {
+                rate,
+                block: [64, 128, 227, 512][number / 4 % 4],
+                frames,
+                aux: number % 8 != 7,
+                events,
+            },
+        ));
+    }
+    result
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fusion_with_aux_keeps_the_pinned_fft_order_and_rounding() {
+    // fusion_oracle.cpp at ea4778c2, built with g++ -O2 on x86-64 Linux. A power-of-two
+    // FFT with another operation order, or a fused multiply-add, moves these frames by
+    // 6e-4 to 6e-2.
+    for (rate, algorithm, resolution, frame, expected) in [
+        (96_000, 0, 0, 13_536, [-0.019_221_948, 6.556_365e-5]),
+        (48_000, 8, 0, 14_428, [0.067_629_5, 0.040_805_142]),
+        (44_100, 1, 0, 9_387, [-0.011_291_956, 0.002_582_664_1]),
+        (48_000, 9, 1, 10_097, [0.088_528_92, 0.051_673_982]),
+    ] {
+        let audio = Case::algorithm(rate, algorithm, resolution, frame + 1).render();
+        compare(&audio[frame..], &[expected], 1.0e-6);
+    }
+}
+
+#[test]
+#[ignore = "compile fusion_oracle.cpp against the pinned sources and set NDMS_FUSION_ORACLE"]
+fn fusion_is_bit_identical_to_the_pinned_sources() {
+    let oracle = std::env::var_os("NDMS_FUSION_ORACLE").unwrap();
+    let cases = cases();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut rows = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((label, case)) =
+                    cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let (actual, expected) = (case.render(), case.reference(&oracle));
+                    assert_eq!(actual.len(), expected.len());
+                    let pairs = || actual.iter().flatten().zip(expected.iter().flatten());
+                    let peak = pairs().map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                    let first = pairs().position(|(a, b)| a.to_bits() != b.to_bits());
+                    let level = expected
+                        .iter()
+                        .flatten()
+                        .fold(0.0_f32, |m, x| m.max(x.abs()));
+                    rows.lock().unwrap().push((label, peak, first, level));
+                }
+            });
+        }
+    });
+    let rows = rows.get_mut().unwrap();
+    rows.sort_by_key(|(label, ..)| *label);
+    let mut different = 0;
+    for (label, peak, first, level) in rows {
+        assert!(*level > 1e-3, "{label}: silent reference");
+        if let Some(first) = first {
+            different += 1;
+            eprintln!("{label}: peak {peak:e} from sample {first}, reference peak {level}");
+        }
+    }
+    assert_eq!(different, 0, "of {} cases", cases.len());
 }

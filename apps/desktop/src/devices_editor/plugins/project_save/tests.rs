@@ -608,10 +608,7 @@ fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() 
         fixture.requests.try_recv(),
         Ok(HostCommand::Reopen)
     ));
-    fixture
-        .events
-        .send(HostEvent::EditorUnavailable("missing view".into()))
-        .unwrap();
+    fixture.events.send(HostEvent::EditorUnavailable).unwrap();
 
     // The worker queued its close before the save completed. Neither response needs a visible card.
     let mut frame = || {
