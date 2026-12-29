@@ -329,6 +329,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
                 let why = *closed.borrow();
                 match why {
                     Some("forgotten") => { send_json(&mut socket, json!({"t":"denied","why":"forgotten"})).await; }
+                    Some("replaced") => { send_json(&mut socket, json!({"t":"denied","why":"replaced"})).await; }
                     Some("kicked") => { send_json(&mut socket, json!({"t":"kicked"})).await; }
                     _ => {}
                 }
