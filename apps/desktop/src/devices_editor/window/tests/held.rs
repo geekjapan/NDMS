@@ -265,11 +265,10 @@ fn hold(test: &mut DesktopTest, from: egui::Pos2, to: egui::Pos2) -> Vec<EffectT
         vec![],
     ] {
         let (actions, values) = frame(test, events);
-        for action in &actions {
-            match action {
-                Action::PanelCommands(_, commands) => panic!("saved while held: {commands:?}"),
-                _ => panic!("another action while held"),
-            }
+        match actions.first() {
+            None => {}
+            Some(Action::PanelCommands(_, commands)) => panic!("saved while held: {commands:?}"),
+            Some(_) => panic!("another action while held"),
         }
         touches = values;
     }
@@ -661,12 +660,14 @@ fn midi_panels_in_a_rack_send_the_values_they_save() {
 fn saved_values(commands: &[Command]) -> Vec<(usize, f32)> {
     let mut values = Vec::new();
     for command in commands {
-        if let Command::EditRack { edit, .. } = command {
-            match edit {
+        if let Command::EditRack {
+            edit:
                 RackEdit::SetDeviceParameters { values: list, .. }
-                | RackEdit::EditSampler { values: list, .. } => values.extend(list),
-                _ => {}
-            }
+                | RackEdit::EditSampler { values: list, .. },
+            ..
+        } = command
+        {
+            values.extend(list);
         }
     }
     values
