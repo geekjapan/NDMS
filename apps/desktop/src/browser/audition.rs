@@ -73,7 +73,15 @@ impl Plan {
             .on_hover_text(title);
         let mut detail = match &self.preview.subject {
             Subject::Notes(_, input) => input.label().to_owned(),
-            Subject::Kit { .. } => Input::Groove.label().to_owned(),
+            Subject::Kit { id, .. } => {
+                let groove = Input::Groove.label();
+                match kit_by_id(id) {
+                    Some(kit) if kit.name != self.preview.name => {
+                        format!("{groove} · {}", kit.name)
+                    }
+                    _ => groove.to_owned(),
+                }
+            }
             Subject::Effect(_) => self
                 .sample
                 .as_ref()
@@ -126,10 +134,7 @@ impl DevicePreview {
             return None;
         }
         if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
-            let kit = ndms_instruments::factory_kits::factory_kits()
-                .iter()
-                .find(|kit| kit.id == "kompakt")?;
-            return Some(Self::kit(&kit.name, &kit.id, builtin_kind == 12));
+            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
         }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
@@ -846,12 +851,15 @@ fn render_audio_effect(
     Ok(audio)
 }
 
+fn kit_by_id(id: &str) -> Option<&'static ndms_instruments::factory_kits::Kit> {
+    ndms_instruments::factory_kits::factory_kits()
+        .iter()
+        .find(|kit| kit.id == id)
+}
+
 fn kit_excerpt(id: &str, rhythm: bool, cancelled: &AtomicBool) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
-        let kit = ndms_instruments::factory_kits::factory_kits()
-            .iter()
-            .find(|kit| kit.id == id)
-            .ok_or("Unknown factory drum kit.")?;
+        let kit = kit_by_id(id).ok_or("Unknown factory drum kit.")?;
         let recipe = ndms_session::FactoryKitRecipe::find(id).ok_or("Unknown factory drum kit.")?;
         let prepared = recipe.prepare(|| cancelled.load(Relaxed))?;
         let bpm = demo::kit_tempo(&kit.blurb);
