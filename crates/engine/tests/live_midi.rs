@@ -26,6 +26,88 @@ fn event(track: usize, kind: MidiEventKind) -> LiveMidiEvent {
 }
 
 #[test]
+fn stopped_editor_actions_wake_a_silent_graph_without_starting_transport() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 18}}],
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let actions = readback.instrument_actions(0).unwrap();
+    assert!(!renderer.has_live_preview());
+    let mut main = [[1.; 2]; 128];
+    let mut cue = main;
+    for lane in [0, 3, -1] {
+        assert!(actions.enqueue(14, lane, 0.0));
+        assert!(renderer.has_live_preview());
+        renderer.process_live_preview(&mut main, Some(&mut cue));
+        assert_eq!(main, [[0.; 2]; 128]);
+        assert_eq!(cue, main);
+        assert_eq!(renderer.position(), 0);
+        assert!(!renderer.has_live_preview());
+    }
+}
+
+fn rhythm_preview() -> Renderer {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 12}}],
+        }))
+        .unwrap();
+    Renderer::prepare(&document, 48_000).unwrap()
+}
+
+#[test]
+fn stopped_snare_audition_rings_out_then_returns_to_idle() {
+    let mut renderer = rhythm_preview();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let actions = readback.instrument_actions(0).unwrap();
+    assert!(!renderer.has_live_preview());
+    assert!(actions.enqueue(8, 1, 0.9));
+    let mut audio = [[0.; 2]; 128];
+    for _ in 0..4 {
+        assert!(renderer.has_live_preview());
+        renderer.process_live_preview(&mut audio, None);
+        assert!(audio.iter().any(|frame| *frame != [0.0; 2]));
+    }
+    for _ in 0..2000 {
+        if !renderer.has_live_preview() {
+            break;
+        }
+        renderer.process_live_preview(&mut audio, None);
+    }
+    assert!(!renderer.has_live_preview());
+    renderer.process_live_preview(&mut audio, None);
+    assert_eq!(audio, [[0.; 2]; 128]);
+    assert_eq!(renderer.position(), 0);
+}
+
+#[test]
+fn stopped_rim_keeps_advancing_shared_noise_after_the_hit_decays() {
+    let render = |blocks| {
+        let mut renderer = rhythm_preview();
+        let readback = renderer.observe_instruments().unwrap().unwrap();
+        let actions = readback.instrument_actions(0).unwrap();
+        let mut audio = [[0.; 2]; 128];
+        assert!(actions.enqueue(8, 3, 0.9));
+        for _ in 0..blocks {
+            renderer.process_live_preview(&mut audio, None);
+        }
+        assert!(audio.iter().flatten().all(|x| x.abs() < 1e-5));
+        assert_eq!(readback.active_voices(0), Some(1));
+        assert!(renderer.has_live_preview());
+        assert!(actions.enqueue(8, 1, 0.9));
+        renderer.process_live_preview(&mut audio, None);
+        audio
+    };
+    assert_eq!(render(500), render(500));
+    assert_ne!(render(500), render(501));
+}
+
+#[test]
 fn preview_uses_real_voices_and_reports_only_processed_controllers() {
     let mut renderer = renderer();
     renderer.seek(16);

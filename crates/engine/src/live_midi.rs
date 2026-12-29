@@ -880,8 +880,14 @@ impl Renderer {
             || self.modulation.is_some()
             || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
             || self.tracks.iter().any(|source| {
-                matches!(source, TrackSource::Instrument(source)
-                    if source.instrument.rack(None).is_some_and(ndms_racks::InstrumentRack::audition_active))
+                let TrackSource::Instrument(source) = source else {
+                    return false;
+                };
+                match &source.instrument {
+                    TrackInstrument::Leaf(instrument) => instrument.audition_active(),
+                    TrackInstrument::Rack(rack, _) => rack.audition_active(),
+                    _ => false,
+                }
             })
     }
 

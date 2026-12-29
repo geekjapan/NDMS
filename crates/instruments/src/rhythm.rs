@@ -15,6 +15,7 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, optional};
 
 const PADS: usize = 8;
 const CHUNK: usize = 256;
+const IDLE_SAMPLES: usize = 16_384;
 const STEPS: usize = 16;
 const BANKS: usize = 4;
 const PITCHES: [u8; PADS] = [36, 38, 39, 37, 42, 46, 45, 41];
@@ -661,6 +662,7 @@ fn decay_coef(seconds: f32, sample_rate: f64) -> f32 {
 
 pub(crate) struct Rhythm {
     pads: [Pad; PADS],
+    audition_quiet: Option<usize>,
     effects: [Vec<VoiceInsert>; PADS],
     effect_pads: [bool; PADS],
     part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
@@ -804,6 +806,7 @@ impl Rhythm {
             samples_per_beat: rate * 0.5,
             beat: 0.0,
             playing: false,
+            audition_quiet: None,
             last_step: None,
             last_triggered_step: None,
             armed: true,
@@ -911,7 +914,12 @@ impl VoiceEngine for Rhythm {
     fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
         if action.id == 8 && (0..PADS as i32).contains(&action.index) {
             self.trigger(action.index as usize, action.value.clamp(0.0, 1.0));
+            self.audition_quiet = Some(0);
         }
+    }
+
+    fn audition_active(&self, action_pending: bool) -> bool {
+        action_pending || self.audition_quiet.is_some()
     }
 
     fn set_live_parameter(&mut self, index: usize, value: f32) {
@@ -1096,9 +1104,29 @@ impl VoiceEngine for Rhythm {
                 self.beat += output.len() as f64 / self.samples_per_beat;
             }
         }
+        if let Some(quiet) = &mut self.audition_quiet {
+            // A quiet synth pad can still advance the shared noise stream.
+            // Follow RhythmMachine's voice and insert gates before sleeping.
+            if self.pads.iter().any(|pad| pad.voice.active)
+                || self
+                    .effects
+                    .iter()
+                    .flatten()
+                    .any(|fx| !fx.bypassed && !fx.effect.is_idle())
+                || output.iter().flatten().any(|sample| sample.abs() > 1e-5)
+            {
+                *quiet = 0;
+            } else {
+                *quiet += output.len();
+                if *quiet > IDLE_SAMPLES {
+                    self.audition_quiet = None;
+                }
+            }
+        }
     }
 
     fn release_for_playback_seek(&mut self) {
+        self.audition_quiet = None;
         self.last_step = None;
         self.last_triggered_step = None;
         for pad in &mut self.pads {
@@ -1107,6 +1135,7 @@ impl VoiceEngine for Rhythm {
     }
 
     fn reset(&mut self) {
+        self.audition_quiet = None;
         for pad in &mut self.pads {
             pad.voice = Voice::default();
         }

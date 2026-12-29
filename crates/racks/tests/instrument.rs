@@ -113,6 +113,32 @@ fn compare(frames: &[[f32; 2]], expected: &[u8]) {
 }
 
 #[test]
+fn stopped_rack_advances_idle_sources_without_starting_rhythm() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    for kind in [12, 11] {
+        state.chains.push(Chain {
+            instrument: Child {
+                kind,
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let mut rack = prepare(&state, 128);
+    let meters = rack.observe();
+    let mut status = [0.0; 21];
+    let mut frames = [[0.0; 2]; 128];
+    for playing in [false, true, false] {
+        let mut clock = context(0);
+        clock.playing = playing;
+        no_allocations(|| rack.process(&mut frames, &[], clock));
+        assert_eq!(meters.instrument_scope(0, &mut status), 21);
+        assert_eq!(status[0], if playing { 0.0 } else { -1.0 });
+        assert!(rack.needs_stopped_idle_render());
+    }
+}
+
+#[test]
 fn local_pitch_wheel_changes_only_the_selected_chain_or_nested_pad() {
     let leaf = |kind| Chain {
         instrument: Child {

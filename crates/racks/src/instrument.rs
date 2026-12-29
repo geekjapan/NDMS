@@ -350,7 +350,12 @@ impl InstrumentRack {
 
     pub fn needs_stopped_idle_render(&self) -> bool {
         self.branches.iter().any(|branch| {
-            matches!(&branch.source, Some(Source::Drum(rack)) if rack.needs_stopped_idle_render())
+            let source = match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.needs_stopped_idle_render(),
+                Some(Source::Drum(rack)) => rack.needs_stopped_idle_render(),
+                Some(Source::Hosted(_)) | None => false,
+            };
+            source
                 || (branch.processes_inserts()
                     && branch
                         .effects
@@ -1190,7 +1195,7 @@ impl Branch {
         let context = dsp.context;
         match &mut self.source {
             Some(Source::Instrument(leaf)) => {
-                leaf.set_transport(context.beat, dsp.samples_per_beat, true);
+                leaf.set_transport(context.beat, dsp.samples_per_beat, context.playing);
                 leaf.process(scratch, events);
                 if let Some(readback) = dsp.readback {
                     readback.update_voices(index, leaf, self.sampler);

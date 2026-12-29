@@ -189,7 +189,7 @@ pub(crate) trait VoiceEngine: Send {
     fn editor_actions_survive_seek(&self) -> bool {
         false
     }
-    fn audition_active(&self) -> bool {
+    fn audition_active(&self, _action_pending: bool) -> bool {
         false
     }
     fn needs_stopped_idle_render(&self) -> bool {
@@ -649,19 +649,23 @@ impl Instrument {
             })
     }
 
-    /// Whether an otherwise silent stopped block still advances this device.
-    pub fn needs_stopped_idle_render(&self) -> bool {
-        self.device
-            .as_deref()
-            .is_some_and(VoiceEngine::needs_stopped_idle_render)
+    fn has_pending_action(&self) -> bool {
+        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
     }
 
-    pub fn audition_active(&self) -> bool {
-        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+    /// A stopped, silent graph still drains editor commands such as phase reset.
+    pub fn needs_stopped_idle_render(&self) -> bool {
+        self.has_pending_action()
             || self
                 .device
                 .as_deref()
-                .is_some_and(VoiceEngine::audition_active)
+                .is_some_and(VoiceEngine::needs_stopped_idle_render)
+    }
+
+    pub fn audition_active(&self) -> bool {
+        self.device
+            .as_deref()
+            .is_some_and(|device| device.audition_active(self.has_pending_action()))
     }
 
     fn clear_seek_actions(&mut self) {

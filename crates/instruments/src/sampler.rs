@@ -751,8 +751,9 @@ impl crate::VoiceEngine for Sampler {
         self.pending_audition = Some(action.index as u8);
     }
 
-    fn audition_active(&self) -> bool {
-        self.pending_audition.is_some()
+    fn audition_active(&self, action_pending: bool) -> bool {
+        action_pending
+            || self.pending_audition.is_some()
             || self
                 .voices
                 .iter()
