@@ -538,3 +538,43 @@ pub(super) fn mcp_request_at(
     assert!(header.starts_with("HTTP/1.1 200 "));
     serde_json::from_str(json).unwrap()
 }
+
+#[test]
+fn shutdown_cancels_analysis_but_waits_for_its_last_callback() {
+    use eframe::egui::{Context, ViewportCommand, ViewportId};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let ctx = Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut app = crate::Desktop::empty(Some(root.path()), vec![]);
+    app.replace(ndms_project::ProjectDocument::new(), &ctx);
+    let (release, wait) = mpsc::channel();
+    let (finished, callback) = mpsc::channel();
+    app.analysis.start(&ctx, super::Task::Analyze, move |job| {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        finished.send(job.cancellation.is_cancelled()).unwrap();
+        Err(AnalysisError::Cancelled.to_string())
+    });
+    app.request_transition(crate::Transition::Quit, &ctx);
+    let mut closed = || {
+        ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx))
+            .viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close)
+    };
+    assert!(!closed());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !closed() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(callback.try_recv().unwrap());
+    assert!(fs::read_dir(root.path()).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|ext| ext != "log")
+    }));
+}

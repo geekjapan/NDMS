@@ -645,3 +645,79 @@ fn f0100_unnamed_cleanup_keeps_marked_versions_and_branch_tips() {
         Some(&after.versions[0].id)
     );
 }
+
+#[test]
+fn open_copy_in_an_empty_folder_preserves_the_source_and_recovers_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = branch(temp.path());
+    let original = source.root().to_owned();
+    let index = read_history(&original).unwrap();
+    let state = temp.path().join("state");
+    let destination = temp.path().join("Alternate.nota");
+    fs::create_dir(&destination).unwrap();
+    let mut app = Desktop::initialize(
+        &ctx,
+        vec![],
+        Some(original.clone()),
+        Some(state.clone()),
+        Default::default(),
+    );
+    app.dispatch(Action::History, &ctx);
+    let _ = history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![click(&output, "B")]);
+    let choose = click(&output, "Copy to empty .nota folder…");
+    files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(destination.clone()));
+    let mut actions = vec![];
+    frame(&ctx, vec![choose], |ctx| app.dialog(ctx, &mut actions));
+    app.dispatch_frame_actions(&ctx, actions);
+    assert_eq!(
+        app.path(),
+        Some(destination.canonicalize().unwrap().as_path())
+    );
+    let copy = read_history(&destination).unwrap();
+    assert_eq!(copy.head.as_ref(), Some(&index.versions[1].id));
+    assert_eq!(copy.versions, index.versions);
+    let bpm = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["bpm"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(bpm(&app), 110.);
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 155. }]),
+        &ctx,
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(bpm(&app), 110.);
+    assert!(!app.dirty());
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(bpm(&app), 155.);
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let mut reopened = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
+    assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
+    let restored = temp.path().join("Recovered.nota");
+    reopened.perform(Transition::Restore(restored.clone()), &ctx);
+    assert!(reopened.dirty());
+    assert_eq!(bpm(&reopened), 155.);
+    assert_eq!(
+        ProjectDocument::open(&restored).unwrap().manifest()["transport"]["bpm"],
+        155.
+    );
+    assert_eq!(
+        ProjectDocument::open(&destination).unwrap().manifest()["transport"]["bpm"],
+        110.
+    );
+    assert_eq!(
+        ProjectDocument::open(&original).unwrap().manifest()["transport"]["bpm"],
+        140.
+    );
+    assert_eq!(read_history(&original).unwrap(), index);
+}

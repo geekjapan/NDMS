@@ -214,6 +214,21 @@ impl AnalysisPanel {
                 .is_some_and(|worker| worker.task.converting())
     }
 
+    pub(crate) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        self.dialog = None;
+        self.clip_edit = None;
+        if let Some(worker) = self.worker.take() {
+            if !matches!(worker.task, Task::Save) {
+                worker.cancellation.cancel();
+            }
+            shutdown.watch("audio analysis", move || {
+                crate::shutdown::received(&worker.result, |error| {
+                    *error == AnalysisError::Cancelled.to_string()
+                })
+            });
+        }
+    }
+
     pub(crate) fn discard_conversion(&mut self) {
         self.clip_edit = None;
         if self

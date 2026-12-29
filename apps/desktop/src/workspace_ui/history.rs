@@ -46,6 +46,8 @@ pub(crate) enum Removal {
 pub(crate) enum Choice {
     Copy(String),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    CopyToFolder(String),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
     Annotate(String, VersionAnnotation),
     Remove(Removal),
@@ -549,6 +551,10 @@ impl HistoryBrowser {
             if ui.add(quiet_button(tr("Open copy…"))).clicked() {
                 return Some(Choice::Copy(version.id.clone()));
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if ui.add(quiet_button(copy_folder_label(language))).clicked() {
+                return Some(Choice::CopyToFolder(version.id.clone()));
+            }
             if can_switch
                 && self.index.head.as_ref() != Some(&version.id)
                 && ui
@@ -622,6 +628,30 @@ impl HistoryBrowser {
         self.draft = None;
         self.error = None;
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_folder_label(language: &Translation) -> &str {
+    if language.uses_japanese() {
+        "空の .nota フォルダーにコピー…"
+    } else {
+        language.text("Copy to empty .nota folder…")
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn choose_copy_folder(language: &Translation, parent: Option<&std::path::Path>) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = files::TEST_DESTINATION.with_borrow_mut(Option::take) {
+        return Some(path);
+    }
+    let mut dialog = crate::chooser::FileDialog::new()
+        .set_title(copy_folder_label(language))
+        .set_can_create_directories(true);
+    if let Some(parent) = parent {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.pick_folder()
 }
 
 impl Desktop {
@@ -772,6 +802,15 @@ impl Desktop {
                     "nota",
                     self.parent(),
                 ) {
+                    actions.push(Action::Transition(Transition::Checkout { id, destination }));
+                    return false;
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Choice::CopyToFolder(id) => {
+                if let Some(destination) =
+                    choose_copy_folder(&self.settings.preview().translation(), self.parent())
+                {
                     actions.push(Action::Transition(Transition::Checkout { id, destination }));
                     return false;
                 }

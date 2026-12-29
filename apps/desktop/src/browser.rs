@@ -851,6 +851,33 @@ impl BrowserState {
         self.imported_clip.take()
     }
 
+    pub(crate) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        if let Some(pending) = self.pending.take() {
+            drop(pending.progress);
+            shutdown.join("audio import", pending.job, |result| match result {
+                Ok(_) => Ok(()),
+                Err(error)
+                    if error
+                        == format!(
+                            "Audio import failed: {}",
+                            std::io::Error::from(std::io::ErrorKind::Interrupted)
+                        ) =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err("failed"),
+            });
+        }
+        if let Some(job) = self.relink.take() {
+            shutdown.join("sample relink", job, |result| {
+                result.map(|_| ()).map_err(|_| "failed")
+            });
+        }
+        self.sample_player.shutdown(shutdown);
+        self.cancel_or_reset();
+        self.preset_preview.shutdown(shutdown);
+    }
+
     pub(crate) fn cancel_or_reset(&mut self) {
         self.committed_audio_imports.clear();
         self.import_graph_notice = None;
@@ -3526,6 +3553,67 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_session::{Command, TrackKind};
     use std::time::Instant;
+
+    #[test]
+    fn shutdown_cancels_import_and_preview_without_modifying_the_song() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = crate::Desktop::empty(Some(temp.path()), vec![]);
+        app.replace(ProjectDocument::new(), &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let source = temp.path().join("pulse.wav");
+        let mut frames = vec![[0., 0.]; 96_000];
+        frames[42] = [0.25, -0.25];
+        Audio {
+            sample_rate: 48_000,
+            frames,
+        }
+        .write_wav(&source)
+        .unwrap();
+        let browser = &mut app.browser;
+        browser
+            .prepare(
+                session,
+                source.clone(),
+                false,
+                Intent::Insert(Destination {
+                    stamp,
+                    target: AudioImportTarget::NewArrangementTrack { beat: 0. },
+                }),
+            )
+            .unwrap();
+        browser.sample_player.select(Some(source.clone()), false);
+        browser
+            .sample_player
+            .pump(&ctx, &Default::default(), &mut app.playback);
+        let preview =
+            audition::DevicePreview::builtin("Test", ndms_session::DeviceKind::Audio, 4).unwrap();
+        let plan = audition::Plan::new(
+            preview,
+            audition::Demo::Sample,
+            Some(audition::SampleInput::new(source.clone())),
+        );
+        browser.audition = Some(
+            browser
+                .preset_preview
+                .play(&ctx, plan, stamp.generation)
+                .unwrap(),
+        );
+        assert!(browser.importing_audio());
+        app.request_transition(crate::Transition::Quit, &ctx);
+        eframe::App::on_exit(&mut app, None);
+        assert!(!app.browser.importing_audio());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert_eq!(Audio::read(&source).unwrap().frames[42], [0.25, -0.25]);
+        assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "log")
+        }));
+    }
 
     #[test]
     fn mcp_preset_store_saves_supported_devices_without_replacing_names() {

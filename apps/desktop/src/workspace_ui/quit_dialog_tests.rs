@@ -256,3 +256,95 @@ fn quit_dialog_save_as_cancel_and_retry_preserve_the_opened_source() {
         0.25,
     );
 }
+
+#[test]
+fn quit_dialog_untitled_write_failure_allows_cancel_undo_and_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let occupied = root.path().join("Occupied.nota");
+    std::fs::write(&occupied, b"untouched").unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install(&ctx);
+    let mut app = Desktop::empty(Some(root.path()), vec![]);
+    app.replace(crate::project_template::new(), &ctx);
+    change_volume(&mut app, &ctx, 0.19);
+    let now = Instant::now();
+    show(&mut app, &ctx, now);
+    files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(occupied.clone()));
+    let output = frame(&mut app, &ctx, now, vec![press(Key::Enter)]);
+    assert!(
+        !output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    assert!(app.dirty() && app.path().is_none() && !app.exit_approved);
+    assert!(matches!(app.modal, Some(Modal::Changes(Transition::Quit))));
+    frame(&mut app, &ctx, now, vec![press(Key::Escape)]);
+    assert!(app.modal.is_none());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(!app.dirty());
+    app.dispatch(Action::Redo, &ctx);
+    let copy = root.path().join("Retry.nota");
+    let retry = show(&mut app, &ctx, now);
+    files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    frame(&mut app, &ctx, now, vec![click(button(&retry, "Save"))]);
+    assert!(
+        app.exit_approved && !app.dirty(),
+        "{:?}",
+        app.notice.as_ref().map(|notice| &notice.message)
+    );
+    assert_eq!(std::fs::read(occupied).unwrap(), b"untouched");
+    let saved = ndms_project::ProjectDocument::open(&copy).unwrap();
+    assert!((saved.manifest()["tracks"][1]["volume"].as_f64().unwrap() - 0.19).abs() < 1e-6);
+}
+
+#[test]
+fn quit_dialog_partial_save_as_keeps_the_layout_and_project_open() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("Source.nota");
+    let copy = root.path().join("Copy.nota");
+    let bad_layout = "ndms-arrangement-layout.json";
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install(&ctx);
+    let mut app = Desktop::empty(Some(root.path()), vec![]);
+    let source = ndms_storage::save_as(&crate::project_template::new(), &original).unwrap();
+    std::fs::write(original.join(bad_layout), b"unknown layout").unwrap();
+    app.replace(source, &ctx);
+    change_volume(&mut app, &ctx, 0.25);
+    app.workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .set_automation_mode(true);
+    let now = Instant::now();
+    show(&mut app, &ctx, now);
+    files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    let output = frame(&mut app, &ctx, now, vec![press(Key::Enter)]);
+    assert_eq!(
+        std::fs::read(copy.join(bad_layout)).unwrap(),
+        b"unknown layout"
+    );
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Arrangement layout")
+    );
+    assert!(
+        !output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    assert!(app.dirty() && !app.exit_approved);
+    assert!(matches!(app.modal, Some(Modal::Changes(Transition::Quit))));
+    frame(&mut app, &ctx, now, vec![press(Key::Escape)]);
+    assert!(app.modal.is_none());
+    app.request_transition(Transition::Quit, &ctx);
+    assert!(matches!(app.modal, Some(Modal::Changes(Transition::Quit))));
+    assert_eq!(
+        std::fs::read(original.join(bad_layout)).unwrap(),
+        b"unknown layout"
+    );
+}

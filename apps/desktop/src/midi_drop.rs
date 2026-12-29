@@ -93,6 +93,14 @@ pub(crate) struct Pending {
     result: Receiver<Result<PreparedMidiImport, String>>,
 }
 
+impl Pending {
+    pub(crate) fn shutdown(self, shutdown: &mut crate::shutdown::Shutdown) {
+        shutdown.watch("MIDI import", move || {
+            crate::shutdown::received(&self.result, |_| false)
+        });
+    }
+}
+
 impl Desktop {
     pub(crate) fn begin_midi_drop(
         &mut self,

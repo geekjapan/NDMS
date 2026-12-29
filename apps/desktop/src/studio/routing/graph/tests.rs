@@ -464,7 +464,7 @@ fn dragged_and_resized_node_is_cosmetic_and_follows_track_through_save_as() {
 }
 
 #[test]
-fn invalid_layout_does_not_prevent_save_or_replace_the_original_sidecar() {
+fn invalid_layout_keeps_the_project_copy_and_pending_edits_without_replacing_the_sidecar() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("Input.nota");
     let destination = root.path().join("Copy.nota");
@@ -487,7 +487,12 @@ fn invalid_layout_does_not_prevent_save_or_replace_the_original_sidecar() {
     );
     desktop.studio = graph.studio;
 
-    assert!(desktop.save_to(&ctx, &destination, false));
+    assert!(!desktop.save_to(&ctx, &destination, false));
+    assert_eq!(
+        desktop.workspace.as_ref().unwrap().path(),
+        Some(destination.as_path())
+    );
+    assert!(desktop.studio.routing_layout_changed());
     assert!(
         desktop
             .notice

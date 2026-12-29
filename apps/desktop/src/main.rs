@@ -34,6 +34,7 @@ mod project_template;
 mod record;
 mod scripting;
 mod settings;
+mod shutdown;
 mod song;
 mod startup;
 mod studio;
@@ -595,6 +596,7 @@ struct Desktop {
     show_mixer: bool,
     show_inspector: bool,
     exit_approved: bool,
+    shutdown: shutdown::Shutdown,
     restart: Rc<RefCell<Option<Restart>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
@@ -818,6 +820,7 @@ impl Desktop {
             show_mixer: true,
             show_inspector: true,
             exit_approved: false,
+            shutdown: shutdown::Shutdown::new(state_root),
             restart: Default::default(),
             #[cfg(target_os = "macos")]
             mac_quit: None,
@@ -943,10 +946,14 @@ impl Desktop {
         if self.recovery_offer.is_some() {
             return;
         }
-        if let Some(recovery) = &mut self.recovery
-            && let Err(error) = recovery.dismiss_recovery()
-        {
-            self.error("Could not clear the recovery snapshot", error);
+        if let Some(recovery) = &mut self.recovery {
+            match recovery.dismiss_recovery() {
+                Ok(()) => self.shutdown.resolved("autosave"),
+                Err(error) => {
+                    self.shutdown.failed("autosave");
+                    self.error("Could not clear the recovery snapshot", error);
+                }
+            }
         }
     }
 
@@ -986,7 +993,9 @@ impl Desktop {
             );
             return;
         }
-        if self.export.is_some() {
+        if let Some(export) = &self.export
+            && !(transition.quits() && export.cancelling())
+        {
             if self.after_export.is_none() {
                 self.modal = Some(Modal::ExportBeforeTransition(transition));
             }
@@ -994,8 +1003,10 @@ impl Desktop {
         }
         if let Some(job) = &mut self.freeze {
             job.cancel();
-            job.transition.get_or_insert(transition);
-            return;
+            if !transition.quits() {
+                job.transition.get_or_insert(transition);
+                return;
+            }
         }
         if !self.finish_parameter_recording(ctx) {
             return;
@@ -1170,22 +1181,7 @@ impl Desktop {
                         settings,
                     }));
                 }
-                self.analysis.discard_conversion();
-                self.browser.cancel_or_reset();
-                self.reset_connections();
-                self.scripts.reset();
-                #[cfg(any(
-                    target_os = "macos",
-                    all(
-                        any(windows, target_os = "linux"),
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    )
-                ))]
-                {
-                    self.pending_binary = None;
-                }
-                self.exit_approved = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.approve_exit(ctx);
             }
         }
     }
@@ -1207,7 +1203,13 @@ impl Desktop {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(test)]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
+        self.write_working_copy(ctx, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_working_copy(&mut self, ctx: &Context, next: Option<&Transition>) -> bool {
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1236,7 +1238,7 @@ impl Desktop {
                 return false;
             }
         };
-        self.adopt_saved_copy(ctx, saved, Some(&backup))
+        self.finish_saved_copy(ctx, saved, Some(&backup), next)
     }
 
     fn begin_project_save(
@@ -1345,9 +1347,11 @@ impl Desktop {
                 } else {
                     match save.destination {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        SaveDestination::WorkingCopy => self.save_working_copy(ctx),
+                        SaveDestination::WorkingCopy => {
+                            self.write_working_copy(ctx, save.transition.as_ref())
+                        }
                         SaveDestination::Copy { path, version } => {
-                            self.save_to(ctx, &path, version)
+                            self.write_copy(ctx, &path, version, save.transition.as_ref())
                         }
                     }
                 }
@@ -1360,13 +1364,19 @@ impl Desktop {
                 false
             }
         };
+        if saved {
+            self.shutdown.resolved("project save");
+        }
         if let Some(transition) = save.transition {
+            if transition.quits() && !saved && !save.cancelled {
+                self.shutdown.failed("project save");
+            }
             self.finish_save_transition(transition, saved, ctx);
         }
         saved
     }
 
-    fn update_save_location(&mut self, new_location: bool) {
+    fn update_save_location(&mut self, capture_snapshot: bool) {
         if let Some(workspace) = &self.workspace {
             self.midi_monitor.project_saved(&workspace.session);
         }
@@ -1380,14 +1390,14 @@ impl Desktop {
             }
         }
         self.autosave_at = None;
-        if !new_location {
+        if !capture_snapshot {
             self.clear_snapshot();
         } else if self.recovery_offer.is_none()
             && let Some(recovery) = &mut self.recovery
             && let Some(workspace) = &self.workspace
-            && let Err(error) = recovery.autosave(workspace.session.document(), workspace.path())
         {
-            self.error("Saved, but could not update crash recovery", error);
+            let result = recovery.autosave(workspace.session.document(), workspace.path());
+            self.autosave_result(result, "Saved, but could not update crash recovery");
         }
     }
 
@@ -1443,7 +1453,18 @@ impl Desktop {
         self.begin_project_save(ctx, SaveDestination::Copy { path, version }, transition)
     }
 
+    #[cfg(test)]
     fn save_to(&mut self, ctx: &Context, destination: &Path, version: bool) -> bool {
+        self.write_copy(ctx, destination, version, None)
+    }
+
+    fn write_copy(
+        &mut self,
+        ctx: &Context,
+        destination: &Path,
+        version: bool,
+        next: Option<&Transition>,
+    ) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1469,7 +1490,7 @@ impl Desktop {
                 return false;
             }
         };
-        self.adopt_saved_copy(ctx, document, None)
+        self.finish_saved_copy(ctx, document, None, next)
     }
 
     fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {
@@ -1495,6 +1516,16 @@ impl Desktop {
         document: ProjectDocument,
         previous: Option<&Path>,
     ) -> bool {
+        self.finish_saved_copy(ctx, document, previous, None)
+    }
+
+    fn finish_saved_copy(
+        &mut self,
+        ctx: &Context,
+        document: ProjectDocument,
+        previous: Option<&Path>,
+        next: Option<&Transition>,
+    ) -> bool {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         let new_location = workspace.path() != Some(path.as_path());
@@ -1518,21 +1549,29 @@ impl Desktop {
         match adopted {
             Ok(()) => {
                 self.dirty_since = None;
-                self.browser.reset_for_saved_copy();
-                self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
-                if self
-                    .playback
-                    .update_graph_for_change(ctx, &workspace.session, change)
-                {
-                    self.studio
-                        .keep_held_slot_after_routing(workspace.session.stamp());
-                }
-                self.browser
-                    .poll_import_graph(ctx, &workspace.session, &self.playback);
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
+                let complete = layout.is_ok() && arrangement_layout.is_ok();
+                let closing = complete && next.is_some_and(Transition::quits);
+                if !closing {
+                    self.browser.reset_for_saved_copy();
+                    self.scripts.reset();
+                    if self
+                        .playback
+                        .update_graph_for_change(ctx, &workspace.session, change)
+                    {
+                        self.studio
+                            .keep_held_slot_after_routing(workspace.session.stamp());
+                    }
+                    self.browser
+                        .poll_import_graph(ctx, &workspace.session, &self.playback);
+                }
+                if !complete {
+                    workspace.session.mark_recovered();
+                    self.dirty_since = Some(Instant::now());
+                }
                 if let Some(before) = &assistant_previous {
                     self.assistant
                         .project_saved(before, workspace.session.document());
@@ -1551,10 +1590,12 @@ impl Desktop {
                 if let Some(backup) = previous {
                     message.push_str(&format!(" · Previous copy in {}", backup.display()));
                 }
-                self.reset_connections();
+                if !closing {
+                    self.reset_connections();
+                }
                 self.remember(path);
                 self.status(message);
-                self.update_save_location(new_location);
+                self.update_save_location(new_location || !complete);
                 if let Err(error) = layout {
                     self.error(
                         "Project saved, but routing layout could not be saved",
@@ -1567,7 +1608,7 @@ impl Desktop {
                         error,
                     );
                 }
-                true
+                complete
             }
             Err(error) => {
                 self.error(
@@ -2089,12 +2130,24 @@ impl Desktop {
 
     fn tick_export(&mut self, ctx: &Context) {
         let Some(result) = self.export.as_ref().and_then(files::ExportJob::poll) else {
+            if self.after_export.as_ref().is_some_and(Transition::quits)
+                && self
+                    .export
+                    .as_ref()
+                    .is_some_and(files::ExportJob::cancelling)
+                && let Some(transition) = self.after_export.take()
+            {
+                self.request_transition(transition, ctx);
+            }
             return;
         };
         let job = self.export.take().expect("export result belongs to a job");
         let form = self.export_form.take();
         if let Some(workspace) = &self.workspace {
             self.mcp.host.finish_export(&result, &workspace.session);
+        }
+        if result.is_ok() {
+            self.shutdown.resolved("audio export");
         }
         match result {
             Ok(report) => self.status(format!(
@@ -2111,6 +2164,14 @@ impl Desktop {
             Err(ExportError::Cancelled) => self.status("Audio export cancelled"),
             Err(error) => {
                 self.error("Could not export audio", &error);
+                if self.after_export.as_ref().is_some_and(Transition::quits) {
+                    self.after_export = None;
+                }
+                if matches!(&self.modal, Some(Modal::ExportBeforeTransition(transition)) if transition.quits())
+                {
+                    self.modal = None;
+                }
+                self.shutdown.failed("audio export");
                 if self.modal.is_none()
                     && self.after_export.is_none()
                     && let Some(form) = form
@@ -2779,7 +2840,7 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, action: Action, ctx: &Context) {
-        if self.pending_project_save.is_some() {
+        if self.exit_approved || self.pending_project_save.is_some() {
             return;
         }
         let stops_transport = matches!(action, Action::Stop | Action::PlayStop | Action::PlayPause);
@@ -4702,6 +4763,9 @@ impl Desktop {
         );
         self.tick_export(ctx);
         self.tick_freeze(ctx);
+        if self.exit_approved {
+            return recording_after_typing;
+        }
         if !self.strata_busy() {
             self.tick_clip_analysis(ctx);
             self.tick_consolidation(ctx);
@@ -4729,9 +4793,7 @@ impl Desktop {
             if now >= *next {
                 let result = recovery.autosave(workspace.session.document(), workspace.path());
                 *next = now + RECOVERY_INTERVAL;
-                if let Err(error) = result {
-                    self.error("Could not update crash recovery", error);
-                }
+                self.autosave_result(result, "Could not update crash recovery");
                 ctx.request_repaint_after(RECOVERY_INTERVAL);
             } else {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -5327,6 +5389,10 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if self.exit_approved {
+            self.poll_shutdown(ctx);
+            return;
+        }
         // eframe reports frame timing after the renderer has processed the previous frame.
         self.settings
             .observe_graphics_startup_frame(ctx, frame.info().cpu_usage);
@@ -5420,6 +5486,9 @@ impl eframe::App for Desktop {
                 .sync_hosted_loading(ctx, session, &mut self.playback);
         }
         let recording_after_typing = self.tick(ctx);
+        if self.exit_approved {
+            return;
+        }
         if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
             if let Some(action) = self.device_editor.poll_custom_action() {
                 let result = self.apply_custom_device_action(action, ctx);
@@ -5465,6 +5534,9 @@ impl eframe::App for Desktop {
             window_chrome::mac_zoom(ctx);
         });
         self.draw(ctx, &mut actions);
+        if self.exit_approved {
+            return;
+        }
         if self.settings.current.show_graphics_fps != showed_fps {
             ctx.request_repaint();
         }
@@ -5477,6 +5549,9 @@ impl eframe::App for Desktop {
         self.tool_keyboard_shortcuts(ctx, &mut deferred);
         actions.extend(deferred);
         self.dispatch_frame_actions(ctx, actions);
+        if self.exit_approved {
+            return;
+        }
         self.finish_parameter_pointer(ctx);
         if let Some(request) = self.device_editor.effect_request.take()
             && let Err(error) = self.card_request(ctx, request)
@@ -5517,6 +5592,9 @@ impl eframe::App for Desktop {
         self.hold_parameter_latches();
         self.poll_panels(ctx);
         self.tick_project_save(ctx);
+        if self.exit_approved {
+            return;
+        }
         if let Some(workspace) = &self.workspace {
             if drawn != Some(workspace.session.stamp()) && ctx.current_pass_index() == 0 {
                 // Dispatch follows drawing. Rebuild the changed controls before presenting the frame.
@@ -5588,29 +5666,7 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
-        self.analysis.discard_conversion();
-        self.freeze = None;
-        self.playback.replace_project();
-        self.reset_connections();
-        if let Some(export) = self.export.take() {
-            export.cancel();
-        }
-        if self.recovery_offer.is_some() {
-            return;
-        }
-        if self.exit_approved {
-            if let Some(recovery) = self.recovery.take()
-                && let Err(error) = recovery.end_clean()
-            {
-                eprintln!("Could not close crash recovery cleanly: {error}");
-            }
-        } else if let Some(workspace) = &self.workspace
-            && workspace.session.is_dirty()
-            && let Some(recovery) = &mut self.recovery
-            && let Err(error) = recovery.autosave(workspace.session.document(), workspace.path())
-        {
-            eprintln!("Could not snapshot unsaved work during an unexpected exit: {error}");
-        }
+        self.finish_shutdown();
     }
 }
 
