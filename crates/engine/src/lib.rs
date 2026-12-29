@@ -5,7 +5,9 @@
 pub mod custom;
 mod effect_observation;
 mod effects;
-pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
+pub use effect_observation::{
+    ActionSender, EffectId, EffectObserver, EffectReadback, EffectTarget, EffectTouch,
+};
 pub use effects::InsertContinuation;
 mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
@@ -113,7 +115,7 @@ pub const MAX_MASTER_VOLUME: f64 = 4.0;
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress};
+pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress, RackControl};
 
 #[cfg(any(
     unix,

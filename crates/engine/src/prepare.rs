@@ -433,7 +433,14 @@ pub(super) fn renderer(
             enable_part(setting(route, "source", -1)?, setting(route, "part", -1)?)?;
         }
     }
-    let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
+    let mut effects = Effects::prepare(
+        processing_doc,
+        &tempo,
+        sample_rate,
+        hosted,
+        custom,
+        &prepared,
+    )?;
     effects.midi_keys.prepare_scales(&mut prepared);
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;

@@ -30,7 +30,7 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         target: &EffectTarget,
-        track: usize,
+        effect: ndms_engine::EffectId,
         action: DeviceAction,
     ) -> Result<(), String> {
         if !ndms_effects::accepts_live_action(15, action) {
@@ -53,8 +53,7 @@ impl Desktop {
             return Err("Finish the current device operation first.".into());
         }
         let layer = action.index as usize;
-        let bypassed = session.document().manifest()["tracks"][track]["devices"][target.slot]["bypassed"]
-            == true;
+        let bypassed = super::insert_row(session, effect)["bypassed"] == true;
         if !self.playback.playing || bypassed {
             if self.strata_capture.is_some() || action.id < 5 {
                 return Err("Start playback with Strata enabled to use the loop transport.".into());
@@ -101,15 +100,12 @@ impl Desktop {
         }
         let request = self
             .playback
-            .submit_card_action(session, track, target.slot, 15, action)?;
+            .submit_card_action(session, effect, 15, action)?;
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
                 stamp: expected,
                 device,
-                effect: ndms_engine::EffectId {
-                    node: ndms_engine::NodeId::Track(track),
-                    slot: Some(target.slot),
-                },
+                effect,
                 request,
                 observer,
                 before,

@@ -86,7 +86,7 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
                 }
             }
             if let Target::Level { .. } = mode
-                && let Some((owner, _)) = panel.session.audio_device_slot(panel.card.id)
+                && let Some(owner) = panel.owner()
             {
                 ui.separator();
                 if ui
@@ -103,7 +103,7 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
                 let routes = panel.session.sidechain_routes();
                 let tracks = super::super::array(&panel.session.document().manifest()["tracks"]);
                 for (i, row) in tracks.iter().enumerate() {
-                    let Some(source) = panel.session.track_id(i).filter(|_| i != owner) else {
+                    let Some(source) = panel.session.track_id(i).filter(|id| *id != owner) else {
                         continue;
                     };
                     let current = panel.card.value["sidechainSource"] == i

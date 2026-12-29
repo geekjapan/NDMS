@@ -22,7 +22,12 @@ mod compare;
 mod controller_focus;
 mod custom;
 mod effect_panel;
-pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
+use effect_panel::preview::Audition;
+pub(crate) use effect_panel::{
+    Request as EffectRequest,
+    preview::{insert_id, node_id},
+    take_effect_previews,
+};
 mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
@@ -30,6 +35,7 @@ mod fields;
 pub(crate) mod filter_graph;
 mod flux;
 mod grain;
+mod master;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1680,7 +1686,10 @@ impl DeviceEditor {
                     .and_then(|cached| cached.values.as_ref());
                 match parameters(stage, value, instrument) {
                     Ok(params) if !params.is_empty() => {
-                        parameter_groups(ui, &params, Some((card, chain, &[])), |index, value| {
+                        let audition =
+                            (stage == DeviceKind::Audio).then(|| Audition::insert(session, id));
+                        let owner = Some((card, chain, &[][..]));
+                        parameter_groups(ui, &params, owner, audition, |index, value| {
                             commands.push(Command::SetDeviceParameter {
                                 device: id,
                                 index,
@@ -2176,14 +2185,9 @@ impl DeviceEditor {
                 });
                 if let Some(support) = automation_support {
                     match &support.parameters {
-                        Ok(eligible) => self.automation.show(
-                            ui,
-                            card,
-                            &chain.node["automation"],
-                            &params,
-                            eligible,
-                            commands,
-                        ),
+                        Ok(eligible) => self
+                            .automation
+                            .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing("Automation", |ui| {
                                 ui.label(RichText::new(error).color(WARNING).size(12.0));
@@ -2221,9 +2225,11 @@ impl DeviceEditor {
                         .and_then(|support| support.parameters.as_ref().ok())
                         .map(|eligible| (card, chain, eligible.as_slice()))
                         .or_else(|| {
-                            (card.stage == DeviceKind::Instrument).then_some((card, chain, &[][..]))
+                            (card.stage != DeviceKind::Midi).then_some((card, chain, &[][..]))
                         });
-                    parameter_groups(ui, &params, automation, |index, value| {
+                    let audition = (card.stage == DeviceKind::Audio)
+                        .then(|| Audition::insert(chain.session, card.id));
+                    parameter_groups(ui, &params, automation, audition, |index, value| {
                         commands.push(Command::SetDeviceParameter {
                             device: card.id,
                             index,
