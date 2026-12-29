@@ -2642,10 +2642,13 @@ impl Desktop {
                                 }
                             }
                         });
-                        let docs = ui.link(tr("Documentation"));
-                        if project_focus(ui, docs).clicked() {
-                            documentation::Page::FirstTrack.open(ctx);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let docs = ui.link(tr("Documentation"));
+                            if project_focus(ui, docs).clicked() {
+                                documentation::Page::FirstTrack.open(ctx);
+                            }
+                            help::welcome_notes(ui, &translation, actions);
+                        });
                     })
                     .response
                     .rect;

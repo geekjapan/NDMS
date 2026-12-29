@@ -15,7 +15,6 @@ const SOURCE: &str = "https://github.com/geekjapan/NDMS/blob/main/";
 
 #[derive(Clone, Copy)]
 pub(super) enum Range {
-    History,
     Current,
     Since(Version),
 }
@@ -25,7 +24,8 @@ pub(super) struct Version([u32; 3]);
 
 impl Version {
     fn parse(version: &str) -> Option<Self> {
-        let mut parts = version.split('.');
+        let core = version.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.');
         let result = Self([
             parts.next()?.parse().ok()?,
             parts.next()?.parse().ok()?,
@@ -51,7 +51,6 @@ impl Range {
     fn includes(self, release: Version, current: Version) -> bool {
         release <= current
             && match self {
-                Self::History => true,
                 Self::Current => release == current,
                 Self::Since(seen) => release > seen,
             }
@@ -65,8 +64,9 @@ fn section_version(heading: &str) -> Option<Version> {
 
 fn sections(markdown: &str, range: Range, current: Version) -> Vec<(Version, &str, &str)> {
     let mut sections: Vec<_> = markdown
+        .strip_prefix("## ")
+        .unwrap_or(markdown)
         .split("\n## ")
-        .skip(1)
         .filter_map(|section| {
             let (heading, body) = section.split_once('\n')?;
             let version = section_version(heading)?;
@@ -125,12 +125,34 @@ pub(super) fn show(ui: &mut Ui, language: &Translation, range: Range) {
         if let Some(source) = source {
             ui.small(source);
         }
-        for line in notes.lines() {
-            if let Some(heading) = line.strip_prefix("### ") {
+        let mut show_changes_heading = true;
+        for line in notes.lines().map(str::trim) {
+            if let Some(comment) = line.strip_prefix("<!--") {
+                if let Some(marker) = comment.strip_suffix("-->").map(str::trim) {
+                    if marker.eq_ignore_ascii_case("contributors") {
+                        show_changes_heading = false;
+                    } else if show_changes_heading && marker.eq_ignore_ascii_case("changes") {
+                        show_changes_heading = false;
+                        ui.separator();
+                        ui.label(strong(
+                            if japanese {
+                                "すべての変更"
+                            } else {
+                                language.text("All changes")
+                            },
+                            14.0,
+                        ));
+                    }
+                }
+            } else if let Some(heading) = note_heading(line) {
                 ui.label(strong(heading, 13.0));
             } else if line.is_empty() {
                 ui.add_space(5.0);
-            } else if let Some(bullet) = line.strip_prefix("- ") {
+            } else if let Some(bullet) = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix('•').map(str::trim_start))
+            {
                 show_line(ui, &format!("• {bullet}"));
             } else {
                 show_line(ui, line);
@@ -143,6 +165,21 @@ pub(super) fn show(ui: &mut Ui, language: &Translation, range: Range) {
         ui.ctx()
             .open_url(OpenUrl::same_tab(format!("{SOURCE}CHANGELOG.md")));
     }
+}
+
+fn note_heading(line: &str) -> Option<&str> {
+    if let Some(title) = line.strip_prefix("### ") {
+        return Some(title);
+    }
+    let title = line.strip_prefix("**")?.strip_suffix("**")?;
+    if title.contains("**") || title.is_empty() {
+        return None;
+    }
+    let title = match title.split_once('.') {
+        Some((n, title)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => title,
+        _ => title,
+    };
+    Some(title.trim())
 }
 
 fn show_line(ui: &mut Ui, mut line: &str) {
@@ -231,16 +268,34 @@ mod tests {
             notes(Range::Since(Version([0, 1, 0]))),
             ["current", "previous"]
         );
-        assert_eq!(notes(Range::History), ["current", "previous", "old"]);
+        assert_eq!(
+            notes(Range::Since(Version([0, 0, 0]))),
+            ["current", "previous", "old"]
+        );
 
         let unreleased = "# Changelog\n\n## Unreleased\ndevelopment";
         assert!(sections(unreleased, Range::Current, current).is_empty());
-        assert!(sections(unreleased, Range::History, Version([0, 0, 9])).is_empty());
-        let history = sections(unreleased, Range::History, current);
+        assert!(
+            sections(
+                unreleased,
+                Range::Since(Version([0, 0, 0])),
+                Version([0, 0, 9])
+            )
+            .is_empty()
+        );
+        let history = sections(unreleased, Range::Since(Version([0, 0, 0])), current);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].1, "0.1.0");
         assert!(matches!(Range::unseen(Some("bad")), Some(Range::Current)));
         assert!(Range::unseen(Some(VERSION)).is_none());
+        assert!(Range::unseen(Some(&format!("{VERSION}+build"))).is_none());
+        assert_eq!(note_heading("**2. Editing**"), Some("Editing"));
+        assert_eq!(note_heading("**More** and **less**"), None);
+        let first = "## [0.2.0] - 2026-12-28\r\n### Fixed\r\n- First";
+        assert_eq!(
+            sections(first, Range::Current, current)[0].2,
+            "### Fixed\r\n- First"
+        );
     }
 
     #[test]

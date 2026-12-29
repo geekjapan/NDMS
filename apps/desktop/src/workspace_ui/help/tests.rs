@@ -439,3 +439,31 @@ fn f1964_help_shows_the_check_then_opens_only_the_fixed_release_page() {
     view.frame(vec![]);
     control(&view.frame(vec![]), "今すぐ確認");
 }
+
+#[test]
+fn f1958_welcome_opens_current_notes_with_changes_credits_and_commit_links() {
+    let mut view = DesktopView::new(Language::English, vec2(1024.0, 780.0));
+    view.app.show_welcome = true;
+    view.app.settings.current.last_seen_version = Some(VERSION.into());
+    let welcome = view.frame(vec![]);
+    let open = control(&welcome, &format!("What's New (v{VERSION})"));
+    view.frame(vec![access(open, AccessAction::Click)]);
+    view.frame(vec![]);
+    let notes = view.frame(vec![]);
+    for label in ["All changes", "Added", "Fixed", "Contributors"] {
+        assert!(text(&notes, label).is_some(), "{label}");
+    }
+    control(&notes, "NDMS contributors");
+    let commit = control(&notes, "36c82b7e");
+    let clicked = view.frame_with_platform_output(vec![access(commit, AccessAction::Click)]);
+    let [egui::OutputCommand::OpenUrl(url)] = &clicked.platform_output.commands[..] else {
+        panic!("the change should open one commit");
+    };
+    assert_eq!(
+        url.url,
+        "https://github.com/geekjapan/NDMS/commit/36c82b7e6f56d7c198af6c3c6a6dada7be9863c1"
+    );
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    assert_eq!(tree(&view.frame(vec![])).focus, open);
+}
