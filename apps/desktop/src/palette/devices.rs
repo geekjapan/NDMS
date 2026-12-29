@@ -29,7 +29,7 @@ impl Source {
         match self {
             Self::Builtin => UsageKey::Builtin(stage, builtin),
             Self::Plugin(plugin, _) => UsageKey::Plugin(plugin.id),
-            Self::Factory(id) => UsageKey::Factory(id),
+            Self::Factory(id) => UsageKey::Factory(std::borrow::Cow::Borrowed(id)),
             Self::User(_) => UsageKey::User(UserPresetId::new(stage, builtin, name)),
         }
     }

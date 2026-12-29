@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
@@ -26,7 +27,7 @@ pub(crate) use session::SessionStep;
 pub(crate) struct Palette {
     generation: u64,
     settings_only: bool,
-    suggest_effects: bool,
+    suggestions: Suggestions,
     target: Option<(Stamp, ClipId)>,
     envelope_target: Option<EnvelopeTarget>,
     query: String,
@@ -42,13 +43,14 @@ pub(crate) struct Palette {
     form: Option<Form>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum UsageKey {
     Command(PaletteCommand),
+    #[serde(skip)]
     Track(u64, Option<TrackId>),
     Builtin(DeviceKind, i32),
     Plugin(ndms_plugins::PluginId),
-    Factory(&'static str),
+    Factory(Cow<'static, str>),
     User(UserPresetId),
     Modular(u8),
 }
@@ -74,10 +76,27 @@ impl UserPresetId {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct StoredPresetUsage {
-    recent: Vec<UserPresetId>,
-    counts: Vec<(UserPresetId, u32, u64)>,
+#[derive(Deserialize, Serialize)]
+struct StoredUsage<T> {
+    recent: Vec<T>,
+    counts: Vec<(T, u32, u64)>,
+}
+
+impl UsageKey {
+    fn persistent(&self) -> bool {
+        match self {
+            Self::Track(..) => false,
+            Self::Command(PaletteCommand::Standard(id)) => {
+                id.info().is_some() || SessionStep::ALL.iter().any(|row| row.1 == *id)
+            }
+            Self::User(id) => id.valid(),
+            Self::Factory(id) => ndms_session::preset::factory_catalog()
+                .iter()
+                .any(|row| row.id == *id),
+            Self::Modular(kind) => usize::from(*kind) < MODULAR_NODES.len(),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,26 +113,41 @@ fn usage_time() -> u64 {
 }
 
 impl Usage {
-    const STORAGE_KEY: &str = "palette_user_preset_usage";
+    const STORAGE_KEY: &str = "palette_usage";
     const MAX_RECENT: usize = 5;
     const MAX_COUNTS: usize = 400;
 
     pub(crate) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let stored: StoredPresetUsage = storage
-            .and_then(|storage| eframe::get_value(storage, Self::STORAGE_KEY))
-            .unwrap_or_default();
+        let Some(storage) = storage else {
+            return Self::default();
+        };
+        let stored = eframe::get_value::<StoredUsage<UsageKey>>(storage, Self::STORAGE_KEY)
+            .or_else(|| {
+                let old = eframe::get_value::<StoredUsage<UserPresetId>>(
+                    storage,
+                    "palette_user_preset_usage",
+                )?;
+                Some(StoredUsage {
+                    recent: old.recent.into_iter().map(UsageKey::User).collect(),
+                    counts: old
+                        .counts
+                        .into_iter()
+                        .map(|(id, count, last)| (UsageKey::User(id), count, last))
+                        .collect(),
+                })
+            });
+        let Some(stored) = stored else {
+            return Self::default();
+        };
         let now = usage_time();
         let mut usage = Self::default();
-        for (id, count, last) in stored.counts.into_iter().take(Self::MAX_COUNTS) {
-            if id.valid() && count > 0 {
-                let key = UsageKey::User(id);
-                if !usage.counts.iter().any(|(old, _, _)| *old == key) {
-                    usage.counts.push((key, count, last.min(now)));
-                }
+        for (key, count, last) in stored.counts.into_iter().take(Self::MAX_COUNTS) {
+            if count > 0 && key.persistent() && !usage.counts.iter().any(|(old, _, _)| *old == key)
+            {
+                usage.counts.push((key, count, last.min(now)));
             }
         }
-        for id in stored.recent.into_iter().take(Self::MAX_RECENT) {
-            let key = UsageKey::User(id);
+        for key in stored.recent.into_iter().take(Self::MAX_RECENT) {
             if usage.counts.iter().any(|(old, _, _)| *old == key) && !usage.recent.contains(&key) {
                 usage.recent.push(key);
             }
@@ -122,19 +156,20 @@ impl Usage {
     }
 
     pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
-        let preset_key = |key: &UsageKey| match key {
-            UsageKey::User(id) => Some(id.clone()),
-            _ => None,
-        };
         eframe::set_value(
             storage,
             Self::STORAGE_KEY,
-            &StoredPresetUsage {
-                recent: self.recent.iter().filter_map(preset_key).collect(),
+            &StoredUsage {
+                recent: self
+                    .recent
+                    .iter()
+                    .filter(|key| !matches!(key, UsageKey::Track(..)))
+                    .collect(),
                 counts: self
                     .counts
                     .iter()
-                    .filter_map(|(key, count, time)| Some((preset_key(key)?, *count, *time)))
+                    .filter(|(key, ..)| !matches!(key, UsageKey::Track(..)))
+                    .map(|(key, count, time)| (key, *count, *time))
                     .collect(),
             },
         );
@@ -152,7 +187,14 @@ impl Usage {
             self.recent.truncate(Self::MAX_RECENT);
         }
         self.counts.insert(0, (key, count, usage_time()));
-        self.counts.truncate(Self::MAX_COUNTS);
+        if self.counts.len() > Self::MAX_COUNTS {
+            let now = usage_time();
+            self.counts.sort_by(|a, b| {
+                Self::weight(b.1, b.2, now).total_cmp(&Self::weight(a.1, a.2, now))
+            });
+            self.counts
+                .truncate(self.counts.len() - Self::MAX_COUNTS / 4);
+        }
     }
 
     fn score(&self, key: Option<&UsageKey>) -> f32 {
@@ -160,9 +202,13 @@ impl Usage {
             .iter()
             .find(|(old, _, _)| Some(old) == key)
             .map_or(0.0, |(_, count, last)| {
-                let weeks = usage_time().saturating_sub(*last) as f32 / 604_800.0;
-                ((1.0 + *count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
+                Self::weight(*count, *last, usage_time())
             })
+    }
+
+    fn weight(count: u32, last: u64, now: u64) -> f32 {
+        let weeks = now.saturating_sub(last) as f32 / 604_800.0;
+        ((1.0 + count as f32).log2() / 4.0).min(1.0) * 0.5_f32.powf(weeks)
     }
 }
 
@@ -186,7 +232,7 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
         return ndms_session::preset::factory_catalog()
             .iter()
             .find(|preset| preset.id == *id)
-            .map(|preset| UsageKey::Factory(&preset.id));
+            .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
     }
     commands.iter().find_map(|command| match command {
         Command::InsertNamedHostedPlugin { plugin_id, .. } => Some(UsageKey::Plugin(*plugin_id)),
@@ -204,6 +250,17 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
 pub(crate) struct ModularTarget {
     pub(crate) track: Option<TrackId>,
     pub(crate) position: Option<egui::Pos2>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Suggestions {
+    Effects,
+    Session,
+    Piano,
+    Browser,
+    Arrangement,
+    NoTrack,
+    Other,
 }
 
 enum PaletteOrigin {
@@ -235,7 +292,7 @@ pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
     ("Scope", "oscilloscope monitor modulation"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PaletteCommand {
     Envelope(EnvelopeCommand),
     Standard(Shortcut),
@@ -334,6 +391,16 @@ impl ResultItem<'_> {
                 }
                 format!("{name} {english} {code} {description} {category}")
             }
+            Self::Transform {
+                name: "Quantize", ..
+            } => format!(
+                "{name} {description} {category} roll.quantize quantise grid snap align 量子化"
+            ),
+            Self::Transform {
+                name: "Randomize", ..
+            } => format!(
+                "{name} {description} {category} roll.randomize randomise variation ランダム化"
+            ),
             Self::Tool(tool) => format!(
                 "{name} {description} {category} {} {}",
                 tool.declaration.name,
@@ -351,6 +418,9 @@ impl ResultItem<'_> {
                 .split_whitespace()
                 .all(|word| search.contains(word))
                 .then_some(1)
+                .or_else(|| {
+                    devices::score(query, &name.to_lowercase(), &search).map(|score| score.max(3))
+                })
         }
         .map(semantic::Match::lexical)
     }
@@ -623,6 +693,7 @@ impl Desktop {
         {
             self.palette_host = host;
             self.palette_return_focus = focus;
+            let from_clip = matches!(origin, PaletteOrigin::Detached(_, DetachedOrigin::Clip));
             let (target, modular, suggest_effects) = match origin {
                 PaletteOrigin::Current => {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
@@ -650,13 +721,29 @@ impl Desktop {
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
+            let suggestions = if self.settings.is_open() || modular.is_some() {
+                Suggestions::Other
+            } else if suggest_effects {
+                Suggestions::Effects
+            } else if !from_clip && self.browser_visible && self.browser.files_have_focus(ctx) {
+                Suggestions::Browser
+            } else if from_clip || self.grid_target(ctx) == Some(crate::edit_grid::GridTarget::Clip)
+            {
+                Suggestions::Piano
+            } else if self.view == View::Session {
+                Suggestions::Session
+            } else if target.track.is_some() {
+                Suggestions::Arrangement
+            } else {
+                Suggestions::NoTrack
+            };
             self.palette = Some(Palette::new(
                 workspace,
                 target,
                 modular,
                 envelope,
                 self.settings.is_open(),
-                suggest_effects,
+                suggestions,
             ));
         }
         ctx.request_repaint_of(self.palette_host);
@@ -1100,11 +1187,11 @@ impl Palette {
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
         settings_only: bool,
-        suggest_effects: bool,
+        suggestions: Suggestions,
     ) -> Self {
         Self {
             settings_only,
-            suggest_effects,
+            suggestions,
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             envelope_target,
@@ -1440,6 +1527,18 @@ impl Palette {
                     button = button.shortcut_text(
                         theme::digits(shortcut, 10.0).color(theme::color(theme::MUTED)),
                     );
+                }
+                if let ResultItem::Transform {
+                    name: "Quantize", ..
+                } = item
+                {
+                    let shortcut =
+                        crate::settings::editor_keys::label(ui.ctx(), Modifiers::NONE, Key::Q);
+                    if !shortcut.is_empty() {
+                        button = button.shortcut_text(
+                            theme::digits(&shortcut, 10.0).color(theme::color(theme::MUTED)),
+                        );
+                    }
                 }
                 let mut row = ui.add_enabled(enabled, button);
                 if index == self.index {

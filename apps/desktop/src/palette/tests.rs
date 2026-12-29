@@ -8,6 +8,21 @@ mod commands;
 mod replacement;
 mod session;
 
+#[derive(Default)]
+struct Storage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
 fn desktop(ctx: &Context) -> Desktop {
     theme::install_offscreen(ctx, false);
     ctx.enable_accesskit();
@@ -889,21 +904,6 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
 fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
     use crate::browser::device_drop::{Request, Source, Target};
     use ndms_session::{Command, DeviceKind, preset};
-
-    #[derive(Default)]
-    struct Storage(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Storage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn flush(&mut self) {}
-    }
 
     let ctx = Context::default();
     let mut app = desktop(&ctx);

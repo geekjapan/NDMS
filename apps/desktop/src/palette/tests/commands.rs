@@ -179,3 +179,107 @@ fn f1880_section_commands_recheck_the_project_before_changing_automation_lock() 
     run(&mut app, &ctx, "redo");
     assert_ne!(locked(&app), initial);
 }
+
+#[test]
+fn f1880_recent_commands_restore_after_restart_and_browser_items_only_affect_ranking() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    run(&mut app, &ctx, "metronme");
+    let mut storage = Storage::default();
+    let browser = UsageKey::Builtin(DeviceKind::Instrument, 6);
+    app.palette_usage.record(browser.clone(), false);
+    app.palette_usage.record(UsageKey::Track(1, None), true);
+    eframe::App::save(&mut app, &mut storage);
+    let new_ctx = Context::default();
+    let mut loaded = desktop(&new_ctx);
+    loaded.palette_usage = Usage::load(Some(&storage));
+    assert_eq!(loaded.palette_usage.recent.len(), 1);
+    assert!(loaded.palette_usage.score(Some(&browser)) > 0.);
+    assert_eq!(
+        loaded.palette_usage.score(Some(&UsageKey::Track(1, None))),
+        0.
+    );
+    open(&mut loaded, &new_ctx);
+    let (nodes, _) = frame(&mut loaded, &new_ctx, vec![]);
+    node(&nodes, "Recent");
+    let (_, actions) = frame(
+        &mut loaded,
+        &new_ctx,
+        vec![key(Key::Enter, Modifiers::NONE)],
+    );
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::RunPaletteCommand(Shortcut::Metronome, ..)]
+    ));
+    for action in actions {
+        loaded.dispatch(action, &new_ctx);
+    }
+    assert!(loaded.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f1880_recent_migrates_legacy_presets_and_forgets_the_stalest_quarter() {
+    let mut storage = Storage::default();
+    let preset = UserPresetId::new(DeviceKind::Audio, 4, "Synthetic preset");
+    eframe::set_value(
+        &mut storage,
+        "palette_user_preset_usage",
+        &StoredUsage {
+            recent: vec![preset.clone(), preset.clone()],
+            counts: vec![(preset.clone(), 4, usage_time())],
+        },
+    );
+    let mut usage = Usage::load(Some(&storage));
+    assert!(usage.recent == vec![UsageKey::User(preset.clone())]);
+    let factory = UsageKey::Factory(Cow::Borrowed(
+        &ndms_session::preset::factory_catalog()[0].id,
+    ));
+    for key in [
+        factory,
+        UsageKey::Plugin(ndms_plugins::PluginId::AppleLowPass),
+        UsageKey::Modular(1),
+        UsageKey::Command(PaletteCommand::Envelope(EnvelopeCommand::Reset)),
+    ] {
+        usage.record(key, true);
+    }
+    usage.save(&mut storage);
+    let mut loaded = Usage::load(Some(&storage));
+    assert!(usage.recent == loaded.recent);
+    assert!(usage.counts == loaded.counts);
+    for i in 0..(Usage::MAX_COUNTS - usage.counts.len() + 1) {
+        loaded.record(
+            UsageKey::User(UserPresetId::new(
+                DeviceKind::Audio,
+                4,
+                &format!("Synthetic {i}"),
+            )),
+            false,
+        );
+    }
+    assert_eq!(loaded.counts.len(), 301);
+    assert!(loaded.score(Some(&UsageKey::User(preset))) > 0.);
+}
+
+#[test]
+fn f1880_empty_session_palette_suggests_launch_before_global_actions() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.view = View::Session;
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.studio
+        .select_slot_for_test(session.stamp(), session.track_id(0).unwrap(), 0);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let top = |caption: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|label| label.starts_with(caption)))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+            .y0
+    };
+    assert!(top("Launch scene   ·") < top("Stop all clips   ·"));
+    assert!(top("Stop all clips   ·") < top("Insert scene   ·"));
+}

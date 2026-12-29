@@ -59,8 +59,43 @@ impl Palette {
         if !item.enabled() {
             return Some(Group::Disabled);
         }
+        use super::{PaletteCommand::Standard, Shortcut::*, Suggestions::*};
+        let priority = match self.suggestions {
+            Session => &[LaunchScene, StopAll, InsertScene][..],
+            Arrangement => &[Consolidate][..],
+            NoTrack => &[NewInstrument, NewAudio][..],
+            _ => &[],
+        };
         match key {
-            Some(UsageKey::Builtin(DeviceKind::Audio, kind)) if self.suggest_effects => {
+            Some(UsageKey::Command(Standard(PluginSettings))) if self.suggestions == Browser => {
+                Some(Group::Suggested(2))
+            }
+            Some(UsageKey::Command(Standard(id))) => Some(
+                priority
+                    .iter()
+                    .position(|entry| entry == id)
+                    .map_or(Group::Results, Group::Suggested),
+            ),
+            Some(UsageKey::Builtin(DeviceKind::Instrument, 6)) if self.suggestions == Browser => {
+                Some(Group::Suggested(0))
+            }
+            Some(UsageKey::Builtin(DeviceKind::Audio, 2)) if self.suggestions == Browser => {
+                Some(Group::Suggested(1))
+            }
+            Some(UsageKey::Builtin(DeviceKind::Instrument, 6)) if self.suggestions == NoTrack => {
+                Some(Group::Suggested(2))
+            }
+            None if matches!(
+                item,
+                ResultItem::Transform {
+                    name: "Quantize",
+                    ..
+                }
+            ) && self.suggestions == Piano =>
+            {
+                Some(Group::Suggested(0))
+            }
+            Some(UsageKey::Builtin(DeviceKind::Audio, kind)) if self.suggestions == Effects => {
                 [1, 0, 2, 3, 17]
                     .iter()
                     .position(|id| id == kind)
