@@ -176,17 +176,22 @@ fn fusion_state_is_saved_only_when_the_device_has_one() {
     assert_common(&file, "builtin-effect", 29, "Nota Fusion");
     assert_eq!(file["StateBase64"], STANDARD.encode(b"fusion state"));
     assert!(file.get("BandText").is_none());
-    let preset = import(&file, temp.path()).unwrap_or(preset);
-    assert_eq!(preset.load_patch().unwrap().effect_state(), b"fusion state");
-    let mut session = effect(29, None);
-    let before = session.document().manifest().clone();
-    let mut changed = preset.clone();
-    changed.params[0] = 0.25;
-    apply(&mut session, DeviceKind::Audio, &changed);
-    // Nota's Fusion ignores a restored state (Device.h:92-93). The project must still play.
-    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
-    session.undo(session.stamp()).unwrap();
-    assert_eq!(*session.document().manifest(), before);
+    for preset in [&preset, &import(&file, temp.path()).unwrap()] {
+        assert_eq!(preset.load_patch().unwrap().effect_state(), b"fusion state");
+        let mut changed = preset.clone();
+        changed.params[0] = 0.25;
+        let mut session = effect(29, None);
+        let before = session.document().manifest().clone();
+        apply(&mut session, DeviceKind::Audio, &changed);
+        let after = session.document().manifest().clone();
+        assert_ne!(after, before);
+        // Nota's Fusion ignores a restored state (Device.h:92-93). The project must still play.
+        ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), after);
+    }
 }
 
 #[test]
