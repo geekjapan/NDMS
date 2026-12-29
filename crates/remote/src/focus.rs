@@ -52,7 +52,7 @@ impl ControllerFocus {
             return None;
         };
         let devices = &controls.on_track(Some(*track))?.devices;
-        let device = devices.iter().position(|row| row.id() == Some(*id))?;
+        let device = devices.iter().position(|row| row.device == *id)?;
         let page = (*page).min(devices[device].pages.len().saturating_sub(1));
         Some(Cursor { device, page })
     }
@@ -190,7 +190,7 @@ impl Core {
                     .and_then(|row| {
                         row.devices
                             .iter()
-                            .position(|d| instrument.is_some() && d.id() == instrument)
+                            .position(|d| Some(d.device) == instrument)
                     })
                     .unwrap_or_default();
                 Cursor { device, page: 0 }
@@ -202,7 +202,7 @@ impl Core {
             if next == cursor {
                 return None;
             }
-            let device = surface.devices.get(next.device)?.id()?;
+            let device = surface.devices.get(next.device)?.device;
             peer.control_cursor = next;
             if next.device != cursor.device {
                 HostAction::FocusDevice { track, device }

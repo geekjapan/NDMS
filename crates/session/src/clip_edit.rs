@@ -10,8 +10,11 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
+use crate::audio_clock::{beat_at_seconds, lane_clock, seconds_at, split_fade_beats, whole_frames};
+use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
+use crate::section_edit::shape_beats;
 use crate::{
     ClipAdsr, ClipEnvelopePoint, ClipId, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command,
     SessionError,
@@ -416,9 +419,17 @@ fn trim_audio(
     start: f64,
     length: f64,
 ) -> Result<(), SessionError> {
-    let clip = edit.clip(pos);
-    ensure_simple(clip, &["retainedTiming", "takeId"])?;
-    let previous_start = beat(clip, "startBeat", 0.)?;
+    let original = edit.clip(pos).clone();
+    let clip = &original;
+    ensure_simple(clip, &["takeId"])?;
+    // A kept clip is seen where its timing puts it, so refuse one that cannot be read.
+    shape_beats(clip, length)?;
+    let clock = edit.audio_clock()?;
+    // Such a clip stays at its own seconds, so a held tempo moves it from the saved beat.
+    let previous_start = match clip["retainedTiming"]["startSeconds"].as_f64() {
+        Some(seconds) => beat_at_seconds(&clock, seconds),
+        None => beat(clip, "startBeat", 0.)?,
+    };
     let delta = start - previous_start;
 
     if !clip["loop"].is_null() {
@@ -475,27 +486,41 @@ fn trim_audio(
             set_number(clip, "warpPlayEnd", end, 0.)?;
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
-            let tempo = TempoMap::from_manifest(&edit.manifest)?;
-            let rate =
-                f64::from(geometry.sample_rate) * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2();
-            let from = tempo.seconds_at(start);
-            let change = (from - tempo.seconds_at(previous_start)) * rate;
-            let wanted = ((tempo.seconds_at(start + length) - from) * rate).round();
+            let source = AudioSource {
+                frames: geometry.frames,
+                rate: f64::from(geometry.sample_rate)
+                    * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2(),
+                reversed,
+            };
+            let wanted = ((seconds_at(&clock, start + length) - seconds_at(&clock, start))
+                * source.rate)
+                .round();
             if !wanted.is_finite() || wanted < 1. {
                 return Err(SessionError::InvalidEdit(
                     "trim must span at least one source frame",
                 ));
             }
-            // The audible head of a reversed clip is the end of its source region.
-            let offset = if reversed {
-                offset + frames as f64 - change - wanted
-            } else {
-                offset + change
-            };
-            set_source_region(edit.clip_mut(pos)?, offset, wanted as u64, geometry.frames)?;
+            let region = AudioRegion {
+                start_beat: previous_start,
+                offset,
+                frames: frames as f64,
+            }
+            .resize(&clock, &source, start, length);
+            if (region.start_beat - start).abs() > 1e-9 || region.frames < wanted {
+                return Err(SessionError::InvalidEdit(OUTSIDE_SOURCE));
+            }
+            let clip = edit.clip_mut(pos)?;
+            set_source_region(clip, region.offset, region.frames as u64, geometry.frames)?;
         }
     }
-    set_number(edit.clip_mut(pos)?, "startBeat", start, 0.)
+    let clip = edit.clip_mut(pos)?;
+    end_moved_timing(&original, clip);
+    // A clip that is still on its own timing did not move, so it keeps its saved beat too.
+    if delta.abs() >= 1e-9 || clip["retainedTiming"].is_null() {
+        set_number(clip, "startBeat", start, 0.)?;
+        end_moved_timing(&original, clip);
+    }
+    Ok(())
 }
 
 pub(crate) fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), SessionError> {
@@ -648,6 +673,8 @@ fn ensure_source_geometry_editable(clip: &Value, preserves_adsr: bool) -> Result
     Ok(())
 }
 
+const OUTSIDE_SOURCE: &str = "source trim must stay within the audio file";
+
 pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(), SessionError> {
     if !offset.is_finite()
         || offset < 0.
@@ -655,9 +682,7 @@ pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(
         || length > i64::MAX as u64
         || offset + length as f64 > available as f64
     {
-        return Err(SessionError::InvalidEdit(
-            "source trim must stay within the audio file",
-        ));
+        return Err(SessionError::InvalidEdit(OUTSIDE_SOURCE));
     }
     Ok(())
 }
@@ -668,7 +693,7 @@ fn set_source_region(
     length: u64,
     available: u64,
 ) -> Result<(), SessionError> {
-    check_region(offset, length, available)?;
+    check_region(offset.floor(), length, available)?;
     let effective = if length == 0 {
         available - offset as u64
     } else {
@@ -814,24 +839,24 @@ fn split(
     }
     let start = original["startBeat"].as_f64().unwrap_or(0.);
     let pitch = original["pitchSemitones"].as_f64().unwrap_or(0.);
-    let map = TempoMap::from_manifest(&edit.manifest)?;
+    let clock = edit.audio_clock()?;
     let sample_rate = f64::from(geometry.sample_rate);
     let speed = (pitch / 12.).exp2();
-    let start_seconds = map.seconds_at(start);
+    let start_seconds = seconds_at(&clock, start);
     let elapsed = split_frame as f64 / sample_rate / speed;
-    let beat = map.beat_at_seconds(start_seconds + elapsed);
+    let beat = beat_at_seconds(&clock, start_seconds + elapsed);
     if !beat.is_finite() || beat <= start {
         return Err(SessionError::InvalidEdit(
             "split does not produce a positive clip span",
         ));
     }
     let split_adsr = editor_fade.map(|enabled| {
-        let bpm = edit.manifest["transport"]["bpm"]
-            .as_f64()
-            .filter(|bpm| *bpm > 0.0)
-            .unwrap_or(120.0);
-        let fade = if enabled { 0.004 * bpm / 60.0 } else { 0.0 };
-        let end = map.beat_at_seconds(start_seconds + length as f64 / sample_rate / speed);
+        let end = beat_at_seconds(&clock, start_seconds + length as f64 / sample_rate / speed);
+        let fade = if enabled {
+            split_fade_beats(&edit.manifest)
+        } else {
+            0.0
+        };
         (fade, end)
     });
     let right_length = length - split_frame;
@@ -872,25 +897,25 @@ fn split_at_beat(
     if !beat.is_finite() {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let clock = edit.audio_clock()?;
     if ensure_source_geometry_editable(original, true).is_ok() {
         let start = original["startBeat"].as_f64().unwrap_or(0.0);
-        let seconds = tempo.seconds_at(beat) - tempo.seconds_at(start);
+        let seconds = seconds_at(&clock, beat) - seconds_at(&clock, start);
         let rate = f64::from(audio_geometry(&edit.document, original)?.sample_rate);
         let speed = (original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
         return split(
             edit,
             id,
-            (seconds * rate * speed).round() as u64,
+            whole_frames(seconds * rate * speed),
             Some(fade_at_cut),
         );
     }
     let fade = if fade_at_cut {
-        0.004 * tempo.bpm_at(beat) / 60.0
+        split_fade_beats(&edit.manifest)
     } else {
         0.0
     };
-    let mut media = crate::SessionMedia::new(&edit.document, tempo);
+    let mut media = crate::SessionMedia::new(&edit.document, clock);
     let span = media
         .arrangement_clip(original, ClipKind::Audio, f64::INFINITY)?
         .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
@@ -903,8 +928,13 @@ fn split_at_beat(
         clear_bypassed_warp(&mut left)?;
         clear_bypassed_warp(&mut right)?;
     }
-    set_cut_adsr(&mut left, fade, beat - span.start, false)?;
-    set_cut_adsr(&mut right, fade, span.end - beat, true)?;
+    // Both halves of a loop keep reading the whole clip's ADSR.
+    if original["loop"].is_null() {
+        let length = shape_beats(&left, beat - span.start)?;
+        set_cut_adsr(&mut left, fade, length, false)?;
+        let length = shape_beats(&right, span.end - beat)?;
+        set_cut_adsr(&mut right, fade, length, true)?;
+    }
     *edit.clip_mut(pos)? = left;
     edit.insert_clip(pos.track, ClipKind::Audio, right)
 }
@@ -1290,10 +1320,12 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
         .ok_or(SessionError::MalformedField("take.lengthFrames"))?;
     let wav = WavReader::open(File::open(edit.document.resolve_sample(sample)?)?)?;
     check_region(offset.floor(), length, wav.len() as u64)?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let clock = lane_clock(&edit.manifest)?;
     // Nota AudioTake::beatAtFrame anchors source frame zero at originBeat.
-    let start =
-        tempo.beat_at_seconds(tempo.seconds_at(origin) + offset / f64::from(wav.sample_rate()));
+    let start = beat_at_seconds(
+        &clock,
+        seconds_at(&clock, origin) + offset / f64::from(wav.sample_rate()),
+    );
     if !start.is_finite() {
         return Err(SessionError::InvalidEdit("take start is not representable"));
     }

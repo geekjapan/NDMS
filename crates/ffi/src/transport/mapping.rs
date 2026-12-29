@@ -13,6 +13,7 @@ use ndms_transport::{
 };
 use serde_json::{Value, json};
 
+use super::clock;
 use crate::{
     NotaEngine, NotaResult, access, automation::NotaAutomationPoint, change, state::Engine,
 };
@@ -68,6 +69,8 @@ struct Edit {
     solver: TempoMapping,
     flat_bpm: f64,
     candidate: Option<TempoMappingCandidate>,
+    /// The candidate's tempo, or the unchanged one, with its table.
+    tempo: TempoMap,
 }
 
 impl MappingState {
@@ -88,18 +91,24 @@ impl Edit {
         let bar_beats = 4.0 * numerator / denominator;
         let next_bar = ((beat / bar_beats).floor() + 1.0) * bar_beats;
         let solver = TempoMapping::new(manifest, beat, next_bar).ok()?;
-        Some(Self {
+        let mut edit = Self {
             revision: engine.revision(),
+            tempo: solver.original().clone(),
             solver,
             flat_bpm,
             candidate: None,
-        })
+        };
+        edit.tempo.prepare_playback();
+        Some(edit)
     }
 
-    fn map(&self) -> &TempoMap {
-        self.candidate
+    fn choose(&mut self, candidate: Option<TempoMappingCandidate>) {
+        self.tempo = candidate
             .as_ref()
             .map_or_else(|| self.solver.original(), |candidate| &candidate.map)
+            .clone();
+        self.tempo.prepare_playback();
+        self.candidate = candidate;
     }
 
     fn points(&self) -> &[TempoPoint] {
@@ -113,8 +122,7 @@ impl Edit {
         let Some(candidate) = self.candidate else {
             return Ok(());
         };
-        let retained =
-            retained_tracks(engine, &candidate.map, self.flat_bpm, self.solver.source())?;
+        let retained = retained_tracks(engine, &self.tempo, self.flat_bpm, self.solver.source())?;
         let frozen = if engine.freeze.has_frozen() {
             let manifest = engine.document().manifest();
             let tracks = manifest["tracks"]
@@ -217,7 +225,7 @@ fn retained_tracks(
                 });
                 start_seconds
             };
-            let start = candidate.beat_at_seconds(start_seconds);
+            let start = clock::beat_at_seconds(candidate, start_seconds);
             if !(0.0..=MAX_BEAT).contains(&start) {
                 return Err(INVALID);
             }
@@ -230,7 +238,7 @@ fn retained_tracks(
         let mut takes = track["takes"].as_array().cloned();
         for take in takes.iter_mut().flatten() {
             let origin = take["originBeat"].as_f64().ok_or(INVALID)?;
-            let origin = candidate.beat_at_seconds(engine.seconds_at_beat(origin));
+            let origin = clock::beat_at_seconds(candidate, engine.seconds_at_beat(origin));
             if !origin.is_finite() || origin.abs() > MAX_BEAT {
                 return Err(INVALID);
             }
@@ -346,7 +354,7 @@ pub unsafe extern "C" fn nota_tempo_mapping_preview(
             .solver
             .preview(destination_seconds, rate)
             .ok_or(INVALID)?;
-        edit.candidate = candidate;
+        edit.choose(candidate);
         unsafe { out.write(preview.into()) };
         Ok(())
     })
@@ -398,9 +406,9 @@ pub extern "C" fn nota_tempo_mapping_convert(
             return f64::NAN;
         };
         if to_beat != 0 {
-            edit.map().beat_at_seconds(value)
+            clock::beat_at_seconds(&edit.tempo, value)
         } else {
-            edit.map().seconds_at(value)
+            clock::seconds_at(&edit.tempo, value)
         }
     })
 }
@@ -510,4 +518,53 @@ fn undo_and_redo_restore_the_frozen_clock_with_the_tempo_lane() {
     assert_eq!(nota_engine_redo(handle), NotaResult::Ok);
     assert_eq!(state(), mapped);
     crate::nota_engine_destroy(handle);
+}
+
+#[test]
+fn a_mapped_tempo_edit_converts_on_the_playback_table() {
+    use crate::clips::tempo_table_tests::{CURVED, Rig, near};
+    use crate::{nota_tempo_beat_to_seconds, nota_tempo_seconds_to_beat};
+
+    // Expected seconds were printed by the engine built from Nota ea4778c2.
+    let rig = Rig::with_clip(CURVED);
+    let edit = nota_tempo_mapping_begin(rig.engine, 2.6);
+    near(
+        nota_tempo_mapping_convert(rig.engine, edit, 6.17, 0),
+        nota_tempo_beat_to_seconds(rig.engine, 6.17),
+        1e-12,
+    );
+    let mut preview = std::mem::MaybeUninit::uninit();
+    let target = nota_tempo_beat_to_seconds(rig.engine, 2.6) * 0.93;
+    assert_eq!(
+        unsafe { nota_tempo_mapping_preview(rig.engine, edit, target, preview.as_mut_ptr()) },
+        NotaResult::Ok
+    );
+    // Beats past the edited range read the unchanged part of the lane.
+    let seconds = nota_tempo_mapping_convert(rig.engine, edit, 6.17, 0);
+    near(seconds, 1.478_454_073_985_7, 1e-7);
+    near(
+        nota_tempo_mapping_convert(rig.engine, edit, seconds, 1),
+        6.17,
+        1e-10,
+    );
+    assert_eq!(
+        nota_tempo_mapping_finish(rig.engine, edit, 1),
+        NotaResult::Ok
+    );
+    // The clip keeps the seconds it played at, read on the old table.
+    let timing = &rig.track()["audioClips"][0]["retainedTiming"];
+    near(
+        timing["startSeconds"].as_f64().unwrap(),
+        0.167_200_968_183_3,
+        1e-12,
+    );
+    near(
+        timing["endSeconds"].as_f64().unwrap(),
+        2.167_200_968_183_3,
+        1e-12,
+    );
+    // The edited lane is read on its own table.
+    let start = rig.track()["audioClips"][0]["startBeat"].as_f64().unwrap();
+    let placed = nota_tempo_seconds_to_beat(rig.engine, 0.167_200_968_183_3);
+    near(start, placed, 1e-10);
 }

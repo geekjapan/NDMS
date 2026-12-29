@@ -168,10 +168,11 @@ fn keys_activity_is_withheld_across_edits_stop_and_project_changes() {
         "set_device_params",
         json!({"device":device,"values":{"hardnessPercent":77}}),
     );
-    assert_eq!(activity(&edited), idle());
-    // The callback still runs the graph from before the edit.
+    // The key plays on through an edit, and Nota reads the running device both in the reply
+    // and in the next call (DeviceInterfaceTools.cs:92-108, 153).
+    assert_eq!(activity(&edited), playing);
     let pending = state(&mut app, &ctx, keys);
-    assert_eq!(activity(&pending), idle());
+    assert_eq!(activity(&pending), playing);
     let caught_up = wait_for(&mut app, &ctx, keys, playing);
     for state in [&edited, &pending, &caught_up] {
         let summary = state["readouts"]["summary"].as_str().unwrap();

@@ -268,6 +268,24 @@ impl PluginPublication {
         }
     }
 
+    /// Applying a preset inserts a plug-in and restores its state. The owner shares each separately.
+    pub(crate) fn preset_plugin(
+        &self,
+        id: PluginId,
+        instrument: bool,
+        generation: u64,
+    ) -> Option<&str> {
+        (self.generation == generation
+            && self.permissions.edit_project
+            && self.permissions.saved_state)
+            .then_some(())?;
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|entry| entry.id == id && entry.instrument == instrument)?;
+        Some(&plugin.name)
+    }
+
     pub(crate) fn permits_transfer(&self, plugin: PluginId, kind: DeviceKind) -> bool {
         self.permissions.edit_project
             && self.plugins.iter().any(|entry| {

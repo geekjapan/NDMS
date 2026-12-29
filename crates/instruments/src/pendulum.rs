@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 use ndms_effects::DeviceAction;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
+use ndms_transport::MeterMap;
 use serde_json::Value;
 
 use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
@@ -17,9 +18,10 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 
 mod observation;
 
-use observation::{Generated, HISTORY};
+use observation::{BarSteps, Clock, Generated, HISTORY};
 pub use observation::{
-    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
+    PendulumWall,
 };
 
 const BALLS: usize = 6;
@@ -221,12 +223,15 @@ struct Controls {
 
 pub(crate) struct Pendulum {
     rate: f64,
-    spb: f64,
+    meter: MeterMap,
+    clock: Clock,
+    /// The clock of the last block that was not asleep.
+    shown: Clock,
+    steps: BarSteps,
     controls: Controls,
     reset_pending: bool,
     quiet_samples: usize,
     grid_elapsed: f64,
-    beat: f64,
     history: [Option<Generated>; HISTORY],
     last_pitch: Option<i32>,
     balls: [Ball; BALLS],
@@ -240,7 +245,7 @@ pub(crate) struct Pendulum {
 
 impl Pendulum {
     pub(crate) fn prepare(
-        _doc: &ProjectDocument,
+        doc: &ProjectDocument,
         _instrument: &Value,
         state: Option<&[u8]>,
         sample_rate: f64,
@@ -251,12 +256,15 @@ impl Pendulum {
         }
         let mut pendulum = Self {
             rate: sample_rate,
-            spb: 22050.0,
+            // The meter only labels the readout. The transport reports a broken one.
+            meter: MeterMap::from_manifest(doc.manifest()).unwrap_or_default(),
+            clock: Clock::default(),
+            shown: Clock::default(),
+            steps: BarSteps::default(),
             controls: Controls::default(),
             reset_pending: false,
             quiet_samples: 0,
             grid_elapsed: 0.0,
-            beat: 0.0,
             history: [None; HISTORY],
             last_pitch: None,
             balls: initial_balls(),
@@ -314,9 +322,9 @@ impl Pendulum {
         self.quiet_samples = 0;
     }
 
-    fn cycle_frames(&self) -> f64 {
+    fn cycle_frames(&self, samples_per_beat: f64) -> f64 {
         if self.controls.sync {
-            self.controls.sync_beats * self.spb
+            self.controls.sync_beats * samples_per_beat
         } else {
             self.controls.free_seconds * self.rate
         }
@@ -503,17 +511,18 @@ impl VoiceEngine for Pendulum {
         if std::mem::take(&mut self.reset_pending) {
             self.balls = initial_balls();
         }
-        let base_rate = self.controls.rate_multiplier / self.cycle_frames();
+        let base_rate = self.controls.rate_multiplier / self.cycle_frames(self.clock.spb);
         let increments: [f64; BALLS] = std::array::from_fn(|i| base_rate * self.ball_spread(i));
-        let grid_frames = self.controls.grid_beats * self.spb;
-        let beats_per_sample = self.spb.recip();
-        let end_beat = self.beat + output.len() as f64 * beats_per_sample;
+        let grid_frames = self.controls.grid_beats * self.clock.spb;
+        let beats_per_sample = self.clock.spb.recip();
         let frames = output.len();
         for ball in &mut self.balls {
             ball.frames_since_note = ball.frames_since_note.saturating_add(frames);
         }
         let mut peak = 0.0_f32;
         for (offset, frame) in output.iter_mut().enumerate() {
+            // Nota adds up single frames, which decides the step of a note on a grid line.
+            self.clock.beat += beats_per_sample;
             let evaluate = if grid_frames > 0.0 {
                 self.grid_elapsed += 1.0;
                 if self.grid_elapsed >= grid_frames {
@@ -548,8 +557,8 @@ impl VoiceEngine for Pendulum {
                         ball.pitch = Some(pitch);
                         ball.frames_since_note = frames - offset - 1;
                         self.last_pitch = Some(pitch);
-                        let beat = self.beat + (offset + 1) as f64 * beats_per_sample;
-                        Generated::record(&mut self.history, beat, pitch);
+                        Generated::record(&mut self.history, self.clock.beat, pitch);
+                        self.steps.record(&self.clock, pitch);
                         self.trigger(pitch, pan as f32);
                     }
                 }
@@ -616,7 +625,7 @@ impl VoiceEngine for Pendulum {
                 *out += value;
             }
         }
-        self.beat = end_beat;
+        self.shown = self.clock;
         // A held or latched chord may generate the next note without another event.
         if self.held_count != 0 || peak > 1e-5 || self.voices.iter().any(|v| v.stage != Stage::Off)
         {
@@ -635,7 +644,6 @@ impl VoiceEngine for Pendulum {
     fn reset(&mut self) {
         self.release_for_playback_seek();
         self.reset_pending = false;
-        self.beat = 0.0;
         self.balls = initial_balls();
         self.grid_elapsed = 0.0;
         self.rng = SEED;
@@ -658,18 +666,23 @@ impl VoiceEngine for Pendulum {
 
     fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
         self.set_samples_per_beat(samples_per_beat);
+        self.clock.playing = playing;
+        if beat.is_finite() {
+            self.clock
+                .set_meter(self.meter.at_beat(beat + 1e-10).marker);
+        }
         if playing && beat.is_finite() {
-            if beat < self.beat - 2.0 / self.spb {
+            if beat < self.clock.beat - 2.0 / self.clock.spb {
                 self.history.fill(None);
                 self.last_pitch = None;
             }
-            self.beat = beat;
+            self.clock.beat = beat;
         }
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
         if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
-            self.spb = samples_per_beat;
+            self.clock.spb = samples_per_beat;
         }
     }
 }
