@@ -306,19 +306,32 @@ impl InstrumentAutomation {
         if self.lanes.is_empty() {
             return;
         }
-        let beat = match clock {
-            AutomationClock::Song { tempo, .. } if tempo.has_playback_table() => {
-                clock.instrument_beat(frame)
+        let (beat, phase) = match clock {
+            AutomationClock::Song { tempo, rate } if tempo.has_playback_table() => (
+                tempo.playback_beat_at_sample(frame as f64, rate),
+                tempo.sample_phase(),
+            ),
+            _ => (beat, 0.0),
+        };
+        // Nota's AutomationPieceTime floors the phased sample with a 1e-7 tolerance.
+        let grid_offset = u64::from(phase < -1e-7);
+        if frame < grid_offset {
+            *span = 1;
+        }
+        let grid_frame = frame.saturating_sub(grid_offset);
+        let grid_at = |grid| match clock {
+            AutomationClock::Song { tempo, rate } => {
+                tempo.playback_beat_at_sample(grid as f64 - phase, rate)
             }
-            _ => beat,
+            AutomationClock::Session { .. } => clock.beat(grid),
         };
         let mut grid_beat = None;
         for lane in &mut self.lanes {
             let value = lane.curve.sample_piece(
-                frame,
+                grid_frame,
                 beat,
-                |grid| *grid_beat.get_or_insert_with(|| clock.instrument_beat(grid)),
-                |beat| clock.instrument_sample(beat),
+                |grid| *grid_beat.get_or_insert_with(|| grid_at(grid)),
+                |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
                 span,
             );
             let value = if matches!(lane.address, Address::ChainMidi(..)) {

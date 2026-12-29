@@ -173,6 +173,37 @@ fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
 }
 
 #[test]
+fn mapped_grid_stays_at_absolute_samples_after_a_fractional_seek() {
+    let doc = tempo_ramp(9);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"][0]["points"] = json!([
+        {"beat":0, "value":0}, {"beat":0.16, "value":1}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, 48000.5).unwrap();
+    // AutomationPieceTime::laneValue at samples 831..897 in Nota ea4778c2.
+    for (phase, first) in [(-0.375, 833), (0.375, 832)] {
+        for (last, value) in [
+            (first - 1, 0.2007456),
+            (first, 0.21756431),
+            (first + 63, 0.21756431),
+            (first + 64, 0.23440164),
+        ] {
+            let mut pcm = [[0.; 2]; 67];
+            HEAP_OPS.set(Some(0));
+            renderer.seek_with_phase(831, phase, false);
+            renderer.process(&mut pcm[..=last - 831]);
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            assert_eq!(
+                renderer.instrument_automation_value(0, 43),
+                Some(value),
+                "{phase} at {last}"
+            );
+        }
+    }
+}
+
+#[test]
 fn fractional_seek_and_loop_restore_the_bend_at_the_song_phase() {
     let rate = 48000.5;
     let doc = tempo_ramp(5);
