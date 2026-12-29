@@ -260,7 +260,6 @@ struct Delay {
 
 impl Delay {
     fn new(state: &DeviceState<'_>, spec: DspPrepareSpec) -> Result<Self, EffectError> {
-        state.reject_bytes()?;
         let params = normalized(state, DEFAULTS)?;
         let rate = spec.sample_rate;
         let need = (rate * 2.0) as usize + (rate * 0.12) as usize + 4;

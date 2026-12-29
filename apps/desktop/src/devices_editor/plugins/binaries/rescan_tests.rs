@@ -29,7 +29,7 @@ fn approve(
 ) {
     let request = BinarySelection {
         stamp: session.stamp(),
-        track: session.track_id(0).unwrap(),
+        track: session.track_id(0),
         format: BinaryFormat::Vst2,
         from_settings: false,
         expected,
@@ -123,6 +123,78 @@ fn f2076_a_changed_failed_selection_needs_fresh_confirmation() {
     assert!(inspector.mcp_catalog(session.stamp().generation).is_empty());
 }
 
+#[test]
+fn f1748_only_a_settings_review_works_without_a_track_and_no_scanner_starts_before_it() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let source = root.path().join("candidate.so");
+    fs::write(&source, b"synthetic").unwrap();
+    let staged = || StagedBinary::stage(BinaryFormat::Vst2, &source).map_err(|e| e.to_string());
+    let early = || -> Result<PathBuf, String> { panic!("the scanner started without approval") };
+    let session = ProjectSession::new(ndms_project::ProjectDocument::new());
+    assert!(session.track_id(0).is_none());
+    let mut inspector = BinaryInspector::default();
+    inspector.poll_with_worker(&ctx, Some(&session), early);
+
+    inspector.select_discovered(&session, BinaryFormat::Vst2, source.clone());
+    let (request, path) = inspector.take_request().unwrap();
+    assert_eq!(path.as_deref(), Some(source.as_path()));
+    assert_eq!((request.track, request.from_settings), (None, true));
+    // The same request from a device card has no owner.
+    let ownerless = BinarySelection {
+        from_settings: false,
+        ..request
+    };
+    inspector.awaiting = Some(ownerless);
+    inspector.set_candidate(ownerless, staged(), Some(&session));
+    assert!(inspector.candidate.is_none());
+
+    inspector.awaiting = Some(request);
+    inspector.set_candidate(request, staged(), Some(&session));
+    inspector.poll_with_worker(&ctx, Some(&session), early);
+    assert!(inspector.candidate.is_some());
+    assert!(inspector.approved.is_empty() && inspector.retries.is_empty());
+    let started = std::cell::Cell::new(0);
+    let missing = || {
+        started.set(started.get() + 1);
+        Err("no scanner here".to_owned())
+    };
+    inspector.confirmed = true;
+    inspector.poll_with_worker(&ctx, Some(&session), missing);
+    assert_eq!(started.get(), 1);
+    assert_eq!(inspector.retries.len(), 1);
+
+    // An answer for the project that was left is dropped at every stage.
+    for next in [
+        None,
+        Some(ProjectSession::new(ndms_project::ProjectDocument::new())),
+    ] {
+        for stage in 0..3 {
+            let mut inspector = BinaryInspector::default();
+            inspector.poll_with_worker(&ctx, Some(&session), early);
+            inspector.select_discovered(&session, BinaryFormat::Vst2, source.clone());
+            let (request, _) = inspector.take_request().unwrap();
+            let (sender, receiver) = mpsc::sync_channel(1);
+            match stage {
+                0 => {}
+                1 => inspector.set_candidate(request, staged(), Some(&session)),
+                _ => {
+                    inspector.awaiting = None;
+                    let approved = staged().unwrap().approve();
+                    inspector.scanner = Some((request, approved, receiver));
+                }
+            }
+            inspector.confirmed = stage == 1;
+            inspector.poll_with_worker(&ctx, next.as_ref(), early);
+            drop(sender);
+            inspector.set_candidate(request, staged(), next.as_ref());
+            inspector.poll_with_worker(&ctx, next.as_ref(), early);
+            assert!(inspector.can_choose() && inspector.candidate.is_none());
+            assert!(inspector.approved.is_empty() && inspector.retries.is_empty());
+        }
+    }
+}
+
 const RESCAN: &str = "Search saved folders and rescan approved plug-ins";
 const FIND: &str = "Find plug-in candidates";
 const REVIEW: &str = "Review binary · Synthetic.so";
@@ -134,11 +206,15 @@ struct Screen {
 
 impl Screen {
     fn open(root: &Path) -> Self {
+        Self::open_project(root, crate::project_template::new())
+    }
+
+    fn open_project(root: &Path, project: ndms_project::ProjectDocument) -> Self {
         let ctx = Context::default();
         ctx.enable_accesskit();
         crate::theme::install_offscreen(&ctx, false);
         let mut app = crate::Desktop::empty(Some(root), Vec::new());
-        app.replace(crate::project_template::new(), &ctx);
+        app.replace(project, &ctx);
         app.settings.current = serde_json::from_value(serde_json::json!({
             "plugin_scan_paths": {"vst3": [root.join("vst3")], "vst2": [root.join("vst2")], "au": []}
         })).unwrap();
@@ -233,6 +309,42 @@ impl Screen {
             .generation;
         self.app.device_editor.browser_plugin_catalog(generation)
     }
+}
+
+#[test]
+#[ignore = "requires a sibling NDMS scanner and the self-built VST2 fixture"]
+fn f1676_a_project_without_a_track_scans_only_after_approval_and_keeps_the_result() {
+    let root = tempfile::tempdir().unwrap();
+    synthetic(root.path());
+    let project = ndms_project::ProjectDocument::new();
+    let mut screen = Screen::open_project(root.path(), project);
+    let catalog = root.path().join("plugin-catalog-v1");
+    screen.click(FIND);
+    screen.click(REVIEW);
+    screen.wait_for("Approve and scan");
+    assert!(screen.live().is_empty());
+    assert!(!catalog.exists(), "the scanner has not run");
+    screen.click("Approve and scan");
+    screen.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    assert_eq!(fs::read_dir(catalog).unwrap().count(), 1);
+    let id = screen.live()[0].id;
+
+    let session = &mut screen.app.workspace.as_mut().unwrap().session;
+    assert!(session.track_id(0).is_none() && !session.is_dirty());
+    let create = Command::CreateTrack {
+        kind: ndms_session::TrackKind::Audio,
+        name: "Later".into(),
+    };
+    session.apply(session.stamp(), &[create]).unwrap();
+    let insert = Command::InsertNamedHostedPlugin {
+        track: session.track_id(0).unwrap(),
+        index: Some(0),
+        plugin_id: id,
+        name: "NDMS Gain".into(),
+    };
+    session.apply_manual(session.stamp(), &[insert]).unwrap();
+    screen.frame(None);
+    assert_eq!(screen.live()[0].id, id);
 }
 
 fn synthetic(root: &Path) -> PathBuf {

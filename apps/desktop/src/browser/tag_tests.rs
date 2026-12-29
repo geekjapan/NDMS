@@ -317,6 +317,61 @@ fn f1836_one_filter_follows_the_device_tabs_and_clears_on_delete() {
 }
 
 #[test]
+fn f1836_tags_keep_the_order_in_which_they_were_made() {
+    let red = egui::Color32::from_rgb(0xE0, 0x55, 0x4E);
+    let blue = egui::Color32::from_rgb(0x5A, 0x7D, 0xE0);
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    let path = app.browser.settings_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Tags saved before their order was kept stay sorted by name, in front of the new ones.
+    let saved = json!({"devices": {"tags": {"midi:scale": ["Old Two", "Old One"]}}});
+    std::fs::write(path, saved.to_string()).unwrap();
+    app.browser.configure(Some(temp.path().to_owned()));
+    for (title, color) in [("Zulu", "Red"), ("Alpha", "Blue"), ("Mike", "Green")] {
+        app.press("Browser view options");
+        app.press("Edit Tags");
+        app.press("Add tag");
+        app.edit_title(title);
+        app.press(color);
+        app.press("Save tag");
+        app.press("Close");
+    }
+    for title in ["Alpha", "Zulu"] {
+        app.open_row_tags("Arp");
+        app.press_lower(title);
+    }
+    app.press("Browser view options");
+    app.press("Edit Tags");
+    app.press_lower("Mike");
+    app.edit_title("Bravo");
+    app.press("Save tag");
+    app.press("Close");
+    app.persist();
+
+    for app in [&mut app, &mut BrowserTest::new(temp.path(), 900.0)] {
+        let output = app.frame(Vec::new());
+        let left = |title| text_position(&output, title).unwrap().x;
+        let chips = ["Favorites", "Old One", "Old Two", "Zulu", "Alpha", "Bravo"].map(left);
+        assert!(chips.is_sorted(), "{chips:?}");
+        let dots: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with('●') => {
+                    Some(&text.galley.job.sections)
+                }
+                _ => None,
+            })
+            .flatten()
+            .map(|dot| dot.format.color)
+            .filter(|color| [red, blue].contains(color))
+            .collect();
+        assert_eq!(dots, [red, blue]);
+    }
+}
+
+#[test]
 fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = BrowserTest::new(temp.path(), 900.0);
@@ -333,6 +388,15 @@ fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
     app.press("Close");
     app.persist();
     let mut restarted = BrowserTest::new(temp.path(), 900.0);
+    // The newest tag comes last (BrowserLibraryService.cs:78), so it is in the overflow menu.
+    let output = restarted.frame(Vec::new());
+    let more = nodes(&output)
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| label.starts_with('+'))
+        .expect("overflow control")
+        .to_owned();
+    restarted.press(&more);
     let output = restarted.press(title);
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());

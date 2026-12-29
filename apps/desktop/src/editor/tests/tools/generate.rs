@@ -378,3 +378,30 @@ fn whole_clip_replacement_matches_notas_winners_in_a_dense_chord() {
         assert_eq!(roll.notes(0), before);
     }
 }
+
+// MidiToolsView.cs:175 and MainWindow.Detail.cs:859: the tools move notes at the tempo that plays,
+// not at the tempo where the clip starts.
+#[test]
+fn randomize_measures_milliseconds_at_the_playing_tempo() {
+    let shifted = |points: Value| {
+        let mut roll = Roll::new();
+        let mut manifest = roll.session.document().manifest().clone();
+        manifest["transport"]["bpm"] = json!(60);
+        manifest["master"]["automation"] = json!([{"target": 6, "points": points}]);
+        roll.session =
+            ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+        roll.selection = Selection {
+            track: roll.session.track_id(0).unwrap(),
+            clip: Some(1),
+        };
+        roll.generate("Randomize", true);
+        assert!(roll.control("More…").1.is_empty());
+        multi_clip::set_numeric(&mut roll, "0 ms", 80.0);
+        preview(&roll)
+    };
+    let steady = shifted(json!([]));
+    assert_ne!(steady[0]["start"], 0.5);
+    let rising =
+        json!([{"beat": 0, "value": 60}, {"beat": 3, "value": 60}, {"beat": 4, "value": 240}]);
+    assert_eq!(shifted(rising), steady);
+}

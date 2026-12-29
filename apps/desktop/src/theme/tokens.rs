@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
-// NotaPalette.cs:34-330 and Accent.cs:104-200 at ea4778c2.
+// NotaPalette.cs:34-330 at ea4778c2.
 
 //! Every colour token of the worn theme, read at paint time as Nota's palette slots are.
 
@@ -9,7 +9,12 @@ use std::{cell::RefCell, collections::BTreeMap};
 use eframe::egui::Color32;
 use serde_json::Value;
 
-use super::{AMBER, Palette, color, preview, role_color};
+use super::{Accent, Palette, accent, color, preview, role_color};
+
+/// The accent of the settings, with the colour that `Accent::Custom` stands for.
+type Choice = (Accent, [u8; 3]);
+
+pub(super) const NO_CHOICE: Choice = (Accent::Orange, [0; 3]);
 
 type Tokens = BTreeMap<&'static str, Color32>;
 
@@ -21,7 +26,7 @@ struct Worn {
 }
 
 thread_local! {
-    static PALETTE: RefCell<Worn> = RefCell::new(Worn::new(&studio_dark()["colors"], false));
+    static PALETTE: RefCell<Worn> = RefCell::new(Worn::new(&studio_dark()["colors"], false, NO_CHOICE));
     static SKIN: RefCell<Option<Worn>> = const { RefCell::new(None) };
 }
 
@@ -30,11 +35,12 @@ fn studio_dark() -> &'static Value {
 }
 
 impl Worn {
-    fn new(colors: &Value, light: bool) -> Self {
+    fn new(colors: &Value, light: bool, (choice, custom): Choice) -> Self {
         let names = studio_dark()["colors"].as_object().expect("bundled theme");
         let tokens = names
             .keys()
             .filter_map(|name| Some((name.as_str(), preview::file_color(colors, name)?)))
+            .chain(accent::worn_tokens(colors, choice, custom))
             .collect();
         Self {
             tokens,
@@ -45,12 +51,12 @@ impl Worn {
 }
 
 /// Slots start in Studio Dark, so anything read before the first theme has a real value.
-pub(super) fn wear_palette(palette: Option<Palette>, classic: bool) {
+pub(super) fn wear_palette(palette: Option<Palette>, classic: bool, choice: Choice) {
     let own_look = palette.is_none().then_some(classic);
     let palette = palette.unwrap_or(Palette::StudioDark);
     PALETTE.set(Worn {
         own_look,
-        ..Worn::new(&palette.data(classic)["colors"], palette.is_light())
+        ..Worn::new(&palette.data(classic)["colors"], palette.is_light(), choice)
     });
 }
 
@@ -58,8 +64,8 @@ pub(super) fn wear_palette(palette: Option<Palette>, classic: bool) {
 pub(super) struct Skin(Option<Worn>);
 
 impl Skin {
-    pub(super) fn wear(colors: &Value, light: bool) -> Self {
-        Self(SKIN.replace(Some(Worn::new(colors, light))))
+    pub(super) fn wear(colors: &Value, light: bool, choice: Choice) -> Self {
+        Self(SKIN.replace(Some(Worn::new(colors, light, choice))))
     }
 }
 
@@ -76,59 +82,17 @@ fn worn<T>(read: impl FnOnce(&Worn) -> T) -> T {
     })
 }
 
-/// The accent and the tokens that move with its lightness (Accent.cs:104-109).
-const ACCENT_SOLID: [&str; 11] = [
-    "AccentBright",
-    "AccentHover",
-    "AccentDeep",
-    "AccentPale",
-    "SystemAccent",
-    "SystemAccentLight1",
-    "SystemAccentLight2",
-    "SystemAccentLight3",
-    "SystemAccentDark1",
-    "SystemAccentDark2",
-    "SystemAccentDark3",
-];
-/// The accent washed over the theme's surfaces: these keep the theme's lightness.
-const ACCENT_BLEND: [&str; 5] = [
-    "AccentDim",
-    "AccentEdge",
-    "AccentMute",
-    "AccentSubtle",
-    "BorderBrass",
-];
-
 /// The colour of a theme token, such as `role("Record")`.
 pub(crate) fn role(name: &'static str) -> Color32 {
     if let Some(stock) = preview::stock_role(name) {
         return color(stock);
     }
-    let (own, accent, own_look) = worn(|worn| {
-        let token = |name| {
-            *worn
-                .tokens
-                .get(name)
-                .expect("a token of the theme catalogue")
-        };
-        (token(name), token("Accent"), worn.own_look)
+    let (own, own_look) = worn(|worn| {
+        let own = worn.tokens.get(name);
+        (*own.expect("a token of the theme catalogue"), worn.own_look)
     });
-    if let Some(look) = own_look.and_then(|classic| preview::look_role(name, classic)) {
-        return role_color(name, color(look));
-    }
-    let chosen = color(AMBER);
-    let default = if chosen == accent || chosen == AMBER {
-        own
-    } else if ACCENT_SOLID.contains(&name) {
-        tint(own, accent, chosen, true)
-    } else if ACCENT_BLEND.contains(&name) {
-        tint(own, accent, chosen, false)
-    } else if name == "TextOnAccent" {
-        ink_on(chosen)
-    } else {
-        own
-    };
-    role_color(name, default)
+    let look = own_look.and_then(|classic| preview::look_role(name, classic));
+    role_color(name, look.map_or(own, color))
 }
 
 /// The identity hue of one visualiser, given as its value on dark themes. A light theme gets
@@ -170,91 +134,6 @@ pub(crate) fn ink(dark: u32) -> Color32 {
             ])
         }
     }
-}
-
-/// Dark ink or white, whichever reads better on a fill (NotaPalette.cs:124-126).
-pub(crate) fn ink_on(fill: Color32) -> Color32 {
-    let dark = Color32::from_rgb(0x17, 0x18, 0x1A);
-    let luminance = |color: Color32| {
-        let [r, g, b] = linear(color, 0.03928);
-        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
-    };
-    let contrast = |ink| {
-        let (ink, fill): (f64, f64) = (luminance(ink), luminance(fill));
-        ink.max(fill) / ink.min(fill)
-    };
-    if contrast(dark) >= contrast(Color32::WHITE) {
-        dark
-    } else {
-        Color32::WHITE
-    }
-}
-
-fn linear(color: Color32, knee: f64) -> [f64; 3] {
-    [color.r(), color.g(), color.b()].map(|channel| {
-        let value = f64::from(channel) / 255.0;
-        if value <= knee {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    })
-}
-
-/// One of the theme's own accent shades, moved as its accent moved to the chosen one
-/// (Accent.cs:178-191).
-fn tint(own: Color32, from: Color32, to: Color32, solid: bool) -> Color32 {
-    let [[l, c, h], from, to] = [own, from, to].map(oklch);
-    let lightness = if solid { l + to[0] - from[0] } else { l };
-    let chroma = if from[1] > 1e-6 {
-        c * to[1] / from[1]
-    } else {
-        to[1]
-    };
-    in_gamut([lightness, chroma, h + to[2] - from[2]])
-}
-
-/// Lightness, chroma and hue in radians (Accent.cs:254-267).
-fn oklch(color: Color32) -> [f64; 3] {
-    let [r, g, b] = linear(color, 0.04045);
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
-    let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
-    let b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
-    let lightness = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
-    [lightness, a.hypot(b), b.atan2(a)]
-}
-
-/// The nearest sRGB colour: chroma shrinks until it fits (Accent.cs:269-291).
-fn in_gamut([lightness, chroma, hue]: [f64; 3]) -> Color32 {
-    let lightness = lightness.clamp(0.0, 1.0);
-    let rgb = |chroma: f64| {
-        let (a, b) = (chroma * hue.cos(), chroma * hue.sin());
-        let l = (lightness + 0.3963377774 * a + 0.2158037573 * b).powi(3);
-        let m = (lightness - 0.1055613458 * a - 0.0638541728 * b).powi(3);
-        let s = (lightness - 0.0894841775 * a - 1.2914855480 * b).powi(3);
-        [
-            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
-        ]
-    };
-    let fits = |rgb: &[f64; 3]| rgb.iter().all(|value| (-1e-4..=1.0 + 1e-4).contains(value));
-    let [r, g, b] = (0..60)
-        .map(|step| rgb(chroma * 0.95_f64.powi(step)))
-        .find(fits)
-        .unwrap_or_else(|| rgb(0.0))
-        .map(|value| {
-            let value = value.clamp(0.0, 1.0);
-            let gamma = if value <= 0.0031308 {
-                12.92 * value
-            } else {
-                1.055 * value.powf(1.0 / 2.4) - 0.055
-            };
-            (gamma.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
-        });
-    Color32::from_rgb(r, g, b)
 }
 
 fn hsl(color: [u8; 3]) -> [f64; 3] {

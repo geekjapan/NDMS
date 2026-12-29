@@ -495,7 +495,8 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     };
     click(&mut settings, "Custom colour");
     let page = draw(&mut settings, vec![]);
-    assert!(has_hex(&page, "#39BBAA"), "start on the current accent");
+    // Aqua as the classic Studio Dark wears it (PreferencesWindow.Accent.cs:177, Accent.cs:137).
+    assert!(has_hex(&page, "#45D1C2"), "start on the current accent");
     assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
     draw(&mut settings, vec![Event::Text("#a3f".into())]);
     assert_eq!(settings.preview().appearance.custom_accent, [170, 51, 255]);
@@ -565,7 +566,7 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     );
     assert_eq!(
         ctx.style().visuals.selection.stroke.color,
-        Color32::from_rgb(0x39, 0xBB, 0xAA)
+        Color32::from_rgb(0x45, 0xD1, 0xC2)
     );
     draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
     assert_eq!(settings.preview().appearance.accent, theme::Accent::Custom);

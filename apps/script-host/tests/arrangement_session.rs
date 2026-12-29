@@ -323,10 +323,52 @@ fn indexed_copy_never_loads_an_uncached_file_at_commit() {
         track: session.track_id(0).unwrap(),
         index: 0,
         scene: 1,
+        bpm: 120.0,
         expected_length: 1.0,
     };
     assert!(session.apply(session.stamp(), &[command]).is_err());
     assert!(!session.can_undo());
+}
+
+// EngineSessionSlots.cpp:384 measures the clip at the tempo that plays, which is the lane's.
+#[test]
+fn audio_lasts_as_long_as_it_plays_on_the_tempo_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("silent.wav");
+    fs::write(&wav, silent_wav(24_000)).unwrap();
+    let asset = StreamedAudio::stage_wav(fs::File::open(&wav).unwrap()).unwrap();
+    let path = asset.path().to_owned();
+    let (host, session) = fixture(
+        ProjectDocument::new().with_staged_streamed_audio(asset),
+        json!([{"type":0,"audioClips":[{"sample":path,"startBeat":4}]}]),
+    );
+    let mut manifest = session.document().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["master"]["automation"] = json!([{"target":6,"points":[{"beat":0,"value":90}]}]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change',run() {
+            const {id:trackId} = nota.get_overview().tracks[0];
+            const length = (scene) => {
+                nota.arrangement_clip_to_session({trackId,clipIndex:0,scene});
+                return nota.get_session().filledSlots.at(-1).lengthBeats;
+            };
+            const lane = length(1);
+            nota.set_tempo({bpm:60});
+            const held = length(2);
+            nota.reenable_automation({trackId:0});
+            return [lane,held,length(3)];
+        }})
+    "#;
+    let run = stage(&host, &session, source, &cancel).unwrap();
+    let output = host.commit(&mut session, run, &cancel).unwrap();
+    assert_eq!(output.result, json!([0.75, 0.5, 0.75]));
+    let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+    assert_eq!(
+        [0, 1, 2].map(|slot| &slots[slot]["lengthBeats"]),
+        [0.75, 0.5, 0.75]
+    );
 }
 
 #[test]

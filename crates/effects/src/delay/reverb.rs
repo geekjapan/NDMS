@@ -50,7 +50,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let params = normalized(state, DEFAULTS)?;
     let rate = spec.sample_rate;
     let scale = rate / 44100.0;

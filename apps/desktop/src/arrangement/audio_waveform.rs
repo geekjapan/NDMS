@@ -216,7 +216,7 @@ impl<'a> AudioWaveform<'a> {
         });
         let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., duration));
         let anchor = self.start - shape_offset;
-        let seconds = |beat| tempo.playback_sample_at(beat, 1.);
+        let seconds = |beat| tempo.seconds_at(beat);
         let begin = seconds(anchor);
         let local = |x| {
             let song = scale.beat(x);

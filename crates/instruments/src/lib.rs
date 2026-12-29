@@ -44,11 +44,12 @@ pub use grain::GRAIN_SCOPE_VALUES;
 pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout,
-    MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey,
-    MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
-    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
-    mosaic_program_with_samples, mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample,
+    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicFile,
+    MosaicFontRange, MosaicGroupLayout, MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback,
+    MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
+    MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
+    mosaic_program_lines, mosaic_program_summary, mosaic_program_text, mosaic_program_with_samples,
+    mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
     with_mosaic_program,
 };
 pub use pendulum::{
@@ -1180,6 +1181,13 @@ pub fn sampler_program_state(
     }
     let bytes = program.encode();
     sampler::parameter_state(sampler, state, Some(&bytes), None)
+}
+
+/// Read a preset's Sampler state over its named controls. A state without parameter words keeps them.
+pub fn sampler_preset_state(values: &[f32], incoming: &[u8]) -> Result<Vec<u8>, InstrumentError> {
+    let mut current = SamplerProgram::default().encode();
+    current.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    sampler::parameter_state(&Value::Null, Some(&current), Some(incoming), None)
 }
 
 /// Read or edit effective Sampler controls without resolving the source PCM.

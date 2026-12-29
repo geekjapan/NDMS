@@ -7,7 +7,7 @@ use eframe::egui::{self, Pos2, Rect, Stroke, Ui, pos2};
 use ndms_io::SamplePreview;
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
-use crate::theme;
+use crate::{settings::Translation, theme};
 
 pub(super) const WINDOW: usize = 2048;
 const LOW: f32 = 30.;
@@ -19,6 +19,7 @@ fn x_fraction(hz: f32) -> f32 {
 }
 
 pub(super) fn draw(ui: &Ui, plot: Rect, voice: Option<&SamplePreview>) {
+    let tr = &Translation::shared(ui.ctx());
     // PreviewPlayer.cs:1068-1146.
     let painter = ui.painter_at(plot);
     for (hz, label) in [(100., "100"), (1000., "1k"), (10_000., "10k")] {
@@ -42,7 +43,7 @@ pub(super) fn draw(ui: &Ui, plot: Rect, voice: Option<&SamplePreview>) {
         painter.text(
             plot.center(),
             egui::Align2::CENTER_CENTER,
-            "Play to see the spectrum",
+            tr.text("Play to see the spectrum"),
             egui::TextStyle::Small.resolve(ui.style()),
             theme::role("TextTertiary"),
         );

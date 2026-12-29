@@ -109,16 +109,16 @@ fn f1898_a_device_hue_follows_the_kind_of_the_theme() {
 fn f1898_a_chosen_accent_moves_every_shade_of_the_accent() {
     let ctx = Context::default();
     wear(&ctx, false, Palette::StudioDark, Accent::Sky);
-    assert_eq!(color(AMBER), hex(0x43A8DE));
-    // Accent.cs:178-191 for that accent over Studio Dark.
+    assert_eq!(role("Accent"), hex(0x40C9F6));
+    // Accent.cs:151-164 for that accent over Studio Dark.
     for (name, shade) in [
-        ("AccentBright", 0x6AB2E8),
-        ("AccentHover", 0x6AB2E8),
-        ("AccentPale", 0x96C2EA),
-        ("AccentDim", 0x4197C0),
-        ("AccentEdge", 0x5395C0),
-        ("AccentSubtle", 0x37444E),
-        ("BorderBrass", 0x5395C0),
+        ("AccentBright", 0x7AD2FD),
+        ("AccentHover", 0x7AD2FD),
+        ("AccentPale", 0xB0E0FD),
+        ("AccentDim", 0x239BBB),
+        ("AccentEdge", 0x3E99BC),
+        ("AccentSubtle", 0x34454D),
+        ("BorderBrass", 0x3E99BC),
         ("Record", 0xF06A6E),
     ] {
         assert_eq!(role(name), hex(shade), "{name}");

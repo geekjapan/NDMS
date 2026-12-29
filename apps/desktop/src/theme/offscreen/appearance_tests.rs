@@ -521,7 +521,8 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     assert_eq!(ctx.theme(), Theme::Dark);
     let page = pick(&mut app, &page, "Violet", Theme::Dark);
     assert_eq!(ctx.style().visuals.window_fill, color(0x14, 0x13, 0x10));
-    assert_eq!(theme::color(theme::AMBER), color(0xA9, 0x8D, 0xF5));
+    // Violet at this theme's lightness (Accent.cs:137).
+    assert_eq!(theme::color(theme::AMBER), color(0xB2, 0x98, 0xFB));
     let page = pick(&mut app, &page, "Apply", Theme::Dark);
     assert!(!app.settings.is_open());
     assert!(!contains_fill(&page, ember_track));
@@ -866,8 +867,14 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
     assert!(ink(&restored, studio_ink));
 
     {
-        let _preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, false).unwrap();
+        // A chosen accent brings its own ink (Accent.cs:164).
+        let mut chosen = app.settings.current.appearance;
+        chosen.accent = theme::Accent::Sky;
+        theme::apply_appearance(&ctx, false, chosen);
+        let preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, false).unwrap();
         assert!(ink(&frame(vec![press(false)]).0, studio_ink));
+        drop(preview);
+        theme::apply_appearance(&ctx, false, app.settings.current.appearance);
     }
 
     let mut paired = theme::templates().studio.data().clone();

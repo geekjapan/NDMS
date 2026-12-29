@@ -10,7 +10,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use eframe::egui::{self, Context, Rect, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui::{self, Context, Rect, Sense, Stroke, TextStyle, Ui, pos2, vec2};
 use ndms_import::Waveform;
 use ndms_io::SamplePreview;
 use ndms_media::WavEncoding;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sample_index::{Signature, signature};
 use super::{audition, is_midi, kit_samples};
-use crate::{playback::Playback, theme};
+use crate::{playback::Playback, settings::Translation, theme};
 
 const PREVIEW_HEAD_FRAMES: usize = 256 * 1024;
 
@@ -40,6 +40,63 @@ impl Default for Preferences {
     }
 }
 
+/// What a strip gives up in a narrow browser, cheapest loss first (PreviewPlayer.cs:633-685):
+/// the caption of Auto, the total time, the volume slider, Loop with the view button, and the
+/// time. Play, Auto and the speaker always stay.
+#[derive(Clone, Copy)]
+pub(super) struct Fit(u8);
+
+impl Fit {
+    const SLIDER: f32 = 64.0;
+
+    /// Fit what follows the Play button into the rest of the row.
+    pub(super) fn new(ui: &Ui, now: &str, total: &str, view: bool) -> Self {
+        let tr = &Translation::shared(ui.ctx());
+        let gap = ui.spacing().item_spacing.x;
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let button =
+            |label: &str| text_width(ui, tr.text(label), TextStyle::Button) + padding + gap;
+        let time = |text: &str| text_width(ui, theme::secondary(text), TextStyle::Body);
+        let toggles = button("Loop")
+            + if view {
+                let views = ["SPEC", "WAVE"].map(|label| {
+                    text_width(ui, theme::secondary(tr.text(label)), TextStyle::Button)
+                });
+                views[0].max(views[1]) + padding + gap
+            } else {
+                0.0
+            };
+        let volume = Self::SLIDER + gap + text_width(ui, tr.text("Volume"), TextStyle::Body);
+        let width = |level: u8| {
+            let shown =
+                |limit: u8, width: f32, folded: f32| if level < limit { width } else { folded };
+            shown(1, button("Auto"), button("●"))
+                + shown(2, time(total), 0.0)
+                + shown(3, volume, 24.0)
+                + shown(4, toggles, 0.0)
+                + shown(5, time(now) + if now.is_empty() { 0.0 } else { gap }, 0.0)
+        };
+        let room = ui.available_size_before_wrap().x;
+        Self((0..5).find(|level| width(*level) <= room).unwrap_or(5))
+    }
+
+    fn total(self) -> bool {
+        self.0 < 2
+    }
+
+    fn time(self) -> bool {
+        self.0 < 5
+    }
+}
+
+fn text_width(ui: &Ui, text: impl Into<egui::WidgetText>, style: TextStyle) -> f32 {
+    let wrap = Some(egui::TextWrapMode::Extend);
+    text.into()
+        .into_galley(ui, wrap, f32::INFINITY, style)
+        .size()
+        .x
+}
+
 impl Preferences {
     fn volume(&self) -> f32 {
         self.volume.clamp(0.0, 1.0)
@@ -54,16 +111,15 @@ impl Preferences {
         ui: &mut Ui,
         voice: Option<&SamplePreview>,
         mut spectrum: Option<&mut bool>,
+        fit: Fit,
     ) -> bool {
-        let room = ui.available_size_before_wrap().x;
-        let toggles = if spectrum.is_some() { 98. } else { 46. };
-        let fold_toggles = room < toggles + 26.;
+        let fold_toggles = fit.0 >= 4;
         let mut changed = false;
         if !fold_toggles {
             changed |= self.toggles(ui, voice, spectrum.take());
         }
-        if room >= toggles + 126. {
-            changed |= self.volume_slider(ui, voice, 64.);
+        if fit.0 < 3 {
+            changed |= self.volume_slider(ui, voice, Fit::SLIDER);
         } else {
             let speaker = volume_button(ui, self.volume());
             egui::Popup::menu(&speaker)
@@ -87,11 +143,12 @@ impl Preferences {
         voice: Option<&SamplePreview>,
         spectrum: Option<&mut bool>,
     ) -> bool {
+        let tr = &Translation::shared(ui.ctx());
         use crate::workspace_ui::project_focus;
         let mut changed = false;
         let repeat = ui
-            .selectable_label(self.repeat, "Loop")
-            .on_hover_text("Repeat preview");
+            .selectable_label(self.repeat, tr.text("Loop"))
+            .on_hover_text(tr.text("Repeat preview"));
         if project_focus(ui, repeat).clicked() {
             self.repeat = !self.repeat;
             if let Some(voice) = voice {
@@ -101,8 +158,12 @@ impl Preferences {
         }
         if let Some(spectrum) = spectrum {
             let view = ui
-                .add(theme::quiet_button(if *spectrum { "SPEC" } else { "WAVE" }))
-                .on_hover_text("Switch preview waveform and spectrum");
+                .add(theme::quiet_button(if *spectrum {
+                    tr.text("SPEC")
+                } else {
+                    tr.text("WAVE")
+                }))
+                .on_hover_text(tr.text("Switch preview waveform and spectrum"));
             if project_focus(ui, view).clicked() {
                 *spectrum = !*spectrum;
                 changed = true;
@@ -112,14 +173,15 @@ impl Preferences {
     }
 
     fn volume_slider(&mut self, ui: &mut Ui, voice: Option<&SamplePreview>, width: f32) -> bool {
+        let tr = &Translation::shared(ui.ctx());
         let mut volume = self.volume();
         ui.spacing_mut().slider_width = width;
         let slider = ui.add(
             egui::Slider::new(&mut volume, 0.0..=1.0)
-                .text("Volume")
+                .text(tr.text("Volume"))
                 .show_value(false),
         );
-        let changed = slider.on_hover_text(volume_hint(volume)).changed();
+        let changed = slider.on_hover_text(volume_hint(tr, volume)).changed();
         if changed {
             self.volume = volume;
             if let Some(voice) = voice {
@@ -130,16 +192,22 @@ impl Preferences {
     }
 }
 
-fn volume_hint(volume: f32) -> String {
-    format!("Preview volume · {:.1} dB", 40. * volume.log10())
+fn volume_hint(tr: &Translation, volume: f32) -> String {
+    let decibels = format!("{:.1}", 40. * volume.log10());
+    tr.format("Preview volume · {0} dB", &[&decibels])
 }
 
 fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
+    let tr = &Translation::shared(ui.ctx());
     let button = ui
         .add_sized([24., 24.], egui::Button::new(""))
-        .on_hover_text(volume_hint(volume));
+        .on_hover_text(volume_hint(tr, volume));
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), "Preview volume")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            button.enabled(),
+            tr.text("Preview volume"),
+        )
     });
     let center = button.rect.center();
     let color = ui.style().interact(&button).text_color();
@@ -176,19 +244,16 @@ fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
     crate::workspace_ui::project_focus(ui, button)
 }
 
-pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str) -> bool {
-    let caption = if ui.available_size_before_wrap().x < 270. {
-        "●"
-    } else {
-        "Auto"
-    };
+pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str, fit: Fit) -> bool {
+    let tr = &Translation::shared(ui.ctx());
+    let caption = if fit.0 >= 1 { "●" } else { tr.text("Auto") };
     let button = ui.selectable_label(*auto, caption).on_hover_text(hint);
     button.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             button.enabled(),
             *auto,
-            "Auto preview",
+            tr.text("Auto preview"),
         )
     });
     if crate::workspace_ui::project_focus(ui, button).clicked() {
@@ -331,7 +396,8 @@ impl Sample {
         let rate = rate.trim_end_matches(".0");
         let depth = match encoding {
             None => "",
-            Some(WavEncoding::Pcm8) => "8-bit · ",
+            Some(WavEncoding::MsAdpcm | WavEncoding::ImaAdpcm) => "4-bit · ",
+            Some(WavEncoding::Pcm8 | WavEncoding::ALaw | WavEncoding::MuLaw) => "8-bit · ",
             Some(WavEncoding::Pcm16) => "16-bit · ",
             Some(WavEncoding::Pcm24) => "24-bit · ",
             Some(WavEncoding::Pcm32) => "32-bit · ",
@@ -561,12 +627,45 @@ impl Player {
         Ok(())
     }
 
+    /// The name, with as many facts about the sample beside it as fit whole
+    /// (PreviewPlayer.cs:643-654).
+    pub(super) fn show_name(&self, ui: &mut Ui, name: &str) -> egui::Response {
+        let name = theme::strong(name, 13.0);
+        let room = ui.available_width()
+            - text_width(ui, name.clone(), TextStyle::Body)
+            - ui.spacing().item_spacing.x;
+        let facts = self.sample.as_ref().and_then(|sample| {
+            let short = |parts: usize| {
+                let (end, _) = sample.metadata.match_indices(" · ").nth(parts - 1)?;
+                Some(&sample.metadata[..end])
+            };
+            [Some(sample.metadata.as_str()), short(2), short(1)]
+                .into_iter()
+                .flatten()
+                // PreviewPlayer.cs:137.
+                .map(|facts| theme::secondary(facts).color(theme::role("TextTertiary")))
+                .find(|facts| text_width(ui, facts.clone(), TextStyle::Body) <= room)
+        });
+        let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
+            if let Some(facts) = facts {
+                ui.label(facts);
+            }
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.with_layout(layout, |ui| ui.add(egui::Label::new(name).truncate()))
+                .inner
+        })
+        .inner
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         preferences: &mut Preferences,
         spectrum: Option<&mut bool>,
     ) -> bool {
+        let tr = &Translation::shared(ui.ctx());
         if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
             && let Some(fraction) =
                 waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
@@ -577,31 +676,36 @@ impl Player {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.spacing_mut().button_padding.x = 4.;
-            let label = if self.playing() { "Stop" } else { "Play" };
+            let label = if self.playing() {
+                tr.text("Stop")
+            } else {
+                tr.text("Play")
+            };
             if ui.add(theme::quiet_button(label)).clicked() {
                 self.toggle();
             }
-            let room = ui.available_width();
-            if room >= 118. {
-                let now = clock(self.position().unwrap_or(0.));
-                let time = match &self.sample {
-                    Some(sample) if room >= 365. => format!(
-                        "{now} / {}",
-                        format_clock(sample.waveform.frame_count * 100 / u64::from(sample.rate))
-                    ),
-                    Some(_) => now,
-                    None if self.error.is_none() => "Loading…".into(),
-                    None => "—".into(),
-                };
-                ui.label(theme::secondary(time));
+            let now = match &self.sample {
+                Some(_) => clock(self.position().unwrap_or(0.)),
+                None if self.error.is_none() => tr.text("Loading…").to_owned(),
+                None => "—".into(),
+            };
+            let total = self.sample.as_ref().map_or_else(String::new, |sample| {
+                let hundredths = sample.waveform.frame_count * 100 / u64::from(sample.rate);
+                format!(" / {}", format_clock(hundredths))
+            });
+            let fit = Fit::new(ui, &now, &total, spectrum.is_some());
+            if fit.time() {
+                let total = if fit.total() { total } else { String::new() };
+                ui.label(theme::secondary(now + &total));
             }
-            dirty |= auto_button(ui, &mut preferences.auto, "Play when selecting a sample");
-            dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum);
+            dirty |= auto_button(
+                ui,
+                &mut preferences.auto,
+                tr.text("Play when selecting a sample"),
+                fit,
+            );
+            dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum, fit);
         });
-        if let Some(sample) = &self.sample {
-            // PreviewPlayer.cs:137.
-            ui.label(theme::secondary(&sample.metadata).color(theme::role("TextTertiary")));
-        }
         if let Some(error) = &self.error {
             ui.label(theme::secondary(error).color(theme::role("Warning")));
         }
@@ -632,6 +736,7 @@ pub(super) fn waveform(
     spectrum: bool,
     voice: Option<&SamplePreview>,
 ) -> Option<f64> {
+    let tr = &Translation::shared(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
     // PreviewPlayer.cs:1055-1135.
@@ -735,9 +840,9 @@ pub(super) fn waveform(
             egui::WidgetType::Button,
             true,
             if spectrum {
-                "Preview spectrum"
+                tr.text("Preview spectrum")
             } else {
-                "Sample waveform"
+                tr.text("Sample waveform")
             },
         )
     });
@@ -848,6 +953,7 @@ mod tests {
             frames: vec![[0.0; 2]; 44_099],
         };
         let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
         let show = |expected: &str| {
             let mut player = Player {
                 sample: Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap()),
@@ -855,6 +961,7 @@ mod tests {
             };
             let output = ctx.run(RawInput::default(), |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
+                    player.show_name(ui, "sound.bin");
                     player.show(ui, &mut Preferences::default(), None);
                 });
             });
@@ -893,6 +1000,16 @@ mod tests {
             assert_eq!(preview.read_frames(44_097, 4).unwrap(), [[0.; 2], [0.5; 2]]);
             assert_eq!(preview.read_frames(0, 1).unwrap(), [[0.; 2]]);
         }
+        crate::browser::tests::write_test_wav(&path, 44_100, 1, 7, 8, &[0xff; 44_099]);
+        show("0.99 s · 44.1k · 8-bit · M");
+        // Nota shows the bits of the header (PreviewPlayer.cs:894-926), four for IMA ADPCM.
+        crate::browser::tests::write_test_wav(&path, 44_100, 1, 1, 8, &[0; 87 * 256 + 52]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for (offset, value) in [(20, 0x11_u16), (32, 256), (34, 4)] {
+            bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        show("0.99 s · 44.1k · 4-bit · M");
         assert_eq!(clock(59.9999), "59.99");
         assert_eq!(clock(60.0), "1:00.00");
         assert_eq!(clock(120.019), "2:00.01");
@@ -1201,6 +1318,95 @@ mod tests {
         assert!(player.playing());
         player.stop();
         assert!(player.play_from.is_none());
+    }
+
+    /// Nota drops the cheapest part first (PreviewPlayer.cs:633-685).
+    #[test]
+    fn f1769_a_narrow_player_sheds_its_parts_in_the_order_of_the_original() {
+        let (scratch, path) = write_sample(44_100, 1);
+        let mut browser = super::super::BrowserState::default();
+        browser.configure(Some(scratch.path().into()));
+        browser.sample_player.sample =
+            Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap());
+        let session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut heads: Vec<String> = Vec::new();
+        let mut levels: Vec<usize> = Vec::new();
+        for width in (100..=520).rev().step_by(2) {
+            let mut used = 0.0;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let area = ui.allocate_ui(vec2(width as f32, 360.), |ui| {
+                        browser.show_sample_details(ui, &session, None, 0., path.clone());
+                    });
+                    used = area.response.rect.width();
+                });
+            });
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some((text.galley.text(), text.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            let find = |label: &str| texts.iter().find(|(text, _)| *text == label);
+            let head = texts.iter().find(|(text, _)| text.starts_with("1.00 s"));
+            let name = find("試聴.wav").expect("the name always stays").1;
+            if let Some((_, meta)) = head {
+                assert!(meta.left() >= name.right() && meta.top() < name.bottom());
+            }
+            let head = head.map_or("", |(text, _)| text);
+            if heads.last().is_none_or(|last| last != head) {
+                heads.push(head.to_owned());
+            }
+            let shown = [
+                find("Auto").is_some(),
+                find("00.00 / 01.00").is_some(),
+                find("Volume").is_some(),
+                find("Loop").is_some(),
+                find("00.00 / 01.00").or(find("00.00")).is_some(),
+            ];
+            let level = shown.iter().take_while(|shown| !**shown).count();
+            assert!(
+                shown[level..].iter().all(|shown| *shown),
+                "{width}: {shown:?}"
+            );
+            assert!(find("Play").is_some());
+            let limit = if width < 130 { 130. } else { width as f32 + 1. };
+            assert!(used <= limit, "{used} of {width}: {shown:?}");
+            if levels.last() != Some(&level) {
+                levels.push(level);
+            }
+        }
+        assert_eq!(levels, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            heads,
+            [
+                "1.00 s · 44.1k · 32-bit float · S",
+                "1.00 s · 44.1k",
+                "1.00 s",
+            ]
+        );
+        // The name wins the room.
+        let output = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui(vec2(110., 40.), |ui| {
+                    let player = &browser.sample_player;
+                    player.show_name(ui, "A long recorded take.wav");
+                });
+            });
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["A long recorded take.wav"]);
     }
 
     #[test]

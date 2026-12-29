@@ -680,14 +680,11 @@ impl PluginInspector {
     pub(super) fn review_discovered_plugins(
         &mut self,
         ui: &mut Ui,
-        session: &ProjectSession,
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
     ) -> Option<crate::settings::plugin_scan::Roots> {
-        if let Some(track) = session.track_id(0) {
-            self.binaries.review(ui, track, None, true);
-        }
+        self.binaries.review(ui, None, None, true);
         self.binaries.show_inventory(ui, lang, roots, log_dir)
     }
 
