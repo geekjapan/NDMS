@@ -387,10 +387,10 @@ mod tests {
         use ndms_recording::{AudioRoute, RecordingConfig, Source};
 
         let _registry = lock(&REGISTRY_TEST);
-        for count_in in [0, 4] {
+        for (quantum, count_in) in [(4_u32, 0), (4, 4), (8, 0), (8, 8)] {
             let root = tempfile::tempdir().unwrap();
             let input_config = InputConfig {
-                buffer_frames: Some(4),
+                buffer_frames: Some(quantum),
                 ..config()
             };
             let (lease, mut writer) = register(input_config, &[true, true], || None).unwrap();
@@ -454,8 +454,8 @@ mod tests {
                     channels: 2,
                     pair: ChannelPair::default(),
                     cue_pair: None,
-                    buffer_frames: Some(4),
-                    latency_frames: Some(4),
+                    buffer_frames: Some(quantum),
+                    latency_frames: Some(quantum),
                     sample_format: "ASIO".into(),
                 },
                 counters: Arc::new(Counters::default()),
@@ -471,19 +471,26 @@ mod tests {
                     .unwrap();
             }
             let mut routing = crate::asio_output::Routing::new(out.config().clone());
-            // Three frames from capture to switch, four from switch to playback.
-            let first = 7 + count_in as usize;
-            let mut pcm = [0.0; 32];
+            // Capture is three frames ahead of the switch. Output trails it by one buffer.
+            let first = 3 + quantum as usize + count_in as usize;
+            let frames = quantum as usize * 4;
+            let mut pcm = vec![0.0; frames * 2];
+            let mut output = vec![0.0; quantum as usize * 2];
             pcm[first * 2] = 0.5;
             pcm[(first + 4) * 2] = -0.25;
-            for (index, samples) in pcm.chunks_exact(8).enumerate() {
-                let callback_ns = 1_000_000_000 + index as u64 * 4_000_000_000 / 48_000;
+            for (index, samples) in pcm.chunks_exact(output.len()).enumerate() {
+                let callback_ns =
+                    1_000_000_000 + index as u64 * u64::from(quantum) * 1_000_000_000 / 48_000;
                 assert_eq!(
                     heap_ops_during(|| {
-                        writer.process_at(Some((4 * index) as i64), samples, callback_ns);
+                        writer.process_at(
+                            Some(i64::from(quantum) * index as i64),
+                            samples,
+                            callback_ns,
+                        );
                         routing.render(
                             &mut endpoint,
-                            &mut [0.0; 8],
+                            &mut output,
                             &out.counters,
                             &mut monitor_endpoint,
                             callback_ns,
@@ -492,9 +499,12 @@ mod tests {
                     0
                 );
             }
-            assert_eq!(clock.host_time(), Some(1_000_083_333));
+            assert_eq!(
+                clock.host_time(),
+                Some(1_000_000_000 + u64::from(quantum) * 1_000_000_000 / 48_000)
+            );
             let status = input.stop().unwrap();
-            assert_eq!(status.next_frame, (16 - first) as u64);
+            assert_eq!(status.next_frame, (frames - first) as u64);
             assert_eq!(status.device_lost_frames, 0);
             let recording = recorder.finish(5).unwrap();
             let take = &recording.takes()[0];

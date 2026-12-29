@@ -676,6 +676,22 @@ impl Language {
             "Largest" => "最大",
             "Outputs" => "出力",
             "Main, Cue and test tone" => "メイン、キューとテスト音",
+            "CPU check" => "CPU チェック",
+            "Measuring…" => "測定中…",
+            "Average" => "平均",
+            "Peak" => "ピーク",
+            "Dropouts" => "音切れ",
+            "Play test tone" => "テスト音を再生",
+            "Stop tone" => "テスト音を停止",
+            "Could not start the test tone." => "テスト音を再生できませんでした。",
+            "Measure audio thread load and dropouts for 5 seconds." => {
+                "音声処理の負荷と音切れを5秒間測定します。"
+            }
+            "Overloaded. Increase the buffer size." => "過負荷です。バッファを大きくしてください。",
+            "Near the limit. Consider a larger buffer." => {
+                "負荷が高めです。バッファを大きくすることをおすすめします。"
+            }
+            "Plenty of headroom." => "処理に余裕があります。",
             "Audio engine" => "オーディオエンジン",
             "Shortcuts" => "ショートカット",
             "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
@@ -2811,6 +2827,14 @@ impl Settings {
 
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(crate) fn showing_audio_tests(&self) -> bool {
+        self.is_open()
+            && matches!(
+                self.page,
+                Page::Connection(ConnectionPage::Audio | ConnectionPage::Outputs)
+            )
     }
 
     pub(crate) fn showing_shortcuts(&self) -> bool {

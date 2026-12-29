@@ -1057,6 +1057,8 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
     let edited = session.document().manifest().clone();
     let tempo = session.playback_tempo().unwrap();
     let mut playback = Playback::default();
+    playback.route.settings.sample_rate = Some(44_100);
+    playback.route.settings.buffer_frames = Some(256);
     let wait = |playback: &mut Playback| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1083,6 +1085,7 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
     wait(&mut playback);
     assert!(playback.silent_output_message().is_some());
     assert!(playback.record_monitor_rate().is_none());
+    diagnostics::check_virtual_output(&mut playback, true);
     playback.pause(&tempo);
     let beat = playback.beat;
     assert!(beat > 0.0);
@@ -1103,6 +1106,9 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
             .starts_with("alsa:")
     );
     assert!(output.snapshot().position >= tempo.beat_to_frame(beat, output.sample_rate()));
+    assert_eq!(output.sample_rate(), 44_100);
+    assert_eq!(output.config().buffer_frames, Some(256));
+    diagnostics::check_virtual_output(&mut playback, false);
     playback.stop();
     assert_eq!(session.document().manifest(), &edited);
     session.undo(session.stamp()).unwrap();

@@ -7,6 +7,7 @@ mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
 mod device_settings;
+mod diagnostics;
 mod dsp_monitor;
 mod external_midi;
 #[cfg(any(
@@ -823,6 +824,7 @@ pub struct Playback {
     remote_input: remote::Input,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
+    diagnostics: diagnostics::Diagnostics,
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
@@ -2134,6 +2136,7 @@ impl Playback {
         }
         self.transport_changed();
         self.dropouts = Default::default();
+        self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2425,6 +2428,7 @@ impl Playback {
     }
 
     fn release_output(&mut self) {
+        self.stop_audio_tests();
         self.transport_changed();
         self.cancel_mapped_session();
         self.mapped_output = None;

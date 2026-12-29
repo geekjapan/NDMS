@@ -502,7 +502,7 @@ mod tests {
 }
 
 #[cfg(test)]
-fn click_label(output: &egui::FullOutput, label: &str) -> Vec<egui::Event> {
+pub(super) fn click_label(output: &egui::FullOutput, label: &str) -> Vec<egui::Event> {
     let nodes = &output
         .platform_output
         .accesskit_update

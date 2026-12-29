@@ -437,6 +437,13 @@ impl Desktop {
                 }
             }
         }
+        if !self.settings.showing_audio_tests()
+            || self.modal.is_some()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
+            self.playback.stop_audio_tests();
+        }
         if self.modal.is_none()
             && !self.operation_modal_active()
             && self
@@ -2995,6 +3002,8 @@ impl Desktop {
                     ) {
                         actions.push(action);
                     }
+                    self.playback
+                        .audio_tests(ui, page, self.recording.busy(), draft.ui_language());
                 }
                 ConnectionPage::Inputs => {
                     #[cfg(all(windows, target_pointer_width = "64"))]
