@@ -6,15 +6,31 @@ use super::*;
 use crate::song::Waveform;
 use std::{
     ops::Range,
-    sync::{Arc, Weak, mpsc},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 #[derive(Default)]
 pub(crate) struct Detail {
     source: Weak<Waveform>,
     slice: Option<Slice>,
-    pending: Option<mpsc::Receiver<Option<Slice>>>,
+    pending: Option<Pending>,
     failed: bool,
+}
+
+struct Pending {
+    range: Range<usize>,
+    result: mpsc::Receiver<Option<Slice>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 struct Slice {
@@ -65,19 +81,24 @@ impl Detail {
             .min(overview.frames);
         let span = to.saturating_sub(from);
         let pixels = f64::from(area.width() * painter.ctx().pixels_per_point());
-        let resolution = |frames: usize| frames.div_ceil(8192) as f64 * pixels / span as f64;
-        // Bound the worker's PCM buffer even for a multi-hour streamed source.
-        const MAX_FRAMES: usize = 1 << 20;
+        let resolution = |frames: usize| Waveform::bin_size(frames) as f64 * pixels / span as f64;
         if span == 0
-            || span > MAX_FRAMES
-            || overview.frames <= 8192
+            || Waveform::bin_size(span) >= Waveform::bin_size(overview.frames)
             || resolution(overview.frames) <= 1.5
             || self.failed
         {
+            self.pending = None;
             return fallback;
         }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|job| job.range.end <= from || job.range.start >= to)
+        {
+            self.pending = None;
+        }
+        if let Some(job) = &self.pending {
+            match job.result.try_recv() {
                 Ok(Some(slice)) => self.slice = Some(slice),
                 Err(mpsc::TryRecvError::Empty) => return fallback,
                 _ => {
@@ -91,16 +112,17 @@ impl Detail {
         if let Some(slice) = &self.slice
             && slice.start <= from
             && to <= slice.start + slice.wave.frames
-            && (slice.wave.frames <= 8192
-                || resolution(slice.wave.frames) <= 1.5
-                || slice.wave.frames.div_ceil(8192) <= span.div_ceil(8192))
+            && (resolution(slice.wave.frames) <= 1.5
+                || Waveform::bin_size(slice.wave.frames) <= Waveform::bin_size(span))
         {
             return (&slice.wave, slice.start as f64);
         }
         let Some(document) = session.document_identity().upgrade() else {
             return fallback;
         };
-        let padding = if span <= MAX_FRAMES / 3 && (resolution(span * 3) <= 1.5 || span <= 8192 / 3)
+        // Read ahead one screen on short windows only. Longer slices stream in blocks.
+        let padding = if span <= (1 << 20) / 3
+            && (resolution(span * 3) <= 1.5 || Waveform::bin_size(span * 3) == 1)
         {
             span
         } else {
@@ -111,14 +133,19 @@ impl Detail {
         let (frames, rate) = (overview.frames, overview.sample_rate);
         let (tx, rx) = mpsc::channel();
         let ctx = painter.ctx().clone();
-        self.pending = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.pending = Some(Pending {
+            range: range.clone(),
+            result: rx,
+            cancelled: Arc::clone(&cancelled),
+        });
         let _ = std::thread::Builder::new()
             .name("waveform-detail".into())
             .spawn(move || {
                 let detail = document
                     .resolve_sample(&reference)
                     .ok()
-                    .and_then(|path| read_slice(&path, frames, rate, range));
+                    .and_then(|path| read_slice(&path, frames, rate, range, &cancelled));
                 if tx.send(detail).is_ok() {
                     ctx.request_repaint();
                 }
@@ -132,17 +159,14 @@ fn read_slice(
     frames: usize,
     rate: u32,
     range: Range<usize>,
+    cancelled: &AtomicBool,
 ) -> Option<Slice> {
     let mut reader = ndms_media::WavReader::open(std::fs::File::open(path).ok()?).ok()?;
     if reader.len() != frames || reader.sample_rate() != rate {
         return None;
     }
-    let mut data = vec![[0.; 2]; range.len()];
-    if reader.read_frames(range.start, &mut data).ok()? != data.len() {
-        return None;
-    }
     Some(Slice {
         start: range.start,
-        wave: Waveform::from_frames(rate, &data),
+        wave: Waveform::read_wav_range(&mut reader, range, cancelled).ok()?,
     })
 }
