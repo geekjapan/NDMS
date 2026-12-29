@@ -9,7 +9,7 @@ pub(crate) mod midi_learn;
 mod sampler;
 pub(crate) use sampler::install_pad_sampler;
 
-use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
+use ndms_racks::{Child, Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, DeviceKind, SessionError, TrackId, device, edit::Candidate, rack_edit};
@@ -277,6 +277,27 @@ pub(crate) fn nested_drum(
         return Err(SessionError::InvalidEdit("unknown nested drum rack"));
     };
     Ok(rack)
+}
+
+/// Finds one built-in effect of a rack, or of a Drum Rack inside it.
+pub(crate) fn builtin_effect(
+    root: &mut RackState,
+    outer_chain: Option<usize>,
+    chain: usize,
+    slot: usize,
+    kind: i32,
+) -> Result<&mut Child, SessionError> {
+    let rack = match outer_chain {
+        Some(outer) => nested_drum(root, outer)?,
+        None => root,
+    };
+    rack.chains
+        .get_mut(chain)
+        .and_then(|chain| chain.effects.get_mut(slot))
+        .filter(|fx| fx.kind == kind && fx.plugin_id.is_empty() && fx.payload.bytes().is_some())
+        .ok_or(SessionError::InvalidEdit(
+            "target is not the expected built-in rack effect",
+        ))
 }
 
 pub(crate) fn apply(
