@@ -719,6 +719,7 @@ mod tests {
                     gestures: Default::default(),
                     macro_gesture: None,
                     control_cursor: Default::default(),
+                    followed_focus: None,
                     control_gesture: None,
                     articulations: Default::default(),
                     direct,

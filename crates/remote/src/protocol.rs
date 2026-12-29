@@ -46,6 +46,12 @@ pub(crate) struct ClientSettings {
     pub(crate) screen: String,
     #[serde(default, rename = "pg")]
     pub(crate) macro_pages: u8,
+    #[serde(default = "follow_controller", rename = "fc")]
+    pub(crate) follow_controller: bool,
+}
+
+fn follow_controller() -> bool {
+    true
 }
 
 fn version() -> u64 {

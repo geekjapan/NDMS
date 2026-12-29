@@ -19,6 +19,7 @@ const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 const keysPrefsStorage = 'ndms-remote-keys';
 const padPrefsStorage = 'ndms-remote-pads';
+const macroFollowStorage = 'ndms-remote-macro-follow';
 const padBanks = [36, 48, 60, 72];
 const sessionGridStorage = 'ndms-remote-session-grid';
 const openGroupsStorage = 'ndms-remote-open-groups';
@@ -37,6 +38,7 @@ const model = {
   openGroups: restoreOpenGroups(),
   clips: new Map(),
   macros: null,
+  macroFollow: restoreMacroFollow(),
   macroFrame: null,
   xy: null,
   art: null,
@@ -288,7 +290,7 @@ function connect() {
     const identity = {
       v: 1, name: 'NDMS Remote', model: 'Browser',
       track: Number.isSafeInteger(previous?.you) && previous.you > 0 ? previous.you : 0,
-      screen: model.screen, follow: previous?.follow !== false, fc: true, pg: 1,
+      screen: model.screen, follow: previous?.follow !== false, fc: model.macroFollow, pg: 1,
     };
     raw(model.code ? { t: 'pair', code: model.code, ...identity } : {
       t: 'hello', token: model.token, ...identity,
@@ -2241,9 +2243,22 @@ macroFullscreen.addEventListener('close', () => {
   }
 });
 
+function restoreMacroFollow() {
+  try { return localStorage.getItem(macroFollowStorage) !== 'false'; } catch { return true; }
+}
+
 function buildMacros() {
-  const heading = node('div', undefined, 'section-bar');
-  heading.append(node('h2', 'Macros'));
+  const heading = node('div', undefined, 'section-bar macro-bar');
+  const follow = button('Follow', () => {
+    const on = !model.macroFollow;
+    if (!send({ t: 'mfollow', on })) return;
+    model.macroFollow = on;
+    follow.setAttribute('aria-pressed', String(on));
+    try { localStorage.setItem(macroFollowStorage, String(on)); } catch { /* Keep in memory. */ }
+  });
+  follow.setAttribute('aria-label', 'Follow the controller');
+  follow.setAttribute('aria-pressed', String(model.macroFollow));
+  heading.append(node('h2', 'Macros'), follow);
   surface.append(heading);
   const macro = macros();
   if (!macro || !macro.k.length) {

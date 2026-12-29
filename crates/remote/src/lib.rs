@@ -232,6 +232,7 @@ struct Peer {
     gestures: HashMap<Fader, Option<Touch>>,
     macro_gesture: Option<MacroGesture>,
     control_cursor: controls::Cursor,
+    followed_focus: Option<(TrackId, controls::Cursor)>,
     control_gesture: Option<controls::Gesture>,
     articulations: articulations::PeerState,
     direct: mpsc::Sender<Value>,
@@ -892,6 +893,7 @@ impl Core {
         }
         self.session_previews = None;
         self.track_colors = None;
+        self.focus = None;
         if private {
             self.pairing.clear_grants();
             self.queue.clear();
@@ -1152,6 +1154,7 @@ impl Core {
                 peer.macro_gesture = None;
                 peer.control_gesture = None;
                 peer.control_cursor = controls::Cursor::default();
+                peer.followed_focus = None;
             }
             if project_changed || selected != peer.selection.track {
                 peer.articulations.revoke();
@@ -1222,6 +1225,7 @@ impl Core {
             }
             self.connections.insert(connection, peer);
         }
+        self.follow_controller(before, &mut events);
         self.catalog_revision = session.stamp().revision;
         if session.stamp() != before {
             events.retain(|event| {
@@ -1335,9 +1339,13 @@ impl Core {
                     peer.control_cursor = controls::Cursor::default();
                 }
             }
-            A::Mfollow { on: false } => {
-                peer.macro_gesture = None;
-                peer.control_gesture = None;
+            A::Mfollow { on } => {
+                peer.selection.follow_controller = on;
+                if !on {
+                    peer.followed_focus = None;
+                    peer.macro_gesture = None;
+                    peer.control_gesture = None;
+                }
             }
             A::Sub { s, i, id } => {
                 let screen = clean_screen(&s);

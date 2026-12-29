@@ -277,6 +277,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
                 gestures: HashMap::new(),
                 macro_gesture: None,
                 control_cursor: Default::default(),
+                followed_focus: None,
                 control_gesture: None,
                 articulations: Default::default(),
                 direct: send,

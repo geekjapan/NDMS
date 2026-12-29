@@ -2,10 +2,13 @@
 // Controller focus follows Nota RemoteHub.State.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
 
-use crate::controls::{Catalog, Cursor};
+use crate::{
+    Core, RemoteEvent,
+    controls::{Catalog, Cursor},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerFocus {
@@ -119,6 +122,45 @@ impl ControllerFocus {
             }
         }
         packet
+    }
+}
+
+impl Core {
+    pub(crate) fn follow_controller(&mut self, stamp: Stamp, events: &mut Vec<RemoteEvent>) {
+        let target = self
+            .focus
+            .as_ref()
+            .filter(|(at, _)| *at == stamp && self.controls.stamp == Some(stamp))
+            .and_then(|(_, focus)| focus.cursor(&self.controls))
+            .filter(|(track, _)| self.catalog.playable(*track));
+        let mut releases = Vec::new();
+        for (&connection, peer) in &mut self.connections {
+            if peer.device.is_none()
+                || !peer.selection.follow_controller
+                || peer.selection.screen != "Macros"
+            {
+                continue;
+            }
+            // A phone's manual page choice lasts until the hardware moves again.
+            if peer.followed_focus == target {
+                continue;
+            }
+            peer.followed_focus = target;
+            let Some((track, cursor)) = target else {
+                continue;
+            };
+            if peer.selection.track != Some(track) {
+                peer.release(connection, events, |_, _| false);
+                peer.release_pedals(connection, stamp.generation, &mut releases, |_| true);
+                peer.articulations.revoke();
+                peer.selection.track = Some(track);
+            }
+            peer.control_cursor = cursor;
+            peer.control_gesture = None;
+            peer.macro_gesture = None;
+        }
+        self.coalesce_pedal_releases(&mut releases);
+        events.extend(releases);
     }
 }
 

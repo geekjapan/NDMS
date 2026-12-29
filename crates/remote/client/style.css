@@ -134,7 +134,7 @@ button.note.lit:not(.held) { background: var(--track-value, var(--accent)); colo
 .keys-play button.held, .keys-play button:not(:disabled):active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .keys-hint { margin-top: .45rem; font-size: .8rem; color: var(--muted); }
 .macro-display { display: block; width: 100%; height: auto; margin: .65rem 0; padding: .4rem; background: var(--sunken); border: 1px solid var(--border); border-radius: var(--radius-field); }
-.macro-nav { flex-wrap: wrap; justify-content: flex-start; }
+.macro-nav, .macro-bar { flex-wrap: wrap; justify-content: flex-start; }
 .macro-nav select { flex: 1 1 8rem; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
 .macro-bank { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem; }
 .macro-row { display: grid; grid-template-rows: 1fr auto; justify-items: center; border-top: 1px solid var(--border); padding: .5rem .15rem; min-width: 0; text-align: center; }

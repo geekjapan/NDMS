@@ -111,7 +111,7 @@ test('remote gestures follow one connection and one project generation', { timeo
         peer = ws;
         publish(ws, 'welcome', { host: 'Synthetic Host', conn: 1, via: 'wifi', token });
         if (message.t === 'hello') {
-          resumed = { track: message.track, follow: message.follow, screen: message.screen };
+          resumed = { track: message.track, follow: message.follow, screen: message.screen, fc: message.fc };
           return;
         }
         project(ws);
@@ -725,7 +725,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => xyMessages().length === 14, 'held touch before socket disconnect');
     peer.close();
     await until(() => resumed, 'XY reconnects with a held touch');
-    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'XY' });
+    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'XY', fc: true });
     resumed = null;
     xy(peer, 5);
     project(peer, 'play');
@@ -1034,6 +1034,10 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await grid.count(), 16);
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
+    const followController = page.getByRole('button', { name: 'Follow the controller' });
+    assert.equal(await followController.getAttribute('aria-pressed'), 'true');
+    await followController.tap();
+    await until(() => seen.some(m => m.t === 'mfollow' && !m.on), 'disable hardware follow independently');
     publish(peer, 'foc', knobs);
     await focus.waitFor();
     peer.close();
@@ -1043,7 +1047,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await page.locator('#workspace').getAttribute('aria-busy'), 'true');
     assert.equal(await page.locator('#tracks').isEnabled(), false);
     await until(() => resumed, 'closed connection re-authenticates');
-    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Macros' });
+    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Macros', fc: false });
     assert.equal(held.size, 0);
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.equal(await page.locator('#tracks').isEnabled(), false);
@@ -1057,7 +1061,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     resumed = null;
     peer.close();
     await until(() => resumed, 'later reconnect uses the replacement project selection');
-    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros' });
+    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros', fc: false });
     resumed = null;
     let resumeScript;
     await page.route('**/client.js', route => { resumeScript = () => route.continue(); });
@@ -1069,9 +1073,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     await resumeScript();
     await page.unroute('**/client.js');
     await until(() => resumed, 'reload in the same tab re-authenticates');
+    assert.equal(resumed.fc, false);
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
-      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-open-groups', 'ndms-remote-pads', 'ndms-remote-session-grid',
+      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-macro-follow', 'ndms-remote-open-groups',
+      'ndms-remote-pads', 'ndms-remote-session-grid',
     ]);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
     assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');

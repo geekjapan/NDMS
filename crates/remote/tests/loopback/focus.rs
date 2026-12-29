@@ -96,3 +96,71 @@ fn midi_focus_and_instrument_focus_have_distinct_addresses() {
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(phone.until(|p| p["t"] == "foc")["on"], false);
 }
+
+#[test]
+fn macros_follow_new_focus_only_and_reconnect_respects_the_phone_choice() {
+    let document = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"type":0,"name":"Synthetic Filter","devices":[{"builtinKind":7,"params":[0.35,0.45]}]},
+                  {"type":1,"name":"Synthetic Pads"}],
+        "transport":{"bpm":120},
+    })).unwrap();
+    let mut transport = Transport::from_manifest(document.manifest(), 48_000).unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let pads = session.track_id(1).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        notes: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    let stamp = session.stamp();
+    let controller = |page| {
+        focus(KnobTarget::Device {
+            track: Some(track),
+            device: Some((id, "Auto Filter".into())),
+            page,
+        })
+    };
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    hub.set_controller_focus(stamp, controller(1));
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "proj")["you"], json!(pads));
+    phone.send(json!({"t":"sub","s":"Macros","id":pads,"i":0}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let mac = phone.until(|p| p["t"] == "mac");
+    assert_eq!(mac["id"], json!(track));
+    assert_eq!(mac["pg"], 1);
+
+    phone.send(json!({"t":"nav","s":"pageAt","i":0}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "mac")["pg"], 0);
+    hub.set_controller_focus(stamp, controller(1));
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.send(json!({"t":"mfollow","on":false}));
+    phone.received();
+    hub.set_controller_focus(stamp, controller(0));
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.until(|p| p["t"] == "foc" && p["pg"] == 0);
+    hub.set_controller_focus(stamp, controller(1));
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.until(|p| p["t"] == "foc" && p["pg"] == 1);
+    phone.send(json!({"t":"mfollow","on":true}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "mac")["pg"], 1);
+
+    let mut resumed = Socket::open(addr);
+    resumed.send(json!({"t":"hello","token":welcome["token"],"pg":1,"screen":"Macros","track":track,"fc":false}));
+    resumed.until(|p| p["t"] == "welcome");
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(resumed.until(|p| p["t"] == "mac")["pg"], 0);
+}
