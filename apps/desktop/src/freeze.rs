@@ -315,6 +315,15 @@ impl Job {
         Ok(job)
     }
 
+    pub(crate) fn shutdown(self, shutdown: &mut crate::shutdown::Shutdown) {
+        self.cancel();
+        shutdown.watch("track freeze", move || {
+            crate::shutdown::received(&self.result, |error| {
+                matches!(error, Failure::Render(ExportError::Cancelled))
+            })
+        });
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }

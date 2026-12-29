@@ -224,6 +224,20 @@ impl Player {
         self.play_from = None;
     }
 
+    pub(super) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        self.stop();
+        if let Some(load) = self.load.take() {
+            load.cancelled.store(true, Ordering::Relaxed);
+            shutdown.watch("sample preview", move || {
+                crate::shutdown::received(&load.result, |error| {
+                    error == "Audition cancelled."
+                        || *error
+                            == std::io::Error::from(std::io::ErrorKind::Interrupted).to_string()
+                })
+            });
+        }
+    }
+
     pub(super) fn suspend(&mut self) {
         self.stop();
         self.load = None;

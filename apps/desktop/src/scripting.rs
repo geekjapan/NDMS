@@ -1143,6 +1143,18 @@ impl crate::Desktop {
 }
 
 impl ScriptPanel {
+    pub(crate) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.cancel();
+            shutdown.watch("script", move || {
+                crate::shutdown::received(&pending.result, |error| {
+                    matches!(error, ScriptError::Cancelled)
+                })
+            });
+        }
+        self.reset();
+    }
+
     pub(crate) fn reset(&mut self) {
         self.clear_mcp_publication();
         if let Some(review) = &mut self.review {

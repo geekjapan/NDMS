@@ -219,3 +219,33 @@ fn browser_lists_midi_drags_to_a_slot_and_double_clicks_into_a_new_track() {
     assert_eq!(tracks(&app)[2]["name"], "Browser");
     assert_eq!(tracks(&app)[2]["midiClips"][0]["startBeat"], 0.0);
 }
+
+#[test]
+fn shutdown_drains_a_late_midi_import_without_reopening_the_project() {
+    let ctx = Context::default();
+    let mut app = project(&ctx);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let (send, result) = std::sync::mpsc::channel();
+    app.midi_drop = Some(Pending {
+        target: MidiImportTarget::Arrangement {
+            track: None,
+            beat: 0.,
+        },
+        result,
+    });
+    app.perform(crate::Transition::Quit, &ctx);
+    let before = ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx));
+    assert!(
+        !before.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    assert!(send.send(Err("synthetic read failure".into())).is_ok());
+    let after = ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx));
+    assert!(
+        after.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}

@@ -197,9 +197,14 @@ impl Desktop {
                 received(&pending.result, |_| false)
             });
         }
-        self.freeze = None;
-        self.analysis.discard_conversion();
-        self.browser.cancel_or_reset();
+        if let Some(job) = self.freeze.take() {
+            job.shutdown(&mut self.shutdown);
+        }
+        if let Some(import) = self.midi_drop.take() {
+            import.shutdown(&mut self.shutdown);
+        }
+        self.analysis.shutdown(&mut self.shutdown);
+        self.browser.shutdown(&mut self.shutdown);
         let server = self.mcp.server.take();
         self.stop_mcp();
         self.suspend_remote();
@@ -214,7 +219,7 @@ impl Desktop {
         }
         self.remote_clock = None;
         self.assistant.reset();
-        self.scripts.reset();
+        self.scripts.shutdown(&mut self.shutdown);
         #[cfg(any(
             target_os = "macos",
             all(

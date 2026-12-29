@@ -197,3 +197,70 @@ fn all_unfinished_jobs_share_one_deadline_and_keep_the_recovery_offer() {
         ProjectDocument::open(&saved).unwrap().manifest()
     );
 }
+
+#[test]
+fn quit_during_a_long_export_waits_for_cancellation_and_can_be_abandoned() {
+    use ndms_export::ExportProgress;
+    for quit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(Some(root.path()), vec![]);
+        app.replace(ProjectDocument::new(), &ctx);
+        if !quit {
+            app.dispatch(
+                Action::Commands(vec![Command::SetTempo { bpm: 135. }]),
+                &ctx,
+            );
+        }
+        let target = root.path().join("long.wav");
+        let job = files::ExportJob::start(
+            &ctx,
+            app.workspace.as_ref().unwrap().session.document(),
+            target.clone(),
+            files::ExportMode::Mix,
+            ExportOptions {
+                range: Some(0..48_000 * 600),
+                block_size: 256,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(job.progress(), ExportProgress::Rendering { completed, .. } if completed > 0)
+        {
+            assert!(Instant::now() < deadline, "render did not start");
+            assert!(job.poll().is_none(), "render stopped before cancellation");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.export = Some(job);
+        app.request_transition(Transition::Quit, &ctx);
+        let Some(Modal::ExportBeforeTransition(transition)) = app.modal.take() else {
+            panic!("export cancellation needs approval")
+        };
+        assert!(!app.exit_approved);
+        app.cancel_export(Some(transition));
+        app.tick_export(&ctx);
+        if quit {
+            assert!(app.exit_approved);
+            eframe::App::on_exit(&mut app, None);
+        } else {
+            assert!(matches!(
+                app.modal.take(),
+                Some(Modal::Changes(Transition::Quit))
+            ));
+            while app.export.is_some() {
+                assert!(Instant::now() < deadline);
+                app.tick_export(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!app.exit_approved && app.after_export.is_none());
+            app.dispatch(Action::Undo, &ctx);
+            assert!(!app.dirty());
+            app.dispatch(Action::Redo, &ctx);
+            assert!(app.dirty());
+        }
+        assert!(!target.exists());
+        assert!(log(root.path()).is_empty());
+    }
+}

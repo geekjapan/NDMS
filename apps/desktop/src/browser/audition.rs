@@ -207,13 +207,16 @@ enum Pending {
     Closed,
 }
 
-pub(super) struct Worker(Arc<(Mutex<Pending>, Condvar)>);
+pub(super) struct Worker {
+    queue: Arc<(Mutex<Pending>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
 impl Worker {
     pub(super) fn new() -> Result<Self, String> {
         let shared = Arc::new((Mutex::new(Pending::Idle), Condvar::new()));
         let task = shared.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("ndms-audition".into())
             .spawn(move || {
                 let (queue, wake) = &*task;
@@ -242,13 +245,16 @@ impl Worker {
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self(shared))
+        Ok(Self {
+            queue: shared,
+            thread: Some(thread),
+        })
     }
 
     fn start(&self, ctx: &Context, plan: Plan) -> Preparation {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (queue, wake) = &*self.0;
+        let (queue, wake) = &*self.queue;
         *queue.lock().expect("audition queue") = Pending::Render(Box::new(Work {
             ctx: ctx.clone(),
             plan,
@@ -265,8 +271,10 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let (queue, wake) = &*self.0;
-        *queue.lock().expect("audition queue") = Pending::Closed;
+        let (queue, wake) = &*self.queue;
+        *queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Pending::Closed;
         wake.notify_one();
     }
 }
@@ -1462,6 +1470,15 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        self.reset_selection();
+        if let Some(mut worker) = self.worker.take()
+            && let Some(thread) = worker.thread.take()
+        {
+            shutdown.join("preset preview", thread, |()| Ok(()));
+        }
+    }
+
     pub(super) fn retire(&mut self) {
         self.warm = None;
         self.failed = None;

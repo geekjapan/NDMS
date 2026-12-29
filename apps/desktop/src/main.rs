@@ -988,7 +988,9 @@ impl Desktop {
             );
             return;
         }
-        if self.export.is_some() {
+        if let Some(export) = &self.export
+            && !(transition.quits() && export.cancelling())
+        {
             if self.after_export.is_none() {
                 self.modal = Some(Modal::ExportBeforeTransition(transition));
             }
@@ -996,8 +998,10 @@ impl Desktop {
         }
         if let Some(job) = &mut self.freeze {
             job.cancel();
-            job.transition.get_or_insert(transition);
-            return;
+            if !transition.quits() {
+                job.transition.get_or_insert(transition);
+                return;
+            }
         }
         if !self.finish_parameter_recording(ctx) {
             return;
@@ -2085,6 +2089,15 @@ impl Desktop {
 
     fn tick_export(&mut self, ctx: &Context) {
         let Some(result) = self.export.as_ref().and_then(files::ExportJob::poll) else {
+            if self.after_export.as_ref().is_some_and(Transition::quits)
+                && self
+                    .export
+                    .as_ref()
+                    .is_some_and(files::ExportJob::cancelling)
+                && let Some(transition) = self.after_export.take()
+            {
+                self.request_transition(transition, ctx);
+            }
             return;
         };
         let job = self.export.take().expect("export result belongs to a job");
