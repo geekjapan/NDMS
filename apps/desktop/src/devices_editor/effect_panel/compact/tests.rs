@@ -506,3 +506,155 @@ fn compact_utility_keeps_fractional_width_until_a_rounded_value_is_entered() {
         assert_eq!(song.document().manifest(), &original);
     }
 }
+
+fn exercise_tab(
+    kind: u32,
+    tab: &str,
+    clicks: &[(&str, usize, f64)],
+    numbers: &[(&str, usize, f64, f64)],
+) {
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    let mut song = panel::session(kind);
+    let draw =
+        |song: &ProjectSession, events| panel::frame_with_live(&ctx, song, events, 716., None);
+    let out = draw(&song, vec![]).0;
+    let click = |out: &FullOutput, label: &str| {
+        let pos = editor::text_position(&out.shapes, label);
+        panel::click(pos, egui::PointerButton::Primary, egui::Modifiers::NONE)
+    };
+    draw(&song, click(&out, tab));
+    let mut apply = |label: &str, param, expected: f64, input: Option<f64>| {
+        let before = song.document().manifest().clone();
+        let out = draw(&song, vec![]).0;
+        let events = match input {
+            Some(value) => vec![act(
+                node(&out, label, Action::SetValue),
+                Action::SetValue,
+                Some(ActionData::NumericValue(value)),
+            )],
+            None => click(&out, label),
+        };
+        let (_, edits) = draw(&song, events);
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index, value, ..}]
+            if *index == param && (*value - expected).abs() < 1e-5),
+            "{label} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let updated = song.document().manifest().clone();
+        assert!(
+            (updated["tracks"][0]["devices"][0]["params"][param]
+                .as_f64()
+                .unwrap()
+                - expected)
+                .abs()
+                < 1e-5
+        );
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &updated);
+    };
+    for &(label, index, expected) in clicks {
+        apply(label, index, expected, None);
+    }
+    for &(label, index, value, expected) in numbers {
+        apply(label, index, expected, Some(value));
+    }
+    assert_eq!(
+        panel::reopen(&song).document().manifest()["tracks"],
+        song.document().manifest()["tracks"]
+    );
+}
+
+#[test]
+fn reverb_large_tabs_edit_the_four_algorithms_switches_and_physical_values() {
+    exercise_tab(
+        2,
+        "Space",
+        &[
+            ("Room", 10, 1. / 3.),
+            ("Plate", 10, 2. / 3.),
+            ("Chamber", 10, 1.),
+            ("Hall", 10, 0.),
+            ("Early reflections", 15, 0.),
+            ("Freeze", 11, 1.),
+            ("Freeze", 11, 0.),
+            ("Wet only", 19, 1.),
+            ("Wet only", 19, 0.),
+        ],
+        &[
+            ("Decay s", 0, 1., 5f64.ln() / 60f64.ln()),
+            ("Pre ms", 2, 80., 0.4),
+            ("Size %", 3, 75., 0.75),
+            ("Diffuse %", 4, 29., 0.29),
+            ("Dry dB", 14, -6.0206, 0.5),
+            ("Dry/wet %", 12, 45., 0.45),
+            ("Out dB", 13, -6.0206, 0.25),
+            ("Out dB", 13, -100., 0.),
+        ],
+    );
+    exercise_tab(
+        2,
+        "Tone · Mod",
+        &[
+            ("Vintage", 17, 1.),
+            ("Mod on tail", 16, 0.),
+            ("Latency comp", 20, 0.),
+        ],
+        &[
+            ("Low cut Hz", 5, 100., 5f64.ln() / 50f64.ln()),
+            ("High cut Hz", 6, 5000., 5f64.ln() / 20f64.ln()),
+            ("HF damp %", 1, 76., 0.76),
+            ("Rate Hz", 8, 0.5, 0.5),
+            ("Depth %", 9, 17., 0.17),
+            ("Width %", 7, 88., 0.88),
+            ("Mono f Hz", 18, 150., 5f64.ln() / (500f64 / 30.).ln()),
+        ],
+    );
+}
+
+#[test]
+fn reverb_kill_tail_is_an_action_and_dragging_decay_is_one_edit() {
+    use crate::devices_editor::effect_panel::Request;
+    let ctx = editor::test_context();
+    let song = panel::session(2);
+    let row = &song.document().manifest()["tracks"][0]["devices"][0];
+    let observer = ndms_effects::Effect::prepare(row, 48_000, 128)
+        .unwrap()
+        .enable_observation()
+        .unwrap();
+    let show =
+        |events| panel::frame_with_request(&ctx, &song, events, 330., Some((48_000., &observer)));
+    let out = show(vec![]).0;
+    let pos = editor::text_position(&out.shapes, "Kill tail");
+    let (_, edits, request) = show(panel::click(
+        pos,
+        egui::PointerButton::Primary,
+        egui::Modifiers::NONE,
+    ));
+    assert!(edits.is_empty());
+    assert!(matches!(request, Some(Request::DeviceAction(action)) if action.id == 0));
+
+    let out = panel::frame(&ctx, &song, vec![]).0;
+    let knob = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.color == crate::theme::SOLO
+                    && stroke.width == 1.8
+                    && (points[0].distance(points[1]) - 13.).abs() < 0.01 =>
+            {
+                Some(points[0])
+            }
+            _ => None,
+        })
+        .unwrap();
+    let edits = panel::drag(&ctx, &song, knob, knob - egui::vec2(0., 35.));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter {index:0, value, ..}] if (*value-0.8).abs() < 1e-5),
+        "{edits:?}"
+    );
+}

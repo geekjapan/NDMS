@@ -31,6 +31,7 @@ mod prism;
 mod reverb;
 mod shifter;
 pub(super) mod shutter;
+mod space;
 mod strata;
 #[cfg(test)]
 mod tests;
@@ -161,7 +162,9 @@ pub(super) fn show(
                 } else {
                     draw(ui, &mut panel);
                 }
-                live_actions(ui, kind, &mut panel, compact);
+                if kind != 2 {
+                    live_actions(ui, kind, &mut panel, compact);
+                }
             })
             .response;
         if live.is_some() && ui.is_rect_visible(response.rect) {

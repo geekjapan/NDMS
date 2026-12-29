@@ -22,8 +22,11 @@ const EARLY_MS: [f64; 8] = [7.3, 11.9, 16.1, 23.4, 29.7, 37.9, 47.3, 61.1];
 const EARLY_GAIN: [f32; 8] = [1.0, 0.78, 0.86, 0.62, 0.66, 0.5, 0.42, 0.34];
 const WINDOWS: [f64; 9] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 
-pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+fn space(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
     tail(ui, panel);
+    if !small {
+        graph::wet_level(ui, panel.scope);
+    }
     controls.segments(
         ui,
         panel,
@@ -32,26 +35,92 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         &["Hall", "Room", "Plate", "Chamber"],
     );
     ui.horizontal_wrapped(|ui| {
-        controls.number(ui, panel, DECAY, ("Decay s", "s"), Scale::Log(0.2, 12.0), 2);
-        controls.number(
-            ui,
-            panel,
-            PRE,
-            ("Pre ms", "ms"),
-            Scale::Linear(200.0, 0.0),
-            0,
-        );
-        controls.number(ui, panel, SIZE, ("Size %", "%"), PERCENT, 0);
-        controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.dial(ui, panel, DECAY, ("Decay s", "s"), Scale::Log(0.2, 12.0), 2);
+        controls.dial(ui, panel, PRE, ("Pre ms", "ms"), Scale::Linear(200., 0.), 0);
+        controls.dial(ui, panel, SIZE, ("Size %", "%"), PERCENT, 0);
+        if small {
+            controls.dial(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+        }
     });
 }
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    space(ui, panel, controls, true);
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Space", "Tone · Mod"]) {
-        1 => tone(ui, panel),
-        _ => tail(ui, panel),
-    }
-    graph::wet_level(ui, panel.scope);
+    let c = Controls::new(panel);
+    let modulation = tabs(ui, &["Space", "Tone · Mod"]) == 1;
+    super::space::layout(
+        ui,
+        panel,
+        |ui, panel| {
+            if modulation {
+                tone(ui, panel);
+                c.switches(ui, panel, &[(17, "Vintage"), (16, "Mod on tail")]);
+                ui.horizontal_wrapped(|ui| {
+                    c.dial(
+                        ui,
+                        panel,
+                        5,
+                        ("Low cut Hz", "hz"),
+                        Scale::Log(20., 1000.),
+                        0,
+                    );
+                    c.dial(
+                        ui,
+                        panel,
+                        6,
+                        ("High cut Hz", "hz"),
+                        Scale::Log(1000., 20000.),
+                        0,
+                    );
+                    c.dial(ui, panel, DAMP, ("HF damp %", "%"), PERCENT, 0);
+                });
+            } else {
+                space(ui, panel, &c, false);
+            }
+        },
+        |ui, panel| {
+            if modulation {
+                ui.horizontal_wrapped(|ui| {
+                    c.number(ui, panel, 8, ("Rate Hz", "hz"), Scale::Log(0.05, 5.), 2);
+                    c.number(ui, panel, 9, ("Depth %", "%"), PERCENT, 0);
+                    c.number(ui, panel, 7, ("Width %", "%"), PERCENT, 0);
+                    c.number(
+                        ui,
+                        panel,
+                        18,
+                        ("Mono f Hz", "hz"),
+                        Scale::LowOff(30., 500.),
+                        0,
+                    );
+                });
+                c.switches(ui, panel, &[(20, "Latency comp")]);
+            } else {
+                c.switches(
+                    ui,
+                    panel,
+                    &[
+                        (FREEZE, "Freeze"),
+                        (EARLY, "Early reflections"),
+                        (19, "Wet only"),
+                    ],
+                );
+                c.number(ui, panel, 4, ("Diffuse %", "%"), PERCENT, 0);
+                super::live_actions(ui, 2, panel, false);
+            }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                c.dial(ui, panel, 14, ("Dry dB", "db"), Scale::ChamberDry, 1);
+                c.dial(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+                c.dial(ui, panel, 13, ("Out dB", "db"), Scale::ReverbOut, 1);
+            });
+            if panel.value(19) >= 0.5 {
+                ui.weak("Wet only · Dry and Dry/wet bypassed");
+            }
+        },
+    );
 }
 
 fn rt60(value: f64) -> f64 {
@@ -151,7 +220,7 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>) {
             [egui::pos2(x(pre), y(0.0)), rect.right_top()],
             Stroke::new(1.8, AMBER),
         );
-        ui.label("Tail held · no decay");
+        ui.label("HOLD · Tail held · input muted");
         return;
     }
 
@@ -361,7 +430,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             hz_label(high.1)
         ));
         if frozen {
-            ui.label("Tail held · no decay");
+            ui.label("HOLD · Tail held · input muted");
         } else {
             ui.weak(format!(
                 "250 Hz {} · 4 kHz {}",
