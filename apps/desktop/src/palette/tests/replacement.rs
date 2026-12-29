@@ -524,21 +524,23 @@ fn hosted_chain_edit_rejects_effect_racks_non_instruments_and_serialized_command
     );
 }
 
+fn pending_replacement(ctx: &Context) -> Desktop {
+    let mut app = project(ctx, json!({"type":1,"name":"Keys","instrument":{"kind":6}}));
+    open(&mut app, ctx);
+    frame(
+        &mut app,
+        ctx,
+        vec![egui::Event::Text("+synthetic prism".into())],
+    );
+    review(&mut app, ctx, Modifiers::NONE);
+    app
+}
+
 #[test]
 fn confirmation_survives_ime_input_and_escape_returns_to_the_search() {
     let ctx = Context::default();
-    let mut app = project(
-        &ctx,
-        json!({"type":1,"name":"Keys","instrument":{"kind":6}}),
-    );
+    let mut app = pending_replacement(&ctx);
     let before = session(&app).stamp();
-    open(&mut app, &ctx);
-    frame(
-        &mut app,
-        &ctx,
-        vec![egui::Event::Text("+synthetic prism".into())],
-    );
-    review(&mut app, &ctx, Modifiers::NONE);
     app.ime_active = true;
     click(&mut app, &ctx, "Replace");
     app.ime_active = false;
@@ -549,4 +551,38 @@ fn confirmation_survives_ime_input_and_escape_returns_to_the_search() {
     node(&nodes, "→ Keys · replace Volt");
     assert_eq!(session(&app).stamp(), before);
     assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn explicit_cancel_click_alongside_ime_shutdown_returns_to_the_search() {
+    let ctx = Context::default();
+    let mut app = pending_replacement(&ctx);
+    let before = session(&app).stamp();
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let rect = node(&nodes, "Cancel").bounds().unwrap();
+    let pos = egui::pos2(
+        ((rect.x0 + rect.x1) / 2.0) as f32,
+        ((rect.y0 + rect.y1) / 2.0) as f32,
+    );
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    app.ime_input = true;
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            egui::Event::PointerMoved(pos),
+            pointer(true),
+            pointer(false),
+        ],
+    );
+    app.ime_input = false;
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "→ Keys · replace Volt");
+    assert_eq!(session(&app).stamp(), before);
 }
