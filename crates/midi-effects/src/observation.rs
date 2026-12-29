@@ -2,22 +2,33 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence},
 };
 
 use crate::MidiEffectKind;
 
-/// A publication takes under a microsecond, so later tries only wait out a preempted writer.
-const READ_TRIES: usize = 64;
+/// Each retry means a whole block was published during a copy that takes under a microsecond.
+const READ_TRIES: usize = 16;
+
+struct Bank {
+    count: AtomicU32,
+    values: Box<[AtomicU32]>,
+}
 
 struct Readback {
     kind: MidiEffectKind,
     restart: AtomicBool,
-    revision: AtomicU32,
-    count: AtomicU32,
+    /// Completed publications. The low bit selects the bank to read while the next is filled.
+    published: AtomicU32,
+    banks: [Bank; 2],
     input: AtomicI32,
     output: AtomicI32,
-    values: Box<[AtomicU32]>,
+}
+
+impl Readback {
+    fn bank(&self, publication: u32) -> &Bank {
+        &self.banks[(publication & 1) as usize]
+    }
 }
 
 /// A control-side handle for a single prepared MIDI effect.
@@ -29,11 +40,13 @@ impl MidiEffectObserver {
         Self(Arc::new(Readback {
             kind,
             restart: AtomicBool::new(false),
-            revision: AtomicU32::new(0),
-            count: AtomicU32::new(0),
+            published: AtomicU32::new(0),
+            banks: [(); 2].map(|()| Bank {
+                count: AtomicU32::new(0),
+                values: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
+            }),
             input: AtomicI32::new(-1),
             output: AtomicI32::new(-1),
-            values: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
         }))
     }
 
@@ -56,28 +69,26 @@ impl MidiEffectObserver {
     }
 
     pub(crate) fn publish(&self, input: i32, output: i32, values: &[f32]) {
-        self.0.revision.fetch_add(1, Ordering::SeqCst);
         self.0.input.store(input, Ordering::Relaxed);
         self.0.output.store(output, Ordering::Relaxed);
-        for (slot, value) in self.0.values.iter().zip(values) {
+        let next = self.0.published.load(Ordering::Relaxed).wrapping_add(1);
+        let bank = self.0.bank(next);
+        // A reader that sees any of these values also sees that its bank is no longer current.
+        fence(Ordering::Release);
+        for (slot, value) in bank.values.iter().zip(values) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }
-        self.0.count.store(values.len() as u32, Ordering::Relaxed);
-        self.0.revision.fetch_add(1, Ordering::SeqCst);
+        bank.count.store(values.len() as u32, Ordering::Relaxed);
+        self.0.published.store(next, Ordering::Release);
     }
 
     pub fn scope(&self, output: &mut [f32]) -> usize {
-        for attempt in 0..READ_TRIES {
-            if attempt > 2 {
-                std::thread::yield_now();
-            }
-            let before = self.0.revision.load(Ordering::SeqCst);
-            if before & 1 != 0 {
-                continue;
-            }
+        for _ in 0..READ_TRIES {
+            let current = self.0.published.load(Ordering::Acquire);
+            let bank = self.0.bank(current);
             let capacity = output.len();
-            let count = self.0.count.load(Ordering::Relaxed) as usize;
-            let get = |index: usize| f32::from_bits(self.0.values[index].load(Ordering::Relaxed));
+            let count = bank.count.load(Ordering::Relaxed) as usize;
+            let get = |index: usize| f32::from_bits(bank.values[index].load(Ordering::Relaxed));
             let copied = match self.0.kind {
                 MidiEffectKind::Arpeggiator | MidiEffectKind::Chord if capacity < 4 => 0,
                 MidiEffectKind::Scale if capacity < 8 => 0,
@@ -111,8 +122,8 @@ impl MidiEffectObserver {
                     len
                 }
             };
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if self.0.revision.load(Ordering::SeqCst) == before {
+            fence(Ordering::Acquire);
+            if self.0.published.load(Ordering::Relaxed) == current {
                 return copied;
             }
         }

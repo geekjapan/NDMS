@@ -6,7 +6,7 @@ use std::sync::{
     Arc,
     atomic::{
         AtomicBool, AtomicU32,
-        Ordering::{Acquire, Relaxed, Release, SeqCst},
+        Ordering::{Acquire, Relaxed, Release},
         fence,
     },
 };
@@ -21,8 +21,8 @@ pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
 pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
 pub const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
-/// A publication takes under a microsecond, so later tries only wait out a preempted writer.
-const READ_TRIES: usize = 64;
+/// Each retry means a whole block was published during a copy that takes under a microsecond.
+const READ_TRIES: usize = 16;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
@@ -151,11 +151,14 @@ impl HeldPeak {
     }
 }
 
+/// The callback fills the bank readers are not using, then makes it current. A reader always has
+/// a whole block to copy, even while the callback is held up partway through the next one.
 struct SnapshotScope {
     format: SnapshotFormat,
-    revision: AtomicU32,
+    /// Completed publications. The low bit selects the current bank.
+    published: AtomicU32,
+    banks: [Box<[AtomicU32]>; 2],
     peak: AtomicU32,
-    values: Box<[AtomicU32]>,
     peak_index: Option<usize>,
 }
 
@@ -163,22 +166,32 @@ impl SnapshotScope {
     fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
             format: SnapshotFormat::Direct,
-            revision: AtomicU32::new(0),
+            published: AtomicU32::new(0),
+            banks: [(); 2].map(|()| (0..length).map(|_| AtomicU32::new(0)).collect()),
             peak: AtomicU32::new(0),
-            values: (0..length).map(|_| AtomicU32::new(0)).collect(),
             peak_index,
         }
     }
 
     fn publish(&self, values: &[f32], peak: f32) {
-        self.revision.fetch_add(1, SeqCst);
-        for (slot, value) in self.values.iter().zip(values) {
-            slot.store(value.to_bits(), Relaxed);
-        }
+        let next = self.published.load(Relaxed).wrapping_add(1);
+        self.fill(next, values);
         if self.peak_index.is_some() {
             self.peak.fetch_max(peak.to_bits(), Relaxed);
         }
-        self.revision.fetch_add(1, SeqCst);
+        self.published.store(next, Release);
+    }
+
+    fn fill(&self, publication: u32, values: &[f32]) {
+        // A reader that sees any of these values also sees that its bank is no longer current.
+        fence(Release);
+        for (slot, value) in self.bank(publication).iter().zip(values) {
+            slot.store(value.to_bits(), Relaxed);
+        }
+    }
+
+    fn bank(&self, publication: u32) -> &[AtomicU32] {
+        &self.banks[(publication & 1) as usize]
     }
 
     fn read(&self, output: &mut [f32], held: HeldPeak) -> usize {
@@ -195,20 +208,14 @@ impl SnapshotScope {
     }
 
     fn read_values(&self, output: &mut [f32], held: HeldPeak) -> usize {
-        let count = output.len().min(self.values.len());
-        for attempt in 0..READ_TRIES {
-            if attempt > 2 {
-                std::thread::yield_now();
-            }
-            let before = self.revision.load(SeqCst);
-            if before & 1 != 0 {
-                continue;
-            }
-            for (slot, value) in output[..count].iter_mut().zip(&self.values) {
+        let count = output.len().min(self.banks[0].len());
+        for _ in 0..READ_TRIES {
+            let current = self.published.load(Acquire);
+            for (slot, value) in output[..count].iter_mut().zip(self.bank(current)) {
                 *slot = f32::from_bits(value.load(Relaxed));
             }
-            fence(SeqCst);
-            if self.revision.load(Relaxed) == before {
+            fence(Acquire);
+            if self.published.load(Relaxed) == current {
                 if let Some(peak) = self.peak_index.and_then(|index| output.get_mut(index)) {
                     *peak = held.read(&self.peak);
                 }
@@ -416,6 +423,22 @@ impl ScopeTiming {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reader_keeps_the_last_whole_block_while_the_next_one_is_unfinished() {
+        let scope = super::SnapshotScope::new(3, Some(2));
+        let read = || {
+            let mut values = [0.; 3];
+            (scope.read(&mut values, super::HeldPeak::Keep), values)
+        };
+        for block in 1..4 {
+            let value = block as f32;
+            scope.publish(&[value; 3], value);
+            // The callback is held up after writing part of the next block.
+            scope.fill(block + 1, &[-1.; 2]);
+            assert_eq!(read(), (3, [value; 3]));
+        }
+    }
+
     use std::hint::black_box;
 
     use ndms_effects::DeviceTelemetryMode;
