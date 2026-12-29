@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, io, sync::Arc};
 use ndms_analysis::{
     Cancellation, Candidate, Job, Model, ONNX_ENABLED, RuntimePin, rank_similar, runtime_pin,
 };
+use ndms_project::ProjectKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -73,7 +74,7 @@ impl ApprovedSampleCatalog {
             let valid_key = sample
                 .key
                 .as_deref()
-                .is_none_or(|key| Key::parse(key).is_some());
+                .is_none_or(|key| ProjectKey::parse(key).is_some());
             if !valid_id
                 || !valid_name
                 || !valid_numbers
@@ -121,52 +122,14 @@ impl ApprovedSampleCatalog {
     }
 
     fn search(&self, args: &Value) -> Result<Value, String> {
-        let kind = match args["kind"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "" => None,
-            "loop" | "loops" => Some(SampleKind::Loop),
-            "one-shot" | "oneshot" | "one-shots" | "hit" => Some(SampleKind::OneShot),
-            _ => return Err("kind must be loop or one-shot".into()),
-        };
-        let min = bound(args, "bpmMin")?;
-        let max = bound(args, "bpmMax")?;
-        if max > 0.0 && min > max {
-            return Err("bpmMin must not exceed bpmMax".into());
-        }
-        let key = args["key"]
-            .as_str()
-            .filter(|key| !key.trim().is_empty())
-            .map(|key| Key::parse(key).ok_or("Unknown musical key"))
-            .transpose()?;
-        let text = args["text"].as_str().unwrap_or_default();
-        if text.len() > 512 {
-            return Err("Sample search text must be at most 512 bytes".into());
-        }
-        let words = text.to_lowercase();
+        let filter = Filter::parse(args)?;
         let limit = limit(args, "limit", 50, 500)?;
         let samples = self
             .samples
             .values()
             .filter(|sample| {
-                kind.is_none_or(|kind| sample.kind == kind)
-                    && (min == 0.0 || sample.bpm >= min)
-                    && (max == 0.0 || (sample.bpm > 0.0 && sample.bpm <= max))
-                    && key.is_none_or(|key| {
-                        sample
-                            .key
-                            .as_deref()
-                            .and_then(Key::parse)
-                            .is_some_and(|candidate| candidate.matches(key, sample.kind))
-                    })
-                    && (words.is_empty() || {
-                        let text = sample.name.to_lowercase();
-                        words.split_whitespace().all(|word| text.contains(word))
-                    })
+                filter.matches(sample, sample.kind == SampleKind::OneShot)
+                    && (filter.words.is_empty() || filter.matches_text(&sample.name.to_lowercase()))
             })
             .take(limit)
             .map(sample_value)
@@ -248,55 +211,80 @@ fn limit(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, S
         .ok_or_else(|| format!("{key} must be between 1 and {max}"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Key {
-    pitch: i8,
-    minor: bool,
+struct Filter {
+    kind: Option<SampleKind>,
+    min: f64,
+    max: f64,
+    key: Option<ProjectKey>,
+    words: String,
 }
 
-impl Key {
-    fn parse(input: &str) -> Option<Self> {
-        let input = input
+impl Filter {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let kind = match args["kind"]
+            .as_str()
+            .unwrap_or_default()
             .trim()
-            .to_lowercase()
-            .replace('♯', "#")
-            .replace('♭', "b");
-        let mut chars = input.chars();
-        let pitch = match chars.next()? {
-            'c' => 0,
-            'd' => 2,
-            'e' => 4,
-            'f' => 5,
-            'g' => 7,
-            'a' => 9,
-            'b' => 11,
-            _ => return None,
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" => None,
+            "loop" | "loops" => Some(SampleKind::Loop),
+            "one-shot" | "oneshot" | "one-shots" | "hit" => Some(SampleKind::OneShot),
+            _ => return Err("kind must be loop or one-shot".into()),
         };
-        let suffix = chars.as_str();
-        let (pitch, suffix) = if let Some(suffix) = suffix.strip_prefix('#') {
-            (pitch + 1, suffix)
-        } else if let Some(suffix) = suffix.strip_prefix('b') {
-            (pitch - 1, suffix)
-        } else {
-            (pitch, suffix)
-        };
-        let minor = match suffix.trim() {
-            "" | "maj" | "major" => false,
-            "m" | "min" | "minor" => true,
-            _ => return None,
-        };
-        Some(Self {
-            pitch: (pitch as i8).rem_euclid(12),
-            minor,
+        let min = bound(args, "bpmMin")?;
+        let max = bound(args, "bpmMax")?;
+        if max > 0.0 && min > max {
+            return Err("bpmMin must not exceed bpmMax".into());
+        }
+        let key = args["key"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| ProjectKey::parse(key).ok_or("Unknown musical key"))
+            .transpose()?;
+        let text = args["text"].as_str().unwrap_or_default();
+        if text.len() > 512 {
+            return Err("Sample search text must be at most 512 bytes".into());
+        }
+        let words = text.to_lowercase();
+        Ok(Self {
+            kind,
+            min,
+            max,
+            key,
+            words,
         })
     }
 
-    fn matches(self, other: Self, kind: SampleKind) -> bool {
-        if self == other || kind == SampleKind::OneShot {
-            return self.pitch == other.pitch;
+    fn matches_text(&self, text: &str) -> bool {
+        self.words
+            .split_whitespace()
+            .all(|word| text.contains(word))
+    }
+
+    fn matches(&self, sample: &ApprovedSample, pitch_only: bool) -> bool {
+        if self.kind.is_some_and(|kind| sample.kind != kind) {
+            return false;
         }
-        self.minor != other.minor
-            && (self.pitch + if self.minor { 3 } else { 9 }) % 12 == other.pitch
+        if self.min > 0. || self.max > 0. {
+            let shown = (sample.bpm * 10.).round_ties_even() / 10.;
+            if sample.bpm <= 0.
+                || shown < self.min - 0.05
+                || self.max > 0. && shown > self.max + 0.05
+            {
+                return false;
+            }
+        }
+        let Some(key) = self.key else { return true };
+        let Some(candidate) = sample.key.as_deref().and_then(ProjectKey::parse) else {
+            return false;
+        };
+        if pitch_only {
+            return candidate.tonic() == key.tonic();
+        }
+        let major = |k: ProjectKey| (k.tonic() + if k.is_minor() { 3 } else { 0 }) % 12;
+        major(candidate) == major(key)
     }
 }
 
@@ -390,4 +378,55 @@ fn model_row(
     });
     json!({"id":id,"name":name,"feature":feature,"installed":status==AssetStatus::Verified && runtime_status==AssetStatus::Verified,
         "downloadMb":(missing as f64 * 10.0 / 1_048_576.0).round_ties_even()/10.0})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f2267_matches_displayed_tempo_and_spelled_keys_in_combined_searches() {
+        let sample = |id: &str, bpm, key: &str| ApprovedSample {
+            id: id.into(),
+            name: format!("Warm {id} Loop"),
+            kind: SampleKind::Loop,
+            key: Some(key.into()),
+            bpm,
+            duration_sec: 1.875,
+            bpm_source: TempoSource::Duration,
+            timbre: None,
+        };
+        let catalog = ApprovedSampleCatalog::new(
+            vec![
+                sample("low", 127.96, "F#m"),
+                sample("high", 128.04, "A"),
+                sample("outside", 128.06, "A"),
+                sample("unknown", 0., "A"),
+                sample("wrong", 128., "Am"),
+            ],
+            0,
+        )
+        .unwrap();
+        for key in ["A", "AM", "F sharp minor", "F ♯ min"] {
+            let results = catalog
+                .query_metadata(
+                    "search_samples",
+                    json!({
+                        "kind":" Loops ", "bpmMin":128, "bpmMax":128, "key":key, "text":"LOOP  warm"
+                    }),
+                )
+                .unwrap();
+            let names: Vec<_> = results["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["Warm high Loop", "Warm low Loop"], "{key}");
+        }
+        let results = catalog
+            .query_metadata("search_samples", json!({"bpmMax":127.95,"text":"low"}))
+            .unwrap();
+        assert_eq!(results["samples"].as_array().unwrap().len(), 1);
+    }
 }
