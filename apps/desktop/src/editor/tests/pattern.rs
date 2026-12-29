@@ -271,6 +271,53 @@ fn pattern_rows_edit_straight_and_triplet_notes_through_undo_and_reload() {
 }
 
 #[test]
+fn pattern_paint_and_velocity_reach_playback_before_release_or_cancel() {
+    let mut editor = PatternUi::new();
+    let before = editor.notes().clone();
+    let stamp = editor.session.stamp();
+    let start = editor.text("02", Some("C4"));
+    let end = editor.text("04", Some("C4"));
+    let preview = |editor: &PatternUi| {
+        let (_, commands) = editor
+            .editor
+            .piano_preview(stamp)
+            .expect("live Pattern stroke");
+        let candidate = editor.session.preview(stamp, commands).unwrap();
+        candidate.document().manifest()["tracks"][0]["midiClips"][0]["notes"].clone()
+    };
+    assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+    assert_eq!(array(&preview(&editor)).len(), 4);
+    editor.draw(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    let painted = preview(&editor);
+    assert_eq!(array(&painted).len(), 6);
+    assert!(!editor.session.can_undo());
+    editor.draw(vec![press(Key::Escape)], Modifiers::NONE);
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    assert!(editor.pointer(end, false, Modifiers::NONE).is_empty());
+    assert_eq!(editor.notes(), &before);
+    let note = editor.text("01", Some("C4"));
+    let high = note - vec2(0., 10.);
+    assert!(editor.pointer(note, true, Modifiers::SHIFT).is_empty());
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    let frame = editor
+        .draw(vec![Event::PointerMoved(high)], Modifiers::SHIFT)
+        .0;
+    let changed = preview(&editor);
+    let velocity = changed[0]["velocity"].as_f64().unwrap();
+    assert!((0.72..0.85).contains(&velocity));
+    assert_eq!(changed[0]["mpe"], before[0]["mpe"]);
+    let value = format!("Velocity {:.0}", (velocity * 127.).round_ties_even());
+    assert!(labels(&frame, &value).next().is_some());
+    let commands = editor.pointer(high, false, Modifiers::SHIFT);
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    editor.apply(&commands);
+    assert_eq!(editor.notes(), &changed);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    assert!(!editor.session.can_undo());
+}
+
+#[test]
 fn pattern_drag_paints_crossed_steps_on_one_pitch_and_erases_in_one_undo_each() {
     let mut editor = PatternUi::new();
     let original = editor.notes().clone();
