@@ -676,7 +676,7 @@ pub(super) fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_js
 }
 
 #[test]
-fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
+fn opted_in_read_runs_on_arrival_and_never_sends_the_result() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut panel = AssistantPanel::default();
@@ -743,10 +743,9 @@ fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
         body
     )
     .unwrap();
-    let review = wait_for(&mut frame, "Run tool");
-    assert!(control(&review, "Running").is_none());
-    frame(vec![activate(&review, "Run tool", Action::Click)]);
     let running = wait_for(&mut frame, "Running");
+    assert!(control(&running, "Run tool").is_none());
+    assert_no_request(&listener);
     assert!(control(&running, "Search skills").is_some());
     let finished = frame(vec![]);
     assert!(control(&finished, "Running").is_none());

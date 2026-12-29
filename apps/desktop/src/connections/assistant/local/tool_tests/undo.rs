@@ -26,8 +26,6 @@ impl Fixture {
                 "edits":[{"name":"set_tempo","arguments":{"bpm":bpm}}]
             }),
         );
-        self.wait_for("Preview tool edit");
-        self.click("Preview tool edit");
         self.wait_for("Apply as one edit");
     }
 
@@ -67,9 +65,8 @@ fn one_request_groups_reviewed_mix_and_device_edits_across_a_read() {
     f.click("Continue with result");
     let (stream, _) = read_model_request(&listener);
     suggest(stream, "read", "get_transport", json!({}));
-    f.wait_for("Run tool");
-    f.click("Run tool");
-    f.settle();
+    f.wait_for("Continue with result");
+    assert_no_request(&listener);
     f.click("Continue with result");
     let (stream, read) = read_model_request(&listener);
     let transport: Value =
@@ -83,8 +80,6 @@ fn one_request_groups_reviewed_mix_and_device_edits_across_a_read() {
             "device":{"track":track,"chain":"audio","index":1}, "raw":[{"index":0,"value":4}]
         }),
     );
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Apply as one edit");
     assert_eq!(f.session.document().manifest()["tracks"], before["tracks"]);
     assert!(

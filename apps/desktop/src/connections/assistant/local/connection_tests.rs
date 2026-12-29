@@ -540,8 +540,6 @@ fn a_new_track_with_notes_takes_one_undo_and_each_result_goes_out_only_as_approv
         assert!(offered.contains(name), "{name}");
     }
     suggest(stream, "track", "add_instrument_track", json!({"kind":1}));
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Apply and send result");
     assert_eq!(f.session.document().manifest(), &original);
     assert_no_request(&listener);
@@ -566,8 +564,6 @@ fn a_new_track_with_notes_takes_one_undo_and_each_result_goes_out_only_as_approv
         "add_midi_clip",
         json!({"trackId":other,"startBeat":0,"lengthBeats":4}),
     );
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Continue with result");
     assert_eq!(
         f.session.document().manifest()["tracks"][0],
@@ -582,8 +578,6 @@ fn a_new_track_with_notes_takes_one_undo_and_each_result_goes_out_only_as_approv
         "add_midi_clip",
         json!({"trackId":track,"startBeat":4,"lengthBeats":4}),
     );
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Apply and send result");
     assert!(f.shows_part("new MIDI clip · beats 4 to 8"));
     f.click("Apply and send result");
@@ -597,8 +591,6 @@ fn a_new_track_with_notes_takes_one_undo_and_each_result_goes_out_only_as_approv
         "add_notes",
         json!({"trackId":track,"clipIndex":0,"notes":notes}),
     );
-    f.wait_for("Preview tool edit");
-    f.click("Preview tool edit");
     f.wait_for("Apply as one edit");
     assert!(f.shows_part("MIDI clip at beat 4 · 0 → 3 notes"));
     f.click("Apply as one edit");

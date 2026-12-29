@@ -38,6 +38,13 @@ fn in_scope(tool: &ToolDescriptor, mode: Mode, device: Option<Device>) -> bool {
         && (device.is_some() || fields.get("device").is_none())
 }
 
+/// Built-in reads and edit previews need no click. Nothing leaves this computer and nothing
+/// changes until the user approves that. A published script tool, and any tool from elsewhere,
+/// waits for the user.
+pub(super) fn runs_on_arrival(tool: &ToolDescriptor) -> bool {
+    tool.group != "User" && (tool.name == "find_tools" || SELECTOR.contains(&tool.name))
+}
+
 #[derive(Clone)]
 struct Grant {
     publication: Weak<ScriptPublication>,
@@ -325,6 +332,16 @@ impl Run {
         {
             return None;
         }
+        let phase = if runs_on_arrival(&tool) {
+            Phase::Running {
+                started: Instant::now(),
+                worker: None,
+                approved: None,
+                send: None,
+            }
+        } else {
+            Phase::Review
+        };
         Some(Call {
             turn: Turn::tool(
                 self.offer.question.clone(),
@@ -336,7 +353,7 @@ impl Run {
             id,
             tool,
             arguments,
-            phase: Phase::Review,
+            phase,
         })
     }
 }
@@ -732,8 +749,7 @@ impl AssistantPanel {
                 "Apply as one edit"
             }
             _ if call.tool.read_only => "Run tool",
-            _ if call.tool.group == "User" => "Run and apply approved tool",
-            _ => "Preview tool edit",
+            _ => "Run and apply approved tool",
         };
         let preview = matches!(call.phase, Phase::Preview { .. });
         let apply = ui.add(theme::primary_button(label)).clicked();
