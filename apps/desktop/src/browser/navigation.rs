@@ -33,6 +33,7 @@ pub(super) enum KeyAction {
 #[derive(Default)]
 pub(super) struct Files {
     pub(super) mode: Mode,
+    pub(super) volumes: Option<Vec<PathBuf>>,
     pub(super) cursor: Option<PathBuf>,
     pub(super) edit_path: Option<String>,
     pub(super) focus_path: bool,
@@ -200,6 +201,10 @@ impl Files {
         }
         segments.reverse();
         segments
+    }
+
+    pub(super) fn indexed_folder(&self, path: &Path) -> bool {
+        self.directories.contains_key(path)
     }
 
     fn can_browse(&self, path: &Path) -> bool {

@@ -36,9 +36,17 @@ impl Browser {
         })
     }
 
-    fn draw(&mut self, mut input: RawInput) -> FullOutput {
+    fn draw(&mut self, input: RawInput) -> FullOutput {
+        let frame = self.render(input);
+        self.state
+            .pump(&self.ctx, &mut self.session, None, 0.0)
+            .unwrap();
+        frame
+    }
+
+    fn render(&mut self, mut input: RawInput) -> FullOutput {
         input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0)));
-        let frame = self.ctx.run(input, |ctx| {
+        self.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 self.state.show_with_target(
                     ui,
@@ -53,14 +61,14 @@ impl Browser {
                     0.0,
                 );
             });
-        });
-        self.state
-            .pump(&self.ctx, &mut self.session, None, 0.0)
-            .unwrap();
-        frame
+        })
     }
 
     fn click(&mut self, frame: &FullOutput, label: &str, occurrence: usize) -> FullOutput {
+        self.frame(vec![Self::click_event(frame, label, occurrence)])
+    }
+
+    fn click_event(frame: &FullOutput, label: &str, occurrence: usize) -> Event {
         let mut actions = frame
             .platform_output
             .accesskit_update
@@ -79,13 +87,11 @@ impl Browser {
             .get(occurrence)
             .unwrap_or_else(|| panic!("Missing action {label}"))
             .0;
-        self.frame(vec![Event::AccessKitActionRequest(
-            accesskit::ActionRequest {
-                action: accesskit::Action::Click,
-                target,
-                data: None,
-            },
-        )])
+        Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target,
+            data: None,
+        })
     }
 
     fn wait_for_scans(&mut self) {
@@ -128,6 +134,82 @@ fn folder(path: &Path, name: &str) -> PathBuf {
     let path = path.join(name);
     fs::create_dir(&path).unwrap();
     path
+}
+
+#[test]
+fn f1781_selecting_a_volume_requests_the_picker_and_indexes_only_its_explicit_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let volume = folder(&root, "Test drive");
+    let selected = folder(&volume, "Selected");
+    let nested = folder(&selected, "Nested");
+    fs::write(volume.join("outside.mid"), []).unwrap();
+    fs::write(nested.join("inside.mid"), []).unwrap();
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Files);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Browse", 0);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Volumes", 0);
+    browser.state.files.volumes = Some(vec![volume.clone()]);
+    let menu = browser.frame(vec![]);
+    let click = Browser::click_event(&menu, volume.to_str().unwrap(), 0);
+    browser.render(RawInput {
+        events: vec![click],
+        ..Default::default()
+    });
+    assert!(
+        matches!(browser.state.requests.pop(), Some(Request::ChooseFolder(Some(path))) if path == volume)
+    );
+    assert!(browser.state.preferences.roots.is_empty());
+    assert!(browser.state.scans.is_empty());
+    browser
+        .state
+        .open_picked_folder(&browser.ctx, &selected)
+        .unwrap();
+    browser.wait_for_scans();
+    assert_eq!(browser.state.files.location.as_ref(), Some(&selected));
+    browser
+        .state
+        .open_picked_folder(&browser.ctx, &nested)
+        .unwrap();
+    assert_eq!(browser.state.files.location.as_ref(), Some(&nested));
+    assert!(has_label(&browser.frame(vec![]), "inside.mid"));
+    let mut restored = Browser::open(&state, Tab::Files);
+    restored.wait_for_scans();
+    assert_eq!(restored.state.preferences.roots, [selected]);
+    assert_eq!(restored.state.library.len(), 1);
+    assert_eq!(restored.state.library[0].path, nested.join("inside.mid"));
+    assert!(!restored.session.can_undo() && !restored.session.can_redo());
+}
+
+#[test]
+fn f1781_volume_menu_only_navigates_directly_to_approved_locations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = folder(&root, "First");
+    let b = folder(&root, "Second");
+    let unapproved = folder(&root, "Not selected");
+    fs::write(unapproved.join("hidden.mid"), []).unwrap();
+    let mut browser = Browser::open(&root.join("state"), Tab::Files);
+    browser.drop_folders(&[&a, &b]);
+    browser.wait_for_scans();
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Browse", 0);
+    assert_eq!(browser.state.files.location.as_ref(), Some(&a));
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Volumes", 0);
+    let menu = browser.frame(vec![]);
+    assert!(has_label(&menu, "Choose a folder to add and index"));
+    assert!(!browser.state.in_approved_folder(&unapproved));
+    assert!(browser.state.scans.is_empty());
+    browser.click(&menu, "Second", 0);
+    assert_eq!(browser.state.files.location.as_ref(), Some(&b));
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "←", 0);
+    assert_eq!(browser.state.files.location.as_ref(), Some(&a));
+    assert!(browser.state.library.is_empty());
+    assert_eq!(browser.state.preferences.roots, [a, b]);
 }
 
 #[test]

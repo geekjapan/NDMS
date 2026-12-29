@@ -227,9 +227,86 @@ fn xdg_base(content: &str, key: &str, home: Option<&Path>) -> Option<PathBuf> {
         .then(|| PathBuf::from(value))
 }
 
+// These are picker starting points. Listing a mount grants no browser access.
+pub(super) fn volumes() -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: GetLogicalDrives takes no pointers or arguments.
+        let drives = unsafe { GetLogicalDrives() };
+        (b'A'..=b'Z')
+            .filter(|letter| drives & (1 << (*letter - b'A')) != 0)
+            .map(|letter| PathBuf::from(format!("{}:\\", char::from(letter))))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut paths = vec![PathBuf::from("/")];
+        paths.extend(std::env::home_dir().filter(|path| path.is_absolute()));
+        #[cfg(target_os = "linux")]
+        if let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") {
+            paths.extend(mounted_volumes(&info));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            paths.extend(entries.flatten().filter_map(|entry| {
+                (entry.file_type().ok()?.is_dir()
+                    && !entry.file_name().to_string_lossy().starts_with('.'))
+                .then(|| entry.path())
+            }));
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_volumes(info: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    info.lines().filter_map(|line| {
+        let mount = line.split_ascii_whitespace().nth(4)?;
+        if !["/mnt/", "/media/", "/run/media/"]
+            .iter()
+            .any(|prefix| mount.starts_with(prefix))
+        {
+            return None;
+        }
+        Some(PathBuf::from(
+            mount
+                .replace(r"\040", " ")
+                .replace(r"\011", "\t")
+                .replace(r"\012", "\n")
+                .replace(r"\134", "\\"),
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f1781_mount_points_are_decoded_without_reading_the_mounted_folders() {
+        let text = r"38 31 0:2 / /proc rw
+39 31 8:1 / /run/media/user/Test\040Drive rw
+40 31 8:2 / /mnt/A\134040 rw
+41 31 8:3 / /mnt-other/hidden rw";
+        let mounts: Vec<_> = mounted_volumes(text).collect();
+        assert_eq!(
+            mounts,
+            [
+                Path::new("/run/media/user/Test Drive"),
+                Path::new(r"/mnt/A\040")
+            ]
+        );
+    }
 
     #[test]
     #[cfg(unix)]

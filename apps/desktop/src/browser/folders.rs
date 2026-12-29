@@ -88,6 +88,29 @@ impl BrowserState {
         Ok(())
     }
 
+    pub(super) fn open_picked_folder(
+        &mut self,
+        ctx: &Context,
+        folder: &Path,
+    ) -> Result<(), String> {
+        if self.tab != Tab::Files || self.files.mode != navigation::Mode::Browse {
+            return self.approve_folder(ctx, folder);
+        }
+        let location = folder
+            .canonicalize()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+        if !self.in_approved_folder(&location) {
+            self.approve_folder(ctx, &location)?;
+        } else if !self.files.indexed_folder(&location) {
+            return Err("This folder is not indexed yet. Refresh and try again.".into());
+        }
+        self.query.clear();
+        self.index.clear_filters();
+        self.browse_to(Some(location));
+        self.files.focus_list = true;
+        Ok(())
+    }
+
     pub(super) fn check_existing_folders(&mut self) {
         // Resolve aliases for diagnostics only. Rewriting an old path could grant a new location.
         let paths: Vec<_> = self
@@ -150,12 +173,7 @@ impl BrowserState {
                 self.dirty = true;
             }
             Action::Reveal(root)
-                if self.in_approved_folder(&root)
-                    && (self.roots().any(|path| path == &root)
-                        || self
-                            .scanned_directories
-                            .values()
-                            .any(|dirs| dirs.contains(&root))) =>
+                if self.in_approved_folder(&root) && self.files.indexed_folder(&root) =>
             {
                 let mut child = reveal_command(&root)?
                     .spawn()
@@ -186,7 +204,7 @@ impl BrowserState {
         ui.label(theme::strong("Sample folders", 15.0));
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme::quiet_button("Add folder…")).clicked() {
-                self.requests.push(Request::ChooseFolder);
+                self.requests.push(Request::ChooseFolder(None));
             }
             if self.preferences.roots.is_empty()
                 && let Some(path) = self.samples_location()

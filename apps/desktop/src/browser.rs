@@ -190,7 +190,7 @@ enum Request {
         new_track: bool,
     },
     Relink,
-    ChooseFolder,
+    ChooseFolder(Option<PathBuf>),
     ChooseProjectsFolder,
     UseDefaultSamplesFolder,
     UseDefaultProjectsFolder,
@@ -1337,7 +1337,7 @@ impl BrowserState {
                     self.requests.push(Request::ChooseFile { new_track: false });
                 }
                 if ui.small_button("Add folder…").clicked() {
-                    self.requests.push(Request::ChooseFolder);
+                    self.requests.push(Request::ChooseFolder(None));
                 }
                 if !session.document().warnings().is_empty()
                     && ui
@@ -1994,6 +1994,49 @@ impl BrowserState {
                 .clicked()
             {
                 jump = Some(default);
+            }
+            let menu = ui.menu_button("Volumes", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        if !self.files.roots.is_empty() {
+                            ui.label(theme::secondary("Approved folders"));
+                            for path in &self.files.roots {
+                                if ui
+                                    .button(folders::label(&self.preferences, path))
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    jump = Some(Some(path.clone()));
+                                    self.query.clear();
+                                    self.index.clear_filters();
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                        }
+                        ui.label(theme::secondary("Choose a folder to add and index"));
+                        for path in self
+                            .files
+                            .volumes
+                            .get_or_insert_with(user_dirs::volumes)
+                            .iter()
+                        {
+                            let title = path.display().to_string();
+                            if ui
+                                .add(egui::Button::new(&title).truncate())
+                                .on_hover_text(&title)
+                                .clicked()
+                            {
+                                self.requests
+                                    .push(Request::ChooseFolder(Some(path.clone())));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+            if menu.inner.is_none() {
+                self.files.volumes = None;
             }
             if ui
                 .small_button("Path…")
@@ -2681,15 +2724,17 @@ impl BrowserState {
                         .pick_file();
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
-                Request::ChooseFolder => {
-                    let mut dialog =
-                        crate::chooser::FileDialog::new().set_title("Add a sample folder");
-                    if let Some(folder) = self.sample_picker_directory() {
+                Request::ChooseFolder(volume) => {
+                    let mut dialog = crate::chooser::FileDialog::new()
+                        .set_title("Choose a sample folder to add and index");
+                    if let Some(folder) =
+                        volume.as_deref().or_else(|| self.sample_picker_directory())
+                    {
                         dialog = dialog.set_directory(folder);
                     }
                     dialog
                         .pick_folder()
-                        .map_or(Ok(()), |folder| self.approve_folder(ctx, &folder))
+                        .map_or(Ok(()), |folder| self.open_picked_folder(ctx, &folder))
                 }
                 Request::ChooseProjectsFolder => {
                     let mut dialog =
