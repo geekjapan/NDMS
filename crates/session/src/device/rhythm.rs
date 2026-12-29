@@ -507,11 +507,38 @@ pub(crate) fn automation_value(edit: &RhythmEdit) -> Option<(usize, f64)> {
         RhythmEdit::SelectBank { bank } if usize::from(*bank) < BANKS => {
             Some((BANK_PARAM, f64::from(f32::from(*bank) / (BANKS - 1) as f32)))
         }
+        RhythmEdit::SetMacro {
+            index,
+            value: Some(value),
+            name: None,
+        } if usize::from(*index) < BANK_PARAM - MACRO_START && (0. ..=1.).contains(value) => {
+            Some((MACRO_START + usize::from(*index), f64::from(*value)))
+        }
         RhythmEdit::SetParameters { values } => match values.as_slice() {
-            [(index, value)] => Some((*index, f64::from(*value))),
+            [(index, value)]
+                if *index < PARAM_COUNT
+                    && !(MACRO_START..BANK_PARAM).contains(index)
+                    && (0. ..=1.).contains(value) =>
+            {
+                Some((*index, f64::from(*value)))
+            }
             _ => None,
         },
         _ => None,
+    }
+}
+
+pub(crate) fn automation_edit(index: usize, value: f32) -> RhythmEdit {
+    if (MACRO_START..BANK_PARAM).contains(&index) {
+        RhythmEdit::SetMacro {
+            index: (index - MACRO_START) as u8,
+            value: Some(value),
+            name: None,
+        }
+    } else {
+        RhythmEdit::SetParameters {
+            values: vec![(index, value)],
+        }
     }
 }
 

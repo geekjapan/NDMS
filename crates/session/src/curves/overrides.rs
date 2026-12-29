@@ -192,6 +192,16 @@ impl ProjectSession {
         {
             return self.apply_live_mix(expected, commands, control);
         }
+        if let [command @ Command::EditRhythm { .. }] = commands
+            && let Some((AutomationTarget::Device { device, param }, _)) =
+                self.recordable_parameter(command)
+        {
+            return self.apply_with_overrides(
+                expected,
+                std::iter::once(ManualTarget::Parameter(device, param)),
+                |session| session.apply(expected, commands),
+            );
+        }
         self.apply_with_overrides(
             expected,
             commands.iter().filter_map(ManualTarget::from_command),

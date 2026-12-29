@@ -257,9 +257,7 @@ impl CheckpointTarget {
             },
             Self::RhythmParameter { track, parameter } => Command::EditRhythm {
                 track: session.track_id(track)?,
-                edit: crate::RhythmEdit::SetParameters {
-                    values: vec![(parameter, value as f32)],
-                },
+                edit: device::rhythm::automation_edit(parameter, value as f32),
             },
         })
     }
@@ -365,6 +363,9 @@ impl Snapshot {
             Command::EditRhythm { track, edit } => {
                 let (param, value) = device::rhythm::automation_value(edit)?;
                 let track = self.ids.track_index(*track)?;
+                if self.document.manifest()["tracks"][track]["instrument"]["kind"] != 12 {
+                    return None;
+                }
                 let device = *self.ids.0[track].devices(DeviceKind::Instrument).first()?;
                 (AutomationTarget::Device { device, param }, value)
             }
