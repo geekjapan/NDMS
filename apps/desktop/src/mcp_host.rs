@@ -29,6 +29,7 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
+pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
@@ -152,7 +153,10 @@ impl Grants {
         }
         if server.has_toolset("session") {
             ui.checkbox(&mut self.session, "Share Session playback positions");
-            ui.checkbox(&mut self.launch, "Allow Session commands during playback");
+            ui.checkbox(
+                &mut self.launch,
+                "Allow Session playback commands, including starting the clock",
+            );
         }
         if server.has_toolset("core") || server.has_toolset("session") {
             ui.checkbox(
@@ -474,6 +478,9 @@ impl Desktop {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.sync_mcp_controllers();
+        if !self.mcp.host.launch {
+            self.playback.withdraw_session_requests();
+        }
         if !self.mcp.host.device_actions {
             self.playback.withdraw_mcp_device_action();
         }
@@ -563,17 +570,30 @@ impl Desktop {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
             }
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
-            HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::Session(action) => {
+                let action = *action;
+                if recorder::allows_playback(&self.recording, &workspace.session, action) {
+                    if self.playback.submit_session(&workspace.session, request)
+                        && !self.recording.busy()
+                        && self.recording.holds_transport()
+                    {
+                        // A take may already be saved but still waiting to launch.
+                        self.stop_session_landing(action);
+                    }
+                } else if self.mcp.host.allow_recorder
+                    && self.recording.slot_indicator().is_some()
+                    && recorder::recording_stop(action).is_some()
+                {
+                    self.submit_recording_review(request, stamp);
+                } else {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                }
+            }
             HostAction::DeviceAction(_) if self.mcp.host.device_actions => self
                 .playback
                 .submit_device_action(&workspace.session, request),
             HostAction::DeviceAction(_) => request.finish(Err(HostRequestError::Denied), stamp),
-            HostAction::Recorder(_) => {
-                self.mcp
-                    .host
-                    .recorder
-                    .submit(request, stamp, self.recording.active_take_journal())
-            }
+            HostAction::Recorder(_) => self.submit_recording_review(request, stamp),
             HostAction::Appearance(_) | HostAction::Theme(_) => {
                 let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
                 self.mcp.host.appearance.submit(request, stamp, scene)
@@ -646,6 +666,7 @@ impl Desktop {
         if self.pending_project_save.is_some() || self.review_mcp_history(ctx) {
             return;
         }
+        let take = self.mcp.host.recorder.current_take(self);
         let Some(workspace) = self
             .workspace
             .as_mut()
@@ -684,14 +705,14 @@ impl Desktop {
                 return;
             }
         }
-        let (shown, approved) = self.mcp.host.recorder.show(
-            ctx,
-            &workspace.session,
-            self.recording.active_take_journal(),
-        );
+        let (shown, approved) = self.mcp.host.recorder.show(ctx, &workspace.session, take);
         if shown {
             if let Some(request) = approved {
-                if matches!(
+                if let HostAction::Session(action) = *request.action() {
+                    if self.playback.submit_session(&workspace.session, request) {
+                        self.stop_session_landing(action);
+                    }
+                } else if matches!(
                     request.action(),
                     HostAction::Recorder(ndms_mcp::RecorderAction::CaptureScene { .. })
                 ) {

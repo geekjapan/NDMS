@@ -1341,7 +1341,7 @@ impl McpServer {
                     let _ = pending.reply.send(protocol::tool_response(
                         pending.call.id,
                         Err(
-                            "Only reads and recording controls are available during an active take"
+                            "Only reads, Session playback and recording controls are available during an active take"
                                 .into(),
                         ),
                         Some(session.stamp()),
@@ -1538,7 +1538,7 @@ fn allowed_during_session_recording(target: &Target) -> bool {
             ..
         }
         | Target::Host {
-            action: HostAction::FilePreview(crate::FilePreviewAction::Stop),
+            action: HostAction::Session(_) | HostAction::FilePreview(crate::FilePreviewAction::Stop),
             ..
         } => true,
         _ => false,

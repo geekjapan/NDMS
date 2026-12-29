@@ -2671,6 +2671,14 @@ fn is_session_playback_operation(name: &str) -> bool {
 }
 
 fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_json::Value> {
+    if name == "arrangement_clip_to_session" {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] =
+            "Copy an arrangement clip into an empty Session slot. An occupied slot rejects the edit."
+                .into();
+        tool["annotations"]["destructiveHint"] = false.into();
+        return Some(tool);
+    }
     if crate::tool_draft::OPERATIONS
         .iter()
         .any(|(op, _)| *op == name)

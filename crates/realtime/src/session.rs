@@ -275,7 +275,7 @@ pub(crate) enum Command {
         scene: usize,
         frame: Option<u64>,
     },
-    CancelScene,
+    CancelScene(Option<usize>),
     QueueSlot {
         track: usize,
         scene: usize,
@@ -577,7 +577,7 @@ impl SessionAudio {
                 has_stopped_slots: stopped.is_some_and(Renderer::has_active_or_pending_slots),
                 stopped_scene: stopped.and_then(Renderer::pending_scene),
                 start_on_accept: matches!(outcome, SessionOutcome::SlotGroupQueued { .. })
-                    || request.reviewed.is_some()
+                    || matches!(request.command, Command::Playback(_))
                         && matches!(
                             outcome,
                             SessionOutcome::Queued { .. } | SessionOutcome::SlotQueued { .. }
@@ -819,19 +819,18 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::CancelScene => SessionOutcome::Canceled {
-                was_pending: renderer.cancel_scene(),
+            // The Studio button targets the pending scene. MCP and scripts target the
+            // whole row, including individual clips queued outside a scene launch.
+            Command::CancelScene(expected) => SessionOutcome::Canceled {
+                was_pending: expected.is_none_or(|scene| renderer.pending_scene() == Some(scene))
+                    && renderer.cancel_scene(),
             },
             Command::Playback(SessionPlayback::CancelSceneIfPending { scene, revision }) => {
                 if revision.is_some_and(|expected| expected != renderer.launch_revision()) {
                     return SessionOutcome::Superseded;
                 }
                 SessionOutcome::Canceled {
-                    was_pending: if revision.is_some() {
-                        renderer.cancel_scene_row(scene)
-                    } else {
-                        renderer.pending_scene() == Some(scene) && renderer.cancel_scene()
-                    },
+                    was_pending: renderer.cancel_scene_row(scene),
                 }
             }
             Command::Playback(SessionPlayback::ReturnToArrangement) => {
@@ -921,7 +920,7 @@ impl SessionAudio {
                 }
             }
             Command::Playback(SessionPlayback::StopSlot(track)) => {
-                match renderer.stop_slot(track) {
+                match renderer.stop_slot_with_transport(track, playing) {
                     Ok(frame) => SessionOutcome::SlotStopped { track, frame },
                     Err(error) => SessionOutcome::Rejected(error),
                 }

@@ -448,6 +448,7 @@ impl Desktop {
                         self.recording.joined_slots.insert(index, slot);
                     }
                 }
+                JoinPhase::Finishing(..) if self.playback.pending_mcp_slot_stop() => {}
                 JoinPhase::Finishing(receiver, _) => match receiver.try_recv() {
                     Ok(finished) => {
                         let slot = self.recording.joined_slots.remove(index);

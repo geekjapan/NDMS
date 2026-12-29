@@ -1,34 +1,112 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
-use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction};
+use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
 use ndms_session::{ProjectSession, Stamp};
+
+use crate::{Desktop, record::ScriptRecorderSnapshot};
+
+pub(super) fn allows_playback(
+    recording: &crate::record::RecordingState,
+    session: &ProjectSession,
+    action: SessionAction,
+) -> bool {
+    if !recording.busy() || recording.session_capture() {
+        return true;
+    }
+    // Keep authorization, count-in, take finalization and non-Session recordings isolated.
+    let mut takes = recording.slot_indicators().peekable();
+    if takes.peek().is_none() || takes.any(|(_, _, pending)| pending) {
+        return false;
+    }
+    match action {
+        // Changing the beat-to-frame mapping would invalidate a running take.
+        SessionAction::LaunchScene { scene } => !session.document().manifest()["session"]["scenes"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["index"].as_u64().unwrap_or(0) == scene as u64
+                        && row["tempo"].as_f64().is_some_and(|bpm| bpm > 0.)
+                })
+            }),
+        SessionAction::StopSlot { track }
+        | SessionAction::LaunchSlot { track, .. }
+        | SessionAction::ReleaseSlot { track, .. }
+        | SessionAction::CancelSlot { track, .. }
+        | SessionAction::BackToArrangement { track: Some(track) } => !recording
+            .slot_indicators()
+            .any(|(armed, _, _)| armed == track),
+        SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => false,
+        SessionAction::StopScene { .. } | SessionAction::CancelScene { .. } => true,
+    }
+}
+
+// The Studio stop commands finish any affected slot takes and suppress their landing rules.
+// Require the recording grant and a separate owner confirmation before doing that over MCP.
+pub(crate) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
+    match action {
+        SessionAction::StopSlot { track } => Some(RecorderAction::StopSlot { track }),
+        SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => {
+            Some(RecorderAction::Stop)
+        }
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Review(Option<Pending>);
 
 struct Pending {
     request: HostRequest,
-    take: Option<PathBuf>,
+    take: Option<TakeGuard>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum TakeGuard {
+    Retry(Option<PathBuf>),
+    Stop(Box<ScriptRecorderSnapshot>),
+}
+
+impl TakeGuard {
+    fn for_request(app: &Desktop, request: &HostRequest) -> Option<Self> {
+        match request.action() {
+            HostAction::Recorder(RecorderAction::RetryTake) => Some(Self::Retry(
+                app.recording.active_take_journal().map(PathBuf::from),
+            )),
+            HostAction::Session(_)
+            | HostAction::Recorder(RecorderAction::Stop | RecorderAction::StopSlot { .. }) => {
+                // Include pending authorization attempts and all joined takes, even on a reused track.
+                Some(Self::Stop(Box::new(app.script_recorder_snapshot())))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn stop_session_landing(&mut self, action: SessionAction) {
+        match recording_stop(action) {
+            Some(RecorderAction::StopSlot { track }) => self.stop_slot_capture(Some(track)),
+            Some(RecorderAction::Stop) => self.stop_slot_capture(None),
+            _ => (),
+        }
+    }
+
+    pub(super) fn submit_recording_review(&mut self, request: HostRequest, stamp: Stamp) {
+        if self.mcp.host.recorder.0.is_some() {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+        } else {
+            let take = TakeGuard::for_request(self, &request);
+            self.mcp.host.recorder.0 = Some(Pending { request, take });
+        }
+    }
 }
 
 impl Review {
-    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, take: Option<&Path>) {
-        if self.0.is_some() {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-        } else {
-            let take = if matches!(
-                request.action(),
-                HostAction::Recorder(RecorderAction::RetryTake)
-            ) {
-                take.map(Path::to_owned)
-            } else {
-                None
-            };
-            self.0 = Some(Pending { request, take });
-        }
+    pub(super) fn current_take(&self, app: &Desktop) -> Option<TakeGuard> {
+        TakeGuard::for_request(app, &self.0.as_ref()?.request)
     }
 
     pub(super) fn revoke(&mut self, stamp: Stamp) {
@@ -41,7 +119,7 @@ impl Review {
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        take: Option<&Path>,
+        take: Option<TakeGuard>,
     ) -> (bool, Option<HostRequest>) {
         let stamp = session.stamp();
         let Some(Pending {
@@ -55,11 +133,16 @@ impl Review {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return (false, None);
         }
-        let HostAction::Recorder(action) = request.action() else {
+        let action = match *request.action() {
+            HostAction::Recorder(action) => Some(action),
+            HostAction::Session(action) => recording_stop(action),
+            _ => None,
+        };
+        let Some(action) = action.as_ref() else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         };
-        if matches!(action, RecorderAction::RetryTake) && take != expected_take.as_deref() {
+        if take != expected_take {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         }
@@ -110,6 +193,12 @@ impl Review {
             let capture = matches!(action, RecorderAction::CaptureScene { .. });
             ui.heading(if capture { "Review local MCP scene capture" } else { "Review local MCP recording request" });
             ui.label(prompt);
+            if let HostAction::Session(action) = request.action() {
+                ui.small(match action {
+                    SessionAction::BackToArrangement { .. } => "Return to Arrangement without launching the recorded slots or their landing scenes.",
+                    _ => "Stop Session playback on the affected tracks without launching the recorded slots or their landing scenes.",
+                });
+            }
             if starting {
                 ui.small("Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result.");
             }
@@ -221,3 +310,12 @@ mod tests {
         assert_eq!(session.document().manifest(), &manifest);
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )
+))]
+mod session;

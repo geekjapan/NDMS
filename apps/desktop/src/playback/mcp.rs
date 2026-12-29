@@ -136,20 +136,24 @@ impl Playback {
         })
     }
 
-    pub(crate) fn submit_session(&mut self, session: &ProjectSession, request: HostRequest) {
+    pub(crate) fn submit_session(
+        &mut self,
+        session: &ProjectSession,
+        request: HostRequest,
+    ) -> bool {
         let current = session.stamp();
         if request.expected_stamp() != current || request.is_cancelled() {
             request.finish(Err(HostRequestError::Disconnected), current);
-            return;
+            return false;
         }
         let HostAction::Session(action) = *request.action() else {
             request.finish(Err(HostRequestError::Denied), current);
-            return;
+            return false;
         };
         let result = self
             .output
             .as_mut()
-            .filter(|_| self.playing)
+            .filter(|output| !self.external_midi.graph_dirty && output.is_available())
             .ok_or(HostRequestError::Unavailable)
             .and_then(|output| enqueue(output.control(), session, action));
         match result {
@@ -157,8 +161,12 @@ impl Playback {
                 self.transport_changed();
                 self.studio_requests
                     .insert(id, Some(super::StudioRequest::Mcp(Box::new(request))));
+                true
             }
-            Err(error) => request.finish(Err(error), current),
+            Err(error) => {
+                request.finish(Err(error), current);
+                false
+            }
         }
     }
 
@@ -197,9 +205,46 @@ impl Playback {
         Ok(reply)
     }
 
+    pub(crate) fn pending_mcp_slot_stop(&self) -> bool {
+        self.studio_requests.values().flatten().any(|origin| {
+            let super::StudioRequest::Mcp(request) = origin else {
+                return false;
+            };
+            matches!(request.action(), HostAction::Session(action)
+                if crate::mcp_host::recording_stop(*action).is_some())
+                && !request.is_cancelled()
+        })
+    }
+
     pub(crate) fn withdraw_session_requests(&mut self) {
-        self.studio_requests
-            .retain(|_, request| !matches!(request, Some(super::StudioRequest::Mcp(_))));
+        use super::StudioRequest;
+        let mut launching = false;
+        self.studio_requests.retain(|_, pending| {
+            let Some(StudioRequest::Mcp(request)) =
+                pending.take_if(|request| matches!(request, StudioRequest::Mcp(_)))
+            else {
+                return true;
+            };
+            launching |= matches!(
+                request.action(),
+                HostAction::Session(
+                    SessionAction::LaunchSlot { .. } | SessionAction::LaunchScene { .. }
+                )
+            );
+            let stamp = request.expected_stamp();
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            false
+        });
+        // A receipt can still be in flight after the caller loses its grant.
+        // Supersede only a stopped start with no other owner waiting to launch.
+        if launching
+            && !self.playing
+            && self.studio_requests.values().all(Option::is_none)
+            && let Some(output) = &mut self.output
+            && !output.control().count_in_pending()
+        {
+            output.control().stop_at_beat(self.beat);
+        }
     }
 }
 
@@ -238,9 +283,6 @@ fn enqueue(
     action: SessionAction,
 ) -> Result<SessionRequestId, HostRequestError> {
     let current = control.snapshot();
-    if !current.playing {
-        return Err(HostRequestError::Unavailable);
-    }
     enqueue_current(control, session, action, current, false, None)
 }
 
@@ -331,6 +373,9 @@ pub(super) fn acknowledge(request: HostRequest, session: &ProjectSession, outcom
     };
     request.finish(result, session.stamp());
 }
+
+#[cfg(test)]
+mod launch;
 
 #[cfg(test)]
 mod tests {
@@ -632,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn session_commands_require_playback_and_read_the_confirmed_slot() {
+    fn session_commands_read_the_confirmed_slot_and_reject_an_outdated_graph() {
         let doc = ProjectDocument::new()
             .with_manifest(serde_json::json!({
                 "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
@@ -652,10 +697,6 @@ mod tests {
         };
         let renderer = Renderer::prepare(session.document(), 48000).unwrap();
         let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
-        assert_eq!(
-            enqueue(&mut control, &session, launch),
-            Err(HostRequestError::Unavailable)
-        );
         control.play();
         audio.process(&mut [[0.; 2]; 1]);
         let launched = enqueue(&mut control, &session, launch).unwrap();

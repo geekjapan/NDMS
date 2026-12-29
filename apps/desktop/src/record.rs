@@ -1027,6 +1027,13 @@ impl Desktop {
         }
 
         match &self.recording.phase {
+            // Committing the take would invalidate the stamp of its own stop request.
+            Phase::Finishing(..)
+                if self.recording.active_slot.is_some()
+                    && self.playback.pending_mcp_slot_stop() =>
+            {
+                ctx.request_repaint_after(Duration::from_millis(12));
+            }
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
                     self.recording.open = true;
