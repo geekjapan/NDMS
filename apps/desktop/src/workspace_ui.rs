@@ -47,6 +47,11 @@ pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod transport_learn_tests;
 pub(super) mod transport_overflow;
 mod transport_readouts;
 #[cfg(test)]
@@ -911,6 +916,7 @@ impl Desktop {
             now,
             mixer_fits: false,
             reveal_mixer: false,
+            readout: crate::midi_monitor::marks::readout(ctx),
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
         transport.mixer_fits =
@@ -3294,6 +3300,9 @@ impl Desktop {
 
     fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_monitor
+            .show_page_editor(ctx, session, &self.settings.preview().translation());
         let saved = self.settings.current.remote_listener;
         if self.remote_visible {
             egui::Window::new("Remote Control")
@@ -3308,7 +3317,12 @@ impl Desktop {
         }
     }
 
-    fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
+    pub(crate) fn settings_window(
+        &mut self,
+        ctx: &Context,
+        can_switch: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         if !self.settings.is_open() {
             return;
@@ -3328,6 +3342,8 @@ impl Desktop {
         let was_recording_versions = self.settings.current.record_version_history;
         let remote_listener = self.settings.current.remote_listener;
         let [mcp_kept, _] = self.settings.current.kept_listeners();
+        self.settings.downloads_available = self.downloads.installable_plugins().unwrap_or(0);
+        let mut open_downloads = false;
         self.settings.show(
             ctx,
             can_switch,
@@ -3373,8 +3389,19 @@ impl Desktop {
                     draft.ui_language(),
                     actions,
                 ),
+                ConnectionPage::Downloads => {
+                    open_downloads = self.downloads.show_settings_page(
+                        ui,
+                        self.downloads_visible,
+                        draft.ui_language(),
+                    );
+                }
             },
         );
+        if open_downloads {
+            self.downloads_visible = true;
+            self.settings.close_unchanged(ctx);
+        }
         if let Some(settings) = self.settings.take_settings_restart() {
             actions.push(Action::Transition(Transition::RestartSettings(settings)));
         } else if was_recording_versions && !self.settings.current.record_version_history {
@@ -3382,7 +3409,7 @@ impl Desktop {
         }
     }
 
-    fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    pub(crate) fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut visible = self.mcp.visible;
         if !visible {
             return;
@@ -4275,7 +4302,11 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
         Some(Ok(_)) => {}
     }
     for warning in &workspace.song.warnings {
-        ui.label(RichText::new(warning).size(12.0).color(WARNING));
+        ui.label(
+            RichText::new(language.text(warning))
+                .size(12.0)
+                .color(WARNING),
+        );
     }
     for (reference, error) in &workspace.assets.waveforms {
         if let Err(error) = error {
@@ -4464,11 +4495,11 @@ impl crate::McpSettings {
             "Local clients can read and edit the open project while the server is on.",
         ));
         ui.add_space(8.0);
-        let endpoint = if let Some(server) = &self.server {
+        let endpoint = if let Some(server) = &mut self.server {
             let endpoint = format!("http://{}/mcp", server.local_addr());
             property(ui, "Toolsets", &self.toolsets);
-            if self.allow_transport {
-                ui.label(secondary("Playback commands allowed"));
+            if allow_transport(ui, &mut self.allow_transport) {
+                server.enable_transport_commands(self.allow_transport);
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
@@ -4517,8 +4548,7 @@ impl crate::McpSettings {
                     });
                     ui.end_row();
                 });
-            ui.checkbox(&mut self.allow_transport, "Allow playback commands")
-                .on_hover_text("Allow local clients to play, stop, and seek.");
+            allow_transport(ui, &mut self.allow_transport);
             ui.label(secondary(tr(
                 "It stays on for each project you open and starts with NDMS until you stop it. \
                  Optional access is granted again each time.",
@@ -4549,6 +4579,12 @@ impl crate::McpSettings {
             ui.label(RichText::new(error).color(DANGER));
         }
     }
+}
+
+fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
+    ui.checkbox(allowed, "Allow playback commands")
+        .on_hover_text("Allow local clients to play, stop, and seek.")
+        .changed()
 }
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {

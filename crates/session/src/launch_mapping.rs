@@ -19,7 +19,7 @@ pub enum LaunchTarget {
     Scene(usize),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum LaunchSource {
     Cc { channel: u8, number: u8 },
     Note { channel: u8, number: u8 },

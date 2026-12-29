@@ -2,24 +2,44 @@
 // Cue MIDI Learn targets follow Nota CueKey.cs and MixerView.Cue.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{Context, Id, Response};
+use eframe::egui::{Context, Id, Response, Ui};
 use ndms_session::{ControllerTarget, Stamp, TrackId};
+use serde::{Deserialize, Serialize};
 
 const AVAILABLE: &str = "cue-midi-learn-available";
 const PICK: &str = "cue-midi-learn-pick";
 
-/// The transport buttons with a Controller menu, as in MainWindow.axaml.cs 219-221.
-#[derive(Clone, Copy, Debug)]
+/// The transport buttons that take MIDI Learn themselves, as in MainWindow.axaml.cs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Transport {
     Play,
     Stop,
     Record,
 }
 
+impl Transport {
+    pub const ALL: [Self; 3] = [Self::Play, Self::Stop, Self::Record];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Stop => "Stop",
+            Self::Record => "Record",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Cue(TrackId),
+    CueLevel,
+    Transport(Transport),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Pick {
     pub stamp: Stamp,
-    pub track: Option<TrackId>,
+    pub target: Target,
 }
 
 pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
@@ -35,24 +55,34 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
     let target = track.map_or(ControllerTarget::CueLevel, ControllerTarget::Cue);
+    menu_or_target(response, target, |ui, stamp| cue_item(ui, track, stamp));
+}
+
+pub(crate) fn transport_menu(response: &Response, button: Transport) {
+    let target = match button {
+        Transport::Play => ControllerTarget::Play,
+        Transport::Stop => ControllerTarget::Stop,
+        Transport::Record => ControllerTarget::Record,
+    };
+    menu_or_target(response, target, |ui, stamp| {
+        let label = format!("MIDI Learn {}", button.label());
+        learn_item(ui, &label, Target::Transport(button), stamp);
+    });
+}
+
+/// MIDI Learn needs an input, and the Controller menu a recognized controller.
+fn menu_or_target(
+    response: &Response,
+    target: ControllerTarget,
+    learn: impl FnOnce(&mut Ui, Stamp),
+) {
     match available(response) {
         Some(stamp) => super::context_menu(response, |ui| {
-            learn_item(ui, track, stamp);
+            learn(ui, stamp);
             super::target_item(ui, target);
         }),
         None => super::target_menu(response, target),
     }
-}
-
-pub(crate) fn transport_menu(response: &Response, button: Transport) {
-    super::target_menu(
-        response,
-        match button {
-            Transport::Play => ControllerTarget::Play,
-            Transport::Stop => ControllerTarget::Stop,
-            Transport::Record => ControllerTarget::Record,
-        },
-    );
 }
 
 pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
@@ -67,7 +97,7 @@ pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
             ui.close();
         }
         if let Some(stamp) = available(response) {
-            learn_item(ui, None, stamp);
+            cue_item(ui, None, stamp);
         }
         super::target_item(ui, ControllerTarget::CueLevel);
     });
@@ -78,14 +108,17 @@ fn available(response: &Response) -> Option<Stamp> {
     response.ctx.data(|data| data.get_temp(Id::new(AVAILABLE)))
 }
 
-fn learn_item(ui: &mut eframe::egui::Ui, track: Option<TrackId>, stamp: Stamp) {
-    let label = if track.is_some() {
-        "MIDI Learn Cue"
-    } else {
-        "MIDI Learn Cue level"
+fn cue_item(ui: &mut Ui, track: Option<TrackId>, stamp: Stamp) {
+    let (label, target) = match track {
+        Some(track) => ("MIDI Learn Cue", Target::Cue(track)),
+        None => ("MIDI Learn Cue level", Target::CueLevel),
     };
+    learn_item(ui, label, target, stamp);
+}
+
+fn learn_item(ui: &mut Ui, label: &str, target: Target, stamp: Stamp) {
     if ui.button(label).clicked() {
-        ui.data_mut(|data| data.insert_temp(Id::new(PICK), Pick { stamp, track }));
+        ui.data_mut(|data| data.insert_temp(Id::new(PICK), Pick { stamp, target }));
         ui.close();
     }
 }

@@ -819,14 +819,27 @@ impl MidiRender {
         scene: usize,
         boundary: ndms_midi::RecordingBoundary,
         arrangement_running: bool,
+        seam: Option<u64>,
     ) -> Result<u64, SceneError> {
+        use ndms_midi::RecordingBoundary::{Next, Reserved};
         self.ensure_clock(frame, arrangement_running);
+        // A song that wraps before the quantum starts every waiting slot at the seam. The seam
+        // moves by one frame when the loop is not a whole number of frames long.
+        let at_seam = match (boundary, seam) {
+            (Reserved(frame), Some(seam))
+                if frame.abs_diff(seam) <= 1 && self.player.recording_quantum() > seam =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        };
+        let boundary = at_seam.map_or(boundary, |_| Next);
         let scheduled = self
             .player
             .queue_recording(&self.timeline, track, scene, boundary)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
-        Ok(scheduled)
+        Ok(at_seam.unwrap_or(scheduled))
     }
 
     pub fn queue_slot_immediate(
@@ -1657,6 +1670,7 @@ impl MidiRender {
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview || self.instruments_idle,
+            scene_meter: self.player.scene_meter(),
             ..keys
         };
         if keys.prepared.is_none() {
@@ -1750,7 +1764,11 @@ fn render_session(
             event.frame_offset -= clock.offset as u32;
         }
         let origin = start.saturating_add(clock.offset as u64);
-        let range = (&mut frames[clock.offset..end], keys.span(clock.offset, end));
+        let keys = InstrumentKeys {
+            scene_meter: clock.meter,
+            ..keys.span(clock.offset, end)
+        };
+        let range = (&mut frames[clock.offset..end], keys);
         let session = AutomationClock::Session {
             start: origin,
             beat: clock.beat,

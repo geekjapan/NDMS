@@ -104,6 +104,10 @@ impl Surface {
         }
     }
 
+    pub(super) fn waiting(&self) -> impl Iterator<Item = (Target, f64)> + '_ {
+        self.pickup.iter().filter_map(Pickup::waiting)
+    }
+
     pub(super) fn reset_pickup(&mut self) {
         self.pickup = Default::default();
     }
@@ -371,7 +375,11 @@ fn position<'a>(
     learned: &impl Fn(TrackId, Parameter) -> bool,
 ) -> Option<&'a mut (f64, f64)> {
     match target {
-        Target::Send(..) | Target::RackGain(..) | Target::Device { .. } | Target::Hosted(_) => None,
+        Target::Send(..)
+        | Target::RackGain(..)
+        | Target::Device { .. }
+        | Target::Macro { .. }
+        | Target::Hosted(_) => None,
         Target::Master => {
             let value = master(session);
             let live = edits
@@ -446,6 +454,13 @@ pub(crate) enum DeviceKnob {
         high: f64,
         levels: u16,
     },
+    /// One of a rack's eight macros.
+    Macro {
+        device: DeviceId,
+        index: usize,
+        name: String,
+        value: f64,
+    },
     Hosted {
         address: hosted::Address,
         name: String,
@@ -489,11 +504,29 @@ impl DeviceKnob {
     pub(super) fn name(&self) -> &str {
         match self {
             Self::Empty => "",
-            Self::Local { name, .. } | Self::Hosted { name, .. } => name,
+            Self::Local { name, .. } | Self::Macro { name, .. } | Self::Hosted { name, .. } => name,
         }
     }
 
-    fn normalized(&self) -> Option<f64> {
+    pub(super) fn device(&self) -> Option<DeviceId> {
+        match self {
+            Self::Empty => None,
+            Self::Local { device, .. } | Self::Macro { device, .. } => Some(*device),
+            Self::Hosted { address, .. } => Some(address.device.id),
+        }
+    }
+
+    pub(super) fn parameter(&self) -> Option<(usize, &str)> {
+        match self {
+            Self::Local { index, name, .. } | Self::Macro { index, name, .. } => {
+                Some((*index, name))
+            }
+            Self::Hosted { address, name, .. } => Some((address.parameter as usize, name)),
+            Self::Empty => None,
+        }
+    }
+
+    pub(super) fn normalized(&self) -> Option<f64> {
         self.normalized_at(None)
     }
 
@@ -503,7 +536,7 @@ impl DeviceKnob {
             Self::Local {
                 value, low, high, ..
             } => (live.unwrap_or(value) - low) / (high - low),
-            Self::Hosted { value, .. } => value,
+            Self::Macro { value, .. } | Self::Hosted { value, .. } => value,
         };
         value.is_finite().then_some(value.clamp(0.0, 1.0))
     }
@@ -512,6 +545,10 @@ impl DeviceKnob {
         match *self {
             Self::Empty => None,
             Self::Local { device, index, .. } => Some(Target::Device { id: device, index }),
+            Self::Macro { device, index, .. } => Some(Target::Macro {
+                rack: device,
+                index,
+            }),
             Self::Hosted { address, .. } => Some(Target::Hosted(address)),
         }
     }
@@ -532,6 +569,11 @@ impl DeviceKnob {
                     });
                 self.normalized_at(live)
             }
+            Self::Macro { device, index, .. } => edits
+                .macros
+                .get(&(device, index))
+                .map(|entry| entry.1)
+                .or_else(|| self.normalized()),
             Self::Hosted { address, .. } => edits
                 .hosted
                 .get(&(address.device.id, address.parameter))
@@ -567,6 +609,15 @@ impl DeviceKnob {
                 edits
                     .devices
                     .insert((device, index), (previous, low + normalized * (high - low)));
+                normalized
+            }
+            Self::Macro {
+                device,
+                index,
+                value,
+                ..
+            } => {
+                edits.macros.insert((device, index), (value, normalized));
                 normalized
             }
             Self::Hosted { address, .. } => {
@@ -615,6 +666,16 @@ impl DeviceKnob {
                     f64::from(steps) * (high - low) / 128.0
                 };
                 entry.1 = (entry.1 + delta).clamp(low, high);
+            }
+            Self::Macro {
+                device,
+                index,
+                value,
+                ..
+            } => {
+                let entry = edits.macros.entry((device, index));
+                let entry = entry.or_insert((value, value));
+                entry.1 = (entry.1 + f64::from(steps) / 128.0).clamp(0.0, 1.0);
             }
             Self::Hosted {
                 address,

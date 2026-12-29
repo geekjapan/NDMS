@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    Access, BATCH_TOOLS, Command, DeviceKind, EditInput, ProjectSession, Toolsets, TrackId,
-    TransportView, Value, catalog, device, json, project_command, query,
+    Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, ProjectSession, Toolsets,
+    TrackId, TrackKind, TransportView, Value, catalog, clip_at, device, json, number, parse_notes,
+    project_command, query, track_at,
 };
 use ndms_assistant::ToolDescriptor;
 use ndms_session::DeviceId;
@@ -30,6 +31,68 @@ const READS: &[&str] = &[
     "describe_device",
     "get_device_state",
 ];
+
+fn check_scope(args: &Value, scope: &[TrackId]) -> Result<(), String> {
+    if scope.iter().any(|track| args["trackId"] == json!(track)) {
+        Ok(())
+    } else {
+        Err("Select the requested track before editing it.".into())
+    }
+}
+
+/// Edits that add something and change nothing that exists.
+const CREATIONS: &[&str] = &[
+    "add_audio_track",
+    "add_instrument_track",
+    "add_midi_clip",
+    "add_notes",
+];
+
+/// The command behind one of the [CREATIONS], checked against the current project.
+pub(super) fn creation(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+) -> Result<Command, String> {
+    match name {
+        "add_audio_track" => Ok(Command::CreateTrack {
+            kind: TrackKind::Audio,
+            name: String::new(),
+        }),
+        "add_instrument_track" => {
+            let kind = args["kind"]
+                .as_u64()
+                .and_then(|kind| u32::try_from(kind).ok())
+                .filter(|kind| DeviceKind::supports_builtin_instrument(*kind))
+                .ok_or("Unsupported built-in instrument kind")?;
+            Ok(Command::CreateInstrumentTrack { kind })
+        }
+        "add_midi_clip" => {
+            let (track, _) = track_at(session, args)?;
+            Ok(Command::CreateMidiClip {
+                track,
+                start_beat: number(&args["startBeat"], f64::NAN),
+                length_beats: number(&args["lengthBeats"], f64::NAN),
+            })
+        }
+        "add_notes" => {
+            let (track, value) = track_at(session, args)?;
+            let (kind, index, _) = clip_at(value, args)?;
+            if kind != ClipKind::Midi {
+                return Err("Clip does not contain MIDI notes".into());
+            }
+            let notes = parse_notes(&args["notes"]).map_err(
+                |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
+            )?;
+            Ok(Command::AppendMidiNotes {
+                track,
+                index,
+                notes,
+            })
+        }
+        _ => Err("This edit is unavailable".into()),
+    }
+}
 
 fn check_device(
     address: &Value,
@@ -62,6 +125,7 @@ impl Toolsets {
                 Access::Read => READS.contains(&tool.name),
                 Access::Change => {
                     BATCH_TOOLS.contains(&tool.name)
+                        || CREATIONS.contains(&tool.name)
                         || matches!(tool.name, "apply_edits" | "set_send" | "set_device_params")
                 }
                 _ => false,
@@ -147,15 +211,28 @@ impl Toolsets {
         ))
     }
 
+    /// The commands behind an edit. `scope` holds the track the user selected and the tracks
+    /// this request created. No other track can change.
     pub fn assistant_edits(
         &self,
         name: &str,
         mut args: Value,
-        selected: TrackId,
+        session: &ProjectSession,
+        scope: &[TrackId],
     ) -> Result<Vec<Command>, String> {
+        if CREATIONS.contains(&name) {
+            let tool = catalog(self)
+                .find(|tool| tool.name == name && tool.access == Access::Change)
+                .ok_or("This edit is unavailable")?;
+            tool.bind(&mut args)?;
+            if args.get("trackId").is_some() {
+                check_scope(&args, scope)?;
+            }
+            return creation(name, &args, session).map(|command| vec![command]);
+        }
         if name != "apply_edits" {
             return self
-                .assistant_control(name, args, selected)
+                .assistant_control(name, args, scope)
                 .map(|command| vec![command]);
         }
         let tool = catalog(self)
@@ -174,7 +251,7 @@ impl Toolsets {
                 if !BATCH_TOOLS.contains(&item.name.as_str()) {
                     return Err("This edit is unavailable in a batch.".into());
                 }
-                self.assistant_control(&item.name, item.arguments, selected)
+                self.assistant_control(&item.name, item.arguments, scope)
             })
             .collect()
     }
@@ -183,7 +260,7 @@ impl Toolsets {
         &self,
         name: &str,
         mut args: Value,
-        selected: TrackId,
+        scope: &[TrackId],
     ) -> Result<Command, String> {
         let tool = catalog(self)
             .find(|tool| {
@@ -193,8 +270,8 @@ impl Toolsets {
             })
             .ok_or("This edit is unavailable")?;
         tool.bind(&mut args)?;
-        if name != "set_tempo" && args["trackId"] != json!(selected) {
-            return Err("Select the requested track before editing it.".into());
+        if name != "set_tempo" {
+            check_scope(&args, scope)?;
         }
         project_command(name, &args)
     }
@@ -216,19 +293,27 @@ mod tests {
         let args = json!({"trackId":track,"name":"A"});
         assert!(
             tools
-                .assistant_control("rename_track", args.clone(), track)
+                .assistant_control("rename_track", args.clone(), &[track])
                 .is_ok()
         );
         assert!(
             tools
-                .assistant_control("rename_track", args.clone(), session.track_id(1).unwrap())
+                .assistant_control(
+                    "rename_track",
+                    args.clone(),
+                    &[session.track_id(1).unwrap()]
+                )
                 .is_err()
         );
-        assert!(tools.assistant_control("undo", json!({}), track).is_err());
+        assert!(
+            tools
+                .assistant_control("undo", json!({}), &[track])
+                .is_err()
+        );
         assert!(
             Toolsets::parse("skills")
                 .unwrap()
-                .assistant_control("rename_track", args, track)
+                .assistant_control("rename_track", args, &[track])
                 .is_err()
         );
         assert!(
@@ -313,9 +398,15 @@ mod tests {
             json!({"edits":[{"name":"set_tempo","arguments":{"bpm":141,"extra":0}}]}),
             json!({"edits":[{"name":"apply_edits","arguments":edits(a)}]}),
         ] {
-            assert!(tools.assistant_edits("apply_edits", bad, a).is_err());
+            assert!(
+                tools
+                    .assistant_edits("apply_edits", bad, &session, &[a])
+                    .is_err()
+            );
         }
-        let commands = tools.assistant_edits("apply_edits", edits(a), a).unwrap();
+        let commands = tools
+            .assistant_edits("apply_edits", edits(a), &session, &[a])
+            .unwrap();
         let original = session.document().manifest().clone();
         let cancel = Cancellation::default();
         let proposal =
@@ -332,6 +423,94 @@ mod tests {
         assert_eq!(session.document().manifest(), &original);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &edited);
+    }
+
+    #[test]
+    fn assistant_creations_stay_on_tracks_in_scope_and_match_the_mcp_edits() {
+        use ndms_assistant::{Cancellation, Decision, Mode, propose_act};
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{"type":0,"name":"Other"}]
+            }))
+            .unwrap();
+        let tools = Toolsets::default();
+        let cancel = Cancellation::default();
+        let mut session = ProjectSession::new(doc.clone());
+        let mut by_mcp = ProjectSession::new(doc);
+        let other = session.track_id(0).unwrap();
+        let mut scope = Vec::new();
+        let steps = |track| {
+            [
+                ("add_instrument_track", json!({"kind":1})),
+                (
+                    "add_midi_clip",
+                    json!({"trackId":track,"startBeat":4,"lengthBeats":8}),
+                ),
+                (
+                    "add_notes",
+                    json!({"trackId":track,"clipIndex":0,"notes":[
+                        {"pitch":60,"start":0,"length":1,"velocity":0.5},
+                        {"pitch":64,"start":1,"length":1,"velocity":0.5}
+                    ]}),
+                ),
+            ]
+        };
+        for step in 0..3 {
+            let (name, args) = steps(scope.first().copied().unwrap_or(other))[step].clone();
+            let commands = tools.assistant_edits(name, args, &session, &scope).unwrap();
+            let proposal =
+                propose_act(Mode::Act, &session, session.stamp(), &commands, &cancel).unwrap();
+            let planned = proposal.track_id(1);
+            proposal
+                .resolve(&mut session, Decision::Confirm, &cancel)
+                .unwrap();
+            assert!(planned.is_some());
+            assert_eq!(session.track_id(1), planned);
+            scope = vec![planned.unwrap()];
+
+            let (name, args) = steps(by_mcp.track_id(1).unwrap_or(other))[step].clone();
+            let stamp = by_mcp.stamp();
+            super::super::edit(name, &args, &mut by_mcp, stamp, Toolsets::default(), 48_000)
+                .unwrap();
+        }
+        let strip = |session: &ProjectSession| session.document().manifest()["tracks"].clone();
+        assert_eq!(strip(&session), strip(&by_mcp));
+        let notes = &session.document().manifest()["tracks"][1]["midiClips"][0]["notes"];
+        assert_eq!(notes.as_array().unwrap().len(), 2);
+
+        for (name, args) in [
+            (
+                "add_midi_clip",
+                json!({"trackId":other,"startBeat":0,"lengthBeats":4}),
+            ),
+            (
+                "add_notes",
+                json!({"trackId":other,"clipIndex":0,"notes":[]}),
+            ),
+            ("add_instrument_track", json!({"kind":9999})),
+            ("add_midi_clip", json!({"trackId":scope[0],"startBeat":0})),
+            ("remove_track", json!({"trackId":scope[0]})),
+            ("clear_notes", json!({"trackId":scope[0],"clipIndex":0})),
+            (
+                "set_clip_notes",
+                json!({"trackId":scope[0],"clipIndex":0,"notes":[]}),
+            ),
+        ] {
+            assert!(
+                tools.assistant_edits(name, args, &session, &scope).is_err(),
+                "{name}"
+            );
+        }
+        let offered = tools.assistant_tools();
+        for name in CREATIONS {
+            assert!(
+                offered
+                    .iter()
+                    .any(|tool| tool.name == *name && !tool.read_only)
+            );
+        }
+        assert!(!offered.iter().any(|tool| tool.name == "set_clip_notes"));
     }
 
     #[test]

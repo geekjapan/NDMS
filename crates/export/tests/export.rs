@@ -1128,8 +1128,9 @@ fn the_tail_of_an_unmarked_song_is_the_numerator_in_quarter_beats() {
     }
 }
 
+/// The tail follows the hidden base signature, not the last marker (ExportWindow.cs 48, 217).
 #[test]
-fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
+fn stems_sum_to_normalized_mix_and_tail_uses_the_base_numerator() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 4, FRAMES);
     let mut manifest = doc.manifest().clone();
@@ -1149,7 +1150,7 @@ fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
     let stems = root.path().join("stems");
     let single = export_mix(&doc, &mix, &options, &cancel).unwrap();
     let set = export_stems(&doc, &stems, &options, &cancel).unwrap();
-    assert_eq!(single.frames, 168_000);
+    assert_eq!(single.frames, 192_000);
     assert_eq!(single.frames, set.frames);
     assert_eq!(single.gain, set.gain);
     assert_eq!(set.files.len(), 4);
