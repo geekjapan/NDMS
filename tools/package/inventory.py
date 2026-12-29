@@ -157,13 +157,18 @@ def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources
                 record.update(pinned)
                 inferred.clear()
         declaration = declared.get((*key, package["source"], package["license"]))
-        if not record["notices"] and declaration:
+        if declaration and (not record["notices"] or "upstream_notice_source" in record):
             label, path, checksum = declaration
             name = f"notices/declared/LICENSE-{label}.txt"
             (resources / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, resources / name)
-            record.update(notices=[name], notice_review="DECLARED LICENSE ONLY, REVIEW REQUIRED",
-                          declared_license_source={"text": label, "crate_sha256": checksum})
+            record["notices"].append(name)
+            record["declared_license_source"] = {
+                "text": label, "crate_sha256": checksum,
+                "authors": [author.partition("<")[0].strip() for author in package["authors"]],
+            }
+            if "upstream_notice_source" not in record:
+                record["notice_review"] = "DECLARED LICENSE ONLY, REVIEW REQUIRED"
         if inferred_rust_sources is not None:
             inferred_rust_sources.update(inferred)
         dependencies.append(record)

@@ -254,7 +254,7 @@ def verify_package(triple, stage, *, signed_artifact=None):
     return document
 
 
-def smoke_versions(triple, stage, document):
+def smoke_versions(triple, stage, document, *, runner=()):
     kind, arch = TARGETS[triple]
     native = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     machine = platform.machine().lower()
@@ -265,7 +265,7 @@ def smoke_versions(triple, stage, document):
     with tempfile.TemporaryDirectory(prefix="ndms-package-smoke-") as scratch:
         for file, label in zip(file_names(kind)[:2], ("ndms-desktop", "ndms-cli"), strict=True):
             reported = text(
-                executable_dir.resolve() / file, "--version", cwd=scratch, timeout=10,
+                *runner, executable_dir.resolve() / file, "--version", cwd=scratch, timeout=10,
                 env={**os.environ, "NDMS_DESKTOP_STATE_DIR": scratch},
             ).strip()
             expected = f"{label} {document['version']}"

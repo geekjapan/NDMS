@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota SampleIndex and SampleFilter, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+mod sharing;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,12 @@ use super::{Entry, theme};
 pub(super) struct Signature {
     length: u64,
     modified: SystemTime,
+    #[cfg(any(unix, windows))]
+    #[serde(default)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    #[serde(default)]
+    changed: (i64, i64),
 }
 
 pub(super) fn signature(path: &Path) -> Option<Signature> {
@@ -27,9 +35,20 @@ pub(super) fn signature(path: &Path) -> Option<Signature> {
         return None;
     }
     let info = fs::symlink_metadata(path).ok()?;
-    info.is_file().then_some(Signature {
+    if !info.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Signature {
         length: info.len(),
         modified: info.modified().ok()?,
+        #[cfg(unix)]
+        identity: (info.dev(), info.ino()),
+        #[cfg(windows)]
+        identity: ndms_project::windows_files::file_identity(&File::open(path).ok()?).ok()?,
+        #[cfg(unix)]
+        changed: (info.ctime(), info.ctime_nsec()),
     })
 }
 
@@ -45,6 +64,8 @@ struct Record {
 
 #[derive(Clone, Copy)]
 struct Indexed {
+    duration: f64,
+    signature: Signature,
     facts: SampleFacts,
     timbre: Timbre,
 }
@@ -67,7 +88,7 @@ impl Record {
         })
     }
 
-    fn indexed(&self, path: &Path) -> Option<Indexed> {
+    fn indexed(&self, path: &Path, root: Option<&Path>) -> Option<Indexed> {
         let stats = SampleSummary {
             duration: self.duration,
             bpm: self.bpm,
@@ -75,7 +96,9 @@ impl Record {
             tail_ratio: self.tail_ratio,
         };
         Some(Indexed {
-            facts: stats.classify(path),
+            duration: self.duration,
+            signature: self.signature,
+            facts: SampleFacts::classify_in(path, root, stats),
             timbre: Timbre::from_values(self.timbre).ok()?,
         })
     }
@@ -110,6 +133,9 @@ enum Update {
 
 fn index(
     paths: Vec<PathBuf>,
+    priority: Vec<PathBuf>,
+    requests: mpsc::Receiver<PathBuf>,
+    roots: &[PathBuf],
     cache: Option<&Path>,
     cancel: &Cancellation,
     send: mpsc::SyncSender<Update>,
@@ -117,31 +143,64 @@ fn index(
     let mut old = cache.and_then(load).unwrap_or_default();
     let mut records = Records::new();
     let mut changed = old.len() != paths.len();
-    // Only a fresh folder scan can supply paths to open. Cached names grant no access.
+    let order = |path: PathBuf| {
+        let rank = priority
+            .iter()
+            .position(|root| path.starts_with(root))
+            .unwrap_or(priority.len());
+        (rank, path.to_string_lossy().to_lowercase(), path)
+    };
+    let mut pending = BTreeSet::new();
+    // Publish cached facts before decoding new files. A cache entry alone grants no access.
     for path in paths {
         if cancel.is_cancelled() {
             return;
         }
+        let cached = old.remove(&path).filter(|r| {
+            r.duration > 0.
+                && r.bpm >= 0.
+                && (0.0..=4.0).contains(&r.tail_ratio)
+                && Some(r.signature) == signature(&path)
+        });
+        if let Some(record) = cached
+            && let Some(item) = record.indexed(
+                &path,
+                roots
+                    .iter()
+                    .find(|root| path.starts_with(root))
+                    .map(PathBuf::as_path),
+            )
+        {
+            records.insert(path.clone(), record);
+            if send.send(Update::File(path, Some(item))).is_err() {
+                return;
+            }
+        } else {
+            changed = true;
+            pending.insert(order(path));
+        }
+    }
+    drop(old);
+    while !pending.is_empty() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        // Requests can only reorder this scan, never add files to it.
+        let next = requests
+            .try_iter()
+            .find_map(|path| pending.take(&order(path)));
+        let (_, _, path) = next
+            .or_else(|| pending.pop_first())
+            .expect("pending sample");
         let result = signature(&path).and_then(|current| {
-            let record = old
-                .remove(&path)
-                .filter(|r| {
-                    r.signature == current
-                        && r.duration > 0.
-                        && r.bpm >= 0.
-                        && (0.0..=4.0).contains(&r.tail_ratio)
-                })
-                .or_else(|| {
-                    changed = true;
-                    Record::read(&path, current, cancel)
-                })?;
-            let result = record.indexed(&path)?;
+            let record = Record::read(&path, current, cancel)?;
+            let root = roots.iter().find(|root| path.starts_with(root));
+            let result = record.indexed(&path, root.map(PathBuf::as_path))?;
             if path.to_str().is_some() {
                 records.insert(path.clone(), record);
             }
             Some(result)
         });
-        changed |= result.is_none();
         if send.send(Update::File(path, result)).is_err() {
             return;
         }
@@ -151,6 +210,7 @@ fn index(
 }
 
 struct Worker {
+    prioritize: mpsc::SyncSender<PathBuf>,
     cancel: Arc<Cancellation>,
     receive: mpsc::Receiver<Update>,
 }
@@ -161,13 +221,62 @@ impl Drop for Worker {
     }
 }
 
+const INDEX_BATCH: usize = 128;
+type Entries = BTreeMap<PathBuf, Indexed>;
+
+struct Ranking {
+    path: PathBuf,
+    cancel: Arc<Cancellation>,
+    receive: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+impl Drop for Ranking {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn rank(entries: &Entries, path: &Path, cancel: &Cancellation) -> Option<Vec<PathBuf>> {
+    let id = path.to_str()?;
+    let reference = entries.get(path)?;
+    let kind = |kind| match kind {
+        SampleKind::Loop => ndms_analysis::SampleKind::Loop,
+        SampleKind::OneShot => ndms_analysis::SampleKind::OneShot,
+        SampleKind::Unknown => ndms_analysis::SampleKind::Unknown,
+    };
+    let candidates = entries
+        .iter()
+        .take_while(|_| !cancel.is_cancelled())
+        .filter_map(|(p, item)| {
+            Some(Candidate {
+                id: p.to_str()?,
+                kind: kind(item.facts.kind),
+                timbre: item.timbre,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut job = Job {
+        cancellation: cancel,
+        progress: &mut |_| {},
+    };
+    let anchor = Candidate {
+        id,
+        kind: kind(reference.facts.kind),
+        timbre: reference.timbre,
+    };
+    let matches = ndms_analysis::rank_similar(anchor, &candidates, 50, &mut job).ok()?;
+    Some(matches.into_iter().map(|m| PathBuf::from(m.id)).collect())
+}
+
 #[derive(Default)]
 pub(super) struct Index {
-    entries: BTreeMap<PathBuf, Indexed>,
+    entries: Arc<Entries>,
+    ranking: Option<Ranking>,
     worker: Option<Worker>,
-    refresh: bool,
+    refresh: Option<Vec<PathBuf>>,
     priority: Vec<PathBuf>,
-    skipped: usize,
+    skipped: BTreeSet<PathBuf>,
+    sharing: sharing::Sharing,
     total: usize,
     error: Option<&'static str>,
     filter: Filter,
@@ -180,67 +289,114 @@ impl Index {
             entries: self.entries.clone(),
             filter: self.filter,
             similar: self.similar.clone(),
-            skipped: self.skipped,
+            skipped: self.skipped.clone(),
             error: self.error,
             ..Self::default()
         }
     }
 
-    pub(super) fn prioritize(&mut self, added: Vec<PathBuf>) {
-        self.priority = added;
+    pub(super) fn prioritize(&mut self, added: impl IntoIterator<Item = PathBuf>) {
+        for path in added {
+            self.priority.retain(|old| old != &path);
+            self.priority.insert(0, path);
+        }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, roots: Vec<PathBuf>) {
         self.worker = None;
-        self.refresh = true;
-        self.entries.clear();
+        self.refresh = Some(roots);
+        self.entries = Arc::default();
+        self.ranking = None;
         self.similar = None;
         self.error = None;
-        self.skipped = 0;
+        self.skipped.clear();
+        self.sharing.invalidate();
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
-        if std::mem::take(&mut self.refresh) {
-            let mut paths: Vec<_> = library
+        if let Some(pending) = &self.ranking {
+            match pending.receive.try_recv() {
+                Ok(rows) => {
+                    self.similar = Some((pending.path.clone(), rows));
+                    self.ranking = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(30))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ranking = None;
+                    self.error = Some("Similar sound search stopped.");
+                }
+            }
+        }
+        if let Some(roots) = self.refresh.take() {
+            self.sharing.index_started();
+            let paths: Vec<_> = library
                 .iter()
                 .filter(|e| super::supported(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
             self.total = paths.len();
-            if !self.priority.is_empty() {
-                paths.sort_by_key(|file| !self.priority.iter().any(|root| file.starts_with(root)));
-                self.priority.clear();
-            }
+            let priority = std::mem::take(&mut self.priority);
+            let (prioritize, requests) = mpsc::sync_channel(16);
             let cache = state.map(|root| root.join("sample-index-v1.json"));
-            let (send, receive) = mpsc::sync_channel(128);
+            let (send, receive) = mpsc::sync_channel(INDEX_BATCH);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
             match std::thread::Builder::new()
                 .name("sample-index".into())
-                .spawn(move || index(paths, cache.as_deref(), &token, send))
-            {
-                Ok(_) => self.worker = Some(Worker { cancel, receive }),
+                .spawn(move || {
+                    index(
+                        paths,
+                        priority,
+                        requests,
+                        &roots,
+                        cache.as_deref(),
+                        &token,
+                        send,
+                    )
+                }) {
+                Ok(_) => {
+                    self.worker = Some(Worker {
+                        cancel,
+                        receive,
+                        prioritize,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
                 Err(_) => self.error = Some("Could not start sample analysis."),
             }
         }
-        let Some(worker) = &self.worker else { return };
         for _ in 0..256 {
+            let Some(worker) = &self.worker else { return };
             match worker.receive.try_recv() {
-                Ok(Update::File(path, Some(item))) => {
-                    self.entries.insert(path, item);
+                Ok(Update::File(path, result)) => {
+                    self.sharing.completed(&path, result);
+                    if let Some(item) = result {
+                        let anchor = self.ranking.is_none() && self.similar_anchor() == Some(&path);
+                        Arc::make_mut(&mut self.entries).insert(path, item);
+                        if anchor && let Some((path, _)) = self.similar.take() {
+                            self.find_similar(path);
+                        }
+                    } else {
+                        self.skipped.insert(path);
+                    }
                 }
-                Ok(Update::File(_, None)) => self.skipped += 1,
                 Ok(Update::Finished(saved)) => {
-                    if let Some((path, _)) = self.similar.take() {
+                    self.worker = None;
+                    if let Some(path) = self.similar_anchor().map(Path::to_owned) {
                         self.find_similar(path);
+                        ctx.request_repaint();
                     }
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
                     }
-                    self.worker = None;
+                    self.sharing.finish();
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sharing.finish();
                     self.worker = None;
                     self.error = Some("Sample analysis stopped.");
                     return;
@@ -255,16 +411,33 @@ impl Index {
         if let Some(error) = self.error {
             ui.label(theme::secondary(error).color(theme::WARNING));
         }
+        if let Some(pending) = &self.ranking {
+            ui.label(theme::secondary(format!(
+                "Finding sounds similar to {}…",
+                super::navigation::name(&pending.path)
+            )));
+        } else if let Some((path, rows)) = &self.similar
+            && rows.is_empty()
+        {
+            if self.analysing() {
+                ui.label(theme::secondary(format!(
+                    "Finding sounds similar to {}…",
+                    super::navigation::name(path)
+                )));
+            } else {
+                ui.label(theme::secondary("No similar sounds found."));
+            }
+        }
         if self.worker.is_some() {
             ui.label(theme::secondary(format!(
                 "Analysing samples… {}/{}",
-                self.entries.len() + self.skipped,
+                self.entries.len() + self.skipped.len(),
                 self.total
             )));
-        } else if self.skipped > 0 {
+        } else if !self.skipped.is_empty() {
             ui.label(theme::secondary(format!(
                 "{} samples could not be analysed",
-                self.skipped
+                self.skipped.len()
             )));
         }
     }
@@ -274,15 +447,17 @@ impl Index {
     }
 
     pub(super) fn analysing(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() || self.refresh.is_some() || self.ranking.is_some()
     }
 
     pub(super) fn clear_filters(&mut self) {
         self.filter = Filter::default();
+        self.ranking = None;
         self.similar = None;
     }
 
     pub(super) fn reveal(&mut self, file: Option<&Path>) {
+        self.ranking = None;
         self.similar = None;
         if file.is_some_and(|file| !self.accepts(file)) {
             self.filter = Filter::default();
@@ -300,47 +475,70 @@ impl Index {
                 .is_some_and(|facts| self.filter.matches(facts))
     }
 
+    pub(super) fn similar_anchor(&self) -> Option<&Path> {
+        self.ranking
+            .as_ref()
+            .map(|pending| pending.path.as_path())
+            .or_else(|| self.similar.as_ref().map(|(path, _)| path.as_path()))
+    }
+
     pub(super) fn similar(&self) -> Option<&[PathBuf]> {
         self.similar.as_ref().map(|(_, paths)| paths.as_slice())
     }
 
     pub(super) fn find_similar(&mut self, path: PathBuf) {
-        let Some(reference) = self.entries.get(&path) else {
+        self.ranking = None;
+        if !self.entries.contains_key(&path) {
+            if let Some(worker) = &self.worker {
+                let _ = worker.prioritize.try_send(path.clone());
+            } else if self.refresh.is_some() {
+                self.prioritize([path.clone()]);
+            }
+            self.similar = Some((path, vec![]));
             return;
-        };
-        let Some(id) = path.to_str() else { return };
-        let kind = match reference.facts.kind {
-            SampleKind::Loop => ndms_analysis::SampleKind::Loop,
-            SampleKind::OneShot => ndms_analysis::SampleKind::OneShot,
-            SampleKind::Unknown => ndms_analysis::SampleKind::Unknown,
-        };
-        let candidates = self
-            .entries
-            .iter()
-            .filter(|(_, item)| item.facts.kind == reference.facts.kind)
-            .filter_map(|(p, item)| {
-                Some(Candidate {
-                    id: p.to_str()?,
-                    kind,
-                    timbre: item.timbre,
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut job = Job {
-            cancellation: &Cancellation::default(),
-            progress: &mut |_| {},
-        };
-        let anchor = Candidate {
-            id,
-            kind,
-            timbre: reference.timbre,
-        };
-        if let Ok(matches) = ndms_analysis::rank_similar(anchor, &candidates, 50, &mut job) {
-            self.similar = Some((
-                path,
-                matches.into_iter().map(|m| PathBuf::from(m.id)).collect(),
-            ));
         }
+        // A small in-memory library fits in a single index update. Larger searches
+        // sort on a snapshot and keep the previous result until the new one arrives.
+        if self.entries.len() <= INDEX_BATCH {
+            if let Some(rows) = rank(&self.entries, &path, &Cancellation::default()) {
+                self.similar = Some((path, rows));
+            }
+            return;
+        }
+        let entries = self.entries.clone();
+        let anchor = path.clone();
+        let cancel = Arc::new(Cancellation::default());
+        let token = cancel.clone();
+        let (send, receive) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("sample-similarity".into())
+            .spawn(move || {
+                if let Some(rows) = rank(&entries, &anchor, &token) {
+                    let _ = send.send(rows);
+                }
+            }) {
+            Ok(_) => {
+                self.ranking = Some(Ranking {
+                    path,
+                    cancel,
+                    receive,
+                })
+            }
+            Err(_) => self.error = Some("Could not start similar sound search."),
+        }
+    }
+
+    pub(super) fn similar_control(&mut self, ui: &mut Ui) -> bool {
+        if let Some(path) = self.similar_anchor()
+            && ui
+                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
+                .clicked()
+        {
+            self.ranking = None;
+            self.similar = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn controls(
@@ -350,15 +548,6 @@ impl Index {
         beat: f64,
     ) -> bool {
         let before = self.filter;
-        let mut changed = false;
-        if let Some((path, _)) = &self.similar
-            && ui
-                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
-                .clicked()
-        {
-            self.similar = None;
-            changed = true;
-        }
         let filter = &mut self.filter;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
@@ -388,8 +577,8 @@ impl Index {
                     && ui.button("Project tempo ±5%").clicked()
                 {
                     let bpm = tempo.bpm_at(beat.max(0.));
-                    filter.min = bpm * 0.95;
-                    filter.max = bpm * 1.05;
+                    filter.min = (bpm * 0.95).floor();
+                    filter.max = (bpm * 1.05).ceil();
                     ui.close();
                 }
                 if ui.button("Any tempo").clicked() {
@@ -440,7 +629,7 @@ impl Index {
                 },
             );
         });
-        changed || before != self.filter
+        before != self.filter
     }
 }
 
@@ -522,7 +711,7 @@ mod tests {
     use ndms_session::ProjectSession;
     use std::time::Instant;
 
-    fn write(path: &Path, samples: usize, phase: f32) {
+    pub(super) fn write(path: &Path, samples: usize, phase: f32) {
         Audio {
             sample_rate: 48_000,
             frames: (0..samples)
@@ -533,12 +722,14 @@ mod tests {
         .unwrap();
     }
 
-    fn finish(browser: &mut BrowserState, ctx: &Context) {
+    pub(super) fn finish(browser: &mut BrowserState, ctx: &Context) {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let limit = Instant::now() + Duration::from_secs(15);
         loop {
             assert!(!browser.pump(ctx, &mut session, None, 0.).unwrap());
-            if browser.scans.is_empty() && !browser.index.refresh && browser.index.worker.is_none()
+            if browser.scans.is_empty()
+                && browser.index.refresh.is_none()
+                && browser.index.worker.is_none()
             {
                 break;
             }
@@ -602,7 +793,14 @@ mod tests {
             repeat: false,
             modifiers,
         };
-        draw(&mut browser, vec![], Modifiers::NONE);
+        let frame = draw(&mut browser, vec![], Modifiers::NONE);
+        assert!(
+            frame.shapes.iter().any(|paint| matches!(
+                &paint.shape,
+                Shape::Text(text) if text.galley.text().contains("Similar to Loop_120_Am.wav")
+            )),
+            "Browse needs a way to close the similarity results"
+        );
         assert!(browser.files_have_focus(&ctx));
         draw(
             &mut browser,
@@ -683,6 +881,207 @@ mod tests {
         assert!(browser.query.is_empty());
         assert!(!browser.index.filtered());
         assert!(browser.files_have_focus(&ctx));
+
+        browser.index.similar = Some((anchor.clone(), vec![]));
+        draw(
+            &mut browser,
+            vec![key(Key::ArrowUp, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        );
+        assert_eq!(browser.files.location.as_deref(), anchor.parent());
+        assert!(browser.index.similar().is_none());
+    }
+
+    #[test]
+    fn f1791_large_similar_search_keeps_the_last_request_and_can_be_cleared() {
+        let ctx = Context::default();
+        let mut entries = BTreeMap::new();
+        for kind in ["Hit", "Loop"] {
+            let facts = SampleFacts::classify(
+                Path::new(&format!("{kind}.wav")),
+                4.,
+                120.,
+                1.,
+                (-1, -1, 0.),
+            );
+            for n in 0..5_000 {
+                let path = PathBuf::from(format!("{kind}_{n}.wav"));
+                let timbre = Timbre::from_values([n as f32 / 5_000.; 16]).unwrap();
+                entries.insert(
+                    path,
+                    Indexed {
+                        duration: 4.,
+                        signature: Signature {
+                            length: 0,
+                            modified: SystemTime::UNIX_EPOCH,
+                            #[cfg(any(unix, windows))]
+                            identity: (0, 0),
+                            #[cfg(unix)]
+                            changed: (0, 0),
+                        },
+                        facts,
+                        timbre,
+                    },
+                );
+            }
+        }
+        let mut index = Index {
+            entries: entries.into(),
+            ..Default::default()
+        };
+        let hit = PathBuf::from("Hit_4.wav");
+        let loop_path = PathBuf::from("Loop_9.wav");
+        index.find_similar(hit.clone());
+        index.find_similar(loop_path.clone());
+        assert!(index.analysing());
+        let limit = Instant::now() + Duration::from_secs(5);
+        while index.analysing() {
+            index.pump(&ctx, &[], None);
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(index.similar_anchor(), Some(loop_path.as_path()));
+        let results = index.similar().unwrap();
+        assert_eq!(results.len(), 50);
+        assert!(
+            results
+                .iter()
+                .all(|p| p != &loop_path && p.to_str().unwrap().starts_with("Loop_"))
+        );
+        index.find_similar(hit);
+        assert_eq!(index.similar().unwrap().len(), 50);
+        index.clear_filters();
+        index.pump(&ctx, &[], None);
+        assert!(!index.analysing() && !index.filtered());
+        assert!(index.similar_anchor().is_none());
+    }
+
+    #[test]
+    fn f1791_installed_pack_precedes_older_files_during_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let pack = root.join("Downloaded/Zed");
+        fs::create_dir_all(&pack).unwrap();
+        let first = pack.join("hit.wav");
+        let other = root.join("A.wav");
+        write(&first, 4096, 0.05);
+        write(&other, 4096, 0.03);
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.requests.push(super::super::Request::Refresh);
+        browser.refresh_sample_packs(&ctx, [pack].into());
+        browser.library = vec![
+            Entry::new(other, String::new()),
+            Entry::new(first.clone(), String::new()),
+        ];
+        browser.index.reset(vec![root]);
+        browser.index.pump(&ctx, &browser.library, None);
+        let worker = browser.index.worker.as_ref().unwrap();
+        let Update::File(path, Some(_)) =
+            worker.receive.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected analysed file")
+        };
+        assert_eq!(path, first);
+    }
+
+    #[test]
+    fn f1791_registered_folders_bound_one_shots_on_scan_and_cache_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let library = root.join("One Shots/Library");
+        let hit = library.join("One Shots/Room/Test_120bpm.wav");
+        let inner_loop = library.join("One Shots/Loops/Room/Test_120bpm.wav");
+        let named_loop = library.join("One Shots/Room/Loop_120bpm.wav");
+        let outside = library.join("Room/Test_120bpm.wav");
+        for path in [&hit, &inner_loop, &named_loop, &outside] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(path, 192_000, 0.0576);
+        }
+        let ctx = Context::default();
+        for folder in [&library, &library, &library.join("One Shots")] {
+            let mut browser = BrowserState::default();
+            browser.configure(Some(root.clone()));
+            browser.set_pack_roots(&ctx, vec![folder.clone()]);
+            finish(&mut browser, &ctx);
+            browser.index.filter.kind = Some(SampleKind::OneShot);
+            let shots = browser
+                .matching_samples()
+                .into_iter()
+                .map(|e| &e.path)
+                .collect::<Vec<_>>();
+            if folder == &library {
+                assert_eq!(shots, [&hit]);
+                assert_eq!(
+                    browser.index.facts(&outside).unwrap().kind,
+                    SampleKind::Loop
+                );
+            } else {
+                assert!(
+                    shots.is_empty(),
+                    "a former ancestor is now the library root"
+                );
+            }
+            for path in [&inner_loop, &named_loop] {
+                assert_eq!(browser.index.facts(path).unwrap().kind, SampleKind::Loop);
+            }
+        }
+    }
+
+    #[test]
+    fn f1799_nested_one_shot_keeps_four_seconds_and_pitch_before_indexing() {
+        use super::super::AudioDrop;
+        use ndms_session::AudioImportTarget;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("One Shots/Room/Test_120bpm_Am.wav");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        write(&source, 192_000, 0.0576);
+        let bytes = fs::read(&source).unwrap();
+        let ctx = Context::default();
+        let mut doc = ProjectDocument::new().manifest().clone();
+        doc["transport"]["bpm"] = 100.into();
+        doc["transport"]["key"] = "D".into();
+        doc["tracks"] = serde_json::json!([{"type":0}]);
+        let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(doc).unwrap());
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.preferences.match_key = true;
+        browser.request_drop(
+            AudioDrop::Library(source.clone()),
+            session.stamp(),
+            AudioImportTarget::Arrangement { track, beat: 0. },
+        );
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = session.document().manifest().clone();
+        let path = root.join("saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+        assert_ne!(clip["warpEnabled"], 1, "{clip}");
+        assert_eq!(clip["pitchSemitones"].as_i64().unwrap_or(0), 0);
+        let audio = ndms_engine::Renderer::prepare(&reopened, 48_000)
+            .unwrap()
+            .render(230_400, 257)
+            .unwrap();
+        assert!(
+            audio.frames[191_000..192_000]
+                .iter()
+                .any(|f| f[0].abs() > 0.01)
+        );
+        assert!(audio.frames[192_000..].iter().all(|f| f[0].abs() < 0.00001));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        assert_eq!(fs::read(source).unwrap(), bytes);
     }
 
     #[test]
@@ -745,6 +1144,36 @@ mod tests {
     }
 
     #[test]
+    fn f2267_replacing_a_sample_with_matching_length_and_time_expires_its_cached_timbre() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("Hit.wav");
+        let replacement = root.join("new.wav");
+        write(&file, 4_800, 0.03);
+        let before = fs::metadata(&file).unwrap();
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(root.join("state")));
+        browser.approve_folder(&ctx, &root).unwrap();
+        finish(&mut browser, &ctx);
+        let old = browser.index.entries[&file].timbre;
+        write(&replacement, 4_800, 0.25);
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        browser.requests.push(super::super::Request::Refresh);
+        finish(&mut browser, &ctx);
+        assert_ne!(browser.index.entries[&file].timbre, old);
+    }
+
+    #[test]
     fn index_ignores_corrupt_cache_and_revoked_results_and_never_reads_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -767,9 +1196,9 @@ mod tests {
         };
         let mut idx = Index::default();
         let ctx = Context::default();
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         idx.pump(&ctx, &entries, Some(&root));
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         idx.pump(&ctx, &entries, Some(&root));
         let limit = Instant::now() + Duration::from_secs(5);
         while idx.worker.is_some() {
@@ -777,10 +1206,10 @@ mod tests {
             assert!(Instant::now() < limit);
             std::thread::yield_now();
         }
-        assert_eq!(idx.skipped, entries.len() - 1);
+        assert_eq!(idx.skipped.len(), entries.len() - 1);
         assert_eq!(idx.entries.keys().collect::<Vec<_>>(), vec![&file]);
         assert_eq!(load(&cache).unwrap().len(), 1);
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         assert!(idx.facts(&file).is_none());
     }
 
@@ -806,3 +1235,6 @@ mod tests {
         assert!(filter.matches(facts));
     }
 }
+
+#[cfg(test)]
+mod mcp_tests;

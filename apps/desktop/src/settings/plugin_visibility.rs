@@ -24,7 +24,9 @@ impl Format {
         match id {
             PluginId::Vst3(_) => Self::Vst3,
             PluginId::Vst2(_) => Self::Vst2,
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => Self::AudioUnit,
+            PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => {
+                Self::AudioUnit
+            }
         }
     }
 
@@ -39,12 +41,17 @@ impl Format {
 
 pub(crate) fn plugin_stage(plugin: &PluginDescriptor) -> Option<ndms_session::DeviceKind> {
     use ndms_session::DeviceKind;
-    match (plugin.id, plugin.instrument) {
-        (PluginId::AppleLowPass, true) | (PluginId::AuInstrument { .. }, false) => None,
-        (PluginId::AuInstrument { .. }, true) if !cfg!(target_os = "macos") => None,
-        (_, true) => Some(DeviceKind::Instrument),
-        (_, false) => Some(DeviceKind::Audio),
+    if !plugin.id.supports_role(plugin.instrument)
+        || (!cfg!(target_os = "macos")
+            && plugin.id.binary_format() == Some(ndms_plugins::BinaryFormat::Au))
+    {
+        return None;
     }
+    Some(if plugin.instrument {
+        DeviceKind::Instrument
+    } else {
+        DeviceKind::Audio
+    })
 }
 
 pub(crate) fn known_vendor(vendor: Option<&str>) -> Option<&str> {

@@ -14,6 +14,7 @@ common.mixer	Mixer
 common.modular	Modular
 common.new_project	New project
 common.pan	Pan
+common.record	Record
 common.piano_roll	Piano roll
 common.rename	Rename
 common.settings	Settings
@@ -124,6 +125,9 @@ main.redo	Redo
 main.remote	Remote
 main.save	Save
 main.save_as	Save as…
+main.save_version_with_note	Save version with note…
+main.history.save_version	Save version
+main.history.what_changed_in_this_version	What changed in this version?
 main.session	Session
 main.settings	Settings…
 main.show_menu_bar	Show menu bar
@@ -149,6 +153,9 @@ clip_tools.chord_minor	Minor
 assistant.title	Assistant
 main.updates.checking_for_updates	Checking for updates…
 main.updates.later	Later
+main.not_now	Not now
+main.updates.language_is_ready_restart	{0} is ready. Restart
+main.cancel_the_download	Cancel download
 main.view	View
 midi_map.play	Play
 midi_tools.apply	Apply
@@ -166,6 +173,19 @@ ndms.missing_translations_appear_in_english	Missing translations appear in Engli
 ndms.translated_labels	translated labels
 ndms.undo_language_changes	Undo language changes
 ndms.unused_translations	Unused translations
+ndms.unused_entries	Unused translations ({0})	plural
+ndms.language_automatic_checks	Automatic checks also look for translations and download your saved language if it is missing.
+ndms.language_fetching	Fetching available languages…
+ndms.language_finishing	Finishing previous translation request…
+ndms.language_refresh	Refresh languages
+ndms.language_unavailable	The selected language is not in the catalog.
+ndms.language_none_available	No downloadable languages were found.
+ndms.translation_catalog_offline	Could not reach the public translation catalog.
+ndms.translation_catalog_invalid	The public translation catalog is invalid.
+ndms.translation_catalog_format	This translation catalog format is unsupported.
+ndms.translation_verification_failed	The downloaded translation failed verification.
+ndms.translation_request_error	Could not start the translation request.
+ndms.translation_read_error	Could not read the translation response within its size and time limits.
 palette.search.devices	Devices
 palette.search.tracks	Tracks
 patch.box.gain	Gain
@@ -201,8 +221,21 @@ preferences.keyboard_shortcuts_subtitle	Customize keyboard shortcuts
 preferences.label_every_note_in_the	Label every note in the piano roll
 preferences.language	Language
 preferences.language.applies_after_restart	Restart NDMS to apply the language everywhere.
+preferences.language.is_not_installed	{0} · Language not installed. Using English.
+preferences.language.loaded_file	{0} · {1} translated · {2} unused
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
+preferences.language.download	Install
+preferences.language.download_language	Download {0}
+preferences.language.downloading	Downloading {0}…
+preferences.language.couldnt_download	Could not download {0}. {1}
+preferences.language.couldnt_get_the_list	{0}
+preferences.installed	Installed
+preferences.the_language_of_menus_panels	The language of menus and panels
+preferences.language.show_available_languages	Show available languages
+preferences.language.update	Update translation
+preferences.language.local_file	Local translation file
+preferences.language.load_a_language_file	Load translation file
 preferences.language.restart	Apply and restart
 preferences.language_subtitle	The language of menus and panels
 preferences.layout	Layout
@@ -231,6 +264,8 @@ preferences.single_click	Single click
 preferences.skills.devices	Devices
 preferences.updates	Updates
 preferences.updates.check_now	Check now
+preferences.updates.check_for_updates_automatically	Check automatically at startup and daily
+save_changes.dont_save	Discard changes
 preferences.version_history_subtitle	Project version history
 record_mode.replace	Replace
 save_changes.save	Save

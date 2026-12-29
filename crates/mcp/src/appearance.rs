@@ -361,6 +361,7 @@ pub enum ThemeAction {
     TryOn(crate::ThemeDraft),
     Revert,
     Save(crate::ThemeDraft),
+    Update(crate::ThemeDraft),
     Render(crate::ThemePreview),
 }
 
@@ -378,11 +379,15 @@ impl ThemeAction {
                 json!({"worn":worn})
             }
             Self::Render(_) => json!({"queued":true}),
-            Self::Save(draft) => json!({
+            Self::Save(draft) | Self::Update(draft) => json!({
                 "validation":draft.validation(),
                 "saved":receipt.saved,
                 "file":receipt.saved.then(|| format!("{}.json",draft.id())),
-                "reason":(!receipt.saved).then_some("the desktop could not save a new theme file")
+                "reason":(!receipt.saved).then_some(if matches!(self, Self::Update(_)) {
+                    "The desktop could not replace the matching reviewed theme."
+                } else {
+                    "The desktop could not save a new theme file."
+                })
             }),
         }
     }
@@ -398,14 +403,12 @@ impl ThemeAction {
                     json!({"validation":validation,"saved":false,"file":null,
                     "reason":"the theme is not valid — see the problems"})
                 })
-                .and_then(|draft| {
+                .map(|draft| {
                     if args["overwrite"] == true {
-                        return Err(
-                            json!({"validation":draft.validation(),"saved":false,"file":null,
-                            "reason":"Choose a new destination for this theme in the desktop."}),
-                        );
+                        Self::Update(draft)
+                    } else {
+                        Self::Save(draft)
                     }
-                    Ok(Self::Save(draft))
                 }),
             _ => unreachable!("only theme mutations reach this parser"),
         }

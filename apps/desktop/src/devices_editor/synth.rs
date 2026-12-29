@@ -240,7 +240,7 @@ pub(super) fn show(
                 envelope::show(
                     ui,
                     card,
-                    stamp,
+                    chain,
                     params,
                     commands,
                     live.map_or(&[], |(scope, _, _)| scope),

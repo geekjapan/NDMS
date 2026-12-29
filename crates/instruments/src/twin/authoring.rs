@@ -7,7 +7,7 @@ use std::ops::Range;
 use super::parameters::{
     COUNT, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
     apply_parameters, default_values, from_legacy, layout, part_index, read_state, side_index,
-    stepped,
+    side_levels,
 };
 use super::sequence::{
     LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, Pattern, Patterns, STEP_BYTES, STEPS, TIE,
@@ -16,9 +16,18 @@ use super::sequence::{
 use crate::InstrumentError;
 use crate::dsp::steps;
 
-pub use super::automation::twin_automation_parameter_supported;
+pub use super::automation::{twin_automation_parameter_supported, twin_parameter_steps};
 
 pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
+
+// Pattern notes and motion lanes live outside the parameter array. Decode legacy
+// motion addresses before deciding whether an edit can keep the playing device.
+pub(crate) fn same_patterns(
+    old: Option<&[u8]>,
+    next: Option<&[u8]>,
+) -> Result<bool, InstrumentError> {
+    Ok(read_state(old)?.1 == read_state(next)?.1)
+}
 
 pub(crate) fn parameter_values(state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
     Ok(read_state(state)?.0.to_vec())
@@ -108,6 +117,17 @@ pub struct TwinClip {
     pub motion: Vec<TwinClipMotion>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionLane {
+    pub target: Option<usize>,
+    pub smooth: bool,
+    pub values: [Option<f32>; STEPS],
+}
+
+pub fn motion_target(index: usize) -> bool {
+    super::automation::motion_target(index)
+}
+
 pub fn twin_parameter_index(id: &str) -> Option<usize> {
     PARAMETERS.iter().position(|parameter| parameter.id == id)
 }
@@ -128,19 +148,31 @@ fn side_parameter(part: TwinPart, side: TwinSide, id: &str) -> Option<(usize, us
 /// Format a side control using Nota Twin's pinned percentage and stepped readouts.
 pub fn side_value_text(part: TwinPart, side: TwinSide, id: &str, value: f32) -> Option<String> {
     let (_, relative) = side_parameter(part, side, id)?;
-    if !stepped(relative) {
+    let levels = side_levels(relative);
+    if levels == 0 {
         return Some(format!("{:.0}%", value * 100.0));
     }
-    let steps = match id {
-        "o1coarse" | "o2coarse" => 49.,
-        "lfo1shape" | "lfo2shape" | "lfo3shape" => 6.,
-        "lfo1div" | "lfo2div" | "lfo3div" => 14.,
-        "dlydiv" => 8.,
-        "spreadmode" => 3.,
-        "modfxtype" => 4.,
-        _ => 2.,
-    };
-    Some(((value * (steps - 1.)).round() as u8 + 1).to_string())
+    Some((steps(value, f32::from(levels - 1)) + 1).to_string())
+}
+
+/// Params-free TWN1 payload carried by Twin presets, separate from the sound controls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetPatterns(std::sync::Arc<[u8]>);
+
+impl PresetPatterns {
+    pub const SIZE: usize = 12 + PATTERN_HEADER + PATTERNS * PATTERN_BYTES;
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, InstrumentError> {
+        if bytes.len() != Self::SIZE || layout(&bytes)?.patterns != Some(12..Self::SIZE) {
+            return Err(InstrumentError::Invalid("Twin pattern preset"));
+        }
+        Patterns::validate(&bytes[12..])?;
+        Ok(Self(bytes.into()))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// A native TWN1 program with byte-preserving edits to its known fields.
@@ -184,6 +216,36 @@ impl TwinProgram {
         Ok(Self::encode_state(&values, &patterns))
     }
 
+    pub fn preset_patterns(&self) -> Result<PresetPatterns, InstrumentError> {
+        let (_, patterns) = read_state(Some(&self.bytes))?;
+        PresetPatterns::from_bytes(Self::encode_state(&[], &patterns))
+    }
+
+    /// Apply sound controls and, only for a full user preset, the pattern bank.
+    /// Leave extensions beyond the known pattern bank untouched.
+    pub fn apply_preset(
+        &mut self,
+        values: &[Option<f32>],
+        patterns: Option<&PresetPatterns>,
+    ) -> Result<(), InstrumentError> {
+        if values.len() != COUNT || values.iter().flatten().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err(InstrumentError::Invalid("Twin preset parameters"));
+        }
+        let writes = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| value.map(|v| (i, v)))
+            .collect::<Vec<_>>();
+        self.write_parameters(&writes)?;
+        if let Some(patterns) = patterns {
+            self.expand_parameters()?;
+            let start = self.pattern_block()?.start;
+            let block = &patterns.bytes()[12..];
+            self.replace_bytes(start..start + block.len(), block);
+        }
+        Ok(())
+    }
+
     pub fn restored_state(&self, state: &[u8]) -> Result<Option<Vec<u8>>, InstrumentError> {
         if !state.starts_with(b"TWN1") {
             return Ok(None);
@@ -205,7 +267,7 @@ impl TwinProgram {
 
     fn encode_state(values: &[f32], patterns: &Patterns) -> Vec<u8> {
         let mut bytes = b"TWN1".to_vec();
-        bytes.extend((COUNT as u32).to_le_bytes());
+        bytes.extend((values.len() as u32).to_le_bytes());
         bytes.extend(values.iter().copied().flat_map(f32::to_le_bytes));
         let patterns = patterns.encode();
         bytes.extend((patterns.len() as u32).to_le_bytes());
@@ -422,6 +484,19 @@ impl TwinProgram {
             self.write_parameters(&[(index, value)])?;
         }
         Ok(self.bytes)
+    }
+
+    /// Keep empty slots and gaps so the editor can address all four lanes by number.
+    pub fn motion_lanes(&self, pattern: u8) -> Result<[MotionLane; LANES], InstrumentError> {
+        let index = pattern_index(pattern)?;
+        let (_, patterns) = read_state(Some(&self.bytes))?;
+        Ok(patterns.0[index].lanes.each_ref().map(|lane| MotionLane {
+            target: lane.target,
+            smooth: lane.smooth,
+            values: lane
+                .values
+                .map(|v| (v != UNSET).then_some(f32::from(v) / 65534.)),
+        }))
     }
 
     pub fn pattern(&self, pattern: u8) -> Result<TwinPattern, InstrumentError> {
@@ -698,7 +773,7 @@ impl TwinProgram {
             {
                 continue;
             }
-            if !twin_automation_parameter_supported(target) {
+            if !super::automation::motion_target(target) {
                 return Err(InstrumentError::Unsupported(
                     "Twin motion parameter is unavailable for playback",
                 ));

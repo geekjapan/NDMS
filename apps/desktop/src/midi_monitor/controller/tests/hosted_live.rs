@@ -11,7 +11,11 @@ use ndms_session::{Command, DeviceId, DeviceKind};
 use serde_json::json;
 
 use super::*;
-use crate::{Action, Desktop, devices_editor::HostedApproval, midi_monitor::hosted};
+use crate::{
+    Action, Desktop,
+    devices_editor::{HostedApproval, HostedProcessing},
+    midi_monitor::hosted,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 const EFFECT_CC: u8 = 7;
@@ -143,7 +147,7 @@ impl Rig {
         let approval = self.approval(index);
         self.act(Action::HostedApproval {
             approval,
-            enable: true,
+            processing: HostedProcessing::AllowAndEnable,
         });
         self.until("the approved plug-in", |rig| {
             rig.app.playback.studio_ready(rig.session())
@@ -281,22 +285,31 @@ impl Rig {
         }
     }
 
-    /// The master level once every queued block has the current controls.
+    /// The master level once every queued block has the current controls. A block that a busy
+    /// worker missed plays dry, so a capture that saw one is read again.
     #[track_caller]
     fn level(&mut self) -> f32 {
-        self.until("the graph", |rig| {
-            rig.app.playback.studio_ready(rig.session())
-        });
-        let session = &self.app.workspace.as_ref().unwrap().session;
-        let mut capture = self.app.playback.capture_test_master(session);
-        let mut frames = [[0.0; 2]; 4096];
         let deadline = Instant::now() + WAIT;
-        while capture.available_frames() < frames.len() {
-            assert!(Instant::now() < deadline, "the output stopped");
-            std::thread::sleep(Duration::from_millis(2));
+        loop {
+            self.until("the graph", |rig| {
+                rig.app.playback.studio_ready(rig.session())
+            });
+            let underruns = self.underruns();
+            let session = &self.app.workspace.as_ref().unwrap().session;
+            let mut capture = self.app.playback.capture_test_master(session);
+            let mut frames = [[0.0; 2]; 4096];
+            while capture.available_frames() < frames.len() {
+                assert!(Instant::now() < deadline, "the output stopped");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            capture.read(&mut frames);
+            drop(capture);
+            self.frame();
+            if self.underruns() == underruns {
+                return frames[4095][0];
+            }
+            assert!(Instant::now() < deadline, "the worker keeps missing blocks");
         }
-        capture.read(&mut frames);
-        frames[4095][0]
     }
 
     /// The level with both controls at their maximum.
@@ -483,7 +496,7 @@ fn moves_end_with_the_approval_or_the_device(format: BinaryFormat) {
     assert!(!rig.app.device_editor.has_live_moves());
     assert_eq!(rig.session().stamp(), stamp);
     assert_eq!(rig.state(1), Some(state.as_str()));
-    rig.settle(full);
+    assert!(!rig.app.playback.playing);
 
     // The new approval plays the saved settings again.
     rig.binaries[1].1 = binary;
@@ -742,13 +755,10 @@ fn moves_record_into_a_take(format: BinaryFormat) {
     rig.turn(INSTRUMENT_CC, 32);
     rig.settle(full * norm(64) * norm(32));
     rig.act(Action::Recording(RecordingAction::Stop));
-    rig.until("the finished take", |rig| !rig.app.recording.capturing());
-    rig.settle(full * norm(64) * norm(32));
     assert_eq!(rig.session().stamp(), stamp);
 
     // The take adds the lane. The instrument move waits for it and becomes an edit of its own.
-    let destination = journals.path().join("Take.nota");
-    rig.app.save_test_take(&rig.ctx, &destination);
+    rig.until("the finished take", |rig| !rig.app.recording.busy());
     assert_eq!(rig.lane().last(), Some(&(64.0 / 127.0)));
     assert_eq!(rig.state(1), Some(states[1].as_str()));
     rig.commit();

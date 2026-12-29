@@ -55,29 +55,29 @@ pub(super) fn info(
     ui: &mut Ui,
     plugin: PluginId,
     descriptor: Option<&PluginDescriptor>,
-    info: Option<&PluginInfo>,
+    facts: Option<super::hosted_loading::CardFacts>,
 ) {
     let vendor = descriptor
         .and_then(|descriptor| descriptor.vendor.as_deref())
         .filter(|vendor| !vendor.trim().is_empty())
         .unwrap_or("Unknown vendor");
     let format = match plugin {
-        PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
+        PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => "AU",
         PluginId::Vst2(_) => "VST2",
         PluginId::Vst3(_) => "VST3",
     };
     ui.label(theme::secondary(format!("{vendor} · {format}")));
-    let summary = info.map_or_else(
-        || String::from("Parameters — · Latency —"),
-        |info| {
-            format!(
-                "{} parameters · {:.1} ms latency",
-                info.parameters.len(),
-                1000.0 * f64::from(info.latency_frames) / info.sample_rate
-            )
-        },
-    );
-    ui.label(theme::secondary(summary));
+    if let Some(facts) = facts {
+        let noun = if facts.parameters == 1 {
+            "parameter"
+        } else {
+            "parameters"
+        };
+        ui.label(theme::secondary(format!(
+            "{} {noun} · {:.1} ms latency",
+            facts.parameters, facts.latency_ms
+        )));
+    }
 }
 
 impl ParameterCard {
@@ -298,23 +298,29 @@ fn parameter_cell(
         let writable = hosted::writable(parameter);
         let mut focus = None;
         let automation = automation.and_then(|(session, device)| {
-            let (slot, node) = session.hosted_device(device.track, device.id, device.plugin)?;
+            let (slot, _) = crate::devices_editor::parameter_device(
+                session,
+                device.track,
+                device.id,
+                device.plugin,
+            )?;
             if !writable
                 || !reading.value.is_finite()
-                || node["sidechainSource"]
-                    .as_i64()
-                    .is_some_and(|source| source >= 0)
+                || device.generation != session.stamp().generation
             {
                 return None;
             }
-            let (lane, resume) =
-                control_automation::lane_status(session, Some(device.track), |lane| {
+            let (lane, resume) = control_automation::lane_status(
+                session,
+                (device.track != ndms_session::TrackId::MASTER).then_some(device.track),
+                |lane| {
                     control_automation::named_slot(lane, slot.map_or(-1, |slot| slot as i64))
                         && lane["pluginParamId"]
                             .as_str()
                             .and_then(|id| device.plugin.automation_parameter_number(id))
                             == Some(parameter.id)
-                })?;
+                },
+            )?;
             let address = HostedFocus {
                 stamp: session.stamp(),
                 track: device.track,
@@ -340,7 +346,7 @@ fn parameter_cell(
                 );
                 change = knob.or(numeric.map(|value| value as f32));
                 if let Some((lane, resume, address)) = automation {
-                    let track = Some(address.track);
+                    let track = address.owner();
                     let stamp = address.stamp;
                     let resettable = parameter.default.is_finite()
                         && (parameter.min..=parameter.max).contains(&parameter.default);
@@ -444,5 +450,47 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
     (change, response)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
+    let prepared = PluginInfo {
+        descriptor: PluginDescriptor {
+            sidechain: None,
+            id: PluginId::Vst2(42),
+            name: "Delay".into(),
+            vendor: Some("Synthetic".into()),
+            version: 1,
+            category: None,
+            instrument: false,
+        },
+        sample_rate: 44_100.,
+        latency_frames: 441,
+        parameter_timing: ndms_plugins::ParameterTiming::BlockStart,
+        supports_offline_info: false,
+        instrument: false,
+        parameters: vec![],
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            info(
+                ui,
+                prepared.descriptor.id,
+                Some(&prepared.descriptor),
+                Some((&prepared).into()),
+            );
+        });
+    });
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    for text in ["Synthetic · VST2", "0 parameters · 10.0 ms latency"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().or(node.value()) == Some(text)),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests;

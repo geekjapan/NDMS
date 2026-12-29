@@ -9,9 +9,18 @@ use ndms_effects::Effect;
 use serde_json::json;
 
 use super::compact::{Controls, PERCENT, Scale};
-use super::{Gesture, Panel, oversampling, tabs};
+use super::{Gesture, Panel, oversampling, physical::Dial, tabs};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
 
+const MODELS: [&str; 7] = ["Clean", "Boost", "Blues", "Rock", "Lead", "Heavy", "Bass"];
+const CABINETS: [&str; 5] = [
+    "Match",
+    "1×12 Open",
+    "2×12 Combo",
+    "4×12 Closed",
+    "1×15 Bass",
+];
+const GATE: usize = 12;
 const GAIN: usize = 1;
 const MIDDLE: usize = 3;
 const CAB_ON: usize = 8;
@@ -26,13 +35,7 @@ const HEIGHT: f32 = 124.0;
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     response(ui, panel, &AMP);
-    controls.choice(
-        ui,
-        panel,
-        0,
-        "Model",
-        &["Clean", "Boost", "Blues", "Rock", "Lead", "Heavy", "Bass"],
-    );
+    controls.choice(ui, panel, 0, "Model", &MODELS);
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, 1, ("Gain", ""), Scale::Native, 1);
         controls.number(ui, panel, 2, ("Bass", ""), Scale::Native, 1);
@@ -42,12 +45,146 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Amp", "Cab", "Harmonics"]) {
-        1 => response(ui, panel, &CAB),
-        2 => harmonics_tab(ui, panel),
-        _ => {
-            response(ui, panel, &AMP);
-            oversampling(ui, panel, OVERSAMPLE, "OS");
+    let tab = tabs(ui, &["Amp", "Cab", "Harmonics"]);
+    let controls = Controls::new(panel);
+    panel.sections(
+        ui,
+        |ui, panel| match tab {
+            1 => {
+                response(ui, panel, &CAB);
+                controls.choice(ui, panel, 9, "Cabinet", &CABINETS);
+                controls.segments(ui, panel, 10, "Mic", &["Dyn", "Cond", "Ribbon"]);
+                controls.segments(ui, panel, 16, "Mic position", &["Cap", "Edge"]);
+                panel.dials(
+                    ui,
+                    &[Dial::new(DISTANCE, "Distance"), Dial::new(AXIS, "Axis")],
+                );
+            }
+            2 => {
+                harmonics_tab(ui, panel);
+                controls.toggle(ui, panel, 19, "Even only");
+            }
+            _ => {
+                response(ui, panel, &AMP);
+                oversampling(ui, panel, OVERSAMPLE, "OS");
+                controls.choice(ui, panel, 0, "Model", &MODELS);
+                panel.dials(ui, &[Dial::new(MID_FREQ, "Mid freq")]);
+                controls.number(ui, panel, MIDDLE, ("Middle", ""), Scale::Native, 1);
+            }
+        },
+        |ui, panel| {
+            match tab {
+                1 => {
+                    controls.toggle(ui, panel, CAB_ON, "Cabinet sim");
+                    let low = if panel.value(17) <= 0.005 {
+                        "Low cut · off"
+                    } else {
+                        "Low cut"
+                    };
+                    let high = if panel.value(18) >= 0.995 {
+                        "High cut · off"
+                    } else {
+                        "High cut"
+                    };
+                    panel.dials(ui, &[Dial::new(17, low), Dial::new(18, high)]);
+                }
+                2 => {
+                    output_levels(ui, panel, &controls, 20, 13);
+                    noise_gate(ui, panel, &controls);
+                }
+                _ => {
+                    ui.strong("Tone");
+                    if let Some(&alias) = panel.scope.get(15).filter(|db| db.is_finite()) {
+                        ui.label(if alias <= -119. {
+                            "Aliasing < −120 dBc".to_owned()
+                        } else {
+                            format!("Aliasing {alias:.0} dBc")
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 21, "Bright");
+                        controls.toggle(ui, panel, 22, "Deep");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for (index, label) in [(2, "Bass"), (4, "Treble"), (5, "Presence")] {
+                            controls.number(ui, panel, index, (label, ""), Scale::Native, 1);
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                controls.number(ui, panel, GAIN, ("Gain", ""), Scale::Native, 1);
+                controls.number(ui, panel, 7, ("Dry/wet %", "%"), PERCENT, 0);
+                controls.number(
+                    ui,
+                    panel,
+                    6,
+                    ("Output dB", "db"),
+                    Scale::Linear(2.4, -12.),
+                    1,
+                );
+            });
+        },
+    );
+}
+
+fn noise_gate(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let id = ui.id().with("last-gate");
+    let level = panel.value(GATE);
+    let mut enabled = level > 0.001;
+    let response = ui.checkbox(&mut enabled, "Noise gate");
+    controls.automation(ui, panel, GATE, &response, None);
+    if response.changed() {
+        if enabled {
+            panel.set(
+                GATE,
+                ui.data(|data| data.get_temp::<f64>(id)).unwrap_or(0.3),
+            );
+        } else {
+            ui.data_mut(|data| data.insert_temp(id, level));
+            panel.set(GATE, 0.);
+        }
+    }
+    if level > 0.001
+        && let Some(&gain) = panel.scope.get(14)
+    {
+        ui.label(if gain > 0.5 { "Gate open" } else { "Gate shut" });
+    }
+    panel.dials(
+        ui,
+        &[Dial::new(
+            GATE,
+            if level > 0.001 { "Gate" } else { "Gate · off" },
+        )],
+    );
+}
+
+pub(super) fn output_levels(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    auto: usize,
+    comp: usize,
+) {
+    controls.toggle(ui, panel, auto, "Auto-compensation");
+    if let Some(&gain) = panel.scope.get(comp) {
+        let db = |level: f32| {
+            if level > 1e-5 {
+                format!("{:.1} dB", 20. * level.log10())
+            } else {
+                "−∞ dB".to_owned()
+            }
+        };
+        ui.label(format!(
+            "In {} · Out {}",
+            db(panel.scope[0]),
+            db(panel.scope[1])
+        ));
+        if panel.value(auto) >= 0.5 {
+            ui.label(format!("Comp {gain:+.1} dB"));
         }
     }
 }

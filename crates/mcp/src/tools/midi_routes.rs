@@ -14,8 +14,7 @@ use serde_json::{Value, json};
 pub struct MidiRouteView {
     pub generation: u64,
     pub selected_inputs: Vec<SelectedMidiInput>,
-    pub selected_output: Option<SelectedMidiOutput>,
-    pub allow_output_edit: bool,
+    pub selected_outputs: Vec<SelectedMidiOutput>,
     pub allow_input_edit: bool,
     pub allow_role_edit: bool,
     pub allow_role_delete: bool,
@@ -26,10 +25,29 @@ pub struct SelectedMidiInput {
     /// Server-side project identifier. Never serialized in an MCP payload.
     pub project_uid: String,
     pub handle: u64,
-    pub available: bool,
+    pub name: String,
+    pub availability: MidiInputAvailability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MidiInputAvailability {
+    Available,
+    OverLimit,
+    Missing,
+    Ambiguous,
+}
+
+/// Use the same display rules for explicitly shared routes and activity.
+pub fn midi_input_name(name: &str) -> &str {
+    port_label(name, "Selected MIDI input")
 }
 
 impl SelectedMidiInput {
+    fn name(&self) -> &str {
+        midi_input_name(&self.name)
+    }
+
     fn handle(&self) -> String {
         format!("midi-input-{}", self.handle)
     }
@@ -50,9 +68,16 @@ pub struct SelectedMidiOutput {
     /// Stable host identifier kept inside the project and host.
     pub project_uid: String,
     pub handle: u64,
+    pub name: String,
+    pub allow_edit: bool,
 }
 
 impl SelectedMidiOutput {
+    fn name(&self) -> &str {
+        port_label(&self.name, OUTPUT_NAME)
+    }
+
+    // Local scripts have a separate grant that never includes hardware names.
     pub(crate) fn listing(&self) -> Value {
         json!([{"uid":self.handle(),"name":OUTPUT_NAME}])
     }
@@ -73,17 +98,20 @@ fn rows(value: &Value) -> &[Value] {
 }
 
 fn label(value: &Value, fallback: &str) -> String {
-    value
-        .as_str()
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 120
-                && !name
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-        })
-        .unwrap_or(fallback)
-        .to_owned()
+    port_label(value.as_str().unwrap_or_default(), fallback).to_owned()
+}
+
+fn port_label<'a>(name: &'a str, fallback: &'a str) -> &'a str {
+    if name.trim().is_empty()
+        || name.len() > 120
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        fallback
+    } else {
+        name
+    }
 }
 
 fn track_index(session: &ProjectSession, args: &Value) -> Result<(TrackId, usize), String> {
@@ -121,13 +149,13 @@ fn channel_label(mask: u16) -> String {
     }
 }
 
-struct PortView {
+struct PortView<'a> {
     handle: Option<String>,
-    name: Option<&'static str>,
-    available: bool,
+    name: Option<&'a str>,
+    availability: MidiInputAvailability,
 }
 
-fn port_view(view: &MidiRouteView, uid: &str) -> PortView {
+fn port_view<'a>(view: &'a MidiRouteView, uid: &str) -> PortView<'a> {
     if let Some(port) = view
         .selected_inputs
         .iter()
@@ -135,14 +163,14 @@ fn port_view(view: &MidiRouteView, uid: &str) -> PortView {
     {
         return PortView {
             handle: Some(port.handle()),
-            name: Some("Selected MIDI input"),
-            available: port.available,
+            name: Some(port.name()),
+            availability: port.availability,
         };
     }
     PortView {
         handle: None,
         name: None,
-        available: false,
+        availability: MidiInputAvailability::Missing,
     }
 }
 
@@ -156,12 +184,12 @@ fn input(view: &MidiRouteView, track: &Value) -> Value {
             let inputs = ports.iter().map(|port| {
                 let public = port_view(view, &port.uid);
                 json!({"uid":public.handle,"name":public.name,"channels":channels(port.channels),
-                    "availability":if public.available { "available" } else { "missing" }})
+                    "availability":public.availability})
             }).collect::<Vec<_>>();
             json!({
                 "uid":first.as_ref().and_then(|port| port.handle.as_deref()),
                 "channel":ports.first().map_or(0, |port| primary_channel(port.channels)),
-                "connected":first.is_some_and(|port| port.available),
+                "connected":first.is_some_and(|port| port.availability == MidiInputAvailability::Available),
                 "inputs":inputs,
             })
         }
@@ -180,9 +208,9 @@ fn visible_output<'a>(
     view: &'a MidiRouteView,
     destination: &Value,
 ) -> Option<&'a SelectedMidiOutput> {
-    view.selected_output
-        .as_ref()
-        .filter(|port| destination["outputUid"].as_str() == Some(&port.project_uid))
+    view.selected_outputs
+        .iter()
+        .find(|port| destination["outputUid"].as_str() == Some(&port.project_uid))
 }
 
 fn bound_output_status(
@@ -227,7 +255,7 @@ fn external_view(view: &MidiRouteView, manifest: &Value, track: &Value) -> Resul
         external_midi_route(manifest, settings).and_then(|route| visible_output(view, route));
     Ok(json!({
         "outputUid":port.filter(|_| role.is_none()).map(SelectedMidiOutput::handle),
-        "outputName":port.map(|_| OUTPUT_NAME),
+        "outputName":port.map(SelectedMidiOutput::name),
         "role":role.map(|role| label(&role["name"], "Output role")),
         "channel":channel_name(settings),
         "availability":external_status(view, manifest, settings),
@@ -258,7 +286,7 @@ fn output_roles(manifest: &Value, view: &MidiRouteView) -> Value {
                     .map(|id| role_handle(view.generation, id));
                 let port = visible_output(view, role);
                 json!({"id":handle,"name":label(&role["name"],"Output role"),
-            "outputUid":port.map(SelectedMidiOutput::handle),"outputName":port.map(|_| OUTPUT_NAME),
+            "outputUid":port.map(SelectedMidiOutput::handle),"outputName":port.map(SelectedMidiOutput::name),
             "availability":bound_output_status(view, role, "unbound"),
             "usedBy":followers(manifest, role)})
             })
@@ -283,7 +311,7 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
             MidiInputRouting::Ports(ports) => (false, 0, ports.iter().map(|port| {
                 let public = port_view(view, &port.uid);
                 json!({"key":public.handle,"name":public.name,"detail":channel_label(port.channels),
-                    "availability":if public.available { "available" } else { "missing" }})
+                    "availability":public.availability})
             }).collect()),
         };
         let legacy = [track["midiFrom"].clone()];
@@ -330,7 +358,7 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
                         .map(|id| format!("role:{}", role_handle(view.generation, id)))
                         .or_else(|| port.map(SelectedMidiOutput::handle)),
                     "name":role.map(|role| label(&role["name"], "Output role"))
-                        .or_else(|| port.map(|_| OUTPUT_NAME.to_owned())),
+                        .or_else(|| port.map(|port| port.name().to_owned())),
                     "detail":channel_name(external), "availability":availability,
                 })
             })
@@ -384,7 +412,9 @@ pub(crate) fn query(
                 .selected_inputs
                 .iter()
                 .map(|port| {
-                    json!({"uid":port.handle(),"name":"Selected MIDI input","available":port.available})
+                    json!({"uid":port.handle(),"name":port.name(),
+                        "available":port.availability == MidiInputAvailability::Available,
+                        "availability":port.availability})
                 })
                 .collect::<Vec<_>>();
             result["selectedInput"] = selected.first().cloned().unwrap_or(Value::Null);
@@ -398,11 +428,12 @@ pub(crate) fn query(
         ),
         "get_midi_routes" => Ok(routes(session, view, args)),
         "list_midi_output_roles" => Ok(output_roles(manifest, view)),
-        "list_midi_outputs" => view
-            .selected_output
-            .as_ref()
-            .map(SelectedMidiOutput::listing)
-            .ok_or_else(|| "MIDI output sharing is disabled".into()),
+        "list_midi_outputs" if !view.selected_outputs.is_empty() => Ok(json!(
+            view.selected_outputs
+                .iter()
+                .map(|port| { json!({"uid":port.handle(),"name":port.name()}) })
+                .collect::<Vec<_>>()
+        )),
         _ => Err("Unknown MIDI routing tool".into()),
     }
 }
@@ -420,6 +451,12 @@ fn requested_input(args: &Value, view: &MidiRouteView) -> Result<MidiInputRoutin
             .selected_inputs
             .iter()
             .find(|port| port.handle() == handle)
+            .filter(|port| {
+                matches!(
+                    port.availability,
+                    MidiInputAvailability::Available | MidiInputAvailability::OverLimit
+                )
+            })
             .ok_or("Unknown or unapproved MIDI input")?;
         Ok::<_, String>(MidiInputPort {
             uid: selected.project_uid.clone(),
@@ -567,28 +604,23 @@ pub(crate) fn edit_output(
     view: Option<&MidiRouteView>,
 ) -> Result<Value, String> {
     let view = view
-        .filter(|view| view.allow_output_edit && view_is_current(view, session))
+        .filter(|view| {
+            view_is_current(view, session)
+                && view.selected_outputs.iter().any(|port| port.allow_edit)
+        })
         .ok_or("MIDI output editing is disabled")?;
-    let selected = view
-        .selected_output
-        .as_ref()
-        .ok_or("MIDI output sharing is disabled")?;
-    let port = || -> Result<String, String> {
-        if args["outputUid"]
-            .as_str()
-            .is_some_and(|handle| selected.handle() == handle)
-        {
-            Ok(selected.project_uid.clone())
-        } else {
-            Err("Unknown or unapproved MIDI output".into())
-        }
+    let port = || {
+        view.selected_outputs
+            .iter()
+            .find(|port| port.allow_edit && args["outputUid"] == port.handle())
+            .ok_or("Unknown or unapproved MIDI output")
     };
     let manifest = session.document().manifest();
     let mut response = Value::Null;
     let command = match tool {
         "rebind_midi_output_role" => {
             let role = find_role(manifest, view, args)?;
-            let uid = port()?;
+            let selected = port()?;
             response = json!(followers(manifest, role));
             if args["preview"] == true {
                 return Ok(response);
@@ -596,26 +628,29 @@ pub(crate) fn edit_output(
             Command::EditMidiOutputRole {
                 edit: MidiOutputRoleEdit::Rebind {
                     id: role["id"].as_str().unwrap().into(),
-                    uid,
-                    name: OUTPUT_NAME.into(),
+                    uid: selected.project_uid.clone(),
+                    name: selected.name().into(),
                 },
             }
         }
         "set_external_midi" => {
+            let selected = port()?;
             let channel =
                 ExternalMidiDestination::parse_channel(args["channel"].as_str().unwrap_or("1"))?;
             Command::SetExternalMidi {
                 track: track_index(session, args)?.0,
                 destination: ExternalMidiDestination::Port {
-                    uid: port()?,
-                    name: OUTPUT_NAME.into(),
+                    uid: selected.project_uid.clone(),
+                    name: selected.name().into(),
                     channel,
                 },
             }
         }
         "set_external_midi_role" => {
             let role = find_role(manifest, view, args)?;
-            if bound_output_status(view, role, "unbound") == "missing" {
+            if bound_output_status(view, role, "unbound") == "missing"
+                || visible_output(view, role).is_some_and(|port| !port.allow_edit)
+            {
                 return Err("MIDI output role is bound to an unapproved port".into());
             }
             Command::SetExternalMidi {

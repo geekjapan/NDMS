@@ -84,6 +84,10 @@ impl EnvelopeControl {
             if envelope.stage == Stage::Decay && envelope.level <= self.stages.sustain + 1e-3 {
                 envelope.stage = Stage::Sustain;
             }
+            if self.stages.bends == [0.; 3] {
+                // Pentad starts a linear segment at the previous level, before its first step.
+                envelope.trace(self.stages.sustain);
+            }
             envelope.tick_tracked(&self.stages);
             if envelope.stage == Stage::Sustain {
                 envelope.level += (self.stages.sustain - envelope.level) * self.d;
@@ -364,6 +368,25 @@ impl Voice {
         self.amp_control = amp;
     }
 
+    pub(super) fn level(&self, fade_length: u32) -> f32 {
+        if !self.active {
+            return 0.;
+        }
+        let fade = if self.fade > 0 {
+            self.fade as f32 / fade_length as f32
+        } else {
+            1.
+        };
+        self.amp_env.level * self.velocity[0] * fade
+    }
+
+    pub(super) fn contour_positions(&mut self) -> [f32; 4] {
+        let [filter_stage, filter_progress] =
+            self.filter_env.rc_trace(self.filter_control.stages.sustain);
+        let [amp_stage, amp_progress] = self.amp_env.rc_trace(self.amp_control.stages.sustain);
+        [filter_stage, filter_progress, amp_stage, amp_progress]
+    }
+
     pub(super) fn prepare_block(&mut self, control: &VoiceControl) {
         if !self.active {
             return;
@@ -536,8 +559,9 @@ impl Voice {
             let sync = if control.hard_sync { wrapped } else { None };
             let (a, _) = self.osc[0].tick(step_a, c.width[0] + pwm * b, control.waves[0], sync);
             let [mix_a, mix_b, mix_noise] = frame.mix;
-            let mix = self.mixer.tick(mix_a * a + mix_b * b + mix_noise * noise);
+            let mix = mix_a * a + mix_b * b + mix_noise * noise;
             *mix_peak = mix_peak.max(mix.abs());
+            let mix = self.mixer.tick(mix);
             let filter = if audio_cutoff {
                 filter_for(c.cutoff + cutoff_mod * b)
             } else {

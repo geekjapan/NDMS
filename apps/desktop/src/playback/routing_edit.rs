@@ -57,10 +57,7 @@ impl RoutingEdit {
             return false;
         }
         if before == after {
-            let next = session.document();
-            return self.document.same_pattern_rows(next)
-                && (self.document.midi_map_rows() != next.midi_map_rows()
-                    || !self.document.same_controller_overrides(next));
+            return !self.document.same_track_sidecars(session.document());
         }
         let fold = |old: &Value, next: &Value| same_except(old, next, &["folded", "preview"]);
         same_except(before, after, &["tracks", "master"])
@@ -114,7 +111,14 @@ impl RoutingEdit {
             && same_except(
                 before,
                 after,
-                &["tracks", "transport", "master", "mixer", "session"],
+                &[
+                    "tracks",
+                    "transport",
+                    "master",
+                    "mixer",
+                    "session",
+                    "midiOutputRoles",
+                ],
             )
             && same_session(&before["session"], &after["session"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
@@ -122,10 +126,19 @@ impl RoutingEdit {
             && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
             && same_cv_links(&before["master"]["cvLinks"], &after["master"]["cvLinks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                // Replacing an External MIDI destination changes only its output wire.
+                let instrument = &old["instrument"];
+                if instrument != &next["instrument"]
+                    && (instrument["kind"] != 19
+                        || !same_except(instrument, &next["instrument"], &["externalMidi"]))
+                {
+                    return false;
+                }
                 same_except(
                     old,
                     next,
                     &[
+                        "instrument",
                         "volume",
                         "pan",
                         "mute",
@@ -206,7 +219,7 @@ impl RoutingEdit {
                 if crate::devices_editor::instrument_control_kind(next) != Some(kind) {
                     return false;
                 }
-                let same_source = if kind == 1 {
+                let same_source = if matches!(kind, 1 | 10) {
                     same_except(old, next, &["state", "sampler"])
                         && same_except(&old["sampler"], &next["sampler"], &["params"])
                 } else {
@@ -252,7 +265,10 @@ impl RoutingEdit {
                     Some(1) => old["audio"].is_null(),
                     _ => false,
                 };
-                if resized.is_some() || !playable_kind || !same_except(old, next, &["lengthBeats"])
+                let note_edit = track_kind == Some(1) && same_except(old, next, &["notes"]);
+                if resized.is_some()
+                    || !playable_kind
+                    || !(note_edit || same_except(old, next, &["lengthBeats"]))
                 {
                     return false;
                 }

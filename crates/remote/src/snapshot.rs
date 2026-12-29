@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use ndms_session::{DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    DeviceKind, ProjectSession, Stamp, TrackId, rack_layout::instrument_supports_mpe,
+};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 
@@ -45,9 +47,6 @@ impl Wire {
     }
 }
 
-const MAX_TRACKS: usize = 128;
-const MAX_SCENES: usize = 128;
-
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub(crate) stamp: Option<Stamp>,
@@ -70,17 +69,13 @@ struct Track {
 impl Catalog {
     pub(crate) fn from_session(session: &ProjectSession) -> Self {
         let manifest = session.document().manifest();
-        let scenes = manifest["sceneCount"]
-            .as_u64()
-            .unwrap_or(8)
-            .min(MAX_SCENES as u64) as usize;
+        let scenes = session.session_scene_count().unwrap_or_default();
         let sources = manifest["tracks"].as_array().map_or(&[][..], Vec::as_slice);
         let mut groups = group_members(session, sources);
-        let visible = &sources[..sources.len().min(MAX_TRACKS)];
-        let tracks = display_order(visible)
+        let tracks = display_order(sources)
             .into_iter()
             .filter_map(|index| {
-                let source = &visible[index];
+                let source = &sources[index];
                 let id = session.track_id(index)?;
                 let kind = match source["type"].as_i64().unwrap_or(0) {
                     1 if matches!(source["instrument"]["kind"].as_i64(), Some(4 | 12)) => "drum",
@@ -89,7 +84,7 @@ impl Catalog {
                     3 => "group",
                     _ => "audio",
                 };
-                let group = parent_group(visible, source).and_then(|i| session.track_id(i));
+                let group = parent_group(sources, source).and_then(|i| session.track_id(i));
                 let name = text(&source["name"], &format!("Track {}", index + 1));
                 let device = text(
                     &source["instrument"]["name"],
@@ -104,16 +99,11 @@ impl Catalog {
                 let pads = drum_pads(session, id, &source["instrument"], kind);
                 let mut row = json!({"id":id,"name":name,"kind":kind,"color":"#5470A2","dev":device,
                     "grp":group.map_or(json!(0), |group| json!(group)),"pads":pads});
-                if kind == "inst" && instrument_supports_mpe(&source["instrument"]) {
+                if kind == "inst" && instrument_supports_mpe(session.document(), index) {
                     row["mpe"] = json!(true);
                 }
                 let mut slots = vec![(0, 0.0, 0.0); scenes];
-                for slot in source["sessionSlots"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(MAX_SCENES)
-                {
+                for slot in source["sessionSlots"].as_array().into_iter().flatten() {
                     let index = slot["scene"].as_u64().unwrap_or(u64::MAX) as usize;
                     let length = slot["midiClip"]["lengthBeats"]
                         .as_f64()
@@ -310,15 +300,12 @@ fn display_order(tracks: &[Value]) -> Vec<usize> {
     order
 }
 
-// A group command applies to all its playable descendants. If the wire limit
-// hides any of them, leave the visible summary available but reject the command.
 fn group_members(
     session: &ProjectSession,
     tracks: &[Value],
 ) -> BTreeMap<usize, (Vec<TrackId>, bool)> {
     let mut groups: BTreeMap<_, _> = tracks
         .iter()
-        .take(MAX_TRACKS)
         .enumerate()
         .filter(|(_, track)| track["type"] == 3)
         .map(|(index, _)| (index, (Vec::new(), true)))
@@ -330,9 +317,7 @@ fn group_members(
         if matches!(track["type"].as_i64(), Some(2 | 3)) {
             continue;
         }
-        let id = (index < MAX_TRACKS)
-            .then(|| session.track_id(index))
-            .flatten();
+        let id = session.track_id(index);
         let mut child = track;
         for _ in 0..tracks.len() {
             let Some(parent) = parent_group(tracks, child) else {
@@ -352,14 +337,6 @@ fn group_members(
         }
     }
     groups
-}
-
-fn instrument_supports_mpe(instrument: &Value) -> bool {
-    // Same built-in support as the Rust engine's Nota ABI.
-    matches!(
-        instrument["kind"].as_i64(),
-        Some(0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
-    )
 }
 
 fn drum_pads(session: &ProjectSession, track: TrackId, instrument: &Value, kind: &str) -> Value {
@@ -558,7 +535,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         .as_array()
         .into_iter()
         .flatten()
-        .take(MAX_SCENES)
+        .take(128)
         .filter_map(|section| Some((text(&section["name"], ""), section["start"].as_f64()?)))
         .collect();
     let (loop_start, loop_end) = core
@@ -575,11 +552,10 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         "pos":(playhead * 1000.0).round() / 1000.0, "bpm":(transport.tempo().bpm_at(playhead) * 100.0).round() / 100.0,
         "ls":loop_start,"le":loop_end,"can":session.can_undo()});
     let mix = json!({"t":"mix","ch":mixer_rows,"m":master});
-    let ses = json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null});
-    let extras = if core.presentation_generation == stamp.generation {
-        core.extras.as_slice()
+    let mut extras = if core.presentation_generation == stamp.generation {
+        core.extras.clone()
     } else {
-        &[]
+        Vec::new()
     };
     let focus = core.focus.as_ref().filter(|(at, _)| *at == stamp);
     let focus_packet = focus.map_or_else(
@@ -592,43 +568,41 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         },
         |(_, focus)| focus.packet(session, &core.controls, &tracks),
     );
-    let mut presentation_session = extras.iter().find(|extra| extra["t"] == "ses").cloned();
-    if let Some(rows) = presentation_session
-        .as_mut()
-        .and_then(|ses| ses["tr"].as_array_mut())
-    {
-        rows.sort_by_cached_key(|row| {
-            slots
+    if let Some(ses) = extras.iter_mut().find(|extra| extra["t"] == "ses") {
+        if let Some(rows) = ses["tr"].as_array_mut() {
+            let order: BTreeMap<_, _> = slots
                 .iter()
-                .position(|slot| slot["id"] == row["id"])
-                .unwrap_or(usize::MAX)
-        });
-        for row in rows {
-            if let Some(group) = slots
-                .iter()
-                .find(|slots| slots.get("k").is_some() && slots["id"] == row["id"])
-            {
-                row["k"] = group["k"].clone();
-                if group["partial"] == true {
-                    row["partial"] = json!(true);
+                .enumerate()
+                .map(|(index, slot)| (slot["id"].as_u64(), index))
+                .collect();
+            rows.sort_by_cached_key(|row| {
+                order
+                    .get(&row["id"].as_u64())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            for row in rows {
+                if let Some(&index) = order.get(&row["id"].as_u64())
+                    && let Some(members) = slots[index].get("k")
+                {
+                    row["k"] = members.clone();
+                    if slots[index]["partial"] == true {
+                        row["partial"] = json!(true);
+                    }
                 }
             }
         }
+    } else {
+        extras.push(json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null}));
     }
-    let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for peer in core.connections.values() {
-        if let Some(device) = peer
-            .device
-            .as_deref()
-            .and_then(|id| core.pairing.device(id))
-            && let Some(track) = peer.selection.track
-        {
-            who.entry(json!(track).to_string())
-                .or_default()
-                .push(short_name(&device.name));
-        }
-    }
-    let who = json!({"t":"who","p":who});
+    let players = core
+        .connections
+        .iter()
+        .filter_map(|(&id, peer)| {
+            let device = core.pairing.device(peer.device.as_deref()?)?;
+            Some((id, peer.selection.track?, short_name(&device.name)))
+        })
+        .collect::<Vec<_>>();
     if core.connections.values().any(|peer| {
         peer.selection.screen == "CC"
             && peer
@@ -660,17 +634,21 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             "scenes":core.catalog.scenes,"sections":sections,"you":track.map_or(json!(0), |track| json!(track)),
             "follow":peer.selection.follow,"g":stamp.generation,"rev":stamp.revision,
             "access":if device.access == Access::Control { "control" } else { "play" }});
+        // Each phone sees the other players, including those on its own track.
+        let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &(id, track, name) in &players {
+            if id != connection {
+                who.entry(json!(track).to_string()).or_default().push(name);
+            }
+        }
         let mut packets = vec![
             project,
             focus_packet.clone(),
             tp.clone(),
             mix.clone(),
-            who.clone(),
+            json!({"t":"who","p":who}),
             json!({"t":"lit","id":track,"n":lit}),
         ];
-        if presentation_session.is_none() {
-            packets.push(ses.clone());
-        }
         packets.extend(
             extras
                 .iter()
@@ -686,20 +664,26 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                     Some("clips") => peer.selection.screen == "Scenes",
                     _ => true,
                 })
-                .map(|extra| {
-                    if extra["t"] == "ses" {
-                        presentation_session.as_ref().unwrap_or(extra).clone()
-                    } else {
-                        extra.clone()
-                    }
-                }),
+                .cloned(),
         );
         let mut macro_frame = None;
+        let phone = core
+            .phone
+            .as_ref()
+            .filter(|_| device.access == Access::Control);
+        if core.phone.is_some() {
+            let pending = phone.and_then(|p| p.pending.as_ref());
+            packets.push(json!({"t":"learn","on":pending.is_some(),"pend":pending}));
+        }
         if core.controls.stamp == Some(stamp) {
             match peer.selection.screen.as_str() {
                 "Macros" => {
                     let paged = peer.selection.macro_pages != 0;
-                    packets.push(peer.control_cursor.macros(&core.controls, track, paged));
+                    let mut packet = peer.control_cursor.macros(&core.controls, track, paged);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
                     if paged {
                         macro_frame = Some(peer.control_cursor.display(
                             &core.controls,
@@ -710,7 +694,13 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                         ));
                     }
                 }
-                "XY" => packets.push(crate::controls::xy(&core.controls, track)),
+                "XY" => {
+                    let mut packet = crate::controls::xy(&core.controls, track);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
+                }
                 _ => {}
             }
         }

@@ -5,37 +5,47 @@
 use eframe::egui::{self, Align2, ProgressBar, Shape, Stroke, Ui};
 use ndms_effects::orbit_lfo_preview;
 
-use super::Panel;
 use super::compact::{Controls, PERCENT, Scale};
+use super::{
+    Panel,
+    modulation::{Lfo, sections},
+    physical::Dial,
+};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
 
 const AMOUNT: usize = 1;
 const PHASE: usize = 4;
 
+const WAVES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "S&H"];
+const ORBIT: Lfo<16> = Lfo {
+    sync: 6,
+    bpm_slot: 8,
+    free: (0.01, 40.),
+    notes: [
+        ("4/1", 16.),
+        ("2/1", 8.),
+        ("1/1", 4.),
+        ("1/2D", 3.),
+        ("1/2", 2.),
+        ("1/2T", 4. / 3.),
+        ("1/4D", 1.5),
+        ("1/4", 1.),
+        ("1/4T", 2. / 3.),
+        ("1/8D", 0.75),
+        ("1/8", 0.5),
+        ("1/8T", 1. / 3.),
+        ("1/16D", 0.375),
+        ("1/16", 0.25),
+        ("1/16T", 1. / 6.),
+        ("1/32", 0.125),
+    ],
+};
+
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    motion(ui, panel, true);
-    controls.segments(
-        ui,
-        panel,
-        2,
-        "Waveform",
-        &["Sine", "Tri", "Saw", "Sqr", "S&H"],
-    );
+    motion(ui, panel);
+    controls.segments(ui, panel, 2, "Waveform", &WAVES);
     ui.horizontal_wrapped(|ui| {
-        if panel.value(6) >= 0.5 {
-            controls.choice(
-                ui,
-                panel,
-                7,
-                "Rate",
-                &[
-                    "4/1", "2/1", "1/1", "1/2D", "1/2", "1/2T", "1/4D", "1/4", "1/4T", "1/8D",
-                    "1/8", "1/8T", "1/16D", "1/16", "1/16T", "1/32",
-                ],
-            );
-        } else {
-            controls.number(ui, panel, 0, ("Rate Hz", "hz"), Scale::Log(0.01, 40.0), 2);
-        }
+        ORBIT.small(ui, panel, controls);
         controls.number(ui, panel, AMOUNT, ("Amount %", "%"), PERCENT, 0);
         controls.number(
             ui,
@@ -50,10 +60,87 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    motion(ui, panel, false);
+    let controls = Controls::new(panel);
+    sections(
+        ui,
+        panel,
+        |ui, panel| {
+            let degrees = panel.value(PHASE) * 360.;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if panel.card.value["bypassed"] == true {
+                    "Bypassed"
+                } else if degrees <= 15. || degrees >= 345. {
+                    "Tremolo"
+                } else if (degrees - 180.).abs() <= 15. {
+                    "Auto-pan"
+                } else {
+                    "Offset pan"
+                });
+                for (label, value) in [("0°", 0.), ("90°", 90.), ("180°", 180.)] {
+                    let button = ui.selectable_label(degrees.round() == value, label);
+                    controls.automation(ui, panel, PHASE, &button, None);
+                    if button.clicked() {
+                        panel.set(PHASE, value / 360.);
+                    }
+                }
+            });
+            motion(ui, panel);
+            controls.segments(ui, panel, 2, "Waveform", &WAVES);
+            panel.dials(
+                ui,
+                &[Dial::new(AMOUNT, "Amount"), Dial::new(PHASE, "Phase")],
+            );
+        },
+        |ui, panel, ()| {
+            let hz = ORBIT.hz(panel);
+            ui.label(format!("{hz:.2} Hz · Period {:.0} ms", 1000. / hz));
+            let scope = live_scope(panel);
+            for (i, channel, color) in [(0, "L", SOLO), (1, "R", AMBER)] {
+                let peak = scope.map_or(-120., |s| s[i + 1]);
+                let gain = scope.map_or(1., |s| s[i + 3]);
+                let db = if gain < 0.001 {
+                    "−∞".into()
+                } else if gain >= 0.9995 {
+                    "0.0".into()
+                } else {
+                    format!("{:.1}", 20. * gain.log10())
+                };
+                let label = if scope.is_some() {
+                    format!("Out {channel} · {db} dB")
+                } else {
+                    format!("{channel} · —")
+                };
+                ui.add(
+                    ProgressBar::new((peak + 60.) / 60.)
+                        .desired_width(ui.available_width())
+                        .fill(color)
+                        .text(label),
+                )
+                .on_hover_text(format!("Peak {peak:.1} dBFS"));
+            }
+            let shape = if (panel.value(2) * 4.).round() == 4. {
+                "Glide"
+            } else {
+                "Shape"
+            };
+            ORBIT.large(
+                ui,
+                panel,
+                &controls,
+                vec![Dial::new(3, shape), Dial::new(5, "Dry/wet")],
+            );
+        },
+    );
 }
 
-fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
+fn live_scope<'a>(panel: &'a Panel<'_>) -> Option<&'a [f32]> {
+    panel
+        .scope
+        .get(..32)
+        .filter(|s| panel.card.value["bypassed"] != true && s[7] > 0.)
+}
+
+fn motion(ui: &mut Ui, panel: &mut Panel<'_>) {
     let mut phase = panel.value(PHASE);
     let mut amount = panel.value(AMOUNT);
     if let Some(plot) = panel.plot(
@@ -78,10 +165,14 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
                 phase + f64::from(delta.x / plot.rect.width().max(120.0)),
             );
         }
-        let scope = panel.scope.get(..32).filter(|s| s[7] > 0.0);
+        let scope = live_scope(panel);
         let mut left = [1.0; 257];
         let mut right = [1.0; 257];
-        let mix = panel.value(5);
+        let mix = if panel.card.value["bypassed"] == true {
+            0.
+        } else {
+            panel.value(5)
+        };
         let cursor = orbit_lfo_preview(
             &[
                 0.0,
@@ -142,57 +233,29 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         panel.pad_fields(ui, &plot, [AMOUNT, PHASE]);
         ui.label(format!("Depth {:.0}% · Floor {floor} dB", amount * 100.0));
     }
-    if !small {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Phase {:.0}°", phase * 360.0));
-            for (label, value) in [("0°", 0.0), ("90°", 0.25), ("180°", 0.5)] {
-                if ui
-                    .selectable_label((phase - value).abs() < 0.002, label)
-                    .clicked()
-                {
-                    panel.set(PHASE, value);
-                }
-            }
-        });
-    }
 
-    if let Some(s) = panel.scope.get(..32).filter(|s| s[7] > 0.0) {
-        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 10.0));
+    let (pan, lo, hi) = live_scope(panel).map_or((0., 0., 0.), |s| (s[5], s[16], s[17]));
+    ui.horizontal(|ui| {
+        ui.colored_label(SOLO, "L");
+        let (_, rect) = ui.allocate_space(egui::vec2((ui.available_width() - 62.).max(1.), 14.));
         if ui.is_rect_visible(rect) {
-            let p = ui.painter().with_clip_rect(rect);
-            let pan_x = |pan: f32| egui::lerp(rect.x_range(), (pan.clamp(-1.0, 1.0) + 1.0) * 0.5);
-            let line = |from, to, stroke| {
-                p.line_segment(
-                    [
-                        egui::pos2(pan_x(from), rect.center().y),
-                        egui::pos2(pan_x(to), rect.center().y),
-                    ],
-                    stroke,
-                );
-            };
-            line(-1.0, 1.0, Stroke::new(1.0, LINE));
-            line(s[16], s[17], Stroke::new(3.0, MUTED));
-            p.circle_filled(egui::pos2(pan_x(s[5]), rect.center().y), 3.0, SOLO);
+            let p = ui.painter_at(rect);
+            let x = |v: f32| egui::lerp(rect.x_range(), (v.clamp(-1., 1.) + 1.) * 0.5);
+            p.hline(rect.x_range(), rect.center().y, Stroke::new(1., LINE));
+            p.hline(x(lo)..=x(hi), rect.center().y, Stroke::new(3., MUTED));
+            p.circle_filled(egui::pos2(x(pan), rect.center().y), 3., SOLO);
         }
-        if small {
-            return;
-        }
-        if s[7] > 0.0 {
-            ui.label(format!(
-                "{:.2} Hz · {:.0} ms · Pan {:+.0}%",
-                s[7],
-                2000.0 / s[7],
-                s[5] * 100.0
-            ));
-        }
-        for (channel, db, color) in [("L", s[1], SOLO), ("R", s[2], AMBER)] {
-            ui.add(
-                ProgressBar::new((db + 60.0) / 60.0)
-                    .fill(color)
-                    .text(format!("Out {channel} {db:.1} dB")),
-            );
-        }
-    }
+        ui.colored_label(AMBER, "R");
+        ui.label(if pan.abs() < 0.02 {
+            "C".into()
+        } else {
+            format!(
+                "{}{:.0}",
+                if pan < 0. { "L" } else { "R" },
+                pan.abs() * 100.
+            )
+        });
+    });
 }
 
 #[cfg(test)]

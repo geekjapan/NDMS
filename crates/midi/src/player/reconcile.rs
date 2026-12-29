@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline, Scheduled,
+    BendRoute, ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline,
+    Scheduled,
     clip::{Clock, snap_sample},
 };
 
@@ -119,6 +120,7 @@ struct Attack {
     role: u16,
     channel: u8,
     pitch: u8,
+    routed: bool,
     velocity: u32,
     expression: [Option<u32>; 3],
 }
@@ -126,6 +128,7 @@ struct Attack {
 #[derive(Clone, Copy)]
 pub(super) struct Held {
     key: Attack,
+    route: Option<BendRoute>,
     id: u64,
     off: f64,
     order: usize,
@@ -205,7 +208,9 @@ impl MidiTimeline {
             if out.len() == MAX_BLOCK_EVENTS {
                 return false;
             }
+            let route = self.bend_routes[note.id as usize];
             out.push(Held {
+                route,
                 key: Attack {
                     track: on.event.track,
                     clip: index.clip,
@@ -214,6 +219,7 @@ impl MidiTimeline {
                     role: on.event.role,
                     channel: on.event.channel,
                     pitch,
+                    routed: route.is_some(),
                     velocity: velocity.to_bits(),
                     expression: clip.expression_at(
                         note,
@@ -297,30 +303,48 @@ impl MidiPlayer {
         let mut before = previous.held.iter().copied().peekable();
         let mut after = self.held.iter().copied().peekable();
         while before.peek().is_some() || after.peek().is_some() {
+            let mut previous_route = None;
             let (held, down) = match (before.peek(), after.peek()) {
                 (Some(a), Some(b)) if a.key == b.key => {
                     if a.id != b.id {
                         timeline.edit.voices.push((b.id, a.id));
                     }
-                    before.next();
-                    after.next();
-                    continue;
+                    let old = before.next().unwrap();
+                    let new = after.next().unwrap();
+                    if old.route == new.route {
+                        continue;
+                    }
+                    previous_route = old.route;
+                    (new, true)
                 }
                 (Some(a), Some(b)) if a.key < b.key => (before.next().unwrap(), false),
                 (Some(_), None) => (before.next().unwrap(), false),
                 _ => (after.next().unwrap(), true),
             };
             if !down || snap_sample(held.off - phase) >= frame as f64 + 1.0 {
-                let expressions = if down { held.key.expression } else { [None; 3] };
-                if self.changes_at_edit.len() + 1 + expressions.iter().flatten().count() > available
-                {
+                let mut expressions = if down { held.key.expression } else { [None; 3] };
+                if let Some(route) = previous_route {
+                    // Re-send even a constant bend on output edits. Slide resumes
+                    // when a mapped bend stops occupying CC74.
+                    expressions[1] = None;
+                    if route.controller() != Some(74)
+                        || held.route.and_then(BendRoute::controller) == Some(74)
+                    {
+                        expressions[2] = None;
+                    }
+                }
+                let needed =
+                    usize::from(previous_route.is_none()) + expressions.iter().flatten().count();
+                if self.changes_at_edit.len() + needed > available {
                     timeline.edit.voices.clear();
                     timeline.edit.sources.clear();
                     self.clear_note_edit();
                     return false;
                 }
                 let edge = held.edge(down);
-                self.changes_at_edit.push((held.order, edge));
+                if previous_route.is_none() {
+                    self.changes_at_edit.push((held.order, edge));
+                }
                 for (dimension, value) in [
                     ExpressionDimension::Pitch,
                     ExpressionDimension::Pressure,

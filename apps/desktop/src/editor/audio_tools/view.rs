@@ -158,14 +158,14 @@ impl Viewport {
             self.first = f64::from(pos.x - bar.left() - thumb * 0.5) / scale;
         }
         self.first = self.first.clamp(0., limit);
-        ui.painter().rect_filled(bar, 2., WELL);
+        ui.painter().rect_filled(bar, 2., themed(WELL));
         ui.painter().rect_filled(
             Rect::from_min_size(pos2(left(self.first), bar.top() + 1.), vec2(thumb, 8.)),
             3.,
             if response.hovered() || response.dragged() {
-                MUTED
+                themed(MUTED)
             } else {
-                SUBTLE
+                themed(SUBTLE)
             },
         );
     }

@@ -19,6 +19,7 @@ pub(super) struct MappingState {
 
 struct Drag {
     stamp: Stamp,
+    resuming: Option<std::sync::Weak<ndms_project::ProjectDocument>>,
     solver: TempoMapping,
     beat: f64,
     press_x: f32,
@@ -108,6 +109,16 @@ impl MappingState {
                 !input.focused || input.key_pressed(egui::Key::Escape),
             )
         });
+        // Re-enabling the lane changes the revision without changing the document.
+        if let Some(drag) = &mut self.drag
+            && let Some(before) = drag.resuming.take()
+            && before.ptr_eq(&session.document_identity())
+            && session.tempo_automated()
+            && drag.stamp.generation == session.stamp().generation
+            && drag.stamp.revision.checked_add(1) == Some(session.stamp().revision)
+        {
+            drag.stamp = session.stamp();
+        }
         if cancel
             || self
                 .drag
@@ -183,6 +194,16 @@ impl MappingState {
         match Drag::begin(session, song, scale, beat, x) {
             Ok(mut drag) => {
                 if require_hit {
+                    if session.tempo_overridden()
+                        && let Some(index) =
+                            super::tempo_lane::lane_index(session.document().manifest())
+                    {
+                        commands.push(Command::ReenableBuiltinAutomation {
+                            track: None,
+                            index: Some(index),
+                        });
+                        drag.resuming = Some(session.document_identity());
+                    }
                     if let Some(pointer) = pointer {
                         drag.move_to(pointer.x, grid, arrangement.grid_settings.snap && !mods.alt);
                     }
@@ -204,7 +225,7 @@ impl MappingState {
         let x = scale.x(drag.beat);
         if canvas.x_range().contains(x) {
             let painter = ui.painter().with_clip_rect(canvas);
-            painter.vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+            painter.vline(x, canvas.y_range(), Stroke::new(1.0, themed(AMBER)));
             painter.text(
                 pos2((x + 4.0).min(canvas.right() - 172.0), canvas.top() + 4.0),
                 Align2::LEFT_TOP,
@@ -213,7 +234,7 @@ impl MappingState {
                     drag.preview.seconds, drag.preview.bpm_before, drag.preview.bpm_after
                 ),
                 numeric(11.0),
-                AMBER,
+                themed(AMBER),
             );
         }
     }
@@ -241,9 +262,6 @@ impl Drag {
         beat: f64,
         press_x: f32,
     ) -> Result<Self, String> {
-        if session.tempo_overridden() {
-            return Err("Re-enable tempo automation before mapping".into());
-        }
         session
             .validate_tempo_mapping_audio()
             .map_err(|e| e.to_string())?;
@@ -259,14 +277,15 @@ impl Drag {
         let (origin_seconds, pixels_per_second) = scale.time.map_or_else(
             || {
                 (
-                    song.tempo.seconds_at(scale.first),
-                    scale.pixels_per_beat * song.tempo.bpm_at(0.0) / 60.0,
+                    solver.original().seconds_at(scale.first),
+                    scale.pixels_per_beat * solver.original().bpm_at(0.0) / 60.0,
                 )
             },
             |axis| (axis.first_seconds, axis.pixels_per_second),
         );
         Ok(Self {
             stamp: session.stamp(),
+            resuming: None,
             solver,
             beat,
             press_x,

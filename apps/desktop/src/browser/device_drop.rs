@@ -2,12 +2,15 @@
 // Device drop placement follows Nota DeviceChainView.Drop.cs and DeviceInsertService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::{Arc, OnceLock};
+
 use eframe::egui::{self, Context, Rect, Response, Ui};
 use ndms_plugins::PluginId;
 use ndms_racks::RackKind;
 use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
+    Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit,
+    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
 };
 use serde_json::Value;
 
@@ -17,11 +20,21 @@ const REQUEST: &str = "browser-device-drop";
 
 type TaggedPatch = (PresetPatch, (String, String));
 
+type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
+
 #[derive(Clone)]
 pub(crate) enum Source {
     Builtin(DeviceKind, i32),
+    Rhythm(Arc<OnceLock<Result<PreparedFactoryKit, String>>>),
     Plugin(DeviceKind, PluginId, String),
+    PluginPreset {
+        stage: DeviceKind,
+        plugin_name: String,
+        preset_name: String,
+        state: Arc<ndms_plugins::PluginState>,
+    },
     Factory(&'static FactoryPreset),
+    Mosaic(&'static FactoryPreset, MosaicLoad),
     User(PresetPatch, String),
     SavedInstrument(crate::custom_devices::library::Drag),
 }
@@ -45,16 +58,19 @@ impl Source {
 
     pub(crate) fn stage(&self) -> DeviceKind {
         match self {
-            Self::Builtin(stage, _) | Self::Plugin(stage, _, _) => *stage,
-            Self::Factory(preset) => preset.kind,
+            Self::Builtin(stage, _)
+            | Self::Plugin(stage, _, _)
+            | Self::PluginPreset { stage, .. } => *stage,
+            Self::Factory(preset) | Self::Mosaic(preset, _) => preset.kind,
             Self::User(patch, _) => patch.kind,
-            Self::SavedInstrument(_) => DeviceKind::Instrument,
+            Self::SavedInstrument(_) | Self::Rhythm(_) => DeviceKind::Instrument,
         }
     }
 
     pub(crate) fn plugin(&self) -> Option<PluginId> {
         match self {
             Self::Plugin(_, id, _) => Some(*id),
+            Self::PluginPreset { state, .. } => Some(state.plugin_id()),
             _ => None,
         }
     }
@@ -62,15 +78,31 @@ impl Source {
     fn builtin(&self) -> Option<i32> {
         match self {
             Self::Builtin(_, kind) => Some(*kind),
-            Self::Factory(preset) => Some(preset.builtin_kind),
+            Self::Rhythm(_) => Some(12),
+            Self::Factory(preset) | Self::Mosaic(preset, _) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
-            Self::Plugin(..) | Self::SavedInstrument(_) => None,
+            Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
+    }
+
+    fn is_preset(&self) -> bool {
+        matches!(self, Self::Factory(_) | Self::Mosaic(..) | Self::User(..))
+    }
+
+    fn mosaic(&self) -> Result<Option<PreparedFactoryMosaicPreset>, String> {
+        if let Self::Mosaic(_, load) = self {
+            return load
+                .get()
+                .ok_or("Mosaic is still preparing samples.")?
+                .clone()
+                .map(Some);
+        }
+        Ok(None)
     }
 
     fn patch(&self) -> Result<Option<TaggedPatch>, String> {
         let preset = match self {
-            Self::Factory(preset) => (
+            Self::Factory(preset) | Self::Mosaic(preset, _) => (
                 preset
                     .placement_patch()
                     .ok_or("Factory preset is unavailable.")?,
@@ -82,7 +114,7 @@ impl Source {
         Ok(Some(preset))
     }
 
-    fn insert(
+    pub(super) fn insert(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -94,6 +126,20 @@ impl Source {
                 index: (*stage == DeviceKind::Audio).then_some(index),
                 plugin_id: *plugin_id,
                 name: name.clone(),
+            },
+            Self::PluginPreset {
+                stage,
+                plugin_name,
+                preset_name,
+                state,
+            } => Command::ApplyHostedPreset {
+                track,
+                index: (*stage == DeviceKind::Audio).then_some(index),
+                existing: None,
+                plugin_id: state.plugin_id(),
+                plugin_name: plugin_name.clone(),
+                preset_name: preset_name.clone(),
+                bytes: state.as_bytes().to_vec(),
             },
             Self::SavedInstrument(saved) => return saved.instrument_command(session, track),
             _ => Command::InsertDevice {
@@ -132,6 +178,7 @@ pub(crate) enum Target {
         rack: RackTarget,
     },
     Master,
+    NewAudioTrack,
     NewTrack {
         beat: f64,
         after: Option<TrackId>,
@@ -182,6 +229,27 @@ impl Target {
         }
     }
 
+    pub(super) fn preset_activation(
+        browser: &super::BrowserTarget<'_>,
+        stage: DeviceKind,
+    ) -> Option<Self> {
+        if browser.blocked {
+            return None;
+        }
+        if stage == DeviceKind::Instrument {
+            return Some(Self::NewTrack {
+                beat: 0.,
+                after: None,
+            });
+        }
+        if browser.master_selected {
+            return (stage == DeviceKind::Audio).then_some(Self::Master);
+        }
+        let track = browser.selected_track?;
+        let node = unfrozen_track_node(browser.session, track)?;
+        (stage == DeviceKind::Audio || node["type"] == 1).then_some(Self::track(track))
+    }
+
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
         let stage = source.stage();
         match self {
@@ -191,8 +259,14 @@ impl Target {
                 unfrozen_track_node(session, track).is_some() && rack.accepts(source)
             }
             Self::Master => {
-                stage == DeviceKind::Audio && source.builtin().is_some_and(|kind| kind != 28)
+                stage == DeviceKind::Audio
+                    && (source.plugin().is_some()
+                        || source.builtin().is_some_and(|kind| kind != 28))
             }
+            Self::NewAudioTrack => matches!(
+                source,
+                Source::Builtin(DeviceKind::Audio, _) | Source::Plugin(DeviceKind::Audio, ..)
+            ),
             Self::NewTrack { .. } => stage == DeviceKind::Instrument,
         }
     }
@@ -228,16 +302,85 @@ pub(crate) struct Plan {
 }
 
 impl Request {
-    fn queue(self, ctx: &Context) {
+    fn queue(mut self, ctx: &Context) {
+        if matches!(self.source, Source::Builtin(DeviceKind::Instrument, 12))
+            && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
+        {
+            let kit = Arc::new(OnceLock::new());
+            let worker = Arc::clone(&kit);
+            let repaint = ctx.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("ndms-rhythm-insert".into())
+                .spawn(move || {
+                    let result = FactoryKitRecipe::find(super::audition::DEFAULT_RHYTHM_KIT)
+                        .ok_or_else(|| "Default Rhythm kit not found.".to_owned())
+                        .and_then(|recipe| {
+                            recipe
+                                .prepare(|| Arc::strong_count(&worker) == 1)
+                                .map_err(|error| error.to_string())
+                        });
+                    let _ = worker.set(result);
+                    repaint.request_repaint();
+                })
+            {
+                let _ = kit.set(Err(error.to_string()));
+            }
+            self.source = Source::Rhythm(kit);
+        }
+        if let Source::Factory(row) = self.source
+            && row.kind == DeviceKind::Instrument
+            && row.builtin_kind == 17
+        {
+            let load = MosaicLoad::default();
+            let worker = Arc::downgrade(&load);
+            let repaint = ctx.clone();
+            let task = std::thread::Builder::new()
+                .name("browser-mosaic".into())
+                .spawn(move || {
+                    let prepared = ndms_session::factory_mosaic_presets()
+                        .iter()
+                        .find(|preset| preset.name == row.name())
+                        .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
+                        .and_then(|preset| {
+                            PreparedFactoryMosaicPreset::prepare(preset, || {
+                                worker.strong_count() == 0
+                            })
+                            .map_err(|error| error.to_string())
+                        });
+                    if let Some(load) = worker.upgrade() {
+                        let _ = load.set(prepared);
+                        repaint.request_repaint();
+                    }
+                });
+            if let Err(error) = task {
+                let _ = load.set(Err(error.to_string()));
+            }
+            self.source = Source::Mosaic(row, load);
+        }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
+        ctx.request_repaint();
     }
 
     pub(crate) fn take(ctx: &Context) -> Option<Self> {
-        ctx.data_mut(|data| data.remove_temp::<Option<Self>>(REQUEST.into()).flatten())
+        ctx.data_mut(|data| {
+            let request = data.get_temp_mut_or_default::<Option<Self>>(REQUEST.into());
+            if let Source::Rhythm(kit) = &request.as_ref()?.source {
+                kit.get()?;
+}
+            if matches!(request, Some(Self {source: Source::Mosaic(_, load), ..}) if load.get().is_none()) {
+                return None;
+            }
+            request.take()
+        })
     }
 
     pub(crate) fn plugin(&self) -> Option<PluginId> {
         self.source.plugin()
+    }
+
+    pub(crate) fn matches_plugin(&self, item: &ndms_plugins::PluginDescriptor) -> bool {
+        self.plugin() == Some(item.id)
+            && crate::settings::plugin_visibility::plugin_stage(item) == Some(self.source.stage())
     }
 
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
@@ -251,11 +394,25 @@ impl Request {
         let mut confirmation = None;
         let mut created_track = None;
         match self.target {
+            Target::NewAudioTrack => {
+                let reservation = session.reserve_track();
+                let track = reservation.id();
+                commands.push(Command::CreateReservedTrack {
+                    reservation,
+                    kind: TrackKind::Audio,
+                    name: "Audio".into(),
+                });
+                commands.push(self.source.insert(session, track, 0)?);
+                created_track = Some(track);
+            }
             Target::NewTrack { beat, after } => {
                 let reservation = session.reserve_track();
                 let track = reservation.id();
                 let name = match &self.source {
-                    Source::Plugin(_, _, name) => name.clone(),
+                    Source::Plugin(_, _, name)
+                    | Source::PluginPreset {
+                        plugin_name: name, ..
+                    } => name.clone(),
                     _ => TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
                 };
                 commands.push(Command::CreateReservedTrack {
@@ -265,11 +422,19 @@ impl Request {
                 });
                 commands.push(self.source.insert(session, track, 0)?);
                 self.apply_preset(track, 0, &mut commands)?;
-                commands.push(Command::CreateMidiClip {
-                    track,
-                    start_beat: beat,
-                    length_beats: 4.0,
-                });
+                if !matches!(
+                    self.source,
+                    Source::Factory(_)
+                        | Source::Mosaic(..)
+                        | Source::User(..)
+                        | Source::PluginPreset { .. }
+                ) {
+                    commands.push(Command::CreateMidiClip {
+                        track,
+                        start_beat: beat,
+                        length_beats: 4.0,
+                    });
+                }
                 if let Some(after) = after {
                     let index = session
                         .track_index(after)
@@ -282,10 +447,15 @@ impl Request {
                 created_track = Some(track);
             }
             Target::Master => {
-                let kind = self.source.builtin().expect("built-in Master effect");
-                commands.push(Command::AppendMasterBuiltinEffect {
-                    kind,
-                    preset: self.source.patch()?,
+                commands.push(match &self.source {
+                    Source::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
+                        plugin_id: *plugin_id,
+                        name: name.clone(),
+                    },
+                    _ => Command::AppendMasterBuiltinEffect {
+                        kind: self.source.builtin().expect("built-in Master effect"),
+                        preset: self.source.patch()?,
+                    },
                 });
             }
             Target::Rack { rack, .. } => {
@@ -366,9 +536,6 @@ impl Request {
         let current = &node["instrument"];
         let activation = matches!(placement, Placement::ActivateInstrument);
         let special = hosted(current) || current["kind"] == 20;
-        if special && !activation {
-            return Err("Drop onto an empty instrument track to keep the current hosted or Custom instrument.".into());
-        }
         if matches!(current["kind"].as_i64(), Some(3 | 4)) {
             let device = session
                 .device_id(track, DeviceKind::Instrument, 0)
@@ -390,7 +557,7 @@ impl Request {
             );
         }
         let empty = current.is_null() || current["kind"] == -2;
-        let same_preset_kind = matches!(&self.source, Source::Factory(_) | Source::User(..))
+        let same_preset_kind = self.source.is_preset()
             && current["kind"].as_i64() == self.source.builtin().map(i64::from);
         if !empty && !pristine_instrument(current) {
             *confirmation = Some("Replace the current instrument sound?");
@@ -408,7 +575,7 @@ impl Request {
             } else {
                 if !empty
                     && !pristine_instrument(current)
-                    && (activation || self.source.builtin().is_none())
+                    && (activation || special || self.source.builtin().is_none())
                 {
                     let device = session
                         .device_id(track, DeviceKind::Instrument, 0)
@@ -419,7 +586,7 @@ impl Request {
             }
         }
         self.apply_preset(track, 0, commands)?;
-        if activation && !empty {
+        if (activation || special) && !empty {
             let preview = session
                 .preview(self.stamp, commands)
                 .map_err(|error| error.to_string())?;
@@ -443,6 +610,18 @@ impl Request {
         index: usize,
         commands: &mut Vec<Command>,
     ) -> Result<(), String> {
+        if let Source::Rhythm(kit) = &self.source {
+            commands.push(Command::LoadFactoryKit {
+                track,
+                kit: kit.get().ok_or("Rhythm kit is still loading.")?.clone()?,
+            });
+        } else if let Some(preset) = self.source.mosaic()? {
+            commands.push(Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset,
+            });
+        }
         if let Some((patch, tag)) = self.source.patch()? {
             commands.push(Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace { track, index },
@@ -479,16 +658,59 @@ impl Request {
             return Err("The drop target no longer contains the same kind of rack.".into());
         }
 
-        if let (Source::Plugin(DeviceKind::Audio, plugin_id, _), RackPlacement::Chain(chain)) =
-            (&self.source, target.placement)
-        {
-            if rack.chains.get(chain).is_none() {
+        let mut push = |edit| commands.push(target.command(edit));
+        let free_pad = |pad: Option<u8>| {
+            let free = |note: &u8| {
+                rack.chains
+                    .iter()
+                    .all(|chain| chain.trigger != i32::from(*note))
+            };
+            match pad {
+                Some(note) => (36..100).contains(&note).then_some(note).filter(free),
+                None => (36..100).find(free),
+            }
+            .ok_or("No free drum pad is available at the drop position.")
+        };
+        if let Source::Plugin(stage, plugin_id, _) = self.source {
+            if let RackPlacement::Chain(index) = target.placement
+                && index >= rack.chains.len()
+            {
                 return Err("The rack chain no longer exists.".into());
             }
-            commands.push(target.command(RackEdit::AddHostedEffect {
-                chain,
-                plugin_id: *plugin_id,
-            }));
+            let next = rack.chains.len();
+            if stage == DeviceKind::Audio {
+                let chain = match target.placement {
+                    RackPlacement::Chain(index) => index,
+                    RackPlacement::NewChain { .. } => {
+                        push(RackEdit::AddChain {
+                            instrument_kind: None,
+                        });
+                        next
+                    }
+                };
+                push(RackEdit::AddHostedEffect { chain, plugin_id });
+                return Ok(());
+            }
+            // A plug-in adds a layer even on an occupied Instrument Rack row.
+            // On a drum pad it replaces the chain at the same trigger note.
+            let (chain, note) = match (target.kind, target.placement) {
+                (RackKind::Drum, RackPlacement::NewChain { pad }) => (next, Some(free_pad(pad)?)),
+                (RackKind::Drum, RackPlacement::Chain(index)) => {
+                    let trigger = rack.chains[index].trigger;
+                    if !(36..100).contains(&trigger) {
+                        return Err("Drop onto a pad in banks C1 to C4.".into());
+                    }
+                    *confirmation =
+                        Some("Replace this drum pad, including its effects and mappings?");
+                    push(RackEdit::RemoveChain { chain: index });
+                    (next - 1, Some(trigger as u8))
+                }
+                _ => (next, None),
+            };
+            push(RackEdit::AddHostedInstrumentChain { plugin_id });
+            if let Some(note) = note {
+                push(RackEdit::SetChainTrigger { chain, note });
+            }
             return Ok(());
         }
 
@@ -498,7 +720,6 @@ impl Request {
             .builtin()
             .expect("accepted built-in rack device");
         let instrument = stage == DeviceKind::Instrument;
-        let mut push = |edit| commands.push(target.command(edit));
         let (chain, slot) = match target.placement {
             RackPlacement::NewChain { pad } => {
                 let chain = rack.chains.len();
@@ -506,16 +727,7 @@ impl Request {
                     instrument_kind: instrument.then_some(builtin),
                 });
                 if target.kind == RackKind::Drum {
-                    let free = |note| {
-                        rack.chains
-                            .iter()
-                            .all(|chain| chain.trigger != i32::from(note))
-                    };
-                    let note = match pad {
-                        Some(note) => free(note).then_some(note),
-                        None => (36..100).find(|note| free(*note)),
-                    }
-                    .ok_or("No free drum pad is available at the drop position.")?;
+                    let note = free_pad(pad)?;
                     push(RackEdit::SetChainTrigger { chain, note });
                 }
                 (chain, 0)
@@ -549,8 +761,7 @@ impl Request {
                         *confirmation = Some("Replace the instrument on this rack chain?");
                     }
                     let same_preset_kind =
-                        matches!(self.source, Source::Factory(_) | Source::User(..))
-                            && current.instrument.kind == builtin;
+                        self.source.is_preset() && current.instrument.kind == builtin;
                     if !same_preset_kind {
                         push(RackEdit::SetChainInstrument {
                             chain,
@@ -573,7 +784,16 @@ impl Request {
                 builtin_kind: builtin,
             });
         }
-        if let Some((mut patch, _)) = self.source.patch()? {
+        if let Some(preset) = self.source.mosaic()? {
+            push(RackEdit::LoadMosaicPreset { chain, preset });
+        } else if let Some((mut patch, _)) = self.source.patch()? {
+            if let Some(preset) = patch.sampler() {
+                push(RackEdit::LoadSamplerPreset {
+                    chain,
+                    preset: preset.clone(),
+                });
+                return Ok(());
+            }
             let source = patch.grain_source.take();
             let sample = patch.grain_sample.take();
             if (source.is_some() || sample.is_some()) && !(instrument && builtin == 10) {
@@ -605,17 +825,23 @@ impl Request {
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
         let Some(kind) = source.builtin() else {
-            return matches!(source, Source::Plugin(DeviceKind::Audio, ..))
-                && self.kind == RackKind::Audio
-                && self.outer_chain.is_none()
-                && matches!(self.placement, RackPlacement::Chain(_));
+            return match source {
+                Source::Plugin(DeviceKind::Instrument, ..) => {
+                    matches!(self.kind, RackKind::Instrument | RackKind::Drum)
+                }
+                Source::Plugin(DeviceKind::Audio, ..) => {
+                    self.kind == RackKind::Audio && self.outer_chain.is_none()
+                }
+                _ => false,
+            };
         };
         match (self.kind, source.stage()) {
             (RackKind::Instrument | RackKind::Drum, DeviceKind::Instrument) => {
                 !matches!(kind, 3 | 19 | 20) && (kind != 4 || self.kind == RackKind::Instrument)
             }
             (RackKind::Audio | RackKind::Instrument | RackKind::Drum, DeviceKind::Audio) => {
-                !matches!(kind, 5 | 28)
+                kind != 5
+                    && (kind != 28 || matches!(source, Source::Builtin(..)))
                     && (self.kind != RackKind::Drum
                         || matches!(self.placement, RackPlacement::Chain(_)))
             }
@@ -662,6 +888,11 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
+    if matches!(target, Target::NewTrack { .. })
+        && super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp())
+    {
+        return true;
+    }
     if matches!(target, Target::Master) && TrackDrop::drop_on(ui, rect, session, TrackId::MASTER) {
         highlight(ui, rect, insert_at);
         return true;
@@ -691,6 +922,9 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
+    if super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp()) {
+        return true;
+    }
     if TrackDrop::drop_on(ui, rect, session, track) {
         highlight(ui, rect, None);
         return true;
@@ -699,8 +933,10 @@ pub(crate) fn timeline_drop(
         return false;
     };
     let target = if drag.source.stage() == DeviceKind::Instrument
-        && track_node(session, track).is_some_and(|node| node["type"] != 1)
-    {
+        && track_node(session, track).is_some_and(|node| {
+            node["type"] != 1
+                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+        }) {
         Target::NewTrack {
             beat,
             after: place_after.then_some(track),
@@ -776,6 +1012,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn f1647_effect_on_empty_rack_creates_one_bypassed_chain_in_one_edit() {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,"tracks":[{"type":0,"devices":[{"builtinKind":5}]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let plugin = PluginId::Vst2(42);
+        let request = Request {
+            stamp: session.stamp(),
+            source: Source::Plugin(DeviceKind::Audio, plugin, "Fixture".into()),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: RackKind::Audio,
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+            },
+        };
+        let plan = request.plan(&session).unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let inserted = session.rack_state(device).unwrap();
+        assert_eq!(inserted.chains.len(), 1);
+        let effect = &inserted.chains[0].effects[0];
+        assert_eq!(effect.plugin_id, plugin.to_string());
+        assert!(effect.bypassed);
+        session.undo(session.stamp()).unwrap();
+        assert!(session.rack_state(device).unwrap().chains.is_empty());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), inserted);
+    }
+
+    #[test]
+    fn f1814_delayed_rhythm_preparation_cannot_edit_a_newer_revision() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let target = Target::NewTrack {
+            beat: 0.,
+            after: None,
+        };
+        Source::Builtin(DeviceKind::Instrument, 12).queue(&ctx, session.stamp(), target);
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let request = loop {
+            if let Some(request) = Request::take(&ctx) {
+                break request;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(request.plan(&session).is_err());
+        assert!(session.track_id(0).is_none());
+        assert!(Request::take(&ctx).is_none());
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+    }
+
+    #[test]
     fn applying_a_grain_preset_to_a_new_drum_pad_is_one_edit() {
         use ndms_session::preset::{GrainSource, factory_catalog};
 
@@ -827,6 +1128,45 @@ mod tests {
         assert_eq!(session.document().manifest(), &before);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.rack_state(device).unwrap(), rack);
+    }
+
+    #[test]
+    fn f2356_drop_custom_audio_on_instrument_rack_appends_an_unapproved_effect() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 3 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let before = session.rack_state(device).unwrap();
+        let plan = Request {
+            stamp: session.stamp(),
+            source: Source::Builtin(DeviceKind::Audio, 28),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: RackKind::Instrument,
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+            },
+        }
+        .plan(&session)
+        .unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let after = session.rack_state(device).unwrap();
+        let child = &after.chains[before.chains.len()].effects[0];
+        assert_eq!(child.kind, 28);
+        let mut approvals = crate::custom_devices::Approvals::default();
+        assert_eq!(approvals.reviews(&session).pending.len(), 1);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), after);
     }
 
     #[test]

@@ -27,7 +27,7 @@ impl Grants {
             );
             ui.checkbox(
                 &mut self.permissions.edit_project,
-                "Let MCP clients insert and replace catalog plug-ins and edit shared parameters",
+                "Let MCP clients insert and replace catalog plug-ins and edit shared parameters and sidechains",
             );
             ui.checkbox(
                 &mut self.permissions.saved_state,

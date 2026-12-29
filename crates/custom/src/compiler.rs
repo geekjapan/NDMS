@@ -107,7 +107,8 @@ pub fn nota_audio_fingerprint(source: &str) -> Result<[u8; 32], Diagnostic> {
     Ok(program.source_fingerprint)
 }
 
-fn compile_nota_audio(source: &str) -> Result<Vec<u8>, Diagnostic> {
+/// Compile a single-entry audio effect using Nota ea4778c2's source map.
+pub fn compile_nota_audio(source: &str) -> Result<Vec<u8>, Diagnostic> {
     compile_program(source, &[], None, false)
 }
 

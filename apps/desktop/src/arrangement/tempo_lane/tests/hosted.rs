@@ -9,18 +9,24 @@ const PLUGIN: PluginId = PluginId::Vst2(0x4e444d53);
 struct Panel {
     ui: Harness,
     effects: Vec<ApprovedHostedAutomation>,
+    instrument: Option<crate::playback::HostedAutomation>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     card: Option<card::Fixture>,
 }
 
 impl Panel {
     fn new() -> Self {
+        Self::with_manifest(|_| {})
+    }
+
+    fn with_manifest(configure: impl FnOnce(&mut Value)) -> Self {
         let doc = ProjectDocument::new();
         let mut manifest = doc.manifest().clone();
         let effect = json!({"builtinKind":-1,"pluginId":PLUGIN,"bypassed":false});
         manifest["tracks"] = json!([{"name":"Channel","type":1,"devices":[effect.clone()],
             "instrument":{"kind":-1,"pluginId":PLUGIN,"bypassed":true}}]);
         manifest["master"] = json!({"devices":[effect]});
+        configure(&mut manifest);
         let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
         ui.app
             .workspace
@@ -54,6 +60,7 @@ impl Panel {
         Self {
             ui,
             effects,
+            instrument: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             card: None,
         }
@@ -71,7 +78,13 @@ impl Panel {
             },
             |ctx| {
                 let ws = self.ui.app.workspace.as_mut().unwrap();
-                ws.arrangement.lanes.approved.clone_from(&self.effects);
+                ws.arrangement.lanes.approved = self
+                    .effects
+                    .iter()
+                    .cloned()
+                    .map(crate::playback::HostedAutomation::Effect)
+                    .chain(self.instrument.clone())
+                    .collect();
                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let Some(card) = &self.card {
                     ws.arrangement
@@ -436,4 +449,204 @@ fn a_long_parameter_list_is_filtered_past_the_viewport_and_escape_keeps_the_targ
     assert!(!visible(&after, "Filter parameters"));
     assert!(visible(&after, "Channel automation · Volume"));
     assert!(!panel.ui.session().can_undo());
+}
+
+#[test]
+fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
+    for sidechain in [false, true] {
+        let mut panel = Panel::with_manifest(|manifest| {
+            if sidechain {
+                manifest["tracks"][0]["devices"][0]["sidechainSource"] = json!(1);
+                manifest["tracks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":0}));
+            }
+        });
+        let focus = crate::devices_editor::HostedFocus {
+            track: panel.ui.session().track_id(0).unwrap(),
+            stamp: panel.ui.session().stamp(),
+            device: panel.device(),
+            plugin: PLUGIN,
+            parameter: 77,
+            name: "Cutoff".into(),
+            normalized: 0.4,
+        };
+        let workspace = panel.ui.app.workspace.as_mut().unwrap();
+        assert!(
+            workspace
+                .arrangement
+                .follow_hosted_control(&workspace.session, focus)
+        );
+        let at = panel.find("Channel automation · Cutoff");
+        assert!(!panel.ui.session().can_undo());
+        panel.double_click(at);
+        let edited = panel.ui.session().document().manifest().clone();
+        let lane = &edited["tracks"][0]["automation"][0];
+        assert_eq!(lane["pluginParamId"], "vst2-p77", "sidechain {sidechain}");
+        assert_eq!(lane["points"][0]["value"], 0.5);
+        panel.filter("Channel", "cUto");
+        panel.select("Cutoff · 77, automated");
+        panel.double_click(at);
+        let empty = panel.ui.session().document().manifest().clone();
+        assert_eq!(empty["tracks"][0]["automation"][0]["points"], json!([]));
+        assert_eq!(
+            empty["tracks"][0]["devices"],
+            edited["tracks"][0]["devices"]
+        );
+        panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+        assert_eq!(panel.ui.session().document().manifest(), &edited);
+        panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
+        assert_eq!(panel.ui.session().document().manifest(), &empty);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod vst;
+
+#[test]
+fn f1016_master_focus_replaces_tempo_and_respects_hidden_lanes() {
+    let mut panel = Panel::with_manifest(|manifest| {
+        manifest["master"]["automation"] =
+            json!([{"target":6,"points":[{"beat":0.,"value":120.}]}]);
+        manifest["master"]["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"builtinKind":4}));
+    });
+    let focus = crate::devices_editor::HostedFocus {
+        track: ndms_session::TrackId::MASTER,
+        stamp: panel.ui.session().stamp(),
+        device: panel.ui.session().master_audio_device_id(0).unwrap(),
+        plugin: PLUGIN,
+        parameter: 95,
+        name: "Mix".into(),
+        normalized: 0.25,
+    };
+    panel.find("Master tempo automation lane");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(
+        ws.arrangement
+            .follow_hosted_control(&ws.session, focus.clone())
+    );
+    panel.find("Master automation · Mix");
+    panel.find("Channel automation · Volume");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(ws.arrangement.follow_automation_control(
+        &ws.session,
+        &ws.song,
+        ndms_session::AutomationTarget::MasterDevice { index: 1, param: 0 }
+    ));
+    panel.find("Master automation · Gain");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.set_automation_mode(false);
+    assert!(
+        !ws.arrangement
+            .follow_hosted_control(&ws.session, focus.clone())
+    );
+    assert!(ws.arrangement.reveal_hosted_control(&ws.session, focus));
+    assert!(ws.arrangement.master_selected);
+    assert!(!ws.session.can_undo());
+    let at = panel.find("Master automation · Mix");
+    panel.double_click(at);
+    let edited = panel.ui.session().document().manifest();
+    assert_eq!(edited["master"]["automation"][0]["target"], 6);
+    assert_eq!(
+        edited["master"]["automation"][1]["pluginParamId"],
+        "vst2-p95"
+    );
+    assert!(edited["tracks"][0]["automation"].is_null());
+}
+
+#[test]
+fn f0988_return_filter_and_touch_edit_the_same_lane_without_changing_other_owners() {
+    let mut panel = Panel::with_manifest(|manifest| {
+        let track = &mut manifest["tracks"][0];
+        track["type"] = json!(2);
+        track.as_object_mut().unwrap().remove("instrument");
+        track["name"] = json!("Echo");
+        track["automation"] = json!([{"target":3,"deviceIndex":0,"pluginParamId":"95",
+            "points":[{"beat":1,"value":0.2}],"metadata":"retain"}]);
+    });
+    let before = panel.ui.session().document().manifest().clone();
+    panel.filter("Echo", "mix");
+    panel.select("Mix · 95, automated");
+    let at = panel.find("Echo automation · Mix");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    let track = ws.session.track_id(0).unwrap();
+    let focus = crate::devices_editor::HostedFocus {
+        track,
+        stamp: ws.session.stamp(),
+        device: ws.session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        plugin: PLUGIN,
+        parameter: 95,
+        name: "Mix".into(),
+        normalized: 0.5,
+    };
+    assert!(
+        ws.arrangement
+            .follow_hosted_control(&ws.session, focus.clone())
+    );
+    assert!(!ws.session.can_undo());
+    panel.double_click(at);
+    let after = panel.ui.session().document().manifest().clone();
+    assert_eq!(before["master"], after["master"]);
+    let lanes = &after["tracks"][0]["automation"];
+    assert_eq!(lanes.as_array().unwrap().len(), 1);
+    assert_eq!(lanes[0]["points"].as_array().unwrap().len(), 2);
+    assert_eq!(lanes[0]["pluginParamId"], "95");
+    assert_eq!(lanes[0]["metadata"], "retain");
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(!ws.arrangement.follow_hosted_control(&ws.session, focus));
+    panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+    assert_eq!(panel.ui.session().document().manifest(), &before);
+    panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
+    assert_eq!(panel.ui.session().document().manifest(), &after);
+}
+
+#[test]
+fn f1016_touch_during_drag_keeps_only_the_exact_parameter_even_if_names_match() {
+    for parameter in [77, 43] {
+        let mut panel = Panel::new();
+        panel.filter("Channel", "Cutoff");
+        panel.select("Cutoff · 77");
+        let at = panel.find("Channel automation · Cutoff");
+        panel.double_click(at);
+        let before = panel.ui.session().document().manifest().clone();
+        let to = at + vec2(32., 12.);
+        panel.ui.time += 1.;
+        panel.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, PointerButton::Primary, true, Modifiers::NONE),
+        ]);
+        panel.frame(vec![Event::PointerMoved(to)]);
+        let focus = crate::devices_editor::HostedFocus {
+            stamp: panel.ui.session().stamp(),
+            track: panel.ui.session().track_id(0).unwrap(),
+            device: panel.device(),
+            plugin: PLUGIN,
+            parameter,
+            name: "Cutoff".into(),
+            normalized: 0.25,
+        };
+        let ws = panel.ui.app.workspace.as_mut().unwrap();
+        assert!(ws.arrangement.follow_hosted_control(&ws.session, focus));
+        panel.frame(vec![pointer(
+            to,
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )]);
+        let after = panel.ui.session().document().manifest();
+        if parameter == 77 {
+            let lanes = &after["tracks"][0]["automation"];
+            assert_eq!(lanes.as_array().unwrap().len(), 1);
+            assert_eq!(lanes[0]["pluginParamId"], "vst2-p77");
+            assert!(lanes[0]["points"][0]["value"].as_f64().unwrap() < 0.5);
+            panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+            assert_eq!(panel.ui.session().document().manifest(), &before);
+        } else {
+            assert_eq!(after, &before);
+        }
+    }
 }

@@ -5,7 +5,7 @@
 mod catalog;
 pub mod faceplate;
 mod lower;
-pub use catalog::{Signal, list};
+pub use catalog::{Definition, Port, Signal, definitions, list};
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,7 +44,7 @@ struct Metadata {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct Block {
     pub id: String,
     #[serde(rename = "type")]
@@ -67,7 +67,7 @@ impl Block {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, Hash)]
 pub struct Wire {
     pub from: String,
     pub to: String,
@@ -241,6 +241,12 @@ impl DevicePatch {
         Ok(ports)
     }
 
+    /// The same DSP source that the compiler receives before binding the patch fingerprint.
+    pub fn to_code(&self) -> Result<String, Diagnostic> {
+        let kind = catalog::kind(&self.kind).map_err(error)?;
+        Ok(lower::lower(self, kind)?.text)
+    }
+
     pub fn name(&self) -> &str {
         if self.meta.name.is_empty() {
             "Custom"
@@ -248,6 +254,26 @@ impl DevicePatch {
             &self.meta.name
         }
     }
+}
+
+/// Rebuild an inspected program, preserving the source map of imported effects.
+pub fn compile_saved(
+    source: &str,
+    prior_slots: &[u32],
+    fingerprint: &[u8; 32],
+) -> Result<(Vec<u8>, ndms_custom::ProgramDescription), Diagnostic> {
+    let bytes = compile(source, prior_slots)?;
+    let program = ndms_custom::inspect_bytes(&bytes).map_err(|e| error(e.to_string()))?;
+    if program.source_fingerprint != *fingerprint
+        && program.kind == ndms_custom::Kind::Audio
+        && prior_slots.is_empty()
+        && let Ok(legacy) = compiler::compile_nota_audio(source)
+        && let Ok(description) = ndms_custom::inspect_bytes(&legacy)
+        && description.source_fingerprint == *fingerprint
+    {
+        return Ok((legacy, description));
+    }
+    Ok((bytes, program))
 }
 
 /// Compiles DSP text or a Nota v1 device patch with the same NCDP verifier and stable slots.

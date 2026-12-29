@@ -3,7 +3,7 @@
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, TwinSeq.
 
 use crate::InstrumentError;
-use crate::dsp::steps;
+use crate::dsp::{Held, Key, steps};
 use crate::pentad::dsp::hash32;
 
 use super::parameters::{Global, Values, from_legacy};
@@ -20,7 +20,7 @@ pub(super) const PATTERN_BYTES: usize = 1 + STEPS * STEP_BYTES + LANES * MOTION_
 const RATES: [f64; 6] = [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
 const PATTERN_SET_BYTES: usize = 4 + 8 * PATTERN_BYTES;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Step {
     pub(super) notes: [u8; NOTES],
     pub(super) count: usize,
@@ -39,7 +39,7 @@ impl Default for Step {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Lane {
     pub(super) target: Option<usize>,
     pub(super) smooth: bool,
@@ -56,7 +56,7 @@ impl Default for Lane {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Pattern {
     pub(super) length: usize,
     pub(super) steps: [Step; STEPS],
@@ -73,6 +73,7 @@ impl Default for Pattern {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct Patterns(pub(super) [Pattern; 8]);
 
 impl Default for Patterns {
@@ -178,8 +179,10 @@ pub(super) struct Sequence {
     arp: bool,
     enabled: bool,
     latch: bool,
+    arp_hold: bool,
     transpose: bool,
     selected_pattern: usize,
+    step_pattern: Option<usize>,
     active_pattern: usize,
     pattern_start: i64,
     play_step: Option<usize>,
@@ -193,7 +196,8 @@ pub(super) struct Sequence {
     arp_gate: f64,
     keys: [Option<u8>; 32],
     key_count: usize,
-    key_down: [bool; 128],
+    arp_down: Held<128>,
+    transpose_down: Held<128>,
     arp_velocity: f32,
     transposed: i16,
     arp_start: i64,
@@ -217,13 +221,11 @@ impl Sequence {
             patterns,
             arp,
             enabled: read(Global::GSeqOn) >= 0.5,
-            latch: read(if arp {
-                Global::GArpHold
-            } else {
-                Global::GSeqLatch
-            }) >= 0.5,
+            latch: read(Global::GSeqLatch) >= 0.5,
+            arp_hold: read(Global::GArpHold) >= 0.5,
             transpose: read(Global::GSeqTranspose) >= 0.5,
             selected_pattern: steps(read(Global::GSeqPattern), 7.0),
+            step_pattern: None,
             // Nota uses pattern 0 for key transposition until the sequencer first runs.
             active_pattern: 0,
             pattern_start: 0,
@@ -238,7 +240,8 @@ impl Sequence {
             arp_gate: f64::from(read(Global::GArpGate)).max(0.05),
             keys: [None; 32],
             key_count: 0,
-            key_down: [false; 128],
+            arp_down: Held::default(),
+            transpose_down: Held::default(),
             arp_velocity: 0.8,
             transposed: 0,
             arp_start: 0,
@@ -255,7 +258,8 @@ impl Sequence {
         }
     }
 
-    pub(super) fn press(&mut self, pitch: u8, velocity: f32, playing: bool, tempo: f64) -> bool {
+    pub(super) fn press(&mut self, key: Key, velocity: f32, playing: bool, tempo: f64) -> bool {
+        let pitch = key.pitch;
         if !self.enabled || tempo <= 1.0 || pitch > 127 {
             return false;
         }
@@ -269,7 +273,7 @@ impl Sequence {
             self.arp_start = 0;
         }
         if self.arp {
-            if self.latch && !self.key_down.contains(&true) {
+            if self.arp_hold && self.arp_down.last().is_none() {
                 self.key_count = 0;
                 self.keys.fill(None);
             }
@@ -285,7 +289,9 @@ impl Sequence {
                 self.key_count += 1;
             }
             self.arp_velocity = velocity;
+            self.arp_down.push(key, true);
         } else if self.transpose || !playing {
+            self.transpose_down.push(key, true);
             let pattern = &self.patterns.0[self.active_pattern];
             let root = pattern.steps[..pattern.length]
                 .iter()
@@ -299,40 +305,53 @@ impl Sequence {
         } else {
             return false;
         }
-        self.key_down[usize::from(pitch)] = true;
         true
     }
 
-    pub(super) fn release(&mut self, pitch: u8) -> bool {
-        let Some(key) = self.key_down.get_mut(usize::from(pitch)) else {
-            return false;
-        };
-        if !std::mem::take(key) {
-            return false;
-        }
-        if self.arp && !self.latch {
+    fn keys_down(&self) -> bool {
+        self.arp_down.last().is_some() || self.transpose_down.last().is_some()
+    }
+
+    fn release_unheld(&mut self) {
+        if !self.arp_hold {
             let mut next = 0;
-            for index in 0..self.key_count {
-                let key = self.keys[index];
-                if key != Some(pitch) {
-                    self.keys[next] = key;
+            for i in 0..self.key_count {
+                let pitch = self.keys[i];
+                if self
+                    .arp_down
+                    .keys()
+                    .iter()
+                    .any(|key| Some(key.pitch) == pitch)
+                {
+                    self.keys[next] = pitch;
                     next += 1;
                 }
             }
             self.keys[next..].fill(None);
             self.key_count = next;
         }
-        if !self.latch && !self.key_down.contains(&true) {
+        if !self.latch && self.transpose_down.last().is_none() {
             self.transposed = 0;
+        }
+        let latched = if self.arp { self.arp_hold } else { self.latch };
+        if !latched && !self.keys_down() {
             self.free = false;
         }
+    }
+
+    pub(super) fn release(&mut self, key: Key) -> bool {
+        // A kind change must not hand an arp release to a keyboard voice or vice versa.
+        if !self.arp_down.remove(key) && !self.transpose_down.remove(key) {
+            return false;
+        }
+        self.release_unheld();
         true
     }
 
     pub(super) fn transport(&mut self, was_playing: bool, playing: bool, jumped: bool) {
         self.resync |= jumped || was_playing != playing;
         if was_playing && !playing {
-            self.free = self.key_down.contains(&true);
+            self.free = self.keys_down();
             self.free_time = 0.0;
         } else if playing {
             self.free = false;
@@ -343,29 +362,61 @@ impl Sequence {
         self.running || (self.enabled && (playing || self.free))
     }
 
-    pub(super) fn set_enabled(&mut self, enabled: bool) {
-        if self.enabled != enabled {
-            self.enabled = enabled;
-            self.free = false;
+    pub(super) fn select_pattern(&mut self, value: f32, automated: bool) {
+        self.selected_pattern = steps(value, 7.);
+        // A manual selection can still change a delayed step before it sounds.
+        if !automated {
+            self.step_pattern = None;
         }
     }
 
-    pub(super) fn set_latch(&mut self, arp: bool, latch: bool) {
-        if self.arp == arp {
-            self.latch = latch;
-            if !latch && !self.key_down.contains(&true) {
+    pub(super) fn set_parameter(&mut self, key: Global, value: f32) {
+        use Global::*;
+        let on = value >= 0.5;
+        match key {
+            GSeqOn if self.enabled != on => {
+                self.enabled = on;
                 self.free = false;
-                self.transposed = 0;
+                self.resync = true;
             }
+            GSeqKind if self.arp != on => {
+                self.arp = on;
+                self.release_unheld();
+            }
+            GSeqRate => self.requested_step_beats = RATES[steps(value, 5.)],
+            GSeqSwing => self.swing = f64::from(value) * 0.5,
+            GSeqLatch if self.latch != on => {
+                self.latch = on;
+                self.release_unheld();
+            }
+            GSeqTranspose => self.transpose = on,
+            GSeqTarget => self.target = steps(value, 2.),
+            GArpMode => self.arp_mode = steps(value, 5.),
+            GArpOct => self.octaves = 1 + steps(value, 3.) as i64,
+            GArpGate => self.arp_gate = f64::from(value).max(0.05),
+            GArpHold if self.arp_hold != on => {
+                self.arp_hold = on;
+                self.release_unheld();
+            }
+            _ => {}
         }
     }
 
-    pub(super) fn select_pattern(&mut self, value: f32) {
-        self.selected_pattern = steps(value, 7.0);
-    }
-
-    pub(super) fn set_rate(&mut self, value: f32) {
-        self.requested_step_beats = RATES[steps(value, 5.0)];
+    pub(super) fn motion_peak(&self, index: usize) -> f32 {
+        self.patterns
+            .0
+            .iter()
+            .flat_map(|pattern| {
+                pattern
+                    .lanes
+                    .iter()
+                    .filter(move |lane| lane.target == Some(index))
+                    .flat_map(|lane| &lane.values[..pattern.length])
+            })
+            .copied()
+            .filter(|&value| value != UNSET)
+            .max()
+            .map_or(0., |peak| f32::from(peak) / 65534.)
     }
 
     pub(super) fn scope(&self) -> [f32; 3] {
@@ -379,7 +430,11 @@ impl Sequence {
     pub(super) fn reset(&mut self) {
         self.keys.fill(None);
         self.key_count = 0;
-        self.key_down.fill(false);
+        self.arp_down = Held::default();
+        self.transpose_down = Held::default();
+        self.active_pattern = 0;
+        self.step_pattern = None;
+        self.pattern_start = 0;
         self.transposed = 0;
         self.arp_start = 0;
         self.running = false;
@@ -458,6 +513,7 @@ impl Sequence {
         }
         let now = if playing { now } else { self.free_time };
         if self.resync || !self.running || self.step_beats != self.requested_step_beats {
+            self.step_pattern = None;
             self.step_beats = self.requested_step_beats;
             self.next_step = (now / tempo / self.step_beats - 1e-9).ceil() as i64;
             if self.onset(self.next_step, tempo) < now {
@@ -483,6 +539,13 @@ impl Sequence {
                 *note = None;
             }
         }
+        // Keep the pattern chosen at the grid beat until a swung step fires.
+        if playing
+            && self.step_pattern.is_none()
+            && now >= self.next_step as f64 * self.step_beats * tempo - 1e-6
+        {
+            self.step_pattern = Some(self.selected_pattern);
+        }
         let onset = self.onset(self.next_step, tempo);
         if onset <= now {
             self.fire(onset, tempo, &mut emit);
@@ -494,8 +557,8 @@ impl Sequence {
 
     fn fire(&mut self, onset: f64, tempo: f64, mut emit: impl FnMut(Event)) {
         let duration = self.step_beats * tempo;
-        self.pending_pattern =
-            (self.selected_pattern != self.active_pattern).then_some(self.selected_pattern);
+        let selected = self.step_pattern.take().unwrap_or(self.selected_pattern);
+        self.pending_pattern = (selected != self.active_pattern).then_some(selected);
         let mut step = if self.arp {
             self.play_step = (self.key_count > 0)
                 .then_some((self.next_step - self.arp_start).rem_euclid(64) as usize);
@@ -505,8 +568,8 @@ impl Sequence {
         } else {
             let length = self.patterns.0[self.active_pattern].length as i64;
             let step_index = (self.next_step - self.pattern_start).rem_euclid(length) as usize;
-            if step_index == 0 && self.selected_pattern != self.active_pattern {
-                self.active_pattern = self.selected_pattern;
+            if step_index == 0 && selected != self.active_pattern {
+                self.active_pattern = selected;
                 self.pattern_start = self.next_step;
                 self.pending_pattern = None;
             }

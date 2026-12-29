@@ -25,6 +25,7 @@ pub struct ApprovedPlugin {
     category: Option<String>,
     parameter_devices: BTreeSet<DeviceId>,
     approval_revision: u64,
+    sidechain: bool,
 }
 
 impl ApprovedPlugin {
@@ -38,11 +39,7 @@ impl ApprovedPlugin {
         (!name.trim().is_empty()
             && name.len() <= 128
             && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | '|' | ':'))
-            && match id {
-                PluginId::AppleLowPass => !instrument,
-                PluginId::AuInstrument { .. } => instrument,
-                PluginId::Vst2(_) | PluginId::Vst3(_) => true,
-            })
+            && id.supports_role(instrument))
         .then_some(Self {
             id,
             name,
@@ -51,7 +48,15 @@ impl ApprovedPlugin {
             category: None,
             parameter_devices: BTreeSet::new(),
             approval_revision,
+            sidechain: false,
         })
+    }
+
+    /// The scanner confirmed an auxiliary input on this approved effect.
+    pub fn with_sidechain(mut self, present: bool) -> Self {
+        self.sidechain =
+            present && !self.instrument && matches!(self.id, PluginId::Vst2(_) | PluginId::Vst3(_));
+        self
     }
 
     pub fn with_metadata(mut self, vendor: Option<&str>, category: Option<&str>) -> Self {
@@ -84,7 +89,7 @@ impl ApprovedPlugin {
 
     fn row(&self, index: i32) -> Value {
         let format = match self.id {
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
+            PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => "AU",
             PluginId::Vst2(_) => "VST2",
             PluginId::Vst3(_) => "VST3",
         };
@@ -285,6 +290,27 @@ impl PluginPublication {
         self.plugins
             .iter()
             .find(|item| item.id == plugin && item.instrument == instrument)
+    }
+
+    pub(crate) fn sidechain(
+        &self,
+        generation: u64,
+        node: &Value,
+        write: bool,
+    ) -> Result<bool, String> {
+        let id = node["pluginId"].as_str().and_then(|id| id.parse().ok());
+        let entry = self
+            .plugins
+            .iter()
+            .find(|entry| !entry.instrument && Some(entry.id) == id)
+            .filter(|_| self.generation == generation && node["builtinKind"] == -1)
+            .ok_or("No current approval for this plug-in effect")?;
+        if write && !(self.permissions.edit_project && entry.sidechain) {
+            return Err(
+                "A shared plug-in sidechain input and project edit permission are required".into(),
+            );
+        }
+        Ok(entry.sidechain)
     }
 
     pub(crate) fn listing(&self) -> Value {

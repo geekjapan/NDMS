@@ -150,12 +150,30 @@ fn mapping_again_keeps_the_original_curved_audio_clock() {
         {"beat":0.0,"value":120.0,"curve":0.5}, {"beat":3.0,"value":160.0,"curve":0.0}
     ]}]});
     let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
-    let original = session.playback_tempo().unwrap();
     let stamp = session.apply(session.stamp(), &[map_to(0.8)]).unwrap();
     let first = &session.document().manifest()["tracks"][0]["audioClips"][1]["retainedTiming"];
     assert_eq!(first["tempoPoints"][0]["curve"], 0.5);
-    assert_eq!(first["startSeconds"], original.seconds_at(2.0));
-    assert_eq!(first["endSeconds"], original.seconds_at(3.0));
+    // TempoMap::fromLane at ea4778c2, including its playback interpolation.
+    let start = 0.8233809662843329;
+    let end = 1.2003119198676873;
+    assert!(
+        (first["startSeconds"].as_f64().unwrap() - start).abs() < 1e-12,
+        "{first}"
+    );
+    assert!(
+        (first["endSeconds"].as_f64().unwrap() - end).abs() < 1e-12,
+        "{first}"
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    for beat in [
+        &track["audioClips"][1]["startBeat"],
+        &track["takes"][0]["originBeat"],
+    ] {
+        assert!(
+            (beat.as_f64().unwrap() - 1.5876103030242037).abs() < 1e-12,
+            "{beat}"
+        );
+    }
     let first = first.clone();
     session.apply(stamp, &[map_to(0.7)]).unwrap();
     assert_eq!(
@@ -165,10 +183,10 @@ fn mapping_again_keeps_the_original_curved_audio_clock() {
 }
 
 #[test]
-fn looped_audio_which_the_mapping_cannot_preserve_leaves_the_project_unchanged() {
+fn invalid_loop_duration_leaves_the_project_unchanged() {
     let (_dir, session, _) = fixture();
     let mut manifest = session.document().manifest().clone();
-    manifest["tracks"][0]["audioClips"][1]["loop"] = json!({"start":0.0,"end":1.0,"duration":2.0});
+    manifest["tracks"][0]["audioClips"][1]["loop"] = json!({"begin":0.0,"end":1.0,"duration":0.0});
     let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
     let before = session.document().manifest().clone();
     let stamp = session.stamp();
@@ -176,4 +194,85 @@ fn looped_audio_which_the_mapping_cannot_preserve_leaves_the_project_unchanged()
     assert_eq!(session.document().manifest(), &before);
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
+}
+
+#[test]
+fn mapped_loops_retain_source_seconds_and_follow_the_new_grid_for_repetitions() {
+    let (dir, session, audio) = fixture();
+    let root = session.document().root();
+    let mut manifest = session.document().manifest().clone();
+    for row in manifest["tracks"][0]["audioClips"].as_array_mut().unwrap() {
+        row["loop"] = json!({"begin":0.0,"end":0.5,"duration":2.0});
+    }
+    manifest["tracks"][0]["audioClips"][1]["future"] = json!({"tag":"warp"});
+    std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    session.apply(session.stamp(), &[map_to(0.9)]).unwrap();
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("Loops.nota")).unwrap();
+    let reopened = ProjectSession::new(saved);
+    let clock = reopened.playback_tempo().unwrap();
+    let rows = &reopened.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(rows[1]["future"]["tag"], "warp");
+    assert!(rows[0].get("future").is_none());
+    for i in 0..2 {
+        let row = &rows[i];
+        assert_eq!(row["retainedTiming"]["startSeconds"], 1.);
+        assert_eq!(row["retainedTiming"]["endSeconds"], 1.5);
+        let clip = Clip::prepare(row, Arc::clone(&audio), RATE, &clock, true).unwrap();
+        let mut samples = vec![[0.; 2]; 12000];
+        clip.mix(&mut samples, 24000..36000);
+        // At 150 BPM the next half beat is 4800 frames away. Source frames
+        // still advance at 120 BPM, so 400 frames into each repeat reads 500.
+        for offset in [400, 5200, 10000] {
+            assert!((samples[offset][0] - audio.frames[500][0]).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn mapping_pins_frozen_audio_to_the_first_playback_lane_including_warp() {
+    use ndms_engine::freeze_blob::{Frozen, FrozenState};
+    let (dir, session, _) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[
+        {"beat":0.,"value":120.,"curve":0.5},{"beat":3.,"value":160.}
+    ]}]});
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let capture = Audio {
+        sample_rate: RATE,
+        frames: (0..48000).map(|i| [(i % 97) as f32 / 100., 0.]).collect(),
+    };
+    let frozen = FrozenState::capture(session.document().manifest(), capture, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetTrackFreeze {
+                track: session.track_id(0).unwrap(),
+                state: Some(frozen),
+            }],
+        )
+        .unwrap();
+    let render = |session: &ProjectSession| {
+        Frozen::read_track(session.document(), 0, f64::from(RATE))
+            .unwrap()
+            .for_playback(&session.playback_tempo().unwrap(), f64::from(RATE))
+            .unwrap()
+    };
+    let before = render(&session);
+    let original = session.document().manifest().clone();
+    session.apply(session.stamp(), &[map_to(0.8)]).unwrap();
+    assert!(render(&session).frames == before.frames);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    let path = dir.path().join("Frozen.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let state = session.document().manifest()["tracks"][0]["frozenState"].clone();
+    session.apply(session.stamp(), &[map_to(0.7)]).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["frozenState"],
+        state
+    );
+    assert!(render(&session).frames == before.frames);
 }

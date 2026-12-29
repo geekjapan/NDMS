@@ -15,11 +15,13 @@ pub(super) struct Route {
     source: Option<usize>,
     part: i64,
     pre: bool,
+    instrument_only: bool,
 }
 
 impl Route {
     pub(super) fn track(row: &Value) -> Self {
         Self {
+            instrument_only: row["builtinKind"] == 10,
             source: row["sidechainSource"]
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok()),
@@ -50,6 +52,7 @@ impl Route {
 
     pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
         Self {
+            instrument_only: kind == 10,
             source: row.and_then(|row| usize::try_from(row["source"].as_u64()?).ok()),
             part: row.and_then(|row| row["part"].as_i64()).unwrap_or(-1),
             pre: row.map_or_else(
@@ -204,6 +207,9 @@ pub(super) fn picker(
                 });
             }
             for (index, track) in tracks.iter().enumerate() {
+                if current.instrument_only && track["type"] != 1 {
+                    continue;
+                }
                 let Some(source) = session.track_id(index).filter(|source| *source != owner) else {
                     continue;
                 };

@@ -15,6 +15,7 @@ use graph::View;
 use super::{StudioInput, index, label, project_tracks, track_name};
 
 mod graph;
+pub(crate) use graph::activity::{Activity, RoutingMeters};
 
 pub(super) use graph::Editor as RoutingEditor;
 
@@ -49,6 +50,11 @@ pub(super) fn show(
 ) -> StudioInput {
     let tr = |s: &'static str| language.text(s);
     let mut input = StudioInput::default();
+    let mut keys = detached_keys::ModularKeys {
+        shortcuts: cards.shortcuts,
+        editable: cards.editable,
+        actions: Vec::new(),
+    };
     let strips = strips(session);
     let selected = selected_track.and_then(|id| strips.iter().find(|strip| strip.id == id));
     let mut content = |editor: &mut RoutingEditor, ui: &mut Ui, input: &mut StudioInput| {
@@ -93,13 +99,20 @@ pub(super) fn show(
 
         match editor.view {
             View::Track => {
+                let header = cards
+                    .headers
+                    .as_mut()
+                    .filter(|_| !editor.detached)
+                    .and_then(|headers| {
+                        headers.show(ui, session, cards.activity.map_or(&[], |a| a.peaks), input)
+                    });
                 if let Some(strip) = selected {
                     ui.push_id(("track-diagram", strip.id), |ui| {
                         editor.show(
                             ui,
                             session,
                             &strips,
-                            (selected_track, language),
+                            (selected_track, language, header),
                             &mut cards,
                             input,
                         );
@@ -112,7 +125,7 @@ pub(super) fn show(
                 ui,
                 session,
                 &strips,
-                (selected_track, language),
+                (selected_track, language, None),
                 &mut cards,
                 input,
             ),
@@ -142,12 +155,14 @@ pub(super) fn show(
         ui.label(theme::secondary(tr("Modular")));
         let key = ("modular-window", session.stamp().generation);
         let mut open = true;
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            &ctx,
             egui::ViewportId::from_hash_of(key),
             egui::ViewportBuilder::default()
                 .with_title("Modular · NDMS")
                 .with_inner_size([1000.0, 630.0])
                 .with_min_inner_size([440.0, 290.0]),
+            language,
             |ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new(tr("Modular"))
@@ -159,8 +174,10 @@ pub(super) fn show(
                 } else if ctx.input(|input| input.viewport().close_requested()) {
                     open = false;
                 } else {
-                    let palette = detached_keys::palette_shortcut(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| content(editor, ui, &mut input));
+                    let palette = keys.show(ctx, || {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| content(editor, ui, &mut input));
+                    });
                     if focus_detached && editor.detached {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -184,14 +201,20 @@ pub(super) fn show(
     } else {
         content(editor, ui, &mut input);
     }
-    if editor.show_scope_windows(ui.ctx(), session.stamp(), cards.cv_readback, language)
-        && input.modular_palette.is_none()
+    if editor.show_scope_windows(
+        ui.ctx(),
+        session.stamp(),
+        cards.cv_readback,
+        language,
+        &mut keys,
+    ) && input.modular_palette.is_none()
     {
         input.modular_palette = Some(ModularTarget {
             track: selected_track,
             position: editor.palette_position(None, session.stamp(), selected_track),
         });
     }
+    input.window_actions.extend(keys.actions);
     input
 }
 

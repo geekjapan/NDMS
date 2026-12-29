@@ -7,7 +7,7 @@ use ndms_session::Command;
 use serde_json::{Value, json};
 
 use super::{CASES, DeviceKind, Editor, MemoryStorage, ProgramDigest, device, mono_wav, project};
-use crate::custom_devices::{Approvals, Device, import, library::Library};
+use crate::custom_devices::{Approvals, Device, export::Destination, import, library::Library};
 
 #[test]
 fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_drafts() {
@@ -212,7 +212,7 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     let failure =
         |session: &ndms_session::ProjectSession, target: Device, stamp, path: &std::path::Path| {
             library
-                .export_device(session, stamp, target, None, path)
+                .export_device(session, stamp, target, None, &Destination::new(path))
                 .unwrap_err()
         };
     assert!(failure(&session, audio, original_stamp, &destination).contains("changed"));
@@ -312,7 +312,13 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     )
     .unwrap();
     let changed = library
-        .export_device(&session, stamp, audio, Some(&reviewed), &destination)
+        .export_device(
+            &session,
+            stamp,
+            audio,
+            Some(&reviewed),
+            &Destination::new(&destination),
+        )
         .unwrap_err();
     assert!(changed.contains("saved inputs changed"));
     fs::write(&source, original).unwrap();
@@ -514,4 +520,50 @@ fn f2392_apply_reviews_sample_removals_and_uses_only_the_inspected_package() {
         applied.samples
     );
     assert!(!editor.approved(stage, 0));
+}
+
+#[test]
+fn f2402_card_replaces_only_the_confirmed_file_and_keeps_history_and_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project_path = root.join("Fixture.nota");
+    project(&project_path);
+    let mut editor = Editor::open(&project_path);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let before = editor.session().stamp();
+    let path = root.join("音源 1.notadevice");
+    fs::write(&path, b"old").unwrap();
+
+    for choice in ["Cancel export", "Replace", "Replace"] {
+        editor.click("Export device…");
+        editor.picked_file = Some(path.clone());
+        editor.frame(vec![]);
+        let modal = editor.frame(vec![]);
+        assert!(
+            super::text_positions(&modal, &path.display().to_string())
+                .next()
+                .is_some()
+        );
+        let previous = fs::read(&path).unwrap();
+        if previous == b"old" && choice == "Replace" {
+            fs::write(&path, b"changed elsewhere").unwrap();
+        }
+        editor.click(choice);
+        editor.frame(vec![]);
+        assert_eq!(editor.session().stamp(), before);
+        assert!(editor.approved(DeviceKind::Instrument, 0));
+        if choice == "Cancel export" {
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        } else if previous == b"old" {
+            assert_eq!(fs::read(&path).unwrap(), b"changed elsewhere");
+        }
+    }
+
+    let loaded = import::draft(&path, Kind::Instrument).unwrap();
+    assert_eq!(loaded.source, super::super::INSTRUMENT);
+    assert_eq!(loaded.samples.unwrap(), [(0, mono_wav())]);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }

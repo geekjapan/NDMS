@@ -2355,3 +2355,135 @@ fn script_recorder_operations_are_isolated_single_owner_requests() {
         );
     }
 }
+
+#[test]
+fn published_batches_share_the_callers_edit_budget_and_grants() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        r#"
+        tool({name:"Fill",can:"change",params:{count:int(1,4096),tag:text()},run({count,tag}){
+            const trackId = nota.get_overview().tracks[0].id;
+            const clipIndex = nota.add_midi_clip({trackId,startBeat:0,lengthBeats:512});
+            const notes = Array.from({length:count},(_,i)=>({
+                pitch:60,start:i/8,length:0.125,velocity:0.5,articulation:0
+            }));
+            nota.add_notes({trackId,clipIndex,notes});
+            return [clipIndex,nota.get_clip_notes({trackId,clipIndex}).length,tag.length];
+        }});
+    "#,
+    );
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        r#"
+        tool({name:"Caller",can:"change",params:{count:int(1,4096),size:int(1,20000)},run({count,size}){
+            nota.add_instrument_track({kind:6});
+            const tag = 'x'.repeat(size);
+            const first = nota.user_fill({count,tag});
+            try {return [first,nota.user_fill({count,tag})];} catch {}
+        }});
+    "#,
+    );
+    let host = host();
+    let grants = [grant(&host, &session, &target)];
+    let published = grant(&host, &session, &caller);
+    let cancel = Cancellation::default();
+    let run = |session: &ProjectSession, count, size| {
+        let run = host.prepare_published_tool_with_tools(
+            session,
+            &caller,
+            published.declaration(),
+            json!({"count":count,"size":size}),
+            &grants,
+        )?;
+        host.execute(run, &cancel)
+    };
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    for (count, size, reason) in [
+        (4096, 1024, "total edit argument size limit"),
+        (1024, 16384, "user tool arguments exceed their size limit"),
+    ] {
+        assert!(
+            matches!(run(&session,count,size),Err(ScriptError::Rejected(e)) if e.contains(reason)),
+            "{reason}"
+        );
+        assert_eq!(session.stamp(), stamp);
+    }
+    let staged = run(&session, 1024, 1024).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!([[0, 1024, 1024], [1, 1024, 1024]]));
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let staged = run(&session, 1024, 1024).unwrap();
+    host.revoke(target.fingerprint());
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Revoked(_))
+    ));
+    assert_eq!(session.document().manifest(), &before);
+    assert!(session.can_redo());
+}
+
+#[test]
+fn bulk_calls_preserve_the_eight_tool_depth_limit() {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut layers = Vec::new();
+    for n in 1..=9 {
+        let body = if n == 9 {
+            r#"
+                const trackId = nota.get_overview().tracks[0].id;
+                const clipIndex = nota.add_midi_clip({trackId,startBeat:0,lengthBeats:16});
+                const notes = Array.from({length:64},(_,i)=>({pitch:60,start:i/4,length:0.125,velocity:0.5}));
+                nota.add_notes({trackId,clipIndex,notes});
+                return nota.get_clip_notes({trackId,clipIndex}).length;
+            "#.to_owned()
+        } else {
+            format!("return nota.user_layer_{}();", n + 1)
+        };
+        layers.push(put(
+            &mut session,
+            n,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'Layer {n}',run(){{{body}}}}});"),
+        ));
+    }
+    let caller = put(
+        &mut session,
+        10,
+        ScriptAssetKind::Tool,
+        r#"
+        tool({name:"Caller",params:{deep:yesNo()},run({deep}){
+            nota.add_instrument_track({kind:6});
+            return deep ? nota.user_layer_1() : nota.user_layer_2();
+        }});
+    "#,
+    );
+    let grants = layers
+        .iter()
+        .map(|layer| grant(&host, &session, layer))
+        .collect::<Vec<_>>();
+    host.approve(caller.fingerprint());
+    let cancel = Cancellation::default();
+    let run = |deep| {
+        let run = host
+            .prepare_bundle_with_tools(&session, &caller, json!({"deep":deep}), &grants)
+            .unwrap();
+        host.execute(run, &cancel)
+    };
+    let stamp = session.stamp();
+    assert!(
+        matches!(run(true),Err(ScriptError::Rejected(reason)) if reason.contains("depth limit"))
+    );
+    assert_eq!(session.stamp(), stamp);
+    let staged = run(false).unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        64
+    );
+}

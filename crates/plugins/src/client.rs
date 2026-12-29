@@ -95,10 +95,11 @@ fn scan_approved_binary(
         return Err(PluginError::Protocol("expected a catalog"));
     };
     let mut ids = std::collections::HashSet::new();
-    if catalog
-        .iter()
-        .any(|entry| entry.id.binary_format() != Some(format) || !ids.insert(entry.id))
-    {
+    if catalog.iter().any(|entry| {
+        entry.id.binary_format() != Some(format)
+            || !entry.id.supports_role(entry.instrument)
+            || !ids.insert(entry.id)
+    }) {
         return Err(PluginError::Protocol(
             "unexpected or duplicate class in scanner reply",
         ));
@@ -119,11 +120,17 @@ pub fn probe_binary(
     let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
-    if info.descriptor.id != id {
+    if !matches_id(&info, id) {
         return Err(PluginError::Protocol("worker probed a different plugin"));
     }
     process.finish()?;
     Ok(info)
+}
+
+fn matches_id(info: &PluginInfo, id: PluginId) -> bool {
+    info.descriptor.id == id
+        && id.supports_role(info.instrument)
+        && id.supports_role(info.descriptor.instrument)
 }
 
 fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginError> {
@@ -388,7 +395,7 @@ impl PluginHost {
             }
             *state = Opening::Finished(Arc::downgrade(&process.child));
         }
-        if info.descriptor.id != id || info.sample_rate != sample_rate {
+        if !matches_id(&info, id) || info.sample_rate != sample_rate {
             return Err(PluginError::Protocol(
                 "worker opened a different plugin or sample rate",
             ));

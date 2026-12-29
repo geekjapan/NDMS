@@ -2,7 +2,7 @@
 // Melody selection and clip timing adapted from Nota Transcription at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{fs::File, path::Path, time::Duration};
+use std::{fs::File, ops::Range, path::Path, time::Duration};
 
 use eframe::egui::{self, Context};
 use ndms_analysis::{AnalysisError, Job, Model, Note};
@@ -13,11 +13,7 @@ use ndms_session::{
 };
 use ndms_transport::TempoMap;
 
-use super::{
-    AnalysisPanel, Completed, Task,
-    clip_stems::separate_clip,
-    jobs::{self, MAX_SECONDS, Output},
-};
+use super::{AnalysisPanel, Completed, Task, clip_stems::separate_clip, jobs};
 
 #[derive(Default)]
 pub(super) struct Review {
@@ -142,6 +138,10 @@ impl AnalysisPanel {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         };
+        if !request.begin_audio_analysis() {
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            return;
+        }
         let folder = assets.folder.clone();
         self.start(ctx, Task::Convert, move |job| {
             let outcome = analyze_clip(source, kind, &folder, job);
@@ -259,11 +259,9 @@ fn analyze_clip(
     if kind == AnalysisKind::Stems {
         return separate_clip(source, folder, job);
     }
-    let (audio, beats) = read_clip(&source, job)?;
-    let Output::Midi(notes) = jobs::run_model(Model::BasicPitch, &audio, folder, job)? else {
-        unreachable!("Basic Pitch returns MIDI notes");
-    };
-    let seconds = audio.frames.len() as f64 / f64::from(audio.sample_rate);
+    let (mut reader, range, beats) = read_clip(&source, job)?;
+    let seconds = range.len() as f64 / f64::from(reader.sample_rate());
+    let notes = transcribe_clip(&mut reader, range, folder, job)?;
     let notes = clip_notes(notes, kind, seconds, beats, job)?;
     if notes.is_empty() {
         return Err(ClipError::Request(HostRequestError::NoAnalysisNotes));
@@ -273,9 +271,29 @@ fn analyze_clip(
         .map_err(|_| ClipError::Request(HostRequestError::Failed))
 }
 
-fn read_clip(source: &AudioClipAnalysis, job: &mut Job<'_>) -> Result<(Audio, f64), ClipError> {
+fn transcribe_clip(
+    reader: &mut WavReader,
+    range: Range<usize>,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<Vec<Note>, ClipError> {
+    #[cfg(test)]
+    if folder == Path::new(tests::SCRIPT_FIXTURE) {
+        let input = read_clip_frames(reader, range, job)?;
+        return Ok(tests::synthetic_notes(&input));
+    }
+    let mut model = jobs::open_model(Model::BasicPitch, folder, job)?;
+    Ok(ndms_analysis::transcribe_wav(
+        reader, range, &mut model, job,
+    )?)
+}
+
+fn read_clip(
+    source: &AudioClipAnalysis,
+    job: &mut Job<'_>,
+) -> Result<(WavReader, Range<usize>, f64), ClipError> {
     let unavailable = || ClipError::Request(HostRequestError::Unavailable);
-    let mut reader = open_clip_audio(source, job)?;
+    let reader = open_clip_audio(source, job)?;
     let rate = reader.sample_rate();
     let clip = source.clip();
     let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
@@ -291,10 +309,9 @@ fn read_clip(source: &AudioClipAnalysis, job: &mut Job<'_>) -> Result<(Audio, f6
             .len()
             .min(start.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)))
     };
-    if end == start || end - start > MAX_SECONDS as usize * rate as usize {
+    if end == start {
         return Err(unavailable());
     }
-    let audio = read_clip_frames(&mut reader, start..end, job)?;
     let beats = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
         warped_audio_length(clip, Some(reader.len() as u64)).map_err(|_| unavailable())?
     } else {
@@ -305,7 +322,12 @@ fn read_clip(source: &AudioClipAnalysis, job: &mut Job<'_>) -> Result<(Audio, f6
         let seconds = (end - start) as f64 / (f64::from(rate) * (pitch / 12.0).exp2());
         tempo.beat_at_seconds(tempo.seconds_at(beat) + seconds) - beat
     };
-    Ok((audio, beats))
+    // EngineDevices.cpp, DeviceOps::clipAudioMono caps the source read, not the clip length.
+    Ok((
+        reader,
+        start..end.min(start.saturating_add(30_000_000)),
+        beats,
+    ))
 }
 
 pub(super) fn open_clip_audio(

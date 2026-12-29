@@ -563,7 +563,18 @@ impl HostedInstrument for RackPlugin {
     }
 
     fn process(&mut self, frames: &mut [Frame], events: &[MidiEvent], context: ProcessContext<'_>) {
-        self.processor.process(frames, context.start_frame, events);
+        self.process_with_routes(frames, events, context, None);
+    }
+
+    fn process_with_routes(
+        &mut self,
+        frames: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'_>,
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.processor
+            .process_instrument(frames, context.start_frame, events, timeline);
         self.capture_error();
     }
 

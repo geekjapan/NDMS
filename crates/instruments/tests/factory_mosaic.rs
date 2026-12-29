@@ -144,3 +144,44 @@ fn factory_mosaic_warm_pad_loops_using_prepared_samples() {
     }
     assert!(block.iter().flatten().any(|value| value.abs() > 0.001));
 }
+
+#[test]
+fn every_factory_program_identifies_the_selected_sound_and_its_source_separately() {
+    let expected = [
+        ("Felt Piano", "felt-piano"),
+        ("Felt Piano Soft", "felt-piano"),
+        ("Felt Piano Bright", "felt-piano"),
+        ("Music Box", "music-box"),
+        ("Glass Mallets", "glass-mallets"),
+        ("Nylon Guitar", "nylon"),
+        ("Brass Pluck", "brass-pluck"),
+        ("Brass Lead", "brass-pluck"),
+        ("Warm Pad", "warm-pad"),
+        ("Warm Pad Filtered", "warm-pad"),
+    ];
+    let programs = factory_mosaic_presets()
+        .iter()
+        .filter_map(|preset| preset.program())
+        .map(|program| {
+            let mut lines = program.text.lines();
+            assert_eq!(lines.next(), Some("mosaic 1"));
+            let name = lines
+                .next()
+                .unwrap()
+                .strip_prefix("name ")
+                .unwrap()
+                .replace("%20", " ");
+            let source = lines
+                .next()
+                .unwrap()
+                .strip_prefix("source factory ")
+                .unwrap()
+                .to_owned();
+            (name, source)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        programs,
+        expected.map(|(name, source)| (name.to_owned(), source.to_owned()))
+    );
+}
