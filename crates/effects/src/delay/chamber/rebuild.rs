@@ -271,7 +271,7 @@ impl Convolution {
             self.reset();
             self.shared
                 .retire(std::mem::replace(&mut self.current, next));
-        } else if let Some(warmup) = next.kernel.transplant(&self.current.kernel) {
+        } else if let Some(warmup) = next.kernel.transplant(&mut self.current.kernel) {
             self.morph_pos = -(warmup as isize);
             self.morph = Some(std::mem::replace(&mut self.current, next));
         } else {
@@ -321,7 +321,7 @@ impl Convolution {
     pub fn tick(&mut self, input: Frame) -> Frame {
         let mut out = self.current.kernel.tick(input);
         if let Some(old) = &mut self.morph {
-            let previous = old.kernel.tick(input);
+            let previous = old.kernel.tick_morph(input, &self.current.kernel);
             let phase = self.morph_pos.max(0) as f32 / CROSSFADE as f32;
             let (new_gain, old_gain) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
             out = std::array::from_fn(|i| out[i] * new_gain + previous[i] * old_gain);

@@ -75,9 +75,9 @@ impl Kernel {
         self.stages.iter_mut().for_each(Stage::reset);
     }
 
-    /// Copy only input history into a freshly built kernel. Its output and overlap
+    /// Transfer input history into a freshly built kernel. Its output and overlap
     /// become valid after a partial block and one complete block of the largest stage.
-    pub fn transplant(&mut self, old: &Self) -> Option<usize> {
+    pub fn transplant(&mut self, old: &mut Self) -> Option<usize> {
         if self.mono != old.mono
             || self.head.first().map(Vec::len) != old.head.first().map(Vec::len)
             || !self
@@ -92,8 +92,17 @@ impl Kernel {
             ring.data.copy_from_slice(&previous.data);
             ring.write = previous.write;
         }
-        for (stage, previous) in self.stages.iter_mut().zip(&old.stages) {
+        for (stage, previous) in self.stages.iter_mut().zip(&mut old.stages) {
             stage.fill = previous.fill;
+            if self.length == old.length {
+                // Both kernels consume the same input until the morph ends.
+                // Move the ring once and let the old kernel read the new spectra.
+                stage.position = previous.position;
+                std::mem::swap(&mut stage.input, &mut previous.input);
+                std::mem::swap(&mut stage.history, &mut previous.history);
+                std::mem::swap(&mut stage.live, &mut previous.live);
+                continue;
+            }
             stage.input.copy_from_slice(&previous.input);
             let bins = stage.hop + 1;
             for age in 0..stage.parts.min(previous.parts) {
@@ -110,13 +119,23 @@ impl Kernel {
             }
         }
         let hop = self.stages.last().map_or(0, |stage| stage.hop);
-        if old.remaining > 0 {
+        if self.length == old.length {
+            self.remaining = old.remaining;
+        } else if old.remaining > 0 {
             self.remaining = self.length + self.latency + hop;
         }
         Some(2 * hop)
     }
 
-    pub fn tick(&mut self, mut input: Frame) -> Frame {
+    pub fn tick(&mut self, input: Frame) -> Frame {
+        self.tick_from(input, None)
+    }
+
+    pub fn tick_morph(&mut self, input: Frame, current: &Self) -> Frame {
+        self.tick_from(input, (self.length == current.length).then_some(current))
+    }
+
+    fn tick_from(&mut self, mut input: Frame, shared: Option<&Self>) -> Frame {
         if self.mono {
             input = [(input[0] + input[1]) * FRAC_1_SQRT_2, 0.0];
         }
@@ -141,8 +160,8 @@ impl Kernel {
                 output[path.output] += sum;
             }
         }
-        for stage in &mut self.stages {
-            let next = stage.tick(input, &self.paths);
+        for (index, stage) in self.stages.iter_mut().enumerate() {
+            let next = stage.tick(input, &self.paths, shared.map(|k| &k.stages[index]));
             output[0] += next[0];
             output[1] += next[1];
         }
@@ -261,18 +280,18 @@ impl Stage {
         self.overlap.fill([0.0; 2]);
     }
 
-    fn tick(&mut self, input: Frame, paths: &[Path]) -> Frame {
+    fn tick(&mut self, input: Frame, paths: &[Path], shared: Option<&Self>) -> Frame {
         let output = self.output[self.fill];
         self.input[self.fill] = input;
         self.fill += 1;
         if self.fill == self.hop {
             self.fill = 0;
-            self.compute(paths);
+            self.compute(paths, shared);
         }
         output
     }
 
-    fn compute(&mut self, paths: &[Path]) {
+    fn push_spectrum(&mut self) {
         let bins = self.hop + 1;
         self.position = (self.position + 1) % self.parts;
         let range = self.position * bins..(self.position + 1) * bins;
@@ -288,15 +307,26 @@ impl Stage {
                 self.history[channel][range.clone()].copy_from_slice(&self.scratch[..bins]);
             }
         }
+    }
+
+    fn compute(&mut self, paths: &[Path], shared: Option<&Self>) {
+        let bins = self.hop + 1;
+        let (position, live, spectra) = if let Some(stage) = shared {
+            debug_assert_eq!(stage.fill, 0);
+            (stage.position, &stage.live, &stage.history)
+        } else {
+            self.push_spectrum();
+            (self.position, &self.live, &self.history)
+        };
         for channel in 0..2 {
             let mut active = false;
             self.scratch[..bins].fill([0.0; 2]);
             for path in paths.iter().filter(|path| path.output == channel) {
-                let mut index = self.position;
+                let mut index = position;
                 for kernel in self.kernel[path.impulse].chunks_exact(bins) {
-                    if self.live[path.input][index] {
+                    if live[path.input][index] {
                         active = true;
-                        let history = &self.history[path.input][index * bins..(index + 1) * bins];
+                        let history = &spectra[path.input][index * bins..(index + 1) * bins];
                         for ((acc, &[xr, xi]), &[hr, hi]) in
                             self.scratch.iter_mut().zip(history).zip(kernel)
                         {
@@ -357,8 +387,8 @@ mod tests {
                 old.tick(input);
                 reference.tick(input);
             }
-            assert!(build(9000, 5071, !zero).transplant(&old).is_none());
-            let warmup = next.transplant(&old).unwrap();
+            assert!(build(9000, 5071, !zero).transplant(&mut old).is_none());
+            let warmup = next.transplant(&mut old).unwrap();
             let mut peaks = 0;
             for i in 0..8000 {
                 let actual = next.tick([0.0; 2]);
