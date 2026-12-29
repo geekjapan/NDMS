@@ -143,7 +143,7 @@ impl AudioTools {
                 length: target.clip.end - target.clip.start,
             };
             let authored = read_points(target.data, lane);
-            self.sync_selection(&authored);
+            self.sync_selection(&authored, bounds);
             let items = self.items(&authored, bounds);
             self.controls.panel_section(
                 ui,
@@ -211,7 +211,7 @@ impl AudioTools {
                         )
                         .ui(ui, |ui| {
                             let authored = read_points(target.data, lane);
-                            self.sync_selection(&authored);
+                            self.sync_selection(&authored, bounds);
                             let items = self.items(&authored, bounds);
                             self.controls.menu(ui, &items, bounds, owner);
                         });
@@ -306,11 +306,11 @@ impl AudioTools {
             .filter(|(expected, _)| *expected == address);
         let previous_commands = out.len();
         let authored = read_points(target.data, lane);
-        self.sync_selection(&authored);
         let bounds = Bounds {
             lane,
             length: frame.length,
         };
+        self.sync_selection(&authored, bounds);
         self.controls.range = self
             .controls
             .range
@@ -359,7 +359,7 @@ impl AudioTools {
                 let nearest = authored
                     .iter()
                     .enumerate()
-                    .filter(|(_, point)| (0.0..=frame.length).contains(&point.beat))
+                    .filter(|(_, point)| bounds.shows(point.beat))
                     .map(|(i, point)| (i, frame.position(lane, *point).distance(pointer)))
                     .filter(|(_, distance)| *distance <= GRAB)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -430,7 +430,7 @@ impl AudioTools {
                     }
                     Tool::Draw => {
                         self.controls.range = None;
-                        let index = draft.partition_point(|point| point.beat < at.beat);
+                        let index = draft.partition_point(|point| point.beat <= at.beat);
                         draft.insert(index, at);
                         self.selected = BTreeSet::from([index]);
                         Grab::Point(index, draft.clone())
@@ -591,13 +591,16 @@ impl AudioTools {
                             .iter()
                             .enumerate()
                             .filter_map(|(i, point)| {
-                                let visible = (0.0..=frame.length).contains(&point.beat);
+                                let visible = bounds.shows(point.beat);
                                 let inside = area.contains(frame.position(lane, *point));
                                 (visible && (inside ^ (*toggle && before.contains(&i))))
                                     .then_some(i)
                             })
                             .collect();
                     }
+                }
+                if matches!(held.kind, Grab::Line(..) | Grab::Erase) {
+                    self.selected = carry_selection(&authored, &held.before.0, &held.draft);
                 }
                 held.last = pointer;
                 let mut ordering: Vec<_> = (0..held.draft.len()).collect();
@@ -610,7 +613,12 @@ impl AudioTools {
                     if let Some(draft) = draft {
                         if matches!(
                             held.kind,
-                            Grab::Move(..) | Grab::Point(..) | Grab::Bend(..) | Grab::Handle(..)
+                            Grab::Move(..)
+                                | Grab::Point(..)
+                                | Grab::Bend(..)
+                                | Grab::Handle(..)
+                                | Grab::Line(..)
+                                | Grab::Erase
                         ) {
                             self.selected = ordering
                                 .iter()
@@ -834,20 +842,19 @@ impl AudioTools {
         Vec::new()
     }
 
-    fn sync_selection(&mut self, authored: &[Point]) {
-        if self.held.is_none() && self.selection_points != authored {
-            self.selected = authored
-                .iter()
-                .enumerate()
-                .filter_map(|(index, point)| {
-                    self.selected
-                        .iter()
-                        .any(|&previous| self.selection_points.get(previous) == Some(point))
-                        .then_some(index)
-                })
-                .collect();
+    fn sync_selection(&mut self, authored: &[Point], bounds: Bounds) {
+        if self.held.is_some() {
+            return;
+        }
+        if self.selection_points != authored {
+            self.selected = carry_selection(&self.selection_points, &self.selected, authored);
             self.selection_points = authored.to_vec();
         }
+        self.selected.retain(|&i| {
+            authored
+                .get(i)
+                .is_some_and(|point| bounds.shows(point.beat))
+        });
     }
 
     fn items(&self, points: &[Point], bounds: Bounds) -> Vec<Item> {
@@ -856,7 +863,7 @@ impl AudioTools {
             .copied()
             .enumerate()
             .map(|(i, point)| Item {
-                selected: (0.0..=bounds.length).contains(&point.beat)
+                selected: bounds.shows(point.beat)
                     && self.controls.range.map_or_else(
                         || self.selected.contains(&i),
                         |range| range.holds(point.beat),
@@ -940,7 +947,14 @@ impl AudioTools {
                 painter.rect_filled(Rect::from_center_size(center, vec2(6.0, 6.0)), 1.0, SUBTLE);
             }
         }
+        let bounds = Bounds {
+            lane,
+            length: frame.length,
+        };
         for (i, &point) in points.iter().enumerate() {
+            if !bounds.shows(point.beat) {
+                continue;
+            }
             painter.circle_filled(
                 frame.position(lane, point),
                 if self.controls.range.map_or_else(
@@ -975,6 +989,22 @@ impl AudioTools {
             }
         }
     }
+}
+
+// Nota EnvelopeSelection.Carry consumes the selected instances in time order.
+fn carry_selection(
+    before: &[Point],
+    selected: &BTreeSet<usize>,
+    after: &[Point],
+) -> BTreeSet<usize> {
+    if selected.is_empty() {
+        return BTreeSet::new();
+    }
+    let previous = selected.iter().filter_map(|&i| Some((*before.get(i)?, ())));
+    Point::match_occurrences(after, previous)
+        .enumerate()
+        .filter_map(|(i, found)| found.map(|()| i))
+        .collect()
 }
 
 fn paint_curve(
