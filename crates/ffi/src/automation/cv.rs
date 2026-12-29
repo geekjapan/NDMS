@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod edits;
+#[cfg(test)]
+mod tests;
 mod topology;
 
 use ndms_effects::builtin_parameters;

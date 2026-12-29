@@ -736,3 +736,66 @@ fn cv_reaches_midi_effects_and_midi_rack_macros_before_synthesis() {
     );
     compare(&tap(&doc, 0, 1024, 73), baseline);
 }
+
+#[test]
+fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
+    for (kind, host) in [(RackKind::Instrument, -1), (RackKind::Midi, -1001)] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut rack = RackState::empty(kind);
+        rack.thru = false;
+        rack.chains.push(Chain {
+            instrument: if kind == RackKind::Instrument {
+                Child {
+                    kind: 0,
+                    ..Child::default()
+                }
+            } else {
+                Child::default()
+            },
+            midi: vec![
+                Child {
+                    kind: 4,
+                    ..Child::default()
+                },
+                Child {
+                    kind: 2,
+                    params: vec![0.0, 9.0, 0.0],
+                    ..Child::default()
+                },
+            ],
+            ..Chain::default()
+        });
+        let bytes = rack.encode().unwrap();
+        let mut track = instrument(3, "rack.bin", json!([note(57, 91, 17, 273)]));
+        if kind == RackKind::Midi {
+            track["instrument"] = json!({"kind":0});
+            track["midiEffects"] = json!([{"kind":4},{"kind":6,"state":"plugin-states/rack.bin"}]);
+        }
+        let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+        let dry = tap(&doc, 0, 512, 128);
+        let mut expected = doc.manifest().clone();
+        expected["tracks"][0]["midiClips"][0]["notes"][0]["pitch"] = json!(69);
+        let raised = tap(&doc.with_manifest(expected).unwrap(), 0, 512, 128);
+        assert_ne!(dry, raised);
+
+        let mut linked = doc.manifest().clone();
+        linked["tracks"][0]["modulators"] = json!([{"id":0,"kind":4,"depth":0.25}]);
+        linked["tracks"][0]["cvLinks"] = json!([{
+            "source":0,"targetKind":2,"device":host,"targetChain":0,"targetSlot":-1001,"param":2
+        }]);
+        let wet = doc.with_manifest(linked.clone()).unwrap();
+        for block in [37, 128] {
+            assert_eq!(tap(&wet, 0, 512, block), raised);
+        }
+        for (field, value) in [
+            ("targetSlot", -1),
+            ("targetSlot", -1002),
+            ("targetChain", 1),
+            ("param", 99),
+        ] {
+            let mut invalid = linked.clone();
+            invalid["tracks"][0]["cvLinks"][0][field] = json!(value);
+            assert!(Renderer::prepare(&doc.with_manifest(invalid).unwrap(), RATE).is_err());
+        }
+    }
+}
