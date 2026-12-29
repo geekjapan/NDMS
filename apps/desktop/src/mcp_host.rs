@@ -384,7 +384,7 @@ impl Desktop {
             session.stamp().generation,
             server.has_toolset("arrangement"),
             self.playback.playing || self.playback.preparing,
-            self.playback.external_midi_failed(),
+            self.playback.external_midi_failed().next().is_some(),
         );
         self.playback.allow_external_midi(permission);
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
