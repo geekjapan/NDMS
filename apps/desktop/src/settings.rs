@@ -4201,7 +4201,7 @@ impl Settings {
 
     pub(crate) fn graphics_recovery_notice(&self) -> Option<&'static str> {
         self.graphics
-            .recovery_notice()
+            .startup_notice()
             .map(|message| self.current.ui_language().text(message))
     }
 

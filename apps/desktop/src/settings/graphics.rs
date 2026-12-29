@@ -285,12 +285,6 @@ impl Startup {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => startup.invalid = true,
             }
-            if !safe
-                && startup.saved != Options::default()
-                && startup.rejected() == Some(startup.saved)
-            {
-                startup.mode = Mode::Recovered;
-            }
         }
         startup
     }
@@ -465,16 +459,14 @@ impl Startup {
         }
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
-        if let Some(file) = self.failure_file() {
-            match write_json(&file, self.saved) {
-                Ok(()) => pending.complete(),
-                Err(error) => eprintln!("Could not save the graphics startup failure: {error}"),
-            }
-        }
-        drop(pending);
         if app_started || self.uses_cpu() {
+            // No frame was drawn. The marker stays, so the next start goes back to Automatic
+            // (GraphicsStartup.cs 62-72).
             return Err(error);
         }
+        // The next method draws in this start, and the next start tries the saved one again
+        // (GraphicsStartup.cs 73-78 and 107).
+        pending.complete();
         #[cfg(windows)]
         if self.saved.rendering == Rendering::Angle {
             // The native ANGLE loop and eframe cannot share winit's event loop.
@@ -493,9 +485,6 @@ impl Startup {
             return;
         };
         let result = Pending::lock(root).and_then(|lock| {
-            if self.rejected() == Some(self.saved) {
-                return Ok((Mode::Recovered, None));
-            }
             let pending = Pending::begin(root, lock, self.saved)?;
             let mode = if pending.is_some() {
                 Mode::Saved
@@ -519,17 +508,6 @@ impl Startup {
         }
     }
 
-    fn failure_file(&self) -> Option<PathBuf> {
-        self.file
-            .as_ref()
-            .map(|file| file.with_file_name("graphics-failed.json"))
-    }
-
-    fn rejected(&self) -> Option<Options> {
-        let bytes = fs::read(self.failure_file()?).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
     fn save(&self, options: Options) -> io::Result<()> {
         let file = self.file.as_deref().ok_or(io::ErrorKind::NotFound)?;
         let previous = match fs::read(file) {
@@ -539,21 +517,14 @@ impl Startup {
         };
         write_preferences(file, options, previous.as_deref())?;
         let root = file.parent().ok_or(io::ErrorKind::NotFound)?;
-        let records = [
-            root.join(Pending::FILE_NAME),
-            file.with_file_name("graphics-failed.json"),
-        ];
-        if records.iter().any(|record| record.exists())
+        let marker = root.join(Pending::FILE_NAME);
+        if marker.exists()
             && let Ok(_lock) = Pending::lock(root)
+            && Pending::read(&marker).ok().flatten() == Some(options)
+            && let Err(error) = fs::remove_file(marker)
+            && error.kind() != io::ErrorKind::NotFound
         {
-            for record in records {
-                if Pending::read(&record).ok().flatten() == Some(options)
-                    && let Err(error) = fs::remove_file(record)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error);
-                }
-            }
+            return Err(error);
         }
         Ok(())
     }
@@ -744,7 +715,14 @@ impl Graphics {
         self.startup.invalid
     }
 
-    pub(super) fn recovery_notice(&self) -> Option<&'static str> {
+    /// The notice for the main window. A method that fell back is told on this page alone
+    /// (MainWindow.Recovery.cs 123-133).
+    pub(super) fn startup_notice(&self) -> Option<&'static str> {
+        self.recovery_notice()
+            .filter(|_| self.startup.mode != Mode::Recovered)
+    }
+
+    fn recovery_notice(&self) -> Option<&'static str> {
         match self.startup.mode {
             Mode::Recovered => Some(RECOVERY_NOTICE),
             Mode::Interrupted => Some(INTERRUPTION_NOTICE),
@@ -1141,9 +1119,12 @@ mod tests {
         );
         assert_eq!(fs::read(file).unwrap(), saved);
         assert!(!root.path().join(Pending::FILE_NAME).exists());
+        // GraphicsStartup.cs 73-78: the next start begins with the saved method again.
         assert_eq!(
-            Startup::load(Some(root.path()), false).effective(),
-            Options::default()
+            Startup::load(Some(root.path()), false)
+                .effective()
+                .rendering,
+            Rendering::Vulkan
         );
     }
 
@@ -1299,25 +1280,26 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("graphics.json");
         fs::write(&file, br#""immediate""#).unwrap();
-        let mut presentations = Vec::new();
-        Startup::load(Some(root.path()), false)
-            .launch(|attempt, app_started| {
-                presentations.push(native(&attempt).vsync);
-                if native(&attempt).vsync {
-                    *app_started = true;
-                    Ok(())
-                } else {
-                    Err(rejected_open_gl())
-                }
-            })
-            .unwrap();
-        assert_eq!(presentations, [false, true]);
-        assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
-        assert!(native(&Startup::load(Some(root.path()), false)).vsync);
-
-        assert!(!root.path().join("graphics-start.pending").exists());
-        let receipt = root.path().join("graphics-failed.json");
-        let recorded_failure = fs::read(&receipt).unwrap();
+        let mut fallen_back = None;
+        // GraphicsStartup.cs 73-78 and 107: every start tries the saved method first.
+        for _ in 0..2 {
+            let mut presentations = Vec::new();
+            Startup::load(Some(root.path()), false)
+                .launch(|attempt, app_started| {
+                    presentations.push(native(&attempt).vsync);
+                    if native(&attempt).vsync {
+                        *app_started = true;
+                        fallen_back = Some(attempt);
+                        Ok(())
+                    } else {
+                        Err(rejected_open_gl())
+                    }
+                })
+                .unwrap();
+            assert_eq!(presentations, [false, true]);
+            assert_eq!(fs::read(&file).unwrap(), br#""immediate""#);
+            assert!(!root.path().join("graphics-start.pending").exists());
+        }
         let mut attempts = 0;
         assert!(
             Startup::load(Some(root.path()), true)
@@ -1329,14 +1311,14 @@ mod tests {
                 .is_err()
         );
         assert_eq!(attempts, 1);
-        assert_eq!(fs::read(&receipt).unwrap(), recorded_failure);
 
         let ctx = Context::default();
         ctx.enable_accesskit();
         crate::theme::install_offscreen(&ctx, false);
         let mut settings = Settings::default();
-        settings.graphics.startup = Startup::load(Some(root.path()), false);
+        settings.graphics.startup = fallen_back.unwrap();
         settings.current.graphics_options = settings.graphics.startup.saved;
+        assert_eq!(settings.graphics_recovery_notice(), None);
         settings.open_graphics();
         let view = settings_frame(&ctx, &mut settings, vec![]);
         assert!(
@@ -1374,8 +1356,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(attempts, [(Rendering::Software, false)]);
         assert_eq!(fs::read(file).unwrap(), saved);
-        let next = Startup::load(Some(root.path()), false);
-        assert_eq!(next.effective(), Options::default());
+        next_start_is_automatic(root.path());
+    }
+
+    /// GraphicsStartup.cs 62-72: no frame was drawn, so the next start is Automatic.
+    fn next_start_is_automatic(root: &Path) {
+        let mut modes = Vec::new();
+        Startup::load(Some(root), false)
+            .launch(|attempt, _| {
+                modes.push((attempt.mode, attempt.effective()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(modes, [(Mode::Interrupted, Options::default())]);
+        assert!(!root.join(Pending::FILE_NAME).exists());
+        let next = Startup::load(Some(root), false);
+        assert_eq!((next.saved, next.mode), (Options::default(), Mode::Saved));
     }
 
     #[test]
@@ -1688,8 +1684,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(attempts, 1);
-        assert_eq!(Startup::load(Some(path), false).mode, Mode::Recovered);
-        assert!(!path.join("graphics-start.pending").exists());
+        next_start_is_automatic(path);
     }
 
     fn settings_frame(ctx: &Context, settings: &mut Settings, events: Vec<Event>) -> FullOutput {
