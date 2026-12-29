@@ -30,16 +30,8 @@ pub(crate) enum SynthScope {
     EnvelopePair([f32; 4]),
     Bass([f32; 6]),
     Twin([f32; TWIN_SCOPE_VALUES]),
-    Consort {
-        values: [f32; 29],
-        rate: f64,
-    },
-    Pentad {
-        polyphony: usize,
-        mix_peak: f32,
-        oversampling: usize,
-        rate: f64,
-    },
+    Consort { values: [f32; 29], rate: f64 },
+    Pentad { values: [f32; 28], rate: f64 },
     Rhythm([f32; RHYTHM_SCOPE_VALUES]),
     Aurora([f32; AURORA_SCOPE_VALUES]),
     Keys([f32; SCALAR_SCOPE_VALUES]),
@@ -55,7 +47,7 @@ impl SynthScope {
         [left, right]: Frame,
     ) {
         let mut consort;
-        let synth;
+        let mut pentad;
         let samples: &[f32] = match self {
             Self::Twin(values) => {
                 let peak = left.max(right);
@@ -92,23 +84,10 @@ impl SynthScope {
                 consort[1..4].copy_from_slice(&[active, left, right]);
                 &consort
             }
-            Self::Pentad {
-                polyphony,
-                mix_peak,
-                oversampling,
-                rate,
-            } => {
-                synth = [
-                    *polyphony as f32,
-                    active,
-                    left,
-                    right,
-                    *mix_peak,
-                    0.0,
-                    *oversampling as f32,
-                    *rate as f32,
-                ];
-                &synth
+            Self::Pentad { values, .. } => {
+                pentad = *values;
+                pentad[1..4].copy_from_slice(&[active, left, right]);
+                &pentad
             }
             Self::Sampler(values) => {
                 if let Some(lfo) = &state.sampler_lfo {
@@ -249,7 +228,7 @@ impl ScopeTiming {
     pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
-            SynthScope::Pentad { rate, .. } => (8, Some((5, rate))),
+            SynthScope::Pentad { rate, values } => (values.len(), Some((5, rate))),
             SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
             SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
             SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
@@ -354,7 +333,7 @@ mod tests {
             let mut scope = [f32::NAN; 20];
 
             synth.process(black_box(&mut audio), &[]);
-            assert_eq!(readback.read(&mut scope), if kind == 15 { 20 } else { 8 });
+            assert_eq!(readback.read(&mut scope), scope.len());
             assert_eq!(scope[cpu_slot], 0.0);
             assert_eq!(scope[cpu_slot + 2], 48_000.0);
             synth.process(black_box(&mut audio), &[]);

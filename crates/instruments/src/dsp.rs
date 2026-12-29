@@ -170,6 +170,27 @@ impl Envelope {
         [self.stage as u8 as f32, progress]
     }
 
+    pub(crate) fn rc_trace(&mut self, sustain: f32) -> [f32; 2] {
+        if self.stage != Stage::Sustain
+            && !(self.stage == Stage::Decay && (self.level - sustain).abs() < 1e-3)
+        {
+            return self.trace(sustain);
+        }
+        // The RC decay keeps approaching sustain. Preserve its origin when the dot reaches Held.
+        if !matches!(self.previous, Stage::Decay | Stage::Sustain) {
+            self.from = self.level;
+        }
+        self.previous = Stage::Sustain;
+        self.progress = -1.;
+        let span = self.from - sustain;
+        let progress = if span > 1e-6 {
+            ((self.from - self.level) / span).clamp(0., 1.)
+        } else {
+            1.
+        };
+        [2., progress]
+    }
+
     fn advance<const TRACK: bool>(&mut self, params: &Adsr) {
         let (target, rate, bend, next) = match self.stage {
             Stage::Attack => (1.0, params.attack, params.bends[0], Stage::Decay),

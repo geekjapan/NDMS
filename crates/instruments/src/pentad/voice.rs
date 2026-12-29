@@ -84,6 +84,10 @@ impl EnvelopeControl {
             if envelope.stage == Stage::Decay && envelope.level <= self.stages.sustain + 1e-3 {
                 envelope.stage = Stage::Sustain;
             }
+            if self.stages.bends == [0.; 3] {
+                // Pentad starts a linear segment at the previous level, before its first step.
+                envelope.trace(self.stages.sustain);
+            }
             envelope.tick_tracked(&self.stages);
             if envelope.stage == Stage::Sustain {
                 envelope.level += (self.stages.sustain - envelope.level) * self.d;
@@ -362,6 +366,25 @@ impl Voice {
         }
         self.filter_control = filter;
         self.amp_control = amp;
+    }
+
+    pub(super) fn level(&self, fade_length: u32) -> f32 {
+        if !self.active {
+            return 0.;
+        }
+        let fade = if self.fade > 0 {
+            self.fade as f32 / fade_length as f32
+        } else {
+            1.
+        };
+        self.amp_env.level * self.velocity[0] * fade
+    }
+
+    pub(super) fn contour_positions(&mut self) -> [f32; 4] {
+        let [filter_stage, filter_progress] =
+            self.filter_env.rc_trace(self.filter_control.stages.sustain);
+        let [amp_stage, amp_progress] = self.amp_env.rc_trace(self.amp_control.stages.sustain);
+        [filter_stage, filter_progress, amp_stage, amp_progress]
     }
 
     pub(super) fn prepare_block(&mut self, control: &VoiceControl) {

@@ -172,6 +172,7 @@ pub(crate) struct Pentad {
     sample_rate: f64,
     polyphony: usize,
     mix_peak: f32,
+    envelope_trace: [f32; 4],
     mode: usize,
     voices: [Voice; 16],
     held: Held<128>,
@@ -287,6 +288,7 @@ impl Pentad {
             sample_rate,
             polyphony,
             mix_peak: 0.0,
+            envelope_trace: crate::scope::IDLE_ENVELOPE_PAIR,
             mode: steps(p(VoiceMode), 2.0),
             voices: array::from_fn(|index| Voice::new(index, default_seed, &control)),
             held: Held::default(),
@@ -671,6 +673,7 @@ impl Pentad {
     fn reset_all(&mut self) {
         self.sync_controls();
         self.mix_peak = 0.0;
+        self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
         let seed = self.control.seed;
         self.voices = array::from_fn(|index| Voice::new(index, seed, &self.control));
         self.held = Held::default();
@@ -763,10 +766,17 @@ impl VoiceEngine for Pentad {
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut values = [0.; 28];
+        values[0] = self.polyphony as f32;
+        values[4] = self.mix_peak;
+        values[6] = self.control.oversampling as f32;
+        values[7] = self.sample_rate as f32;
+        for (slot, voice) in values[8..24].iter_mut().zip(&self.voices) {
+            *slot = voice.level(self.control.fade);
+        }
+        values[24..].copy_from_slice(&self.envelope_trace);
         Some(crate::SynthScope::Pentad {
-            polyphony: self.polyphony,
-            mix_peak: self.mix_peak,
-            oversampling: self.control.oversampling,
+            values,
             rate: self.sample_rate,
         })
     }
@@ -861,6 +871,12 @@ impl VoiceEngine for Pentad {
         for chunk in output.chunks_mut(BLOCK) {
             self.render_block(chunk);
         }
+        self.envelope_trace = self
+            .voices
+            .iter_mut()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.order)
+            .map_or(crate::scope::IDLE_ENVELOPE_PAIR, Voice::contour_positions);
     }
 
     fn reset(&mut self) {

@@ -266,3 +266,53 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
     scope.read(&mut readout);
     assert_eq!(readout[4..6], [0.5, 0.0]);
 }
+
+#[test]
+fn f1121_pentad_follows_the_newest_active_voice_and_keeps_the_meter_prefix() {
+    let mut synth = instrument(
+        14,
+        &[
+            ("drift", 0.),
+            ("aattack", 0.4),
+            ("fdecay", 0.),
+            ("arelease", 0.),
+            ("frelease", 0.),
+        ],
+    );
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut values = [f32::NAN; 29];
+    assert_eq!(scope.read(&mut values), 28);
+    assert!(values[28].is_nan());
+    assert_eq!(values[24..28], IDLE);
+    let mut audio = [[0.0; 2]; 4096];
+    let mut render = |n, events: &[MidiEvent]| {
+        allocation::assert_no_heap(|| synth.process(&mut audio[..n], events));
+        let mut data = [0.; 28];
+        assert_eq!(scope.read(&mut data), 28);
+        data
+    };
+    let first = render(12, &[note(1, 69, true)]);
+    assert_eq!(first[..2], [5., 1.]);
+    assert_eq!(first[6..8], [2., 48000.]);
+    assert!(first[8] > 0. && first[9..24] == [0.; 15]);
+    assert_eq!(first[24..], [0.; 4]);
+    let second = render(12, &[]);
+    assert!(second[8] > first[8]);
+    assert!(second[25] > second[27] && second[27] > 0.);
+    let held = render(4096, &[]);
+    assert_eq!([held[24], held[26]], [2., 1.]);
+    let next = render(12, &[note(2, 57, true)]);
+    assert_eq!(next[1], 2.);
+    assert!(next[8] > next[9] && next[9] > 0.);
+    assert_eq!(next[24..], [0.; 4]);
+    render(12, &[]);
+    let off = render(12, &[note(2, 57, false)]);
+    assert_eq!([off[24], off[26]], [3.; 2]);
+    let older = render(512, &[]);
+    assert_eq!(older[1], 1.);
+    assert_eq!([older[24], older[26]], [2., 1.]);
+    synth.reset();
+    scope.read(&mut values);
+    assert_eq!(values[8..24], [0.; 16]);
+    assert_eq!(values[24..28], IDLE);
+}
