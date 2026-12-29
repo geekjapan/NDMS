@@ -23,6 +23,9 @@ fn session_with(tracks: serde_json::Value) -> (Context, Desktop) {
         .unwrap();
     let mut workspace = Workspace::new(document, &ctx, false);
     workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+    // The octave below C5 needs the room of the lanes below the notes.
+    workspace.editor.controller_lanes =
+        serde_json::from_value(serde_json::json!({"collapsed": true})).unwrap();
     let mut app = Desktop::empty(None, vec![]);
     app.workspace = Some(workspace);
     (ctx, app)

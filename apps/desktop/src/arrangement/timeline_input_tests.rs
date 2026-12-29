@@ -306,6 +306,11 @@ impl eframe::Storage for Profile {
     fn flush(&mut self) {}
 }
 
+/// The keys around C4 need the room of the lanes below the notes.
+fn folded_lanes() -> crate::editor::ControllerLanePreferences {
+    serde_json::from_value(serde_json::json!({"collapsed": true})).unwrap()
+}
+
 #[test]
 fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
     fn click(ui: &mut Harness, point: Pos2) {
@@ -330,6 +335,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     ui.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     assert!(ui.app.settings.current.fade_audio_on_split);
     ui.app.show_inspector = false;
+    ui.app.workspace.as_mut().unwrap().editor.controller_lanes = folded_lanes();
 
     let stamp = ui.workspace().session.stamp();
     let initial = ui.frame(vec![]);
@@ -367,6 +373,13 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     let mut restarted = Harness::new(48.);
     restarted.app.settings.current = crate::settings::Preferences::load(Some(&profile));
     restarted.app.show_inspector = false;
+    restarted
+        .app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .editor
+        .controller_lanes = folded_lanes();
     assert!(restarted.app.settings.current.fade_audio_on_split);
     let initial = restarted.frame(vec![]);
     let track = bounds(control(&initial, "Bus").1).center();

@@ -1337,7 +1337,8 @@ impl Editor {
         let show_mpe = show_lanes && self.lanes.roll_expression;
         let show_velocity = show_lanes && !show_mpe && !self.tools.generate.active();
         let short = ui.available_width() < 700.0 && ui.available_height() < 350.0;
-        let compact_tools = show_lanes && short;
+        // The velocity lane alone leaves room for the tools.
+        let compact_tools = short && show_lanes && (show_mpe || self.controller_lanes.has_lanes());
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             if ui.button("Octave −").clicked() {
                 editor.high = editor.high.saturating_sub(12);
@@ -1523,7 +1524,7 @@ impl Editor {
         // dock the controller lanes take the place of the velocity lane.
         let room = available - TIME_HEADER - strip - NOTES_ROOM - spacing;
         let show_velocity = show_velocity
-            && available
+            && available - strip
                 >= if self.controller_lanes.has_lanes() {
                     164.0
                 } else {
@@ -1548,7 +1549,7 @@ impl Editor {
                 .controller_lanes
                 .stack_height(ui, line_shapes)
                 .min((room - velocity).max(ui.spacing().interact_size.y + spacing));
-            (available - velocity - stack - spacing).clamp(44.0, 520.0)
+            (available - velocity - stack - spacing).clamp(44.0 + strip, 520.0)
         } else {
             let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
             (available - handle - spacing).clamp(82.0, 520.0)

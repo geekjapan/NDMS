@@ -208,7 +208,7 @@ impl Lanes {
         ui.painter().hline(
             area.x_range(),
             if folded { area.top() } else { area.center().y },
-            Stroke::new(1.0, SUBTLE),
+            Stroke::new(1.0, crate::theme::color(SUBTLE)),
         );
         if let Some(height) = drag_divider(
             ui,
@@ -405,8 +405,11 @@ impl Lanes {
         let grip = grip
             .on_hover_and_drag_cursor(CursorIcon::ResizeVertical)
             .on_hover_text("Drag to resize. Up and Down resize the focused divider.");
-        ui.painter()
-            .hline(area.x_range(), area.center().y, Stroke::new(1.0, SUBTLE));
+        ui.painter().hline(
+            area.x_range(),
+            area.center().y,
+            Stroke::new(1.0, crate::theme::color(SUBTLE)),
+        );
         let divider = Divider::Lane(lane);
         if let Some(height) = drag_divider(
             ui,
