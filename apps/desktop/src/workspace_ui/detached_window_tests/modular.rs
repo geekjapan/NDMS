@@ -510,3 +510,47 @@ fn f0317_headers_accept_cv_and_group_parameter_results_by_device() {
     assert_eq!(reopened.manifest()["tracks"], after["tracks"]);
     ndms_engine::Renderer::prepare(&reopened, 48_000).unwrap();
 }
+
+#[test]
+fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps_position() {
+    let mut ui = track_diagram();
+    ui.app.browser_visible = true;
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let from = center(&ui.root, "LFO · Modulator");
+    let to = pos2(825., 455.);
+    let count = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["modulators"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let check_position = |ui: &DesktopWindows| {
+        let b = control(&ui.root, "LFO 4").1.bounds().unwrap();
+        assert!(
+            ((b.x0 + b.x1) * 0.5 - to.x as f64).abs() < 2. && (b.y0 + 60. - to.y as f64).abs() < 2.,
+            "{b:?}"
+        );
+    };
+    let header = center(&ui.root, "Bus");
+    drag(&mut ui, from, header);
+    assert_eq!(count(&ui), 1);
+    drag(&mut ui, from, to);
+    ui.idle(ROOT);
+    assert_eq!(count(&ui), 2);
+    check_position(&ui);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    assert_eq!(count(&ui), 1);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(count(&ui), 2);
+    check_position(&ui);
+    ui.click(ROOT, "Routing graph");
+    drag(&mut ui, from, to);
+    assert_eq!(count(&ui), 2);
+}
