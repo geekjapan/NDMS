@@ -7,7 +7,7 @@
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use serde_json::json;
+use serde_json::{Value, json};
 
 type Frame = [f32; 2];
 
@@ -35,15 +35,39 @@ fn clip(frames: usize) -> Vec<Frame> {
         .collect()
 }
 
-fn render(pin: &Pin, span: usize) -> Vec<Frame> {
-    let mut params: Vec<_> = ndms_effects::builtin_parameters(pin.kind)
+fn device_params(kind: u32, changed: &[(usize, f32)]) -> Vec<f32> {
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(kind)
         .unwrap()
         .iter()
         .map(|parameter| parameter.default)
         .collect();
-    for &(index, value) in pin.params {
+    for &(index, value) in changed {
         params[index] = value;
     }
+    params
+}
+
+/// Render the calls up to the frame `last` of a song that may hold the clip.
+fn play(project: &Value, rate: u32, last: usize, span: usize) -> Vec<Frame> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("samples")).unwrap();
+    Audio {
+        sample_rate: RATE,
+        frames: clip(98_304),
+    }
+    .write_wav(&dir.path().join("samples/clip.wav"))
+    .unwrap();
+    std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
+    let doc = ProjectDocument::open(dir.path()).unwrap();
+    Renderer::prepare(&doc, rate)
+        .unwrap()
+        .render((last + 1).next_multiple_of(CALL), span)
+        .unwrap()
+        .frames
+}
+
+fn render(pin: &Pin, span: usize) -> Vec<Frame> {
+    let params = device_params(pin.kind, pin.params);
     let lanes: Vec<_> = pin
         .lanes
         .iter()
@@ -55,16 +79,6 @@ fn render(pin: &Pin, span: usize) -> Vec<Frame> {
             json!({"target":2, "deviceIndex":0, "paramIndex":index, "points":points})
         })
         .collect();
-    let last = pin.expected.last().unwrap().0;
-    let frames = (last + 1).next_multiple_of(CALL);
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("samples")).unwrap();
-    Audio {
-        sample_rate: RATE,
-        frames: clip(98_304),
-    }
-    .write_wav(&dir.path().join("samples/clip.wav"))
-    .unwrap();
     let project = json!({
         "formatVersion":39, "mixer":{"panLaw":"balance"}, "transport":{"bpm":120}, "master":{},
         "tracks":[{
@@ -74,13 +88,18 @@ fn render(pin: &Pin, span: usize) -> Vec<Frame> {
             "automation":lanes
         }]
     });
-    std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
-    let doc = ProjectDocument::open(dir.path()).unwrap();
-    Renderer::prepare(&doc, RATE)
-        .unwrap()
-        .render(frames, span)
-        .unwrap()
-        .frames
+    play(&project, RATE, pin.expected.last().unwrap().0, span)
+}
+
+fn wrong_frames(name: &str, expected: &[(usize, Frame)], pcm: Vec<Frame>) -> Vec<String> {
+    expected
+        .iter()
+        .filter_map(|&(frame, expected)| {
+            let actual = pcm[frame];
+            let off = (0..2).any(|c| (actual[c] - expected[c]).abs() > TOLERANCE);
+            off.then(|| format!("{name}, frame {frame}: {actual:?} != {expected:?}"))
+        })
+        .collect()
 }
 
 /// Reports every wrong device at once.
@@ -93,13 +112,7 @@ fn assert_pins(pins: &[Pin]) {
         renders
             .into_iter()
             .map(|render| render.join().unwrap())
-            .flat_map(|(pin, pcm)| {
-                pin.expected.iter().filter_map(move |&(frame, expected)| {
-                    let actual = pcm[frame];
-                    let off = (0..2).any(|c| (actual[c] - expected[c]).abs() > TOLERANCE);
-                    off.then(|| format!("{}, frame {frame}: {actual:?} != {expected:?}", pin.name))
-                })
-            })
+            .flat_map(|(pin, pcm)| wrong_frames(pin.name, pin.expected, pcm))
             .collect()
     });
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -454,4 +467,236 @@ fn clip_notes_start_on_the_frames_of_nota() {
             }
         }
     }
+}
+
+struct Song {
+    name: &'static str,
+    rate: u32,
+    meter: bool,
+    device: Option<(u32, &'static [(usize, f32)])>,
+    midi_effect: Option<usize>,
+    expected: &'static [(usize, Frame)],
+}
+
+/// The clip through a device, or notes through a MIDI effect, while the tempo rises.
+fn tempo_song(song: &Song) -> Value {
+    let track = if let Some((kind, params)) = song.device {
+        json!({
+            "type":0, "volume":1, "pan":0,
+            "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+            "devices":[{"builtinKind":kind, "params":device_params(kind, params)}]
+        })
+    } else {
+        let kind = song.midi_effect.unwrap();
+        let effect = ndms_midi_effects::MidiEffectKind::ALL[kind];
+        let params: Vec<_> = (0..effect.param_count())
+            .map(|index| effect.param(index).unwrap().default)
+            .collect();
+        let notes: Vec<_> = [
+            (60, 0.0, 0.9, 1.0),
+            (64, 0.0, 1.3, 0.5),
+            (67, 0.31, 0.5, 0.75),
+            (72, 1.0, 0.25, 1.0),
+            (71, 1.37, 0.4, 0.25),
+            (59, 2.0, 1.4, 0.5),
+        ]
+        .map(|(pitch, start, length, velocity)| {
+            json!({"pitch":pitch, "start":start, "length":length, "velocity":velocity})
+        })
+        .into();
+        json!({
+            "type":1, "volume":1, "pan":0, "instrument":{"kind":0},
+            "midiEffects":[{"kind":kind, "params":params}],
+            "midiClips":[{"startBeat":0, "lengthBeats":4, "notes":notes}]
+        })
+    };
+    let meters = if song.meter {
+        json!([
+            {"bar":0, "numerator":3, "denominator":8},
+            {"bar":1, "numerator":5, "denominator":8}
+        ])
+    } else {
+        json!([])
+    };
+    json!({
+        "formatVersion":39, "mixer":{"panLaw":"balance"},
+        "transport":{"bpm":120, "meterMarkers":meters},
+        "master":{"automation":[{"target":6, "points":[
+            {"beat":0, "value":90, "curve":0}, {"beat":3, "value":180, "curve":0}
+        ]}]},
+        "tracks":[track]
+    })
+}
+
+// Nota plays a tempo lane from the table of TempoMap.h. It gives a device the tempo and the beat
+// of its call, and the beats of the bar under a meter marker (Transport.h, RenderBlockLoop.cpp).
+#[test]
+fn devices_follow_the_tempo_map_of_nota() {
+    let songs = [
+        Song {
+            name: "Beat Repeat with meter markers",
+            rate: 48000,
+            meter: true,
+            device: Some((11, &[])),
+            midi_effect: None,
+            expected: &[
+                (432, [0.15467961, 0.107723296]),
+                (64353, [-0.15191747, -0.008286407]),
+                (79419, [0.15467961, 0.077339806]),
+            ],
+        },
+        Song {
+            name: "Synced Delay",
+            rate: 48000,
+            meter: false,
+            device: Some((3, &[(0, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (432, [0.108276695, 0.07540698]),
+                (15995, [-0.044037726, -0.036510367]),
+                (27296, [-0.016650693, -0.0002028265]),
+                (51056, [0.108276695, 0.0116010755]),
+                (68179, [-0.05850939, -0.0035853358]),
+                (83055, [-0.11993484, -0.081732705]),
+            ],
+        },
+        Song {
+            name: "Synced Phaser",
+            rate: 48000,
+            meter: false,
+            device: Some((23, &[(6, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (4467, [-0.23497118, -0.015557845]),
+                (9007, [3.0780218e-06, 2.382445e-05]),
+                (52093, [-0.21361983, -0.020653691]),
+                (60261, [-0.10809856, 0.007884708]),
+                (81361, [-0.22929156, -0.044805072]),
+            ],
+        },
+        Song {
+            name: "Synced Flanger",
+            rate: 48000,
+            meter: false,
+            device: Some((24, &[(6, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (459, [-0.21856304, -0.02086771]),
+                (52997, [-0.22392656, 0.08030614]),
+                (60200, [0.02847119, -0.055727582]),
+                (77990, [-0.22701903, -0.014912242]),
+            ],
+        },
+        Song {
+            name: "Synced Auto Pan",
+            rate: 48000,
+            meter: false,
+            device: Some((9, &[(1, 1.0), (6, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (3842, [-0.15466951, 6.9129287e-06]),
+                (51395, [0.15465118, 2.449645e-05]),
+                (76594, [0.1546383, -2.2906737e-05]),
+            ],
+        },
+        Song {
+            name: "Shifter LFO",
+            rate: 48000,
+            meter: false,
+            device: Some((30, &[(17, 0.6)])),
+            midi_effect: None,
+            expected: &[
+                (3358, [0.19741037, 0.08173201]),
+                (52633, [-0.11915693, -0.010422861]),
+                (61272, [-0.10314396, 0.015669676]),
+                (98161, [-0.17414089, -0.012484295]),
+            ],
+        },
+        Song {
+            name: "Chamber with a synced pre-delay",
+            rate: 48000,
+            meter: false,
+            device: Some((20, &[(12, 1.0), (21, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (432, [0.14437802, 0.100548975]),
+                (12674, [0.04724027, 0.0018438714]),
+                (28475, [0.01319384, -0.0035794245]),
+                (52977, [0.13287754, -0.11057386]),
+                (62440, [0.03260884, 0.00033546428]),
+                (96934, [0.18767932, -0.07786464]),
+            ],
+        },
+        Song {
+            name: "Synced Delay at 96 kHz",
+            rate: 96000,
+            meter: false,
+            device: Some((3, &[(0, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (638, [0.108276695, 0.048337813]),
+                (9000, [0.108276695, -0.07540698]),
+                (32758, [-0.04524832, 0.027004465]),
+                (52446, [0.015186978, 0.0]),
+                (73984, [-0.00045822604, 0.00032194873]),
+                (78303, [0.0057065957, -0.0022409742]),
+            ],
+        },
+        Song {
+            name: "Synced Phaser at 44.1 kHz",
+            rate: 44100,
+            meter: false,
+            device: Some((23, &[(6, 1.0)])),
+            midi_effect: None,
+            expected: &[
+                (4227, [-0.2101697, -0.015474601]),
+                (9027, [-3.3390313e-07, -1.7900177e-06]),
+                (51035, [-4.401559e-06, 2.5382272e-09]),
+                (71410, [-0.19777551, 0.02354209]),
+                (84742, [-0.19861586, 0.11960244]),
+            ],
+        },
+        Song {
+            name: "Arp",
+            rate: 48000,
+            meter: false,
+            device: None,
+            midi_effect: Some(0),
+            expected: &[
+                (2752, [0.049928777, 0.049928777]),
+                (14866, [0.043701466, 0.043701466]),
+                (33504, [0.05781693, 0.05781693]),
+                (52149, [0.025128482, 0.025128482]),
+                (62572, [0.026553467, 0.026553467]),
+            ],
+        },
+        Song {
+            name: "Note Length",
+            rate: 48000,
+            meter: false,
+            device: None,
+            midi_effect: Some(3),
+            expected: &[
+                (4952, [0.091389894, 0.091389894]),
+                (9904, [0.11069963, 0.11069963]),
+                (27709, [0.07227116, 0.07227116]),
+                (52149, [0.0314106, 0.0314106]),
+            ],
+        },
+    ];
+    let wrong: Vec<_> = std::thread::scope(|scope| {
+        songs
+            .each_ref()
+            .map(|song| {
+                scope.spawn(move || {
+                    let last = song.expected.last().unwrap().0;
+                    (song, play(&tempo_song(song), song.rate, last, CALL))
+                })
+            })
+            .map(|render| render.join().unwrap())
+            .into_iter()
+            .flat_map(|(song, pcm)| wrong_frames(song.name, song.expected, pcm))
+            .collect()
+    });
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
