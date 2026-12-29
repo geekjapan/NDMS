@@ -173,7 +173,7 @@ impl Panel<'_> {
         let index = self.index(id);
         let (name, format) = definition(id, self.on("lfosync"));
         let width = match format {
-            Format::Choice(_) | Format::Seed => 76.,
+            Format::Choice(_) | Format::NamedSwitch(_) | Format::Seed => 76.,
             _ => 58.,
         };
         let caption = egui::WidgetText::from(theme::secondary(label)).into_galley(
@@ -223,11 +223,10 @@ impl Panel<'_> {
     }
 
     fn choices(&mut self, ui: &mut Ui, id: &'static str, label: &str) {
-        let Format::Choice(options) = definition(id, false).1 else {
+        let Some((options, active)) = definition(id, false).1.selection(self.value(id)) else {
             unreachable!()
         };
         let last = (options.len() - 1) as f64;
-        let active = (self.value(id) * last).round() as usize;
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::secondary(label));
             for (i, option) in options.iter().enumerate() {

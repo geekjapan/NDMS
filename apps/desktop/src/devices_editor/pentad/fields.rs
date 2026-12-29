@@ -10,6 +10,8 @@ use eframe::egui::{self, Response, Ui};
 pub(in crate::devices_editor) enum Format {
     Number(Quantity),
     Switch,
+    NamedSwitch(&'static [&'static str; 2]),
+    Semitones,
     Choice(&'static [&'static str]),
     Glide,
     Volume,
@@ -60,16 +62,16 @@ pub(in crate::devices_editor) fn definition(
         "atlfo" => ("Aftertouch LFO", PERCENT),
         "noisefloor" => ("Analog Noise-Floor", Switch),
         "lowcomp" => ("Filter Bass-Comp", Switch),
-        "oversample" => ("Quality Oversampling", Choice(&["×2", "×4"])),
+        "oversample" => ("Quality Oversampling", NamedSwitch(&["×2", "×4"])),
         "oaoct" => ("Osc A Octave", Choice(&["32′", "16′", "8′", "4′"])),
-        "oasemi" => ("Osc A Semitone", Number(Linear(-12., 12., "st", 0))),
+        "oasemi" => ("Osc A Semitone", Semitones),
         "oafine" => ("Osc A Fine", Number(Linear(-50., 50., "c", 0))),
         "oasaw" => ("Osc A Saw", Switch),
         "oapulse" => ("Osc A Pulse", Switch),
         "oapw" => ("Osc A Pulse-Width", PERCENT),
         "oasync" => ("Osc A Sync", Switch),
         "oboct" => ("Osc B Octave", Choice(&["32′", "16′", "8′", "4′"])),
-        "obsemi" => ("Osc B Semitone", Number(Linear(-12., 12., "st", 0))),
+        "obsemi" => ("Osc B Semitone", Semitones),
         "obfine" => ("Osc B Fine", Number(Linear(-50., 50., "c", 0))),
         "obsaw" => ("Osc B Saw", Switch),
         "obtri" => ("Osc B Triangle", Switch),
@@ -83,7 +85,7 @@ pub(in crate::devices_editor) fn definition(
         "mixbon" => ("Mixer Osc-B On", Switch),
         "mixnoise" => ("Mixer Noise Level", Number(Linear(0., 10., "", 1))),
         "mixnoiseon" => ("Mixer Noise On", Switch),
-        "noisecolor" => ("Mixer Noise Color", Choice(&["White", "Pink"])),
+        "noisecolor" => ("Mixer Noise Color", NamedSwitch(&["White", "Pink"])),
         "cutoff" => ("Filter Cutoff", Number(Log(20., 20000., "Hz", 0))),
         "reso" => ("Filter Resonance", Number(Linear(0., 10., "", 1))),
         "fenvamt" => ("Filter Env-Amount", Number(Linear(0., 10., "", 1))),
@@ -102,7 +104,7 @@ pub(in crate::devices_editor) fn definition(
         "lfotri" => ("LFO Triangle", Switch),
         "lfosquare" => ("LFO Square", Switch),
         "lfoamt" => ("LFO Initial-Amount", PERCENT),
-        "lfosync" => ("LFO Tempo-Sync", Choice(&["Free", "Sync"])),
+        "lfosync" => ("LFO Tempo-Sync", NamedSwitch(&["Free", "Sync"])),
         "wmmix" => ("Wheel-Mod Source-Mix", PERCENT),
         "wmfreqa" => ("Wheel-Mod Freq-A", Switch),
         "wmfreqb" => ("Wheel-Mod Freq-B", Switch),
@@ -134,21 +136,41 @@ pub(super) fn seed(raw: f64) -> u32 {
     (raw as f32 * MAX_SEED as f32).round() as u32
 }
 
+fn semitones(raw: f64) -> f64 {
+    f64::from(((raw as f32 - 0.5) * 24.).round() as i32)
+}
+
 impl Format {
     pub(in crate::devices_editor) fn levels(self) -> u16 {
         match self {
-            Self::Switch => 2,
+            Self::Switch | Self::NamedSwitch(_) => 2,
             Self::Choice(names) => names.len() as u16,
-            Self::Number(Quantity::Linear(_, _, "st", 0)) => 25,
+            Self::Semitones => 25,
             _ => 0,
+        }
+    }
+
+    pub(super) fn selection(self, raw: f64) -> Option<(&'static [&'static str], usize)> {
+        match self {
+            Self::NamedSwitch(labels) => Some((labels, usize::from(raw > 0.5))),
+            Self::Choice(labels) => Some((
+                labels,
+                (raw as f32 * (labels.len() - 1) as f32).round() as usize,
+            )),
+            _ => None,
+        }
+    }
+
+    fn snap(self, raw: f64) -> f64 {
+        match self {
+            Self::Semitones => (semitones(raw) + 12.) / 24.,
+            _ => raw,
         }
     }
 
     pub(super) fn text(self, raw: f64) -> String {
         match self {
-            Self::Number(Quantity::Linear(_, _, "st", 0)) => {
-                format!("{:.0} st", ((raw - 0.5) * 24.).round())
-            }
+            Self::Semitones => format!("{} st", semitones(raw)),
             Self::Number(q) => q.format(raw).trim_end().to_owned(),
             Self::Glide if raw < 0.002 => "Off".into(),
             Self::Glide if raw >= 200_f64.ln() / 2000_f64.ln() => {
@@ -159,7 +181,10 @@ impl Format {
             Self::Volume => format!("{:.1} dB", 20. * (2. * raw * raw).log10()),
             Self::Seed => format!("#{:06X}", seed(raw)),
             Self::Switch => if raw > 0.5 { "On" } else { "Off" }.into(),
-            Self::Choice(names) => names[(raw * (names.len() - 1) as f64).round() as usize].into(),
+            Self::Choice(_) | Self::NamedSwitch(_) => {
+                let (names, index) = self.selection(raw).unwrap();
+                names[index].into()
+            }
         }
     }
 
@@ -167,6 +192,7 @@ impl Format {
         let text = text.trim();
         let raw = match self {
             Self::Number(q) => q.parse(text)?,
+            Self::Semitones => Quantity::Linear(-12., 12., "st", 0).parse(text)?,
             Self::Glide if text.eq_ignore_ascii_case("off") => 0.,
             Self::Glide => GLIDE.parse(text)?,
             Self::Volume
@@ -187,7 +213,7 @@ impl Format {
                 }
                 f64::from(u32::from_str_radix(hex, 16).ok()?) / f64::from(MAX_SEED)
             }
-            Self::Switch | Self::Choice(_) => return None,
+            Self::Switch | Self::Choice(_) | Self::NamedSwitch(_) => return None,
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
@@ -199,9 +225,8 @@ impl Format {
         original: f64,
         default: f64,
     ) -> (Option<f64>, Response, Option<(f64, bool)>) {
-        if let Self::Choice(names) = self {
+        if let Some((names, selected)) = self.selection(original) {
             let last = (names.len() - 1) as f64;
-            let selected = (original * last).round() as usize;
             let mut next = selected;
             let response = egui::ComboBox::from_id_salt("choice")
                 .width(65.)
@@ -254,13 +279,10 @@ impl Format {
             response.surrender_focus();
             next = Some(default);
         }
-        let snap = |raw| match self {
-            Self::Number(q) => q.snap(raw),
-            _ => raw,
-        };
-        let touch = mixer::pointer_touch(ui, &response, snap(raw), original);
+        let touch = mixer::pointer_touch(ui, &response, self.snap(raw), original);
         (
-            next.map(snap).filter(|v| *v as f32 != original as f32),
+            next.map(|v| self.snap(v))
+                .filter(|v| *v as f32 != original as f32),
             response,
             touch,
         )
@@ -270,6 +292,30 @@ impl Format {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midpoints_follow_pentad_audio_switches_and_signed_semitone_rounding() {
+        for (id, at, above) in [
+            ("oversample", "×2", "×4"),
+            ("noisecolor", "White", "Pink"),
+            ("lfosync", "Free", "Sync"),
+            ("oasaw", "Off", "On"),
+            ("alloc", "Oldest", "Oldest"),
+        ] {
+            let (_, format) = definition(id, false);
+            assert_eq!(format.text(0.5), at);
+            assert_eq!(format.text(0.501), above);
+        }
+        let semi = definition("oasemi", false).1;
+        for (raw, label, step) in [
+            (0.4375, "-2 st", 10.),
+            (0.5625, "2 st", 14.),
+            (0.499, "0 st", 12.),
+        ] {
+            assert_eq!(semi.text(raw), label);
+            assert_eq!(semi.snap(raw), step / 24.);
+        }
+    }
 
     #[test]
     fn known_pentad_settings_display_and_parse_in_musical_units() {
