@@ -1758,3 +1758,136 @@ fn f1669_detached_drum_card_routes_loading_controls_to_its_pad_instrument() {
         ));
     }
 }
+
+#[test]
+fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    let mut state = RackState::empty(RackKind::Instrument);
+    let child = |kind| Child {
+        kind,
+        ..Default::default()
+    };
+    let mut arp = child(0);
+    arp.params.resize(127, 0.0);
+    arp.params[111] = 45.;
+    arp.params[126] = 1.;
+    state.chains.extend([
+        ndms_racks::Chain {
+            name: "First lane".into(),
+            instrument: child(0),
+            midi: vec![arp, child(1)],
+            effects: vec![child(4), child(1)],
+            ..Default::default()
+        },
+        ndms_racks::Chain {
+            name: "Second lane".into(),
+            instrument: child(0),
+            midi: vec![child(2)],
+            effects: vec![child(2)],
+            ..Default::default()
+        },
+    ]);
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":3,"state":reference},
+         "midiEffects":[{"kind":0,"folded":true,"ccDestDevice":-1,"ccDestChain":0,"ccDestSlot":0,"ccDestParam":0,"ccDepth":0.375}],
+         "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":0,"depth":0.625}],
+         "automation":[{"target":4,"deviceIndex":-1,"chain":0,"slot":-1000,"paramIndex":111,"points":[{"beat":1,"value":42}]},
+                       {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,"points":[{"beat":2,"value":0.7}]},
+                       {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]}],
+         "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,"sourceParam":0,
+                     "device":-1,"targetKind":0,"targetChain":0,"targetSlot":1,"param":0}]},
+        {"type":0,"cvLinks":[{"sourceKind":0,"source":1,"targetTrack":0,"targetKind":0,"device":-1,"targetChain":0,"targetSlot":0,"param":0}]}]);
+    let document = document.with_manifest(manifest).unwrap();
+    for (from, to, midi, across) in [
+        ("Arpeggiator", "Chord", true, false),
+        ("Arpeggiator", "Second lane", true, true),
+        ("Utility", "Compressor", false, false),
+        ("Utility", "Second lane", false, true),
+    ] {
+        let mut session = ProjectSession::new(document.clone());
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let ctx = test_context();
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..Default::default()
+        };
+        load(&mut editor, &session, track);
+        assert!(click(&ctx, &mut editor, &session, track, "First lane").is_empty());
+        let mut paint =
+            |events| frame_with_events_at_height(&ctx, &mut editor, &session, track, events, 1720.);
+        let (frame, _) = paint(vec![]);
+        let start = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| find_text_position(std::slice::from_ref(shape), from))
+            .unwrap();
+        let end = text_position(&frame.shapes, to) + egui::vec2(0., 4.);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button(start, true),
+            ],
+            vec![egui::Event::PointerMoved(start.lerp(end, 0.4))],
+            vec![egui::Event::PointerMoved(end)],
+        ] {
+            assert!(paint(events).1.is_empty());
+        }
+        let commands = paint(vec![pointer_button(end, false)]).1;
+        assert_eq!(commands.len(), 1, "{from} to {to}");
+        session.apply(session.stamp(), &commands).unwrap();
+        let after = session.document().manifest().clone();
+        let moved = session.rack_state(rack).unwrap();
+        let target = usize::from(across);
+        let row = &after["tracks"][0];
+        let cc = &row["nestedCcRoutes"][0];
+        let arp_target = &row["midiEffects"][0];
+        if midi {
+            assert_eq!(moved.chains[target].midi[1], state.chains[0].midi[0]);
+            assert_eq!(cc["chain"], target);
+            assert_eq!(cc["index"], 1);
+            assert_eq!(cc["destSlot"], 0);
+            assert_eq!(row["automation"][0]["slot"], -1001);
+            assert_eq!(row["automation"][0]["chain"], target);
+            assert_eq!(row["automation"][0]["points"][0]["value"], 42);
+            assert_eq!(arp_target["ccDestSlot"], 0);
+        } else {
+            assert_eq!(moved.chains[target].effects[1], state.chains[0].effects[0]);
+            assert_eq!(cc["destChain"], target);
+            assert_eq!(cc["destSlot"], 1);
+            assert_eq!(cc["depth"], 0.625);
+            assert_eq!(arp_target["ccDestChain"], target);
+            assert_eq!(arp_target["ccDestSlot"], 1);
+            assert_eq!(arp_target["ccDepth"], 0.375);
+            assert_eq!(row["automation"][1]["slot"], 1);
+            assert_eq!(row["automation"][1]["chain"], target);
+            assert_eq!(row["cvLinks"][0]["sourceChain"], target);
+            assert_eq!(row["cvLinks"][0]["sourceSlot"], 1);
+            assert_eq!(row["cvLinks"][0]["targetSlot"], 0);
+            assert_eq!(after["tracks"][1]["cvLinks"][0]["targetChain"], target);
+            assert_eq!(after["tracks"][1]["cvLinks"][0]["targetSlot"], 1);
+        }
+        assert_eq!(
+            row["automation"][2],
+            document.manifest()["tracks"][0]["automation"][2]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), document.manifest());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Rack.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(reopened.document().manifest()["tracks"], after["tracks"]);
+        let rack = reopened
+            .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(rack).unwrap(), moved);
+    }
+}
