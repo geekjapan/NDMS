@@ -1273,3 +1273,115 @@ fn embedded_mixer_keeps_its_footer_inside_the_resized_window() {
     view.activate("Dock mixer");
     assert!(rect(&view.frame(vec![]), MIXER).is_some());
 }
+
+fn painted_text(output: &FullOutput, label: &str) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            eframe::egui::Shape::Text(text)
+                if text.galley.text() == label
+                    && !text.galley.elided
+                    && shape.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+            {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing or clipped {label}"))
+}
+
+#[test]
+fn short_dock_keeps_files_instruments_and_record_input_above_the_mixer() {
+    for size in [
+        vec2(940., 640.),
+        vec2(1100., 650.),
+        vec2(1280., 720.),
+        vec2(1280., 810.),
+    ] {
+        let mut view = Harness::new(Preferences::default());
+        view.size = size;
+        view.app.show_inspector = false;
+        view.app.browser = crate::browser::BrowserState::synthetic_preview();
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,"tracks":[{"type":0,"name":"Mic"}]
+            }))
+            .unwrap();
+        view.app.workspace = Some(Workspace::new(doc, &view.context, false));
+        let files = view.frame(vec![]);
+        let edge = rect(&files, MIXER).unwrap();
+        assert!(painted_text(&files, "Kick.wav").bottom() < edge.top());
+        view.activate("Instruments");
+        let instruments = view.frame(vec![]);
+        assert!(painted_text(&instruments, "Aurora").bottom() < edge.top());
+        let search = painted_text(&instruments, "Search devices").center();
+        view.frame(vec![Event::PointerMoved(search), pointer(search, true)]);
+        view.frame(vec![pointer(search, false)]);
+        let filtered = view.frame(vec![Event::Text("bass".into())]);
+        assert!(painted_text(&filtered, "Bass").bottom() < edge.top());
+        view.activate("Track inspector");
+        let inspector = view.frame(vec![]);
+        assert!(painted_text(&inspector, "Record input").bottom() < edge.top());
+        assert_eq!(rect(&inspector, MIXER), Some(edge));
+        assert_eq!(view.app.settings.current.dock_sizes.mixer, None);
+    }
+}
+
+#[test]
+fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
+    use crate::studio::SessionSelection;
+    for size in [vec2(1280., 810.), vec2(1366., 900.), vec2(1440., 1000.)] {
+        let mut view = Harness::new(Preferences::default());
+        view.size = size;
+        view.app.browser_visible = false;
+        view.app.view = View::Session;
+        let frame = view.frame(vec![]);
+        let edge = rect(&frame, MIXER).unwrap();
+        for scene in 1..=8 {
+            assert!(painted_text(&frame, &format!("Scene {scene}")).bottom() < edge.top());
+        }
+        let edit = rect(&frame, "Edit slot on Keys in scene 8").unwrap();
+        assert!(edit.bottom() <= edge.top(), "{size:?} {edit:?} {edge:?}");
+        let pos = edit.center();
+        let mut actions = Vec::new();
+        view.frame_with_actions(
+            vec![Event::PointerMoved(pos), pointer(pos, true)],
+            &mut actions,
+        );
+        view.frame_with_actions(vec![pointer(pos, false)], &mut actions);
+        for action in actions {
+            view.app.dispatch(action, &view.context);
+        }
+        let session = &view.app.workspace.as_ref().unwrap().session;
+        assert!(matches!(
+            view.app.studio.session_selection(session),
+            Some(SessionSelection::Slot { scene: 7, .. })
+        ));
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn short_dock_drag_follows_the_pointer_and_reset_restores_automatic_sizing() {
+    let mut view = Harness::new(Preferences::default());
+    view.size = vec2(1280., 650.);
+    view.app.show_inspector = false;
+    let automatic = view.edge(MIXER);
+    view.drag(MIXER, vec2(0., -48.), Vec2::ZERO);
+    let dragged = view.edge(MIXER);
+    assert!((automatic.top() - dragged.top() - 48.).abs() < 1.);
+    let mut storage = Storage::default();
+    eframe::App::save(&mut view.app, &mut storage);
+    let mut reopened = Harness::new(Preferences::load(Some(&storage)));
+    reopened.app.show_inspector = false;
+    reopened.size = view.size;
+    assert_eq!(reopened.edge(MIXER), dragged);
+    reopened.activate("Hide mixer");
+    assert!(rect(&reopened.frame(vec![]), MIXER).is_none());
+    reopened.activate("Mixer");
+    assert_eq!(reopened.edge(MIXER), dragged);
+    reopened.reset(MIXER, Vec2::ZERO);
+    assert_eq!(reopened.edge(MIXER), automatic);
+    assert!(reopened.app.settings.current.dock_sizes.mixer.is_none());
+}
