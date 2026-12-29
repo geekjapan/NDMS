@@ -5,6 +5,13 @@ use serde_json::Value;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
+#[path = "product/macos.rs"]
+mod platform;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "product/linux.rs"]
+mod platform;
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub fn run(
     baseline: &Baseline,
     executable: &Path,
@@ -28,13 +35,7 @@ pub fn run(
     {
         return Err("candidate executable is the original engine".into());
     }
-    let headers = otool("-hv", &executable)?;
-    if !headers.lines().any(|line| {
-        line.trim_start().starts_with("MH_MAGIC")
-            && line.split_whitespace().any(|field| field == "EXECUTE")
-    }) {
-        return Err("candidate must be a native Mach-O executable".into());
-    }
+    platform::check_executable(&executable)?;
     let bundle = bundle.canonicalize()?;
     if !bundle.is_dir() {
         return Err("candidate bundle must be a directory".into());
@@ -43,7 +44,7 @@ pub fn run(
         "executable": executable.to_string_lossy(),
         "executable_sha256": executable_sha,
         "bundle": bundle.to_string_lossy(),
-        "dependency_evidence": "Mach-O load commands and dyld runtime trace",
+        "dependency_evidence": platform::EVIDENCE,
         "block_size": block_size,
         "frames": FRAMES,
         "sample_rate_hz": RATE,
@@ -52,15 +53,7 @@ pub fn run(
     report["checks"]["product_identity"] = json!("PASS");
 
     report["checks"]["declared_dependencies"] = json!("FAIL");
-    let libraries = otool("-L", &executable)?;
-    let declared: Vec<_> = libraries
-        .lines()
-        .filter_map(|line| {
-            line.trim_start()
-                .split_once(" (compatibility version ")
-                .map(|(path, _)| path)
-        })
-        .collect();
+    let declared = platform::declared_libraries(&executable)?;
     for path in &declared {
         reject_original_dependency(baseline, Path::new(path))?;
     }
@@ -72,7 +65,7 @@ pub fn run(
     report["checks"]["product_exit"] = json!("FAIL");
     let output = Command::new(&executable)
         .env_clear()
-        .env("DYLD_PRINT_LIBRARIES", "1")
+        .env(platform::TRACE.0, platform::TRACE.1)
         .current_dir(output_dir.path())
         .arg("render")
         .arg(&bundle)
@@ -95,10 +88,10 @@ pub fn run(
 
     report["checks"]["runtime_dependencies"] = json!("FAIL");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let loaded: Vec<_> = stderr.lines().filter_map(dyld_path).collect();
+    let loaded = stderr.lines().filter_map(platform::trace_path);
     let mut saw_executable = false;
     let mut loaded_libraries = Vec::new();
-    for path in loaded.into_iter().map(Path::new) {
+    for path in loaded.map(Path::new) {
         if path == executable {
             saw_executable = true;
             continue;
@@ -106,8 +99,9 @@ pub fn run(
         reject_original_dependency(baseline, path)?;
         loaded_libraries.push(path);
     }
+    let traced = saw_executable && !loaded_libraries.is_empty();
     report["product"]["loaded_libraries"] = json!(loaded_libraries);
-    if saw_executable {
+    if traced {
         report["checks"]["runtime_dependencies"] = json!("PASS");
     } else {
         report["checks"]["runtime_dependencies"] = json!("NOT RUN");
@@ -115,7 +109,7 @@ pub fn run(
     if !output.status.success() {
         let diagnostics = stderr
             .lines()
-            .filter(|line| dyld_path(line).is_none())
+            .filter(|line| platform::trace_path(line).is_none())
             .collect::<Vec<_>>();
         return Err(format!(
             "candidate render exited with {}: {}",
@@ -124,42 +118,18 @@ pub fn run(
         )
         .into());
     }
-    if !saw_executable {
+    if !traced {
         return Err("candidate runtime library trace unavailable".into());
     }
     compare_file(baseline, &output_path, report)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn run(_: &Baseline, _: &Path, _: &Path, _: usize, _: &mut Value) -> Result<()> {
-    Err("product dependency verification currently requires macOS".into())
+    Err("product dependency verification requires macOS or Linux with glibc".into())
 }
 
-#[cfg(target_os = "macos")]
-fn otool(flag: &str, path: &Path) -> Result<String> {
-    let output = std::process::Command::new("/usr/bin/otool")
-        .env_clear()
-        .arg(flag)
-        .arg(path)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "otool {flag} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(String::from_utf8(output.stdout)?)
-}
-
-#[cfg(target_os = "macos")]
-fn dyld_path(line: &str) -> Option<&str> {
-    let (pid, payload) = line.strip_prefix("dyld[")?.split_once("]: <")?;
-    let (_, path) = payload.split_once("> ")?;
-    (pid.bytes().all(|byte| byte.is_ascii_digit()) && path.starts_with('/')).then_some(path)
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn reject_original_dependency(baseline: &Baseline, path: &Path) -> Result<()> {
     if is_original_library(path)
         || (path.is_absolute()
@@ -175,7 +145,7 @@ fn reject_original_dependency(baseline: &Baseline, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn is_original_library(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())

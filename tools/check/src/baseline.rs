@@ -53,9 +53,9 @@ struct Audio {
 pub struct Baseline {
     pub path: PathBuf,
     pub pcm: Vec<f32>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub library_path: Option<PathBuf>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub library_sha256: String,
 }
 
@@ -154,9 +154,9 @@ impl Baseline {
         Ok(Self {
             path,
             pcm,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             library_path,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             library_sha256: manifest.library.sha256,
         })
     }

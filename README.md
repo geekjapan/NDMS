@@ -56,11 +56,11 @@ target/release/ndms history Mix.nota
 
 ## 基準データを検証する
 
-macOS arm64 と Rust 1.95.0 で検証しています。リポジトリのルートで実行してください。
+Rust 1.95.0 を使い、macOS arm64 と Linux x86_64（glibc）で検証しています。Linux の `run` では binutils の `readelf` と glibc のローダー出力で、製品が宣言したライブラリと実行時に読み込んだライブラリを確認します。リポジトリのルートで次を実行してください。
 
 ```sh
 cargo test --workspace --locked
-cargo build --release --locked -p ndms-check
+cargo build --release --locked -p ndms-cli -p ndms-check
 target/release/ndms-check verify tests/reference/reference.json
 for size in 64 128 512; do
   target/release/ndms-check run tests/reference/reference.json target/release/ndms tests/reference/source.nota --block-size "$size"

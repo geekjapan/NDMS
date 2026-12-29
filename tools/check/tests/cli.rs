@@ -182,7 +182,7 @@ fn same_original_file_and_hard_link_are_refused() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[test]
 fn copied_original_engine_is_refused() {
     let fixture = Fixture::new();
@@ -203,6 +203,45 @@ fn copied_original_engine_is_refused() {
             .unwrap()
             .contains("executable is the original engine")
     );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn linux_run_collects_actual_dependencies_even_if_a_native_program_fails_to_render() {
+    let fixture = Fixture::new();
+    let candidate = fixture.path("non renderer");
+    fs::copy(BIN, &candidate).unwrap();
+    let (output, report) = fixture.command(&["run", "reference.json", "non renderer", "."]);
+    assert_status(&output, &report, "FAIL");
+    assert_eq!(report["checks"]["product_identity"], "PASS", "{report}");
+    assert_eq!(report["checks"]["declared_dependencies"], "PASS");
+    assert_eq!(report["checks"]["runtime_dependencies"], "PASS");
+    assert_eq!(report["checks"]["product_exit"], "FAIL");
+    assert_eq!(report["checks"]["sample_comparison"], "NOT RUN");
+    assert!(
+        report["product"]["declared_libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "libc.so.6")
+    );
+    assert!(
+        report["product"]["loaded_libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name.as_str().unwrap().ends_with("/libc.so.6"))
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn linux_run_rejects_non_elf_input_before_invoking_it() {
+    let fixture = Fixture::new();
+    let (output, report) = fixture.command(&["run", "reference.json", "impulse.wav", "."]);
+    assert_status(&output, &report, "FAIL");
+    assert_eq!(report["checks"]["product_identity"], "FAIL");
+    assert_eq!(report["checks"]["product_exit"], "NOT RUN");
 }
 
 #[test]
