@@ -195,11 +195,21 @@ impl Rig {
             rig.app.playback.playing
                 && rig.app.playback.studio_ready(rig.session())
                 && rig.all_play()
+                && rig.racks_play()
         });
     }
 
     fn in_rack(&self, index: usize) -> bool {
         self.place == Place::Rack || index == 1 && self.place == Place::MasterRack
+    }
+
+    fn racks_play(&self) -> bool {
+        let in_racks = (0..2).filter(|index| self.in_rack(*index)).count();
+        self.app
+            .playback
+            .rack_hosted_parameters(self.session())
+            .len()
+            == in_racks
     }
 
     fn all_play(&self) -> bool {
@@ -232,17 +242,17 @@ impl Rig {
 
     fn allow_in_rack(&mut self, index: usize, enabled: bool) {
         let session = self.session();
-        let (track, rack) = if self.place == Place::MasterRack {
+        let (track, rack, rack_slot) = if self.place == Place::MasterRack {
             let master = session.device_id(TrackId::MASTER, DeviceKind::Audio, 0);
-            (TrackId::MASTER, master.unwrap())
+            (TrackId::MASTER, master.unwrap(), Some(0))
         } else {
-            (session.track_id(0).unwrap(), self.device(0))
+            (session.track_id(0).unwrap(), self.device(0), None)
         };
         let request = crate::devices_editor::RackHostedRequest {
             stamp: session.stamp(),
             track,
             rack,
-            rack_slot: None,
+            rack_slot,
             address: ndms_session::RackHostedAddress {
                 drum: None,
                 chain: 0,
