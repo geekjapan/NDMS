@@ -457,7 +457,7 @@ pub(crate) fn get_mut<'a>(
     }
 }
 
-fn field(kind: DeviceKind) -> &'static str {
+pub(crate) fn field(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Audio => "devices",
         DeviceKind::Midi => "midiEffects",
@@ -1375,9 +1375,8 @@ fn automation_address(lane: &Value) -> Option<Address> {
         return Some(Address::Host);
     }
     match target {
-        2 => Some(Address::Plain(DeviceKind::Audio)),
-        3 if lane["deviceIndex"].as_i64() == Some(-1) => Some(Address::Host),
-        3 => Some(Address::Plain(DeviceKind::Audio)),
+        2 | 3 if lane["deviceIndex"].as_i64() == Some(-1) => Some(Address::Host),
+        2 | 3 => Some(Address::Plain(DeviceKind::Audio)),
         4 => Some(Address::Plain(DeviceKind::Midi)),
         _ => None,
     }

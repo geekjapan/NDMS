@@ -13,7 +13,7 @@ use ndms_racks::{
 
 use crate::{DeviceId, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, edit::Candidate};
 
-mod cards;
+pub(crate) mod cards;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {

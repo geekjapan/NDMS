@@ -775,3 +775,122 @@ fn desktop_instrument_transfer_preserves_pending_state_and_keeps_remote_restrict
         }
     }
 }
+
+#[test]
+fn same_plugin_cards_keep_names_and_presets_on_child_move_duplicate_paste_and_ungroup() {
+    use ndms_session::RackEdit;
+    let (doc, first) = ProjectDocument::new().with_plugin_state(&[1, 0]).unwrap();
+    let (doc, second) = doc.with_plugin_state(&[2, 0]).unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":0,"devices":[
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"First","state":first,"preset":{"name":"A"}},
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"Second","state":second,"preset":{"name":"B"}},
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"Outside","state":first}
+        ]}]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+    let other = session.device_id(track, DeviceKind::Audio, 2).unwrap();
+    let snapshot = session.snapshot_device(Source::Track(other)).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::GroupDeviceCards {
+                track,
+                midi: (0, 0),
+                instrument: false,
+                effects: (0, 2),
+            }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::MoveChild {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        slot: 1,
+                        index: 0,
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::DuplicateChild {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        slot: 0,
+                        index: 1,
+                    },
+                },
+                Command::PasteDeviceClipboard {
+                    destination: Destination::Rack {
+                        rack,
+                        outer_chain: None,
+                        chain: 0,
+                        index: 1,
+                    },
+                    snapshot,
+                },
+            ],
+        )
+        .unwrap();
+    let grouped = session.document().manifest().clone();
+    session
+        .apply(session.stamp(), &[Command::UngroupDeviceCard { rack }])
+        .unwrap();
+    let effects = &session.document().manifest()["tracks"][0]["devices"];
+    for (idx, name, preset, reference) in [
+        (0, "Second", "B", &second),
+        (1, "Outside", "", &first),
+        (2, "Second", "B", &second),
+        (3, "First", "A", &first),
+    ] {
+        assert_eq!(effects[idx]["state"], *reference);
+        assert_eq!(effects[idx]["pluginName"], name);
+        assert_eq!(
+            effects[idx]["preset"]["name"].as_str().unwrap_or_default(),
+            preset
+        );
+    }
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 4), Some(other));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &grouped);
+}
+
+#[test]
+fn cutting_a_hosted_instrument_removes_only_its_own_control_lanes() {
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":-1,"pluginId":"missing"},
+            "devices":[{"builtinKind":4}],"automation":[
+                {"target":2,"deviceIndex":-1,"paramIndex":1},
+                {"target":3,"deviceIndex":-1,"pluginParamId":"width"},
+                {"target":3,"deviceIndex":0,"paramIndex":1},
+                {"target":0,"deviceIndex":-1}
+            ]}]
+    })).unwrap());
+    let src = session.track_id(0).unwrap();
+    let device = session.device_id(src, DeviceKind::Instrument, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let clip = session.snapshot_device(Source::Track(device)).unwrap();
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device }])
+        .unwrap();
+    let original = before["tracks"][0]["automation"].as_array().unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!(original[2..])
+    );
+    session
+        .apply(session.stamp(), &[paste(src, 0, clip)])
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!(original[2..])
+    );
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}

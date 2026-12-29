@@ -18,6 +18,7 @@ use crate::{
     edit::{Candidate, list},
     identity::{DevicePosition, items},
     rack_edit,
+    rack_grouping::cards,
     rack_transactions::{midi_learn, nested_drum},
 };
 
@@ -323,7 +324,6 @@ impl ProjectSession {
                     params,
                     payload: Payload::Bytes(state),
                     preview,
-                    ..Child::default()
                 };
                 let sidechain = match pos.kind {
                     DeviceKind::Instrument => builtin == 11,
@@ -422,7 +422,26 @@ impl ProjectSession {
                     && links::nested_cc_routes(bus)?.iter().any(|route| {
                         route.host == host && route.chain == chain && route.index == slot
                     });
-                (kind, child, None, key, cc)
+                let saved = &node(manifest, pos)[cards::FIELD][field(kind)][slot];
+                let track_row = if outer_chain.is_none() && chain == 0 && saved.is_object() {
+                    serde_json::to_writer(&mut *budget, saved)
+                        .map_err(|_| SessionError::InvalidEdit("device clipboard is too large"))?;
+                    let key = if kind == DeviceKind::Audio {
+                        "builtinKind"
+                    } else {
+                        "kind"
+                    };
+                    let mut row =
+                        json!({(key):child.kind,"params":child.params,"bypassed":child.bypassed});
+                    if !child.plugin_id.is_empty() {
+                        row["pluginId"] = json!(child.plugin_id);
+                    }
+                    cards::restore_card(&mut row, saved, kind);
+                    Some(row)
+                } else {
+                    None
+                };
+                (kind, child, track_row, key, cc)
             }
         };
         if custom(kind, child.kind) {
@@ -590,6 +609,14 @@ pub(super) fn paste(
                 midi,
                 &map,
             )?;
+            if outer_chain.is_none() && root.chains.len() == 1 {
+                cards::insert(
+                    super::get_mut(edit, pos)?,
+                    clip.kind,
+                    index,
+                    clip.track_row.as_ref(),
+                )?;
+            }
             if !midi && let Some(identities) = edit.ids.1.get_mut(&rack) {
                 identities.insert_effect(outer_chain, chain, index);
             }

@@ -4,9 +4,9 @@
 use ndms_racks::grouping::{Family, GroupPlan, Ungrouped};
 use serde_json::{Value, json};
 
-use crate::{DeviceKind, DeviceSnapshot, SessionError};
+use crate::{DeviceKind, DeviceSnapshot, RackEdit, SessionError, device::field};
 
-pub(super) const FIELD: &str = "ndmsGroupedCards";
+pub(crate) const FIELD: &str = "ndmsGroupedCards";
 
 fn capture(row: &mut Value, kind: DeviceKind) -> Result<Value, SessionError> {
     if !DeviceSnapshot::supports_track_device(kind, row)
@@ -21,6 +21,15 @@ fn capture(row: &mut Value, kind: DeviceKind) -> Result<Value, SessionError> {
             "cannot preserve this device in a rack",
         ));
     }
+    let extra = metadata(row, kind);
+    if kind == DeviceKind::Audio && row["builtinKind"] == 28 {
+        // Only a top-level Custom card can request approval for its program.
+        row["bypassed"] = json!(true);
+    }
+    Ok(extra)
+}
+
+fn metadata(row: &Value, kind: DeviceKind) -> Value {
     let mut extra = json!({});
     for field in ["preset", "folded", "pluginName"] {
         if !row[field].is_null() {
@@ -35,12 +44,10 @@ fn capture(row: &mut Value, kind: DeviceKind) -> Result<Value, SessionError> {
             extra["params"] = row["params"].clone();
         }
     } else if kind == DeviceKind::Audio && row["builtinKind"] == 28 {
-        // Only a top-level Custom card can request approval for its program.
         extra["bypassed"] = json!(row["bypassed"] == true);
-        row["bypassed"] = json!(true);
     }
     if extra == json!({}) {
-        return Ok(Value::Null);
+        return Value::Null;
     }
     extra["kind"] = row[if kind == DeviceKind::Audio {
         "builtinKind"
@@ -49,7 +56,7 @@ fn capture(row: &mut Value, kind: DeviceKind) -> Result<Value, SessionError> {
     }]
     .clone();
     extra["pluginId"] = row["pluginId"].clone();
-    Ok(extra)
+    extra
 }
 
 pub(super) fn wrap(bus: &mut Value, plan: GroupPlan) -> Result<Value, SessionError> {
@@ -74,7 +81,7 @@ pub(super) fn wrap(bus: &mut Value, plan: GroupPlan) -> Result<Value, SessionErr
     Ok(saved)
 }
 
-fn restore_card(row: &mut Value, extra: &Value, kind: DeviceKind) {
+pub(crate) fn restore_card(row: &mut Value, extra: &Value, kind: DeviceKind) {
     let key = if kind == DeviceKind::Audio {
         "builtinKind"
     } else {
@@ -125,5 +132,84 @@ pub(super) fn restore(
         for offset in 0..count {
             restore_card(&mut bus[field][start + offset], &saved[field][offset], kind);
         }
+    }
+}
+
+// Card extras are indexed by slot in a single chain. Follow structural edits
+// even for two instances of the same plug-in, where kind alone is ambiguous.
+pub(crate) fn insert(
+    rack: &mut Value,
+    kind: DeviceKind,
+    index: usize,
+    source: Option<&Value>,
+) -> Result<(), SessionError> {
+    let extra = source.map_or(Value::Null, |row| metadata(row, kind));
+    if extra.is_null() && rack[FIELD][field(kind)].is_null() {
+        return Ok(());
+    }
+    if rack[FIELD].is_null() {
+        rack[FIELD] = json!({});
+    }
+    let slots = crate::edit::list(&mut rack[FIELD], field(kind))?;
+    if slots.len() < index {
+        slots.resize(index, Value::Null);
+    }
+    slots.insert(index, extra);
+    Ok(())
+}
+
+pub(crate) fn remap(rack: &mut Value, edit: &RackEdit) {
+    let Some(saved) = rack.get_mut(FIELD).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let (kind, slot, index) = match *edit {
+        RackEdit::MoveChild {
+            chain: 0,
+            kind,
+            slot,
+            index,
+        }
+        | RackEdit::DuplicateChild {
+            chain: 0,
+            kind,
+            slot,
+            index,
+        } => (kind, slot, Some(index)),
+        RackEdit::RemoveChild {
+            chain: 0,
+            kind,
+            slot,
+        } => (kind, slot, None),
+        RackEdit::SetChainInstrument { chain: 0, .. } => {
+            saved.remove("instrument");
+            return;
+        }
+        RackEdit::RemoveChain { .. }
+        | RackEdit::DuplicateChain { .. }
+        | RackEdit::AddChain { .. } => {
+            // Multi-chain racks cannot be ungrouped. Never apply the old
+            // single-chain extras to a different chain after a later removal.
+            saved.clear();
+            return;
+        }
+        _ => return,
+    };
+    let Some(slots) = saved.get_mut(field(kind)).and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(index) = index {
+        let card = if matches!(edit, RackEdit::DuplicateChild { .. }) {
+            slots.get(slot).cloned().unwrap_or_default()
+        } else if slot < slots.len() {
+            slots.remove(slot)
+        } else {
+            Value::Null
+        };
+        if slots.len() < index {
+            slots.resize(index, Value::Null);
+        }
+        slots.insert(index, card);
+    } else if slot < slots.len() {
+        slots.remove(slot);
     }
 }

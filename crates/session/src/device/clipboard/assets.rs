@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{borrow::Cow, collections::BTreeMap, io::Write};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, btree_map::Entry},
+    io::Write,
+};
 
 use ndms_custom::{ProgramDigest, SavedState};
 use ndms_project::ProjectDocument;
@@ -49,10 +53,10 @@ impl CustomAssets {
             return Ok(());
         };
         let digest = ProgramDigest::from_bytes(*state.source_fingerprint()).to_string();
-        if !self.sources.contains_key(&digest) {
+        if let Entry::Vacant(entry) = self.sources.entry(digest) {
             let source = source_file(document, document.manifest(), &state)?;
             budget.write_all(source.as_bytes())?;
-            self.sources.insert(digest, source);
+            entry.insert(source);
         }
         for &bytes in state.sample_fingerprints().into_iter().flatten() {
             if bytes == [0; 32] {
