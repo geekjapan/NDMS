@@ -54,7 +54,6 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
-pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
