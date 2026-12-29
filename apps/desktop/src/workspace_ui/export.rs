@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use eframe::egui::{self, RichText, Ui};
-use ndms_export::{ExportFormat, ExportOptions};
+use ndms_export::{ExportFormat, ExportOptions, StemDestination, StemRouting};
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::settings::Translation;
@@ -21,6 +21,8 @@ enum RangeMode {
 
 pub(crate) struct ExportForm {
     pub(super) draft: ExportDraft,
+    new_folder: String,
+    has_groups: bool,
     range: RangeMode,
     custom_start: String,
     custom_end: String,
@@ -59,11 +61,16 @@ impl ExportForm {
                 options: ExportOptions {
                     format: ExportFormat::Wav24,
                     one_bar_tail: true,
+                    stem_destination: StemDestination::ExistingFolder,
                     ..Default::default()
                 },
                 beats: None,
-                stems_folder: format!("{} stems", workspace.title()),
+                stems_folder: String::new(),
             },
+            new_folder: format!("{} stems", workspace.title()),
+            has_groups: crate::song::array(&workspace.session.document().manifest()["tracks"])
+                .iter()
+                .any(|track| track["type"] == 3),
             range: RangeMode::Loop,
             custom_start: position_text(&meter, loop_beats.0),
             custom_end: position_text(&meter, loop_beats.1),
@@ -78,6 +85,13 @@ impl ExportForm {
     pub(super) fn show(&mut self, ui: &mut Ui, translation: &Translation) -> Option<bool> {
         let draft = &mut self.draft;
         let tr = |s: &'static str| translation.text(s);
+        let label = |english: &'static str, japanese: &'static str| {
+            if translation.uses_japanese() {
+                japanese
+            } else {
+                tr(english)
+            }
+        };
         let formats = [
             (ExportFormat::WavF32, "WAV 32-bit float"),
             (ExportFormat::Wav24, "WAV 24-bit PCM"),
@@ -167,13 +181,45 @@ impl ExportForm {
                     ui.end_row();
                 }
                 if draft.mode == files::ExportMode::Stems {
-                    let label = ui.label(secondary(tr("New folder name")));
-                    crate::theme::text_edit(
-                        ui,
-                        egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0),
-                    )
-                    .labelled_by(label.id);
+                    ui.label(secondary(label("Folder", "保存先")));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut options.stem_destination,
+                            StemDestination::ExistingFolder,
+                            label("Selected folder", "選択したフォルダー"),
+                        );
+                        ui.selectable_value(
+                            &mut options.stem_destination,
+                            StemDestination::NewFolder,
+                            label("New subfolder", "新規サブフォルダー"),
+                        );
+                    });
                     ui.end_row();
+                    if options.stem_destination == StemDestination::NewFolder {
+                        let name = ui.label(secondary(tr("New folder name")));
+                        text_edit(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.new_folder).desired_width(208.0),
+                        )
+                        .labelled_by(name.id);
+                        ui.end_row();
+                    }
+                    if self.has_groups {
+                        ui.label(secondary(label("Group routing", "グループ経路")));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut options.stem_routing,
+                                StemRouting::Nota,
+                                "Nota 0.64.1",
+                            );
+                            ui.selectable_value(
+                                &mut options.stem_routing,
+                                StemRouting::GroupMix,
+                                label("Include members", "メンバーを含める"),
+                            );
+                        });
+                        ui.end_row();
+                    }
                 }
                 ui.label(secondary(tr("Range")));
                 ui.horizontal(|ui| {
@@ -199,6 +245,15 @@ impl ExportForm {
                     }
                 }
             });
+        if draft.mode == files::ExportMode::Stems
+            && self.has_groups
+            && options.stem_routing == StemRouting::Nota
+        {
+            ui.label(secondary(label(
+                "Nota mutes groups and members in separate passes. Both can be silent.",
+                "Nota はグループとメンバーを交互にミュートするため、両方とも無音になることがあります。",
+            )));
+        }
         ui.separator();
         ui.checkbox(&mut options.normalize, tr("Normalize to −1 dBTP"));
         ui.checkbox(&mut options.one_bar_tail, tr("Add a one-bar tail"));
@@ -219,8 +274,7 @@ impl ExportForm {
             )));
         }
         let rate = options.sample_rate;
-        let mut output_beats = None;
-        if let Some((start, end)) = beats
+        let output_beats = if let Some((start, end)) = beats
             && end > start
         {
             let frames = frame_range(&self.tempo, rate, (start, end));
@@ -235,7 +289,6 @@ impl ExportForm {
             } else {
                 end
             };
-            output_beats = Some((start, end));
             let output = frame_range(&self.tempo, rate, (start, end));
             let frames = output.end - output.start;
             let seconds = frames as f64 / f64::from(rate);
@@ -249,6 +302,7 @@ impl ExportForm {
                 "{} · {seconds:.1} s · ≈ {megabytes:.2} MB · {file_label}",
                 tr("Estimated output"),
             )));
+            Some((start, end))
         } else {
             let error = if beats.is_none() {
                 tr("Enter a valid bar and beat.")
@@ -256,9 +310,11 @@ impl ExportForm {
                 tr("End must be after start.")
             };
             ui.label(RichText::new(error).color(DANGER));
-        }
-        let valid_name =
-            draft.mode == files::ExportMode::Mix || files::valid_folder_name(&draft.stems_folder);
+            None
+        };
+        let create_folder = draft.mode == files::ExportMode::Stems
+            && options.stem_destination == StemDestination::NewFolder;
+        let valid_name = !create_folder || files::valid_folder_name(&self.new_folder);
         ui.add_space(7.0);
         ui.horizontal(|ui| {
             if ui.add(quiet_button(tr("Cancel"))).clicked() {
@@ -272,6 +328,11 @@ impl ExportForm {
                 .clicked()
             {
                 draft.beats = output_beats;
+                draft.stems_folder = if create_folder {
+                    self.new_folder.clone()
+                } else {
+                    String::new()
+                };
                 Some(true)
             } else {
                 None

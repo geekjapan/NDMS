@@ -163,25 +163,39 @@ pub fn choose_stems_destination(
     parent: Option<&Path>,
     language: Language,
 ) -> Option<PathBuf> {
-    if !valid_folder_name(name) {
+    if !name.is_empty() && !valid_folder_name(name) {
         return None;
     }
     #[cfg(test)]
     if let Some(path) = TEST_DESTINATION.with_borrow_mut(Option::take) {
         return Some(path);
     }
+    let title = if name.is_empty() {
+        match language {
+            Language::English => "Choose a folder for the stems",
+            Language::Japanese => "ステムの保存先フォルダーを選択",
+        }
+    } else {
+        language.text("Choose a parent folder for the stems")
+    };
     let mut dialog = crate::chooser::FileDialog::new()
-        .set_title(language.text("Choose a parent folder for the stems"));
+        .set_title(title)
+        .set_can_create_directories(true);
     if let Some(parent) = parent {
         dialog = dialog.set_directory(parent);
     }
-    dialog.pick_folder().map(|parent| parent.join(name))
+    let folder = dialog.pick_folder()?;
+    Some(if name.is_empty() {
+        folder
+    } else {
+        folder.join(name)
+    })
 }
 
 pub fn valid_folder_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
-        && !name.contains(['/', '\\'])
+        && !name.contains(['/', '\\', '\0'])
         && matches!(
             Path::new(name).components().next(),
             Some(std::path::Component::Normal(_))
