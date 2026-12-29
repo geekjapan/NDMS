@@ -31,11 +31,23 @@ pub(super) fn prepare(ctx: &Context, state: Option<State>) {
 }
 
 pub(super) fn take(ctx: &Context) -> Option<(Arc<State>, Intent)> {
-    ctx.data_mut(|data| {
+    let (state, intent) = ctx.data_mut(|data| {
         let id = Id::new(LEARN);
+        let state = data.remove_temp::<Option<Arc<State>>>(id).flatten();
         let intent = data.get_temp(id);
         data.remove::<(Arc<State>, Intent)>(id);
-        intent
+        (state, intent)
+    });
+    intent.or_else(|| {
+        let state = state.filter(|state| state.armed && state.pending.is_some())?;
+        let clicked = ctx.input(|input| {
+            input.pointer.primary_clicked()
+                || input.events.iter().any(|event| {
+                    matches!(event, egui::Event::AccessKitActionRequest(request)
+                        if request.action == egui::accesskit::Action::Click)
+                })
+        });
+        clicked.then_some((state, Intent::Cancel))
     })
 }
 
@@ -65,8 +77,16 @@ pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
     response.clicked()
 }
 
-pub(crate) fn header(ui: &mut Ui, track: TrackId, device: DeviceId, node: &Value) -> bool {
-    button(ui, "MIDI Learn", false);
+pub(crate) fn header(
+    ui: &mut Ui,
+    track: TrackId,
+    device: DeviceId,
+    node: &Value,
+    mini: bool,
+) -> bool {
+    if !mini {
+        button(ui, "MIDI Learn", false);
+    }
     let Some(state) = state(ui).filter(|state| state.armed) else {
         return false;
     };

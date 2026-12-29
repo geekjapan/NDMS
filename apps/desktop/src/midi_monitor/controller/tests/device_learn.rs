@@ -181,6 +181,7 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
                         track,
                         device,
                         &document(&session)["tracks"][0]["midiEffects"][0],
+                        false,
                     );
                     card_learn::button(ui, "Transport Learn", true);
                 });

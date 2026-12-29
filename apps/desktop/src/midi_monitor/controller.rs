@@ -482,18 +482,20 @@ impl Controller {
                     Some(LearnTarget::Device(target)) => target.midi_parameter(),
                     _ => None,
                 },
-                mapped: self
-                    .preferences
-                    .bindings
-                    .iter()
-                    .filter(|binding| {
-                        self.learn_armed.is_some()
-                            && binding.visible(self.preferences.source.as_ref(), Some(session))
-                    })
-                    .filter_map(|binding| {
-                        Some((binding.midi_parameter()?, binding.source_label()?))
-                    })
-                    .collect(),
+                mapped: if self.learn_armed.is_some() {
+                    self.preferences
+                        .bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.visible(self.preferences.source.as_ref(), Some(session))
+                        })
+                        .filter_map(|binding| {
+                            Some((binding.midi_parameter()?, binding.source_label()?))
+                        })
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                },
                 error: self.learn_error,
             });
         card_learn::prepare(ctx, state);

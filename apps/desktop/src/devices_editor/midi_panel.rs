@@ -73,7 +73,9 @@ pub(super) fn show(
     };
     let index = view_index(kind);
     let mini = modular_small.unwrap_or(values[index] >= 0.5);
-    if !mini && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
+        && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value, mini)
+    {
         return;
     }
     let live = live.filter(|_| kind == MidiEffectKind::Chord || card.value["bypassed"] != true);
