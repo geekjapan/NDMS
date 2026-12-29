@@ -19,6 +19,7 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 mod actions;
 mod eq3;
 mod eq8;
+mod eq_meters;
 mod raw;
 mod sampler;
 mod text;
@@ -292,12 +293,12 @@ impl Resolved<'_> {
             .then(|| self.parameters(document))
             .transpose()?;
         let mut view = state(self.identity(), None, live);
+        let observed = host
+            .effect_readings
+            .as_ref()
+            .filter(|readings| live && preview.is_none() && readings.stamp == session.stamp())
+            .and_then(|readings| readings.effects.get(&self.id));
         if self.address.chain == DeviceKind::Audio {
-            let observed = host
-                .effect_readings
-                .as_ref()
-                .filter(|readings| live && preview.is_none() && readings.stamp == session.stamp())
-                .and_then(|readings| readings.effects.get(&self.id));
             text::read(&mut view, self, document, session, text_ids, observed);
         }
         if let Some(parameters) = &parameters {
@@ -312,6 +313,9 @@ impl Resolved<'_> {
                     parameters,
                     sampler::sample(self, session, host),
                 );
+            }
+            if let Some((_, observer)) = observed {
+                eq_meters::read(&mut view["readouts"], self.kind, observer);
             }
         }
         if raw {

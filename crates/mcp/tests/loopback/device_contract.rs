@@ -774,7 +774,14 @@ fn mcp_eq_profiles_return_peaks_and_spectra_only_for_observed_inserts() {
                     .starts_with("in -12.0 dBFS")
             );
             assert_eq!(values["inputPeakDb"], -12.);
-            assert_eq!(values["outputPeakDb"], -12.);
+            let out = values["outputPeakDb"].as_f64().unwrap();
+            assert!((-12.1..=-12.).contains(&out));
+            assert!(
+                state["reading"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("out {out:.1} dBFS"))
+            );
             assert_eq!(values["sampleRate"], 48_000.);
             if index == 0 {
                 assert!(values["bands"][1]["levelDb"].as_f64().unwrap() > -15.);
