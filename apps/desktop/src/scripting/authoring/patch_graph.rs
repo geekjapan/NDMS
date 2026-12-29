@@ -415,7 +415,8 @@ impl Editor {
         self.redo.clear();
     }
 
-    /// Delete removes the picked box with its wires (Nota.App/Scripting/PatchBoard.cs 409).
+    /// Delete or Backspace removes the picked box with its wires
+    /// (Nota.App/Scripting/PatchBoard.cs 407-421).
     fn remove_selected(&mut self, source: &mut String, name: &str) -> bool {
         let Some(id) = self.selected.clone() else {
             return false;
@@ -460,7 +461,11 @@ impl Editor {
             if !input.focused {
                 return false;
             }
-            if !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+            if !typing
+                && [egui::Key::Delete, egui::Key::Backspace]
+                    .into_iter()
+                    .any(|key| input.consume_key(egui::Modifiers::NONE, key))
+            {
                 self.remove_selected(source, name);
                 return true;
             }

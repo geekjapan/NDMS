@@ -76,6 +76,25 @@ pub(super) fn edit(
     output.response.on_hover_text(hint)
 }
 
+/// The size of the text and the place of the caret (Nota.App/Scripting/ScriptsPanel.cs 451-458).
+pub(super) fn status(ctx: &egui::Context, editor: egui::Id, source: &str) -> String {
+    let caret = egui::text_edit::TextEditState::load(ctx, editor)
+        .and_then(|state| state.cursor.char_range())
+        .map_or(0, |range| range.primary.index);
+    let before = source
+        .char_indices()
+        .nth(caret)
+        .map_or(source, |(offset, _)| &source[..offset]);
+    let start = javascript_line_breaks(before).last().unwrap_or(0);
+    let lines = javascript_line_breaks(source).count() + 1;
+    format!(
+        "{lines} {} · Ln {}, Col {}",
+        if lines == 1 { "line" } else { "lines" },
+        javascript_line_breaks(before).count() + 1,
+        before[start..].chars().count() + 1,
+    )
+}
+
 fn display_editor_text(source: &str) -> Cow<'_, str> {
     if !source.contains(['\r', '\u{2028}', '\u{2029}']) {
         return source.into();
@@ -462,6 +481,29 @@ mod tests {
             matches!(command, egui::OutputCommand::CopyText(text) if text == original)
         }));
         assert_eq!(source, original);
+    }
+
+    // Nota.App/Scripting/ScriptsPanel.cs 451-458.
+    #[test]
+    fn f2310_status_shows_the_size_and_the_caret() {
+        let ctx = Context::default();
+        let editor = egui::Id::new("editor");
+        let source = "one\r\n変数 = 2\nend";
+        assert_eq!(status(&ctx, editor, ""), "1 line · Ln 1, Col 1");
+        for (caret, place) in [
+            (0, "Ln 1, Col 1"),
+            (3, "Ln 1, Col 4"),
+            (5, "Ln 2, Col 1"),
+            (7, "Ln 2, Col 3"),
+            (15, "Ln 3, Col 4"),
+        ] {
+            let mut state = egui::text_edit::TextEditState::default();
+            let caret = egui::text::CCursor::new(caret);
+            let range = egui::text::CCursorRange::one(caret);
+            state.cursor.set_char_range(Some(range));
+            state.store(&ctx, editor);
+            assert_eq!(status(&ctx, editor, source), format!("3 lines · {place}"));
+        }
     }
 
     #[test]

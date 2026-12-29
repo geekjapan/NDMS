@@ -713,18 +713,41 @@ fn desktop_routes_patch_shortcuts_by_focus() {
     shortcut(&ctx, &mut desktop, Key::Y, Modifiers::CTRL);
     assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
 
-    // Delete removes the picked box (Nota.App/Scripting/PatchBoard.cs 407-412), but edits a field.
+    // Delete removes the picked box (Nota.App/Scripting/PatchBoard.cs 407-421), but edits a field.
     shortcut(&ctx, &mut desktop, Key::Z, Modifiers::CTRL);
-    mouse_click(&ctx, &mut desktop, card);
-    shortcut(&ctx, &mut desktop, Key::Delete, Modifiers::NONE);
-    assert!(!has_card(&mut desktop));
-    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
-    assert!(has_card(&mut desktop));
+    for key in [Key::Backspace, Key::Delete] {
+        mouse_click(&ctx, &mut desktop, card);
+        shortcut(&ctx, &mut desktop, key, Modifiers::NONE);
+        assert!(!has_card(&mut desktop));
+        shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
+        assert!(has_card(&mut desktop));
+    }
     mouse_click(&ctx, &mut desktop, card);
     press(&ctx, &mut desktop, "Set bpm", Action::Click);
-    press(&ctx, &mut desktop, "Number", Action::Focus);
+    let field = frame(&ctx, &mut desktop, None)
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(id, node)| (node.placeholder() == Some("Number")).then_some(id))
+        .expect("number field");
+    let focus = ActionRequest {
+        action: Action::Focus,
+        target: field,
+        data: None,
+    };
+    frame(
+        &ctx,
+        &mut desktop,
+        Some(Event::AccessKitActionRequest(focus)),
+    );
     shortcut(&ctx, &mut desktop, Key::Delete, Modifiers::NONE);
     assert!(has_card(&mut desktop));
+    // Undoing the cleared value closes the field, so the buttons below come back into view.
+    press(&ctx, &mut desktop, "Clear value", Action::Click);
+    mouse_click(&ctx, &mut desktop, card);
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
     assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
 
     let (name_id, name_node) = control(&ctx, &mut desktop, "Original");

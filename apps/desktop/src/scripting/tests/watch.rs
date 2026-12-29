@@ -210,7 +210,8 @@ fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
     );
     let bpm = poll(&mut panel, &mut session, &ctx, false, 2.).unwrap();
     assert_eq!(bpm.len(), 1);
-    assert!((bpm[0].parse::<f64>().unwrap() - 110.).abs() < 1e-9);
+    // The tempo that plays: the table interval at beat 2 (TempoMap.h:195, EventHub.cs:107).
+    assert!((bpm[0].parse::<f64>().unwrap() - 110.01953009423617).abs() < 1e-9);
     assert_eq!(
         poll(&mut panel, &mut session, &ctx, true, 2.).unwrap(),
         ["135"]

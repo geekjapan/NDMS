@@ -111,10 +111,11 @@ fn move_drum_samples(
     Ok(())
 }
 
-pub(super) fn sample(
+/// The saved sample row of a Grain on a rack chain.
+pub fn grain_row(
     doc: &ProjectDocument,
     address: RackGrainAddress,
-) -> Result<Option<Value>, RackError> {
+) -> Result<Option<&Value>, RackError> {
     let table = &doc.manifest()["tracks"][address.track]["instrument"]["rackGrainSamples"];
     if table.is_null() {
         return Ok(None);
@@ -131,18 +132,28 @@ pub(super) fn sample(
         if selected.is_some() {
             return Err(RackError::Invalid("duplicate Grain source"));
         }
-        let path = row["sample"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(RackError::Invalid("Grain source path"))?;
-        let root = match row.get("rootNote") {
-            None => 60,
-            Some(value) => value
-                .as_u64()
-                .filter(|n| *n <= 127)
-                .ok_or(RackError::Invalid("Grain source root note"))?,
-        };
-        selected = Some(json!({"sample": path, "rootNote": root}));
+        selected = Some(row);
     }
     Ok(selected)
+}
+
+pub(super) fn sample(
+    doc: &ProjectDocument,
+    address: RackGrainAddress,
+) -> Result<Option<Value>, RackError> {
+    let Some(row) = grain_row(doc, address)? else {
+        return Ok(None);
+    };
+    let path = row["sample"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(RackError::Invalid("Grain source path"))?;
+    let root = match row.get("rootNote") {
+        None => 60,
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n <= 127)
+            .ok_or(RackError::Invalid("Grain source root note"))?,
+    };
+    Ok(Some(json!({"sample": path, "rootNote": root})))
 }

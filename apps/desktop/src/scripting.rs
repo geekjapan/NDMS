@@ -35,6 +35,7 @@ mod remembered;
 mod samples;
 mod scene_capture;
 mod source_reads;
+mod tool_info;
 mod versions;
 
 pub(crate) use authoring::DraftOrigin;
@@ -2414,16 +2415,16 @@ impl ScriptPanel {
             {
                 ui.collapsing("Tool declaration", |ui| {
                     if let Some(tool) = &inspection.tool {
-                        ui.label(theme::strong(display_source(&tool.name), 14.0));
-                        if !tool.description.is_empty() {
-                            ui.label(display_source(&tool.description));
-                        }
-                        for (name, parameter) in &tool.params {
-                            ui.label(theme::digits(
-                                format!("{name} · {:?}", parameter.kind),
-                                12.0,
-                            ));
-                        }
+                        let fingerprint = review.bundle.fingerprint();
+                        let places = tool_info::Places {
+                            local: enabled && review.approval.is_some(),
+                            mcp: review.publication.is_some()
+                                || self
+                                    .kept
+                                    .iter()
+                                    .any(|kept| kept.bundle.fingerprint() == fingerprint),
+                        };
+                        tool_info::show(ui, tool, places);
                     } else {
                         ui.label("This script declares no tool.");
                     }
@@ -3676,6 +3677,7 @@ impl ScriptPanel {
             return false;
         }
         let midi = pending.midi().cloned();
+        let cancelled = pending.cancel.is_cancelled();
         self.console.displayed = false;
         self.console.took = Some(pending.started.elapsed());
         let outcome = result
@@ -3833,6 +3835,9 @@ impl ScriptPanel {
                 }
             });
         if let Some(active) = midi {
+            if outcome.is_err() && !cancelled {
+                active.take_back(session);
+            }
             self.midi_runs
                 .finish(active, stamp, session.stamp(), outcome.is_ok());
         }

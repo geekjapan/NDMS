@@ -77,6 +77,19 @@ pub(super) struct Active {
     pub movement: Option<Movement>,
 }
 
+impl Active {
+    /// A run that fails takes back the movement that it belongs to
+    /// (Nota.Scripting/Tools/ControlRuns.cs 119-124). A newer change stays.
+    pub(super) fn take_back(&self, session: &mut ProjectSession) {
+        let stamp = session.stamp();
+        let previous = self.movement.as_ref().and_then(|m| m.previous);
+        if previous == Some(stamp) && session.can_undo() {
+            // The error of the run is what the user has to see.
+            let _ = session.undo(stamp);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Movement {
     id: String,
@@ -355,10 +368,11 @@ impl ScriptPanel {
         let Some(next) = self.midi_runs.take(session.stamp()) else {
             return;
         };
-        let (id, intent) = match next {
+        let (waiting, intent) = match next {
             Next::Asked(intent) => (None, intent),
             Next::Control(value, active) => {
                 let id = active.id.clone();
+                let waiting = active.clone();
                 let intent = if self
                     .midi_review(session)
                     .is_some_and(|(review, _)| review == id)
@@ -380,7 +394,7 @@ impl ScriptPanel {
                     ctx.request_repaint();
                     return;
                 };
-                (Some(id), intent)
+                (Some(waiting), intent)
             }
         };
         let action = ScriptAction {
@@ -392,9 +406,10 @@ impl ScriptPanel {
             ..RunInputs::default()
         });
         if self.pending.is_none()
-            && let Some(id) = id
+            && let Some(active) = waiting
         {
-            self.midi_runs.drop_tool(&id);
+            active.take_back(session);
+            self.midi_runs.drop_tool(&active.id);
         }
     }
 }

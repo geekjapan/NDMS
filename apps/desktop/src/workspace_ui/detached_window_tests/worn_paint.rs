@@ -140,15 +140,15 @@ fn f1898_docked_timeline_roll_and_mixer_paint_no_stock_colour_in_studio_light() 
         );
     };
     check(&mut ui, "arrangement");
-    for alpha in [0.26, 0.10] {
+    for alpha in [0x66, 0x14] {
         // Nota's loop wears AccentBright (ArrangementView.cs:3681-3684), #C46A00 in Studio Light.
-        let band = Color32::from_rgb(0xC4, 0x6A, 0x00).linear_multiply(alpha);
+        let band = Color32::from_rgba_unmultiplied(0xC4, 0x6A, 0x00, alpha);
         assert!(
             ui.root
                 .shapes
                 .iter()
                 .any(|entry| matches!(&entry.shape, Shape::Rect(rect) if rect.fill == band)),
-            "loop band at {alpha}"
+            "loop band at {alpha:#x}"
         );
     }
     ui.click(ROOT, "Opening");

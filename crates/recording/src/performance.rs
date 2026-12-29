@@ -81,6 +81,23 @@ impl SessionWrap {
     }
 }
 
+/// A quantized launch or stop is written on its grid beat (EngineSessionPass.cpp:61). `beat`
+/// comes from the nearest frame, which misses the grid by a fraction. A slot's own quantum
+/// goes before the global one (SessionPlayer.cpp:48).
+pub fn launch_beat(manifest: &Value, track: usize, beat: f64, beats_per_frame: f64) -> f64 {
+    let global = manifest["session"]["launchQuant"].as_f64().unwrap_or(4.0);
+    let slots = manifest["tracks"][track]["sessionSlots"].as_array();
+    slots
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| slot["quant"].as_f64())
+        .chain([global])
+        .filter(|quantum| *quantum > 0.0)
+        .map(|quantum| (beat / quantum).round() * quantum)
+        .find(|grid| (grid - beat).abs() < beats_per_frame)
+        .unwrap_or(beat)
+}
+
 pub fn repetitions(
     span: SessionSpan,
     length: f64,

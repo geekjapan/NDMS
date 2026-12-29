@@ -823,6 +823,59 @@ fn f2327_midi_runs_another_rechecked_tool_and_coalesces_the_first_control() {
     assert!(app.desktop.scripts.mcp_publications().next().is_none());
 }
 
+// Nota.Scripting/Tools/ControlRuns.cs 119-124 cancels the undo group of the whole movement.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_a_failed_run_takes_back_its_whole_movement() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+
+    let mut app = PaletteFixture::new();
+    fs::write(
+        &app.paths[1],
+        r#"tool({name:'Ranged', can:'change', params:{bpm:int(80,160,120)}, run({bpm}){
+            if (bpm > 150) throw Error("too fast");
+            nota.set_tempo({bpm});
+        }});"#,
+    )
+    .unwrap();
+    app.reopen_with_state();
+    app.remember(1);
+    let id = entries(app.session().document())[1]["id"].clone();
+    let turn = |app: &mut PaletteFixture, value| {
+        let session = &app.desktop.workspace.as_ref().unwrap().session;
+        let input = Trigger {
+            stamp: session.stamp(),
+            id: id.as_str().unwrap().into(),
+            source: LaunchSource::Cc {
+                channel: 0,
+                number: 7,
+            },
+            value: Some(value),
+        };
+        let scripts = &mut app.desktop.scripts;
+        scripts.queue_midi_tools(session, &app.ctx, vec![input]);
+        app.desktop.poll_panels(&app.ctx);
+        app.settle();
+        let failed = matches!(&app.desktop.scripts.feedback, Some(Err(_)));
+        let bpm = app.session().playback_tempo().unwrap().bpm_at(0.);
+        (failed, bpm)
+    };
+    assert_eq!(turn(&mut app, 0.25), (false, 100.));
+    assert_eq!(turn(&mut app, 0.375), (false, 110.));
+    assert_eq!(turn(&mut app, 1.), (true, 120.));
+    assert!(!app.session().can_undo());
+
+    // An edit made after the movement is not part of it.
+    assert_eq!(turn(&mut app, 0.25), (false, 100.));
+    let session = app.session();
+    let volume = ndms_session::Command::SetMasterVolume { volume: 0.5 };
+    session.apply(session.stamp(), &[volume]).unwrap();
+    assert_eq!(turn(&mut app, 1.), (true, 100.));
+    let transport = &app.session().document().manifest()["transport"];
+    assert_eq!(transport["masterVolume"], 0.5);
+}
+
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2320_saving_unchanged_scripts_keeps_their_approvals() {

@@ -508,7 +508,7 @@ impl Transport {
             .playback_tempo()
             .map_err(|_| ScriptError::Input("project tempo map is invalid"))?;
         Ok(Self {
-            bpm: tempo.bpm_at(live.position_beats),
+            bpm: tempo.clock_bpm(live.position_beats),
             playing: live.playing,
             position_beats: live.position_beats,
             loop_enabled: stored["loopOn"].as_bool().unwrap_or(false),
@@ -516,6 +516,26 @@ impl Transport {
             loop_end: stored["loopEnd"].as_f64().unwrap_or(0.),
             loop_record_replace: live.loop_record_replace,
         })
+    }
+}
+
+impl ProjectView {
+    pub(crate) fn hold_tempo(&mut self, bpm: f64) {
+        self.transport.bpm = bpm;
+        self.tempo_override_requested = true;
+        self.tempo_automated = false;
+    }
+
+    pub(crate) fn reenable_automation(
+        &mut self,
+        track_id: u32,
+        lane_index: Option<i32>,
+    ) -> Result<usize, &'static str> {
+        let index = lane_index.and_then(|index| usize::try_from(index).ok());
+        let mut automation = std::mem::take(&mut self.automation);
+        let resumed = automation.reenable(self, track_id, index);
+        self.automation = automation;
+        resumed
     }
 }
 
@@ -1025,12 +1045,7 @@ impl ProjectView {
                 self.key = key;
                 return;
             }
-            Edit::SetTempo { bpm } => {
-                self.transport.bpm = bpm;
-                self.tempo_override_requested = true;
-                self.tempo_automated = false;
-                return;
-            }
+            Edit::SetTempo { bpm } => return self.hold_tempo(bpm),
             Edit::MoveSection { .. }
             | Edit::DuplicateSectionWithContent { .. }
             | Edit::DeleteSectionWithContent { .. } => {

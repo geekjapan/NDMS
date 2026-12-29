@@ -8,4 +8,5 @@ pub(crate) use assistant::{AssistantAction, AssistantPanel, manual as assistant_
 pub(crate) use listeners::{ListenerRestore, port_in_use};
 pub(crate) use remote::{
     LoadedParameter, LoadedPlugin, RemoteAction, RemotePanel, RemoteSessionPresentation,
+    preview_commands,
 };

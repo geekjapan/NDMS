@@ -37,7 +37,7 @@ pub fn automation_tempo_at(
             curve: point.curve,
         })
         .collect();
-    ndms_transport::TempoMap::from_points(&points).map(|map| map.bpm_at(beat))
+    ndms_transport::TempoMap::from_points(&points).map(|map| map.clock_bpm(beat))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -426,6 +426,16 @@ impl Draft {
                         self.patch_graph.source_changed();
                     }
                 });
+            if let Some(editor) = *source_editor {
+                let text = super::code_editor::status(ui.ctx(), editor, &asset.source);
+                let draft = if mcp_review.is_some() {
+                    " · Draft"
+                } else {
+                    ""
+                };
+                let text = format!("{text} · Version {}{draft}", asset.version);
+                ui.label(theme::secondary(text));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             if mcp_review.is_none()

@@ -170,10 +170,35 @@ impl PresetPatterns {
         Ok(Self(bytes.into()))
     }
 
+    /// Read a saved state as a preset: its controls go to `values`. A state without patterns
+    /// returns `None`, so that the instrument keeps its own.
+    pub fn read(state: &[u8], values: &mut [f32]) -> Result<Option<Self>, InstrumentError> {
+        let incoming = layout(state)?;
+        let legacy = incoming.count() == LEGACY_COUNT;
+        let mut next = default_values();
+        if values.len() != COUNT {
+            return Err(InstrumentError::Invalid("Twin preset parameters"));
+        }
+        if !legacy {
+            next.copy_from_slice(values);
+        }
+        apply_parameters(&mut next, &state[incoming.params], legacy);
+        let patterns = incoming
+            .patterns
+            .map(|range| Patterns::read(Some(&state[range]), legacy))
+            .transpose()?
+            .map(|patterns| Self::from_bytes(TwinProgram::encode_state(&[], &patterns)))
+            .transpose()?;
+        values.copy_from_slice(&next);
+        Ok(patterns)
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
 }
+
+pub const KIND: i32 = REGISTRATION.kind;
 
 /// A native TWN1 program with byte-preserving edits to its known fields.
 pub struct TwinProgram {
