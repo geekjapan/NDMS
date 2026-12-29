@@ -230,3 +230,149 @@ fn library_presets_use_only_published_references_and_owner_approved_writes() {
     });
     assert!(ran);
 }
+
+#[test]
+fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
+    use ndms_mcp::{ApprovedPlugin, PluginPermissions};
+    use ndms_session::{PluginId, read_hosted_plugin_state};
+
+    const EFFECT: PluginId = PluginId::Vst2(0x2345);
+    const SYNTH: PluginId = PluginId::Vst3([0x31; 16]);
+    let state: std::sync::Arc<[u8]> = vec![0, 7, 255].into();
+    let presets = [
+        ("Quiet effect", DeviceKind::Audio, EFFECT),
+        ("Soft synth", DeviceKind::Instrument, SYNTH),
+    ]
+    .map(|(name, kind, id)| UserPreset::plugin(name.into(), kind, id, state.clone()).unwrap());
+    let midi = UserPreset::plugin("MIDI".into(), DeviceKind::Midi, EFFECT, state.clone());
+    let filter = PluginId::AppleLowPass;
+    let role = UserPreset::plugin("Role".into(), DeviceKind::Instrument, filter, state.clone());
+    assert!(midi.is_none() && role.is_none());
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let create = Command::CreateTrack {
+        kind: TrackKind::Audio,
+        name: "Target".into(),
+    };
+    session.apply(session.stamp(), &[create]).unwrap();
+    let target = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let original = session.document().manifest().clone();
+    let toolsets = Toolsets::parse("library,plugins").unwrap();
+    let mut server = McpServer::start_with_toolsets(0, toolsets).unwrap();
+    server.set_user_presets(Some(&presets));
+    let paths = owner(&mut server, &mut session, |client| {
+        let listed = result(&client.tool("list_user_presets", json!({}), None));
+        let paths = [0, 1].map(|index: usize| listed[index]["path"].clone());
+        assert_eq!(
+            listed,
+            json!([
+                {"path":paths[0],"displayName":"Quiet effect","type":"plugin-effect"},
+                {"path":paths[1],"displayName":"Soft synth","type":"plugin-instrument"},
+            ])
+        );
+        assert!(!listed.to_string().contains("9025"));
+        paths
+    });
+    let approved = |effect, synth| {
+        Some(vec![
+            ApprovedPlugin::new(effect, "Fixture FX".into(), false, 1).unwrap(),
+            ApprovedPlugin::new(synth, "Fixture Synth".into(), true, 1).unwrap(),
+        ])
+    };
+    let full = PluginPermissions {
+        edit_project: true,
+        saved_state: true,
+        editors: false,
+    };
+    let insert_only = PluginPermissions {
+        saved_state: false,
+        ..full
+    };
+    let state_only = PluginPermissions {
+        edit_project: false,
+        ..full
+    };
+    let other = [PluginId::Vst2(1), PluginId::Vst3([1; 16])];
+    let current = stamp.generation;
+    let apply = |client: Client, path: &Value, track: Value, expected: &Value| {
+        client.tool(
+            "apply_user_preset",
+            json!({"path":path,"targetTrackId":track}),
+            Some(expected),
+        )
+    };
+    let swapped = Some(vec![
+        ApprovedPlugin::new(SYNTH, "Effect role".into(), false, 1).unwrap(),
+    ]);
+    for (generation, catalog, permissions) in [
+        (current, None, full),
+        (current, approved(EFFECT, SYNTH), insert_only),
+        (current, approved(EFFECT, SYNTH), state_only),
+        (current + 1, approved(EFFECT, SYNTH), full),
+        (current, approved(other[0], other[1]), full),
+        (current, swapped, full),
+        // The owner withdraws a catalog that was valid a moment ago.
+        (current, None, full),
+    ] {
+        server.set_plugin_catalog(current, approved(EFFECT, SYNTH), full);
+        server.set_plugin_catalog(generation, catalog, permissions);
+        owner(&mut server, &mut session, |client| {
+            for path in &paths {
+                let refused = result(&apply(client, path, json!(target), &json!(stamp)));
+                assert!(
+                    refused.as_str().unwrap().contains("has not shared"),
+                    "{refused}"
+                );
+            }
+        });
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &original);
+    }
+
+    server.set_plugin_catalog(current, approved(EFFECT, SYNTH), full);
+    owner(&mut server, &mut session, |client| {
+        assert_ne!(
+            result(&apply(client, &paths[0], json!(0), &json!(stamp))),
+            ""
+        );
+        let applied = apply(client, &paths[0], json!(target), &json!(stamp));
+        assert_eq!(result(&applied), "");
+        let stale = apply(client, &paths[1], json!(0), &json!(stamp));
+        assert_eq!(stale["result"]["isError"], true);
+        let applied = apply(client, &paths[1], json!(0), recent(&applied));
+        assert_eq!(result(&applied), "");
+    });
+    assert_eq!(session.stamp().revision, stamp.revision + 2);
+    let check = |session: &ProjectSession| {
+        for (track, kind, id, name, preset) in [
+            (0, DeviceKind::Audio, EFFECT, "Fixture FX", "Quiet effect"),
+            (
+                1,
+                DeviceKind::Instrument,
+                SYNTH,
+                "Fixture Synth",
+                "Soft synth",
+            ),
+        ] {
+            let track = session.track_id(track).unwrap();
+            let device = session.device_id(track, kind, 0).unwrap();
+            let (_, node) = session.hosted_device(track, device, id).unwrap();
+            assert_eq!(node["pluginName"], name);
+            assert_eq!(node["preset"]["name"], preset);
+            assert_eq!(node["bypassed"], true);
+            let reference = node["state"].as_str().unwrap();
+            let saved = read_hosted_plugin_state(session.document(), id, reference).unwrap();
+            assert_eq!(saved.as_bytes(), state.as_ref());
+        }
+    };
+    check(&session);
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    check(&session);
+}

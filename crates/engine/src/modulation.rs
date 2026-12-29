@@ -27,6 +27,7 @@ use serde_json::Value;
 use crate::{
     Frame, ModulatorObservers, RenderError, TrackSource,
     effects::{Effects, segment_span},
+    instrument_automation::Cable,
     rack,
 };
 
@@ -252,6 +253,7 @@ impl Modulation {
         doc: &ProjectDocument,
         effects: &mut Effects,
         prepared: &mut [TrackSource],
+        sample_rate: f64,
     ) -> Result<Option<Self>, RenderError> {
         let root = doc.manifest();
         let tracks = rows(root, "tracks")?;
@@ -455,6 +457,39 @@ impl Modulation {
 
         if modulators.is_empty() && links.is_empty() {
             return Ok(None);
+        }
+        let mut cables: HashMap<usize, Vec<Cable>> = HashMap::new();
+        for link in &links {
+            let Address {
+                endpoint,
+                parameter,
+            } = ports[link.target].address;
+            let (track, outer, chain) = match endpoint {
+                Endpoint::InstrumentParameter { track, outer } => (track, outer, None),
+                Endpoint::ChainInstrument {
+                    track,
+                    outer,
+                    chain,
+                } => (track, outer, Some(chain)),
+                _ => continue,
+            };
+            cables.entry(track).or_default().push(Cable {
+                outer,
+                chain,
+                parameter: parameter as usize,
+                range: link.reach(&modulators, ports[link.target].range),
+            });
+        }
+        for (track, cables) in cables {
+            if let TrackSource::Instrument(source) = &mut prepared[track] {
+                source.automation.reserve_cables(
+                    doc,
+                    &tracks[track],
+                    &source.instrument,
+                    &cables,
+                    sample_rate,
+                )?;
+            }
         }
         for port in &mut ports {
             port.affected = std::mem::take(&mut port.mapped)

@@ -116,10 +116,11 @@ impl LoopRegion {
         if !rect.intersects(band) {
             return;
         }
+        // ArrangementView.cs:3681-3688.
         let color = if self.enabled {
-            themed(AMBER)
+            role_color("AccentBright", themed(AMBER))
         } else {
-            themed(MUTED)
+            themed(SUBTLE)
         };
         let alpha = if ruler { 0.26 } else { 0.10 };
         painter.rect_filled(rect.intersect(band), 0.0, color.linear_multiply(alpha));
