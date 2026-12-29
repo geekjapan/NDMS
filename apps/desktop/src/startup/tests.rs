@@ -31,7 +31,7 @@ fn f1926_startup_paints_progress_only_while_preparation_is_pending() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, Some((12, 28))),
+        art: OnceCell::new(),
     });
 
     let pending = frame(&ctx, &mut app, RawInput::default());
@@ -80,7 +80,7 @@ fn f2138_startup_progress_uses_the_requested_builtin_language() {
         app.startup = Some(Launch {
             prepared,
             state_root: None,
-            art: art::Art::new(VERSION, Some((12, 28))),
+            art: OnceCell::new(),
         });
 
         let output = frame(&ctx, &mut app, RawInput::default());
@@ -98,7 +98,7 @@ fn startup_accepts_the_quit_shortcut_before_the_workspace_is_ready() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, Some((12, 28))),
+        art: OnceCell::new(),
     });
     let input = RawInput {
         modifiers: egui::Modifiers::COMMAND,
@@ -127,7 +127,7 @@ fn startup_keeps_window_controls_and_honors_quit_while_preparing() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, None),
+        art: OnceCell::new(),
     });
     let mut tick = |events| {
         frame(
@@ -236,23 +236,35 @@ fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics
     }
 }
 
-fn painted_art(version: &str, day: (u8, u8), light: bool) -> Vec<Shape> {
+fn splash(version: &str, day: (u32, u32), light: bool, size: egui::Vec2, dpi: f32) -> FullOutput {
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let mut appearance = crate::theme::Appearance::default();
     if light {
         appearance.color_mode = crate::theme::ColorMode::Light;
     }
     crate::theme::apply_appearance(&ctx, false, appearance);
-    let art = art::Art::new(version, Some(day));
-    ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| art.paint(ui, vec2(230.0, 150.0)));
-    })
-    .shapes
-    .into_iter()
-    .filter_map(|shape| {
-        matches!(shape.shape, Shape::Mesh(_) | Shape::Path(_)).then_some(shape.shape)
-    })
-    .collect()
+    let art = art::Art::new(version, day);
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(dpi);
+    ctx.run(input, |ctx| art::show(ctx, Language::English, &art))
+}
+
+fn painted_art(version: &str, day: (u32, u32), light: bool) -> Vec<Shape> {
+    splash(version, day, light, vec2(420.0, 300.0), 1.0)
+        .shapes
+        .into_iter()
+        .filter_map(|shape| {
+            matches!(shape.shape, Shape::Mesh(_) | Shape::Path(_)).then_some(shape.shape)
+        })
+        .collect()
 }
 
 #[test]
@@ -267,7 +279,7 @@ fn f1926_art_varies_with_patch_palette_and_inclusive_holiday_dates() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(regular.len(), 37);
+    assert_eq!(only_paths(regular.clone()).len(), 24);
     assert_eq!(regular, painted_art("0.1.0", (12, 14), false));
     assert_eq!(regular, painted_art("0.1.0", (1, 11), false));
     let winter = painted_art("0.1.0", (12, 15), false);
@@ -280,4 +292,89 @@ fn f1926_art_varies_with_patch_palette_and_inclusive_holiday_dates() {
     let light = painted_art("0.1.0", (7, 20), true);
     assert_ne!(regular, light);
     assert_eq!(only_paths(regular), only_paths(light));
+}
+
+#[test]
+fn f1926_release_and_holiday_strokes_match_the_reference_cards() {
+    // First curve, one third along its samples, from SplashArtComposer at ea4778c2.
+    for (version, winter, count, point) in [
+        ("0.1.0", false, 24, pos2(188.2012, 257.0642)),
+        ("0.1.1", false, 30, pos2(252.054, 212.2096)),
+        ("0.1.2", false, 24, pos2(214.9267, 92.5752)),
+        ("0.1.3", false, 31, pos2(128.3476, 155.7749)),
+        ("0.1.4", false, 32, pos2(175.1263, 206.3343)),
+        ("0.1.5", false, 32, pos2(148.62, 142.91)),
+        ("0.1.6", false, 40, pos2(174.0429, 210.9422)),
+        ("0.1.7", false, 36, pos2(244.6615, 186.7495)),
+        ("dev🚀", false, 24, pos2(348.3495, 39.8479)),
+        ("0.64.1", true, 58, pos2(198.5631, 247.1359)),
+        ("0.1.1", true, 51, pos2(292.04, 52.1424)),
+        ("0.1.2", true, 114, pos2(52.5892, 27.6533)),
+        ("0.1.3", true, 276, pos2(206.1895, 102.2)),
+    ] {
+        let day = if winter { (1, 1) } else { (4, 30) };
+        let shapes = painted_art(version, day, false);
+        let paths: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Path(path) => Some(&path.points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), count, "{version} {day:?}");
+        let curve = paths.iter().find(|p| p.len() > 2).unwrap();
+        assert!(
+            curve[curve.len() / 3].distance(point) < 0.001,
+            "{version} {day:?}"
+        );
+    }
+}
+
+#[test]
+fn f1926_centered_card_keeps_the_heading_and_progress_clear_of_the_art() {
+    use egui::accesskit::Role;
+    for (version, x, y, width) in [
+        ("0.1.0", 292.0, 150.0, 106.0),
+        ("0.1.1", 22.0, 150.0, 106.0),
+        ("0.1.2", 80.0, 252.0, 160.0),
+    ] {
+        for (size, dpi) in [(vec2(480.0, 360.0), 1.0), (vec2(940.0, 620.0), 2.0)] {
+            let output = splash(version, (12, 24), false, size, dpi);
+            let origin = (size - vec2(420.0, 300.0)) / 2.0;
+            let nodes = &output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            let bounds = |role, label| {
+                let node = nodes
+                    .iter()
+                    .map(|(_, n)| n)
+                    .find(|n| n.role() == role && n.label().or(n.value()) == Some(label))
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                let r = node.bounds().unwrap();
+                Rect::from_min_max(
+                    pos2(r.x0 as f32, r.y0 as f32),
+                    pos2(r.x1 as f32, r.y1 as f32),
+                )
+            };
+            let heading = bounds(Role::Heading, "NDMS");
+            let bar = bounds(Role::ProgressIndicator, "Preparing workspace…");
+            assert!(has_label(&output, &format!("v{version}")));
+            assert!((heading.left() - origin.x - x).abs() < 1.0);
+            assert!((bar.left() - heading.left()).abs() < 1.0);
+            assert!(heading.top() < origin.y + y && bar.top() > origin.y + y);
+            assert_eq!(bar.size(), vec2(width, 3.0));
+            for shape in output.shapes {
+                if let Shape::Path(path) = shape.shape {
+                    assert!(
+                        path.points
+                            .iter()
+                            .all(|p| !heading.contains(*p) && !bar.contains(*p))
+                    );
+                }
+            }
+        }
+    }
 }
