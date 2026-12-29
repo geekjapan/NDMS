@@ -11,6 +11,7 @@ mod effect_rack;
 mod exchange;
 mod factory_kits;
 mod factory_presets;
+mod host_tools;
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
@@ -899,6 +900,7 @@ impl ScriptHost {
                     queued_launches: Default::default(),
                     midi_controller: None,
                     theme_actions: None,
+                    host_tools: Vec::new(),
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -926,6 +928,7 @@ impl ScriptHost {
             version_publication: None,
             midi_controller_lease: None,
             theme_action_lease: None,
+            host_lease: None,
             appearance_publication: None,
             live_publication: None,
             user_preset_resolver: None,
@@ -1058,9 +1061,9 @@ impl ScriptHost {
                 "history or playback must be the only action in a direct change run",
             ));
         }
-        let theme_action = if let Some(action) = output.theme_action {
-            let access = output.declaration.as_ref().map(|tool| tool.can);
-            if !matches!(run.request.mode, RunMode::Run)
+        if (output.theme_action.is_some() || output.host_request.is_some())
+            && (!matches!(run.request.mode, RunMode::Run)
+                || (output.theme_action.is_some() && output.host_request.is_some())
                 || run.request.project.can_annotate_versions
                 || output.history.is_some()
                 || output.transport_action.is_some()
@@ -1071,8 +1074,26 @@ impl ScriptHost {
                 || !output.granted_edits.is_empty()
                 || !output.listeners.is_empty()
                 || output.stop_mode.is_some()
-                || !output.result.is_null()
-                || !action.valid()
+                || !output.result.is_null())
+        {
+            return Err(ScriptError::Input("expected one standalone owner request"));
+        }
+        let access = output.declaration.as_ref().map(|tool| tool.can);
+        let host_request = if let Some(request) = output.host_request {
+            if !request.permitted(&run.request.project.host_tools, access) {
+                return Err(ScriptError::Input("unapproved host operation"));
+            }
+            let lease = run
+                .host_lease
+                .take()
+                .filter(|lease| lease.strong_count() != 0)
+                .ok_or(ScriptError::Input("host permission was withdrawn"))?;
+            Some((request, lease))
+        } else {
+            None
+        };
+        let theme_action = if let Some(action) = output.theme_action {
+            if !action.valid()
                 || !run
                     .request
                     .project
@@ -1817,6 +1838,7 @@ impl ScriptHost {
             playback,
             midi_controller,
             theme_action,
+            host_request,
             draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
@@ -1915,6 +1937,16 @@ impl ScriptHost {
             None,
             CommitKind::MidiController(apply),
         )
+    }
+
+    /// Recheck a standalone request before the owner dispatches it. Its receipt is still pending.
+    pub fn authorize_host_request(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, None, CommitKind::HostRequest)
     }
 
     /// Apply the single theme request after explicit owner confirmation.
@@ -2037,6 +2069,9 @@ impl ScriptHost {
                 "confirm this run's MIDI controller request first",
             ));
         }
+        if staged.host_request.is_some() != matches!(kind, CommitKind::HostRequest) {
+            return Err(ScriptError::Input("confirm this run's host request first"));
+        }
         if staged.theme_action.is_some() != matches!(kind, CommitKind::Theme(_)) {
             return Err(ScriptError::Input("confirm this run's theme request first"));
         }
@@ -2103,6 +2138,12 @@ impl ScriptHost {
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
+        if let Some((_, lease)) = &staged.host_request {
+            if staged.stamp != session.stamp() || lease.strong_count() == 0 {
+                return Err(ScriptError::Input("host permission or project changed"));
+            }
+            return Ok(staged.into_result(session.stamp()));
+        }
         if let CommitKind::Theme(apply) = kind {
             let (action, lease) = staged.theme_action.take().expect("confirmed theme request");
             if staged.stamp != session.stamp() || lease.strong_count() == 0 {
@@ -2234,6 +2275,7 @@ enum CommitKind<'a> {
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
     MidiController(&'a mut MidiControllerOwner<'a>),
+    HostRequest,
     Theme(&'a mut ThemeActionOwner<'a>),
     Version(&'a mut VersionOwner<'a>),
     Controller(Option<Stamp>),
@@ -2396,6 +2438,7 @@ pub struct ScriptRun {
     event_permit: Option<EventPermit>,
     midi_controller_lease: Option<Weak<()>>,
     theme_action_lease: Option<Weak<()>>,
+    host_lease: Option<Weak<()>>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     live_publication: Option<Box<live::PublicationCheck>>,
@@ -2594,6 +2637,7 @@ pub struct StagedRun {
     playback: Option<PlaybackRequest>,
     midi_controller: Option<(MidiControllerAction, Weak<()>)>,
     theme_action: Option<(theme::Action, Weak<()>)>,
+    host_request: Option<(host_tools::Request, Weak<()>)>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2629,6 +2673,12 @@ impl StagedRun {
                 .theme_action
                 .as_ref()
                 .is_some_and(|(_, granted)| granted.strong_count() > 0 && granted.ptr_eq(lease))
+    }
+
+    pub fn host_request(&self) -> Option<(&str, &Value)> {
+        self.host_request
+            .as_ref()
+            .map(|(request, _)| (request.name.as_str(), &request.arguments))
     }
 
     pub fn theme_action(&self) -> Option<(&str, &Value)> {

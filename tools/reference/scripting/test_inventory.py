@@ -21,7 +21,7 @@ class InventoryTest(unittest.TestCase):
         (self.source / "sample_info").mkdir()
         (self.source / "mosaic").mkdir()
         for file in ("prelude.js", "wire.rs", "worker.rs", "playback.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
-                     "controller.rs", "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
+                     "controller.rs", "host_tools.rs", "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
                      "sample_info/library.rs", "sample_info/import.rs", "mosaic/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
@@ -63,6 +63,10 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "destroy" if removal else "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
             self.assertIn("separate removal permission" if removal else "controller permission", inventory[name]["requires"])
+        for name, kind in (("controller_sent", "read"), ("controller_inject", "change")):
+            self.assertEqual(inventory[name]["kind"], kind)
+            self.assertIn("virtual test port", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
         for name in ("set_external_midi", "rebind_midi_output_role"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner-selected MIDI output", inventory[name]["requires"])
@@ -125,6 +129,10 @@ class InventoryTest(unittest.TestCase):
     def test_rejects_changed_guards_and_duplicate_registrations(self):
         for file, before, after in (
             ("prelude.js", "operation === name", "true"),
+            ("prelude.js", "name === 'controller_sent'", "true"),
+            ("host_tools.rs", '"controller_inject"', '"controller_sent"'),
+            ("host_tools.rs", '"controller_sent"', '"missing"'),
+            ("worker.rs", "direct && offered.iter()", "offered.iter()"),
             ("prelude.js", "callUserTool(name, args", "reference(name, args"),
             ("worker.rs", "reads, destructive, user_operations", "reads, destructive"),
             ("worker.rs", 'commands.set(\n            "callUserTool",', 'commands.set(\n            "otherTool",'),

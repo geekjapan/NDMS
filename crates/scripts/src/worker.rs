@@ -202,8 +202,9 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("a MIDI controller operation must be the only action in a run".into());
     }
-    if state.theme_action.is_some()
+    if (state.theme_action.is_some() || state.host_request.is_some())
         && (!state.edits.is_empty()
+            || (state.theme_action.is_some() && state.host_request.is_some())
             || state.history.is_some()
             || state.transport_action.is_some()
             || state.midi_controller.is_some()
@@ -213,7 +214,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             || !state.listeners.is_empty()
             || state.stop_mode.is_some())
     {
-        return Err("a theme request must be the only action in a run".into());
+        return Err("an owner request must be the only action in a run".into());
     }
     if state.draft.is_some() && (!state.edits.is_empty() || state.version_request.is_some()) {
         return Err("a draft must be the only edit in a run".into());
@@ -222,7 +223,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         return Err("a version request must be the only edit in a run".into());
     }
     let result = result?;
-    let result = if state.theme_action.is_some() {
+    let result = if state.theme_action.is_some() || state.host_request.is_some() {
         serde_json::Value::Null
     } else {
         result
@@ -235,6 +236,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         transport_action: state.transport_action.take(),
         midi_controller: state.midi_controller.take(),
         theme_action: state.theme_action.take(),
+        host_request: state.host_request.take(),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -287,6 +289,7 @@ struct Staging {
     transport_action: Option<PlaybackAction>,
     midi_controller: Option<crate::MidiControllerAction>,
     theme_action: Option<crate::theme::Action>,
+    host_request: Option<crate::host_tools::Request>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1255,11 +1258,15 @@ fn install_bridge<'js>(
             && (!indexed || can_index_mappings)
             && (name != "reload_controller_profiles" || can_reload_profiles)
     };
+    let offered = state.borrow().project.host_tools.clone();
+    let host_available =
+        move |name: &str| direct && offered.iter().any(|operation| operation == name);
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
             let theme_action = crate::theme::is_action(&operation);
+            let host_request = crate::host_tools::access(&operation).is_some();
             let midi_control = crate::controller::is_control(&operation);
             let recorder_control = crate::playback::is_recorder_control(&operation);
             if recorder_only && !recorder_control {
@@ -1269,7 +1276,11 @@ fn install_bridge<'js>(
             }
             let transport_control = crate::playback::is_transport_control(&operation);
             if !value.is_object()
-                || ((midi_control || transport_control || recorder_control || theme_action)
+                || ((midi_control
+                    || transport_control
+                    || recorder_control
+                    || theme_action
+                    || host_request)
                     && value.is_array())
             {
                 return Err(state
@@ -1298,6 +1309,7 @@ fn install_bridge<'js>(
                 .iter()
                 .any(|(name, _)| *name == operation);
             let arguments = if mosaic
+                || host_request
                 || theme_action
                 || transport_control
                 || session_control
@@ -1346,6 +1358,35 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
+            if host_request {
+                if !direct
+                    || state.accepting_declarations
+                    || state.host_request.is_some()
+                    || arguments.len() > crate::host_tools::MAX_BYTES
+                {
+                    return Err(state.reject(&ctx, "expected one direct host request"));
+                }
+                let Ok(mut arguments) = serde_json::from_str(&arguments) else {
+                    return Err(state.reject(&ctx, "invalid host arguments"));
+                };
+                if ndms_mcp::McpServer::bind_script_host_arguments(&operation, &mut arguments)
+                    .is_err()
+                {
+                    return Err(state.reject(&ctx, "invalid host arguments"));
+                }
+                let request = crate::host_tools::Request {
+                    name: operation,
+                    arguments,
+                };
+                if !request.permitted(
+                    &state.project.host_tools,
+                    state.declaration.as_ref().map(|tool| tool.can),
+                ) {
+                    return Err(state.reject(&ctx, "unapproved script host operation"));
+                }
+                state.host_request = Some(request);
+                return Ok(Value::new_null(ctx));
+            }
             if theme_action {
                 let access = state.declaration.as_ref().map(|tool| tool.can);
                 if !theme_offer.permits(&operation, access)
@@ -1720,6 +1761,11 @@ fn install_bridge<'js>(
                 .iter()
                 .filter(|(name, _)| theme_available(name)),
         )
+        .chain(
+            crate::host_tools::READ_OPERATIONS
+                .iter()
+                .filter(|(name, _)| host_available(name)),
+        )
         .chain(live_reads.clone())
         .chain(source_operations.clone())
         .chain(sample_operations)
@@ -1786,6 +1832,11 @@ fn install_bridge<'js>(
             crate::theme::CHANGE_OPERATIONS
                 .iter()
                 .filter(|(name, _)| theme_available(name)),
+        )
+        .chain(
+            crate::host_tools::CHANGE_OPERATIONS
+                .iter()
+                .filter(|(name, _)| host_available(name)),
         )
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
@@ -2275,7 +2326,8 @@ fn install_bridge<'js>(
                 "inputSchema": tool.declaration.input_schema(),
             }))?);
         }
-        if !available(&name)
+        if (crate::host_tools::access(&name).is_some() && !host_available(&name))
+            || !available(&name)
             || (crate::controller::is_control(&name) && !midi_available(&name))
             || (crate::theme::is_action(&name) && !theme_available(&name))
             || (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0)
@@ -2656,6 +2708,14 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         tool["description"] = format!("{description} Requires owner confirmation. {result}").into();
         return Some(tool);
     }
+    if crate::host_tools::access(name).is_some() {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = format!(
+            "{} Request one operation in a local tool. Returns null until owner confirmation. The script console shows the host result.",
+            tool["description"].as_str()?,
+        ).into();
+        return Some(tool);
+    }
     if crate::playback::is_recorder_control(name) {
         let mut tool = catalog.definition(name)?;
         tool["description"] = format!(
@@ -2970,6 +3030,8 @@ fn registered_argument_names_match_their_published_contracts() {
             &crate::factory_presets::APPLY_USER,
             &project_samples::SIMILAR,
         ])
+        .chain(crate::host_tools::READ_OPERATIONS)
+        .chain(crate::host_tools::CHANGE_OPERATIONS)
         .chain(crate::controller::CHANGE_OPERATIONS)
         .chain(crate::controller::DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
@@ -3007,6 +3069,7 @@ fn registered_argument_names_match_their_published_contracts() {
             .chain([&project_samples::SIMILAR])
             .chain(crate::theme::READ_OPERATIONS)
             .chain(crate::theme::RENDER_OPERATIONS)
+            .chain(crate::host_tools::READ_OPERATIONS)
             .chain(crate::live::READ_OPERATIONS)
             .chain(crate::source_reads::READ_OPERATIONS)
             .any(|(operation, _)| *operation == name);

@@ -117,6 +117,8 @@ const EVENTS: &[(&str, &[&str])] = &[
 
 fn run_operations() -> impl Iterator<Item = &'static Operation> {
     [
+        crate::host_tools::READ_OPERATIONS,
+        crate::host_tools::CHANGE_OPERATIONS,
         crate::controller::CHANGE_OPERATIONS,
         crate::controller::DESTROY_OPERATIONS,
         crate::playback::SESSION_OPERATIONS,
