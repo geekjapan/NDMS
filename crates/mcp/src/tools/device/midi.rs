@@ -5,6 +5,8 @@
 use super::{Command, DeviceKind, MidiEffectKind, Resolved, Value, json, raw};
 use std::collections::BTreeMap;
 
+mod length;
+mod random;
 mod velocity;
 
 pub(super) fn profile(target: &Resolved<'_>) -> Option<&'static Profile> {
@@ -12,6 +14,8 @@ pub(super) fn profile(target: &Resolved<'_>) -> Option<&'static Profile> {
         return None;
     }
     match MidiEffectKind::ALL.get(target.kind as usize)? {
+        MidiEffectKind::NoteLength => Some(&length::PROFILE),
+        MidiEffectKind::Random => Some(&random::PROFILE),
         MidiEffectKind::Velocity => Some(&velocity::PROFILE),
         _ => None,
     }
@@ -23,6 +27,7 @@ enum Field {
     Integer,
     Number,
     Boolean,
+    Object,
     Objects,
     Integers,
 }
@@ -35,6 +40,7 @@ impl Field {
             Integer => "integer",
             Number => "number",
             Boolean => "boolean",
+            Object => "object",
             Objects => "object[]",
             Integers => "integer[]",
         }
@@ -46,7 +52,7 @@ impl Field {
             Integer => value.as_i64().is_some_and(|i| i32::try_from(i).is_ok()),
             Number => value.as_f64().is_some_and(|n| (n as f32).is_finite()),
             Boolean => value.is_boolean(),
-            Objects | Integers => false,
+            Object | Objects | Integers => false,
         }
     }
 }
@@ -59,9 +65,14 @@ pub(super) struct Profile {
     set_guide: &'static str,
     values: Fields,
     readouts: Fields,
-    read: fn(&[f32]) -> Value,
+    read: fn(&[f32], &Reading) -> Value,
     edit: fn(&mut Patch, &Value) -> Result<(), String>,
     view: usize,
+}
+
+struct Reading<'a> {
+    session: &'a super::ProjectSession,
+    beat: f64,
 }
 
 impl Profile {
@@ -80,10 +91,21 @@ impl Profile {
             "values":specs(self.values),"parts":[],"readouts":readouts,"readOptions":[],"actions":[]})
     }
 
-    pub(super) fn readouts(&self, node: &Value) -> Result<Value, String> {
+    pub(super) fn readouts(
+        &self,
+        node: &Value,
+        session: &super::ProjectSession,
+        transport: crate::TransportView,
+    ) -> Result<Value, String> {
         let params = ndms_midi_effects::parameter_values(node)
             .map_err(|_| "MIDI effect parameter state could not be read")?;
-        let mut state = (self.read)(&params);
+        let mut state = (self.read)(
+            &params,
+            &Reading {
+                session,
+                beat: transport.position_beats,
+            },
+        );
         state["view"] = json!(if params[self.view] >= 0.5 { "S" } else { "L" });
         Ok(state)
     }
@@ -93,10 +115,12 @@ impl Profile {
         target: &Resolved<'_>,
         parameters: &[Value],
         args: &Value,
+        transport: crate::TransportView,
     ) -> Result<Vec<Command>, String> {
         let mut patch = Patch {
             parameters,
             writes: BTreeMap::new(),
+            beat: transport.position_beats,
         };
         let values = &args["values"];
         if !values.is_null() {
@@ -150,6 +174,7 @@ fn validate(fields: Fields, values: &Value) -> Result<(), String> {
 struct Patch<'a> {
     parameters: &'a [Value],
     writes: BTreeMap<usize, f64>,
+    beat: f64,
 }
 
 impl Patch<'_> {
@@ -162,6 +187,18 @@ impl Patch<'_> {
 
     fn set(&mut self, index: usize, value: f32) {
         self.writes.insert(index, f64::from(value));
+    }
+
+    fn number(&mut self, value: &Value, index: usize, min: f32, max: f32, scale: f32) {
+        if let Some(n) = value.as_f64() {
+            self.set(index, (n as f32).clamp(min, max) / scale);
+        }
+    }
+
+    fn toggle(&mut self, value: &Value, index: usize) {
+        if let Some(on) = value.as_bool() {
+            self.set(index, f32::from(on));
+        }
     }
 
     fn choice(

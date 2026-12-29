@@ -278,7 +278,7 @@ impl Resolved<'_> {
     fn state(
         &self,
         raw: bool,
-        live: bool,
+        transport: crate::TransportView,
         text_ids: &[i32],
         document: &ProjectDocument,
         session: &ProjectSession,
@@ -288,9 +288,9 @@ impl Resolved<'_> {
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
-        let mut view = state(self.identity(), None, live);
+        let mut view = state(self.identity(), None, transport.playing);
         if let Some(profile) = midi::profile(self) {
-            view["readouts"] = profile.readouts(self.node)?;
+            view["readouts"] = profile.readouts(self.node, session, transport)?;
         }
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self.node, document, text_ids);
@@ -900,7 +900,7 @@ pub(super) fn query(
             }
             resolved.state(
                 raw,
-                transport.playing,
+                transport,
                 &text_ids,
                 session.document(),
                 session,
@@ -991,7 +991,7 @@ pub(crate) fn edit_parameters(
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
     let commands = if let Some(profile) = midi::profile(&target) {
-        profile.changes(&target, &parameters, args)?
+        profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
@@ -1051,7 +1051,7 @@ pub(crate) fn edit_parameters(
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (midi::profile(&staged).is_none() || args["values"].is_null())
         && (!sampler::supports(&staged) || args["values"].is_null());
-    let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
+    let state = staged.state(raw, transport, &[], document, session, sample)?;
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }

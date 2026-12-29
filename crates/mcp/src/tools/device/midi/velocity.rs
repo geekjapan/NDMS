@@ -44,7 +44,7 @@ fn velocity(n: f32) -> i32 {
     (n * 127.).round_ties_even().clamp(1., 127.) as i32
 }
 
-fn read(p: &[f32]) -> Value {
+fn read(p: &[f32], _: &Reading) -> Value {
     let mode = label(MODES, p[4]);
     let drive = p[0].clamp(0.05, 4.);
     let lo = p[2].min(p[5]).clamp(1. / 127., 1.);
@@ -103,8 +103,6 @@ fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {
         p.set(3, (r as f32).clamp(0., 64.).round_ties_even() / 64.);
         p.set(7, 1.);
     }
-    if let Some(on) = v["randomOn"].as_bool() {
-        p.set(7, f32::from(on));
-    }
+    p.toggle(&v["randomOn"], 7);
     p.choice(v, "randomDirection", 6, DIRECTIONS)
 }

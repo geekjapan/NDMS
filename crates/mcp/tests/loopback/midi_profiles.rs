@@ -153,3 +153,68 @@ fn velocity_units_curve_and_raw_edits_share_one_history_entry() {
         }
     });
 }
+
+#[test]
+fn length_resolves_division_trigger_and_mode_at_the_current_tempo() {
+    exercise(3, |fx| {
+        let original = fx.state();
+        let sync = fx.edit(
+            json!({"values":{"division":"1/8D","startFrom":"note_off","mode":"sync",
+            "ms":8,"gatePercent":250,"velToLenPercent":-150,"keyToLenPercent":45,
+            "randomPercent":25,"legato":true,"clipLimit":true,"view":"S"}}),
+        );
+        assert_eq!(
+            sync["readouts"],
+            json!({"mode":"sync","division":"1/8.","ms":10.0,"gatePercent":200.0,
+            "baseLengthMs":450.0,"startFrom":"note-off","velToLenPercent":-100.0,"keyToLenPercent":45.0,
+            "randomPercent":25.0,"legato":true,"clipLimit":true,"view":"S","lastNote":null,"sounding":0,"finished":0})
+        );
+        assert_eq!(
+            (raw(&sync, 6), raw(&sync, 7), raw(&sync, 8)),
+            (-1., 0.45, 0.25)
+        );
+        fx.undo_redo(&original, &sync);
+        let ms = fx.edit(json!({"values":{"ms":375,"startFrom":"on"}}));
+        assert_eq!(ms["readouts"]["mode"], "ms");
+        assert_eq!(ms["readouts"]["baseLengthMs"], 375.0);
+        let gate = fx.edit(json!({"values":{"gatePercent":75},"raw":[{"index":1,"value":0.5}]}));
+        assert_eq!(raw(&gate, 2), 2.);
+        assert_eq!(gate["readouts"]["baseLengthMs"], 450.0);
+        let sync = fx.edit(json!({"values":{"division":"1/4t"}}));
+        assert_eq!((raw(&sync, 1), raw(&sync, 11)), (1., 7.));
+        assert_eq!(sync["readouts"]["baseLengthMs"], 400.0);
+        fx.rejects(json!({"values":{"division":"1/7","ms":100}}));
+        fx.rejects(json!({"values":{"legato":1,"startFrom":"end"}}));
+    });
+}
+
+#[test]
+fn random_units_lock_and_reroll_apply_after_the_seed() {
+    exercise(5, |fx| {
+        let before = fx.state();
+        let after = fx.edit(json!({"values":{"chancePercent":63,"noteRangeSemitones":14,
+            "velocityRange":33,"timingMaxMs":50,"skipPercent":12,"octaveRange":1,
+            "distribution":"Walk","rate":"per_bar","stayInScale":true,
+            "locked":true,"lockBar":7,"seed":999,"reroll":true,"view":"S"}}));
+        assert_eq!(
+            after["readouts"],
+            json!({"chancePercent":63.0,"noteRangeSemitones":12,"velocityRange":33,
+            "timingMaxMs":50.0,"skipPercent":12.0,"octaveRange":1,"distribution":"walk","rate":"per-bar",
+            "stayInScale":true,"seed":1,"locked":true,"lockBar":7,"view":"S",
+            "bar":0,"notesIn":0,"changed":0,"skipped":0,"queued":0,"lastNote":null})
+        );
+        assert_eq!(
+            (raw(&after, 2), raw(&after, 3), raw(&after, 5)),
+            (33. / 64., 0.5, 0.5)
+        );
+        fx.undo_redo(&before, &after);
+        let next = fx.edit(
+            json!({"values":{"reroll":true,"locked":true,"rate":"note","velocityRange":8.5}}),
+        );
+        assert_eq!(next["readouts"]["seed"], 2);
+        assert_eq!(next["readouts"]["rate"], "per-note");
+        assert_eq!(next["readouts"]["lockBar"], 0);
+        assert_eq!(next["readouts"]["velocityRange"], 9);
+        fx.rejects(json!({"values":{"seed":99,"distribution":"square"}}));
+    });
+}
