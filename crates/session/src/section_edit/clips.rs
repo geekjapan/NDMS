@@ -706,7 +706,13 @@ impl Media<'_> {
             let beat = number(clip, "startBeat", Some(0.0))?;
             let audio = audio_span(self, clip, beat, false)?;
             let start_seconds = self.tempo.seconds_at(audio.start());
-            let end_seconds = self.tempo.seconds_at(audio.end());
+            // A loop repeats the source window on the new grid. Its arrangement
+            // duration is independent of the source clock saved with the clip.
+            let end_seconds = if let Some((from, to)) = audio.warp {
+                self.tempo.seconds_at(beat + (to - from))
+            } else {
+                start_seconds + audio.source.frames as f64 / audio.source.rate
+            };
             if !start_seconds.is_finite()
                 || !end_seconds.is_finite()
                 || end_seconds <= start_seconds
