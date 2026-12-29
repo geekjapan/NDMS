@@ -33,7 +33,7 @@ mod observation;
 mod rhythmic;
 pub use rhythmic::AutoShiftScale;
 mod spectral;
-pub use spectral::{ShifterReadback, shifter_lfo_preview};
+pub use spectral::{ShifterReadback, lens_trace, shifter_lfo_preview};
 mod utility;
 pub use utility::UtilityGain;
 

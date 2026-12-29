@@ -184,19 +184,17 @@ impl Capture {
         let count = read(panel, 3, &mut raw);
         raw.truncate(count);
         let rate = *panel.scope.get(18)?;
-        let mut trace = [0.0; CURVE];
         (panel.scope.len() >= 22
             && raw.len() >= 2
             && rate.is_finite()
             && rate >= 1.0
             && rate < u32::MAX as f32
-            && raw.iter().all(|sample| sample.is_finite())
-            && read(panel, 2, &mut trace) == CURVE
-            && trace.iter().all(|sample| sample.is_finite()))
-        .then_some(Self {
+            && raw.iter().all(|sample| sample.is_finite()))
+        .then(|| Self {
+            // Another read could already show the next window, and Export writes these samples.
+            trace: ndms_effects::lens_trace(&raw),
             samples: raw,
             rate,
-            trace,
         })
     }
 }

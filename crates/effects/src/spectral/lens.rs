@@ -159,6 +159,8 @@ struct Trace {
     key: [f32; TRACE],
     last_scope: Option<(Instant, usize)>,
     last_trigger: Option<usize>,
+    /// The trigger before the newest audio, from which the holdoff counts.
+    prior_trigger: Option<usize>,
     single_done: bool,
     reset: u32,
     capture_epoch: u32,
@@ -447,6 +449,26 @@ fn select(source: &[Vec<f32>], pair: usize, index: usize, mid_side: bool, channe
     }
 }
 
+/// The trace that Lens draws for the samples of one scope window.
+pub fn lens_trace(samples: &[f32]) -> [f32; TRACE] {
+    decimate(samples.len(), |index| samples[index])
+}
+
+/// The strongest sample of each column, so that a short peak stays visible.
+fn decimate(window: usize, sample: impl Fn(usize) -> f32) -> [f32; TRACE] {
+    std::array::from_fn(|i| {
+        let a = i * window / TRACE;
+        let b = ((i + 1) * window / TRACE).max(a + 1).min(window);
+        (a..b).map(&sample).fold(0.0_f32, |best, sample| {
+            if sample.abs() > best.abs() {
+                sample
+            } else {
+                best
+            }
+        })
+    })
+}
+
 impl Trace {
     fn refresh(&mut self, readback: &Readback, spectrum: bool, scope: bool) {
         let epoch = readback.capture_epoch.load(Ordering::Acquire);
@@ -501,6 +523,10 @@ impl Trace {
         if head < window {
             return;
         }
+        // Reading the same audio again is not another sweep, so it finds the same trigger.
+        if self.last_scope.is_none_or(|(_, sample)| sample != head) {
+            self.prior_trigger = self.last_trigger;
+        }
         self.last_scope = Some((now, head));
         let pre = window / 4;
         let earliest = RING - head.min(RING);
@@ -521,7 +547,7 @@ impl Trace {
             let at = absolute(index);
             if holdoff > 0
                 && self
-                    .last_trigger
+                    .prior_trigger
                     .is_some_and(|prior| at.abs_diff(prior) < holdoff)
             {
                 return false;
@@ -561,22 +587,8 @@ impl Trace {
         self.range = hi - lo;
         self.rms = (energy / window as f64).sqrt() as f32;
         self.period = detect_period(&self.raw, readback.rate);
-        for i in 0..TRACE {
-            let a = i * window / TRACE;
-            let b = ((i + 1) * window / TRACE).max(a + 1);
-            let strongest = |samples: &mut dyn Iterator<Item = f32>| {
-                samples.fold(0.0_f32, |best, sample| {
-                    if sample.abs() > best.abs() {
-                        sample
-                    } else {
-                        best
-                    }
-                })
-            };
-            self.trace[i] = strongest(&mut self.raw[a..b].iter().copied());
-            self.key[i] =
-                strongest(&mut (start + a..start + b).map(|index| pick(&self.source, 2, index)));
-        }
+        self.trace = lens_trace(&self.raw);
+        self.key = decimate(window, |index| pick(&self.source, 2, start + index));
     }
 }
 
@@ -910,6 +922,7 @@ impl Processor for Lens {
                     key: [0.0; TRACE],
                     last_scope: None,
                     last_trigger: None,
+                    prior_trigger: None,
                     single_done: false,
                     reset: 0,
                     capture_epoch: 0,
@@ -973,5 +986,66 @@ impl Processor for Lens {
                 capture.view.config[index as usize].store(parameter.to_bits(), Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{RING, lens_trace};
+    use crate::{Effect, ManualClock, ProcessContext};
+
+    const RATE: f64 = 48_000.0;
+    const PERIOD: usize = 96;
+
+    /// Whole periods of one sine, so that a rising edge starts every `PERIOD` frames.
+    fn play(lens: &mut Effect, start: usize, frames: usize) {
+        let mut audio: Vec<_> = (start..start + frames)
+            .map(|i| [0.6 * (std::f32::consts::TAU * i as f32 / PERIOD as f32).sin(); 2])
+            .collect();
+        for (index, block) in audio.chunks_mut(256).enumerate() {
+            lens.process(
+                block,
+                ProcessContext {
+                    start_frame: (start + index * 256) as u64,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    beats_per_bar: 4.0,
+                    playing: true,
+                    sidechain: None,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_scope_window_stays_until_new_audio_arrives() {
+        let clock = ManualClock::new();
+        let mut lens =
+            Effect::prepare_with_state(&serde_json::json!({"builtinKind":22}), None, RATE, 256)
+                .unwrap();
+        let observer = lens.enable_observation().unwrap();
+        let window = |layer| {
+            let mut samples = vec![0.0; RING];
+            let count = observer.read_layer_wave(layer, &mut samples);
+            samples.truncate(count);
+            samples
+        };
+        play(&mut lens, 0, 6_400);
+        // Two sweeps, so that the holdoff counts from an earlier trigger.
+        window(3);
+        play(&mut lens, 6_400, 700);
+
+        let (raw, trace) = (window(3), window(2));
+        assert_eq!(trace, lens_trace(&raw));
+        for _ in 0..4 {
+            clock.advance(Duration::from_millis(100));
+            assert!(window(3) == raw && window(2) == trace, "the window moved");
+        }
+
+        // The holdoff skips to a later edge once there is one (Lens.cpp:654-662).
+        play(&mut lens, 7_100, 700);
+        assert!(window(3) != raw);
     }
 }
