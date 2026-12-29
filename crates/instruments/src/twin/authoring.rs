@@ -7,7 +7,7 @@ use std::ops::Range;
 use super::parameters::{
     COUNT, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
     apply_parameters, default_values, from_legacy, layout, part_index, read_state, side_index,
-    stepped,
+    side_levels,
 };
 use super::sequence::{
     LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, Pattern, Patterns, STEP_BYTES, STEPS, TIE,
@@ -16,7 +16,7 @@ use super::sequence::{
 use crate::InstrumentError;
 use crate::dsp::steps;
 
-pub use super::automation::twin_automation_parameter_supported;
+pub use super::automation::{twin_automation_parameter_supported, twin_parameter_steps};
 
 pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
 
@@ -137,19 +137,11 @@ fn side_parameter(part: TwinPart, side: TwinSide, id: &str) -> Option<(usize, us
 /// Format a side control using Nota Twin's pinned percentage and stepped readouts.
 pub fn side_value_text(part: TwinPart, side: TwinSide, id: &str, value: f32) -> Option<String> {
     let (_, relative) = side_parameter(part, side, id)?;
-    if !stepped(relative) {
+    let levels = side_levels(relative);
+    if levels == 0 {
         return Some(format!("{:.0}%", value * 100.0));
     }
-    let steps = match id {
-        "o1coarse" | "o2coarse" => 49.,
-        "lfo1shape" | "lfo2shape" | "lfo3shape" => 6.,
-        "lfo1div" | "lfo2div" | "lfo3div" => 14.,
-        "dlydiv" => 8.,
-        "spreadmode" => 3.,
-        "modfxtype" => 4.,
-        _ => 2.,
-    };
-    Some(((value * (steps - 1.)).round() as u8 + 1).to_string())
+    Some((steps(value, f32::from(levels - 1)) + 1).to_string())
 }
 
 /// A native TWN1 program with byte-preserving edits to its known fields.

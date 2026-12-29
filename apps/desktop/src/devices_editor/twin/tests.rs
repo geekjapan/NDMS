@@ -660,3 +660,66 @@ fn matrix_keyboard_typing_and_double_click_clear_keep_existing_focus_controls() 
     matrix.session.undo(matrix.session.stamp()).unwrap();
     assert_eq!(matrix.routes(), initial);
 }
+
+#[test]
+fn twin_lane_picker_distinguishes_selectors_from_matrix_endpoints_and_omits_view() {
+    let s = project();
+    let doc = s.document();
+    let node = &doc.manifest()["tracks"][0]["instrument"];
+    let parameters =
+        crate::devices_editor::parameters::automation_parameters(doc, DeviceKind::Instrument, node)
+            .collect::<Vec<_>>();
+    assert_eq!(parameters.len(), 1000);
+    assert!(!parameters.iter().any(|(index, ..)| *index == 20));
+    for (id, levels) in [
+        ("mode", 3),
+        ("splitkey", 128),
+        ("arp.mode", 6),
+        ("seq.pattern", 8),
+        ("up.octave", 5),
+        ("lo.a.o1coarse", 49),
+        ("up.b.lfo3div", 14),
+        ("up.b.menvexp", 2),
+        ("lo.m64.src", 0),
+        ("up.m64.dst", 0),
+        ("up.b.m64amt", 0),
+    ] {
+        let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+        let (_, name, _, steps) = parameters.iter().find(|(i, ..)| *i == index).unwrap();
+        assert_eq!(name, id);
+        assert_eq!(*steps, levels, "{id}");
+    }
+}
+
+#[test]
+fn show_automation_on_compact_release_selects_the_displayed_side() {
+    use crate::control_automation::{Request, take};
+    let ctx = editor_tests::test_context();
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let (large, _) = frame(&ctx, &s, 600., 0., vec![]);
+    let small = editor_tests::text_position(&large, "S");
+    let (_, commands) = frame(&ctx, &s, 600., 0.1, click(small));
+    s.apply(s.stamp(), &commands).unwrap();
+    let draw = |time, events| frame(&ctx, &s, 600., time, events).0;
+    let bank = editor_tests::text_position(&draw(0.2, vec![]), "B");
+    draw(0.3, click(bank));
+    let pos = editor_tests::text_position(&draw(0.4, vec![]), "0.250");
+    let secondary = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(
+        0.5,
+        vec![Event::PointerMoved(pos), secondary(true), secondary(false)],
+    );
+    let show = editor_tests::text_position(&draw(0.6, vec![]), "Show automation");
+    draw(0.7, click(show));
+    let release = ndms_session::builtin_instrument_parameter_index(KIND, "lo.b.aenvr").unwrap();
+    assert!(
+        matches!(take(&ctx),Some((stamp,Request::Show(Some(t),ndms_session::AutomationTarget::Device{device:id,param}))) if stamp == s.stamp() && t == track && id == device && param == release)
+    );
+}

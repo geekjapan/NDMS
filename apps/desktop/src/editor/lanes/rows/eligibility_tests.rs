@@ -185,19 +185,19 @@ fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
 }
 
 #[test]
-fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_unimplemented_parameters() {
+fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_the_view() {
     let mut project = session(json!({"type":1, "instrument":{"kind":18}}));
     Renderer::prepare(project.document(), 48_000).unwrap();
     let song = song(&project);
     let track = song.tracks.first().unwrap();
     let owner = Owner::new(&project, Some(track));
     let pad_x = ndms_instruments::twin_authoring::twin_parameter_index("padx").unwrap();
-    let mode = ndms_instruments::twin_authoring::twin_parameter_index("mode").unwrap();
+    let view = ndms_instruments::twin_authoring::twin_parameter_index("view").unwrap();
     let controls: Vec<_> = owner.controls(DeviceKind::Instrument, 0).collect();
     assert!(
         controls
             .iter()
-            .all(|(key, _)| *key != Address(2, -1, mode as i64))
+            .all(|(key, _)| *key != Address(2, -1, view as i64))
     );
     let (_, control) = controls
         .iter()

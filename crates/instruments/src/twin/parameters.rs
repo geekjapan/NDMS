@@ -27,11 +27,12 @@ const fn descriptor(id: &'static str, default: f32, units: &'static str) -> Para
 }
 
 macro_rules! globals {
-    ($($variant:ident => $id:literal, $default:expr, $stepped:literal, $units:literal;)*) => {
+    ($($variant:ident => $id:literal, $default:expr, $levels:literal, $units:literal;)*) => {
         #[repr(usize)]
         #[derive(Clone, Copy)]
         pub(super) enum Global { $($variant),* }
         pub(super) const GLOBAL_KEYS: [Global; GLOBALS] = [$(Global::$variant),*];
+        pub(super) const GLOBAL_LEVELS: [u16; GLOBALS] = [$($levels),*];
         const GLOBAL_PARAMETERS: [Parameter; GLOBALS] = {
             let mut parameters = [descriptor("", 0.0, ""); GLOBALS];
             $(parameters[Global::$variant as usize] = descriptor($id, $default, $units);)*
@@ -41,34 +42,35 @@ macro_rules! globals {
 }
 
 globals! {
-    GMode => "mode", 0.0, true, "normalized";
-    GSplitKey => "splitkey", 60.0 / 127.0, true, "normalized";
-    GShare => "share", 0.5, true, "normalized";
-    GVoices => "voices", 1.0, true, "normalized";
-    GPadX => "padx", 0.5, false, "normalized";
-    GPadY => "pady", 0.5, false, "normalized";
-    GPadZ => "padz", 0.0, false, "normalized";
-    GBendRange => "bendrange", 0.0, true, "normalized";
-    GSeqOn => "seq.on", 0.0, true, "normalized";
-    GSeqKind => "seq.kind", 0.0, true, "normalized";
-    GSeqPattern => "seq.pattern", 0.0, true, "normalized";
-    GSeqRate => "seq.rate", 0.6, true, "normalized";
-    GSeqSwing => "seq.swing", 0.0, false, "normalized";
-    GSeqLatch => "seq.latch", 0.0, true, "normalized";
-    GSeqTranspose => "seq.transpose", 1.0, true, "normalized";
-    GSeqTarget => "seq.target", 0.0, true, "normalized";
-    GArpMode => "arp.mode", 0.0, true, "normalized";
-    GArpOct => "arp.oct", 0.0, true, "normalized";
-    GArpGate => "arp.gate", 0.5, false, "normalized";
-    GArpHold => "arp.hold", 0.0, true, "normalized";
-    GView => "view", 0.0, true, "normalized";
+    GMode => "mode", 0.0, 3, "normalized";
+    GSplitKey => "splitkey", 60.0 / 127.0, 128, "normalized";
+    GShare => "share", 0.5, 5, "normalized";
+    GVoices => "voices", 1.0, 9, "normalized";
+    GPadX => "padx", 0.5, 0, "normalized";
+    GPadY => "pady", 0.5, 0, "normalized";
+    GPadZ => "padz", 0.0, 0, "normalized";
+    GBendRange => "bendrange", 0.0, 4, "normalized";
+    GSeqOn => "seq.on", 0.0, 2, "normalized";
+    GSeqKind => "seq.kind", 0.0, 2, "normalized";
+    GSeqPattern => "seq.pattern", 0.0, 8, "normalized";
+    GSeqRate => "seq.rate", 0.6, 6, "normalized";
+    GSeqSwing => "seq.swing", 0.0, 0, "normalized";
+    GSeqLatch => "seq.latch", 0.0, 2, "normalized";
+    GSeqTranspose => "seq.transpose", 1.0, 2, "normalized";
+    GSeqTarget => "seq.target", 0.0, 3, "normalized";
+    GArpMode => "arp.mode", 0.0, 6, "normalized";
+    GArpOct => "arp.oct", 0.0, 4, "normalized";
+    GArpGate => "arp.gate", 0.5, 0, "normalized";
+    GArpHold => "arp.hold", 0.0, 2, "normalized";
+    GView => "view", 0.0, 2, "normalized";
 }
 
 macro_rules! part_heading {
-    ($($variant:ident => $id:literal, $default:expr, $stepped:literal, $units:literal;)*) => {
+    ($($variant:ident => $id:literal, $default:expr, $levels:literal, $units:literal;)*) => {
         #[repr(usize)]
         #[derive(Clone, Copy)]
         pub(super) enum PartParam { $($variant),* }
+        pub(super) const PART_LEVELS: &[u16] = &[$($levels),*];
         macro_rules! heading {
             ($prefix:literal) => {[
                 $(descriptor(concat!($prefix, $id), $default, $units)),*
@@ -78,26 +80,22 @@ macro_rules! part_heading {
 }
 
 part_heading! {
-    Morph => "morph", 0.0, false, "normalized";
-    VoiceMode => "voicemode", 0.0, true, "normalized";
-    Glide => "glide", 0.0, false, "exponential";
-    GlideLegato => "glidelegato", 0.0, true, "normalized";
-    Octave => "octave", 0.5, true, "normalized";
-    Vol => "vol", 0.7, false, "normalized";
-    Pan => "pan", 0.5, false, "normalized";
-    FxOn => "fxon", 1.0, true, "normalized";
+    Morph => "morph", 0.0, 0, "normalized";
+    VoiceMode => "voicemode", 0.0, 4, "normalized";
+    Glide => "glide", 0.0, 0, "exponential";
+    GlideLegato => "glidelegato", 0.0, 2, "normalized";
+    Octave => "octave", 0.5, 5, "normalized";
+    Vol => "vol", 0.7, 0, "normalized";
+    Pan => "pan", 0.5, 0, "normalized";
+    FxOn => "fxon", 1.0, 2, "normalized";
 }
 
 macro_rules! side_parameters {
-    ($($variant:ident => $id:literal, $default:expr, $stepped:literal, $units:literal;)*) => {
+    ($($variant:ident => $id:literal, $default:expr, $levels:literal, $units:literal;)*) => {
         #[repr(usize)]
         #[derive(Clone, Copy)]
         pub(super) enum SideParam { $($variant),* }
-        const SHAPE: [bool; SIDE_HEAD + 9] = {
-            let mut flags = [false; SIDE_HEAD + 9];
-            $(flags[SideParam::$variant as usize] = $stepped;)*
-            flags
-        };
+        const SIDE_LEVELS: [u16; SIDE_HEAD + 9] = [$($levels),*];
         macro_rules! side_head {
             ($prefix:literal) => {[
                 $(descriptor(concat!($prefix, $id), $default, $units)),*
@@ -107,115 +105,115 @@ macro_rules! side_parameters {
 }
 
 side_parameters! {
-    O1Wave => "o1wave", 0.5, false, "normalized";
-    O1Pw => "o1pw", 0.5, false, "normalized";
-    O1Metal => "o1metal", 0.0, false, "normalized";
-    O1Coarse => "o1coarse", 0.5, true, "normalized";
-    O1Fine => "o1fine", 0.5, false, "normalized";
-    O1Level => "o1level", 1.0, false, "normalized";
-    O1Bal => "o1bal", 1.0, false, "normalized";
-    O2Wave => "o2wave", 0.5, false, "normalized";
-    O2Pw => "o2pw", 0.5, false, "normalized";
-    O2Metal => "o2metal", 0.0, false, "normalized";
-    O2Coarse => "o2coarse", 0.5, true, "normalized";
-    O2Fine => "o2fine", 0.5, false, "normalized";
-    O2Level => "o2level", 0.0, false, "normalized";
-    O2Bal => "o2bal", 1.0, false, "normalized";
-    Sync => "sync", 0.0, true, "normalized";
-    Fm21 => "fm21", 0.0, false, "normalized";
-    FmFilt => "fmfilt", 0.0, false, "normalized";
-    O2Lo => "o2lo", 0.0, true, "normalized";
-    NoiseLevel => "noiselevel", 0.0, false, "normalized";
-    NoiseColor => "noisecolor", 0.5, false, "normalized";
-    NoiseBal => "noisebal", 1.0, false, "normalized";
-    MmCut => "mmcut", 1.0, false, "20–20000 Hz, exponential";
-    MmRes => "mmres", 0.0, false, "normalized";
-    MmMode => "mmmode", 0.0, false, "normalized";
-    MmKey => "mmkey", 0.0, false, "normalized";
-    MmEnv => "mmenv", 0.5, false, "normalized";
-    LdCut => "ldcut", 0.7, false, "20–20000 Hz, exponential";
-    LdRes => "ldres", 0.1, false, "normalized";
-    LdSlope => "ldslope", 1.0, true, "normalized";
-    LdKey => "ldkey", 0.5, false, "normalized";
-    LdEnv => "ldenv", 0.6, false, "normalized";
-    Route => "route", 1.0, false, "normalized";
-    Brute => "brute", 0.0, false, "normalized";
-    Drive => "drive", 0.0, false, "normalized";
-    FEnvA => "fenva", 0.0, false, "exponential";
-    FEnvD => "fenvd", 0.4, false, "exponential";
-    FEnvS => "fenvs", 0.5, false, "normalized";
-    FEnvR => "fenvr", 0.3, false, "exponential";
-    FEnvVel => "fenvvel", 0.3, false, "normalized";
-    FEnvCurve => "fenvcurve", 0.5, false, "normalized";
-    AEnvA => "aenva", 0.0, false, "exponential";
-    AEnvD => "aenvd", 0.4, false, "exponential";
-    AEnvS => "aenvs", 1.0, false, "normalized";
-    AEnvR => "aenvr", 0.25, false, "exponential";
-    AEnvVel => "aenvvel", 0.5, false, "normalized";
-    AEnvCurve => "aenvcurve", 0.5, false, "normalized";
-    MEnvDly => "menvdly", 0.0, false, "exponential";
-    MEnvA => "menva", 0.0, false, "exponential";
-    MEnvD => "menvd", 0.4, false, "exponential";
-    MEnvS => "menvs", 0.0, false, "normalized";
-    MEnvR => "menvr", 0.3, false, "exponential";
-    MEnvVel => "menvvel", 0.0, false, "normalized";
-    MEnvLoop => "menvloop", 0.0, true, "normalized";
-    Lfo1Shape => "lfo1shape", 0.0, true, "normalized";
-    Lfo1Rate => "lfo1rate", 0.45, false, "exponential";
-    Lfo1Sync => "lfo1sync", 0.0, true, "normalized";
-    Lfo1Div => "lfo1div", 0.5, true, "normalized";
-    Lfo1Mode => "lfo1mode", 0.0, true, "normalized";
-    Lfo1Retrig => "lfo1retrig", 0.0, true, "normalized";
-    Lfo1Fade => "lfo1fade", 0.0, false, "exponential";
-    Lfo1Amt => "lfo1amt", 1.0, false, "normalized";
-    Lfo2Shape => "lfo2shape", 0.0, true, "normalized";
-    Lfo2Rate => "lfo2rate", 0.35, false, "exponential";
-    Lfo2Sync => "lfo2sync", 0.0, true, "normalized";
-    Lfo2Div => "lfo2div", 0.5, true, "normalized";
-    Lfo2Mode => "lfo2mode", 0.0, true, "normalized";
-    Lfo2Retrig => "lfo2retrig", 0.0, true, "normalized";
-    Lfo2Fade => "lfo2fade", 0.0, false, "exponential";
-    Lfo2Amt => "lfo2amt", 1.0, false, "normalized";
-    Lfo3Shape => "lfo3shape", 0.0, true, "normalized";
-    Lfo3Rate => "lfo3rate", 0.25, false, "exponential";
-    Lfo3Sync => "lfo3sync", 0.0, true, "normalized";
-    Lfo3Div => "lfo3div", 0.5, true, "normalized";
-    Lfo3Mode => "lfo3mode", 1.0, true, "normalized";
-    Lfo3Retrig => "lfo3retrig", 0.0, true, "normalized";
-    Lfo3Fade => "lfo3fade", 0.0, false, "exponential";
-    Lfo3Amt => "lfo3amt", 1.0, false, "normalized";
-    Lfo3Sym => "lfo3sym", 0.5, false, "normalized";
-    Lfo3Curve => "lfo3curve", 0.5, false, "normalized";
-    VibAmt => "vibamt", 0.15, false, "normalized";
-    Drift => "drift", 0.2, false, "normalized";
-    UniDetune => "unidetune", 0.3, false, "normalized";
-    Spread => "spread", 0.3, false, "normalized";
-    SpreadMode => "spreadmode", 0.0, true, "normalized";
-    ModFxType => "modfxtype", 0.0, true, "normalized";
-    ModFxRate => "modfxrate", 0.3, false, "exponential";
-    ModFxDepth => "modfxdepth", 0.5, false, "normalized";
-    ModFxMix => "modfxmix", 0.3, false, "normalized";
-    DlyTime => "dlytime", 0.2, false, "normalized";
-    DlySync => "dlysync", 1.0, true, "normalized";
-    DlyDiv => "dlydiv", 5.0 / 7.0, true, "normalized";
-    DlyFb => "dlyfb", 0.35, false, "normalized";
-    DlyPingPong => "dlypingpong", 1.0, true, "normalized";
-    DlyMix => "dlymix", 0.25, false, "normalized";
-    RevSize => "revsize", 0.5, false, "normalized";
-    RevDamp => "revdamp", 0.5, false, "normalized";
-    RevMix => "revmix", 0.2, false, "normalized";
-    ModFxOn => "modfxon", 0.0, true, "normalized";
-    DlyOn => "dlyon", 0.0, true, "normalized";
-    RevOn => "revon", 0.0, true, "normalized";
-    FDCurve => "fenvdcurve", 0.5, false, "normalized";
-    FRCurve => "fenvrcurve", 0.5, false, "normalized";
-    FEnvExp => "fenvexp", 1.0, true, "normalized";
-    ADCurve => "aenvdcurve", 0.5, false, "normalized";
-    ARCurve => "aenvrcurve", 0.5, false, "normalized";
-    AEnvExp => "aenvexp", 1.0, true, "normalized";
-    MDCurve => "menvdcurve", 0.5, false, "normalized";
-    MRCurve => "menvrcurve", 0.5, false, "normalized";
-    MEnvExp => "menvexp", 1.0, true, "normalized";
+    O1Wave => "o1wave", 0.5, 0, "normalized";
+    O1Pw => "o1pw", 0.5, 0, "normalized";
+    O1Metal => "o1metal", 0.0, 0, "normalized";
+    O1Coarse => "o1coarse", 0.5, 49, "normalized";
+    O1Fine => "o1fine", 0.5, 0, "normalized";
+    O1Level => "o1level", 1.0, 0, "normalized";
+    O1Bal => "o1bal", 1.0, 0, "normalized";
+    O2Wave => "o2wave", 0.5, 0, "normalized";
+    O2Pw => "o2pw", 0.5, 0, "normalized";
+    O2Metal => "o2metal", 0.0, 0, "normalized";
+    O2Coarse => "o2coarse", 0.5, 49, "normalized";
+    O2Fine => "o2fine", 0.5, 0, "normalized";
+    O2Level => "o2level", 0.0, 0, "normalized";
+    O2Bal => "o2bal", 1.0, 0, "normalized";
+    Sync => "sync", 0.0, 2, "normalized";
+    Fm21 => "fm21", 0.0, 0, "normalized";
+    FmFilt => "fmfilt", 0.0, 0, "normalized";
+    O2Lo => "o2lo", 0.0, 2, "normalized";
+    NoiseLevel => "noiselevel", 0.0, 0, "normalized";
+    NoiseColor => "noisecolor", 0.5, 0, "normalized";
+    NoiseBal => "noisebal", 1.0, 0, "normalized";
+    MmCut => "mmcut", 1.0, 0, "20–20000 Hz, exponential";
+    MmRes => "mmres", 0.0, 0, "normalized";
+    MmMode => "mmmode", 0.0, 0, "normalized";
+    MmKey => "mmkey", 0.0, 0, "normalized";
+    MmEnv => "mmenv", 0.5, 0, "normalized";
+    LdCut => "ldcut", 0.7, 0, "20–20000 Hz, exponential";
+    LdRes => "ldres", 0.1, 0, "normalized";
+    LdSlope => "ldslope", 1.0, 2, "normalized";
+    LdKey => "ldkey", 0.5, 0, "normalized";
+    LdEnv => "ldenv", 0.6, 0, "normalized";
+    Route => "route", 1.0, 0, "normalized";
+    Brute => "brute", 0.0, 0, "normalized";
+    Drive => "drive", 0.0, 0, "normalized";
+    FEnvA => "fenva", 0.0, 0, "exponential";
+    FEnvD => "fenvd", 0.4, 0, "exponential";
+    FEnvS => "fenvs", 0.5, 0, "normalized";
+    FEnvR => "fenvr", 0.3, 0, "exponential";
+    FEnvVel => "fenvvel", 0.3, 0, "normalized";
+    FEnvCurve => "fenvcurve", 0.5, 0, "normalized";
+    AEnvA => "aenva", 0.0, 0, "exponential";
+    AEnvD => "aenvd", 0.4, 0, "exponential";
+    AEnvS => "aenvs", 1.0, 0, "normalized";
+    AEnvR => "aenvr", 0.25, 0, "exponential";
+    AEnvVel => "aenvvel", 0.5, 0, "normalized";
+    AEnvCurve => "aenvcurve", 0.5, 0, "normalized";
+    MEnvDly => "menvdly", 0.0, 0, "exponential";
+    MEnvA => "menva", 0.0, 0, "exponential";
+    MEnvD => "menvd", 0.4, 0, "exponential";
+    MEnvS => "menvs", 0.0, 0, "normalized";
+    MEnvR => "menvr", 0.3, 0, "exponential";
+    MEnvVel => "menvvel", 0.0, 0, "normalized";
+    MEnvLoop => "menvloop", 0.0, 2, "normalized";
+    Lfo1Shape => "lfo1shape", 0.0, 6, "normalized";
+    Lfo1Rate => "lfo1rate", 0.45, 0, "exponential";
+    Lfo1Sync => "lfo1sync", 0.0, 2, "normalized";
+    Lfo1Div => "lfo1div", 0.5, 14, "normalized";
+    Lfo1Mode => "lfo1mode", 0.0, 2, "normalized";
+    Lfo1Retrig => "lfo1retrig", 0.0, 2, "normalized";
+    Lfo1Fade => "lfo1fade", 0.0, 0, "exponential";
+    Lfo1Amt => "lfo1amt", 1.0, 0, "normalized";
+    Lfo2Shape => "lfo2shape", 0.0, 6, "normalized";
+    Lfo2Rate => "lfo2rate", 0.35, 0, "exponential";
+    Lfo2Sync => "lfo2sync", 0.0, 2, "normalized";
+    Lfo2Div => "lfo2div", 0.5, 14, "normalized";
+    Lfo2Mode => "lfo2mode", 0.0, 2, "normalized";
+    Lfo2Retrig => "lfo2retrig", 0.0, 2, "normalized";
+    Lfo2Fade => "lfo2fade", 0.0, 0, "exponential";
+    Lfo2Amt => "lfo2amt", 1.0, 0, "normalized";
+    Lfo3Shape => "lfo3shape", 0.0, 6, "normalized";
+    Lfo3Rate => "lfo3rate", 0.25, 0, "exponential";
+    Lfo3Sync => "lfo3sync", 0.0, 2, "normalized";
+    Lfo3Div => "lfo3div", 0.5, 14, "normalized";
+    Lfo3Mode => "lfo3mode", 1.0, 2, "normalized";
+    Lfo3Retrig => "lfo3retrig", 0.0, 2, "normalized";
+    Lfo3Fade => "lfo3fade", 0.0, 0, "exponential";
+    Lfo3Amt => "lfo3amt", 1.0, 0, "normalized";
+    Lfo3Sym => "lfo3sym", 0.5, 0, "normalized";
+    Lfo3Curve => "lfo3curve", 0.5, 0, "normalized";
+    VibAmt => "vibamt", 0.15, 0, "normalized";
+    Drift => "drift", 0.2, 0, "normalized";
+    UniDetune => "unidetune", 0.3, 0, "normalized";
+    Spread => "spread", 0.3, 0, "normalized";
+    SpreadMode => "spreadmode", 0.0, 3, "normalized";
+    ModFxType => "modfxtype", 0.0, 4, "normalized";
+    ModFxRate => "modfxrate", 0.3, 0, "exponential";
+    ModFxDepth => "modfxdepth", 0.5, 0, "normalized";
+    ModFxMix => "modfxmix", 0.3, 0, "normalized";
+    DlyTime => "dlytime", 0.2, 0, "normalized";
+    DlySync => "dlysync", 1.0, 2, "normalized";
+    DlyDiv => "dlydiv", 5.0 / 7.0, 8, "normalized";
+    DlyFb => "dlyfb", 0.35, 0, "normalized";
+    DlyPingPong => "dlypingpong", 1.0, 2, "normalized";
+    DlyMix => "dlymix", 0.25, 0, "normalized";
+    RevSize => "revsize", 0.5, 0, "normalized";
+    RevDamp => "revdamp", 0.5, 0, "normalized";
+    RevMix => "revmix", 0.2, 0, "normalized";
+    ModFxOn => "modfxon", 0.0, 2, "normalized";
+    DlyOn => "dlyon", 0.0, 2, "normalized";
+    RevOn => "revon", 0.0, 2, "normalized";
+    FDCurve => "fenvdcurve", 0.5, 0, "normalized";
+    FRCurve => "fenvrcurve", 0.5, 0, "normalized";
+    FEnvExp => "fenvexp", 1.0, 2, "normalized";
+    ADCurve => "aenvdcurve", 0.5, 0, "normalized";
+    ARCurve => "aenvrcurve", 0.5, 0, "normalized";
+    AEnvExp => "aenvexp", 1.0, 2, "normalized";
+    MDCurve => "menvdcurve", 0.5, 0, "normalized";
+    MRCurve => "menvrcurve", 0.5, 0, "normalized";
+    MEnvExp => "menvexp", 1.0, 2, "normalized";
 }
 
 impl SideParam {
@@ -230,12 +228,16 @@ impl SideParam {
 }
 
 pub(super) fn stepped(index: usize) -> bool {
+    side_levels(index) > 1
+}
+
+pub(super) fn side_levels(index: usize) -> u16 {
     if index < SIDE_HEAD {
-        SHAPE[index]
+        SIDE_LEVELS[index]
     } else if index >= SIDE_V1 {
-        SHAPE[index - ROUTES]
+        SIDE_LEVELS[index - ROUTES]
     } else {
-        false
+        0
     }
 }
 

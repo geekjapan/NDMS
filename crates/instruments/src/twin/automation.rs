@@ -29,6 +29,17 @@ fn control(index: usize) -> Option<Control> {
     }
 }
 
+/// Nota exposes matrix endpoint names but no stepped host control for them.
+pub fn twin_parameter_steps(index: usize) -> u16 {
+    use super::parameters::{GLOBAL_LEVELS, PART_LEVELS, side_levels};
+    match control(index) {
+        Some(Control::Global(key)) => GLOBAL_LEVELS[key as usize],
+        Some(Control::Part(_, offset)) => PART_LEVELS.get(offset).copied().unwrap_or(0),
+        Some(Control::Side(_, _, offset)) => side_levels(offset),
+        None => 0,
+    }
+}
+
 // Pattern motion overrides only the pad, part morph and modulation destinations.
 pub(super) fn motion_target(index: usize) -> bool {
     match control(index) {
