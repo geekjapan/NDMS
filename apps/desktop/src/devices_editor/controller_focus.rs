@@ -143,7 +143,8 @@ impl DeviceEditor {
                 })
                 .collect();
         }
-        parameters::automatable_controls(session.document(), card.stage, card.value)
+        parameters::surface_controls(session.document(), card.stage, card.value)
+            .into_iter()
             .map(|parameter| parameter.surface_knob(card.id))
             .collect()
     }

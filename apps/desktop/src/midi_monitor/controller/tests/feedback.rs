@@ -458,7 +458,7 @@ fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
     let project = ProjectSession::new(
         ndms_project::ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":4}]}]
+                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":28}]}]
             }))
             .unwrap(),
     );

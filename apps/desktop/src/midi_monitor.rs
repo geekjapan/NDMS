@@ -562,6 +562,10 @@ impl Monitor {
         self.controller.profile_actions_enabled = profile_actions_enabled;
         self.companion.profile_actions_enabled = profile_actions_enabled;
         self.companion.companion_input = true;
+        self.companion.share_pages(&self.controller);
+        for controller in self.simulated.values_mut() {
+            controller.share_pages(&self.controller);
+        }
         self.update_minilab_pair();
         use ndms_io::MidiInputPoll::{Empty, Event};
 
@@ -673,6 +677,13 @@ impl Monitor {
                 && self.companion.profile_action.is_none()
             {
                 for controller in self.simulated.values_mut() {
+                    let knobs = session
+                        .zip(selected)
+                        .filter(|_| controller.needs_device_knobs())
+                        .map_or_else(Vec::new, |(session, track)| {
+                            _editor.hardware_knobs(session, track, None)
+                        });
+                    controller.set_device_knobs(knobs);
                     commands.extend(
                         controller
                             .poll_edits(

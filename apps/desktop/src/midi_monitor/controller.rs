@@ -664,15 +664,16 @@ impl Controller {
         let pages = self.page_count(&self.device_knobs);
         if self.needs_device_knobs() && pages > 1 {
             self.profile.surface_page = self.profile.surface_page.min(pages - 1);
+            let label = |page: usize| match self.page_name(&self.device_knobs, page) {
+                "" => format!("Page {}", page + 1),
+                name => format!("Page {} · {name}", page + 1),
+            };
+            let labels: Vec<_> = (0..pages).map(label).collect();
             egui::ComboBox::from_id_salt("hardware-surface-page")
-                .selected_text(format!("Page {}", self.profile.surface_page + 1))
+                .selected_text(labels[self.profile.surface_page].as_str())
                 .show_ui(ui, |ui| {
-                    for page in 0..pages {
-                        ui.selectable_value(
-                            &mut self.profile.surface_page,
-                            page,
-                            format!("Page {}", page + 1),
-                        );
+                    for (page, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut self.profile.surface_page, page, label);
                     }
                 });
         }
@@ -692,13 +693,6 @@ impl Controller {
             self.remote_pages = None;
             self.profile.surface_page = 0;
         }
-        if self.needs_device_knobs() && self.remote_pages.is_none() {
-            let last = self.page_count(&knobs).saturating_sub(1);
-            if self.profile.surface_page > last {
-                self.profile.surface_page = last;
-                self.profile.reset_pickup();
-            }
-        }
         self.surface.observe_knobs(&knobs);
         self.device_knobs = knobs;
     }
@@ -707,7 +701,9 @@ impl Controller {
         &self,
         knobs: &'a [surface::DeviceKnob],
     ) -> Cow<'a, [surface::DeviceKnob]> {
-        knob_page(
+        pages::resolve(
+            &self.pages.layout,
+            self.page_focus.as_ref(),
             self.profile.surface_page,
             knobs,
             self.remote_pages.as_deref(),
@@ -1615,8 +1611,8 @@ impl Controller {
             |(recording, budget, peer)| (Some(recording), budget, peer),
         );
         self.sync_project(session);
+        self.focus_pages(session);
         if !self.companion_input {
-            self.focus_pages(session);
             self.selected_track = selected;
             self.handle_midi_card(ctx, session, enabled);
             if self.handle_controller_menu(ctx, session, enabled) {
@@ -1794,15 +1790,8 @@ impl Controller {
             self.page_focus.as_ref(),
             self.profile.surface_page,
             &self.device_knobs,
-        )
-        .map(Cow::Owned)
-        .unwrap_or_else(|| {
-            knob_page(
-                self.profile.surface_page,
-                &self.device_knobs,
-                self.remote_pages.as_deref(),
-            )
-        });
+            self.remote_pages.as_deref(),
+        );
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();

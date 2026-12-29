@@ -493,7 +493,22 @@ impl DeviceKnob {
         }
     }
 
-    fn normalized(&self) -> Option<f64> {
+    pub(super) fn device(&self) -> Option<DeviceId> {
+        match self {
+            Self::Empty => None,
+            Self::Local { device, .. } => Some(*device),
+            Self::Hosted { address, .. } => Some(address.device.id),
+        }
+    }
+
+    pub(super) fn parameter(&self) -> Option<(usize, &str)> {
+        match self {
+            Self::Local { index, name, .. } => Some((*index, name)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn normalized(&self) -> Option<f64> {
         self.normalized_at(None)
     }
 
