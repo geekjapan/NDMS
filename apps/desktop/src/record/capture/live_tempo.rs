@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A project tempo changed under a running take, after Nota ea4778c2's EngineTransport::setBpm.
 
-use ndms_recording::{ProjectTempo, SessionTempoAnchor};
+use ndms_recording::{LoopClock, LoopRegion, ProjectTempo, SessionTempoAnchor};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
@@ -27,6 +27,15 @@ pub(super) struct LiveTempo {
     pub(super) played: Option<f64>,
     /// The clock of a Session slot take, which opens no Session pass.
     pub(super) slot: Option<SlotClock>,
+    /// The song loop of an edited take that records over it.
+    laps: Option<Laps>,
+    /// A scene changed the tempo of this take.
+    pub(super) scene: bool,
+}
+
+struct Laps {
+    clock: LoopClock,
+    beats: [f64; 2],
 }
 
 fn stamp(session: &ProjectSession) -> GraphStamp {
@@ -38,8 +47,8 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
 }
 
 impl Capture {
-    /// Whether the take can continue through a project tempo edit. Punch and loop lengths are
-    /// fixed in samples when a take starts.
+    /// Whether the take can continue through a project tempo edit. Punch points and the lengths
+    /// of loop takes are fixed in samples when a take starts.
     pub(in crate::record) fn takes_tempo(&self, project: &ProjectSession) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -48,9 +57,24 @@ impl Capture {
             && self.report.problem.is_none()
             && !self.starting()
             && !session.incomplete
-            && session.wraps.is_empty()
-            && self.linear()
-            && project.document().manifest()["transport"]["loopOn"] != true
+            && self.follows_laps(project)
+    }
+
+    /// Whether the laps of the song loop, if any, can take another tempo. The output reports
+    /// every wrap to a Session pass. A scene's own tempo in a loop waits for the take to land.
+    fn follows_laps(&self, project: &ProjectSession) -> bool {
+        let transport = &project.document().manifest()["transport"];
+        let looped = transport["loopOn"] == true;
+        match &self.span.project_loop {
+            Some(_) => {
+                looped
+                    && self.span.punch_in.is_none()
+                    && self.span.punch_out.is_none()
+                    && (self.is_session() || !self.follows_graph())
+                    && !self.tempo.scene
+            }
+            None => self.linear() && !looped,
+        }
     }
 
     fn starting(&self) -> bool {
@@ -71,7 +95,7 @@ impl Capture {
 
     /// Whether a tempo set now starts with the take instead of after it.
     pub(in crate::record) fn tempo_waits_for_start(&self) -> bool {
-        self.starting() && self.linear() && !self.stopping()
+        self.starting() && (self.linear() || self.span.project_loop.is_some()) && !self.stopping()
     }
 
     /// Whether the output plays this take, so that a tempo starts with its graph.
@@ -107,6 +131,14 @@ impl Capture {
             held: project.tempo_overridden(),
         });
         self.tempo.opening.get_or_insert(before);
+        if self.tempo.laps.is_none()
+            && let Some(clock) = LoopClock::over_project_loop(self.span, self.rate)
+        {
+            let transport = &project.document().manifest()["transport"];
+            let beat = |key: &str, missing| transport[key].as_f64().unwrap_or(missing);
+            let beats = [beat("loopStart", 0.0), beat("loopEnd", 4.0)];
+            self.tempo.laps = Some(Laps { clock, beats });
+        }
         if self.follows_graph() {
             if !self.is_session()
                 && let Some(session) = &mut self.session
@@ -120,7 +152,13 @@ impl Capture {
             let frame = self.current_frame();
             let mut beat = self.beat_at(frame);
             if !project.tempo_overridden() {
-                beat *= bpm / self.bpm_at(frame);
+                beat = match (&self.tempo.laps, TempoMap::constant(bpm)) {
+                    (Some(laps), Ok(tempo)) => {
+                        let position = laps.clock.position(frame);
+                        LoopRegion::keep_time(&tempo, laps.beats, self.rate, position).0
+                    }
+                    _ => beat * bpm / self.bpm_at(frame),
+                };
             }
             self.reach_tempo(stamp, frame, beat, bpm);
         }
@@ -173,6 +211,9 @@ impl Capture {
         if self.tempo.opening.is_none() {
             return project.beat_at_sample(sample as f64, self.rate);
         }
+        if let (Some((clock, opening)), Ok(frame)) = (self.laps(), u64::try_from(sample)) {
+            return clock.unrolled_beat(opening, frame);
+        }
         let (tempo, anchors) = self.clock(project);
         match u64::try_from(sample) {
             Ok(frame) if anchors.first().is_some_and(|first| first.frame <= frame) => {
@@ -182,8 +223,20 @@ impl Capture {
         }
     }
 
+    /// The transport's laps since the first tempo edit of a take over the song loop, and the map
+    /// before it.
+    pub(super) fn laps(&self) -> Option<(&LoopClock, &TempoMap)> {
+        Some((
+            &self.tempo.laps.as_ref()?.clock,
+            self.tempo.opening.as_ref()?,
+        ))
+    }
+
     fn bpm_at(&self, frame: u64) -> f64 {
         let opening = self.tempo.opening.as_ref().expect("an edited take tempo");
+        if let Some((clock, opening)) = self.laps() {
+            return clock.bpm(opening, frame);
+        }
         let (tempo, anchors) = self.clock(opening);
         let index = anchors.partition_point(|anchor| anchor.frame <= frame);
         match index.checked_sub(1) {
@@ -192,19 +245,24 @@ impl Capture {
         }
     }
 
-    /// The beats that the playhead left and landed on where a slower tempo took it back.
-    pub(in crate::record) fn returns(&self, after: u64, until: u64) -> Vec<(f64, f64)> {
+    /// Where the playhead went back, at a slower tempo or a wrap of an edited loop. Each has its
+    /// take frame, the beat it left, and the beat it landed on.
+    pub(in crate::record) fn returns(&self, after: u64, until: u64) -> Vec<(u64, f64, f64)> {
+        if let Some((clock, opening)) = self.laps() {
+            return clock.jumps(opening, after.saturating_add(1)..until.saturating_add(1));
+        }
         let anchors = match &self.session {
             Some(session) if self.tempo.played.is_some() => &session.clock[..],
             _ => &[],
         };
-        SessionTempoAnchor::returns(anchors, after.saturating_add(1)..=until, self.rate)
-            .map(|(_, left, landed)| (left, landed))
-            .collect()
+        SessionTempoAnchor::returns(anchors, after.saturating_add(1)..=until, self.rate).collect()
     }
 
     fn beat_at(&self, frame: u64) -> f64 {
         let opening = self.tempo.opening.as_ref().expect("an edited take tempo");
+        if let Some((clock, opening)) = self.laps() {
+            return clock.beat(opening, frame);
+        }
         let (tempo, anchors) = self.clock(opening);
         SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo)
     }
@@ -219,8 +277,8 @@ impl Capture {
             .tempo
             .edits
             .partition_point(|edit| edit.stamp.revision <= next.revision);
-        let reached = self.tempo.edits.drain(..count).collect::<Vec<_>>();
-        self.write_tempo(&reached, frame, beat, bpm);
+        let edits = self.tempo.edits.drain(..count).collect::<Vec<_>>();
+        self.write_tempo(&edits, frame, beat, bpm, true);
     }
 
     /// The project already carries tempos that the take ended before playing.
@@ -231,13 +289,27 @@ impl Capture {
                 Some(slot) => slot.beat(end),
                 None => self.beat_at(end),
             };
-            self.write_tempo(&edits, end, beat, last.bpm);
+            self.write_tempo(&edits, end, beat, last.bpm, false);
         }
     }
 
-    fn write_tempo(&mut self, edits: &[Edit], frame: u64, beat: f64, bpm: f64) {
+    fn write_tempo(&mut self, edits: &[Edit], frame: u64, beat: f64, bpm: f64, played: bool) {
         let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
             return;
+        };
+        let region = match (&self.tempo.laps, TempoMap::constant(bpm)) {
+            (Some(laps), Ok(tempo)) => {
+                // Where the playhead would be without a wrap at the loop end of the new tempo.
+                let kept = if played && !last.held {
+                    tempo.frame_to_beat(laps.clock.position(frame), self.rate)
+                } else {
+                    self.beat_at(frame)
+                };
+                Some(LoopRegion::at_beat(
+                    &tempo, laps.beats, self.rate, beat, kept,
+                ))
+            }
+            _ => None,
         };
         let change = ProjectTempo {
             frame,
@@ -245,7 +317,7 @@ impl Capture {
             bpm,
             previous: first.previous,
             held: last.held,
-            region: None,
+            region,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);
@@ -259,6 +331,14 @@ impl Capture {
             session.invalidate();
             if exclusive {
                 self.report.problem = Some("The new tempo could not be recorded.".into());
+            }
+            return;
+        }
+        if let Some(laps) = &mut self.tempo.laps {
+            if laps.clock.edit(&change).is_err() || self.recorder.follow_loop(&change).is_err() {
+                self.report
+                    .problem
+                    .get_or_insert_with(|| "The new tempo could not be recorded.".into());
             }
             return;
         }

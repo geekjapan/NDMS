@@ -204,17 +204,32 @@ impl ParameterRecording {
     fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
         let mut simplified = false;
         if let Some(mut previous) = capture.parameter_lap {
+            if let Some(current) = capture.parameter_position_at(previous.frame) {
+                // A tempo edit moves the end of the lap that it plays in.
+                previous.next_frame = current.next_frame;
+                previous.end_beat = current.end_beat;
+            }
             // The writes follow every revision that the take continues through.
             previous.stamp = position.stamp;
-            for (left, landed) in capture.returns(previous.frame, position.frame) {
-                // A slower tempo took the playhead back. What was written up to there stays.
-                simplified |= self.finish_lap(capture, previous, left);
-                for pass in self.pointer.iter_mut().chain(&mut self.latched) {
-                    pass.restart(landed);
-                    pass.simplified = false;
+            let mut returns = capture.returns(previous.frame, position.frame).into_iter();
+            let mut turn = returns.next();
+            loop {
+                let lap = (previous.index < position.index).then_some(previous.next_frame);
+                // Where the playhead went back, what was written up to there stays.
+                if let Some((frame, left, landed)) = turn
+                    && lap.is_none_or(|end| frame <= end)
+                {
+                    turn = returns.next();
+                    if lap == Some(frame) {
+                        continue;
+                    }
+                    simplified |= self.finish_lap(capture, previous, left);
+                    self.restart(landed);
+                    continue;
                 }
-            }
-            while previous.index < position.index {
+                if lap.is_none() {
+                    break;
+                }
                 simplified |= self.finish_lap(capture, previous, previous.end_beat);
                 let Some(next) = capture
                     .parameter_position_at(previous.next_frame)
@@ -222,15 +237,19 @@ impl ParameterRecording {
                 else {
                     break;
                 };
-                for pass in self.pointer.iter_mut().chain(&mut self.latched) {
-                    pass.restart(next.start_beat);
-                    pass.simplified = false;
-                }
+                self.restart(next.start_beat);
                 previous = next;
             }
         }
         capture.parameter_lap = Some(position);
         simplified
+    }
+
+    fn restart(&mut self, beat: f64) {
+        for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+            pass.restart(beat);
+            pass.simplified = false;
+        }
     }
 
     fn finish_lap(&self, capture: &mut Capture, position: ParameterPosition, end: f64) -> bool {
