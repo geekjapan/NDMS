@@ -614,6 +614,13 @@ fn model_summary(before: &Value, after: &Value, track: Option<usize>) -> Vec<Str
             summary.push(format!("{track} {key} · {old} → {new}"));
         }
     }
+    for bus in 0..4 {
+        let old = before["sends"][bus].as_f64().unwrap_or_default();
+        let new = after["sends"][bus].as_f64().unwrap_or_default();
+        if old != new {
+            summary.push(format!("{track} send {} · {old} → {new}", bus + 1));
+        }
+    }
     for key in ["mute", "solo"] {
         let old = before[key].as_bool().unwrap_or(false);
         let new = after[key].as_bool().unwrap_or(false);

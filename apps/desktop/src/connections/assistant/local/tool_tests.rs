@@ -519,3 +519,52 @@ fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
         assert_no_request(&listener);
     }
 }
+
+#[test]
+fn mixed_batch_and_send_use_the_track_preview_and_separate_undo_steps() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"name":"Input"},{"type":2,"returnIndex":0,"name":"Return"}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let track = f.session.track_id(0).unwrap();
+    let original = f.session.document().manifest().clone();
+    f.propose(
+        "set tempo and volume",
+        "apply_edits",
+        json!({"edits":[
+            {"name":"set_tempo","arguments":{"bpm":141}},
+            {"name":"set_track_volume","arguments":{"trackId":track,"volume":0.75}}
+        ]}),
+    );
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert!(!f.session.can_undo());
+    f.click("Apply as one edit");
+    f.settle();
+    let mixed = f.session.document().manifest().clone();
+    assert_eq!(mixed["transport"]["bpm"], 141.);
+    assert_eq!(mixed["tracks"][0]["volume"], 0.75);
+    f.propose(
+        "send level",
+        "set_send",
+        json!({"trackId":track,"returnBus":0,"level":0.4}),
+    );
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert_eq!(f.session.document().manifest(), &mixed);
+    f.click("Apply as one edit");
+    f.settle();
+    assert_eq!(
+        f.session.document().manifest()["tracks"][0]["sends"][0],
+        0.4
+    );
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &mixed);
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &original);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &mixed);
+}

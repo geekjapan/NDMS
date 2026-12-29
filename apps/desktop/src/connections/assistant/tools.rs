@@ -25,6 +25,14 @@ use crate::{
 static SELECTOR: LazyLock<ToolSelector> =
     LazyLock::new(|| ToolSelector::new(Toolsets::default().assistant_tools()));
 
+fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>) -> bool {
+    if tool.group == "User" {
+        return true;
+    }
+    let fields = &tool.schema["properties"];
+    (track.is_some() || fields.get("trackId").is_none()) && fields.get("device").is_none()
+}
+
 struct Grant {
     publication: Weak<ScriptPublication>,
     lease: ApprovalLease,
@@ -128,10 +136,15 @@ impl Offer {
         } else {
             Mode::Ask
         };
-        let pinned = pinned.iter().map(String::as_str).collect::<Vec<_>>();
+        let pinned = pinned
+            .iter()
+            .map(String::as_str)
+            .chain(["get_transport", "apply_edits"])
+            .collect::<Vec<_>>();
         let mut tools = SELECTOR
             .pick(question, previous, mode, &pinned, &published.tools)
             .into_iter()
+            .filter(|tool| in_scope(tool, track))
             .cloned()
             .collect::<Vec<_>>();
         tools.push(ToolDescriptor {
@@ -357,12 +370,12 @@ impl Call {
         let name = self.tool.name.as_str();
         if !self.tool.read_only {
             let track = self.run.offer.track.ok_or("Select a track first.")?;
-            let command = tools.assistant_control(name, args, track)?;
+            let commands = tools.assistant_edits(name, args, track)?;
             let edit = propose_act(
                 Mode::Act,
                 session,
                 self.run.offer.stamp,
-                &[command],
+                &commands,
                 &Cancellation::default(),
             )
             .map_err(|e| e.to_string())?;
@@ -375,14 +388,6 @@ impl Call {
             return Ok(None);
         }
         let value = match name {
-            "get_overview" => tools.assistant_overview(
-                args,
-                session,
-                TransportView {
-                    playing: transport.playing,
-                    position_beats: transport.position_beats,
-                },
-            )?,
             "find_tools" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -400,7 +405,8 @@ impl Call {
                     return Err("Enter keywords and a limit from 1 to 10.".into());
                 }
                 let published = Published::collect(Some(scripts), session);
-                let hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
+                let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
+                hits.retain(|tool| in_scope(tool, self.run.offer.track));
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
                 for hit in &hits {
                     if hit.group != "User"
@@ -420,7 +426,17 @@ impl Call {
                         .collect(),
                 )
             }
-            _ => tools.bundled_reference(name, args)?,
+            _ => tools.assistant_read(
+                name,
+                args,
+                session,
+                TransportView {
+                    playing: transport.playing,
+                    position_beats: transport.position_beats,
+                },
+                transport.loop_record_replace,
+                self.run.offer.track.map(|track| (track, None)),
+            )?,
         };
         Ok(Some(value))
     }
