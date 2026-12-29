@@ -379,6 +379,21 @@ impl SessionInput {
         )
     }
 
+    /// Queue a project tempo edit that the take continues through.
+    pub fn project_tempo(&mut self, generation: u64, change: crate::ProjectTempo) -> bool {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return false;
+        };
+        if !self.enabled || change.frame >= self.shared.end || !change.valid() {
+            return false;
+        }
+        Self::push(
+            &mut self.producer,
+            &self.shared,
+            Event::ProjectTempo(change),
+        )
+    }
+
     fn push(producer: &mut Producer<Event>, shared: &Shared, event: Event) -> bool {
         if producer.push(event).is_err() {
             shared.session_loss.fetch_add(1, Ordering::Relaxed);

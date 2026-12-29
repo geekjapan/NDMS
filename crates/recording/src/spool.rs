@@ -41,6 +41,7 @@ pub(crate) enum Event {
         bpm: f64,
         initial: bool,
     },
+    ProjectTempo(crate::ProjectTempo),
     Midi {
         frame: u64,
         pickup_frames: Option<u64>,
@@ -76,6 +77,7 @@ impl Event {
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
             | Self::Tempo { frame, .. } => frame,
+            Self::ProjectTempo(change) => change.frame,
             Self::SessionWrap(wrap) => wrap.frame,
         }
     }
@@ -106,6 +108,7 @@ enum WireEvent {
         bpm: f64,
         initial: bool,
     },
+    ProjectTempo(crate::ProjectTempo),
     Midi {
         frame: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +158,7 @@ impl TryFrom<Event> for WireEvent {
                 landing: wrap.landing,
             },
             Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
+            Event::ProjectTempo(change) => Self::ProjectTempo(change),
             Event::Tempo {
                 frame,
                 beat,
@@ -250,6 +254,8 @@ impl TryFrom<WireEvent> for Event {
             }
             WireEvent::SessionWrap { .. } => Err(RecordingError::Data("Session loop boundary")),
             WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
+            WireEvent::ProjectTempo(change) if change.valid() => Ok(Self::ProjectTempo(change)),
+            WireEvent::ProjectTempo(_) => Err(RecordingError::Data("project tempo event")),
             WireEvent::Tempo {
                 frame,
                 beat,
@@ -620,7 +626,10 @@ impl Spool {
                         && (event.frame() >= bounds.start
                             || matches!(
                                 event,
-                                Event::Slot { .. } | Event::Tempo { .. } | Event::SessionWrap(_)
+                                Event::Slot { .. }
+                                    | Event::Tempo { .. }
+                                    | Event::ProjectTempo(_)
+                                    | Event::SessionWrap(_)
                             ))
                 }) {
                     if !previews.is_empty()
@@ -829,9 +838,10 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
                     !session_lost && manual_bpm.is_none() && !initial && *frame >= begin
                 }
                 Event::Slot { scene, .. } => scene.is_some(),
-                Event::LoopMode { .. } | Event::CountInComplete { .. } | Event::SessionWrap(_) => {
-                    false
-                }
+                Event::LoopMode { .. }
+                | Event::CountInComplete { .. }
+                | Event::ProjectTempo(_)
+                | Event::SessionWrap(_) => false,
             })
     {
         return Ok(Recording {
