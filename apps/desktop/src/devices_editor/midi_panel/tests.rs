@@ -132,6 +132,76 @@ fn six_midi_panels_switch_size_and_show_graphs_in_a_narrow_dock() {
 }
 
 #[test]
+fn compact_chord_steps_through_init_without_resetting_size_or_bypass() {
+    let effect = MidiEffectKind::Chord;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let press = |session: &mut ProjectSession, label| {
+        let (shapes, _) = frame(&ctx, session, effect, None, vec![]);
+        let pos = text_position(&shapes, label);
+        let (_, commands) = frame(&ctx, session, effect, None, click(pos));
+        assert_eq!(commands.len(), 1, "{label}");
+        session.apply(session.stamp(), &commands).unwrap();
+    };
+    press(&mut session, "S");
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+    let initial = session.document().manifest()["tracks"][0]["midiEffects"][0].clone();
+    press(&mut session, "›");
+    let tagged = session.document().manifest().clone();
+    assert_eq!(
+        tagged["tracks"][0]["midiEffects"][0]["preset"]["name"],
+        "Major Triad"
+    );
+    press(&mut session, "‹");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0],
+        initial
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), tagged);
+    session.redo(session.stamp()).unwrap();
+    press(&mut session, "‹");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0]["preset"]["name"],
+        "Soft Fifth + Oct"
+    );
+    press(&mut session, "›");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0],
+        initial
+    );
+}
+
+#[test]
+fn scale_steps_past_its_own_init_then_clears_the_tag_on_return() {
+    let effect = MidiEffectKind::Scale;
+    let ctx = test_context();
+    let mut session = project(effect);
+    for (button, name) in [("›", Some("C Major")), ("‹", None)] {
+        let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        let pos = text_position(&shapes, button);
+        let (_, commands) = frame(&ctx, &session, effect, None, click(pos));
+        session.apply(session.stamp(), &commands).unwrap();
+        let node = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+        assert_eq!(node["preset"]["name"].as_str(), name);
+        assert_eq!(
+            parameter_values(node).unwrap()[1],
+            if name.is_some() { 0.0 } else { 1.0 }
+        );
+    }
+}
+
+#[test]
 fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
     let effect = MidiEffectKind::NoteLength;
     let ctx = test_context();
