@@ -316,7 +316,9 @@ pub(in crate::devices_editor::racks) fn show(
                     ui.add(egui::Label::new(egui::RichText::new(&chain.name).strong()).truncate());
                     if let Some(peaks) = &chain.drum_wave {
                         let position = readback.and_then(|rack| rack.sampler_position(index));
-                        show_wave(ui, peaks, position);
+                        // RackCardView.Drum.cs:575,599
+                        let hue = theme::color(theme::TRACKS[index % 8]);
+                        show_wave(ui, peaks, position, hue);
                     }
                     chain.controls.mix(ui, rack.controls.kind, index, edit);
                     chain.controls.pad_controls(ui, index, edit);
@@ -664,19 +666,19 @@ pub(in crate::devices_editor::racks) fn wave_peaks(
     )
 }
 
-fn show_wave(ui: &mut Ui, peaks: &[[f32; 2]], position: Option<f32>) {
+fn show_wave(ui: &mut Ui, peaks: &[[f32; 2]], position: Option<f32>, hue: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().min(520.0), 42.0),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 2.0, theme::role("Groove"));
     for (index, &[low, high]) in peaks.iter().enumerate() {
         let x = rect.left() + rect.width() * (index as f32 + 0.5) / peaks.len() as f32;
         let y = |amplitude: f32| rect.center().y - amplitude.clamp(-1.0, 1.0) * rect.height() * 0.5;
         painter.line_segment(
             [egui::pos2(x, y(low)), egui::pos2(x, y(high))],
-            egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
+            egui::Stroke::new(1.0, hue),
         );
     }
     if let Some(position) = position.filter(|position| (0.0..=1.0).contains(position)) {

@@ -31,17 +31,15 @@ impl RackControls {
                 self.selector
             } else {
                 let label = ui.label(theme::secondary("Selector"));
+                // RackBars.cs:132
+                let ink = theme::role("VizInk");
                 let bar = bar(
                     ui,
                     edit.stamp,
                     "selector",
                     Bar::Point(self.selector),
                     1.0 / MAX,
-                    if select_mode {
-                        theme::AMBER
-                    } else {
-                        theme::SUBTLE
-                    },
+                    [ink, ink, theme::role("TextPrimary")],
                 );
                 bar.hold(edit.held(RackControl::Selector), 0);
                 bar.response.labelled_by(label.id).context_menu(|ui| {
@@ -65,11 +63,9 @@ impl RackControls {
             ui.push_id(index, |ui| {
                 ui.add(egui::Label::new(chain.title()).truncate())
                     .on_hover_text(&chain.name);
-                let color = if chain.audible {
-                    theme::TRACKS[index % theme::TRACKS.len()]
-                } else {
-                    theme::SUBTLE
-                };
+                // RackCardView.cs:80
+                let hue = theme::color(theme::TRACKS[index % 8]);
+                let color = (hue, !chain.audible);
                 let (key, velocity, key_edit, velocity_edit) = if has_notes {
                     let (key, key_edit) = zone(ui, edit.stamp, "Key", controls.key, color, probe);
                     let (velocity, velocity_edit) =
@@ -89,7 +85,7 @@ impl RackControls {
                         edit.stamp,
                         "Select",
                         bounds,
-                        if select_mode { color } else { theme::SUBTLE },
+                        (hue, !select_mode || !chain.audible),
                         None,
                     )
                 } else {
@@ -191,17 +187,24 @@ fn zone(
     stamp: Stamp,
     name: &str,
     original: [i32; 2],
-    color: Color32,
+    (hue, dim): (Color32, bool),
     probe: Option<i32>,
 ) -> ([i32; 2], [Option<u8>; 2]) {
     let label = ui.label(theme::secondary(name));
+    // RackBars.cs:140-147
+    let inks = if dim {
+        let off = theme::role("TextDisabled");
+        [hue.gamma_multiply_u8(0x22), off, off]
+    } else {
+        [hue.gamma_multiply_u8(0x4C), hue, theme::role("TextPrimary")]
+    };
     let graph = bar(
         ui,
         stamp,
         name,
         Bar::Ordered(original.map(|v| v as f32 / MAX)),
         1.0 / MAX,
-        color,
+        inks,
     );
     graph.response.labelled_by(label.id);
     let bounds = graph.values.map(|v| (v * MAX).round() as i32);
@@ -209,7 +212,7 @@ fn zone(
         ui.painter().vline(
             x(graph.axis, note as f32 / MAX),
             graph.axis.y_range(),
-            Stroke::new(1.0, theme::color(theme::SOLO)),
+            Stroke::new(1.0, theme::role("Teal")),
         );
     }
     let committed = std::array::from_fn(|i| {
@@ -257,7 +260,7 @@ pub(super) fn bar(
     name: &str,
     bar: Bar,
     step: f32,
-    ink: Color32,
+    [wash, ink, text]: [Color32; 3],
 ) -> BarResponse {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width().max(1.0), 16.0),
@@ -347,11 +350,16 @@ pub(super) fn bar(
             committed = (values != original).then_some(values);
         }
     }
-    let ink = theme::color(ink);
+    // RackBars.cs:132
+    let ink = if point && held {
+        theme::role("Accent")
+    } else {
+        ink
+    };
     let [a, b] = values.map(|v| x(axis, v));
     let line = Rect::from_x_y_ranges(a.min(b)..=a.max(b), rect.top() + 2.0..=rect.bottom() - 2.0);
     ui.painter().rect_filled(rect, 3, theme::color(theme::WELL));
-    ui.painter().rect_filled(line, 2, ink.gamma_multiply(0.4));
+    ui.painter().rect_filled(line, 2, wash);
     for edge in [a, b].into_iter().take(if point { 1 } else { 2 }) {
         ui.painter()
             .vline(edge, line.y_range(), Stroke::new(3.0, ink));
@@ -378,7 +386,7 @@ pub(super) fn bar(
             egui::Align2::RIGHT_CENTER,
             &value,
             egui::FontId::monospace(10.0),
-            theme::color(theme::INK),
+            text,
         );
     }
     let summary = format!("{name}: {value}");
