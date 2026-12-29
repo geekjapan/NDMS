@@ -222,3 +222,196 @@ fn f0442_small_arrangement_header_fits_cue_and_keeps_midi_sources_in_the_menu() 
         json!([])
     );
 }
+
+const LINK: &str = "Arrangement link tracks in Bus";
+
+/// A group with automation beside a cued track, so its header holds every key it can have.
+fn keyed_group(side: TrackHeadersSide, lanes: bool) -> Harness {
+    let mut ui = Harness::new(48.);
+    let pan = json!([{"target":1, "points":[{"beat":0, "value":-0.4}]}]);
+    replace_project(
+        &mut ui,
+        json!([
+            {"type":3, "name":"Bus", "automation":pan},
+            {"type":1, "name":"Lead", "groupId":0, "cue":true, "automation":pan},
+            {"type":0, "name":"Kick", "automation":pan},
+        ]),
+    );
+    ui.app.settings.current.dock_placement.track_headers = side;
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .set_automation_mode(lanes);
+    ui
+}
+
+fn resize(ui: &mut Harness, side: TrackHeadersSide, width: f32, height: f32) -> FullOutput {
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    let tracks: Vec<_> = workspace.song.tracks.iter().map(|track| track.id).collect();
+    workspace.arrangement.sizing.set_heights(&tracks, height);
+    let frame = ui.frame(vec![]);
+    let edge = bounds(control(&frame, "Arrangement header width").1).center();
+    let to = match side {
+        TrackHeadersSide::Left => width,
+        TrackHeadersSide::Right => SCREEN.right() - width,
+    };
+    ui.frame(vec![Event::PointerMoved(edge), pointer(edge, true)]);
+    ui.frame(vec![Event::PointerMoved(pos2(to, edge.y))]);
+    ui.frame(vec![pointer(pos2(to, edge.y), false)]);
+    ui.frame(vec![])
+}
+
+fn header(frame: &FullOutput, side: TrackHeadersSide, width: f32, name: &str, pan: bool) -> Rect {
+    let lane = if pan {
+        format!("{name} automation · Pan")
+    } else {
+        format!("{name} arrangement lane")
+    };
+    let lane = bounds(control(frame, &lane).1);
+    let left = match side {
+        TrackHeadersSide::Left => 0.,
+        TrackHeadersSide::Right => SCREEN.right() - width,
+    };
+    Rect::from_x_y_ranges(left..=left + width, lane.y_range())
+}
+
+fn key_in(frame: &FullOutput, row: Rect, label: &str) -> Rect {
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(label) && node.bounds().is_some())
+        .map(|(_, node)| bounds(node))
+        .find(|rect| row.contains(rect.center()))
+        .unwrap_or_else(|| panic!("no {label:?} in {row:?}"))
+}
+
+fn covered(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.width() > 0. && shared.height() > 0.
+}
+
+#[test]
+fn f1006_group_keys_stay_apart_in_pinned_order_at_every_header_size() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        for lanes in [false, true] {
+            let mut ui = keyed_group(side, lanes);
+            for height in [30., 40., 54., 72., 128.] {
+                for width in [160., 176., 190., 204., 252.] {
+                    let frame = resize(&mut ui, side, width, height);
+                    let right = side == TrackHeadersSide::Right;
+                    let at = format!("right {right} lanes {lanes} {width}x{height}");
+                    let row = header(&frame, side, width, "Bus", lanes);
+                    let key = |label| key_in(&frame, row, label);
+                    let fold = key("Collapse Bus in Arrangement");
+                    let automation = key("Bus automation lane");
+                    let strip = [key("M"), key("S"), key("Cue Bus"), key(LINK)];
+                    let mut keys = vec![fold, automation];
+                    keys.extend(strip);
+                    if contains(&frame, "Bus automation destination") {
+                        keys.push(key("Bus automation destination"));
+                    }
+                    for (i, &a) in keys.iter().enumerate() {
+                        assert!(
+                            row.expand(0.1).contains_rect(a),
+                            "{at}: {a:?} leaves {row:?}"
+                        );
+                        for &b in &keys[i + 1..] {
+                            assert!(!covered(a, b), "{at}: {a:?} covers {b:?}");
+                        }
+                    }
+                    // Nota BuildGroupBar: fold, name, then automation, M, S, Cue and Link.
+                    let mut line = vec![fold];
+                    if height < 68. {
+                        line.push(automation);
+                    }
+                    line.extend(strip);
+                    for pair in line.windows(2) {
+                        assert!(pair[0].right() <= pair[1].left(), "{at}: {pair:?}");
+                    }
+                    let level = strip[0].center().y;
+                    assert!(
+                        strip.iter().all(|key| (key.center().y - level).abs() < 0.6),
+                        "{at}: {strip:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn f1006_header_text_never_runs_over_the_automation_key() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        let mut ui = keyed_group(side, false);
+        for height in [30., 54., 72., 128.] {
+            for width in [160., 176., 204.] {
+                let frame = resize(&mut ui, side, width, height);
+                for name in ["Bus", "Lead", "Kick"] {
+                    let row = header(&frame, side, width, name, false);
+                    let key = key_in(&frame, row, &format!("{name} automation lane"));
+                    paints(&frame, |shape, clip| {
+                        if let Shape::Text(text) = shape
+                            && !text.galley.text().is_empty()
+                        {
+                            let ink = text.visual_bounding_rect().intersect(clip);
+                            assert!(
+                                text.galley.text() == "A" || !covered(ink, key),
+                                "{name} {width}x{height}: {:?} at {ink:?} runs over {key:?}",
+                                text.galley.text()
+                            );
+                        }
+                        false
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn f1006_every_key_of_a_narrow_low_group_answers_over_its_whole_width() {
+    let mut ui = keyed_group(TrackHeadersSide::Left, false);
+    let frame = resize(&mut ui, TrackHeadersSide::Left, 160., 30.);
+    let row = header(&frame, TrackHeadersSide::Left, 160., "Bus", false);
+    let bus = |ui: &Harness| ui.workspace().session.document().manifest()["tracks"][0].clone();
+    for (label, field) in [
+        ("M", "mute"),
+        ("S", "solo"),
+        ("Cue Bus", "cue"),
+        (LINK, "editLink"),
+    ] {
+        let key = key_in(&frame, row, label);
+        for (x, on) in [(key.left() + 1., true), (key.right() - 1., false)] {
+            let before = bus(&ui);
+            let at = pos2(x, key.center().y);
+            // The Link key takes a new id with each edit, so show the edited row before the press.
+            ui.frame(vec![Event::PointerMoved(at)]);
+            ui.frame(vec![pointer(at, true)]);
+            ui.frame(vec![pointer(at, false)]);
+            let mut expected = before;
+            expected[field] = json!(on);
+            if (field, on) == ("editLink", false) {
+                expected.as_object_mut().unwrap().remove(field);
+            }
+            assert_eq!(bus(&ui), expected, "{label} at {x}");
+        }
+    }
+    let stamp = ui.workspace().session.stamp();
+    let key = key_in(&frame, row, "Bus automation lane");
+    for (x, lane) in [
+        (key.left() + 1., "Bus automation · Pan"),
+        (key.right() - 1., "Bus arrangement lane"),
+    ] {
+        let at = pos2(x, key.center().y);
+        ui.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+        ui.frame(vec![pointer(at, false)]);
+        assert!(contains(&ui.frame(vec![]), lane), "automation key at {x}");
+    }
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+}
