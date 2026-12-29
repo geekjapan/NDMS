@@ -24,7 +24,7 @@ type Permission = (u64, i32);
 #[derive(Default)]
 pub(super) struct Output {
     clock: Arc<ExternalMidiClock>,
-    mcp: Option<Permission>,
+    mcp: BTreeSet<Permission>,
     local: BTreeSet<Permission>,
     sinks: BTreeMap<Permission, ExternalMidiSink>,
     pub(super) graph_dirty: bool,
@@ -65,12 +65,12 @@ impl Playback {
                 && !self.arrangement_bus_recording
                 && outputs(inventory).any(|port| port.id == id)
                 && self.external_midi.local.insert(key)
-                && self.external_midi.mcp != Some(key)
+                && !self.external_midi.mcp.contains(&key)
             {
                 self.external_midi.graph_dirty = true;
             }
         } else if self.external_midi.local.remove(&key) {
-            if self.external_midi.mcp != Some(key) {
+            if !self.external_midi.mcp.contains(&key) {
                 self.external_midi.sinks.remove(&key);
             } else if !self.playing
                 && let Some(sink) = self.external_midi.sinks.get(&key)
@@ -91,7 +91,7 @@ impl Playback {
         let sink = output.sinks.get(&key);
         Status {
             enabled: output.local.contains(&key),
-            shared: output.mcp == Some(key),
+            shared: output.mcp.contains(&key),
             failed: sink.is_some_and(ExternalMidiSink::failed),
             attached: sink.is_some_and(|s| s.attached(track)),
             dropped: sink.map_or(0, |s| s.dropped(track)),
@@ -100,27 +100,30 @@ impl Playback {
 }
 
 impl Output {
-    pub(super) fn allow(&mut self, permission: Option<Permission>) {
-        if self.mcp == permission {
-            return;
+    pub(super) fn allow(&mut self, permissions: impl IntoIterator<Item = Permission>) {
+        let next: BTreeSet<_> = permissions.into_iter().collect();
+        for key in self.mcp.difference(&next) {
+            if !self.local.contains(key) {
+                self.sinks.remove(key);
+            }
         }
-        if let Some(old) = self.mcp.take()
-            && !self.local.contains(&old)
-        {
-            self.sinks.remove(&old);
-        }
-        self.mcp = permission;
-        self.graph_dirty |= permission.is_some_and(|key| !self.local.contains(&key));
+        self.graph_dirty |= next
+            .difference(&self.mcp)
+            .any(|key| !self.local.contains(key));
+        self.mcp = next;
     }
 
     pub(super) fn enabled(&self) -> bool {
-        self.mcp.is_some() || !self.local.is_empty()
+        !self.mcp.is_empty() || !self.local.is_empty()
     }
 
-    pub(super) fn failed(&self) -> bool {
-        self.mcp
-            .and_then(|key| self.sinks.get(&key))
-            .is_some_and(ExternalMidiSink::failed)
+    pub(super) fn failed(&self) -> impl Iterator<Item = i32> + '_ {
+        self.mcp.iter().filter_map(|key| {
+            self.sinks
+                .get(key)
+                .is_some_and(ExternalMidiSink::failed)
+                .then_some(key.1)
+        })
     }
 
     pub(super) fn playing(&self, playing: bool) {
@@ -159,7 +162,12 @@ impl Output {
             self.clock = Arc::default();
         }
         let mut approved = self.local.clone();
-        approved.extend(self.mcp.filter(|(generation, _)| *generation == current));
+        approved.extend(
+            self.mcp
+                .iter()
+                .copied()
+                .filter(|(generation, _)| *generation == current),
+        );
         for key @ (_, id) in approved {
             let mut routes = selected_routes(session.document().manifest(), id).peekable();
             if routes.peek().is_none() && !self.sinks.contains_key(&key) {

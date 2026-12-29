@@ -30,6 +30,7 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     install_offscreen(&ctx, false);
     let mut app = Desktop::empty(None, vec![]);
     app.settings.current.language = Language::English;
+    app.settings.current.synthetic_gamepads = true;
     let frame = |app: &mut Desktop, events| {
         ctx.run(
             RawInput {
@@ -135,6 +136,15 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     }
     let remaining = frame(&mut app, vec![]);
     assert!(!text_is_painted(&remaining, "C4"));
+
+    click(&mut app, &remaining, "Cancel");
+    app.settings.current.gamepad_octave = 2;
+    app.settings.open();
+    let settings = frame(&mut app, vec![]);
+    let defaults = click(&mut app, &settings, "Restore defaults");
+    click(&mut app, &defaults, "Apply");
+    assert!(!app.settings.current.gamepad_enabled);
+    assert_eq!(app.settings.current.gamepad_octave, 0);
 }
 
 #[test]
@@ -144,6 +154,7 @@ fn gamepad_learn_and_map_work_without_midi_and_settings_names_the_mapped_control
     install_offscreen(&ctx, false);
     let mut app = Desktop::empty(None, vec![]);
     app.settings.current.language = Language::English;
+    app.settings.current.synthetic_gamepads = true;
     app.settings.current.gamepad_enabled = true;
     let document = ndms_project::ProjectDocument::new()
         .with_manifest(serde_json::json!({
@@ -294,10 +305,33 @@ fn gamepad_learn_and_map_work_without_midi_and_settings_names_the_mapped_control
     let monitor = drive(&mut app, &[0]);
     assert!(text_is_painted(&monitor, "Learning pad"));
     assert!(text_is_painted(&monitor, "→ Pad instrument · Gain"));
-    assert_eq!(gain(&app), 0.0);
+    assert_eq!(gain(&app), 1.5);
     assert_eq!(app.playback.keyboard_pitches(), 0);
+    drive(&mut app, &[0, 1]);
+    expect_rendered_pitches(&mut app, 1 << 62);
+    frame(
+        &mut app,
+        vec![Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    assert_eq!(app.playback.keyboard_pitches(), 1 << 62);
+    drive(&mut app, &[1]);
+    assert_eq!(gain(&app), 0.0);
+    drive(&mut app, &[]);
+    expect_rendered_pitches(&mut app, 0);
+    drive(&mut app, &[8]);
     let monitor = drive(&mut app, &[]);
-    click(&mut app, &monitor, "Cancel");
+    assert_eq!(app.settings.current.gamepad_octave, 1);
+    click(&mut app, &monitor, "Apply");
+    assert_eq!(app.settings.current.gamepad_octave, 1);
+    drive(&mut app, &[9]);
+    drive(&mut app, &[]);
+    assert_eq!(app.settings.current.gamepad_octave, 0);
 
     let map = frame(&mut app, vec![]);
     click(&mut app, &map, "Remove");

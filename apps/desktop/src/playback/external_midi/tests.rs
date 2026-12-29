@@ -470,3 +470,29 @@ fn editing_a_destination_and_undoing_it_leave_the_other_track_sounding() {
     });
     assert_eq!(log.lock().unwrap().len(), 10);
 }
+
+#[test]
+fn f2269_withdrawing_one_mcp_output_only_releases_its_own_notes() {
+    let ctx = Context::default();
+    let mut session = session();
+    let generation = session.stamp().generation;
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    playback.allow_external_midi([(generation, 2), (generation, -7)]);
+    playback
+        .prepare_test_output(&ctx, &session, Some(0.))
+        .unwrap();
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    until(|| log.lock().unwrap().len() >= 2);
+    let mut notes = log.lock().unwrap().clone();
+    notes.sort_unstable();
+    assert_eq!(notes, [(-7, 0x209f_3e7f), (2, 0x2092_3c7f)]);
+    playback.allow_external_midi([(generation, -7)]);
+    until(|| log.lock().unwrap().contains(&(2, 0x2082_3c00)));
+    assert!(!playback.midi_output_status(&session, 2, 0).shared);
+    assert!(playback.midi_output_status(&session, -7, 1).shared);
+    assert!(!log.lock().unwrap().contains(&(-7, 0x208f_3e00)));
+    playback.allow_external_midi(None);
+    until(|| log.lock().unwrap().contains(&(-7, 0x208f_3e00)));
+    playback.stop();
+}

@@ -24,7 +24,7 @@ mod controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ControllerInputScope, ScriptControllerSnapshot};
+pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

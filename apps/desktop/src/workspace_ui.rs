@@ -4759,7 +4759,7 @@ mod ime_tests;
 #[cfg(test)]
 mod project_keyboard_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod gamepad_settings_tests;
 #[cfg(test)]
 mod piano_typing_tests;

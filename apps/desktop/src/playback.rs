@@ -1863,11 +1863,11 @@ impl Playback {
         })
     }
 
-    pub(crate) fn allow_external_midi(&mut self, permission: Option<(u64, i32)>) {
+    pub(crate) fn allow_external_midi(&mut self, permission: impl IntoIterator<Item = (u64, i32)>) {
         self.external_midi.allow(permission);
     }
 
-    pub(crate) fn external_midi_failed(&self) -> bool {
+    pub(crate) fn external_midi_failed(&self) -> impl Iterator<Item = i32> + '_ {
         self.external_midi.failed()
     }
 

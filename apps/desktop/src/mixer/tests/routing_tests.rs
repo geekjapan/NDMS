@@ -571,12 +571,21 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
             },
         ]
     };
-    let frame = dock.midi_frame(live, space());
+    let full = live
+        .iter()
+        .copied()
+        .chain((2..=16).map(|id| (id, "Twin")))
+        .collect::<Vec<_>>();
+    let frame = dock.midi_frame(&full, space());
     assert!(
         control(&frame, "Spare · Input limit reached · Ch 1")
             .1
             .is_disabled()
     );
+    assert!(!control(&frame, "Twin (2) · Ch 1").1.is_disabled());
+    assert!(!control(&frame, "Twin (3) · Ch 1").1.is_disabled());
+    let frame = dock.midi_frame(live, vec![]);
+    assert!(!control(&frame, "Spare · Ch 1").1.is_disabled());
     dock.midi_frame(live, vec![click(&frame, "Keys · Ch 1")]);
     let frame = dock.midi_frame(&[(2, "Keys")], vec![]);
     assert!(control(&frame, "Apply MIDI inputs").1.is_disabled());

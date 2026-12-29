@@ -109,6 +109,14 @@ impl Grants {
         self.allow_export = true;
     }
 
+    pub(crate) fn needs_midi_inventory(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.controllers.share {
+            return true;
+        }
+        self.midi.sharing
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -117,7 +125,7 @@ impl Grants {
         playback: &Playback,
         preferences: &crate::settings::Preferences,
     ) {
-        self.midi.show(ui, server);
+        self.midi.show(ui, server, preferences);
         if server.has_toolset("mixer") {
             self.mixer.show(ui, recording, playback, preferences);
         }
@@ -134,7 +142,8 @@ impl Grants {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
-            self.controllers.show(ui, server.has_toolset("scripting"));
+            self.controllers
+                .show(ui, server.has_toolset("scripting"), preferences);
         }
         if server.has_toolset("instruments") {
             self.factory_kits.controls(ui);
@@ -441,23 +450,26 @@ impl Desktop {
             return;
         };
         let Some(workspace) = &self.workspace else {
+            self.mcp.host.midi = midi::Grants::default();
+            self.playback.allow_external_midi(None);
             server.set_midi_route_view(None);
             return;
         };
-        let session = &workspace.session;
-        let permission = self.mcp.host.midi.output_permission(
-            session.stamp().generation,
+        self.mcp.host.midi.sync(
+            workspace.session.stamp().generation,
+            &self.settings.current,
             server.has_toolset("arrangement"),
             self.playback.playing || self.playback.preparing,
             self.playback.external_midi_failed(),
         );
-        self.playback.allow_external_midi(permission);
+        self.playback
+            .allow_external_midi(self.mcp.host.midi.playback_ports());
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
-        let midi_view = self.mcp.host.midi.view(
-            session.stamp().generation,
-            &self.settings.selected_midi_sources(),
-            idle,
-        );
+        let midi_view = self
+            .mcp
+            .host
+            .midi
+            .view(&self.settings.selected_midi_sources(), idle);
         server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));
     }
 
