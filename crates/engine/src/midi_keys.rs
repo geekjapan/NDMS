@@ -2,7 +2,7 @@
 // MIDI keys follow Nota MidiTypes.h, RenderBlockLoop.cpp and Shifter.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_effects::{AutoShiftScale, MidiKey, MidiKeyMode, MidiNoteKey};
+use ndms_effects::{AutoShiftScale, MidiKey, MidiKeyMode, MidiNoteKey, MidiTuningInput};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
@@ -193,9 +193,10 @@ impl MidiKeys {
             set(route.child, route.span(offset, span));
         }
         for route in self.scales.iter().filter(|route| route.target == target) {
-            if let Some(scale) = route.source.span(tracks, remaining, span) {
-                set(route.child, MidiKey::Scale(scale));
-            }
+            set(
+                route.child,
+                MidiKey::Scale(route.source.span(tracks, remaining, span)),
+            );
         }
     }
 
@@ -255,12 +256,9 @@ impl MidiKeys {
             key.current = match key.current {
                 MidiKey::PitchClasses(_) => MidiKey::PitchClasses(0),
                 MidiKey::Note(_) => MidiKey::Note(MidiNoteKey::default()),
-                MidiKey::Tuning { .. } => MidiKey::Tuning {
-                    pitch: None,
-                    mask: 0,
-                },
+                MidiKey::TuningInput(_) => MidiKey::TuningInput(MidiTuningInput::default()),
                 MidiKey::Trigger(_) => MidiKey::Trigger(false),
-                MidiKey::Scale(_) => unreachable!(),
+                MidiKey::Scale(_) | MidiKey::Tuning { .. } => unreachable!(),
             };
             key.values.fill(key.current);
         }
@@ -290,10 +288,7 @@ impl Key {
         let current = match mode {
             MidiKeyMode::PitchClasses => MidiKey::PitchClasses(0),
             MidiKeyMode::Note => MidiKey::Note(MidiNoteKey::default()),
-            MidiKeyMode::Tuning => MidiKey::Tuning {
-                pitch: None,
-                mask: 0,
-            },
+            MidiKeyMode::Tuning => MidiKey::TuningInput(MidiTuningInput::default()),
             MidiKeyMode::Trigger => MidiKey::Trigger(false),
         };
         Self {
@@ -355,11 +350,15 @@ impl Key {
                         note.pitch = None;
                         note.onset = None;
                     }
-                    MidiKey::Tuning { pitch, mask } => {
-                        *pitch = None;
-                        *mask = 0;
+                    MidiKey::TuningInput(input) => {
+                        input.pitch = None;
+                        input.mask = 0;
+                        input.held = 0;
+                        input.velocity = 0;
                     }
-                    MidiKey::Scale(_) | MidiKey::Trigger(_) => unreachable!(),
+                    MidiKey::Scale(_) | MidiKey::Tuning { .. } | MidiKey::Trigger(_) => {
+                        unreachable!()
+                    }
                 }
                 return;
             }
@@ -379,6 +378,33 @@ impl Key {
         let Some(count) = self.held.get_mut(index) else {
             return;
         };
+        if let MidiKey::TuningInput(input) = &mut self.current {
+            // Nota's Auto Shift stores velocities by pitch, not a stack of
+            // retrigger counts. Order chooses the most recent held key.
+            if let Some(pos) = self.order[..self.order_len]
+                .iter()
+                .position(|&note| note == pitch)
+            {
+                self.order.copy_within(pos + 1..self.order_len, pos);
+                self.order_len -= 1;
+            }
+            *count = 0;
+            if let MidiEventKind::NoteOn { velocity, .. } = event
+                && down
+            {
+                *count = u16::from(ndms_midi::velocity_byte(velocity).max(1));
+                self.order[self.order_len] = pitch;
+                self.order_len += 1;
+                input.last_pitch = Some(pitch);
+                input.last_velocity = *count as u8;
+            }
+            let held = &self.order[..self.order_len];
+            input.pitch = held.last().copied();
+            input.velocity = input.pitch.map_or(0, |p| self.held[usize::from(p)] as u8);
+            input.held = held.len() as u8;
+            input.mask = held.iter().fold(0, |mask, note| mask | (1 << (note % 12)));
+            return;
+        }
         if down {
             *count = count.saturating_add(1);
         } else if *count > 0 {
@@ -400,27 +426,10 @@ impl Key {
                     *mask &= !(1 << class);
                 }
             }
-            MidiKey::Tuning {
-                pitch: selected,
-                mask,
-            } => {
-                if (down || *count == 0)
-                    && let Some(index) = self.order[..self.order_len]
-                        .iter()
-                        .position(|&note| note == pitch)
-                {
-                    self.order.copy_within(index + 1..self.order_len, index);
-                    self.order_len -= 1;
-                }
-                if down {
-                    self.order[self.order_len] = pitch;
-                    self.order_len += 1;
-                }
-                let held = &self.order[..self.order_len];
-                *selected = held.last().copied();
-                *mask = held.iter().fold(0, |mask, note| mask | (1 << (note % 12)));
-            }
-            MidiKey::Scale(_) | MidiKey::Trigger(_) => unreachable!(),
+            MidiKey::TuningInput(_)
+            | MidiKey::Scale(_)
+            | MidiKey::Tuning { .. }
+            | MidiKey::Trigger(_) => unreachable!(),
             MidiKey::Note(note) => {
                 if down {
                     if note.pitch.is_none() {
@@ -573,34 +582,24 @@ mod tests {
             8,
         );
         let key = &routes.notes[0];
-        assert_eq!(
-            key.values[0],
-            MidiKey::Tuning {
-                pitch: Some(72),
-                mask: 1
-            }
-        );
-        assert_eq!(
-            key.values[2],
-            MidiKey::Tuning {
-                pitch: Some(60),
-                mask: 1
-            }
-        );
-        assert_eq!(
-            key.values[3],
-            MidiKey::Tuning {
-                pitch: Some(63),
-                mask: 9
-            }
-        );
-        assert_eq!(
-            key.values[4],
-            MidiKey::Tuning {
-                pitch: Some(60),
-                mask: 1
-            }
-        );
+        for (offset, pitch, mask, held, last) in [
+            (0, 72, 1, 1, 72),
+            (2, 60, 1, 2, 60),
+            (3, 63, 9, 3, 63),
+            (4, 60, 1, 2, 63),
+        ] {
+            assert_eq!(
+                key.values[offset],
+                MidiKey::TuningInput(MidiTuningInput {
+                    pitch: Some(pitch),
+                    mask,
+                    held,
+                    velocity: 100,
+                    last_pitch: Some(last),
+                    last_velocity: 100,
+                })
+            );
+        }
     }
 
     #[test]

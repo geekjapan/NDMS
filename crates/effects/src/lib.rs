@@ -189,13 +189,25 @@ pub struct MidiNoteKey {
     pub onset: Option<u8>,
 }
 
+/// Auto Shift tracks the held chord and the last onset separately for latch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiTuningInput {
+    pub pitch: Option<u8>,
+    pub mask: u16,
+    pub held: u8,
+    pub velocity: u8,
+    pub last_pitch: Option<u8>,
+    pub last_velocity: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiKey {
     PitchClasses(u16),
     Note(MidiNoteKey),
     Tuning { pitch: Option<u8>, mask: u16 },
     Trigger(bool),
-    Scale(AutoShiftScale),
+    Scale(Option<AutoShiftScale>),
+    TuningInput(MidiTuningInput),
 }
 
 pub trait Processor: Send + std::any::Any {
@@ -523,7 +535,7 @@ impl Effect {
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
-        let processor = Self::prepare_active(
+        let mut processor = Self::prepare_active(
             id,
             device,
             bytes,
@@ -536,6 +548,10 @@ impl Effect {
             id,
             source: Box::new(source),
         })?;
+        if kind == 10 && device["sidechainSource"].as_u64().is_some() {
+            // Control-thread snapshots also need the routing status before first render.
+            processor.set_midi_key(MidiKey::TuningInput(MidiTuningInput::default()));
+        }
         Ok(Self {
             id: Some(id),
             processor: Some(processor),
