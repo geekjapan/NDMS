@@ -150,7 +150,8 @@ fn sampler_controls_follow_the_saved_program_and_do_not_seek_the_playhead() {
     let mut a = [[0.; 2]; 256];
     let mut b = a;
     assert_eq!(named_automation_parameter(1, 15), Some("cutoff"));
-    assert_eq!(named_automation_parameter(1, 4), None);
+    assert_eq!(named_automation_parameter(1, 4), Some("start"));
+    assert_eq!(named_automation_parameter(1, row.parameters.len()), None);
     no_allocations(|| {
         for synth in [&mut active, &mut reference] {
             synth.process(&mut a, &[note(0, 60, 110)]);

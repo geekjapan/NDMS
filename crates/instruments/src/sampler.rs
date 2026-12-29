@@ -31,6 +31,16 @@ macro_rules! parameters {
                 let [$($field),*] = values;
                 Self { $($field),* }
             }
+
+            fn set(&mut self, id: &str, value: f32) -> bool {
+                let current = match id {
+                    $(stringify!($field) => &mut self.$field,)*
+                    _ => return false,
+                };
+                if *current == value { return false; }
+                *current = value;
+                true
+            }
         }
     };
 }
@@ -291,6 +301,8 @@ pub struct Sampler {
     pan: f64,
     pitch_offset: f64,
     bend_range: f32,
+    wheel: f32,
+    controls_changed: bool,
     bend_offset: f64,
     glide: f64,
     envelope: Adsr,
@@ -320,10 +332,15 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn read(
-        frames: usize,
-        [start, end, loop_start, loop_end, loop_mode]: [f32; 5],
-    ) -> Result<Self, InstrumentError> {
+    fn read(frames: usize, values: [f32; 5]) -> Result<Self, InstrumentError> {
+        let g = Self::normalized(frames, values);
+        if g.loop_mode != LoopMode::Off && frames > 0 && g.loop_end <= g.loop_start {
+            return Err(InstrumentError::Invalid("empty sampler loop"));
+        }
+        Ok(g)
+    }
+
+    fn normalized(frames: usize, [start, end, loop_start, loop_end, loop_mode]: [f32; 5]) -> Self {
         let frames = frames as f64;
         let start = f64::from(start) * frames;
         let mut end = f64::from(end) * frames;
@@ -335,17 +352,18 @@ impl Geometry {
         if loop_end <= loop_start + 1.0 {
             loop_end = (loop_start + 1.0).min(end);
         }
-        let loop_mode = LoopMode::from_index(steps(loop_mode, 2.0) as u32)?;
-        if loop_mode != LoopMode::Off && frames > 0.0 && loop_end <= loop_start {
-            return Err(InstrumentError::Invalid("empty sampler loop"));
-        }
-        Ok(Self {
+        let loop_mode = match steps(loop_mode, 2.0) {
+            1 => LoopMode::Forward,
+            2 => LoopMode::PingPong,
+            _ => LoopMode::Off,
+        };
+        Self {
             start,
             end,
             loop_start,
             loop_end,
             loop_mode,
-        })
+        }
     }
 }
 
@@ -466,13 +484,8 @@ impl Sampler {
             release: 1.0,
             bends: [0.0; 3],
         };
-        let bend_range = (24.0 * f64::from(params.bendrange)).round() as f32;
-        let glide = if params.glide > 0.001 {
-            let seconds = exp_map(params.glide, 0.001, 2.0);
-            1.0 - (-(CONTROL_RATE as f64) / (seconds * sample_rate)).exp()
-        } else {
-            1.0
-        };
+        let bend_range = params.bend_range();
+        let glide = params.glide_coefficient(sample_rate);
         let stretch = if program.playback == Playback::Repitch {
             None
         } else {
@@ -512,16 +525,13 @@ impl Sampler {
             region: start..end,
             loop_region: loop_start..loop_end,
             reverse: params.reverse > 0.5,
-            filter_mode: if params.filternotch >= 0.5 {
-                4
-            } else {
-                steps(params.filtertype, 3.0)
-            },
+            filter_mode: params.filter_mode(),
             voice_mode: steps(params.voicemode, 2.0),
             pan: f64::from(params.pan) * 2.0 - 1.0,
-            pitch_offset: (f64::from(params.transpose) - 0.5) * 48.0 + f64::from(params.detune)
-                - 0.5,
+            pitch_offset: params.pitch_offset(),
             bend_range,
+            wheel: 0.,
+            controls_changed: false,
             bend_offset: (f64::from(params.bend) - 0.5) * 2.0 * f64::from(bend_range),
             filter_cutoff: exp_map(params.cutoff, 20.0, 20000.0),
             filter_k: 2.0 - 1.9 * f64::from(params.resonance),
@@ -572,6 +582,8 @@ impl Sampler {
         self.random = previous.random;
         self.lfo_phase = previous.lfo_phase;
         self.global = previous.global;
+        self.wheel = previous.wheel;
+        self.global[0] = self.wheel * self.bend_range;
         self.pedal = previous.pedal;
         if self.params.pedal < 0.5 {
             self.release_sustained();
@@ -592,6 +604,7 @@ impl Sampler {
         self.voices.fill(Voice::default());
         self.held = Held::default();
         self.global = [0.0; 3];
+        self.wheel = 0.;
         self.pedal = false;
     }
 
@@ -640,7 +653,7 @@ impl Sampler {
             }
         }
 
-        let glide = !self.program.sliced && self.stretch.is_none() && self.params.glide > 0.001;
+        let glide = !self.program.sliced && self.params.glide > 0.001;
         let from = self.last_note.unwrap_or(key.pitch);
         self.last_note = Some(key.pitch);
         if self.voice_mode == 1 {
@@ -648,6 +661,7 @@ impl Sampler {
                 self.held.push(key, true);
             }
             if glide
+                && self.stretch.is_none()
                 && let Some(voice) = self
                     .voices
                     .iter_mut()
@@ -718,6 +732,8 @@ impl Sampler {
             let top = self.held.last() == Some(key);
             self.held.remove(key);
             if top
+                && self.stretch.is_none()
+                && !self.program.sliced
                 && self.params.glide > 0.001
                 && let Some(back) = self.held.last()
                 && let Some(voice) = self
@@ -746,43 +762,88 @@ impl Params {
     fn level(&self) -> f32 {
         self.volume * 10.0_f64.powf((f64::from(self.gain) - 0.5) * 48. / 20.) as f32 * self.output
     }
-}
+    fn glide_coefficient(&self, sample_rate: f64) -> f64 {
+        if self.glide > 0.001 {
+            let seconds = exp_map(self.glide, 0.001, 2.0);
+            1.0 - (-(CONTROL_RATE as f64) / (seconds * sample_rate)).exp()
+        } else {
+            1.0
+        }
+    }
 
-pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0|1|10..=13|15|16|19..=21|25..=28|30|35..=37|41..=43|46..=48|50..=56|59)
+    fn pitch_offset(&self) -> f64 {
+        (f64::from(self.transpose) - 0.5) * 48.0 + f64::from(self.detune) - 0.5
+    }
+
+    fn bend_range(&self) -> f32 {
+        (24.0 * f64::from(self.bendrange)).round() as f32
+    }
+
+    fn filter_mode(&self) -> usize {
+        if self.filternotch >= 0.5 {
+            4
+        } else {
+            steps(self.filtertype, 3.0)
+        }
+    }
 }
 
 impl crate::VoiceEngine for Sampler {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let Some(param) = PARAMETERS.get(index) else {
+            return;
+        };
         let p = &mut self.params;
+        if !p.set(param.id, value) && !(index == 46 && self.mod_wheel != value) {
+            return;
+        }
+        self.controls_changed = true;
         match index {
-            0 | 21 | 26 => {
-                match index {
-                    0 => p.volume = value,
-                    21 => p.gain = value,
-                    _ => p.output = value,
-                }
-                self.gain = p.level();
-            }
+            0 | 21 | 26 => self.gain = p.level(),
             1 => self.pan = f64::from(value) * 2. - 1.,
+            2 | 3 => self.pitch_offset = p.pitch_offset(),
+            4 | 5 | 7..=9 | 18 => {
+                let frames = self.sample.as_ref().map_or(0, |sample| sample.frames.len());
+                let g = Geometry::normalized(
+                    frames,
+                    [p.start, p.end, p.loopstart, p.loopend, p.loopmode],
+                );
+                self.region = g.start..g.end;
+                self.loop_region = g.loop_start..g.loop_end;
+                // Two independent lanes can cross. Resume looping once the span opens again.
+                self.loop_mode = if g.loop_end > g.loop_start {
+                    g.loop_mode
+                } else {
+                    LoopMode::Off
+                };
+                self.crossfade = (f64::from(p.loopxfade) * 0.2 * self.sample_rate)
+                    .min((g.loop_end - g.loop_start) * 0.5);
+            }
+            6 => self.reverse = value > 0.5,
             10..=13 => self
                 .envelope
                 .set_sample_stage(index - 10, value, self.sample_rate),
+            14 | 58 => self.filter_mode = p.filter_mode(),
             15 => self.filter_cutoff = exp_map(value, 20., 20000.),
             16 => self.filter_k = 2. - 1.9 * f64::from(value),
-            19 => p.keytrack = value,
-            20 => p.velamount = value,
-            25 => p.envamount = value,
-            27 | 28 => {
-                self.envelope
-                    .set_sample_stage(index - 23, value, self.sample_rate);
-                self.filter_env
-                    .set_sample_stage(index - 23, value, self.sample_rate);
+            17 => self.voice_mode = steps(value, 2.),
+            22 => self.glide = p.glide_coefficient(self.sample_rate),
+            27..=29 => {
+                for env in [&mut self.envelope, &mut self.filter_env] {
+                    env.bends[0] = if p.envexp >= 0.5 { 0.6 } else { 0. };
+                    env.set_sample_stage(4, p.dcurve, self.sample_rate);
+                    env.set_sample_stage(5, p.rcurve, self.sample_rate);
+                }
             }
-            30 => p.lforate = value,
-            35 => p.lfocutoff = value,
-            36 => p.lfovol = value,
-            37 => p.lfopan = value,
+            32 => self.lfo_shape = steps(value, 4.),
+            38 => {
+                self.pitch_env.attack =
+                    (CONTROL_RATE as f64 / (exp_map(value, 0.0005, 4.) * self.sample_rate)) as f32
+            }
+            39 => {
+                self.pitch_env.decay =
+                    (CONTROL_RATE as f64 / (exp_map(value, 0.002, 6.) * self.sample_rate)) as f32
+            }
             41 => {
                 self.drive = if value > 0.001 {
                     10.0_f64.powf(f64::from(value) * 24. / 20.) as f32
@@ -790,21 +851,16 @@ impl crate::VoiceEngine for Sampler {
                     1.
                 }
             }
-            42 => p.spread = value,
-            43 => p.panrandom = value,
-            46 => {
-                p.modwheel = value;
-                self.mod_wheel = value;
+            44 | 45 => {
+                self.bend_range = p.bend_range();
+                self.bend_offset = (f64::from(p.bend) - 0.5) * 2. * f64::from(self.bend_range);
+                self.global[0] = self.wheel * self.bend_range;
             }
-            47 => p.wheellfo = value,
-            48 => p.wheelcutoff = value,
-            50 => p.mpepressure = value,
-            51 => p.pressurelevel = value,
-            52 => p.mpeslide = value,
+            46 => self.mod_wheel = value,
+            49 if value < 0.5 => self.release_sustained(),
             53..=56 => self
                 .filter_env
                 .set_sample_stage(index - 53, value, self.sample_rate),
-            59 => p.velfilter = value,
             _ => {}
         }
     }
@@ -948,7 +1004,10 @@ impl crate::VoiceEngine for Sampler {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity, false),
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * self.bend_range,
+            MidiEventKind::PitchBend { value } => {
+                self.wheel = wheel(value);
+                self.global[0] = self.wheel * self.bend_range;
+            }
             MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
             MidiEventKind::ControlChange {
                 controller: 1,
@@ -1020,6 +1079,7 @@ impl crate::VoiceEngine for Sampler {
         }
         let Some(audio) = &self.sample else { return };
         let source_ratio = f64::from(audio.sample_rate) / self.sample_rate;
+        let controls_changed = std::mem::take(&mut self.controls_changed);
         let loop_len = self.loop_region.end - self.loop_region.start;
         let lfo_inc = if self.params.lfosync > 0.5 {
             const DIVISIONS: [f64; 8] = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
@@ -1067,7 +1127,6 @@ impl crate::VoiceEngine for Sampler {
                         voice.lfo_phase -= voice.lfo_phase.floor();
                         voice.lfo_hold = random_signed(&mut self.random);
                     }
-                    let lfo = lfo_sample(self.lfo_shape, voice.lfo_phase, voice.lfo_hold);
                     voice.pitch_env.tick(&self.pitch_env);
                     let target = f64::from(voice.key.pitch);
                     let glide = if self.program.sliced { 1.0 } else { self.glide };
@@ -1075,6 +1134,9 @@ impl crate::VoiceEngine for Sampler {
                     if (target - voice.note).abs() < 1e-4 {
                         voice.note = target;
                     }
+                }
+                if voice.control_frame == 0 || (frame_index == 0 && controls_changed) {
+                    let lfo = lfo_sample(self.lfo_shape, voice.lfo_phase, voice.lfo_hold);
                     let played_note = if self.program.sliced {
                         self.root
                     } else {
@@ -1180,12 +1242,12 @@ impl crate::VoiceEngine for Sampler {
                 } else {
                     voice.pitch_step * source_ratio
                 };
-                voice.envelope.tick(&self.envelope);
+                voice.envelope.tick_tracked(&self.envelope);
                 if voice.envelope.stage == Stage::Off {
                     break;
                 }
                 if self.filter_mode > 0 && env_active {
-                    voice.filter_env.tick(&self.filter_env);
+                    voice.filter_env.tick_tracked(&self.filter_env);
                 }
                 let mut samples = if stretch.is_some() {
                     wet_samples[frame_index - wet_start]
@@ -1205,8 +1267,9 @@ impl crate::VoiceEngine for Sampler {
                     && voice.direction > 0.0
                     && voice.position > self.loop_region.end - self.crossfade
                 {
-                    let weight =
-                        (voice.position - (self.loop_region.end - self.crossfade)) / self.crossfade;
+                    let weight = ((voice.position - (self.loop_region.end - self.crossfade))
+                        / self.crossfade)
+                        .min(1.0);
                     let head = interpolate(&audio.frames, voice.position - loop_len);
                     for (sample, head) in samples.iter_mut().zip(head) {
                         *sample =
@@ -1286,10 +1349,12 @@ impl crate::VoiceEngine for Sampler {
                 match self.loop_mode {
                     LoopMode::Forward => {
                         if voice.direction > 0.0 && voice.position >= self.loop_region.end {
-                            voice.position -= loop_len;
+                            voice.position = self.loop_region.start
+                                + (voice.position - self.loop_region.end) % loop_len;
                         } else if voice.direction < 0.0 && voice.position <= self.loop_region.start
                         {
-                            voice.position += loop_len;
+                            voice.position = self.loop_region.end
+                                - (self.loop_region.start - voice.position) % loop_len;
                         }
                     }
                     LoopMode::PingPong => {

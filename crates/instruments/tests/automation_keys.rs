@@ -259,3 +259,199 @@ fn keys_voice_limit_applies_at_the_next_strike_and_cc64_keeps_the_pedal_down() {
         assert_ne!(a, b);
     });
 }
+
+fn sampler() -> Instrument {
+    let audio = ndms_media::Audio {
+        sample_rate: 32_000,
+        frames: (0..2048)
+            .map(|i| [(i % 13 - 6) as f32 / 32., (i % 17 - 8) as f32 / 32.])
+            .collect(),
+    };
+    Instrument::prepare_embedded_sampler(audio, 60, false, None, RATE).unwrap()
+}
+
+#[test]
+fn sampler_recomputes_boundaries_without_seeking_or_reversing_existing_voices() {
+    let mut s = sampler();
+    let mut pcm = [[0.; 2]; 192];
+    no_allocations(|| {
+        s.set_automated_parameter(4, 0.25);
+        s.process(&mut pcm, &[note(0, 60, 127)]);
+        assert_eq!(s.sample_playheads().unwrap()[0], 640. / 2048.);
+        s.set_automated_parameter(6, 1.);
+        s.process(&mut pcm, &[]);
+        assert_eq!(s.sample_playheads().unwrap()[0], 768. / 2048.);
+        controls(&mut s, &[(7, 0.5), (8, 0.25), (9, 0.4)]);
+        s.process(&mut pcm, &[]);
+        assert!((s.sample_playheads().unwrap()[0] - (896. / 2048. - 0.15)).abs() < 1e-6);
+        controls(&mut s, &[(7, 0.), (5, 0.26)]);
+        s.process(&mut pcm, &[]);
+        assert_eq!(s.active_voices(), Some(0));
+        s.set_automated_parameter(5, 0.75);
+        s.process(&mut pcm, &[note(0, 60, 127)]);
+        assert_eq!(s.sample_playheads().unwrap()[0], 1407. / 2048.);
+        controls(&mut s, &[(7, 1.), (4, 1.), (8, 1.), (9, 0.)]);
+        s.process(&mut pcm, &[]);
+        assert!(pcm.iter().flatten().all(|x| x.is_finite()));
+        controls(&mut s, &[(4, 0.), (8, 0.), (9, 1.), (7, 0.5)]);
+        s.process(&mut pcm, &[note(0, 60, 127)]);
+        assert!(pcm.iter().flatten().any(|x| x.abs() > 0.01));
+    });
+    assert_controls(1, 62);
+}
+
+#[test]
+fn sampler_enabling_bend_range_reuses_the_wheel_and_disabling_cc64_releases() {
+    let mut s = sampler();
+    let mut pcm = [[0.; 2]; 192];
+    no_allocations(|| {
+        controls(&mut s, &[(7, 0.5), (45, 0.), (13, 0.)]);
+        s.process(
+            &mut pcm,
+            &[
+                support::event(0, ndms_midi::MidiEventKind::PitchBend { value: 16383 }),
+                note(0, 60, 127),
+                support::pedal(1, 127),
+            ],
+        );
+        s.set_automated_parameter(45, 0.5);
+        s.process(&mut pcm, &[note(0, 60, 0)]);
+        assert!(s.sample_playheads().unwrap()[0] > 256. / 2048.);
+        s.set_automated_parameter(49, 0.);
+        s.process(&mut pcm, &[]);
+        assert_eq!(s.active_voices(), Some(0));
+    });
+}
+
+#[test]
+fn sampler_automated_loop_offsets_filter_envelopes_and_pitch_match_native() {
+    let mut s = sampler();
+    let mut pcm = [[0.; 2]; 4096];
+    no_allocations(|| {
+        controls(
+            &mut s,
+            &[
+                (4, 0.125),
+                (5, 0.75),
+                (7, 0.5),
+                (8, 0.25),
+                (9, 0.625),
+                (60, 0.61),
+                (61, 0.1),
+            ],
+        );
+        s.process(&mut pcm[..256], &[note(0, 60, 127)]);
+        controls(
+            &mut s,
+            &[(14, 0.33), (15, 0.71), (57, 1.), (2, 0.75), (3, 0.7)],
+        );
+        s.process(&mut pcm[256..512], &[]);
+        controls(
+            &mut s,
+            &[
+                (6, 1.),
+                (58, 1.),
+                (9, 0.575),
+                (18, 0.003),
+                (29, 1.),
+                (31, 1.),
+                (32, 0.75),
+                (34, 0.57),
+            ],
+        );
+        s.process(&mut pcm[512..1024], &[]);
+        controls(
+            &mut s,
+            &[
+                (7, 1.),
+                (17, 1.),
+                (23, 0.6),
+                (33, 0.),
+                (38, 0.25),
+                (39, 0.21),
+                (40, 0.63),
+            ],
+        );
+        s.process(&mut pcm[1024..1536], &[note(0, 60, 127)]);
+        controls(&mut s, &[(44, 0.6), (45, 0.8), (24, 1.), (13, 0.54)]);
+        s.process(&mut pcm[1536..], &[note(0, 60, 0)]);
+    });
+    compare_native(&pcm, &SAMPLER_NATIVE, 2e-6);
+}
+const SAMPLER_NATIVE: [(usize, f32); 20] = [
+    (16, 0.01043474),
+    (17, 0.02209709),
+    (60, 0.08838835),
+    (255, 0.08838835),
+    (256, 5.420731e-05),
+    (275, -0.003319054),
+    (511, 0.002983574),
+    (512, 0.02110726),
+    (515, 0.01398941),
+    (740, 0.007757751),
+    (1023, 0.03618189),
+    (1024, 0.003286985),
+    (1025, 0.003105655),
+    (1055, -0.05198964),
+    (1535, -0.0251266),
+    (1536, 0.123671),
+    (1600, -0.04026825),
+    (2047, 0.01043708),
+    (3000, -0.009296375),
+    (4095, -0.004313809),
+];
+
+#[test]
+fn sampler_slices_keep_their_own_bounds_after_the_next_slice_moves() {
+    use ndms_instruments::{SamplerProgram, sampler_program_state};
+    let mut program = SamplerProgram::default();
+    program.sliced = true;
+    program.set_cuts(vec![256, 768]);
+    let state = sampler_program_state(&json!({}), None, &program).unwrap();
+    let make = || {
+        Instrument::prepare_embedded_sampler(
+            ndms_media::Audio {
+                sample_rate: RATE,
+                frames: (0..1024).map(|i| [i as f32 / 1024.; 2]).collect(),
+            },
+            60,
+            false,
+            Some(&state),
+            RATE,
+        )
+        .unwrap()
+    };
+    let mut s = make();
+    let mut reference = make();
+    let mut a = [[0.; 2]; 128];
+    let mut b = a;
+    no_allocations(|| {
+        for device in [&mut s, &mut reference] {
+            device.process(&mut a, &[note(0, 37, 127)]);
+        }
+        controls(&mut s, &[(4, 0.5), (5, 0.875), (6, 1.), (7, 0.5)]);
+        for _ in 0..3 {
+            s.process(&mut a, &[]);
+            reference.process(&mut b, &[]);
+            assert_eq!(a, b);
+        }
+        assert_eq!(s.active_voices(), Some(0));
+        s.process(&mut a[..32], &[note(0, 37, 127)]);
+        assert_eq!(s.sample_playheads().unwrap()[0], 863. / 1024.);
+        s.process(&mut a, &[note(0, 38, 127)]);
+        assert_eq!(s.active_voices(), Some(0));
+    });
+}
+
+#[test]
+fn sampler_shortening_a_running_loop_never_extrapolates_the_crossfade() {
+    let mut s = sampler();
+    let mut pcm = [[0.; 2]; 1536];
+    no_allocations(|| {
+        s.process(&mut pcm, &[note(0, 60, 127)]);
+        controls(&mut s, &[(7, 0.5), (9, 0.03), (18, 0.001)]);
+        s.process(&mut pcm, &[]);
+        let peak = pcm.iter().flatten().map(|x| x.abs()).fold(0., f32::max);
+        assert!(peak > 0.01 && peak < 0.2, "peak {peak}");
+    });
+}

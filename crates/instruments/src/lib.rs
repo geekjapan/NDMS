@@ -134,8 +134,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
-        (1, _) if sampler::automatable(index) => Some(id),
-        (2, _) => Some(id),
+        (1 | 2, _) => Some(id),
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
