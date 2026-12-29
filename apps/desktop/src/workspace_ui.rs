@@ -1195,6 +1195,7 @@ impl Desktop {
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
+                                assets: Some(&workspace.assets),
                             },
                             &mixer::CueOutput::read(&self.playback),
                         )

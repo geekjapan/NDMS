@@ -44,6 +44,30 @@ impl Meter {
         self.valid(length).then_some(length)
     }
 
+    /// A clip's length as its cell shows it (SessionView.cs:835-842).
+    pub(super) fn label(self, beats: f64, language: Language) -> String {
+        let bar = f64::from(self.0);
+        let number = |value: f64| ((value * 100.).round() / 100.).to_string();
+        if !beats.is_finite() || beats <= 0. {
+            return String::new();
+        }
+        let rest = beats % bar;
+        let whole = rest < 1e-6 || bar - rest < 1e-6;
+        let count = if whole { (beats / bar).round() } else { beats };
+        match language {
+            Language::Japanese if whole => format!("{count} 小節"),
+            Language::Japanese if beats < bar => format!("{} 拍", number(beats)),
+            Language::Japanese => {
+                format!("{} 小節 {}", (beats / bar).floor(), number(rest))
+            }
+            Language::English if count == 1. && whole => "1 bar".into(),
+            Language::English if whole => format!("{count} bars"),
+            Language::English if (beats - 1.).abs() < 1e-6 => "1 beat".into(),
+            Language::English if beats < bar => format!("{} beats", number(beats)),
+            Language::English => format!("{} bars {}", (beats / bar).floor(), number(rest)),
+        }
+    }
+
     fn text(self, beats: f64) -> String {
         let quarters = (beats * 4.).round_ties_even() as u64;
         let bar = u64::from(self.0) * 4;

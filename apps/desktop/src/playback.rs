@@ -966,6 +966,8 @@ enum StudioRequest {
 
 struct SlotState {
     position_millibeats: Option<u64>,
+    /// The renderer frame that position was read at.
+    frame: u64,
     active: Option<usize>,
     pending: Option<usize>,
 }
@@ -3785,6 +3787,22 @@ impl Playback {
                             Some((session.track_id(*track)?, slot.pending?))
                         })
                         .collect(),
+                    positions: self
+                        .slots
+                        .iter()
+                        .filter_map(|(track, slot)| {
+                            slot.active?;
+                            let beat = slot.position_millibeats? as f64 / 1000.;
+                            // One track is read per frame, so carry the others forward.
+                            let since = snapshot.position.saturating_sub(slot.frame) as f64
+                                / snapshot.sample_rate;
+                            let since = if snapshot.playing { since.min(1.) } else { 0. };
+                            Some((
+                                session.track_id(*track)?,
+                                beat + since * snapshot.session_bpm / 60.,
+                            ))
+                        })
+                        .collect(),
                 }),
                 frame: snapshot.position,
                 sample_rate: snapshot.sample_rate,
@@ -4643,7 +4661,7 @@ fn poll_studio(
                 active,
                 pending,
                 position_millibeats,
-                ..
+                frame,
             } => {
                 slots.insert(
                     track,
@@ -4651,6 +4669,7 @@ fn poll_studio(
                         active,
                         pending,
                         position_millibeats,
+                        frame,
                     },
                 );
             }
@@ -4659,6 +4678,7 @@ fn poll_studio(
                     active: None,
                     pending: None,
                     position_millibeats: None,
+                    frame: 0,
                 });
                 slot.pending = Some(scene);
             }

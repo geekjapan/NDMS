@@ -903,6 +903,7 @@ mod tests {
                 active: Some(0),
                 pending: None,
                 position_millibeats: None,
+                frame: 0,
             },
         );
         assert!(p.queue_recording_boundary(&session, plan, false).unwrap());

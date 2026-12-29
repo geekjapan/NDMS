@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 
+mod cells;
 mod cold_launch;
 mod groups;
 mod layout;
