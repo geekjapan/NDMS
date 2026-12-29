@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) enum Package {
+pub(in crate::analysis) enum Package {
     Pitch,
     Stems,
     Manual,
@@ -162,11 +162,14 @@ impl Store {
         })
     }
 
-    fn save(&self, receipt: &Receipt) -> Result<(), String> {
+    fn save(&self, previous: &Receipt, receipt: &Receipt) -> Result<(), String> {
         let mut temp =
             NamedTempFile::new_in(self.receipt.parent().ok_or(INVALID)?).map_err(io_error)?;
         serde_json::to_writer(&mut temp, receipt).map_err(|e| e.to_string())?;
         temp.as_file().sync_all().map_err(io_error)?;
+        if self.record()?.receipt != *previous {
+            return Err(CHANGED.into());
+        }
         if self.exists() {
             temp.persist(&self.receipt)
         } else {
@@ -244,7 +247,7 @@ impl Store {
                     .map_err(|e| io_error(e.error))?;
                 created.push(path);
             }
-            self.save(&next.receipt)
+            self.save(&expected.receipt, &next.receipt)
         })();
         if let Err(error) = commit {
             for file in created {
@@ -293,7 +296,7 @@ impl Store {
                 moved.push((from, to));
                 require_verified(&stage, pin, job)?;
             }
-            self.save(&next.receipt)
+            self.save(&expected.receipt, &next.receipt)
         })();
         for (from, to) in moved {
             if commit.is_ok() || fs::hard_link(&to, from).is_ok() {

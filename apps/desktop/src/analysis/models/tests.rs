@@ -108,6 +108,13 @@ fn managed_lilt_needs_two_provider_values_and_rechecks_after_restart() {
         ui.panel.models.identities = [("3".into(), ABC.into()), ("5".into(), HELLO.into())];
         let frame = ui.frame(None);
         assert!(node(&frame, "Install LILT…").1.is_disabled());
+        ui.select(Selection::Install(Import {
+            model: Package::Lilt,
+            pair: ui.panel.models.pair(),
+            folder: source.path().into(),
+        }));
+        assert!(ui.panel.worker.is_none());
+        assert!(ui.panel.error.as_deref().unwrap().contains("Confirm both"));
         ui.panel.models.confirmed = true;
         let frame = ui.frame(None);
         assert!(!node(&frame, "Install LILT…").1.is_disabled());
@@ -137,4 +144,64 @@ fn managed_lilt_needs_two_provider_values_and_rechecks_after_restart() {
         fs::read(source.path().join(DECODER_NAMES[1])).unwrap(),
         b"hello"
     );
+}
+
+#[test]
+fn a_missing_tokenizer_cannot_activate_the_search_model_or_copy_its_runtime() {
+    if runtime_pin().is_none() {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut ui = open(state.path(), source.path());
+    fs::remove_file(source.path().join("tokenizer.json")).unwrap();
+    ui.select(Selection::Install(Import {
+        model: Package::Manual,
+        pair: None,
+        folder: source.path().into(),
+    }));
+    ui.wait();
+    assert!(
+        ui.panel
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("tokenizer.json")
+    );
+    assert!(ui.panel.installed_search_folder().is_none());
+    let store = ui.panel.models.store.as_ref().unwrap();
+    assert!(!store.folder.join("model_quantized.onnx").exists());
+    assert!(
+        !store
+            .folder
+            .join(runtime_pin().unwrap().library.name)
+            .exists()
+    );
+    assert!(!store.exists());
+}
+
+#[test]
+fn removing_pitch_preserves_the_selected_external_folder_and_installed_search() {
+    if runtime_pin().is_none() {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut ui = open(state.path(), source.path());
+    install(&mut ui, source.path(), Package::Manual);
+    install(&mut ui, source.path(), Package::Pitch);
+    ui.select(Selection::Assets(source.path().to_owned()));
+    ui.wait();
+    let external = ui.panel.assets.as_ref().unwrap().folder.clone();
+    let search = ui.panel.installed_search_folder().unwrap().to_owned();
+    let ctx = Context::default();
+    ui.panel.remove_model(&ctx, Package::Pitch);
+    assert_eq!(ui.panel.installed_search_folder(), Some(search.as_path()));
+    ui.wait();
+    assert_eq!(ui.panel.assets.as_ref().unwrap().folder, external);
+    assert_eq!(ui.panel.installed_search_folder(), Some(search.as_path()));
+    ui.panel.remove_model(&ctx, Package::Manual);
+    assert!(ui.panel.installed_search_folder().is_none());
+    ui.wait();
+    assert_eq!(ui.panel.assets.as_ref().unwrap().folder, external);
 }

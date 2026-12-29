@@ -124,6 +124,42 @@ fn cancelled_incomplete_and_conflicting_copies_leave_no_partial_install() {
 }
 
 #[test]
+fn cancelled_removal_restores_files_and_record_even_after_staging() {
+    let (_root, store, source) = fixture();
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let installed = store
+        .install(
+            &Inventory::default(),
+            Package::Pitch,
+            None,
+            &source,
+            &mut job,
+        )
+        .unwrap();
+    let path = store.folder.join("nmp.onnx");
+    let cancellation = Cancellation::default();
+    let mut cancel = Job {
+        cancellation: &cancellation,
+        progress: &mut |_| {
+            if !path.exists() {
+                cancellation.cancel();
+            }
+        },
+    };
+    assert!(
+        store
+            .remove(&installed, Package::Pitch, &mut cancel)
+            .is_err()
+    );
+    assert!(cancellation.is_cancelled());
+    assert_eq!(store.inspect(&mut job).unwrap(), installed);
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
+
+#[test]
 fn removal_rechecks_the_record_and_each_file_including_the_last_runtime() {
     let (_root, store, source) = fixture();
     let mut job = Job {

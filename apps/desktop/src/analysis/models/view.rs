@@ -72,7 +72,8 @@ impl AnalysisPanel {
                     "Include {}, license.txt and third-party-notices.txt for the first model.",
                     runtime.library.name
                 ));
-            } else if ui.button("Verify and use installed models").clicked() {
+            }
+            if ui.button("Verify and use installed models").clicked() {
                 self.check_installed(ctx);
                 return;
             }

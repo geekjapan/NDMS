@@ -663,7 +663,7 @@ impl AnalysisPanel {
             return;
         }
         match result {
-            Ok(Completed::Managed(installed)) => self.apply_models(*installed),
+            Ok(Completed::Managed(installed)) => self.apply_models(*installed, task),
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
             Ok(Completed::Analysis(_)) if cancelled => {
                 self.error = Some(AnalysisError::Cancelled.to_string());

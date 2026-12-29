@@ -191,6 +191,41 @@ fn device_only_sample_loading_needs_a_separate_owner_grant() {
 }
 
 #[test]
+fn downloads_opens_the_local_model_manager_without_starting_an_install() {
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    let ctx = Panel::new().ctx;
+    app.downloads_visible = true;
+    let mut frame = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx, &mut vec![]),
+        )
+    };
+    frame(vec![]);
+    let downloads = frame(vec![]);
+    frame(vec![egui::Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            target: node(&downloads, "AI models…").0,
+            action: accesskit::Action::Click,
+            data: None,
+        },
+    )]);
+    frame(vec![]);
+    let analysis = frame(vec![]);
+    node(&analysis, "Install Basic Pitch…");
+    assert!(app.analysis_visible && !app.downloads_visible);
+    assert!(app.analysis.worker.is_none());
+    assert!(app.analysis.assets.is_none());
+}
+
+#[test]
 fn model_manager_lists_the_pinned_packages_without_installing_or_loading_them() {
     let mut ui = Panel::new();
     ui.frame(None);
