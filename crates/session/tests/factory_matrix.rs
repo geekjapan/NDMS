@@ -330,6 +330,14 @@ fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
 }
 
 #[test]
+fn reverb_and_chamber_presets_survive_edit_history_and_reopen() {
+    verify_recall(
+        shipped_rows()
+            .filter(|row| row.kind == DeviceKind::Audio && matches!(row.builtin_kind, 2 | 20)),
+    );
+}
+
+#[test]
 #[ignore = "opens and renders every Grain and Pendulum preset bundle"]
 fn grain_and_pendulum_presets_survive_edit_history_and_reopen() {
     verify_recall(
