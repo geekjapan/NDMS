@@ -23,7 +23,13 @@ const MAX_WORKERS: usize = 4;
 pub(super) struct Job {
     pub approval: ApprovedBinary,
     pub from_settings: bool,
-    pub ids: Vec<PluginId>,
+    pub classes: Classes,
+}
+
+#[derive(Clone)]
+pub(super) enum Classes {
+    Refresh(Vec<PluginId>),
+    Retry(Option<PluginId>),
 }
 
 pub(super) enum Outcome {
@@ -158,7 +164,16 @@ impl Scan {
                         },
                     );
                     match result {
-                        Ok(descriptors) => Outcome::Found(descriptors),
+                        Ok(mut descriptors) => {
+                            if let Classes::Retry(Some(expected)) = job.classes {
+                                descriptors.retain(|item| item.id == expected);
+                            }
+                            if descriptors.is_empty() {
+                                Outcome::Failed
+                            } else {
+                                Outcome::Found(descriptors)
+                            }
+                        }
                         Err(_) if running.cancelled() => Outcome::Failed,
                         Err(_) if approval.validate_for_launch().is_err() => Outcome::Expired,
                         Err(PluginError::Timeout) => Outcome::Timeout,
@@ -290,22 +305,22 @@ mod tests {
             .map(|index| Job {
                 approval: approval.clone(),
                 from_settings: false,
-                ids: vec![PluginId::Vst2(index)],
+                classes: Classes::Retry(Some(PluginId::Vst2(index))),
             })
             .collect();
         let calls = Mutex::new([0usize; 6]);
         let initial_wave = (Mutex::new(0), Condvar::new());
         let active = AtomicUsize::new(0);
-        let completed = Mutex::new(Vec::new());
+        let completed = AtomicUsize::new(0);
         let retries = run_jobs(
             &jobs,
             4,
             &Control::default(),
             &|job, _| {
-                let [PluginId::Vst2(index)] = job.ids.as_slice() else {
+                let Classes::Retry(Some(PluginId::Vst2(index))) = job.classes else {
                     panic!("wrong fixture")
                 };
-                let index = *index as usize;
+                let index = index as usize;
                 let attempt = {
                     let mut calls = calls.lock().unwrap();
                     calls[index] += 1;
@@ -333,14 +348,14 @@ mod tests {
                     Outcome::Found(Vec::new())
                 }
             },
-            |job, outcome| {
+            |_, outcome| {
                 assert!(matches!(outcome, Outcome::Found(_)));
-                completed.lock().unwrap().push(job.ids[0]);
+                completed.fetch_add(1, Ordering::Relaxed);
             },
         );
         assert_eq!(retries, 1);
         assert_eq!(calls.into_inner().unwrap(), [2, 1, 1, 1, 1, 1]);
-        assert_eq!(completed.into_inner().unwrap().len(), 6);
+        assert_eq!(completed.into_inner(), 6);
     }
 
     #[test]
@@ -351,7 +366,7 @@ mod tests {
             Job {
                 approval,
                 from_settings: false,
-                ids: vec![]
+                classes: Classes::Retry(None)
             };
             8
         ];
@@ -380,7 +395,7 @@ mod tests {
         let job = Job {
             approval,
             from_settings: false,
-            ids: vec![PluginId::Vst2(10)],
+            classes: Classes::Retry(Some(PluginId::Vst2(10))),
         };
         let log_dir = scratch.path().join("logs");
         let scan = Scan::start_with(vec![job], Roots::default(), Some(log_dir.clone()), || {
@@ -418,7 +433,7 @@ mod tests {
             vec![Job {
                 approval: fixture(scratch.path()),
                 from_settings: false,
-                ids: vec![PluginId::Vst2(7)],
+                classes: Classes::Retry(Some(PluginId::Vst2(7))),
             }],
             Roots::default(),
             None,

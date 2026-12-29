@@ -17,7 +17,10 @@ use crate::theme;
 
 mod inventory;
 
-use inventory::{Counts, Event, Job, Outcome, Scan};
+#[cfg(all(test, target_os = "linux"))]
+mod rescan_tests;
+
+use inventory::{Classes, Counts, Event, Job, Outcome, Scan};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_focus_test.rs"]
@@ -26,7 +29,7 @@ mod native_focus_test;
 #[cfg(all(test, target_os = "linux"))]
 mod parameter_editor;
 
-type ScanResult = Result<(ApprovedBinary, Vec<PluginDescriptor>), String>;
+type ScanResult = Result<Vec<PluginDescriptor>, String>;
 
 #[derive(Default)]
 pub(super) struct BinaryInspector {
@@ -36,7 +39,8 @@ pub(super) struct BinaryInspector {
     candidate: Option<(BinarySelection, StagedBinary)>,
     confirmed: bool,
     approval_revision: u64,
-    scanner: Option<(BinarySelection, String, Receiver<ScanResult>)>,
+    scanner: Option<(BinarySelection, ApprovedBinary, Receiver<ScanResult>)>,
+    retries: HashMap<PathBuf, Job>,
     approved: HashMap<PluginId, (PluginDescriptor, ApprovedBinary)>,
     from_settings: HashSet<PluginId>,
     inventory: Option<Scan>,
@@ -186,21 +190,13 @@ impl BinaryInspector {
         if std::mem::take(&mut self.confirmed)
             && let Some((request, candidate)) = self.candidate.take()
         {
-            let name = candidate
-                .source_path()
-                .file_name()
-                .expect("staged binary has a file name")
-                .to_string_lossy()
-                .into_owned();
-            match resolve_worker().and_then(|path| scan(path, candidate, request.expected)) {
-                Ok(receiver) => self.scanner = Some((request, name, receiver)),
-                Err(error) => {
-                    self.notice = Some((request, format!("Could not scan {name}. {error}")))
-                }
+            let binary = candidate.approve();
+            match resolve_worker().and_then(|path| scan(path, binary.clone(), request.expected)) {
+                Ok(receiver) => self.scanner = Some((request, binary, receiver)),
+                Err(error) => self.finish_scan(request, binary, Err(error)),
             }
         }
-        if let Some((request, name, receiver)) = self.scanner.as_ref() {
-            let request = *request;
+        if let Some((_, _, receiver)) = self.scanner.as_ref() {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => {
@@ -209,30 +205,73 @@ impl BinaryInspector {
                 }
                 Err(TryRecvError::Disconnected) => Err("The binary scanner stopped.".into()),
             };
-            let result = result.map_err(|error| format!("Could not scan {name}. {error}"));
-            self.scanner = None;
-            let Some(session) =
-                session.filter(|session| session.track_index(request.track).is_some())
-            else {
-                return;
-            };
-            match result {
-                Ok((binary, descriptors)) if matches_selection(session, request) => {
-                    self.approval_revision += 1;
-                    for descriptor in descriptors {
-                        if request.from_settings {
-                            self.from_settings.insert(descriptor.id);
-                        } else {
-                            self.from_settings.remove(&descriptor.id);
-                        }
-                        self.approved
-                            .insert(descriptor.id, (descriptor, binary.clone()));
-                    }
-                    self.notice = None;
-                }
-                Ok(_) => {}
-                Err(error) => self.notice = Some((request, error)),
+            let (request, binary, _) = self.scanner.take().unwrap();
+            if session.is_some_and(|session| matches_selection(session, request)) {
+                self.finish_scan(request, binary, result);
+            } else if let Err(error) = result
+                && session.is_some_and(|session| session.track_index(request.track).is_some())
+            {
+                self.scan_error(request, &binary, error);
             }
+        }
+    }
+
+    fn scan_error(&mut self, request: BinarySelection, binary: &ApprovedBinary, error: String) {
+        let name = binary.source_path().file_name().unwrap().to_string_lossy();
+        self.notice = Some((request, format!("Could not scan {name}. {error}")));
+    }
+
+    fn finish_scan(
+        &mut self,
+        request: BinarySelection,
+        binary: ApprovedBinary,
+        result: ScanResult,
+    ) {
+        let path = binary.source_path().to_owned();
+        match result {
+            Ok(descriptors) => {
+                self.retries.remove(&path);
+                self.register(binary, request.from_settings, descriptors);
+                self.notice = None;
+            }
+            Err(error) => {
+                self.scan_error(request, &binary, error);
+                if self.approved.values().any(|(_, current)| {
+                    current.source_path() == path
+                        && current.digest() == binary.digest()
+                        && request
+                            .expected
+                            .is_none_or(|id| self.approved.contains_key(&id))
+                }) {
+                    return;
+                }
+                self.retries.insert(
+                    path,
+                    Job {
+                        approval: binary,
+                        from_settings: request.from_settings,
+                        classes: Classes::Retry(request.expected),
+                    },
+                );
+            }
+        }
+    }
+
+    fn register(
+        &mut self,
+        binary: ApprovedBinary,
+        from_settings: bool,
+        descriptors: Vec<PluginDescriptor>,
+    ) {
+        self.approval_revision += 1;
+        for descriptor in descriptors {
+            if from_settings {
+                self.from_settings.insert(descriptor.id);
+            } else {
+                self.from_settings.remove(&descriptor.id);
+            }
+            self.approved
+                .insert(descriptor.id, (descriptor, binary.clone()));
         }
     }
 
@@ -246,7 +285,7 @@ impl BinaryInspector {
         let mut search = None;
         let tr = |text| lang.text(text);
         let start = ui.add_enabled(
-            self.can_choose() && self.candidate.is_none() && !self.approved.is_empty(),
+            self.can_choose() && self.candidate.is_none(),
             egui::Button::new(tr("Search saved folders and rescan approved plug-ins")),
         );
         ui.weak(tr("Approved rescans use the saved scan folders."));
@@ -321,20 +360,27 @@ impl BinaryInspector {
         let mut artifacts: HashMap<_, Vec<Job>> = HashMap::new();
         for (id, (_, approval)) in &self.approved {
             let jobs = artifacts.entry(approval.source_path()).or_default();
-            if let Some(job) = jobs
+            if let Some(Job {
+                classes: Classes::Refresh(ids),
+                ..
+            }) = jobs
                 .iter_mut()
                 .find(|job| job.approval.same_approval(approval))
             {
-                job.ids.push(*id);
+                ids.push(*id);
             } else {
                 jobs.push(Job {
                     approval: approval.clone(),
                     from_settings: self.from_settings.contains(id),
-                    ids: vec![*id],
+                    classes: Classes::Refresh(vec![*id]),
                 });
             }
         }
-        artifacts.into_values().flatten().collect()
+        artifacts
+            .into_values()
+            .flatten()
+            .chain(self.retries.values().cloned())
+            .collect()
     }
 
     fn poll_inventory(&mut self, ctx: &Context) {
@@ -370,6 +416,26 @@ impl BinaryInspector {
     }
 
     fn apply_inventory_result(&mut self, job: Job, outcome: Outcome) {
+        let Classes::Refresh(ids) = job.classes else {
+            let path = job.approval.source_path();
+            if !self
+                .retries
+                .get(path)
+                .is_some_and(|retry| retry.approval.same_approval(&job.approval))
+            {
+                return;
+            }
+            if matches!(outcome, Outcome::Failed | Outcome::Timeout) {
+                return;
+            }
+            self.retries.remove(path);
+            if let Outcome::Found(mut descriptors) = outcome {
+                descriptors.retain(|entry| !self.approved.contains_key(&entry.id));
+                self.register(job.approval, job.from_settings, descriptors);
+                self.notice = None;
+            }
+            return;
+        };
         let mut refreshed: HashMap<_, _> = match outcome {
             Outcome::Found(descriptors) => descriptors
                 .into_iter()
@@ -379,7 +445,7 @@ impl BinaryInspector {
             Outcome::Failed | Outcome::Timeout => return,
         };
         let mut changed = false;
-        for id in job.ids {
+        for id in ids {
             if let Some((descriptor, approved)) = self.approved.get_mut(&id)
                 && approved.same_approval(&job.approval)
             {
@@ -566,14 +632,13 @@ fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool
 
 fn scan(
     path: PathBuf,
-    candidate: StagedBinary,
+    binary: ApprovedBinary,
     expected: Option<PluginId>,
 ) -> Result<Receiver<ScanResult>, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("ndms-approved-plugin-scan".into())
         .spawn(move || {
-            let binary = candidate.approve();
             let result = (|| {
                 let mut descriptors = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT)
                     .map_err(|error| match error {
@@ -591,7 +656,7 @@ fn scan(
                     }
                     .into());
                 }
-                Ok((binary, descriptors))
+                Ok(descriptors)
             })();
             let _ = sender.send(result);
         })
@@ -642,7 +707,8 @@ impl crate::devices_editor::DeviceEditor {
     ) -> ApprovedBinary {
         let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
         let staged = StagedBinary::stage(format, &path).unwrap();
-        let (binary, descriptors) = scan(worker("ndms-plugin-scan").unwrap(), staged, None)
+        let binary = staged.approve();
+        let descriptors = scan(worker("ndms-plugin-scan").unwrap(), binary.clone(), None)
             .unwrap()
             .recv_timeout(WORKER_TIMEOUT)
             .unwrap()
@@ -675,8 +741,8 @@ impl crate::devices_editor::DeviceEditor {
             .validate_for_launch()
             .map(|_| ())
             .map_err(|error| error.to_string());
-        tx.send(result.map(|()| (binary, descriptors))).unwrap();
-        inspector.scanner = Some((request, "Fixture".into(), rx));
+        tx.send(result.map(|()| descriptors)).unwrap();
+        inspector.scanner = Some((request, binary, rx));
         inspector.poll_with_worker(ctx, Some(session), || panic!("unexpected scan"));
     }
 }
@@ -1390,7 +1456,7 @@ mod tests {
         let mut jobs = inspector.inventory_jobs();
         assert_eq!(jobs.len(), 1);
         let job = jobs.pop().unwrap();
-        assert_eq!(job.ids.len(), 2);
+        assert!(matches!(&job.classes, Classes::Refresh(ids) if ids.len() == 2));
         inspector.apply_inventory_result(
             job.clone(),
             Outcome::Found(vec![info(first, "Updated"), info(unknown, "Unapproved")]),
