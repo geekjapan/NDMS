@@ -1573,33 +1573,57 @@ impl BrowserState {
         let mut folder_action = None;
         let mut reveal_file = None;
         let mut dragging_kit = false;
+        let mut clear_selection = false;
         let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
                 if let Some(file) = row.other {
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width();
-                        let metadata = width >= 170.0;
-                        let name_width = if metadata {
-                            width - metadata_width
-                        } else {
-                            width
-                        };
-                        ui.add_sized(
-                            [name_width.max(1.0), row_height],
-                            egui::Label::new(theme::secondary(file.name.as_str()))
-                                .selectable(false)
-                                .truncate(),
-                        );
-                        if metadata {
-                            for (text, width) in file_metadata(row.path, file.bytes) {
-                                ui.add_sized(
-                                    [width, row_height],
-                                    egui::Label::new(text).selectable(false).truncate(),
-                                );
+                    let title = file.name.to_string_lossy();
+                    let response = ui
+                        .horizontal(|ui| {
+                            let width = ui.available_width();
+                            let metadata = width >= 170.0;
+                            let name_width = if metadata {
+                                width - metadata_width
+                            } else {
+                                width
+                            };
+                            ui.add_sized(
+                                [name_width.max(1.0), row_height],
+                                egui::Label::new(theme::secondary(title.as_ref()))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                            if metadata {
+                                for (text, width) in file_metadata(row.path, file.bytes) {
+                                    ui.add_sized(
+                                        [width, row_height],
+                                        egui::Label::new(text).selectable(false).truncate(),
+                                    );
+                                }
                             }
+                        })
+                        .response;
+                    if let Some(folder) = self.files.location.as_ref() {
+                        let response = ui.interact(
+                            response.rect,
+                            ui.id().with((folder, &file.name)),
+                            Sense::click() - Sense::focusable_noninteractive(),
+                        );
+                        if response.clicked() {
+                            focus_list = true;
+                            clear_selection = true;
                         }
-                    });
+                        response.context_menu(|ui| {
+                            results::menu_header(ui, &title, "File");
+                            file_location_menu(
+                                ui,
+                                &folder.join(&file.name),
+                                true,
+                                &mut reveal_file,
+                            );
+                        });
+                    }
                     continue;
                 }
                 let kit_sound = kit_samples::Sound::find(row.path);
@@ -1771,24 +1795,12 @@ impl BrowserState {
                                 similar = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            if row.file.is_some()
-                                && Some(row.path) != project_file
-                                && ui
-                                    .button(format!(
-                                        "Show in {}",
-                                        crate::file_reveal::manager_name()
-                                    ))
-                                    .clicked()
-                            {
-                                reveal_file = Some(row.path.to_owned());
-                                ui.close();
-                            }
-                            if let Some(path) = row.path.to_str()
-                                && ui.button("Copy path").clicked()
-                            {
-                                ui.ctx().copy_text(path.to_owned());
-                                ui.close();
-                            }
+                            file_location_menu(
+                                ui,
+                                row.path,
+                                row.file.is_some() && Some(row.path) != project_file,
+                                &mut reveal_file,
+                            );
                         });
                         if let Some(entry) = row.file {
                             if row.selectable() && Some(row.path) != project_file {
@@ -1877,7 +1889,10 @@ impl BrowserState {
             self.files.scroll_to_top = true;
             self.query.clear();
         }
-        if let Some((path, file)) = selection {
+        if clear_selection {
+            self.files.cursor = None;
+            self.select_sample(None);
+        } else if let Some((path, file)) = selection {
             self.files.cursor = Some(path.clone());
             self.select_sample(file.then_some(path));
         }
@@ -2893,7 +2908,8 @@ impl BrowserState {
                 Request::Folder(action) => self.folder_action(ctx, action),
                 Request::RevealFile(path) => {
                     if self.in_approved_folder(&path)
-                        && self.library.iter().any(|entry| entry.path == path)
+                        && (self.library.iter().any(|entry| entry.path == path)
+                            || self.files.indexed_other_file(&path))
                     {
                         crate::file_reveal::reveal(&path)
                     } else {
@@ -3364,6 +3380,23 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
 }
 
 const FILE_METADATA_WIDTH: f32 = 98.0;
+
+fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Option<PathBuf>) {
+    if reveal
+        && ui
+            .button(format!("Show in {}", crate::file_reveal::manager_name()))
+            .clicked()
+    {
+        *requested = Some(path.to_owned());
+        ui.close();
+    }
+    if let Some(path) = path.to_str()
+        && ui.button("Copy path").clicked()
+    {
+        ui.ctx().copy_text(path.to_owned());
+        ui.close();
+    }
+}
 
 fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
@@ -4431,8 +4464,20 @@ mod tests {
             &mut desktop,
             vec![egui::Event::PointerMoved(pos), secondary(true)],
         );
-        let output = desktop_frame(&ctx, &mut desktop, vec![secondary(false)]);
-        assert!(label_position(&output, "Copy path").is_none());
+        desktop_frame(&ctx, &mut desktop, vec![secondary(false)]);
+        let menu = desktop_frame(&ctx, &mut desktop, vec![]);
+        let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+        assert!(label_position(&menu, &reveal).is_some());
+        assert!(label_position(&menu, "Show similar sounds").is_none());
+        let copy = label_position(&menu, "Copy path").expect("listed file location");
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(copy), pointer_button(copy, true)],
+        );
+        let copied = desktop_frame(&ctx, &mut desktop, vec![pointer_button(copy, false)]);
+        assert!(copied.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == other.to_str().unwrap())));
+        desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(pos)]);
         assert!(!egui::Popup::is_any_open(&ctx));
         desktop_frame(&ctx, &mut desktop, vec![pointer_button(pos, true)]);
         let drag_pos = pos + vec2(24.0, 8.0);
@@ -4445,6 +4490,7 @@ mod tests {
         assert!(egui::DragAndDrop::payload::<BrowserMidi>(&ctx).is_none());
         desktop_frame(&ctx, &mut desktop, vec![pointer_button(drag_pos, false)]);
         click_label(&ctx, &mut desktop, "Readme.txt");
+        assert!(desktop.browser.files_have_focus(&ctx));
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Enter, plain)]);
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Space, plain)]);
         assert!(desktop.browser.midi_open.is_none());

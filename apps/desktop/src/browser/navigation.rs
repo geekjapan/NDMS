@@ -125,6 +125,7 @@ impl Files {
         }
         self.pack_parents.clear();
         if let Some((home, packs)) = downloads
+            && home.is_absolute()
             && !packs.is_empty()
             && let Some(children) = directories.get_mut(home)
         {
@@ -174,6 +175,16 @@ impl Files {
         self.other_files
             .retain(|folder, _| !folder.starts_with(root));
         self.other_files.append(&mut files);
+    }
+
+    pub(super) fn indexed_other_file(&self, path: &Path) -> bool {
+        path.parent()
+            .and_then(|folder| self.other_files.get(folder))
+            .is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| Some(file.name.as_os_str()) == path.file_name())
+            })
     }
 
     pub(super) fn has_children(&self, path: &Path) -> bool {
@@ -428,13 +439,7 @@ impl Files {
                         children
                             .iter()
                             .rev()
-                            .filter(|p| {
-                                !self.roots.contains(p)
-                                    || self
-                                        .pack_parents
-                                        .get(*p)
-                                        .is_some_and(|parent| parent == row.path)
-                            })
+                            .filter(|p| self.display_parent(p) == Some(row.path))
                             .map(|p| Row::folder(p, row.depth + 1)),
                     );
                 }
