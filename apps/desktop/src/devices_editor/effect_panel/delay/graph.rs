@@ -7,6 +7,7 @@ use eframe::egui::{self, Align2, FontId, Mesh, Painter, Pos2, Rect, Shape, Strok
 use super::super::{Panel, Plot, fraction, frequency};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::theme::{AMBER, GRID, MUTED, WELL};
+use ndms_effects::EffectObserver;
 
 const HEADER: usize = 11;
 pub(in super::super) const LEVEL_POINTS: usize = 1536;
@@ -38,52 +39,79 @@ impl<'a> History<'a> {
     }
 }
 
-// Bypass detaches the insert. Keep reading its scrolling levels while the card
-// is on screen, without keeping the processor or its audio alive.
+/// Nota keeps one device, and its scrolling rings, across edits and bypass. Here every rebuilt
+/// graph starts a new ring and a bypassed insert has none, so lay the earlier rings of this
+/// device under the current one while they still hold a level. They scroll on the wall clock
+/// and keep neither the processor nor its audio alive.
 pub(in super::super) fn retain_history(
     ui: &Ui,
     card: super::super::Card<'_>,
     generation: u64,
-    live: Option<&ndms_effects::EffectObserver>,
+    live: Option<&EffectObserver>,
     samples: &mut [f32],
     count: usize,
 ) -> usize {
-    type Readers = egui::cache::FramePublisher<egui::Id, (ndms_effects::EffectObserver, bool)>;
     let key = ui.id().with((
-        "echo-history",
+        "level-history",
         generation,
         card.id,
         card.value["builtinKind"].as_u64(),
     ));
-    let bypass = card.value["bypassed"] == true;
-    let last = ui.memory_mut(|mem| mem.caches.cache::<Readers>().get(&key).cloned());
-    if let Some((previous, was_bypassed)) = last
-        && (bypass || was_bypassed)
-        && History::read(&samples[..count])
-            .and_then(|h| h.hit())
-            .is_none()
+    let mut rings = ui
+        .data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Vec<EffectObserver>>(key)));
+    if let Some(live) = live
+        && !rings.last().is_some_and(|ring| ring.same_source(live))
     {
-        let mut old = [0.0; SPECTRUM + SPECTRUM_SAMPLES];
-        let len = previous.read_desktop_scope(&mut old);
-        if History::read(&old[..len]).and_then(|h| h.hit()).is_some() {
-            samples[HEADER..SPECTRUM].copy_from_slice(&old[HEADER..SPECTRUM]);
-            if count == 0 {
+        rings.push(live.clone());
+    }
+    let Some(newest) = rings.pop() else {
+        return count;
+    };
+    let mut total = count;
+    let mut old = [0.0; SPECTRUM + SPECTRUM_SAMPLES];
+    // A ring has nothing to add where a newer graph already measured.
+    let mut end = first_level(&samples[..count]);
+    let mut lay_under = |ring: &EffectObserver| {
+        let len = ring.read_desktop_scope(&mut old);
+        if len < SPECTRUM {
+            return false;
+        }
+        if total < SPECTRUM {
+            if total == 0 {
                 samples[4..HEADER].copy_from_slice(&old[4..HEADER]);
             }
-            ui.memory_mut(|mem| mem.caches.cache::<Readers>().set(key, (previous, true)));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-            return count.max(SPECTRUM);
+            samples[HEADER..SPECTRUM].fill(-120.0);
+            total = SPECTRUM;
         }
+        for layer in [HEADER, WET] {
+            samples[layer..layer + end].copy_from_slice(&old[layer..layer + end]);
+        }
+        let first = first_level(&old[..len]);
+        end = end.min(first);
+        first < LEVEL_POINTS
+    };
+    // The newest graph may still be running while its replacement is prepared.
+    let scrolling = live.is_none() && lay_under(&newest);
+    rings.reverse();
+    rings.retain(lay_under);
+    rings.reverse();
+    if scrolling || !rings.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
     }
-    if let Some(observer) = live {
-        ui.memory_mut(|mem| {
-            mem.caches
-                .cache::<Readers>()
-                .set(key, (observer.clone(), false))
-        });
-    }
-    count
+    rings.push(newest);
+    ui.data_mut(|data| data.insert_temp(key, rings));
+    total
+}
+
+/// The index of the oldest measured level, or `LEVEL_POINTS` in a silent or missing history.
+fn first_level(scope: &[f32]) -> usize {
+    History::read(scope)
+        .and_then(|h| {
+            let mut levels = h.input.iter().zip(h.wet);
+            levels.position(|(input, wet)| input.max(*wet) > -120.0)
+        })
+        .unwrap_or(LEVEL_POINTS)
 }
 
 pub(in super::super) fn levels(

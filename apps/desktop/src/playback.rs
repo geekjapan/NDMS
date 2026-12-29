@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(all(windows, target_pointer_width = "64"))]
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod asio;
 mod automation;
 pub(crate) use automation::HostedAutomation;
@@ -11,11 +11,15 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+#[cfg(all(windows, target_pointer_width = "64", not(test)))]
+mod host;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+#[cfg(test)]
+use asio::startup_tests::host;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
@@ -95,7 +99,7 @@ use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
-#[cfg(all(windows, target_pointer_width = "64"))]
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 pub(crate) use asio::Selection as AsioSelection;
 pub(crate) use routing_edit::RoutingEdit;
 
@@ -335,6 +339,7 @@ struct HostedWorker {
     facts: hosted_loading::CardFacts,
     parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
+    cv_ports: Arc<[crate::studio::CvPort]>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -570,7 +575,7 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
+    pub(crate) fn rack_effect(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -580,13 +585,13 @@ impl DeviceMeters {
     ) -> Option<(
         f64,
         &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
+        Option<&ndms_effects::ActionSender>,
     )> {
         let rack = self.rack(session, track, address)?;
         Some((
             self.rate,
             rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
+            rack.effect_actions(chain, slot),
         ))
     }
 
@@ -907,10 +912,25 @@ pub struct Playback {
     preferred: device_settings::Preference,
     output_pairs: BTreeMap<String, OutputPairs>,
     output_click: BTreeMap<String, ClickOutput>,
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_start: asio::StartGuard,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_resets: asio::Resets,
+    /// The driver opened again after a reset, and the main window has not said so.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_was_reset: bool,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    output_resume: bool,
+    /// Why the exclusive device is not in use, until the main window shows it.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    exclusive_notice: Option<String>,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_fallback: Option<asio::Fallback>,
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_recovery: Option<AsioSelection>,
+    /// A driver that failed during a take. The next output opens when the take ends.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_stopped: Option<asio::Failure>,
     pending: Option<GraphRequest>,
     listener_graph: ListenerGraph,
     hosted_install: Option<(ndms_realtime::HostedAttachReceipt, GraphBindings)>,
@@ -1168,6 +1188,7 @@ impl HostedPlan {
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let cv_ports = hosted_loading::cv_ports(&info.parameters, control.starting_values());
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
@@ -1208,6 +1229,7 @@ impl HostedPlan {
                 facts: hosted_loading::CardFacts::from(&info),
                 parameters: info.parameters.into(),
                 automation,
+                cv_ports,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
             });
@@ -1959,10 +1981,14 @@ impl Playback {
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
             self.asio_fallback = None;
             self.asio_recovery = None;
+        }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        {
+            self.exclusive_notice = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
                 self.release_output_to_reopen();
@@ -2333,6 +2359,13 @@ impl Playback {
         if selected || mapped_output.is_some() {
             self.mapped_output = mapped_output;
         }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        if route.mode.is_exclusive() {
+            self.preferred.exclusive_device = self
+                .output
+                .as_ref()
+                .map(|output| output.config().device_id.clone());
+        }
         self.route = route;
         self.restore_click_output();
         self.graph_target = Some(stamp);
@@ -2424,8 +2457,9 @@ impl Playback {
             .as_ref()
             .is_none_or(|output| output.status().needs_reconnect);
         let exclusive = self.route.mode.is_exclusive();
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if needs_reconnect && exclusive {
-            return Err("Reconnect WASAPI exclusive output in Audio and MIDI devices.".into());
+            return self.resume_wasapi_exclusive(ctx, session, Some(self.beat));
         }
         if !needs_reconnect
             && self.external_midi.graph_dirty
@@ -2447,6 +2481,10 @@ impl Playback {
             return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
         }
         if needs_reconnect || self.external_midi.graph_dirty {
+            #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+            if asio_id(&self.route.settings).is_some() {
+                return self.resume_asio(ctx, session, Some(self.beat));
+            }
             self.connect_at(
                 ctx,
                 session,
@@ -2625,7 +2663,7 @@ impl Playback {
 
     fn disconnect_output(&mut self) {
         self.external_midi = Default::default();
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
             self.asio_fallback = None;
             self.asio_recovery = None;
@@ -2635,10 +2673,7 @@ impl Playback {
 
     /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
     /// running until the next graph takes over their live settings.
-    #[cfg(any(
-        all(test, target_os = "linux"),
-        all(windows, target_pointer_width = "64")
-    ))]
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     fn release_output_to_reopen(&mut self) {
         let healthy = self
             .output
@@ -3377,7 +3412,7 @@ impl Playback {
                 start_at,
             } => {
                 let negotiation = *negotiation;
-                #[cfg(all(windows, target_pointer_width = "64"))]
+                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                 let asio_driver =
                     asio_id(&route.settings).map(|_| negotiation.config().device_name.clone());
                 let master = stereo_master.expect("new output has a Master stereo meter");
@@ -3425,7 +3460,7 @@ impl Playback {
                             self.playing = false;
                             self.peak = [0.0; 2];
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
                                 self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
@@ -3434,18 +3469,18 @@ impl Playback {
                             }
                             return;
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(driver) = &asio_driver
                             && asio::can_fallback(&error)
                         {
                             if let Err(error) =
-                                self.fallback_from_asio(ctx, session, driver, error, start_at)
+                                self.fallback_from_asio(ctx, session, driver, &error, start_at)
                             {
                                 self.setup_failed(error);
                             }
                             return;
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if asio_driver.is_none()
                             && self
                                 .asio_fallback
@@ -3500,6 +3535,8 @@ impl Playback {
         ) {
             self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        self.poll_output_start(ctx, session, recording.transport);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {
@@ -3542,7 +3579,7 @@ impl Playback {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording.transport);
             return;
@@ -3964,7 +4001,7 @@ impl Playback {
     }
 
     pub fn status_error(&self) -> Option<&str> {
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some(fallback) = &self.asio_fallback
             && self.error.is_none()
         {
@@ -4852,6 +4889,8 @@ impl Devices {
     pub fn open(&mut self) {
         self.visible = true;
         self.refresh();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        self.asio.refresh();
     }
 
     fn refresh(&mut self) {
@@ -4958,13 +4997,15 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &
     {
         draft.cue_pair = available.filter(|_| enabled);
     }
-    if let Some(cue) = &mut draft.cue_pair {
+    if output_routing::too_narrow_for_cue(channels) {
+        output_routing::narrow_cue_label(ui, channels);
+    } else if let Some(cue) = &mut draft.cue_pair {
         output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
     }
 }
 
 #[test]
-fn playback_with_a_previous_asio_selection_requires_explicit_reconnect() {
+fn asio_route_without_a_saved_driver_requires_an_explicit_connection() {
     let session = ProjectSession::new(ProjectDocument::new());
     let tempo = session.playback_tempo().unwrap();
     let mut playback = Playback {

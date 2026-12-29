@@ -49,7 +49,7 @@ pub fn read_wavetable(path: &Path) -> Result<DecodedWavetable, WavetableError> {
     if !matches!(extension.as_str(), "wav" | "flac" | "mp3") {
         return Err(WavetableError::Format);
     }
-    let mut decoder = Preview::open(path).map_err(|_| WavetableError::Decode)?;
+    let mut decoder = Preview::open_import(path).map_err(|_| WavetableError::Decode)?;
     let maximum = (decoder.metadata().sample_rate as usize)
         .checked_mul(60)
         .ok_or(WavetableError::Decode)?;

@@ -88,6 +88,14 @@ pub struct HostedInstrumentAddress {
 }
 
 pub trait HostedInstrument: Send + std::any::Any {
+    /// The normalized default of a saved parameter index, or `None` when a cable cannot reach it.
+    fn cv_default(&self, _index: u32) -> Option<f32> {
+        None
+    }
+    /// Reserves a parameter for a cable during graph preparation, with its normalized base.
+    fn bind_cv(&mut self, _index: u32, _base: f32) {}
+    /// Updates a reserved parameter on the audio thread. The value is normalized.
+    fn set_cv(&mut self, _index: u32, _value: f32) {}
     fn bind_macro_parameter(&mut self, _index: u32) -> bool {
         false
     }

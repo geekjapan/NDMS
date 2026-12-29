@@ -17,26 +17,11 @@ const MAX_PITCH: usize = 128;
 const POOL_EVENTS: usize = 4096;
 
 impl RackState {
-    /// Only expose macros whose complete mapping can run in a render block.
+    /// The value a CV cable starts from. A MIDI rack always exposes its eight macros.
     pub fn midi_cv_macro(&self, parameter: usize) -> Option<f32> {
-        if self.kind != RackKind::Midi {
-            return None;
-        }
-        let initial = *self.macro_values.get(parameter)?;
-        for mapping in &self.mappings {
-            if mapping.macro_index != parameter as i32
-                || (mapping.device, mapping.parameter) == (-3, 0)
-            {
-                continue;
-            }
-            let chain = self.chains.get(mapping.chain as usize)?;
-            let slot = usize::try_from(-1000_i64 - i64::from(mapping.device)).ok()?;
-            let child = chain.midi.get(slot)?;
-            MidiEffectKind::ALL
-                .get(child.kind as usize)?
-                .cv_parameter(mapping.parameter as usize)?;
-        }
-        Some(initial)
+        (self.kind == RackKind::Midi)
+            .then(|| self.macro_values.get(parameter).copied())
+            .flatten()
     }
 }
 
