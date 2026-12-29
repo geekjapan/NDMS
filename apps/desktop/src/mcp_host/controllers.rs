@@ -8,7 +8,7 @@ use ndms_mcp::{
 };
 use ndms_scripts::{MidiControllerAction, ScriptError, ScriptRun};
 use ndms_session::{ProjectSession, Stamp};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     Desktop, View,
@@ -270,6 +270,22 @@ impl Grants {
         }
     }
 
+    fn script_profiles(&self, monitor: &mut Monitor, session: &ProjectSession) -> Option<Value> {
+        let mut profiles = monitor
+            .mcp(
+                &ControllerAction::Profiles,
+                session,
+                self.physical.as_deref(),
+            )
+            .ok()?;
+        // Local profile filenames and load diagnostics stay on the host.
+        for profile in profiles["profiles"].as_array_mut()? {
+            profile["source"] = json!("");
+        }
+        profiles["warnings"] = json!([]);
+        Some(profiles)
+    }
+
     pub(crate) fn script_snapshot(
         &self,
         monitor: &mut crate::midi_monitor::Monitor,
@@ -280,13 +296,8 @@ impl Grants {
             return None;
         }
         let mappings = monitor.script_mappings(session, self.physical.as_deref())?;
+        let profiles = self.script_profiles(monitor, session)?;
         let mut read = |action| monitor.mcp(&action, session, self.physical.as_deref()).ok();
-        let mut profiles = read(ControllerAction::Profiles)?;
-        // Local profile filenames and load diagnostics stay on the host.
-        for profile in profiles["profiles"].as_array_mut()? {
-            profile["source"] = json!("");
-        }
-        profiles["warnings"] = json!([]);
         Some(ndms_mcp::ControllerReadSnapshot {
             devices: read(ControllerAction::Devices)?,
             controllers: read(ControllerAction::Controllers)?,
@@ -295,6 +306,39 @@ impl Grants {
             activity: read(ControllerAction::Activity)?,
             focus: focus(),
         })
+    }
+
+    pub(crate) fn script_controller_result(
+        &self,
+        monitor: &mut Monitor,
+        session: &ProjectSession,
+        action: &MidiControllerAction,
+        focus: Option<Value>,
+    ) -> Value {
+        if !self.share || !self.scripts || self.physical != monitor.mcp_input(session) {
+            return Value::Null;
+        }
+        match action {
+            MidiControllerAction::StepDevice { .. } => focus.unwrap_or_default(),
+            MidiControllerAction::SetController { port_uid, .. } => monitor
+                .mcp(
+                    &ControllerAction::Controllers,
+                    session,
+                    self.physical.as_deref(),
+                )
+                .ok()
+                .and_then(|rows| {
+                    rows.as_array()?
+                        .iter()
+                        .find(|row| row["portUid"] == *port_uid)
+                        .cloned()
+                })
+                .unwrap_or_default(),
+            MidiControllerAction::ReloadProfiles => {
+                self.script_profiles(monitor, session).unwrap_or_default()
+            }
+            _ => Value::Null,
+        }
     }
 
     pub(crate) fn simulation_requested(&self) -> bool {

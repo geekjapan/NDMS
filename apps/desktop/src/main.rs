@@ -3349,14 +3349,13 @@ impl Desktop {
                             ctx,
                             controller_allowed,
                             |session, scope, request| {
-                                if let Some(direction) =
+                                let focus = if let Some(direction) =
                                     self.mcp.host.controllers.confirm_script_controller(
                                         &mut self.midi_monitor,
                                         session,
                                         scope,
                                         request,
-                                    )?
-                                {
+                                    )? {
                                     let current = track.and_then(|track| {
                                         self.device_editor.hardware_focus_name(session, track)
                                     });
@@ -3367,13 +3366,20 @@ impl Desktop {
                                             "Controller focus changed before confirmation",
                                         ));
                                     }
-                                    self.device_editor.controller_focus(
+                                    Some(self.device_editor.controller_focus(
                                         session,
                                         track,
                                         Some(direction),
-                                    );
-                                }
-                                Ok(())
+                                    ))
+                                } else {
+                                    None
+                                };
+                                Ok(self.mcp.host.controllers.script_controller_result(
+                                    &mut self.midi_monitor,
+                                    session,
+                                    request,
+                                    focus,
+                                ))
                             },
                         );
                     }

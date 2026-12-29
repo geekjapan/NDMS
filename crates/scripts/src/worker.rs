@@ -2708,6 +2708,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             "remove_midi_mapping" | "set_midi_mapping_range" => {
                 "Only rows marked selectedInput in get_midi_mappings are editable. Returns false for a missing index or a simulated input, and true for a staged change."
             }
+            "set_controller" | "reload_controller_profiles" | "step_controller_device" => {
+                "Returns null while pending. With input read permission the console shows the confirmed state."
+            }
             _ => "Returns null.",
         };
         tool["description"] = format!("{description} Requires owner confirmation. {result}").into();

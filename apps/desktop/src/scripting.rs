@@ -3028,7 +3028,7 @@ impl ScriptPanel {
             &ProjectSession,
             &ScriptControllerRun,
             &ndms_scripts::MidiControllerAction,
-        ) -> Result<(), ScriptError>,
+        ) -> Result<Value, ScriptError>,
     ) {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return;
@@ -3056,7 +3056,7 @@ impl ScriptPanel {
                 .as_ref()
                 .ok_or("Script approval was revoked.")?;
             let outcome = host
-                .commit_midi_controller_action(
+                .commit_midi_controller_with_result(
                     session,
                     staged,
                     &run.cancel,

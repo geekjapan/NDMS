@@ -1144,7 +1144,18 @@ impl ScriptHost {
                 .ok_or(ScriptError::Input(
                     "MIDI controller permission was withdrawn",
                 ))?;
-            Some((action, lease))
+            // check_mappings only keeps this count for a published, complete input snapshot.
+            let shared = run
+                .request
+                .project
+                .midi_controller
+                .as_ref()
+                .is_some_and(|offer| offer.mapping_count.is_some());
+            Some(ControllerRequest {
+                action,
+                lease,
+                shared,
+            })
         } else {
             None
         };
@@ -1935,7 +1946,25 @@ impl ScriptHost {
             staged,
             cancel,
             None,
-            CommitKind::MidiController(apply),
+            CommitKind::MidiController(&mut |session, action| apply(session, action).map(|_| None)),
+        )
+    }
+
+    /// Return the confirmed controller, profile list or focus to the local console.
+    /// Only a run with the matching, still-live controller read grant can receive it.
+    pub fn commit_midi_controller_with_result(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        apply: &mut MidiControllerOwner<'_, Value>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            None,
+            CommitKind::MidiController(&mut |session, action| apply(session, action).map(Some)),
         )
     }
 
@@ -2155,7 +2184,11 @@ impl ScriptHost {
             return Ok(staged.into_result(session.stamp()));
         }
         if let CommitKind::MidiController(apply) = kind {
-            let (action, lease) = staged
+            let ControllerRequest {
+                action,
+                lease,
+                shared,
+            } = staged
                 .midi_controller
                 .take()
                 .expect("confirmed MIDI request");
@@ -2164,7 +2197,16 @@ impl ScriptHost {
                     "MIDI controller permission or project changed",
                 ));
             }
-            apply(session, &action)?;
+            if let Some(result) = apply(session, &action)?
+                && matches!(
+                    action,
+                    MidiControllerAction::SetController { .. }
+                        | MidiControllerAction::StepDevice { .. }
+                        | MidiControllerAction::ReloadProfiles
+                )
+            {
+                staged.result = if shared { result } else { Value::Null };
+            }
             return Ok(staged.into_result(session.stamp()));
         }
         if let CommitKind::Transport(epoch, apply) = kind {
@@ -2261,8 +2303,8 @@ impl ScriptHost {
 type TransportOwner<'a> =
     dyn FnMut(&ProjectSession, PlaybackAction) -> Result<(), ScriptError> + 'a;
 
-type MidiControllerOwner<'a> =
-    dyn FnMut(&ProjectSession, &MidiControllerAction) -> Result<(), ScriptError> + 'a;
+type MidiControllerOwner<'a, T = ()> =
+    dyn FnMut(&ProjectSession, &MidiControllerAction) -> Result<T, ScriptError> + 'a;
 
 type ThemeActionOwner<'a> =
     dyn FnMut(&ProjectSession, &str, &Value) -> Result<Value, ScriptError> + 'a;
@@ -2274,7 +2316,7 @@ enum CommitKind<'a> {
     Confirmed,
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
-    MidiController(&'a mut MidiControllerOwner<'a>),
+    MidiController(&'a mut MidiControllerOwner<'a, Option<Value>>),
     HostRequest,
     Theme(&'a mut ThemeActionOwner<'a>),
     Version(&'a mut VersionOwner<'a>),
@@ -2614,6 +2656,12 @@ struct PlaybackRequest {
     beat: f64,
 }
 
+struct ControllerRequest {
+    action: MidiControllerAction,
+    lease: Weak<()>,
+    shared: bool,
+}
+
 pub struct StagedRun {
     tool_grants: ToolGrants,
     prepared: Option<EditPreview>,
@@ -2635,7 +2683,7 @@ pub struct StagedRun {
     version_request: Option<VersionRequest>,
     history: Option<(HistoryAction, bool)>,
     playback: Option<PlaybackRequest>,
-    midi_controller: Option<(MidiControllerAction, Weak<()>)>,
+    midi_controller: Option<ControllerRequest>,
     theme_action: Option<(theme::Action, Weak<()>)>,
     host_request: Option<(host_tools::Request, Weak<()>)>,
     draft: Option<EditorDraft>,
@@ -2662,7 +2710,7 @@ impl StagedRun {
     }
 
     pub fn midi_controller_action(&self) -> Option<&MidiControllerAction> {
-        self.midi_controller.as_ref().map(|(action, _)| action)
+        self.midi_controller.as_ref().map(|request| &request.action)
     }
 
     /// The pending owner request. Script results carry no theme action receipt.
