@@ -149,10 +149,12 @@ pub(super) struct Decoder {
     cc14: BTreeMap<Address, Cc14>,
     nrpn: BTreeMap<u8, Nrpn>,
     held: BTreeSet<Address>,
+    positions: BTreeMap<Address, i16>,
 }
 
 impl Decoder {
     pub(super) fn discard(&mut self, control: Control, claims: impl Iterator<Item = Address>) {
+        self.positions.remove(&Address::Plain(control));
         for address in claims.filter(|address| address.carries(control)) {
             match address {
                 Address::Cc14 { .. } => {
@@ -163,8 +165,14 @@ impl Decoder {
                 }
                 Address::Plain(_) => (),
             }
+            self.positions.remove(&address);
             self.held.remove(&address);
         }
+    }
+
+    pub(super) fn movement(&mut self, address: Address, value: f64) -> i16 {
+        let position = (value * 127.0).round() as i16;
+        position - self.positions.insert(address, position).unwrap_or(position)
     }
 
     pub(super) fn rising_edge(&mut self, address: Address, pressed: bool) -> bool {

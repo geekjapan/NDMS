@@ -18,6 +18,7 @@ use super::surface::Protocol;
 mod arturia;
 mod classifier;
 mod editor;
+mod functions;
 mod high_resolution;
 use high_resolution::Address;
 mod runtime;
@@ -45,7 +46,7 @@ pub(super) enum Mode {
     Send(u8),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Role {
     Fader(usize),
     Knob(usize),
@@ -53,6 +54,7 @@ enum Role {
     Bank(isize),
     Mode(Mode),
     Action(ProfileAction),
+    Pair(functions::Pair),
     Free,
 }
 
@@ -77,6 +79,16 @@ pub(crate) enum ProfileAction {
     Redo,
     Metronome,
     TapTempo,
+    Tempo(i8),
+    Device(i8),
+    Page(i8),
+    Scene(i8),
+    SessionTrack(i8),
+    LaunchScene,
+    StopTrack,
+    StopAll,
+    Save,
+    Steps(functions::Pair, i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,17 +737,17 @@ impl Catalog {
                     }
                 });
             runtime.show_knob_mode(ui);
-            if let Some(protocol) = runtime.protocol() {
+            if runtime.active.is_some() {
                 let mut pickup = runtime.pickup_enabled();
                 if ui
                     .checkbox(&mut pickup, "Fader pickup")
-                    .on_hover_text("Enable soft takeover for surfaces with non-motorized faders.")
+                    .on_hover_text("Wait until an absolute control reaches the current value.")
                     .changed()
                 {
                     runtime.pickup_choice = Some(pickup);
                     runtime.reset_pickup();
                 }
-                if protocol == Protocol::Hui {
+                if runtime.protocol() == Some(Protocol::Hui) {
                     ui.label("HUI has eight faders.");
                 }
             }
@@ -859,7 +871,7 @@ fn parse(
             return Err("Too many profile controls.");
         }
         for (index, entry) in entries.iter().enumerate() {
-            match declaration(entry, !user) {
+            match declaration(entry, !user || learned) {
                 Ok((address, decl)) => {
                     if let Some(&used) = declarations.keys().find(|&&used| address.conflicts(used))
                     {
@@ -930,7 +942,7 @@ fn text(value: &Value, max: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
 
-fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &'static str> {
+fn declaration(entry: &Value, allow_actions: bool) -> Result<(Address, Declaration), &'static str> {
     let index = |max| {
         entry["index"]
             .as_u64()
@@ -938,7 +950,7 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
             .map(|i| i as usize - 1)
             .ok_or("Invalid one-based role index.")
     };
-    if !shipped
+    if !allow_actions
         && ["roleLeft", "command", "commandLeft"]
             .iter()
             .any(|key| entry.get(key).is_some())
@@ -949,8 +961,8 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
         Some("fader") => Role::Fader(index(8)?),
         Some("knob") => Role::Knob(index(8)?),
         Some("master-fader") => Role::MasterFader,
-        Some("bank-next") => Role::Bank(8),
-        Some("bank-prev") => Role::Bank(-8),
+        Some("bank-next") if !allow_actions => Role::Bank(8),
+        Some("bank-prev") if !allow_actions => Role::Bank(-8),
         Some("mode-device") => Role::Mode(Mode::Device),
         Some("mode-volume") => Role::Mode(Mode::Volume),
         Some("mode-pan") => Role::Mode(Mode::Pan),
@@ -958,26 +970,9 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
             index(128)?;
             Role::Free
         }
-        Some(role) if shipped => Role::Action(match role {
-            "play" => ProfileAction::Play,
-            "stop" => ProfileAction::Stop,
-            "record" => ProfileAction::Record,
-            "loop" => ProfileAction::Loop,
-            "rewind" => ProfileAction::Bar(-1),
-            "forward" => ProfileAction::Bar(1),
-            "track-prev" => ProfileAction::Track(-1),
-            "track-next" => ProfileAction::Track(1),
-            "jog" => ProfileAction::Jog(0),
-            "command" => match entry["command"].as_str() {
-                Some("edit.undo") => ProfileAction::Undo,
-                Some("edit.redo") => ProfileAction::Redo,
-                Some("transport.metronome") => ProfileAction::Metronome,
-                Some("transport.tapTempo") => ProfileAction::TapTempo,
-                Some("session.toggleSlot") => ProfileAction::ToggleSlot,
-                _ => return Err("Unsupported bundled controller command."),
-            },
-            _ => return Err("Unsupported mixer role."),
-        }),
+        Some(_) if allow_actions => {
+            functions::read(entry).ok_or("Unsupported controller role or command.")?
+        }
         _ => return Err("Unsupported mixer role."),
     };
     let channel = entry["channel"]
@@ -1017,6 +1012,17 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
         Some(Some("relative-offset-direction")) if plain_cc => Encoder::OffsetDirection,
         _ => return Err("Unsupported encoder mode."),
     };
+    if matches!(role, Role::Pair(_))
+        && matches!(
+            address,
+            Address::Plain(Control {
+                kind: Kind::Note,
+                ..
+            })
+        )
+    {
+        return Err("Two-way controls require an encoder.");
+    }
     Ok((address, Declaration { role, encoder }))
 }
 

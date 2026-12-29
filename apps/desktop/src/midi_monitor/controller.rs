@@ -547,10 +547,24 @@ impl Controller {
         )
     }
 
+    pub(super) fn step_knob_page(&mut self, direction: i8) {
+        let pages = self.remote_pages.as_ref().map_or_else(
+            || self.device_knobs.len().div_ceil(8),
+            |layout| layout.pages.len(),
+        );
+        let next = self
+            .profile
+            .surface_page
+            .saturating_add_signed(direction.into())
+            .min(pages.saturating_sub(1));
+        if next != self.profile.surface_page {
+            self.profile.surface_page = next;
+            self.profile.reset_pickup();
+        }
+    }
+
     pub(super) fn needs_device_knobs(&self) -> bool {
-        self.surface_device_mode()
-            || self.profile.is_minilab()
-                && self.profile.knob_mode() == super::profiles::Mode::Device
+        self.profile.has_knobs() && self.profile.knob_mode() == super::profiles::Mode::Device
     }
 
     pub(super) fn refresh_minilab_pair(&mut self, inventory: &MidiInventory) {
@@ -1864,7 +1878,7 @@ impl Controller {
                                 if mapping {
                                     let target = if let Some(knob) = self
                                         .profile
-                                        .minilab_knob(profile_input)
+                                        .device_knob(profile_input)
                                         .and_then(|index| page.get(index))
                                     {
                                         let key = knob.key();

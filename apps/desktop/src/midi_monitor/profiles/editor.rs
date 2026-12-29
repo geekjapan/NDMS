@@ -7,6 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use super::classifier::{Candidate, Capture};
+use super::functions::function;
 use super::high_resolution::{Address, nrpn_packet};
 use super::{Declaration, Encoder, MAX_CONTROLS, MAX_FILES, Mode, Profile, ProfileKey, Role};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
@@ -121,7 +122,11 @@ fn can_assign(address: Address, declaration: Declaration) -> bool {
             control.channel < 16
                 && match control.kind {
                     Kind::Cc => control.number < 120,
-                    Kind::Note => control.number < 128 && absolute,
+                    Kind::Note => {
+                        control.number < 128
+                            && absolute
+                            && !matches!(declaration.role, Role::Pair(_))
+                    }
                     _ => false,
                 }
         }
@@ -154,7 +159,10 @@ impl Role {
             Self::Mode(Mode::Volume) => "Volume mode".into(),
             Self::Mode(Mode::Pan) => "Pan mode".into(),
             Self::Mode(Mode::Send(index)) => format!("Send {} mode", index + 1),
-            Self::Action(action) => format!("{action:?}"),
+            Self::Action(action) => {
+                function(self).map_or_else(|| format!("{action:?}"), |f| f.title.to_owned())
+            }
+            Self::Pair(pair) => pair.roles().map(Role::label).join(" / "),
             Self::Free => "Button or pad".into(),
         }
     }

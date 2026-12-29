@@ -76,16 +76,18 @@ pub(in crate::midi_monitor) struct ProfileInput {
 
 impl ProfileInput {
     pub fn action(self) -> Option<ProfileAction> {
-        let Role::Action(action) = self.declaration.role else {
-            return None;
-        };
-        match (action, self.steps) {
-            (ProfileAction::Jog(_), Some(steps)) => Some(ProfileAction::Jog(steps)),
-            (ProfileAction::Track(direction), Some(steps)) => {
-                Some(ProfileAction::Track(direction * steps.signum() as i8))
+        match self.declaration.role {
+            Role::Pair(pair) => {
+                let steps = self.steps?.clamp(-8, 8) as i8;
+                let action = pair.action(steps)?;
+                Some(if steps.abs() == 1 {
+                    action
+                } else {
+                    ProfileAction::Steps(pair, steps)
+                })
             }
-            (_, Some(_)) if !matches!(self.address, Address::Plain(_)) => Some(action),
-            (_, None) if self.pressed => Some(action),
+            Role::Action(ProfileAction::Jog(_)) => self.steps.map(ProfileAction::Jog),
+            Role::Action(action) if self.pressed => Some(action),
             _ => None,
         }
     }
@@ -140,12 +142,12 @@ impl Runtime {
             .is_some_and(|profile| profile.id == super::MINILAB_MAIN)
     }
 
-    pub fn minilab_knob(&self, input: ProfileInput) -> Option<usize> {
-        if !self.is_minilab() || self.mode != Mode::Device {
+    pub fn device_knob(&self, input: ProfileInput) -> Option<usize> {
+        if self.mode != Mode::Device {
             return None;
         }
-        match (input.declaration.role, input.declaration.encoder) {
-            (Role::Knob(index), Encoder::Absolute) => Some(index),
+        match input.declaration.role {
+            Role::Knob(index) => Some(index),
             _ => None,
         }
     }
@@ -245,10 +247,9 @@ impl Runtime {
     }
 
     pub fn pickup_enabled(&self) -> bool {
-        self.active.as_ref().is_some_and(|profile| {
-            self.pickup_choice.unwrap_or(profile.pickup)
-                && (profile.protocol.is_some() || profile.pickup)
-        })
+        self.active
+            .as_ref()
+            .is_some_and(|profile| self.pickup_choice.unwrap_or(profile.pickup))
     }
 
     pub fn auto_mixer(&self, legacy: bool) -> bool {
@@ -326,9 +327,8 @@ impl Runtime {
                     (Mode::Send(2), "Send C"),
                     (Mode::Send(3), "Send D"),
                 ];
-                let start = usize::from(self.has_learned_profile());
                 let end = if surface { choices.len() } else { 3 };
-                for (mode, label) in &choices[start..end] {
+                for (mode, label) in &choices[..end] {
                     if ui.selectable_label(*mode == self.mode, *label).clicked() {
                         self.set_mode(*mode);
                     }
@@ -339,7 +339,7 @@ impl Runtime {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
-        if self.mode != mode && !(mode == Mode::Device && self.has_learned_profile()) {
+        if self.mode != mode {
             self.mode = mode;
             self.reset_pickup();
         }
@@ -355,8 +355,6 @@ impl Runtime {
         let (address, decl, value, steps, pressed) = if let Some(&decl) =
             profile.controls.get(&signal.control)
         {
-            self.decoder
-                .discard(signal.control, profile.extended.keys().copied());
             let steps = decl.encoder.steps(signal.feedback_value());
             (
                 signal.control.into(),
@@ -391,6 +389,11 @@ impl Runtime {
             };
             (address, decl, value, steps, pressed)
         };
+        let steps = if matches!(decl.role, Role::Pair(_)) {
+            Some(steps.unwrap_or_else(|| self.decoder.movement(address, value)))
+        } else {
+            steps
+        };
         if steps == Some(0) {
             return None;
         }
@@ -420,7 +423,13 @@ impl Runtime {
         let bank = self.bank_origin(session);
         self.bank = bank;
         let target = match declaration.role {
-            Role::Bank(step) if pressed => {
+            Role::Bank(_) | Role::Pair(super::functions::Pair::Banks)
+                if pressed || steps.is_some() =>
+            {
+                let step = match declaration.role {
+                    Role::Bank(step) => step,
+                    _ => isize::from(steps?.clamp(-8, 8)) * 8,
+                };
                 let limit = tracks(session).len().saturating_sub(8);
                 let next = bank.saturating_add_signed(step).min(limit);
                 let next = if step > 0 { bank.max(next) } else { next };
@@ -430,6 +439,7 @@ impl Runtime {
                 }
                 return None;
             }
+            Role::Mode(Mode::Device) if self.has_learned_profile() => return None,
             Role::Mode(mode) if pressed => {
                 self.set_mode(mode);
                 return None;
