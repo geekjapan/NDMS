@@ -72,13 +72,7 @@ fn approve_fixture(app: &mut Desktop, ctx: &Context, key: &str) {
     assert!(editor.mcp_plugin_catalog(generation).is_empty());
     click_control(ctx, "Approve and scan", Role::Button, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            editor.review_discovered_plugins(
-                ui,
-                session,
-                Default::default(),
-                Default::default,
-                None,
-            );
+            editor.review_discovered_plugins(ui, Default::default(), Default::default, None);
         });
     });
     let deadline = Instant::now() + Duration::from_secs(10);

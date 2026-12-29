@@ -198,7 +198,7 @@ fn f2267_revoking_removing_and_restarting_never_reuses_a_grant() {
     assert_ne!(both[0]["path"], both[1]["path"]);
     app.browser
         .requests
-        .push(Request::Folder(folders::Action::Remove(a.clone())));
+        .push(Request::Folder(folders::Action::RemoveDefault(a.clone())));
     app.browser
         .requests
         .push(Request::Folder(folders::Action::Add(vec![a.clone()])));

@@ -4,7 +4,7 @@
 
 //! Read the local interface address table without opening a Remote listener.
 
-use std::{io, net::Ipv4Addr};
+use std::{collections::BTreeMap, io, net::Ipv4Addr};
 
 /// A local interface address eligible for the private Remote listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,13 +63,14 @@ impl ApprovedBinding {
 pub struct LocalInterfaces {
     bindings: Vec<LocalBinding>,
     suggestions: Vec<LocalAddress>,
+    names: BTreeMap<u32, String>,
 }
 
 impl LocalInterfaces {
     pub fn new(bindings: Vec<LocalBinding>) -> Self {
         let mut snapshot = Self {
             bindings,
-            suggestions: Vec::new(),
+            ..Self::default()
         };
         snapshot.suggestions = ranked(
             snapshot
@@ -86,6 +87,16 @@ impl LocalInterfaces {
                 .collect(),
         );
         snapshot
+    }
+
+    /// Add the system's names (eth0, en0, "Ethernet 2") by interface index.
+    pub fn with_names(mut self, names: impl IntoIterator<Item = (u32, String)>) -> Self {
+        self.names.extend(names);
+        self
+    }
+
+    pub fn name(&self, interface_index: u32) -> Option<&str> {
+        self.names.get(&interface_index).map(String::as_str)
     }
 
     pub fn suggestions(&self) -> &[LocalAddress] {
@@ -108,7 +119,8 @@ pub fn local_addresses() -> io::Result<Vec<LocalAddress>> {
 /// Read the local OS interface table without probing peers or opening a listener.
 pub fn local_interfaces() -> io::Result<LocalInterfaces> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    return system::bindings().map(LocalInterfaces::new);
+    return system::bindings()
+        .map(|(bindings, names)| LocalInterfaces::new(bindings).with_names(names));
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err(io::ErrorKind::Unsupported.into())
@@ -138,6 +150,7 @@ mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system {
     use std::{
+        collections::BTreeMap,
         ffi::{CStr, c_char},
         io,
         net::Ipv4Addr,
@@ -176,11 +189,12 @@ mod system {
         find(|candidate, _| candidate == address)
     }
 
-    pub(super) fn bindings() -> io::Result<Vec<LocalBinding>> {
+    pub(super) fn bindings() -> io::Result<(Vec<LocalBinding>, BTreeMap<u32, String>)> {
         #[cfg(target_os = "macos")]
         let media = super::macos::media();
 
         let mut bindings = Vec::new();
+        let mut names = BTreeMap::new();
         find(|address, interface| {
             const RUNNING: u32 = 0x40;
             if interface.flags & RUNNING != 0 && address.is_private() && !interface.name.is_null() {
@@ -201,11 +215,12 @@ mod system {
                         interface_index,
                         kind,
                     });
+                    names.insert(interface_index, name.into_owned());
                 }
             }
             false
         })?;
-        Ok(bindings)
+        Ok((bindings, names))
     }
 
     #[cfg(target_os = "linux")]
@@ -277,7 +292,7 @@ mod system {
 
 #[cfg(windows)]
 mod system {
-    use std::{io, net::Ipv4Addr};
+    use std::{collections::BTreeMap, io, net::Ipv4Addr};
 
     use super::{LocalAddressKind, LocalBinding, has_usb_name};
 
@@ -305,14 +320,17 @@ mod system {
     unsafe extern "system" {
         fn GetIpAddrTable(table: *mut u32, size: *mut u32, sort: i32) -> u32;
         fn GetIfEntry(row: *mut IfRow) -> u32;
+        fn ConvertInterfaceIndexToLuid(index: u32, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToAlias(luid: *const u64, alias: *mut u16, length: usize) -> u32;
     }
 
     pub(super) fn contains(address: Ipv4Addr) -> io::Result<bool> {
         find(|candidate, _| candidate == address)
     }
 
-    pub(super) fn bindings() -> io::Result<Vec<LocalBinding>> {
+    pub(super) fn bindings() -> io::Result<(Vec<LocalBinding>, BTreeMap<u32, String>)> {
         let mut bindings = Vec::new();
+        let mut names = BTreeMap::new();
         find(|address, interface_index| {
             if address.is_private()
                 && let Some(row) = active_interface(interface_index)
@@ -322,10 +340,26 @@ mod system {
                     interface_index,
                     kind: kind(&row),
                 });
+                if let Some(name) = alias(interface_index) {
+                    names.insert(interface_index, name);
+                }
             }
             false
         })?;
-        Ok(bindings)
+        Ok((bindings, names))
+    }
+
+    /// The name Windows shows for the connection, such as "Ethernet 2".
+    fn alias(index: u32) -> Option<String> {
+        let mut luid = 0;
+        let mut alias = [0; 257];
+        // SAFETY: NET_LUID is one u64, and alias is writable for the length passed with it.
+        let found = unsafe {
+            ConvertInterfaceIndexToLuid(index, &mut luid) == 0
+                && ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) == 0
+        };
+        let end = alias.iter().position(|&unit| unit == 0)?;
+        (found && end > 0).then(|| String::from_utf16_lossy(&alias[..end]))
     }
 
     fn active_interface(index: u32) -> Option<IfRow> {
@@ -416,6 +450,19 @@ mod tests {
     fn address_table_contains_loopback_without_starting_a_listener() {
         assert!(contains(std::net::Ipv4Addr::LOCALHOST).unwrap());
         assert!(!contains(std::net::Ipv4Addr::UNSPECIFIED).unwrap());
+    }
+
+    #[test]
+    fn every_listed_interface_has_the_systems_name() {
+        let interfaces = local_interfaces().unwrap();
+        for binding in &interfaces.bindings {
+            assert!(
+                interfaces
+                    .name(binding.interface_index)
+                    .is_some_and(|name| !name.is_empty()),
+                "{binding:?}"
+            );
+        }
     }
 }
 
