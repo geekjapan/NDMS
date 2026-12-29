@@ -148,6 +148,7 @@ mod tests {
             &mut control,
             &session,
             &RemoteEvent {
+                host_time: None,
                 connection: 1,
                 generation: session.stamp().generation,
                 action: HostAction::NoteOn {
@@ -205,6 +206,7 @@ mod tests {
                 control,
                 &session,
                 &RemoteEvent {
+                    host_time: None,
                     connection: 1,
                     generation: session.stamp().generation,
                     action,
@@ -236,6 +238,7 @@ mod tests {
                 control,
                 &session,
                 &RemoteEvent {
+                    host_time: None,
                     connection,
                     generation: session.stamp().generation,
                     action,
@@ -303,6 +306,7 @@ mod tests {
         control.play();
         let mut input = Input::default();
         let event = |action| RemoteEvent {
+            host_time: None,
             connection: 1,
             generation: initial.generation,
             action,
@@ -366,6 +370,7 @@ mod tests {
         let mut input = Input::default();
         let track = session.track_id(0).unwrap();
         let mut event = RemoteEvent {
+            host_time: None,
             connection: 1,
             generation: session.stamp().generation,
             action: HostAction::NoteOn {

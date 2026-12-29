@@ -61,6 +61,8 @@ pub struct RemoteHub {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteEvent {
+    /// Timestamp sampled on the socket thread in the host's MIDI clock domain.
+    pub host_time: Option<u64>,
     pub connection: u64,
     pub generation: u64,
     pub action: HostAction,
@@ -168,6 +170,8 @@ pub struct HostCapabilities {
     pub expression: bool,
     pub cc: bool,
     pub recording: bool,
+    /// Keep the take's project revision fixed while accepting live performance.
+    pub performance_only: bool,
     pub master_volume: bool,
     pub scenes: bool,
     pub macros: bool,
@@ -207,6 +211,7 @@ pub struct Client {
 }
 
 struct Core {
+    input_clock: Option<fn() -> u64>,
     pairing: Pairing,
     connections: BTreeMap<u64, Peer>,
     next_connection: u64,
@@ -300,6 +305,7 @@ struct MacroGesture {
 }
 
 struct Queued {
+    host_time: Option<u64>,
     connection: u64,
     generation: u64,
     revision: u64,
@@ -322,6 +328,7 @@ impl RemoteHub {
         Self {
             name: "NDMS".to_owned(),
             core: Arc::new(Mutex::new(Core {
+                input_clock: None,
                 pairing: Pairing::new(CODE_TTL),
                 connections: BTreeMap::new(),
                 next_connection: 1,
@@ -561,6 +568,10 @@ impl RemoteHub {
         } else {
             false
         }
+    }
+
+    pub fn set_input_clock(&self, clock: fn() -> u64) {
+        lock(&self.core).input_clock = Some(clock);
     }
 
     pub fn set_host_capabilities(&self, capabilities: HostCapabilities) {
@@ -875,6 +886,7 @@ impl Peer {
             if release(key) {
                 let (track, channel, cc) = key;
                 events.push(RemoteEvent {
+                    host_time: None,
                     connection,
                     generation,
                     action: HostAction::ControlChange {
@@ -926,6 +938,7 @@ impl Peer {
                 return true;
             }
             events.push(RemoteEvent {
+                host_time: None,
                 connection,
                 generation: note.generation,
                 action: HostAction::NoteOff {
@@ -943,12 +956,12 @@ impl Core {
         for peer in self.connections.values_mut() {
             peer.close("bye");
         }
+        self.queue.clear();
         self.session_previews = None;
         self.track_colors = None;
         self.focus = None;
         if private {
             self.pairing.clear_grants();
-            self.queue.clear();
         } else {
             self.pairing.invalidate_code();
         }
@@ -1020,6 +1033,9 @@ impl Core {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
                         return true;
                     }
+                    if self.capabilities.performance_only && !request.action.performance() {
+                        return true;
+                    }
                     if self.suspended {
                         if let Action::Sub { s, .. } = &request.action {
                             peer.selection.screen = clean_screen(s);
@@ -1061,6 +1077,7 @@ impl Core {
             return false;
         }
         self.queue.push_back(Queued {
+            host_time: self.input_clock.map(|clock| clock()),
             connection,
             generation,
             revision: self.catalog_revision,
@@ -1159,6 +1176,7 @@ impl Core {
         let now = Instant::now();
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
+            let drain_notes = *peer.closed.borrow() == Some("bye");
             let can_edit = peer
                 .device
                 .as_deref()
@@ -1178,7 +1196,8 @@ impl Core {
                 || !can_edit
                 || selected != peer.selection.track;
             peer.gestures.retain(|&fader, touch| {
-                if project_changed
+                if self.capabilities.performance_only
+                    || project_changed
                     || !can_edit
                     || !fader.available(session, self.capabilities.master_volume)
                 {
@@ -1198,7 +1217,7 @@ impl Core {
                 |(track, _, _)| clear_pedals || session.track_index(track).is_none(),
             );
             peer.release(connection, &mut events, |_, track| {
-                !closed
+                (!closed || drain_notes)
                     && !project_changed
                     && self.capabilities.notes
                     && session.track_index(track).is_some()
@@ -1218,7 +1237,6 @@ impl Core {
             }
             peer.selection.track = selected;
         }
-        self.connections.retain(|_, peer| !peer.is_closed());
 
         self.coalesce_pedal_releases(&mut events);
         while let Some(queued) = self.queue.pop_front() {
@@ -1235,9 +1253,15 @@ impl Core {
                 .and_then(|id| self.pairing.device(id))
                 .cloned()
             {
+                let closed = peer.is_closed();
                 let track = peer.selection.track;
                 let panic = matches!(queued.action, QueuedAction::Command(Action::Panic));
                 match queued.action {
+                    QueuedAction::Command(ref action)
+                        if (self.capabilities.performance_only && !action.performance())
+                            || (closed
+                                && (*peer.closed.borrow() != Some("bye")
+                                    || !action.note_input())) => {}
                     QueuedAction::Held(held) => {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
@@ -1260,6 +1284,7 @@ impl Core {
                             let action = self.apply(action, &device, &mut peer, session, transport);
                             if let Some(action) = action {
                                 events.push(RemoteEvent {
+                                    host_time: queued.host_time,
                                     connection,
                                     generation,
                                     action,
@@ -1278,6 +1303,15 @@ impl Core {
             }
             self.connections.insert(connection, peer);
         }
+        self.connections.retain(|&connection, peer| {
+            // A full outbound queue can close a peer during this tick. Let the next
+            // tick reconcile its pedals with those held by the other phones.
+            if !peer.is_closed() || !peer.pedals.is_empty() {
+                return true;
+            }
+            peer.release(connection, &mut events, |_, _| false);
+            false
+        });
         self.follow_controller(before, &mut events);
         self.catalog_revision = session.stamp().revision;
         if session.stamp() != before {

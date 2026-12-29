@@ -312,6 +312,129 @@ fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
 }
 
 #[test]
+fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let track = session.track_id(0).unwrap();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    static CLOCK: AtomicUsize = AtomicUsize::new(1);
+    hub.set_input_clock(|| CLOCK.fetch_add(1, Ordering::Relaxed) as u64);
+    let mut a = Socket::open(addr);
+    let welcome = a.pair(&hub);
+    let device = welcome["id"].as_str().unwrap();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(hub.set_access(device, Access::Control));
+    a.send(json!({"t":"vol","id":track,"v":0.3,"ph":1}));
+    a.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(hub.mix_previews().len(), 1);
+    a.send(json!({"t":"vol","id":track,"v":0.2,"ph":2}));
+    a.received();
+    let mut caps = HostCapabilities {
+        notes: true,
+        cc: true,
+        expression: true,
+        performance_only: true,
+        ..Default::default()
+    };
+    hub.set_host_capabilities(caps);
+    a.send(json!({"t":"on","p":60}));
+    a.send(json!({"t":"x","p":60,"d":1,"v":0.5}));
+    a.send(json!({"t":"off","p":60}));
+    a.send(json!({"t":"cc","id":track,"channel":16,"cc":11,"value":88}));
+    a.send(json!({"t":"bpm","v":100}));
+    a.received();
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert!(hub.mix_previews().is_empty());
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].host_time.unwrap() < w[1].host_time.unwrap())
+    );
+    assert!(matches!(
+        events[1].action,
+        HostAction::Expression { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[3].action,
+        HostAction::ControlChange {
+            channel: 16,
+            value: 88,
+            ..
+        }
+    ));
+    a.send(json!({"t":"mute","id":track,"on":true}));
+    a.received();
+    caps.performance_only = false;
+    hub.set_host_capabilities(caps);
+    hub.tick(&mut session, &mut transport, |_| {
+        panic!("unexpected operation")
+    });
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0772_closing_between_ticks_keeps_the_last_tap_and_releases_only_that_phone() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut first = Socket::open(addr);
+    let mut second = Socket::open(addr);
+    let a = first.pair(&hub);
+    let b = second.pair(&hub);
+    assert!(hub.set_access(a["id"].as_str().unwrap(), Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    second.send(json!({"t":"on","p":60}));
+    second.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+
+    first.send(json!({"t":"on","p":60}));
+    first.send(json!({"t":"off","p":60}));
+    first.send(json!({"t":"on","p":61}));
+    first.send(json!({"t":"bpm","v":130}));
+    first.received();
+    first.close();
+    await_client_count(&hub, 1);
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.connection == a["conn"].as_u64().unwrap())
+    );
+    assert!(matches!(
+        events[0].action,
+        HostAction::NoteOn { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[1].action,
+        HostAction::NoteOff { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[2].action,
+        HostAction::NoteOn { pitch: 61, .. }
+    ));
+    assert!(matches!(
+        events[3].action,
+        HostAction::NoteOff { pitch: 61, .. }
+    ));
+    assert!(!session.can_undo());
+
+    events.clear();
+    second.send(json!({"t":"off","p":60}));
+    second.received();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_off(&events, b["conn"].as_u64().unwrap(), 60);
+}
+
+#[test]
 fn cancel_disconnect_reconnect_and_revoke_release_only_the_owning_peer() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
