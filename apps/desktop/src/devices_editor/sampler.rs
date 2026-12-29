@@ -125,7 +125,8 @@ impl Editor {
         };
         let mut program = original.clone();
         let controls = Controls {
-            device: card.id,
+            card,
+            chain,
             params,
         };
         let panel = ui.push_id(("nota-sampler", stamp.generation, card.id), |ui| {
@@ -424,7 +425,8 @@ fn project_clip_selector(
 
 #[derive(Clone, Copy)]
 struct Controls<'a> {
-    device: DeviceId,
+    card: Card<'a>,
+    chain: Chain<'a>,
     params: &'a [Parameter],
 }
 
@@ -436,7 +438,7 @@ impl Controls<'_> {
     fn set(self, commands: &mut Vec<Command>, index: usize, value: f64) {
         if self.value(index) != value {
             commands.push(Command::SetDeviceParameter {
-                device: self.device,
+                device: self.card.id,
                 index,
                 value,
             });
@@ -455,6 +457,16 @@ impl Controls<'_> {
                         .labelled_by(label.id)
                 })
                 .inner;
+            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            if response.dragged() || response.drag_stopped() {
+                super::parameters::record_touch(
+                    ui,
+                    self.card,
+                    self.chain,
+                    index,
+                    Some((value, response.drag_stopped())),
+                );
+            }
             if response.changed() {
                 self.set(commands, index, value);
             }

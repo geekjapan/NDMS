@@ -120,3 +120,63 @@ fn consort_keeps_cable_slots_across_gaps_and_modulates_a_held_note() {
     assert_ne!(a, b);
     assert!(a.iter().flatten().all(|s| s.is_finite()));
 }
+
+#[test]
+fn sampler_controls_follow_the_saved_program_and_do_not_seek_the_playhead() {
+    use ndms_instruments::sampler_control_state;
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 1).unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: RATE,
+        frames: (0..4096).map(|i| [(i % 59 - 29) as f32 / 50.; 2]).collect(),
+    };
+    let sampler = json!({"sample":"synthetic.wav"});
+    let state = sampler_control_state(&sampler, &[], 14, 1. / 3.).unwrap();
+    let prepare = |bytes: &[u8]| {
+        Instrument::prepare_embedded_sampler(audio.clone(), 60, false, Some(bytes), RATE).unwrap()
+    };
+    let mut active = prepare(&state);
+    let mut reference = prepare(&state);
+    let mut a = [[0.; 2]; 256];
+    let mut b = a;
+    assert_eq!(named_automation_parameter(1, 15), Some("cutoff"));
+    assert_eq!(named_automation_parameter(1, 4), None);
+    no_allocations(|| {
+        for synth in [&mut active, &mut reference] {
+            synth.process(&mut a, &[note(0, 60, 110)]);
+        }
+        active.set_automated_parameter(0, 0.);
+        active.process(&mut a, &[]);
+        reference.process(&mut b, &[]);
+        assert!(a.iter().flatten().all(|x| *x == 0.));
+        assert!(b.iter().flatten().any(|x| x.abs() > 0.001));
+        active.set_automated_parameter(0, row.parameters[0].default);
+        active.process(&mut a, &[]);
+        reference.process(&mut b, &[]);
+        assert_eq!(a, b);
+    });
+    let mut count = 0;
+    for (index, parameter) in row.parameters.iter().enumerate() {
+        if named_automation_parameter(1, index).is_none() {
+            continue;
+        }
+        let value = if parameter.default < 0.5 { 0.79 } else { 0.21 };
+        let changed = sampler_control_state(&sampler, &state, index, value).unwrap();
+        let mut automated = prepare(&state);
+        let mut expected = prepare(&changed);
+        let events = [note(0, 60, 110), note(142, 60, 0)];
+        no_allocations(|| {
+            automated.set_automated_parameter(index, value);
+            automated.process(&mut a, &events);
+            expected.process(&mut b, &events);
+        });
+        let error = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0_f32, f32::max);
+        assert!(error < 2e-6, "{}: {error}", parameter.id);
+        count += 1;
+    }
+    eprintln!("sampler: {count} controls");
+}

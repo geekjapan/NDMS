@@ -134,6 +134,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
+        (1, _) if sampler::automatable(index) => Some(id),
         (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
@@ -156,6 +157,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
             "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
             | "drive" | "tremrate" | "phaserrate" | "phaserdepth" | "chorusmix",
         ) => Some(id),
+        (17, _) if mosaic::automatable(index) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -165,6 +167,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
 pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
+        (1 | 17, Some("release")) => (0.002, 6.),
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
         // Listen and Space can open the three-second reverb even on a dry preset.
@@ -504,11 +507,16 @@ impl Instrument {
             StateSource::Inline(state) => state,
         };
         let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
+        let node = instrument;
         let mut instrument = Self::with_device(Some(device));
         if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
         {
-            instrument.saved_controls =
-                parameter_values(registration.kind, state)?.into_boxed_slice();
+            instrument.saved_controls = if registration.kind == sampler::REGISTRATION.kind {
+                sampler::read_parameter_values(&node["sampler"], state)?
+            } else {
+                parameter_values(registration.kind, state)?
+            }
+            .into_boxed_slice();
         }
         Ok(instrument)
     }
@@ -1057,9 +1065,9 @@ pub fn instrument_mod_fx_preview(
     twin::mod_fx_preview(state, part, side, output)
 }
 
-// Only float patches whose voice state can move without moving observer writers.
+// Only instruments whose voice state can move without moving observer writers.
 fn supports_control_edits(kind: i32) -> bool {
-    matches!(kind, 0 | 2 | 5..=9 | 11 | 13..=16)
+    matches!(kind, 0..=2 | 5..=9 | 11 | 13..=17)
 }
 
 /// Validate the state portion of an otherwise identical track instrument on the control thread.
@@ -1073,11 +1081,30 @@ pub fn compatible_control_edit(
     }
     let old = load_state(before.0, before.1)?;
     let next = load_state(after.0, after.1)?;
-    if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
-        return Ok(false);
-    }
-    let old = parameter_values(kind, old.as_deref())?;
-    let next = parameter_values(kind, next.as_deref())?;
+    let (old, next) = if kind == sampler::REGISTRATION.kind {
+        let sampler = |node: &Value, bytes: Option<&[u8]>| {
+            let data = &node["sampler"];
+            sampler::read_program(
+                data,
+                bytes,
+                data["sample"].as_str().is_some_and(|path| !path.is_empty()),
+            )
+        };
+        let (program, values) = sampler(before.1, old.as_deref())?;
+        let (new_program, new_values) = sampler(after.1, next.as_deref())?;
+        if program != new_program {
+            return Ok(false);
+        }
+        (values.to_vec(), new_values.to_vec())
+    } else {
+        if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
+            return Ok(false);
+        }
+        (
+            parameter_values(kind, old.as_deref())?,
+            parameter_values(kind, next.as_deref())?,
+        )
+    };
     Ok(old
         .iter()
         .zip(next)

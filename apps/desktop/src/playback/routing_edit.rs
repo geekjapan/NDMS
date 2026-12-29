@@ -124,18 +124,24 @@ impl RoutingEdit {
                     return false;
                 }
                 let (old, next) = (&old["instrument"], &next["instrument"]);
+                let Some(kind) = crate::devices_editor::builtin_kind(DeviceKind::Instrument, old)
+                else {
+                    return false;
+                };
+                let same_source = if kind == 1 {
+                    same_except(old, next, &["state", "sampler"])
+                        && same_except(&old["sampler"], &next["sampler"], &["params"])
+                } else {
+                    same_except(old, next, &["state"])
+                };
                 old["bypassed"] != true
-                    && same_except(old, next, &["state"])
-                    && crate::devices_editor::builtin_kind(DeviceKind::Instrument, old).is_some_and(
-                        |kind| {
-                            ndms_instruments::compatible_control_edit(
-                                kind,
-                                (&self.document, old),
-                                (session.document(), next),
-                            )
-                            .unwrap_or(false)
-                        },
+                    && same_source
+                    && ndms_instruments::compatible_control_edit(
+                        kind,
+                        (&self.document, old),
+                        (session.document(), next),
                     )
+                    .unwrap_or(false)
             })
     }
 
@@ -291,6 +297,31 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(before.presentation_only(&session), index == 11);
+        }
+    }
+
+    #[test]
+    fn sampler_control_edits_require_an_unchanged_source_and_playback_geometry() {
+        let document=ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":1,"sampler":{"sample":"tone.wav"}}}]
+        })).unwrap();
+        let mut session = ProjectSession::new(document);
+        let device = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let before = RoutingEdit::before(&session);
+        for index in [15, 4] {
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetDeviceParameter {
+                        device,
+                        index,
+                        value: 0.2,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(before.instrument_controls(&session), index == 15);
         }
     }
 

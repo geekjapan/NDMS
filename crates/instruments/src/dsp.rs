@@ -246,6 +246,16 @@ impl Adsr {
         }
     }
 
+    pub fn set_sample_stage(&mut self, stage: usize, value: f32, sr: f64) {
+        match stage {
+            0 => self.attack = rate(value, 0.0005, 4., sr),
+            1 => self.decay = rate(value, 0.002, 6., sr),
+            2 => self.sustain = value,
+            3 => self.release = rate(value, 0.002, 6., sr),
+            4 | 5 => self.set_subtractive(stage, value, sr),
+            _ => {}
+        }
+    }
     pub fn tail_frames(&self) -> u64 {
         release_frames(self.release)
     }
