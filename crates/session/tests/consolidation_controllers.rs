@@ -545,3 +545,54 @@ fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
             .all(|lane| lane["ctl"] != 2)
     );
 }
+
+#[test]
+fn a_flattened_loop_renders_like_the_measured_nota_clip() {
+    let mut source = with_envelopes();
+    source["loop"] = json!({"begin":1,"end":2,"offset":0.25});
+    let project = |clip: Value| {
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "master":{"automation":[{"target":6,"points":[
+                    {"beat":0,"value":120},{"beat":4,"value":150},{"beat":6,"value":90}
+                ]}]},
+                "tracks":[{"type":1,"instrument":{"kind":11},"midiClips":[clip]}]
+            }))
+            .unwrap()
+    };
+    let notes: Vec<_> = [0.25, 1.25, 2.25, 3.25]
+        .into_iter()
+        .map(|start| json!({"pitch":60,"start":start,"length":0.25,"velocity":0.440561324358}))
+        .collect();
+    let reference = project(json!({
+        "startBeat":2,"lengthBeats":4,"notes":notes,
+        "controllers":[
+            {"ctl":1,"beats":[0,4],"values":[0,1],"curves":[0.5,0]},
+            {"ctl":64,"beats":[0.5,3.5],"values":[0.625,0]},
+            {"ctl":74,"beats":[3.75],"values":[0.8]},
+            {"ctl":128,"beats":[0.5,2,4],"values":[-0.75,0.5,0]},
+            {"ctl":129,"beats":[1.5,3.5,4],"values":[0.2,0.8,0.8],"curves":[-0.5,0,0]}
+        ],
+        "volumeEnvelope":[{"beat":0,"value":0.25,"curve":0.5},{"beat":4,"value":1}]
+    }));
+    let mut session = ProjectSession::new(project(source));
+    consolidate(&mut session, 2., 6.);
+    let render = |doc: &ProjectDocument, block| {
+        ndms_engine::Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(151_000, block)
+            .unwrap()
+            .frames
+    };
+    for block in [23, 128, 257] {
+        let expected = render(&reference, block);
+        let actual = render(session.document(), block);
+        assert!(expected.iter().any(|x| x[0].abs() > 0.01));
+        assert_eq!(expected.len(), 151_000);
+        assert_eq!(expected.len(), actual.len());
+        for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(got, want, "block {block} frame {i}");
+        }
+    }
+}
