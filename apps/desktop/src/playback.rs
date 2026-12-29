@@ -35,6 +35,7 @@ mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
 mod scene_capture;
+mod scene_clock;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
@@ -937,6 +938,7 @@ pub struct Playback {
     studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
+    scene_clock: Option<scene_clock::Pending>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
@@ -3500,6 +3502,9 @@ impl Playback {
         }
         if update_transport_snapshot(&mut self.snapshot, snapshot) {
             self.transport_epoch = self.transport_epoch.wrapping_add(1);
+        }
+        if let Some(clock) = output.control().take_scene_clock() {
+            scene_clock::Pending::add(&mut self.scene_clock, clock, session);
         }
         if self
             .routing_release
