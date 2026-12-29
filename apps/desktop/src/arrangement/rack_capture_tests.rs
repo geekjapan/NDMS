@@ -149,7 +149,7 @@ fn f1858_freeze_restores_rack_instrument_offline_with_latency_and_tail() {
                 .as_ref()
                 .unwrap()
                 .message
-                .contains("unavailable for freeze")
+                .contains("Approve active rack plug-ins")
         );
         approve(&mut ui, request, binary.clone());
         freeze(&mut ui);
@@ -209,7 +209,7 @@ fn assert_blocked(ui: &mut Harness, expected: &str) {
 fn f1858_no_approval_blocks_both_operations_before_host_start() {
     let (mut ui, _) = rack_project(true, PluginId::Vst2(42), vec![]);
     bounce_tests::select_range(&mut ui, "Rack", 3., 1.);
-    assert_blocked(&mut ui, "unavailable for freeze");
+    assert_blocked(&mut ui, "Approve active rack plug-ins");
 }
 
 fn approve(ui: &mut Harness, request: RackHostedRequest, binary: ApprovedBinary) {
@@ -287,7 +287,7 @@ fn f1858_effect_in_an_instrument_slot_cannot_commit_a_silent_capture() {
     let (mut ui, request) = rack_project(false, id, state(id, &binary, 0.25));
     bounce_tests::select_range(&mut ui, "Rack", 1., 2.);
     approve(&mut ui, request, binary);
-    assert_blocked(&mut ui, "invalid hosted insert binding");
+    assert_blocked(&mut ui, "cannot be used as an instrument");
 }
 
 #[test]
@@ -338,7 +338,7 @@ fn f1858_pad_voice_and_effect_need_independent_approval_and_both_restore() {
     ready(&mut ui);
     bounce_tests::select_range(&mut ui, "Rack", 1., 2.);
     approve(&mut ui, request, voice);
-    assert_blocked(&mut ui, "unavailable for freeze");
+    assert_blocked(&mut ui, "Approve active rack plug-ins");
     request.address.slot = Some(0);
     request.plugin = plugin;
     approve(&mut ui, request, gain);

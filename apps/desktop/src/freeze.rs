@@ -394,7 +394,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                         self.end_frame,
                         self.sample_rate,
                         cancel,
-                        |doc, rate| plan.prepare_offline(doc, rate, cancel),
+                        |doc, rate| plan.prepare_capture(doc, rate, cancel),
                         report,
                     )
                 }
@@ -404,7 +404,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                 )))]
                 {
                     return Err(Failure::Blocked(
-                        "Hosted plug-in freeze is unavailable on this platform.",
+                        "Offline plug-in rendering is unavailable on this platform.",
                     ));
                 }
             } else {
@@ -479,11 +479,13 @@ pub(super) fn validate_racks(
             RackKind::Audio => audio_budget.read(doc, kind, reference),
             _ => ndms_racks::read_state(doc, kind, reference),
         }
-        .map_err(|_| "A track rack could not be read for freeze.")?;
+        .map_err(|_| "A rack on this track could not be read.")?;
         if rack_has_unavailable_device(&state, None, &|address, id| {
             kind != RackKind::Midi && approved(rack, address, id)
         }) {
-            return Err("A rack contains an active device unavailable for freeze.");
+            return Err(
+                "Approve active rack plug-ins and disable unsupported devices before rendering.",
+            );
         }
     }
     Ok(())
@@ -543,7 +545,7 @@ impl Desktop {
         };
         let changing_playback = self.playback.playing || self.playback.preparing;
         let capture_block = if changing_playback {
-            Some("Stop playback before freezing tracks.")
+            Some("Stop playback before rendering tracks.")
         } else if self
             .workspace
             .as_ref()

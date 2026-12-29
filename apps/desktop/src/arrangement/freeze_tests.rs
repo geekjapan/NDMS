@@ -580,14 +580,9 @@ fn f0372_unavailable_nested_device_blocks_the_whole_selected_batch() {
     assert!(manifest(&ui)["tracks"][0]["frozenState"].is_null());
     assert!(manifest(&ui)["tracks"][1]["frozenState"].is_null());
     assert!(!ui.workspace().session.can_undo());
-    assert!(
-        ui.app
-            .notice
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("A rack contains an active device unavailable for freeze.")
-    );
+    assert!(ui.app.notice.as_ref().unwrap().message.contains(
+        "Approve active rack plug-ins and disable unsupported devices before rendering."
+    ));
 }
 
 #[test]

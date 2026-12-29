@@ -171,14 +171,14 @@ impl Desktop {
                             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
                         ))]
                         return bounce.render(cancel, progress, |doc, rate| {
-                            plan.prepare_offline(doc, rate, cancel)
+                            plan.prepare_capture(doc, rate, cancel)
                         });
                         #[cfg(not(any(
                             unix,
                             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
                         )))]
                         return Err(Failure::Blocked(
-                            "Hosted plug-in freeze is unavailable on this platform.",
+                            "Offline plug-in rendering is unavailable on this platform.",
                         ));
                     }
                     bounce.render(cancel, progress, |doc, rate| {

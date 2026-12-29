@@ -1381,7 +1381,9 @@ impl Language {
             "Finish recording before changing freeze state." => {
                 "フリーズ状態を変更するには録音を終了してください。"
             }
-            "Stop playback before freezing tracks." => "フリーズするには再生を停止してください。",
+            "Stop playback before rendering tracks." => {
+                "トラックをレンダリングするには再生を停止してください。"
+            }
             "Another operation is in progress." => "別の処理を実行中です。",
             "Waiting for the arrangement to load…" => "アレンジメントの読み込み中…",
             "There are no arrangement clips to freeze." => {
@@ -1390,20 +1392,20 @@ impl Language {
             "The arrangement is too long to freeze." => {
                 "アレンジメントが長すぎるためフリーズできません。"
             }
-            "Approve active hosted plug-ins before freezing this track." => {
-                "フリーズするには、有効なプラグインを承認してください。"
+            "Approve active hosted plug-ins before rendering this track." => {
+                "レンダリングするには、有効なプラグインを承認してください。"
             }
-            "Approve active Custom DSP before freezing this track." => {
-                "フリーズするには、有効な Custom DSP を承認してください。"
+            "Approve active Custom DSP before rendering this track." => {
+                "レンダリングするには、有効な Custom DSP を承認してください。"
             }
-            "A track rack could not be read for freeze." => {
-                "フリーズに必要なトラックのラックを読み込めませんでした。"
+            "A rack on this track could not be read." => {
+                "このトラックのラックを読み込めませんでした。"
             }
-            "A rack contains an active device unavailable for freeze." => {
-                "ラックにフリーズで利用できない有効なデバイスがあります。"
+            "Approve active rack plug-ins and disable unsupported devices before rendering." => {
+                "ラック内の有効なプラグインを承認し、未対応のデバイスは無効にしてください。"
             }
-            "Hosted plug-in freeze is unavailable on this platform." => {
-                "このプラットフォームではプラグインをフリーズできません。"
+            "Offline plug-in rendering is unavailable on this platform." => {
+                "このプラットフォームではプラグインのオフラインレンダリングができません。"
             }
             "Cancel export" => "書き出しをキャンセル",
             "Preparing export…" => "書き出しを準備中…",
