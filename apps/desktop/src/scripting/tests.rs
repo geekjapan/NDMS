@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod watch;
 
 pub(super) fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {

@@ -63,7 +63,7 @@ fn poll(
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_drives_meter_and_section_listeners() {
     let (_root, _, mut session) = fixture(
         br#"
@@ -101,7 +101,7 @@ fn approved_event_watch_drives_meter_and_section_listeners() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_disables_only_the_repeatedly_failing_listener() {
     let (_root, _, mut session) = fixture(
         br#"
@@ -127,7 +127,7 @@ fn approved_event_watch_disables_only_the_repeatedly_failing_listener() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
     let (_root, _, mut session) = fixture(
         br#"
@@ -175,7 +175,7 @@ fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_reports_midi_selection_and_accepted_session_launches() {
     use crate::{Workspace, arrangement::Selection, studio::StudioPlayback};
     let (_root,_,session)=fixture(br#"
@@ -253,7 +253,7 @@ fn approved_event_watch_reports_midi_selection_and_accepted_session_launches() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_overlays_survive_an_unrelated_keep_and_user_edit() {
     use ndms_remote::Fader;
     let (_root, _, mut session) = fixture(
@@ -298,7 +298,7 @@ fn approved_event_watch_overlays_survive_an_unrelated_keep_and_user_edit() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_transport_edge() {
     let (_root, _, mut session) = fixture(
         br#"
@@ -339,11 +339,51 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
     assert_eq!(session.document().manifest()["transport"]["bpm"], 150.);
 }
 
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn transport_stop_restores_playback_before_previewing_the_stop_handler() {
+    use ndms_remote::Fader;
+    let (_root,_,mut session) = fixture(br#"
+        on("transportStart",()=>nota.set_track_volume({trackId:nota.get_overview().tracks[0].id,volume:0.25}));
+        on("transportStop",()=>nota.set_track_pan({trackId:nota.get_overview().tracks[0].id,pan:0.75}));
+    "#);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: ndms_session::TrackKind::Audio,
+                name: "Input".into(),
+            }],
+        )
+        .unwrap();
+    session.replace(session.document().clone());
+    let track = session.track_id(0).unwrap();
+    let original = session.document().manifest().clone();
+    let (mut panel, ctx) = start(&mut session);
+    poll(&mut panel, &mut session, &ctx, false, 0.).unwrap();
+    poll(&mut panel, &mut session, &ctx, true, 0.).unwrap();
+    assert_eq!(
+        panel.mix_previews(&session),
+        &[(Fader::Volume(track), 0.25)]
+    );
+    poll(&mut panel, &mut session, &ctx, false, 2.).unwrap();
+    assert_eq!(panel.mix_previews(&session), &[(Fader::Pan(track), 0.75)]);
+    poll(&mut panel, &mut session, &ctx, true, 3.).unwrap();
+    assert_eq!(
+        panel.mix_previews(&session),
+        &[(Fader::Volume(track), 0.25)]
+    );
+    panel.stop_event_watch();
+    assert!(panel.mix_previews(&session).is_empty());
+    assert_eq!(&original, session.document().manifest());
+    assert!(!session.can_undo());
+}
+
 #[path = "value_watch.rs"]
 mod value_watch;
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
     use egui::accesskit::{Action, ActionRequest, Role};
 

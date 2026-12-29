@@ -238,7 +238,10 @@ impl EventWatch {
                 )
             };
             self.pending.retain(|run| external(run.slot));
-            self.active = self.active.filter(|slot| external(*slot));
+            self.active = self.active.filter(|slot| {
+                external(*slot)
+                    && (playing || self.listener.listeners()[*slot].on_stop == StopMode::Keep)
+            });
         }
         self.playback
             .tick(playing, beat, session_clock, |event, payload| {
@@ -635,9 +638,6 @@ impl ScriptPanel {
                     .listener
                     .apply_event(&host, session, staged)
                     .map_err(|error| error.to_string())?;
-                if watch.playback.playing == Some(false) {
-                    watch.listener.clear_preview();
-                }
                 watch.refresh(session)?;
                 Ok(Completion::run(outcome, session.stamp() != before))
             });

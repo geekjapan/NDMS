@@ -39,7 +39,7 @@ fn tick(panel: &mut ScriptPanel, session: &mut ProjectSession, ctx: &Context) ->
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_macro_watch_uses_stable_track_and_explicit_keys() {
     let (_root, source, mut session) = project();
     let track = session.track_id(TRACK).unwrap();
@@ -91,7 +91,7 @@ fn approved_macro_watch_uses_stable_track_and_explicit_keys() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_param_watch_tracks_audio_slots_and_drops_stale_results() {
     let (_root, source, mut session) = project();
     let track = session.track_id(TRACK).unwrap();
@@ -188,7 +188,7 @@ fn approved_param_watch_tracks_audio_slots_and_drops_stale_results() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn desktop_panel_poll_dispatches_watched_edits_and_rejects_changed_source() {
     use crate::{Action, Desktop, Workspace};
 
