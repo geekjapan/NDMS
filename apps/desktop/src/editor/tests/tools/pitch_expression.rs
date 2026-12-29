@@ -505,9 +505,9 @@ fn mpe_bend_and_pressure_are_drawn_in_note_time_and_semitones() {
         }
         let frame = roll.frame(Vec::new()).0;
         for color in if selected {
-            vec![AMBER, BASE]
+            vec![themed(AMBER), themed(BASE)]
         } else {
-            vec![INK]
+            vec![themed(INK)]
         } {
             assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
                 Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color)
@@ -555,7 +555,7 @@ fn mpe_short_notes_hold_a_single_value_across_the_visible_note_width_under_load(
         .iter()
         .filter(|shape| {
             matches!(&shape.shape,
-                Shape::Path(line) if line.stroke.color == egui::epaint::ColorMode::Solid(INK)
+                Shape::Path(line) if line.stroke.color == egui::epaint::ColorMode::Solid(themed(INK))
                     && (line.points.last().unwrap().x - line.points[0].x - 3.).abs() < 0.01
                     && line.points.iter().all(|point| point.y == line.points[0].y)
             )
@@ -575,7 +575,7 @@ fn selected_expression_note(frame: &egui::FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == AMBER && r.rect.width() > 100. => Some(r.rect),
+            Shape::Rect(r) if r.fill == themed(AMBER) && r.rect.width() > 100. => Some(r.rect),
             _ => None,
         })
         .expect("selected note")
@@ -599,7 +599,9 @@ fn mpe_lane_drag_previews_in_roll_time_and_commits_once_on_release() {
         .iter()
         .find_map(|s| match &s.shape {
             Shape::Rect(r)
-                if r.fill == WELL && r.rect.height() > 20. && r.rect.top() > note.bottom() =>
+                if r.fill == themed(WELL)
+                    && r.rect.height() > 20.
+                    && r.rect.top() > note.bottom() =>
             {
                 Some(r.rect)
             }

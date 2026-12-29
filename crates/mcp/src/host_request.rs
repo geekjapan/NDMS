@@ -439,9 +439,22 @@ type MidiEffectReader = dyn Fn(
 
 pub(crate) type MidiEffectView = (Stamp, Arc<MidiEffectReader>);
 
+type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+    + Send
+    + Sync;
+
+/// Scopes of the top-level instruments in the running graph.
+#[derive(Clone)]
+pub(crate) struct InstrumentView {
+    pub stamp: Stamp,
+    pub playing: bool,
+    pub read: Arc<InstrumentReader>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
     pub midi_effects: Option<MidiEffectView>,
+    pub instruments: Option<InstrumentView>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,

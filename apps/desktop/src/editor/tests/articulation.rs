@@ -112,12 +112,9 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
         );
     }
     let colour_frame = frame(&session, vec![]).0;
-    assert!(
-        colour_frame
-            .shapes
-            .iter()
-            .any(|entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == DANGER))
-    );
+    assert!(colour_frame.shapes.iter().any(
+        |entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == themed(DANGER))
+    ));
     let notes: Vec<_> = colour_frame
         .shapes
         .iter()

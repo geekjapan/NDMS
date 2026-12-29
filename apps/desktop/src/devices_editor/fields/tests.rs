@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{
     self, CentralPanel, Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
     accesskit::{Action as Act, Node, Role},
+    epaint::{ClippedShape, Primitive},
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, TrackId};
@@ -17,6 +18,7 @@ use crate::{
         DeviceEditor, device_name, effect_panel::tests::key, parameters::capture_cv_control,
         registered_slug, tests as editor,
     },
+    theme,
 };
 
 const PHYSICAL: i32 = 2;
@@ -30,6 +32,7 @@ struct Rig {
     kind: i32,
     width: f32,
     hovered: Option<usize>,
+    paint: Vec<ClippedShape>,
 }
 
 impl Rig {
@@ -56,6 +59,7 @@ impl Rig {
             kind,
             width,
             hovered: None,
+            paint: vec![],
         };
         rig.click(&device_name(
             registered_slug(DeviceKind::Instrument, kind).unwrap(),
@@ -152,6 +156,7 @@ impl Rig {
             },
         );
         self.hovered = hovered.map(|(index, _)| index);
+        self.paint = output.shapes;
         let tree = output.platform_output.accesskit_update.unwrap();
         (
             tree.nodes.into_iter().map(|(_, node)| node).collect(),
@@ -640,4 +645,48 @@ fn aurora_pitch_wheel_bends_while_held_and_springs_back() {
         assert_eq!(frame(&mut rig, false), (resting.to_owned(), 0.0));
         assert_eq!(rig.session().document().manifest(), &before);
     }
+}
+
+#[test]
+fn the_three_cards_paint_no_stock_colour_on_a_light_palette() {
+    let stock = [
+        ("WELL", theme::WELL),
+        ("LINE", theme::LINE),
+        ("GRID", theme::GRID),
+        ("INK", theme::INK),
+        ("MUTED", theme::MUTED),
+        ("SUBTLE", theme::SUBTLE),
+        ("SELECTED", theme::SELECTED),
+        ("AMBER", theme::AMBER),
+    ];
+    let mut found = BTreeSet::new();
+    for kind in [PHYSICAL, AURORA, BASS] {
+        let mut rig = Rig::new(kind, 900.0);
+        theme::apply_appearance(
+            &rig.ctx,
+            false,
+            theme::Appearance {
+                color_mode: theme::ColorMode::Light,
+                ..Default::default()
+            },
+        );
+        for clicks in pages(kind) {
+            for label in *clicks {
+                rig.click(label);
+            }
+            rig.frame(vec![]);
+            let shapes = std::mem::take(&mut rig.paint);
+            for clipped in rig.ctx.tessellate(shapes, 1.0) {
+                let Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                for (name, color) in stock {
+                    if mesh.vertices.iter().any(|vertex| vertex.color == color) {
+                        found.insert((kind, *clicks, name));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(found, BTreeSet::new());
 }

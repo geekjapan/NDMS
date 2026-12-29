@@ -361,8 +361,8 @@ fn draw(
     ui.painter().rect(
         rect,
         3,
-        theme::WELL,
-        Stroke::new(1.0, theme::LINE),
+        theme::color(theme::WELL),
+        Stroke::new(1.0, theme::color(theme::LINE)),
         StrokeKind::Inside,
     );
     let plot = rect.shrink2(egui::vec2(8.0, 12.0));
@@ -374,7 +374,7 @@ fn draw(
         painter.hline(
             rect.x_range(),
             egui::lerp(plot.y_range(), step as f32 * 0.25),
-            Stroke::new(1.0, theme::GRID),
+            Stroke::new(1.0, theme::color(theme::GRID)),
         );
     }
     let mut ratios = mine
@@ -399,12 +399,12 @@ fn draw(
                 painter.vline(
                     x,
                     y(amplitude / max)..=plot.bottom(),
-                    Stroke::new(1.0, theme::SUBTLE.gamma_multiply(0.4)),
+                    Stroke::new(1.0, theme::color(theme::SUBTLE).gamma_multiply(0.4)),
                 );
             }
         }
     }
-    let ink = if dim { theme::SUBTLE } else { theme::INK };
+    let ink = theme::color(if dim { theme::SUBTLE } else { theme::INK });
     let ring0 = mine[0][2].max(1e-3);
     for (index, &[ratio, amplitude, ring]) in mine.iter().enumerate() {
         if in_band(ratio) && amplitude >= 0.02 * mine_peak {

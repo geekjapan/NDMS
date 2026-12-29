@@ -234,7 +234,7 @@ pub struct MidiPlayer {
     pending_edit: Option<u64>,
     articulation: articulation::State,
     indexed_seam: Option<u64>,
-    session_seam: bool,
+    arrangement_seam: bool,
     restore_articulation: bool,
     changes: Vec<(SlotChange, Option<SlotCapture>)>,
     position: u64,
@@ -280,7 +280,7 @@ impl MidiPlayer {
             pending_edit: None,
             articulation,
             indexed_seam: None,
-            session_seam: false,
+            arrangement_seam: false,
             restore_articulation: false,
             changes: Vec::with_capacity(count.saturating_mul(4)),
             position: 0,
@@ -1247,7 +1247,7 @@ impl MidiPlayer {
 
     pub fn seek_with_phase(&mut self, frame: u64, phase: f64) {
         self.indexed_seam = None;
-        self.session_seam = false;
+        self.arrangement_seam = false;
         self.restore_articulation = false;
         self.return_to_arrangement();
         self.reset = Some(Reset::Seek);
@@ -1267,7 +1267,7 @@ impl MidiPlayer {
         self.return_to_arrangement();
         self.set_arrangement_position(landing, phase);
         self.restore_articulation = false;
-        self.session_seam = true;
+        self.arrangement_seam = true;
         self.indexed_seam = indexed_seam;
     }
 
@@ -1386,7 +1386,7 @@ impl MidiPlayer {
         if let Some(follow) = &mut self.scene_follow {
             follow.beat += delta;
         }
-        self.session_seam = true;
+        self.arrangement_seam = true;
         (beat, delta)
     }
 
@@ -1411,6 +1411,7 @@ impl MidiPlayer {
         self.chase.fill(false);
         self.articulation.clear();
         self.indexed_seam = None;
+        self.arrangement_seam = false;
         self.restore_articulation = true;
         self.reset = None;
         self.set_arrangement_position(frame, phase);
@@ -1611,7 +1612,8 @@ impl MidiPlayer {
                 }
             }
 
-            if std::mem::take(&mut self.session_seam) {
+            let seam = std::mem::take(&mut self.arrangement_seam);
+            if seam {
                 self.articulation
                     .end_pass(|track| matches!(self.sources[track], Source::Arrangement));
                 for (source, chase) in self.sources.iter().zip(&mut self.chase) {
@@ -1834,6 +1836,9 @@ impl MidiPlayer {
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {
+                        if !seam {
+                            track.schedule_loop_resets(&clock, &mut sink)?;
+                        }
                         if chase
                             && track.arrangements.iter().any(|clip| {
                                 clip.active && clip.start <= beat && beat < clip.start + clip.length

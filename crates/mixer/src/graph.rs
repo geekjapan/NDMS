@@ -9,7 +9,7 @@ use serde_json::Value;
 mod monitor;
 
 use crate::{
-    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceLatency,
+    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceTiming,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
     pan::{Pan, PanFade, PanLaw},
@@ -32,6 +32,7 @@ pub(crate) struct Graph {
     pub law: PanLaw,
     pub main: usize,
     pub main_input: usize,
+    pub flat_main_latency: Option<usize>,
     pub cue: usize,
     tracks: Vec<usize>,
     pub group_descendants: Vec<Vec<usize>>,
@@ -135,6 +136,7 @@ pub(crate) enum Operation {
         id: EffectId,
         lanes: Vec<ParameterLane>,
     },
+    Compensation,
     Fader(Fader),
 }
 
@@ -523,7 +525,7 @@ impl Connections {
                 let destination = &strips[target];
                 if destination.kind != Kind::Instrument {
                     targets[index].push(target);
-                } else if !matches!(destination.source_latency, SourceLatency::Frozen(_)) {
+                } else if !destination.source_latency.frozen() {
                     return Err(MixerError::InvalidSetting(format!(
                         "instrument track {target} cannot receive Main audio"
                     )));
@@ -617,18 +619,25 @@ impl Graph {
         doc: &Value,
         block: usize,
         per_insert: bool,
-        source_latency: impl FnMut(usize) -> SourceLatency,
+        source_latency: impl FnMut(usize) -> SourceTiming,
         latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let Manifest {
             mut strips,
-            main_routing,
+            flat_latency,
             law,
             cue_gain,
         } = Manifest::read(doc, per_insert, source_latency, latency)?;
-        let mut connections = Connections::new(&strips, main_routing)?;
+        let mut connections = Connections::new(&strips, flat_latency.is_none())?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
+            flat_main_latency: flat_latency
+                .map(|frames| {
+                    frames
+                        .checked_add(strips[master_index].latency)
+                        .ok_or(MixerError::LatencyOverflow)
+                })
+                .transpose()?,
             stages: Vec::with_capacity(
                 1 + strips.len() * 2
                     + strips
@@ -689,6 +698,20 @@ impl Graph {
                 );
                 wet = effect;
             }
+            // Nota's ordinary path clocks one delay after inserts, shared by the
+            // capture tap, Cue, pre-fader sends and the fader. Prints already contain it.
+            if let Some(max_latency) = flat_latency
+                && strip.kind != Kind::Master
+                && !strip.source_latency.frozen()
+                && strip.latency < max_latency
+            {
+                let frames = (max_latency - strip.latency).min(u16::MAX as usize);
+                let compensated = builder.stage(Operation::Compensation, frames);
+                let mut input = Input::new(wet);
+                input.delay = Delay::new(frames)?;
+                builder.connect(compensated, input);
+                wet = compensated;
+            }
             automated |= strip.volume.is_automated() || strip.pan.is_automated();
             let post = builder.stage(
                 Operation::Fader(Fader {
@@ -725,7 +748,7 @@ impl Graph {
             let strip = &strips[source];
             let tap = taps[source];
             if let Some(target) = strip.main
-                && !matches!(strips[target].source_latency, SourceLatency::Frozen(_))
+                && !strips[target].source_latency.frozen()
             {
                 let mut input = Input::new(tap.post);
                 input.capture_allowed = connections.routes_without_solo(&strips, source, target);
@@ -828,13 +851,14 @@ impl Graph {
                 .map(|from| depth[from])
                 .max()
                 .unwrap_or(0);
-            let batch = matches!(stage.operation, Operation::Effect { id, .. } if eligible(id));
-            if !batch {
-                let stream = match stage.operation {
-                    Operation::Source(..) => 0,
-                    Operation::Fader(..) => 1,
-                    Operation::Effect { .. } => 2,
-                };
+            let (batch, stream) = match stage.operation {
+                Operation::Source(..) => (false, Some(0)),
+                Operation::Fader(..) => (false, Some(1)),
+                Operation::Effect { id, .. } if eligible(id) => (true, None),
+                Operation::Effect { .. } => (false, Some(2)),
+                Operation::Compensation => (false, None),
+            };
+            if let Some(stream) = stream {
                 level = level.max(previous[stream]);
                 previous[stream] = level;
             }
@@ -897,7 +921,11 @@ impl Graph {
                     visited[input.from] = true;
                 }
                 if !input.enabled && input.capture_allowed {
-                    let delay = stage.arrival - self.stages[input.from].arrival;
+                    let delay = if self.flat_main_latency.is_some() {
+                        0
+                    } else {
+                        stage.arrival - self.stages[input.from].arrival
+                    };
                     capture.inputs.push((to, slot, Delay::new(delay)?));
                 }
             }
@@ -1012,6 +1040,7 @@ impl Graph {
 struct Builder {
     stages: Vec<Stage>,
     block: usize,
+    flat_main_latency: Option<usize>,
 }
 
 impl Builder {
@@ -1099,6 +1128,7 @@ impl Builder {
             waves: Vec::new(),
             main: positions[main],
             main_input: positions[main_input],
+            flat_main_latency: self.flat_main_latency,
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
             group_descendants: Vec::new(),
@@ -1137,28 +1167,26 @@ impl Builder {
                 // Mute and solo gate audio without changing the latency of an authored route.
                 arrival = arrival.max(ready[input.from].arrival);
             }
-            for key in stage
-                .key
-                .iter_mut()
-                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
-            {
+            for (_, key) in stage.keys_mut() {
                 key.from = key.from.map(|from| positions[from]);
-                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                if self.flat_main_latency.is_none()
+                    && let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none())
+                {
                     arrival = arrival.max(ready[from].arrival);
                 }
             }
-            for key in stage
-                .key
-                .iter_mut()
-                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
-            {
-                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
-                    key.delay = Delay::new(arrival - ready[from].arrival)?;
+            // Only Main aligns incoming paths. Ordinary groups and returns
+            // accumulate their own delays, so arrival bounds the last output.
+            if self.flat_main_latency.is_none() {
+                for (_, key) in stage.keys_mut() {
+                    if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                        key.delay = Delay::new(arrival - ready[from].arrival)?;
+                    }
                 }
-            }
-            for input in &mut stage.inputs {
-                if input.enabled {
-                    input.delay = Delay::new(arrival - ready[input.from].arrival)?;
+                for input in &mut stage.inputs {
+                    if input.enabled {
+                        input.delay = Delay::new(arrival - ready[input.from].arrival)?;
+                    }
                 }
             }
             if own_source {

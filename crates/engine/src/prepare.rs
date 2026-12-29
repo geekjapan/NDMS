@@ -12,7 +12,7 @@ use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_mixer::{Automation, Mixer, Point, SourceLatency};
+use ndms_mixer::{Automation, Mixer, Point, SourceLatency, SourceTiming};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
@@ -57,6 +57,36 @@ impl FrozenAudio {
 
 /// Track index, rendered PCM and the cumulative latency from the optional FRT1 footer.
 pub type FrozenPlaybackSource = (usize, Arc<Audio<f64>>, Option<usize>);
+
+/// Render-rate PCM with a known delay, or saved captures whose FRT1 footer may be absent.
+#[derive(Default)]
+pub struct FrozenPlaybackSources(pub(crate) Vec<FrozenPlaybackSource>);
+
+impl<I: IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>> From<I> for FrozenPlaybackSources {
+    fn from(prints: I) -> Self {
+        Self(
+            prints
+                .into_iter()
+                .map(|(index, audio, delay)| (index, audio, Some(delay)))
+                .collect(),
+        )
+    }
+}
+
+impl FrozenPlaybackSources {
+    /// Preserve the difference between legacy PCM and an explicit zero-frame delay.
+    pub fn from_states<'a>(
+        states: impl IntoIterator<Item = (usize, &'a Frozen)>,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> Result<Self, RenderError> {
+        states
+            .into_iter()
+            .map(|(index, state)| state.playback_source(index, tempo, rate))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
 
 impl Frozen {
     pub fn playback_source(
@@ -187,8 +217,10 @@ pub(super) fn renderer(
         let track_type = setting::<i32>(track, "type", 0)?;
         if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration =
-                duration.max(audio.frames().len().saturating_sub(latency.unwrap_or(0)) as u64);
+            let latency = match latency {
+                Some(_) => SourceLatency::Frozen(latency).into(),
+                None => legacy_print_timing(track, sample_rate),
+            };
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -586,13 +618,34 @@ pub(super) fn renderer(
         MIX_FRAMES,
         |index| match &prepared[index] {
             TrackSource::Instrument(source) => {
-                SourceLatency::Live(source.instrument.latency_frames())
+                SourceLatency::Live(source.instrument.latency_frames()).into()
             }
-            TrackSource::Frozen { latency, .. } => SourceLatency::Frozen(*latency),
-            _ => SourceLatency::Live(0),
+            TrackSource::Frozen { latency, .. } => *latency,
+            _ => SourceLatency::Live(0).into(),
         },
         |id| effects.latency(id),
     )?;
+    // A legacy capture can be shorter than its retained chain delay. Subtract
+    // the baked delay from the route, never from the available PCM.
+    let timeline_overflow =
+        || RenderError::InvalidSetting("insert tail exceeds the timeline".into());
+    let output_latency = mixer.output_latency();
+    if duration > 0 {
+        duration = duration
+            .checked_add(output_latency as u64)
+            .ok_or_else(timeline_overflow)?;
+    }
+    for source in &prepared {
+        if let TrackSource::Frozen { audio, latency } = source
+            && !audio.frames().is_empty()
+        {
+            let remaining = output_latency.saturating_sub(latency.frames());
+            let end = (audio.frames().len() as u64)
+                .checked_add(remaining as u64)
+                .ok_or_else(timeline_overflow)?;
+            duration = duration.max(end);
+        }
+    }
     if duration > 0 {
         let tail = effects.tail_frames();
         duration = if tail == u64::MAX {
@@ -600,12 +653,7 @@ pub(super) fn renderer(
             // still rejects an unbounded timeline.
             u64::MAX
         } else {
-            duration
-                .checked_add(mixer.main_latency() as u64)
-                .and_then(|frames| frames.checked_add(tail))
-                .ok_or_else(|| {
-                    RenderError::InvalidSetting("insert tail exceeds the timeline".into())
-                })?
+            duration.checked_add(tail).ok_or_else(timeline_overflow)?
         };
     }
     let (streams, streaming_observer) = audio_by_path.start()?;
@@ -709,6 +757,21 @@ pub(super) fn loop_window(
         start_phase: start_sample - start as f64,
         end_sample,
     }))
+}
+
+// DeviceOps::trackLatency falls back to the retained chain for pre-FRT1 prints.
+// Consult only self-contained built-ins. A print must remain playable without
+// opening any of its old plug-ins, custom programs or external state files.
+fn legacy_print_timing(track: &Value, sample_rate: f64) -> SourceTiming {
+    let frames = track["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|device| device["state"].is_null())
+        .filter_map(|device| ndms_effects::Effect::prepare(device, sample_rate, MIX_FRAMES).ok())
+        .map(|effect| effect.latency_frames())
+        .fold(0, usize::saturating_add);
+    SourceTiming::legacy_print(frames)
 }
 
 fn without_frozen_inserts(

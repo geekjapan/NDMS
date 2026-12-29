@@ -374,6 +374,7 @@ register_instruments! {
 }
 
 pub struct Instrument {
+    kind: Option<i32>,
     device: Option<Box<dyn VoiceEngine>>,
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
@@ -410,6 +411,7 @@ impl Instrument {
             .and_then(VoiceEngine::mosaic_readback)
             .cloned();
         Self {
+            kind: None,
             device,
             control_values: Box::default(),
             actions: None,
@@ -588,6 +590,7 @@ impl Instrument {
         };
         let node = instrument;
         let mut instrument = Self::with_device(Some(device));
+        instrument.kind = Some(registration.kind);
         if registration.kind == grain::REGISTRATION.kind {
             instrument.control_values =
                 Box::new(grain::Grain::parameters(&node["sampler"], state)?);
@@ -924,7 +927,8 @@ impl Instrument {
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
         if self.scope.is_none() {
             let device = self.device.as_mut()?;
-            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_ref()));
+            let scope = device.synth_scope()?;
+            self.scope = Some(ScopeTiming::new(self.kind, scope, device.as_ref()));
         }
         Some(self.scope.as_ref()?.readback())
     }

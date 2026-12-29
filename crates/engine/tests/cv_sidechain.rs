@@ -22,6 +22,17 @@ fn tap(doc: &ProjectDocument, track: usize, block_size: usize) -> [[f32; 2]; FRA
 
 #[test]
 fn one_audio_signal_drives_cv_and_compressor_at_their_respective_taps() {
+    // At 48 kHz the compressor's 1 ms lookahead delays both the key's meter
+    // and the Utility tap by 48 frames on the ordinary path.
+    check_taps(false, 0.1, 240..624);
+    check_taps(true, 0.1, 128..512);
+    // The C ABI clamps release to 1 ms. With explicit Main the master adds
+    // 48 frames after this tap (176..624 in tools/reference/routing/cv_sidechain.py).
+    check_taps(false, 1.0, 240..624);
+    check_taps(true, 1.0, 128..576);
+}
+
+fn check_taps(explicit: bool, release: f32, inverted: std::ops::Range<usize>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
 
@@ -35,7 +46,7 @@ fn one_audio_signal_drives_cv_and_compressor_at_their_respective_taps() {
         .write_wav(&root.join(format!("{name}.wav")))
         .unwrap();
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "formatVersion":39,
         "tracks":[
             {"type":0,"audioClips":[{"sample":"program.wav","startBeat":0}],
@@ -44,10 +55,13 @@ fn one_audio_signal_drives_cv_and_compressor_at_their_respective_taps() {
             {"type":0,"audioClips":[{"sample":"program.wav","startBeat":0}],
              "devices":[{"builtinKind":4}]},
             {"type":0,"audioClips":[{"sample":"key.wav","startBeat":0}],
-             "modulators":[{"id":3,"kind":1,"attack":0.1,"release":0.1}],
+             "modulators":[{"id":3,"kind":1,"attack":0.1,"release":release}],
              "cvLinks":[{"source":3,"targetTrack":1,"device":0,"param":7,"base":0.4}]}
         ]
     });
+    if explicit {
+        manifest["tracks"][2]["mainOutput"] = json!(-1);
+    }
     std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
     let active = ProjectDocument::open(root).unwrap();
 
@@ -74,7 +88,7 @@ fn one_audio_signal_drives_cv_and_compressor_at_their_respective_taps() {
         assert_eq!(onset, Some(KEY_START));
         assert!(compressed[127][0] < dry_compressor[127][0] / 2.0);
         for (frame, sample) in cv.iter().enumerate() {
-            let expected_left = if (128..512).contains(&frame) {
+            let expected_left = if inverted.contains(&frame) {
                 -dry_cv[frame][0]
             } else {
                 dry_cv[frame][0]
