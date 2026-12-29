@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::transfer::Grid;
+use super::*;
+use crate::settings::Shortcut;
+use crate::theme::{DANGER, color, track_color};
+use egui::{Event, FullOutput, Key, Modifiers, Shape};
+
+const CLIP: &str = "Lead · Keys · Scene 1";
+
+fn shapes(output: &FullOutput) -> Vec<&Shape> {
+    fn flatten<'a>(shape: &'a Shape, all: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, all)),
+            shape => all.push(shape),
+        }
+    }
+    let mut all = Vec::new();
+    for shape in &output.shapes {
+        flatten(&shape.shape, &mut all);
+    }
+    all
+}
+
+/// The last painted text wins: a menu lies over the grid that repeats some of its words.
+fn text<'a>(output: &'a FullOutput, label: &str) -> &'a egui::epaint::TextShape {
+    shapes(output)
+        .into_iter()
+        .rev()
+        .find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => Some(text),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing painted text {label}"))
+}
+
+fn ink(text: &egui::epaint::TextShape) -> egui::Color32 {
+    text.override_text_color
+        .unwrap_or(text.galley.job.sections[0].format.color)
+}
+
+impl Grid {
+    fn menu_of(&mut self, cell: &str) -> FullOutput {
+        self.open_menu(cell);
+        self.output(vec![], Modifiers::NONE);
+        self.output(vec![], Modifiers::NONE)
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        self.output(
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        self.output(vec![], Modifiers::NONE);
+    }
+
+    fn pick(&mut self, cell: &str) {
+        self.click(cell);
+        self.output(vec![], Modifiers::NONE);
+    }
+
+    fn slots(&self, track: usize) -> Vec<(u64, String)> {
+        array(&self.session().document().manifest()["tracks"][track]["sessionSlots"])
+            .iter()
+            .map(|slot| {
+                (
+                    slot["scene"].as_u64().unwrap_or(0),
+                    slot["name"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn undo(&mut self) {
+        self.app.dispatch(crate::Action::Undo, &self.ctx.clone());
+        self.output(vec![], Modifiers::NONE);
+    }
+}
+
+fn assert_rows(output: &FullOutput, rows: &[&str]) {
+    let y: Vec<_> = rows.iter().map(|row| text(output, row).pos.y).collect();
+    assert!(
+        y.windows(2).all(|pair| pair[0] < pair[1]),
+        "{rows:?}: {y:?}"
+    );
+}
+
+fn assert_keys(grid: &Grid, output: &FullOutput, keys: &[(&str, Shortcut)]) {
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    for &(label, id) in keys {
+        let shown = grid.app.settings.current.label(&grid.ctx, id);
+        assert!(!shown.is_empty(), "{label}");
+        assert_eq!(
+            control(tree, label).1.keyboard_shortcut(),
+            Some(shown.as_str()),
+            "{label}"
+        );
+        let row = text(output, label).pos.y;
+        assert!(
+            shapes(output).into_iter().any(|shape| matches!(shape,
+                Shape::Text(key) if key.galley.text() == shown && (key.pos.y - row).abs() < 6.)),
+            "{label} {shown}"
+        );
+    }
+}
+
+fn assert_separated(output: &FullOutput, above: &str, below: &str) {
+    let (top, bottom) = (text(output, above).pos, text(output, below).pos);
+    assert!(
+        shapes(output).into_iter().any(|shape| matches!(shape,
+            Shape::LineSegment { points, .. }
+                if points[0].y == points[1].y
+                    && points[0].x <= top.x
+                    && points[1].x > top.x + 60.
+                    && (top.y..bottom.y).contains(&points[0].y))),
+        "no rule between {above} and {below}"
+    );
+}
+
+#[test]
+fn f1933_slot_menu_names_the_clip_and_groups_its_commands() {
+    let mut grid = Grid::new();
+    let menu = grid.menu_of(CLIP);
+    let badge = text(&menu, "Keys · Scene 1");
+    let name = text(&menu, "Lead");
+    assert!((badge.pos.y - name.pos.y).abs() < 6., "one header row");
+    let delete = text(&menu, "Delete clip");
+    assert_eq!(ink(delete), color(DANGER));
+    assert!(
+        shapes(&menu).into_iter().any(|shape| matches!(shape,
+            Shape::Path(line) if line.stroke.color == egui::epaint::ColorMode::Solid(color(DANGER))
+                && line.visual_bounding_rect().right() < delete.pos.x)),
+        "the icon shares the ink"
+    );
+    let (left, right) = (name.pos.x, badge.pos.x + badge.galley.size().x);
+    let shown = text(&menu, "Ctrl+D");
+    assert!(
+        (right - (shown.pos.x + shown.galley.size().x)).abs() < 12.,
+        "the badge lines up with the shortcut column"
+    );
+    assert!(
+        shapes(&menu).into_iter().any(|shape| matches!(shape,
+            Shape::Rect(chip) if chip.fill == track_color(0)
+                && chip.rect.size() == egui::vec2(8., 8.)
+                && chip.rect.right() < left
+                && chip.rect.y_range().contains(name.pos.y + name.galley.size().y / 2.))),
+        "the track's colour before the name"
+    );
+    assert_rows(
+        &menu,
+        &[
+            "Lead",
+            "Launch",
+            "Edit",
+            "Rename",
+            "Double length",
+            "Bypass follow actions",
+            "Copy to Arrangement",
+            "Copy",
+            "Cut",
+            "Paste and replace",
+            "Duplicate below",
+            "Delete clip",
+        ],
+    );
+    for (above, below) in [
+        ("Lead", "Launch"),
+        ("Rename", "Double length"),
+        ("Halve length", "Bypass follow actions"),
+        ("Bypass follow actions", "Copy to Arrangement"),
+        ("Copy to Arrangement", "Copy"),
+        ("Duplicate below", "Delete clip"),
+    ] {
+        assert_separated(&menu, above, below);
+    }
+    assert_keys(
+        &grid,
+        &menu,
+        &[
+            ("Rename", Shortcut::Rename),
+            ("Copy to Arrangement", Shortcut::EditCopyAcross),
+            ("Copy", Shortcut::EditCopy),
+            ("Cut", Shortcut::EditCut),
+            ("Paste and replace", Shortcut::EditPaste),
+            ("Duplicate below", Shortcut::EditDuplicate),
+        ],
+    );
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    assert_eq!(
+        control(tree, "Delete clip").1.keyboard_shortcut(),
+        Some(if cfg!(target_os = "macos") {
+            "⌫"
+        } else {
+            "Delete"
+        })
+    );
+}
+
+#[test]
+fn f1933_empty_slot_menu_creates_records_and_pastes_without_a_header() {
+    let mut grid = Grid::new();
+    let menu = grid.menu_of("Edit slot on Keys in scene 3");
+    assert_rows(
+        &menu,
+        &[
+            "New MIDI clip",
+            "Record here",
+            "Remove stop button",
+            "Paste",
+        ],
+    );
+    assert_separated(&menu, "Remove stop button", "Paste");
+    assert!(shapes(&menu).into_iter().all(
+        |shape| !matches!(shape, Shape::Text(text) if text.galley.text() == "Keys · Scene 3")
+    ));
+}
+
+#[test]
+fn f1933_scene_menu_names_the_scene_and_groups_its_commands() {
+    let mut grid = Grid::new();
+    let menu = grid.menu_of("Edit scene 1");
+    let badge = text(&menu, "Scene 1");
+    let name = text(&menu, "Opening");
+    assert!((badge.pos.y - name.pos.y).abs() < 6. && badge.pos.x > name.pos.x);
+    assert_eq!(ink(text(&menu, "Delete scene")), color(DANGER));
+    assert_rows(
+        &menu,
+        &[
+            "Opening",
+            "Launch scene",
+            "Stop scene",
+            "Rename",
+            "Insert scene below",
+            "Capture playing clips below",
+            "Copy scene to Arrangement",
+            "Duplicate scene",
+            "Delete scene",
+        ],
+    );
+    for (above, below) in [
+        ("Opening", "Launch scene"),
+        ("Rename", "Insert scene below"),
+        ("Copy scene to Arrangement", "Duplicate scene"),
+        ("Duplicate scene", "Delete scene"),
+    ] {
+        assert_separated(&menu, above, below);
+    }
+    assert_keys(
+        &grid,
+        &menu,
+        &[
+            ("Launch scene", Shortcut::LaunchScene),
+            ("Rename", Shortcut::Rename),
+            ("Insert scene below", Shortcut::InsertScene),
+            ("Copy scene to Arrangement", Shortcut::EditCopyAcross),
+            ("Duplicate scene", Shortcut::EditDuplicate),
+        ],
+    );
+}
+
+#[test]
+fn f1933_the_shown_keys_edit_the_selected_clip_and_scene() {
+    let mut grid = Grid::new();
+    let before = grid.session().document().manifest().clone();
+    grid.pick(CLIP);
+    grid.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(
+        grid.slots(0),
+        [(0, "Lead".into()), (1, "Lead".into())],
+        "duplicates below"
+    );
+    assert_eq!(
+        grid.app.studio.selected_clip_slot(grid.session()),
+        Some((grid.session().track_id(0).unwrap(), 1)),
+        "and selects the copy"
+    );
+    grid.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(grid.slots(0), [(0, "Lead".into())]);
+    grid.undo();
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+
+    grid.pick(CLIP);
+    grid.output(vec![Event::Cut], Modifiers::COMMAND);
+    grid.pick("Pad · Bass · Scene 2");
+    grid.output(vec![Event::Paste("text".into())], Modifiers::COMMAND);
+    grid.output(vec![], Modifiers::NONE);
+    assert_eq!(grid.slots(0), []);
+    assert_eq!(grid.slots(1), [(1, "Lead".into())]);
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+
+    grid.pick(CLIP);
+    grid.key(Key::F2, Modifiers::NONE);
+    let editor = grid.output(vec![], Modifiers::NONE);
+    text(&editor, "Keys · Scene 1");
+    assert!(
+        crate::focused_text(&grid.ctx).is_some(),
+        "the clip's name is ready to type"
+    );
+    assert!(grid.app.modal.is_none(), "the track keeps its name");
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    let scene = SessionSelection::Scene(0);
+    let session = &grid.app.workspace.as_ref().unwrap().session;
+    grid.app.studio.set_session_selection(session, scene);
+    grid.key(Key::I, Modifiers::COMMAND);
+    assert_eq!(grid.session().document().manifest()["sceneCount"], 4);
+    assert_eq!(grid.slots(0), [(0, "Lead".into())], "inserted below");
+    assert_eq!(
+        grid.app.studio.session_selection(grid.session()),
+        Some(SessionSelection::Scene(1))
+    );
+    grid.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(grid.session().document().manifest()["sceneCount"], 3);
+    grid.undo();
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+}
+
+#[test]
+fn f1933_edit_keys_leave_the_clip_alone_while_another_control_has_focus() {
+    let mut grid = Grid::new();
+    let before = grid.session().stamp();
+    grid.pick(CLIP);
+    let tree = grid.output(vec![], Modifiers::NONE);
+    let stop = control(
+        tree.platform_output.accesskit_update.as_ref().unwrap(),
+        "Scenes down",
+    )
+    .0;
+    grid.output(
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target: stop,
+            data: None,
+        })],
+        Modifiers::NONE,
+    );
+    grid.key(Key::Delete, Modifiers::NONE);
+    grid.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(grid.session().stamp(), before);
+}
+
+#[test]
+fn f1933_menus_show_the_keys_the_user_chose() {
+    let mut grid = Grid::new();
+    grid.app.settings.current = serde_json::from_value(json!({
+        "shortcuts": {"edit.duplicate": egui::KeyboardShortcut::new(Modifiers::ALT, Key::D)}
+    }))
+    .unwrap();
+    let menu = grid.menu_of(CLIP);
+    assert_keys(
+        &grid,
+        &menu,
+        &[("Duplicate below", Shortcut::EditDuplicate)],
+    );
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    assert_eq!(
+        control(tree, "Duplicate below").1.keyboard_shortcut(),
+        Some("Alt+D")
+    );
+}

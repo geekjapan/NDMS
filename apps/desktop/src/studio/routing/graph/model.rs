@@ -598,6 +598,16 @@ impl Graph {
         }
     }
 
+    /// The track whose MIDI sources a wire belongs to. Wires inside a chain have none.
+    pub(super) fn midi_target(&self, session: &ProjectSession, wire: &Wire) -> Option<TrackId> {
+        let owner = |id| self.nodes.iter().find(|node| node.id == id)?.owner;
+        let track = owner(wire.to.0)?;
+        let external =
+            matches!(wire.from.0, NodeId::MissingMidi(..)) || owner(wire.from.0) != Some(track);
+        (wire.to.1 == Jack::Midi && external && Self::is_instrument(session, wire.to.0, track))
+            .then_some(track)
+    }
+
     pub(super) fn is_instrument(session: &ProjectSession, node: NodeId, track: TrackId) -> bool {
         matches!(node, NodeId::Device(id) if session.device_id(track, DeviceKind::Instrument, 0) == Some(id))
     }

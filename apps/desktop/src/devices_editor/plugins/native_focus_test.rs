@@ -204,6 +204,135 @@ fn f1669_approved_insert_renders_native_changes_across_undo_and_redo() {
 
 #[test]
 #[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
+fn f1715_every_rack_plugin_opens_its_window_after_approval() {
+    use crate::devices_editor::{RackHostedRequest, tests::text_position};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::RackHostedAddress;
+
+    let binary = fixture_binary();
+    let external = || Child {
+        plugin_id: PLUGIN.to_string(),
+        bypassed: true,
+        ..Child::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        effects: vec![external()],
+        ..Chain::default()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        effects: vec![external()],
+        ..Chain::default()
+    });
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains.push(Chain {
+        effects: vec![external()],
+        ..Chain::default()
+    });
+    let (doc, instrument) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let (doc, audio) = doc.with_plugin_state(&audio.encode().unwrap()).unwrap();
+    let doc = doc
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type":1, "instrument":{"kind":3,"state":instrument}}],
+            "master": {"devices":[{"builtinKind":5,"state":audio}]}
+        }))
+        .unwrap();
+    for (master, drum) in [(false, None), (false, Some(0)), (true, None)] {
+        let mut session = ProjectSession::new(doc.clone());
+        let (track, stage) = if master {
+            (ndms_session::TrackId::MASTER, DeviceKind::Audio)
+        } else {
+            (session.track_id(0).unwrap(), DeviceKind::Instrument)
+        };
+        let rack = session.device_id(track, stage, 0).unwrap();
+        let address = RackHostedAddress {
+            drum,
+            chain: 0,
+            slot: Some(0),
+        };
+        let mut request = RackHostedRequest {
+            stamp: session.stamp(),
+            track,
+            rack,
+            rack_slot: master.then_some(0),
+            address,
+            plugin: PLUGIN,
+            enabled: false,
+        };
+        session
+            .apply(session.stamp(), &[request.activation_command()])
+            .unwrap();
+        request.stamp = session.stamp();
+        let device = session.rack_hosted_id(rack, address).unwrap();
+        let mut devices = DeviceEditor::default();
+        devices.plugins.binaries = reviewed(&session, &binary);
+        let ctx = Context::default();
+        let paint = |devices: &mut DeviceEditor, click: Option<egui::Pos2>| {
+            let events = click.map_or_else(Vec::new, |pos| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+            });
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        devices
+                            .plugins
+                            .show_rack_effect(ui, &session, request, false);
+                    });
+                },
+            )
+            .shapes
+        };
+        let has = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            crate::devices_editor::tests::find_text_position(shapes, label).is_some()
+        };
+        assert!(!has(&paint(&mut devices, None), "Open editor"));
+        devices
+            .plugins
+            .rack_approved
+            .insert(device, Some(binary.clone()));
+        let shapes = paint(&mut devices, None);
+        let open = text_position(&shapes, "Open editor");
+        paint(&mut devices, Some(open));
+        devices.plugins.poll(&ctx, Some(&session));
+        let window = wait_window(EDITOR);
+        let pid = xdotool(&["getwindowpid", &window]);
+        wait_for("rack plug-in parameters", || {
+            devices.plugins.poll(&ctx, Some(&session));
+            devices
+                .plugins
+                .rack_parameters(device)
+                .map(|parameters| assert_eq!(parameters[0].name, "Linear gain"))
+        });
+        devices.plugins.revoke_rack_editor(device);
+        wait_for("rack editor and worker to close", || {
+            (find_window(EDITOR).is_none() && !Path::new(&format!("/proc/{pid}")).exists())
+                .then_some(())
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
 fn f1715_insert_opens_only_when_selected_and_removal_closes_the_worker() {
     let binary = fixture_binary();
     let ctx = Context::default();
@@ -352,16 +481,9 @@ fn fixture_binary() -> ApprovedBinary {
         .approve()
 }
 
-fn approve_fixture(
-    devices: &mut DeviceEditor,
-    session: &ProjectSession,
-    track_index: usize,
-    binary: &ApprovedBinary,
-) -> Target {
-    let track = session.track_id(track_index).unwrap();
-    let generation = session.stamp().generation;
-    devices.plugins.binaries = BinaryInspector {
-        generation: Some(generation),
+fn reviewed(session: &ProjectSession, binary: &ApprovedBinary) -> BinaryInspector {
+    BinaryInspector {
+        generation: Some(session.stamp().generation),
         approved: HashMap::from([(
             PLUGIN,
             (
@@ -378,7 +500,18 @@ fn approve_fixture(
             ),
         )]),
         ..Default::default()
-    };
+    }
+}
+
+fn approve_fixture(
+    devices: &mut DeviceEditor,
+    session: &ProjectSession,
+    track_index: usize,
+    binary: &ApprovedBinary,
+) -> Target {
+    let track = session.track_id(track_index).unwrap();
+    let generation = session.stamp().generation;
+    devices.plugins.binaries = reviewed(session, binary);
     Target {
         track,
         device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),

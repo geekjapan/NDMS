@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, slice};
 
 use serde_json::{Value, json};
 
+use crate::transport::placement::split_fade_beats;
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
 use super::arrangement::{clip_end, overwrite, place_clip, slice_clip};
@@ -108,7 +109,7 @@ pub unsafe extern "C" fn nota_clips_split_range(
         let fade_enabled = e.document().manifest()["transport"]["splitFades"]
             .as_bool()
             .unwrap_or(true);
-        let fade = e.bpm() * 0.004 / 60.0;
+        let fade = split_fade_beats(e.document().manifest());
         let mut updates = Vec::new();
         for track in selected_tracks(e, ids) {
             let row = &e.document().manifest()["tracks"][track];
@@ -168,7 +169,7 @@ pub(super) fn raise_touching(
         })
         .collect();
     let mut updates = Vec::new();
-    let fade = e.bpm() * 0.004 / 60.0;
+    let fade = split_fade_beats(e.document().manifest());
     for track in selected_tracks(e, ids) {
         let row = &e.document().manifest()["tracks"][track];
         if kind(row) != Ok(AUDIO) {

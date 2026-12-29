@@ -17,7 +17,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Keys & physical" => "鍵盤・物理モデル",
         "Drums" => "ドラム",
         "Samplers" => "サンプラー",
-        "Racks" => "ラック",
         "EQ & filter" => "EQ・フィルター",
         "Dynamics" => "ダイナミクス",
         "Reverb & delay" => "リバーブ・ディレイ",
@@ -237,7 +236,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Browse without indexing" => "解析せずに参照",
         "Path…" => "パス…",
         "Edit path" => "パスを編集",
-        "Copy" => "コピー",
         "Copy path" => "パスをコピー",
         "Folder or file path" => "フォルダーまたはファイルのパス",
         "Computer" => "コンピューター",
@@ -628,6 +626,8 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         }
         "file manager" => "ファイルマネージャー",
         "All channels" => "すべてのチャンネル",
+        "Import preset" => "プリセットを読み込み",
+        "Create track" => "トラックを作成",
         _ => return None,
     })
 }

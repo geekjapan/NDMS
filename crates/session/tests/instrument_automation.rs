@@ -409,3 +409,57 @@ fn implicit_synth_accepts_named_curves_without_materializing_a_patch() {
             .is_none()
     );
 }
+
+#[test]
+fn a_gain_step_renders_the_same_after_undo_redo_and_reopen() {
+    use ndms_engine::Renderer;
+
+    // Nota's export call length, and a step 25 frames before a multiple of 256.
+    const CALL: usize = 8192;
+    const STEP: usize = 743;
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([{
+        "type": 1,
+        "instrument": {"kind": 0},
+        "midiClips": [{"startBeat": 0, "lengthBeats": 4, "notes": [
+            {"pitch": 57, "start": 0, "length": 3, "velocity": 0.8}
+        ]}],
+        "devices": [{"builtinKind": 6}],
+        "automation": [{"target": 2, "deviceIndex": 0, "paramIndex": 6, "points": [
+            {"beat": 0, "value": 2}
+        ]}]
+    }]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(2 * CALL, CALL)
+            .unwrap()
+            .frames
+    };
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let point = |frame: usize, value| Command::SetAutomationPoint {
+        target: AutomationTarget::Device { device, param: 6 },
+        beat: frame as f64 / 24_000.,
+        point: Some(AutomationPoint { value, curve: 0. }),
+    };
+    let original = render(session.document());
+    session
+        .apply(session.stamp(), &[point(STEP - 1, 2.), point(STEP, 8.)])
+        .unwrap();
+    let edited = render(session.document());
+    assert!(original[..STEP - 1] == edited[..STEP - 1]);
+    assert!(original[STEP..] != edited[STEP..]);
+
+    session.undo(session.stamp()).unwrap();
+    assert!(render(session.document()) == original);
+    session.redo(session.stamp()).unwrap();
+    assert!(render(session.document()) == edited);
+
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("step.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    assert!(render(&ProjectDocument::open(&saved).unwrap()) == edited);
+}

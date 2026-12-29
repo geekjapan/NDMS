@@ -579,6 +579,19 @@ mod tests {
     use eframe::Storage;
 
     #[test]
+    fn f1715_new_profiles_open_editors_on_insert_and_keep_a_saved_choice() {
+        let mut storage = Store::default();
+        storage.set_string("preferences", "(classic:true)".into());
+        let mut profile = Preferences::load(Some(&storage));
+        let default = !cfg!(target_os = "linux");
+        assert_eq!(profile.open_plugin_editor_on_insert, default);
+        profile.open_plugin_editor_on_insert = !default;
+        eframe::set_value(&mut storage, "preferences", &profile);
+        let restored = Preferences::load(Some(&storage));
+        assert_eq!(restored.open_plugin_editor_on_insert, !default);
+    }
+
+    #[test]
     fn f1706_picture_and_editor_choices_are_independent_and_persistent() {
         let mut storage = Store::default();
         storage.set_string("preferences", "(classic:true)".into());
@@ -602,15 +615,12 @@ mod tests {
         let mut storage = Store::default();
         storage.set_string("preferences", "(classic:true)".into());
         let mut profile = Preferences::load(Some(&storage));
-        assert!(!profile.open_plugin_editor_on_insert);
         assert!(profile.plugin_scan_paths.vst3.is_none());
-        profile.open_plugin_editor_on_insert = true;
         profile.plugin_scan_paths.vst3 = Some(vec![custom.clone()]);
         profile.plugin_scan_paths.vst2 = Some(Vec::new());
 
         eframe::set_value(&mut storage, "preferences", &profile);
         let mut restored = Preferences::load(Some(&storage));
-        assert!(restored.open_plugin_editor_on_insert);
         let paths = restored.plugin_scan_paths.vst3.as_mut().unwrap();
         assert_eq!(paths, std::slice::from_ref(&custom));
         restore(paths, std::slice::from_ref(&standard));

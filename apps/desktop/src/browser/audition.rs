@@ -460,6 +460,14 @@ impl Audition {
         Some(fraction)
     }
 
+    /// Block until the worker has rendered the sound or failed.
+    #[cfg(test)]
+    pub(super) fn wait_until_prepared(&mut self) {
+        if let State::Preparing(preparation) = &mut self.state {
+            crate::record::stepped::wait_for_result(&mut preparation.receiver);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn render_prepared(&mut self) -> Result<Option<Audio>, String> {
         if !self.ready()? {

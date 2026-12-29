@@ -3,10 +3,12 @@
 
 use std::{borrow::Cow, path::Path};
 
-use ndms_transport::{MeterMap, TempoMap};
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::{ProjectSession, RecordedPass, SessionError, Stamp, TrackId};
+use crate::{
+    ProjectSession, RecordedPass, SessionError, Stamp, TrackId, session_scenes::fixed_take_beats,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionTakeKind {
@@ -109,8 +111,6 @@ impl SessionTakePlan {
         let tempo = session
             .playback_tempo()
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
-        let meter = MeterMap::from_manifest(project)
-            .map_err(|_| SessionError::InvalidEdit("invalid recording meter"))?;
         let beat = tempo.frame_to_beat(capture_frame, rate);
         let transport = &project["session"];
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
@@ -131,15 +131,15 @@ impl SessionTakePlan {
             return Err(SessionError::InvalidEdit("invalid recording boundary"));
         }
         let start_frame = tempo.beat_to_frame(start_beat, rate).max(capture_frame);
-        let bar = f64::from(meter.at_beat(start_beat).marker.numerator);
         let setting = at_scene(&tracks[track_index]["sessionTakeLengths"], scene);
         let mode = setting["mode"].as_u64().unwrap_or(0);
         let fixed_length = match mode {
             1 => None,
-            2 => Some(
-                setting["bars"].as_f64().unwrap_or(0.0) * bar
-                    + setting["beats"].as_f64().unwrap_or(0.0),
-            ),
+            2 => Some(fixed_take_beats(
+                project,
+                setting["bars"].as_f64().unwrap_or(0.0),
+                setting["beats"].as_f64().unwrap_or(0.0),
+            )),
             _ => transport["recordLength"]
                 .as_f64()
                 .filter(|length| *length > 0.0),
@@ -188,7 +188,8 @@ impl SessionTakePlan {
             start_beat,
             fixed_length,
             own_length: mode == 2,
-            rounding: if quant >= 1.0 { quant } else { bar },
+            // EngineSessionSlots.cpp roundedTakeBeats.
+            rounding: if quant >= 1.0 { quant } else { 4.0 },
             follow,
         })
     }

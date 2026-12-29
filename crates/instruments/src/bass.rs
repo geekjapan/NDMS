@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::dsp::{
     Adsr, Envelope, FilterCoefficients, FilterState, Held, Key, Stage, Sustain, VOICES, exp_map,
     exp2_fast, glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, sin_phase_fast, steps,
-    subtractive_env, tanh_precise, velocity, voice_slot, wheel, xorshift32,
+    subtractive_env, tanh_precise, voice_slot, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
 use crate::{InstrumentError, Parameter, Registration, SynthScope, VoiceEngine, decode_params};
@@ -322,7 +322,7 @@ impl VoiceEngine for Bass {
             pitch,
             channel: event.channel,
         };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -345,20 +345,26 @@ impl VoiceEngine for Bass {
                 pitch,
                 velocity: vel,
             } => self.note_on(key(note_id, pitch), vel),
-            MidiEventKind::PitchBend { value } => {
-                self.bend = if value == 8192 {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.bend = if value == 0.0 {
                     self.parameters[Param::Bend as usize]
                 } else {
-                    0.5 + wheel(value) * 0.5
+                    0.5 + value * 0.5
                 };
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(event.channel, value);
                 while let Some(key) = self.sustain.release_next() {
@@ -366,7 +372,7 @@ impl VoiceEngine for Bass {
                 }
             }
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.release_for_playback_seek(),

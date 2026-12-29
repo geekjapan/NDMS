@@ -9,6 +9,7 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_transport::TempoMap;
 
 use super::{Candidate, list, object, validate_position};
+use crate::audio_clock::{beat_at_seconds, lane_clock, seconds_at};
 use crate::clip_edit::{audio_geometry, check_region};
 use crate::identity::{ClipIdentity, items};
 use crate::{ClipKind, SessionError, SessionMedia, TrackId};
@@ -43,7 +44,7 @@ fn take_clock(take: &Value, tempo: &TempoMap) -> Result<f64, SessionError> {
         .as_f64()
         .filter(|beat| beat.is_finite())
         .ok_or(SessionError::MalformedField("take.originBeat"))?;
-    Ok(tempo.seconds_at(origin))
+    Ok(seconds_at(tempo, origin))
 }
 
 pub(super) fn comp(
@@ -55,7 +56,7 @@ pub(super) fn comp(
     let index = audio_track(edit, track)?;
     let row = &edit.manifest["tracks"][index];
     let take = &row["takes"][take_index(row, id)?];
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = lane_clock(&edit.manifest)?;
     let source = audio_geometry(&edit.document, take)?;
     let origin = take_clock(take, &tempo)?;
     let offset = take["sourceOffsetFrames"]
@@ -74,7 +75,7 @@ pub(super) fn comp(
         validate_position(a)?;
         validate_position(b)?;
         let frame = |beat| {
-            ((tempo.seconds_at(beat) - origin) * rate)
+            ((seconds_at(&tempo, beat) - origin) * rate)
                 .round()
                 .clamp(offset, limit)
         };
@@ -85,8 +86,8 @@ pub(super) fn comp(
     if to - from < 1.0 {
         return Ok(());
     }
-    let start = tempo.beat_at_seconds(origin + from / rate);
-    let end = tempo.beat_at_seconds(origin + to / rate);
+    let start = beat_at_seconds(&tempo, origin + from / rate);
+    let end = beat_at_seconds(&tempo, origin + to / rate);
     let selected = json!({
         "sample": take["sample"], "takeId": id, "startBeat": start,
         "sourceOffsetFrames": from, "lengthFrames": (to - from) as u64,
@@ -259,7 +260,7 @@ pub(super) fn flatten(edit: &mut Candidate<'_>, track: TrackId) -> Result<(), Se
         take_groups.insert(id, (group, take));
         origins.entry(group).or_insert(take);
     }
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = lane_clock(&edit.manifest)?;
     let clips = items(&row[AUDIO.field()]);
     let joins = joins(&edit.document, &tempo, row)?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -284,8 +285,11 @@ pub(super) fn flatten(edit: &mut Candidate<'_>, track: TrackId) -> Result<(), Se
         let Ok(length) = usize::try_from(length) else {
             continue;
         };
-        let start = tempo.beat_at_seconds(take_clock(take, &tempo)? + raw_offset / f64::from(rate));
-        let frame = (tempo.seconds_at(start) - origin) * f64::from(rate);
+        let start = beat_at_seconds(
+            &tempo,
+            take_clock(take, &tempo)? + raw_offset / f64::from(rate),
+        );
+        let frame = (seconds_at(&tempo, start) - origin) * f64::from(rate);
         let channels = source.channels();
         if raw_offset != source_offset as f64
             || length == 0
@@ -396,7 +400,7 @@ pub(super) fn flatten(edit: &mut Candidate<'_>, track: TrackId) -> Result<(), Se
             channels,
         )?;
         let merged = json!({
-            "sample": asset.path(), "startBeat": tempo.beat_at_seconds(origin + start as f64 / f64::from(rate)),
+            "sample": asset.path(), "startBeat": beat_at_seconds(&tempo, origin + start as f64 / f64::from(rate)),
             "lengthFrames": count, "joinedEdges": outer, "active": true
         });
         generated.push((asset, merged));

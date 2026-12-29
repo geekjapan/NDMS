@@ -303,6 +303,81 @@ fn summaries_survive_restart_and_invalidate_on_changed_or_invalid_manifests() {
     assert!(invalid[&path].summary.is_none());
 }
 
+#[test]
+fn f1788_lengths_use_the_project_tempo_and_empty_projects_show_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let write = |name: &str, manifest: serde_json::Value| {
+        let path = bundle(&root, name, 120, 1_000_000_000);
+        fs::write(path.join("project.json"), manifest.to_string()).unwrap();
+        path
+    };
+    // The lane halves the tempo from beat 8; Nota still counts 32 beats at the project's 120 BPM.
+    let lane = json!({"automation": [{"target": 6, "points": [
+        {"beat": 0, "value": 120}, {"beat": 8, "value": 120}, {"beat": 8, "value": 60}
+    ]}]});
+    let midi = |length: f64| json!({"startBeat": 0, "lengthBeats": length, "notes": []});
+    let varied = write(
+        "Varied tempo",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "master": lane,
+            "tracks": [{"type": 1, "midiClips": [midi(32.)]}]}),
+    );
+    let audio = write(
+        "Audio after the tempo change",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "master": lane,
+            "tracks": [{"type": 0, "audioClips": [{"startBeat": 16, "sample": "samples/take.wav"}]}]}),
+    );
+    fs::create_dir(audio.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 8000,
+        frames: vec![[0.0; 2]; 8000 * 4],
+    }
+    .write_wav(&audio.join("samples/take.wav"))
+    .unwrap();
+    let half = write(
+        "Half second",
+        json!({"formatVersion": 39, "transport": {"bpm": 120},
+            "tracks": [{"type": 1, "midiClips": [midi(5.)]}]}),
+    );
+    let empty = write(
+        "Empty",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "tracks": [{"type": 1}]}),
+    );
+
+    let sources = Sources {
+        folder: Some(root.clone()),
+        ..Default::default()
+    };
+    let projects = read_projects(&sources, &Cache::new(), &AtomicBool::default());
+    let shown = |path: &Path| {
+        let detail = projects[path].detail(&Translation::default());
+        detail.split_once("120 BPM").unwrap().1.to_owned()
+    };
+    assert_eq!(shown(&varied), " · 0:16 · 1 track");
+    assert_eq!(shown(&audio), " · 0:12 · 1 track");
+    assert_eq!(shown(&half), " · 0:02 · 1 track");
+    assert_eq!(shown(&empty), " · 1 track");
+
+    // Summaries written before this rule held seconds along the tempo lane.
+    let cache = root.join("cache.json");
+    save_cache(&cache, &projects).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    let summary = &mut old[varied.to_str().unwrap()]["summary"];
+    summary.as_object_mut().unwrap().remove("length_beats");
+    summary["seconds"] = json!(28.);
+    fs::write(&cache, old.to_string()).unwrap();
+    let reread = read_projects(
+        &sources,
+        &load_cache(&cache).unwrap_or_default(),
+        &AtomicBool::default(),
+    );
+    assert!(
+        reread[&varied]
+            .detail(&Translation::default())
+            .ends_with(" · 0:16 · 1 track")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn projects_discovery_ignores_symlinked_bundles_and_manifest_targets() {
@@ -475,7 +550,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
     let modal = wait(&mut app, &ctx, "Move project to Trash?");
     let trashed = trash::stored_path(&target).unwrap();
     click(&mut app, &ctx, &modal, "Move to Trash");
-    assert!(!app.recent.iter().any(|entry| entry.path == target));
+    assert!(!app.recent.contains(&target));
     let after = frame(&mut app, &ctx, None);
     assert!(node(&after, &title).is_none());
     assert!(current.exists() && open.exists() && !target.exists());
@@ -560,6 +635,45 @@ fn f1839_system_trash_requires_an_unchanged_project_and_recovery_receipt() {
     assert!(target.lock_for_system_trash().is_err());
     assert!(local.join("project.json").is_file());
     assert!(!original.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f1839_a_finished_move_releases_the_project_while_another_process_inherits_it() {
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let target = bundle(&root, "Inherited", 100, 1_100_000_000);
+    let stored = trash::stored_path(&target).unwrap();
+    // A process launched during the move shares every open file until exec.
+    let inherit = |path: &Path| -> Vec<OwnedFd> {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| fs::read_link(entry.path()).is_ok_and(|open| open == path))
+            .map(|entry| {
+                let fd = entry.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: Only this test opens the bundle, and it stays open during the call.
+                let open = unsafe { BorrowedFd::borrow_raw(fd) };
+                open.as_fd().try_clone_to_owned().unwrap()
+            })
+            .collect()
+    };
+    let mut inherited = Vec::new();
+    let refused = trash::relocate_unix(&snapshot(&target), &stored, true, |_, _, _| {
+        inherited = inherit(&target);
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(!inherited.is_empty());
+    trash::store(&snapshot(&target)).unwrap();
+
+    let trashed = snapshot(&stored);
+    let lock = trashed.lock_for_system_trash().unwrap();
+    inherited.push(lock.try_clone().unwrap().into());
+    assert!(trashed.lock_for_system_trash().is_err());
+    drop(lock);
+    trashed.lock_for_system_trash().unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
