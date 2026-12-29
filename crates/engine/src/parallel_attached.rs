@@ -442,10 +442,22 @@ impl Renderer {
     }
 }
 
-// Nota's RenderGraphWaves targets half of the remaining period per lane.
-// NDMS's asynchronous workers can defer a page and keep a saturated callback clear.
+// RenderGraphExecutor::beginParallelSegment targets half the available time
+// per lane, with a quarter-period floor. Never poll past the actual deadline.
+pub(crate) fn worker_time_left(
+    period: Duration,
+    serial: Duration,
+    elapsed: Duration,
+    spent: Duration,
+) -> Duration {
+    let target = (period / 4).max(period.saturating_sub(serial)) / 2;
+    target
+        .saturating_sub(spent)
+        .min(period.saturating_sub(elapsed))
+}
+
 fn lookahead_time(period: Duration, foreground: Duration) -> Duration {
-    period.saturating_sub(foreground) / 2
+    worker_time_left(period, foreground, foreground, Duration::ZERO)
 }
 
 fn instrument_eligible(source: &TrackSource, track: &serde_json::Value) -> bool {
@@ -485,10 +497,38 @@ mod tests {
         lane.spent += time(1);
         assert!(!lane.can_start_page(grant));
 
+        // At 80% serial load the quarter-period floor leaves 125 µs per lane.
+        shared.grant_device_time(lookahead_time(period, time(800)));
+        let grant = shared.device_grant.load(Ordering::Relaxed);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(124);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(1);
+        assert!(!lane.can_start_page(grant));
+
         shared.grant_device_time(lookahead_time(period, time(1200)));
         assert!(!lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
         shared.grant_device_time(lookahead_time(period, time(400)));
         assert!(lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn hosted_inserts_share_the_grant_and_respect_the_device_deadline() {
+        let time = Duration::from_micros;
+        let remaining = |elapsed, spent| {
+            worker_time_left(
+                time(1000),
+                time(elapsed - spent),
+                time(elapsed),
+                time(spent),
+            )
+        };
+        // 400 µs serial work and 200 µs spent on earlier hosted replies.
+        assert_eq!(remaining(600, 200), time(100));
+        assert_eq!(remaining(700, 300), time(0));
+        assert_eq!(remaining(800, 0), time(125));
+        assert_eq!(remaining(960, 20), time(40));
+        assert_eq!(remaining(1200, 0), time(0));
     }
 
     #[test]

@@ -428,9 +428,9 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
     };
 
     assert!(matches!(prepare(None), Err(NotaResult::AudioDevice)));
-    for quantum in [64, 128, 512] {
+    for quantum in [64, 128, 129, 512] {
         let renderer = prepare(Some(quantum)).unwrap();
-        assert_eq!(renderer.main_latency(), (quantum * 2) as usize);
+        assert_eq!(renderer.main_latency(), 64 * 2);
         let stamp = GraphStamp {
             generation: 1,
             revision: 1,
@@ -447,10 +447,15 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
         control.play();
         let mut output = vec![[-1.0; 2]; quantum as usize * 4];
         for block in output.chunks_mut(quantum as usize) {
-            endpoint.process(block);
+            if quantum == 129 {
+                // The device conversion path splits 129 frames into 128 and 1.
+                endpoint.process_interleaved(block.as_flattened_mut(), 2);
+            } else {
+                endpoint.process(block);
+            }
             std::thread::sleep(Duration::from_millis(24));
         }
-        let start = (quantum * 2 + 13) as usize;
+        let start = 64 * 2 + 13;
         let end = start + 56;
         assert!(output[..start].iter().all(|frame| *frame == [0.0; 2]));
         let expected = 0.5 * 0.25 * std::f32::consts::FRAC_1_SQRT_2;

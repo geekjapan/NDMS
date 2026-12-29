@@ -1,38 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use ndms_custom::{Approval, Program, ProgramDigest};
+use ndms_engine::custom::CustomPrograms;
+#[cfg(target_os = "macos")]
+use ndms_engine::custom::CustomTelemetry;
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
     RenderError, Renderer,
-    custom::{CustomPrograms, CustomTelemetry},
 };
+#[cfg(target_os = "macos")]
+use ndms_plugins::start_playback_for_callback;
 use ndms_plugins::{
     BLOCK_FRAMES, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginId,
-    PluginState, start_playback_for_callback,
+    PluginState,
 };
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
 const RATE: u32 = 48_000;
 const TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
 const ID: PluginId = PluginId::AppleLowPass;
+#[cfg(target_os = "macos")]
 const FRAMES: usize = 4096;
 
 fn worker() -> PathBuf {
     std::env::var_os("NDMS_TEST_HOSTED_WORKER")
-        .expect("set NDMS_TEST_HOSTED_WORKER to the approved local stock AU host binary")
+        .expect("set NDMS_TEST_HOSTED_WORKER to the self-built plug-in host binary")
         .into()
 }
 
+#[cfg(target_os = "macos")]
 fn document() -> (ProjectDocument, ProjectDocument) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
     let plain = ProjectDocument::open(&root).unwrap();
@@ -42,10 +52,12 @@ fn document() -> (ProjectDocument, ProjectDocument) {
     (plain, hosted)
 }
 
+#[cfg(target_os = "macos")]
 fn native(worker: &Path) -> PluginHost {
     PluginHost::open(worker, ID, RATE, TIMEOUT).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn state(worker: &Path) -> PluginState {
     let mut host = native(worker);
     host.set_parameter(0, 350.0).unwrap();
@@ -65,17 +77,20 @@ fn event(control: &mut PluginControl) -> PluginEvent {
     panic!("timed out waiting for the approved plugin host");
 }
 
+#[cfg(target_os = "macos")]
 fn offline(worker: &Path, project: &ProjectDocument, state: &PluginState) -> HostedOfflineRenderer {
     let insert = offline_insert(worker, 0, state);
     HostedOfflineRenderer::prepare(project, RATE, vec![insert]).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn offline_insert(worker: &Path, slot: usize, state: &PluginState) -> PreparedOfflineHostedInsert {
     let mut host = native(worker);
     host.restore_state(state).unwrap();
     PreparedOfflineHostedInsert::new(HostedNode::Track(0), slot, host).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn realtime(
     worker: &Path,
     project: &ProjectDocument,
@@ -87,6 +102,7 @@ fn realtime(
     (renderer, control, delay)
 }
 
+#[cfg(target_os = "macos")]
 fn realtime_insert(
     worker: &Path,
     slot: usize,
@@ -126,6 +142,7 @@ fn close_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn same_tile(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> bool {
     actual.iter().zip(expected).all(|(actual, expected)| {
         actual
@@ -135,6 +152,7 @@ fn same_tile(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn paced_callbacks(
     renderer: &mut Renderer,
     callback_frames: usize,
@@ -150,6 +168,7 @@ fn paced_callbacks(
     actual
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn synchronous_isolated_host_matches_native_wet_pcm() {
@@ -200,6 +219,7 @@ fn synchronous_isolated_host_matches_native_wet_pcm() {
     reference.close().unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
@@ -225,9 +245,7 @@ fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
         let held = Arc::downgrade(&control);
         drop(control);
         let actual = paced_callbacks(&mut renderer, callback_frames, Duration::from_millis(25));
-        let shift = callback_frames - BLOCK_FRAMES;
-        assert!(actual[..shift].iter().all(|frame| *frame == [0.0; 2]));
-        close_pcm(&actual[shift..], &expected.frames[..FRAMES - shift]);
+        close_pcm(&actual, &expected.frames);
         let status = renderer.hosted_telemetry();
         assert_eq!(
             (status.unavailable, status.underruns, status.late_blocks),
@@ -241,17 +259,13 @@ fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
             realtime(&worker, &hosted, state.clone(), callback_frames);
         let period = Duration::from_secs_f64(callback_frames as f64 / f64::from(RATE));
         let actual = paced_callbacks(&mut renderer, callback_frames, period);
-        assert!(
-            actual[..callback_frames]
-                .iter()
-                .all(|frame| *frame == [0.0; 2])
-        );
+        assert!(actual[..64].iter().all(|frame| *frame == [0.0; 2]));
         let mut wet_tiles = 0;
         let mut dry_tiles = 0;
-        let intrinsic = delay - callback_frames;
+        let intrinsic = delay - 64;
         let mut aligned_dry = vec![[0.0; 2]; intrinsic];
         aligned_dry.extend(dry.frames.iter().copied());
-        for (actual, (wet, dry)) in actual[callback_frames..].chunks_exact(BLOCK_FRAMES).zip(
+        for (actual, (wet, dry)) in actual[64..].chunks_exact(BLOCK_FRAMES).zip(
             expected.frames[BLOCK_FRAMES..]
                 .chunks_exact(BLOCK_FRAMES)
                 .zip(aligned_dry.chunks_exact(BLOCK_FRAMES)),
@@ -273,6 +287,7 @@ fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn worker_failure_preserves_the_aligned_dry_path() {
@@ -301,6 +316,7 @@ fn worker_failure_preserves_the_aligned_dry_path() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn prepared_binding_rejects_wrong_document_slot_id_and_rate() {
@@ -384,6 +400,7 @@ unsafe impl GlobalAlloc for MeteredAllocator {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn custom_and_hosted_inserts_require_independent_approval_and_render_in_one_graph() {
@@ -434,10 +451,7 @@ fn custom_and_hosted_inserts_require_independent_approval_and_render_in_one_grap
         Renderer::prepare_with_hosted_inserts_and_custom(&combined, RATE, vec![insert], &programs)
             .unwrap();
     let live_pcm = paced_callbacks(&mut live, 128, Duration::from_millis(25));
-    close_pcm(
-        &live_pcm[BLOCK_FRAMES..],
-        &expected[..FRAMES - BLOCK_FRAMES],
-    );
+    close_pcm(&live_pcm, &expected);
     assert_eq!(live.hosted_telemetry().unavailable, 0);
     assert_eq!(live.hosted_telemetry().underruns, 0);
     assert_eq!(telemetry.read_tap(0, &mut [0.0; 8]), 8);
@@ -610,6 +624,7 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
     assert_eq!(telemetry.minimum_pipeline_frames, 64);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved self-built VST3 gain fixture and an independent host worker"]
 fn hosted_effect_automation_uses_the_stable_parameter_and_exact_breakpoint() {
@@ -912,7 +927,7 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
             ));
         }
         let (mut renderer, control) = prepare(manifest, address).unwrap();
-        assert_eq!(renderer.main_latency(), 192);
+        assert_eq!(renderer.main_latency(), 128);
         let mut main = [[0.0; 2]; 320];
         let mut tap = [[0.0; 2]; 320];
         for (main, tap) in main.chunks_mut(64).zip(tap.chunks_mut(64)) {
@@ -922,14 +937,14 @@ fn live_rack_effect_restores_state_and_applies_only_its_nested_automation() {
             );
             thread::sleep(Duration::from_millis(24));
         }
-        assert_eq!(tap[..205], [[0.0; 2]; 205]);
-        assert_eq!(tap[261..], [[0.0; 2]; 59]);
+        assert_eq!(tap[..141], [[0.0; 2]; 141]);
+        assert_eq!(tap[197..], [[0.0; 2]; 123]);
         if parameter == Some("0") {
             let early_gain = 0.5 - 0.25 * 64.0 / breakpoint as f32;
-            close_pcm(&tap[205..213], &[[0.5 * early_gain; 2]; 8]);
-            close_pcm(&tap[213..261], &[[0.125; 2]; 48]);
+            close_pcm(&tap[141..149], &[[0.5 * early_gain; 2]; 8]);
+            close_pcm(&tap[149..197], &[[0.125; 2]; 48]);
         } else {
-            close_pcm(&tap[205..261], &[[0.1875; 2]; 56]);
+            close_pcm(&tap[141..197], &[[0.1875; 2]; 56]);
             let mut control = control.lock().unwrap();
             control.try_command(PluginCommand::SaveState).unwrap();
             let PluginEvent::StateSaved(reopened) = event(&mut control) else {
@@ -955,7 +970,7 @@ fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
         .unwrap()
         .approve();
     let id: PluginId = "vst2:4e444732".parse().unwrap();
-    let (plain, _) = document();
+    let plain = ProjectDocument::new();
     let mut manifest = plain.manifest().clone();
     manifest["master"]["devices"] = json!([{"builtinKind":-1, "pluginId":id.to_string()}]);
     manifest["master"]["automation"] = json!([{"target":6,"points":[
@@ -1004,20 +1019,20 @@ fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
         "seek past loop"
     );
 
-    for frames in [64, 128, 512] {
+    for frames in [64, 128, 129, 512] {
         let (control, endpoint) = live_binary(&approval, id, None, frames);
         let insert = PreparedHostedInsert::new(HostedNode::Master, 0, endpoint, control).unwrap();
         let mut live = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();
         live.seek(START);
-        assert_eq!(live.main_latency(), frames);
-        let mut output = vec![[0.; 2]; LENGTH + frames];
+        assert_eq!(live.main_latency(), 64);
+        let mut output = vec![[0.; 2]; LENGTH + 64];
         for block in output.chunks_mut(frames) {
             assert_eq!(watch_memory(|| live.process(block)), 0);
             thread::sleep(Duration::from_millis(30));
         }
         assert_eq!(live.hosted_telemetry().underruns, 0);
-        check(&output[frames..]);
-        assert_eq!(output[frames..], reference[BLOCK_FRAMES..]);
+        check(&output[64..]);
+        assert_eq!(output[64..], reference[BLOCK_FRAMES..]);
     }
 }
 

@@ -297,13 +297,11 @@ fn vst2_nota_state_restores_pcm_and_rejects_failed_adoption() {
         thread::sleep(Duration::from_millis(1));
     }
     let silence = [[0.0; 2]; BLOCK_FRAMES];
-    for _ in 0..2 {
-        assert_eq!(audio.process(&input), silence);
-    }
-    thread::sleep(Duration::from_millis(30));
-    for _ in 0..2 {
-        assert_eq!(audio.process(&silence), [[0.25, -0.125]; BLOCK_FRAMES]);
-    }
+    assert_eq!(audio.process(&input), silence);
+    audio
+        .wait_for_pending_wet(Instant::now() + TIMEOUT)
+        .unwrap();
+    assert_eq!(audio.process(&silence), [[0.25, -0.125]; 64]);
 }
 
 #[test]
@@ -425,7 +423,7 @@ fn exercise(
     assert_eq!(restored.parameter(0).unwrap(), 0.25);
     assert_eq!(restored.process(&input, &[]).unwrap(), offline);
     restored.close().unwrap();
-    for callback_frames in [128, 512] {
+    for callback_frames in [64, 128, 129, 512] {
         let config = PlaybackConfig {
             worker: worker.to_path_buf(),
             id,
@@ -446,14 +444,17 @@ fn exercise(
             thread::sleep(Duration::from_millis(1));
         }
         let silence = [[0.0; 2]; BLOCK_FRAMES];
-        for _ in 0..callback_frames / BLOCK_FRAMES {
-            assert_eq!(audio.process(&input), silence);
-        }
-        assert_eq!(audio.pipeline_latency_frames(), callback_frames as u32);
-        thread::sleep(Duration::from_millis(30));
-        for _ in 0..callback_frames / BLOCK_FRAMES {
-            assert_eq!(audio.process(&silence), offline);
-        }
+        assert_eq!(audio.process(&input), silence);
+        audio
+            .wait_for_pending_wet(Instant::now() + TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            audio.process(&silence),
+            offline,
+            "maximum {callback_frames}"
+        );
+        assert_eq!(audio.pipeline_latency_frames(), 64);
+        assert_eq!(audio.underruns(), 0);
     }
     let approval = StagedBinary::stage(format, path).unwrap().approve();
     let leased_snapshot = approval.validate_for_launch().unwrap().to_owned();

@@ -45,6 +45,7 @@ fn processor(rate: u32) -> Result<(HostedProcessor, TraceSink), HostedInsertErro
             meter: ndms_transport::MeterMap::default(),
             rate,
             loop_region: None,
+            budget: super::budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
         }),

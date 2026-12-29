@@ -859,6 +859,15 @@ impl Renderer {
         preview_position: Option<u64>,
         (mut monitor, offline): (Option<&mut MonitorSource<'_>>, bool),
     ) {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        let _hosted_span = self
+            .hosted_clock
+            .as_ref()
+            .filter(|_| !offline && !output.is_empty())
+            .and_then(|clock| clock.begin_span(output.len()));
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
             midi.begin_live_block(self.position, preview, &self.tracks);
@@ -1465,6 +1474,18 @@ impl Renderer {
     /// Preserve a single Master pan-law ramp across device conversion spans.
     pub fn begin_master_pan_callback(&mut self, frames: usize) {
         self.mixer.begin_master_pan_callback(frames);
+    }
+
+    /// Keep one pan-law ramp and one worker budget across device conversion spans.
+    pub fn begin_device_output_callback(&mut self, frames: usize) {
+        self.begin_master_pan_callback(frames);
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(clock) = &self.hosted_clock {
+            clock.begin_callback(frames);
+        }
     }
 
     /// Continue pan-law interpolation across an uninterrupted graph handoff.
