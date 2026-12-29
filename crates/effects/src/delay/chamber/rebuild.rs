@@ -350,3 +350,41 @@ impl Convolution {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_chamber_does_not_wait_for_waveform_publication() {
+        let mut params = super::super::DEFAULTS;
+        let convolution = Convolution::new(&params, 8_000.0, None).unwrap();
+        let shared = convolution.shared.clone();
+        let observer = shared.waves.read().unwrap();
+        params[6] = 0.375;
+        convolution.request(&params);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.builder.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "IR builder did not start");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let control = thread::spawn(move || {
+            drop(convolution);
+            done.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(Duration::from_secs(2));
+        drop(observer);
+        control.join().unwrap();
+        result.expect("dropping the graph blocked on its IR builder");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&shared) != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "IR builder did not release the graph"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
