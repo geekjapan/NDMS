@@ -6258,7 +6258,8 @@ mod tests {
         assert_eq!(frame(vec![click(false)]).toggled(), Some(Toggled::True));
         assert_eq!(frame(vec![]).toggled(), Some(Toggled::True));
         app.dispatch(Action::Undo, &ctx);
-        assert!(!app.dirty());
+        assert!(app.dirty());
+        assert!(app.workspace.as_ref().unwrap().song.tracks[0].mute);
         assert!(!app.workspace.as_ref().unwrap().session.can_undo());
         Ok(())
     }

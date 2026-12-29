@@ -859,6 +859,7 @@ impl<'a> Candidate<'a> {
             | SetTrackMidiInput { .. }
             | SetTrackRecordInput { .. }
             | SetSend { .. }
+            | SetSendConnection { .. }
             | SetSendPre { .. }
             | SetCue { .. }
             | SetCueVolume { .. } => routing::apply(self, command)?,

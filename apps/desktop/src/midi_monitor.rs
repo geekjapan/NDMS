@@ -2001,7 +2001,7 @@ fn f1055_overlapping_fader_touches_keep_independent_undo_steps() {
             (
                 tracks[0]["volume"].as_f64().unwrap(),
                 tracks[1]["volume"].as_f64().unwrap(),
-                tracks[0]["mute"].as_bool().unwrap_or(false),
+                tracks[0]["pan"].as_f64() == Some(0.5),
             )
         };
 
@@ -2025,7 +2025,7 @@ fn f1055_overlapping_fader_touches_keep_independent_undo_steps() {
         start.extend(movement(20, 32));
         poll_hardware_for_test(&mut app, &ctx, &start, false);
         app.dispatch(
-            Action::Commands(vec![Command::SetMute { track, value: true }]),
+            Action::Commands(vec![Command::SetPan { track, value: 0.5 }]),
             &ctx,
         );
         for step in 1..=70 {
@@ -2062,7 +2062,7 @@ fn f1055_overlapping_fader_touches_keep_independent_undo_steps() {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[test]
-fn f1055_single_poll_keeps_fader_and_mute_undo_in_packet_order() {
+fn f1055_single_poll_undo_keeps_mute_in_either_packet_order() {
     use crate::Action;
 
     for fader_first in [false, true] {
@@ -2095,25 +2095,8 @@ fn f1055_single_poll_keeps_fader_and_mute_undo_in_packet_order() {
         let gain = 4096.0 / 16383.0 * 1.5;
         assert_eq!(mix(&app), (gain, true));
         app.dispatch(Action::Undo, &ctx);
-        assert_eq!(
-            mix(&app),
-            if fader_first {
-                (gain, false)
-            } else {
-                (0.75, true)
-            }
-        );
-        app.dispatch(Action::Undo, &ctx);
-        assert_eq!(mix(&app), (0.75, false));
-        app.dispatch(Action::Redo, &ctx);
-        assert_eq!(
-            mix(&app),
-            if fader_first {
-                (gain, false)
-            } else {
-                (0.75, true)
-            }
-        );
+        assert_eq!(mix(&app), (0.75, true));
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
         app.dispatch(Action::Redo, &ctx);
         assert_eq!(mix(&app), (gain, true));
     }

@@ -188,7 +188,7 @@ fn f2014_mixer_send_and_cue_keep_independent_units() {
 }
 
 #[test]
-fn send_context_menu_resets_and_types_with_one_undo_each() {
+fn send_context_menu_resets_and_types_without_an_undo_step() {
     let project = ProjectDocument::new();
     let mut manifest = project.manifest().clone();
     manifest["tracks"] = json!([
@@ -212,7 +212,8 @@ fn send_context_menu_resets_and_types_with_one_undo_each() {
     assert_eq!(gain(&dock), 0.0);
     control(&frame, send);
     parity_tests::pointer_click(&mut dock, parity_tests::point(&frame, "Undo"));
-    assert_eq!(gain(&dock), 0.6);
+    assert_eq!(gain(&dock), 0.0);
+    assert!(dock.session().is_dirty());
     assert!(!dock.session().can_undo());
 
     let visible = |frame: &egui::FullOutput, label| {
@@ -262,7 +263,7 @@ fn send_context_menu_resets_and_types_with_one_undo_each() {
     assert_eq!(gain(&dock), 1.25);
     control(&frame, send);
     parity_tests::pointer_click(&mut dock, parity_tests::point(&frame, "Undo"));
-    assert_eq!(gain(&dock), 0.6);
+    assert_eq!(gain(&dock), 1.25);
     assert!(!dock.session().can_undo());
 }
 

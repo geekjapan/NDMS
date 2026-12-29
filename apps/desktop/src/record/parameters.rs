@@ -1058,7 +1058,10 @@ mod tests {
         let gain = |value| Command::SetVolume { track, value };
         let pan = Command::SetPan { track, value: 0.5 };
         app.dispatch(
-            Action::Commands(vec![Command::SetMute { track, value: true }]),
+            Action::Commands(vec![Command::RenameTrack {
+                track,
+                name: "Before latch".into(),
+            }]),
             &ctx,
         );
         let previous = session(&app).document().manifest().clone();

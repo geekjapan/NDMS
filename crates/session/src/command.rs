@@ -1057,6 +1057,13 @@ pub enum Command {
         bus: u8,
         value: f64,
     },
+    /// Connecting or disconnecting a patch cable is an undoable routing edit.
+    #[serde(skip)]
+    SetSendConnection {
+        track: TrackId,
+        bus: u8,
+        value: f64,
+    },
     SetSendPre {
         track: TrackId,
         bus: u8,
