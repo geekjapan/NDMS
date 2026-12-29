@@ -23,6 +23,7 @@ mod shortcuts;
 mod status;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use cables::{Cable, curve};
 use layout::{COORDINATE_LIMIT, Layout, Placement};
@@ -61,6 +62,7 @@ pub(in crate::studio) struct Editor {
     signals: Signals,
     selected_paths: bool,
     fit: bool,
+    zoom: zoom::Zoom,
     canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
@@ -171,9 +173,11 @@ impl Editor {
     }
 
     pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
-        self.layout = Some(Layout::load(session.document().root(), || {
+        let layout = Layout::load(session.document().root(), || {
             Graph::read(session, &super::strips(session), None)
-        }));
+        });
+        self.zoom.global = layout.scale;
+        self.layout = Some(layout);
     }
 
     pub(in crate::studio) fn save_layout(&mut self, session: &ProjectSession) -> io::Result<()> {
@@ -288,6 +292,7 @@ impl Editor {
         if let Some(id) = scroll_to {
             self.focused = Some(id);
         }
+        let mut zoom_step = None;
         ui.horizontal_wrapped(|ui| {
             if self.view == View::Global {
                 let caption = match language {
@@ -303,13 +308,12 @@ impl Editor {
                     return;
                 }
             }
-            if !self.detached {
-                let fit = match language {
-                    Language::English => "Fit",
-                    Language::Japanese => "全体表示",
-                };
-                ui.toggle_value(&mut self.fit, fit);
-            }
+            let fit = match language {
+                Language::English => "Fit",
+                Language::Japanese => "全体表示",
+            };
+            zoom_step = zoom::buttons(ui, self.canvas_transform.scaling, language);
+            ui.toggle_value(&mut self.fit, fit);
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -332,6 +336,11 @@ impl Editor {
                 {
                     self.focused = Some(node.id);
                     scroll_to = Some(node.id);
+                    if self.view == View::Global {
+                        // A result must be readable in a small overview
+                        // (ModularView.Global.cs:341).
+                        self.zoom.set(View::Global, self.zoom.global.max(0.85));
+                    }
                     select(node, input);
                 }
             }
@@ -413,7 +422,9 @@ impl Editor {
                         max.max(position + placement.size),
                     )
                 });
-        let available = ui.available_size();
+        let home = min;
+        let scale = self.zoom.of(self.view);
+        let available = ui.available_size() / scale;
         let current_scroll = scope.map_or(layout.scroll, |track| {
             layout
                 .track_scrolls
@@ -435,7 +446,11 @@ impl Editor {
         let bounds = nodes.iter().fold(Rect::NOTHING, |r, (_, p)| {
             r.union(Rect::from_min_size(p.position, p.size))
         });
-        let fitted = self.fit && !self.detached && bounds.is_positive();
+        let layer = ui.layer_id();
+        let fitted = self.fit && bounds.is_positive();
+        let end = (max - min + Vec2::splat(16.0) - available).max(Vec2::ZERO);
+        let outside = current_scroll.min_elem() < 0.0 || (current_scroll - end).max_elem() > 1.0;
+        let room = !fitted && (scale != 1.0 || outside);
         let mut canvas;
         let mut transform = egui::emath::TSTransform::IDENTITY;
         let mut min = min;
@@ -451,6 +466,18 @@ impl Editor {
             scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
             &mut canvas
         } else {
+            let ui = if scale == 1.0 {
+                ui
+            } else {
+                (canvas, transform) = zoom::canvas(ui, scale);
+                &mut canvas
+            };
+            if room {
+                // Room around the nodes lets every point stay under the pointer.
+                min -= available;
+                max += available;
+                scroll_offset += available;
+            }
             ui
         };
         self.canvas_transform = transform;
@@ -1179,11 +1206,15 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        // The pointer belongs to the panel. The scaled canvas is only a part of it.
+        let hovered = ui
+            .ctx()
+            .rect_contains_pointer(layer, transform * viewport.inner_rect);
         if ui.input(|i| i.pointer.primary_pressed()) {
             self.refusal = None;
         }
         if let Some(refusal) = self.refusal {
-            refusal.show(ui, viewport.inner_rect, language);
+            refusal.show(ui, transform * viewport.inner_rect, language);
         }
         if device_edits
             && let Some(track) = scope
@@ -1191,7 +1222,7 @@ impl Editor {
                 egui::DragAndDrop::payload::<crate::browser::ModularInsert>(ui.ctx())
             && insert.stamp == stamp
             && insert.track == track
-            && ui.rect_contains_pointer(viewport.inner_rect)
+            && hovered
         {
             ui.painter().rect_stroke(
                 viewport.inner_rect,
@@ -1233,11 +1264,38 @@ impl Editor {
             layout.changed = true;
             ui.ctx().request_repaint();
         }
-        if !fitted && viewport.state.offset != current_scroll {
+        let shown = Rect::from_min_size(
+            (min + viewport.state.offset).to_pos2(),
+            viewport.inner_rect.size(),
+        );
+        zoom::map(ui, transform, viewport.inner_rect, &nodes, shown);
+        let mut scroll =
+            (!fitted).then(|| viewport.state.offset - if room { available } else { Vec2::ZERO });
+        let wheel = hovered
+            .then(|| zoom::wheel(ui))
+            .flatten()
+            .zip(ui.input(|input| input.pointer.latest_pos()))
+            .map(|(factor, at)| (factor, transform.inverse() * at));
+        if let Some((factor, at)) =
+            wheel.or_else(|| Some((zoom_step?, viewport.inner_rect.center())))
+        {
+            let next = zoom::limit(self.view, transform.scaling * factor);
+            let at = at - viewport.inner_rect.min;
+            let point = shown.min.to_vec2() + at;
+            scroll = Some(point - at * (transform.scaling / next) - home);
+            self.zoom.set(self.view, next);
+            self.fit = false;
+            if self.view == View::Global {
+                layout.scale = next;
+                layout.changed = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(scroll) = scroll.filter(|scroll| *scroll != current_scroll) {
             if let Some(track) = scope {
-                layout.track_scrolls.insert(track, viewport.state.offset);
+                layout.track_scrolls.insert(track, scroll);
             } else {
-                layout.scroll = viewport.state.offset;
+                layout.scroll = scroll;
                 layout.changed = true;
             }
         }

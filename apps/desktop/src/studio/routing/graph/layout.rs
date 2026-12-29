@@ -14,8 +14,9 @@ use crate::devices_editor::ModularCardSize;
 use ndms_session::TrackId;
 
 use super::{
+    View,
     model::{Graph, Node, NodeId},
-    modulators, scope,
+    modulators, scope, zoom,
 };
 
 const SIDECAR: &str = "modular-global-layout.json";
@@ -44,7 +45,6 @@ impl Placement {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Layout {
     pub(super) positions: BTreeMap<NodeId, Placement>,
     pub(super) track_positions: BTreeMap<NodeId, Placement>,
@@ -53,9 +53,29 @@ pub(super) struct Layout {
     pub(super) track_scrolls: BTreeMap<TrackId, Vec2>,
     pub(super) canvas_placements: BTreeSet<NodeId>,
     pub(super) scroll: Vec2,
+    /// The scale of the overview.
+    pub(super) scale: f32,
     pub(super) changed: bool,
     managed: BTreeMap<NodeId, String>,
     track_managed: BTreeMap<NodeId, String>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            positions: BTreeMap::new(),
+            track_positions: BTreeMap::new(),
+            card_sizes: BTreeMap::new(),
+            scope_configs: BTreeMap::new(),
+            track_scrolls: BTreeMap::new(),
+            canvas_placements: BTreeSet::new(),
+            scroll: Vec2::ZERO,
+            scale: 1.0,
+            changed: false,
+            managed: BTreeMap::new(),
+            track_managed: BTreeMap::new(),
+        }
+    }
 }
 
 impl Layout {
@@ -118,7 +138,10 @@ impl Layout {
             return layout;
         };
         if let Some(scroll) = pair(&saved["NdmsScroll"]) {
-            layout.scroll = scroll.max(Vec2::ZERO);
+            layout.scroll = scroll;
+        }
+        if let Some(scale) = saved["NdmsScale"].as_f64() {
+            layout.scale = zoom::limit(View::Global, scale as f32);
         }
         for node in graph().nodes {
             let track = &saved["NdmsTrackNodes"][&node.key];
@@ -280,6 +303,8 @@ impl Layout {
             }
         }
         object.insert("NdmsScroll".into(), json!([self.scroll.x, self.scroll.y]));
+        // Nota's own view (Scale, PanX, PanY) stays as Nota wrote it.
+        object.insert("NdmsScale".into(), json!(self.scale));
         let mut temporary = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(&mut temporary, &saved)?;
         temporary.write_all(b"\n")?;

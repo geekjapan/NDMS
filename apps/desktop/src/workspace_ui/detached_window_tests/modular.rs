@@ -690,6 +690,14 @@ fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps
     ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
     assert_eq!(count(&ui), 2);
     check_position(&ui);
+    // The scaled canvas takes a node too.
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    drag(&mut ui, from, to);
+    ui.idle(ROOT);
+    assert_eq!(count(&ui), 3);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    ui.click(ROOT, "Fit");
     ui.click(ROOT, "Routing graph");
     drag(&mut ui, from, to);
     assert_eq!(count(&ui), 2);

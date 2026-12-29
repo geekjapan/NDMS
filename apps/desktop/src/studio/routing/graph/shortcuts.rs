@@ -52,20 +52,6 @@ pub(super) fn fitted_canvas(ui: &mut Ui, view: View, bounds: Rect) -> (Ui, TSTra
     let outer = ui.available_rect_before_wrap();
     let pad = Vec2::splat(120.);
     let ratio = (outer.size() - pad) / bounds.size();
-    let lower = if view == View::Global { 0.03 } else { 0.25 };
-    let scale = ratio.x.min(ratio.y).clamp(lower, 1.4);
-    let local = Rect::from_min_size(Pos2::ZERO, outer.size() / scale);
-    let transform = TSTransform::new(outer.min.to_vec2(), scale);
-    let layer = egui::LayerId::new(ui.layer_id().order, ui.id().with("fit-modular"));
-    ui.ctx().set_sublayer(ui.layer_id(), layer);
-    ui.ctx().set_transform_layer(layer, transform);
-    let mut canvas = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("fit-modular")
-            .layer_id(layer)
-            .max_rect(local),
-    );
-    canvas.set_clip_rect(transform.inverse() * outer.intersect(ui.clip_rect()));
-    ui.advance_cursor_after_rect(outer);
-    (canvas, transform)
+    let scale = ratio.x.min(ratio.y).clamp(zoom::minimum(view), 1.4);
+    zoom::canvas(ui, scale)
 }

@@ -19,6 +19,7 @@ mod scope;
 mod search;
 mod status;
 mod track;
+mod zoom;
 
 fn project(tracks: serde_json::Value) -> ProjectDocument {
     let document = ProjectDocument::new();
