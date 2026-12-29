@@ -842,6 +842,10 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             observed = observed.max(reader.end()?);
         }
     }
+    if (events.iter()).any(|event| matches!(event, Event::ProjectTempo(_))) {
+        // The edit moved the end of the take. The journal keeps the one it started with.
+        config.punch_out = None;
+    }
     let end = config.end(stop.map_or(observed, |stop| stop.frame));
     // A tempo edited but not played before the stop still moves the finished take.
     events.retain(|event| match event {

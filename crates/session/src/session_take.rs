@@ -194,7 +194,18 @@ impl SessionTakePlan {
         })
     }
 
+    /// The length that ends this take by itself.
+    pub fn fixed_length(&self) -> Option<f64> {
+        self.fixed_length
+    }
+
     pub fn clip_length(&self, tempo: &TempoMap, stop: u64) -> Option<f64> {
+        let beats = tempo.frame_to_beat(stop, self.rate) - self.start_beat;
+        self.recorded_length(beats, stop)
+    }
+
+    /// The slot length of a take that had recorded `beats` when it stopped at frame `stop`.
+    pub fn recorded_length(&self, beats: f64, stop: u64) -> Option<f64> {
         if stop <= self.start_frame {
             return None;
         }
@@ -203,8 +214,7 @@ impl SessionTakePlan {
         {
             return Some(length);
         }
-        let elapsed = (tempo.frame_to_beat(stop, self.rate) - self.start_beat).max(0.0);
-        let bars = (elapsed / self.rounding).round().max(1.0) * self.rounding;
+        let bars = (beats.max(0.0) / self.rounding).round().max(1.0) * self.rounding;
         Some(self.fixed_length.map_or(bars, |limit| limit.min(bars)))
     }
 }

@@ -43,6 +43,7 @@ fn capture_midi_channels(
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+mod slot_tempo;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -1274,15 +1275,15 @@ impl Capture {
         self.now = now;
     }
 
+    /// A slot take whose input the test pushes itself.
     #[cfg(test)]
-    pub(super) fn synthetic_slot(
+    pub(super) fn open_synthetic_slot(
         root: &Path,
         origin: Origin,
         session: &ProjectSession,
         settings: &Settings,
-        _: Option<u32>,
         target: Target,
-    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
+    ) -> Result<(Self, ndms_recording::CaptureStream), String> {
         let Target::Slot(plan, _) = target else {
             unreachable!("synthetic Session slot");
         };
@@ -1297,9 +1298,7 @@ impl Capture {
         let source = audio
             .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
             .transpose()?;
-        let frame_count = if audio { 2_048 } else { 1_024 };
-        let end = plan.start_frame + frame_count;
-        let (mut stream, recorder) = open(
+        let (stream, recorder) = ndms_recording::open_with_take_preview(
             root,
             RecordingConfig {
                 generation: origin.stamp.generation,
@@ -1309,8 +1308,8 @@ impl Capture {
                 punch_out: span.punch_out,
                 loop_frames: None,
                 project_loop: None,
-                audio_queue_frames: if audio { 4_096 } else { 0 },
-                event_queue_capacity: 8,
+                audio_queue_frames: if audio { 262_144 } else { 0 },
+                event_queue_capacity: 64,
                 audio: source
                     .map(|(first, width)| {
                         AudioSource::Physical(first, width).route(plan.track_index, settings)
@@ -1327,22 +1326,68 @@ impl Capture {
                 session_slots: false,
             },
             origin.manual_bpm,
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
+        let capture = Self {
+            origin,
+            recorder,
+            input: None,
+            bus: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate: plan.rate,
+            now: plan.capture_frame,
+            span,
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
+            arrangement_beat: None,
+            count_in: None,
+            count_in_waiting: false,
+            rolling: None,
+            delay: 0,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+            tempo: Default::default(),
+        };
+        Ok((capture, stream))
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_slot(
+        root: &Path,
+        origin: Origin,
+        session: &ProjectSession,
+        settings: &Settings,
+        _: Option<u32>,
+        target: Target,
+    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
+        let Target::Slot(plan, _) = target else {
+            unreachable!("synthetic Session slot");
+        };
+        let audio = plan.kind == ndms_session::SessionTakeKind::Audio;
+        let frame_count = if audio { 2_048 } else { 1_024 };
+        let end = plan.start_frame + frame_count;
+        let stamp = origin.stamp;
+        let (mut capture, mut stream) =
+            Self::open_synthetic_slot(root, origin, session, settings, target)?;
+        capture.now = end;
+        let source = audio
+            .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
+            .transpose()?;
         if let Some((first, _)) = source {
             if plan.capture_frame < plan.start_frame {
                 assert_eq!(
-                    stream.audio[0].push(
-                        origin.stamp.generation,
-                        plan.start_frame - 1,
-                        &[[0.9; 2]]
-                    ),
+                    stream.audio[0].push(stamp.generation, plan.start_frame - 1, &[[0.9; 2]]),
                     0
                 );
             }
             let sample = if first == 0 { 0.25 } else { -0.5 };
             let frames = vec![[sample; 2]; frame_count as usize];
             assert_eq!(
-                stream.audio[0].push(origin.stamp.generation, plan.start_frame, &frames),
+                stream.audio[0].push(stamp.generation, plan.start_frame, &frames),
                 frames.len()
             );
         } else {
@@ -1362,7 +1407,7 @@ impl Capture {
                 assert_eq!(
                     stream
                         .midi
-                        .push(origin.stamp.generation, plan.start_frame - 1, &[event]),
+                        .push(stamp.generation, plan.start_frame - 1, &[event]),
                     0
                 );
             }
@@ -1389,37 +1434,11 @@ impl Capture {
             assert_eq!(
                 stream
                     .midi
-                    .push(origin.stamp.generation, plan.start_frame + 120, &events),
+                    .push(stamp.generation, plan.start_frame + 120, &events),
                 events.len()
             );
         }
-        Ok((
-            Self {
-                origin,
-                recorder,
-                input: None,
-                bus: None,
-                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-                midi: None,
-                rate: plan.rate,
-                now: end,
-                span,
-                parameter_tempo: None,
-                parameter_writes: BTreeMap::new(),
-                parameter_lap: None,
-                arrangement_beat: None,
-                count_in: None,
-                count_in_waiting: false,
-                rolling: None,
-                delay: 0,
-                stop: None,
-                report: CaptureReport::default(),
-                session: None,
-                monitoring: false,
-                tempo: Default::default(),
-            },
-            None,
-        ))
+        Ok((capture, None))
     }
 
     pub(super) fn expect_session_snapshot(&mut self, pass: ndms_realtime::SessionPass) {
@@ -2293,10 +2312,7 @@ impl Capture {
         } else {
             self.current_frame()
         };
-        let frame = self
-            .span
-            .punch_out
-            .map_or(frame, |punch_out| frame.min(punch_out));
+        let frame = self.fixed_end().map_or(frame, |end| frame.min(end));
         self.stop_at(frame);
     }
 

@@ -54,11 +54,7 @@ fn tick(app: &mut Desktop, ctx: &Context) {
     app.recording
         .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
     app.recording_tick(ctx);
-    if !app.recording.session_capture() {
-        while let Some(event) = app.playback.recording_session_event() {
-            app.playback.accept_scene_snapshot_event(event);
-        }
-    }
+    app.drain_session_events();
 }
 
 #[track_caller]

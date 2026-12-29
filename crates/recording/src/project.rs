@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
+use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap, SlotTempo};
 
 /// The length of a note that ends before the beat it started on, as Nota's foldMidiLane gives it.
 pub const RETURNED_NOTE_BEATS: f64 = 0.1;
@@ -67,11 +67,9 @@ impl Recording {
         {
             return Err(RecordingError::Data("Session take timing"));
         }
-        let timeline = Timeline::new(self.take_tempo(session.document())?, plan.rate);
+        let tempo = SlotTempo::recorded(self.take_tempo(session.document())?, &self.events, plan)?;
         let stop = plan.start_frame.saturating_add(selected.frame_count);
-        let length = plan
-            .clip_length(&timeline.map, stop)
-            .ok_or(RecordingError::Empty)?;
+        let length = tempo.length(plan, stop).ok_or(RecordingError::Empty)?;
         let mut pass = RecordedPass::default();
         let (material, audible) = match plan.kind {
             SessionTakeKind::Audio => {
@@ -96,12 +94,10 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let frame_count = selected.frame_count.min(
-                    timeline
-                        .map
-                        .beat_to_frame(plan.start_beat + length, plan.rate)
-                        .saturating_sub(plan.start_frame),
-                );
+                let end = tempo.played_frame(plan.start_beat + length);
+                let frame_count = (selected.frame_count).min(end.saturating_sub(plan.start_frame));
+                // Automation follows the playhead. The slot's notes keep its own beats.
+                let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
                     start_frame: plan.start_frame,
                     frame_count,
@@ -116,7 +112,7 @@ impl Recording {
                     plan.track_index,
                     automation,
                     std::slice::from_ref(&span),
-                    &timeline,
+                    &playhead,
                 )?;
                 let first = span.capture_start;
                 let events = event_range(&self.events, first, first + frame_count)
@@ -136,14 +132,14 @@ impl Recording {
                     &mut MidiFold::default(),
                     events,
                     &span,
-                    &timeline,
+                    &slot,
                     PassEnd::Stop,
                 );
                 placement
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
-                placement.add_to_clip(&mut clip, 0.0, &timeline, None)?;
+                placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
@@ -960,6 +956,21 @@ impl Timeline {
             session_tempo: None,
             retimed: None,
         }
+    }
+
+    /// The clocks of the playhead and of the slot's own counter.
+    fn slot(tempo: SlotTempo, rate: u32) -> (Self, Self) {
+        let SlotTempo {
+            opening,
+            playhead,
+            slot,
+            ..
+        } = tempo;
+        let clock = |map, anchors| Self {
+            anchors,
+            ..Self::new(map, rate)
+        };
+        (clock(opening.clone(), playhead), clock(opening, slot))
     }
 
     fn beat(&self, frame: u64) -> f64 {

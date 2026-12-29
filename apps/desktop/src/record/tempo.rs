@@ -313,6 +313,21 @@ impl super::RecordingState {
     fn holds_tempo(&self) -> bool {
         self.busy() || self.retry.is_some() || !self.slot_landings.is_empty()
     }
+
+    /// Whether a running take still has to learn from the callback where a new tempo starts.
+    pub(super) fn awaits_tempo(&self) -> bool {
+        let primary = match &self.phase {
+            super::Phase::Capturing(capture) => Some(capture.as_ref()),
+            _ => None,
+        };
+        (primary.into_iter())
+            .chain(
+                self.joined_slots
+                    .iter()
+                    .filter_map(super::slot::Joined::capture),
+            )
+            .any(|capture| capture.awaits_tempo() && capture.follows_graph())
+    }
 }
 
 impl Desktop {
@@ -322,11 +337,14 @@ impl Desktop {
         let Some(workspace) = &self.workspace else {
             return false;
         };
-        matches!(&self.recording.phase, super::Phase::Capturing(capture)
-            if capture.takes_tempo(&workspace.session))
-            && self.recording.active_slot.is_none()
+        let takes = if self.recording.slot_take_in_progress() {
+            self.recording.slots_take_tempo(&workspace.session)
+        } else {
+            matches!(&self.recording.phase, super::Phase::Capturing(capture)
+                if capture.takes_tempo(&workspace.session))
+        };
+        takes
             && self.recording.joining_slot.is_none()
-            && self.recording.joined_slots.is_empty()
             && self.recording.slot_landings.is_empty()
             && self.recording.retry.is_none()
             && !self.tempo_recording.write_armed()
@@ -336,13 +354,15 @@ impl Desktop {
 
     /// The take fails with its data kept if the edited graph cannot play.
     pub(super) fn poll_take_tempo(&mut self) {
-        if let super::Phase::Capturing(capture) = &mut self.recording.phase
-            && capture.awaits_tempo()
-            && !capture.stopping()
+        if self.recording.awaits_tempo()
             && let Some(workspace) = &self.workspace
             && self.playback.graph_readiness(&workspace.session) == GraphReadiness::Failed
         {
-            capture.tempo_failed();
+            for capture in self.recording.captures_mut() {
+                if capture.awaits_tempo() && !capture.stopping() {
+                    capture.tempo_failed();
+                }
+            }
         }
     }
 
@@ -420,14 +440,16 @@ impl Desktop {
             Ok(after) => {
                 if after != stamp {
                     let mut change = GraphChange::ListenerTempo;
-                    if follows
-                        && let super::Phase::Capturing(capture) = &mut self.recording.phase
-                        && let Ok(before) = before
-                    {
+                    if follows && let Ok(before) = before {
                         let loss = self.playback.recording_session_loss();
-                        capture.follow_tempo(&workspace.session, before, loss);
-                        if capture.follows_graph() {
+                        if self.recording.slot_take_in_progress() {
+                            (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
                             change = GraphChange::TakeTempo;
+                        } else if let super::Phase::Capturing(capture) = &mut self.recording.phase {
+                            capture.follow_tempo(&workspace.session, before, loss);
+                            if capture.follows_graph() {
+                                change = GraphChange::TakeTempo;
+                            }
                         }
                     }
                     self.revision_changed_for_graph(ctx, change);

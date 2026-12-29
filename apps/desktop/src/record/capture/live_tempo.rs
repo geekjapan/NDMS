@@ -6,6 +6,7 @@ use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
 use super::super::Origin;
+use super::slot_tempo::SlotClock;
 use super::{Capture, GraphStamp};
 
 /// A project revision whose tempo the take has not reached yet.
@@ -25,6 +26,8 @@ pub(super) struct LiveTempo {
     pub(super) followed: bool,
     /// The tempo of the graph that plays since the last edit was reached.
     pub(super) played: Option<f64>,
+    /// The clock of a Session slot take, which opens no Session pass.
+    pub(super) slot: Option<SlotClock>,
 }
 
 fn stamp(session: &ProjectSession) -> GraphStamp {
@@ -74,7 +77,11 @@ impl Capture {
 
     /// Whether the output plays this take, so that a tempo starts with its graph.
     pub(in crate::record) fn follows_graph(&self) -> bool {
-        self.is_session() || self.rolling() || self.owns_count_in_transport() || self.bus.is_some()
+        self.is_session()
+            || self.rolling()
+            || self.owns_count_in_transport()
+            || self.bus.is_some()
+            || self.tempo.slot.is_some()
     }
 
     /// Continue the take on the project's edited tempo. `before` is the map that led until now.
@@ -219,7 +226,10 @@ impl Capture {
     pub(super) fn finish_tempo(&mut self, end: u64) {
         let edits = std::mem::take(&mut self.tempo.edits);
         if let Some(last) = edits.last() {
-            let beat = self.beat_at(end);
+            let beat = match &self.tempo.slot {
+                Some(slot) => slot.beat(end),
+                None => self.beat_at(end),
+            };
             self.write_tempo(&edits, end, beat, last.bpm);
         }
     }
@@ -228,16 +238,20 @@ impl Capture {
         let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
             return;
         };
-        let exclusive = self.performance_only();
-        let Some(session) = &mut self.session else {
-            return;
-        };
         let change = ProjectTempo {
             frame,
             beat,
             bpm,
             previous: first.previous,
             held: last.held,
+        };
+        if self.tempo.slot.is_some() {
+            self.write_slot_tempo(change);
+            return;
+        }
+        let exclusive = self.performance_only();
+        let Some(session) = &mut self.session else {
+            return;
         };
         if !session.sink.project_tempo(session.stamp.generation, change) {
             session.invalidate();

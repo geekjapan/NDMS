@@ -5287,11 +5287,7 @@ impl Desktop {
         if !recording_after_typing {
             self.recording_tick(ctx);
         }
-        if !self.recording.session_capture() {
-            while let Some(event) = self.playback.recording_session_event() {
-                self.playback.accept_scene_snapshot_event(event);
-            }
-        }
+        self.drain_session_events();
         self.tick_mcp_scene_capture(ctx);
         scripting::SceneCapture::poll(
             &mut self.script_scene_capture,
