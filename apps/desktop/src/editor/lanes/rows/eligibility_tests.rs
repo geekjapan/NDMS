@@ -314,7 +314,7 @@ fn unrecognized_effect_state_keeps_automation_editing_unavailable() {
     for kind in [15, 20] {
         assert!(controls(kind, Some(b"Unknown state")).is_empty(), "{kind}");
     }
-    // Nota stops reading EQ text at the damage (SlotAnnotationState.h:89-115), and drops every
+    // Nota stops reading EQ text at the damage (SlotAnnotationState.h:89-111), and drops every
     // state of a compressor (Device.h:92-93). Both play on, so their controls stay available.
     for (kind, bytes) in [(13, b"Unknown state".as_slice()), (1, bytes.as_slice())] {
         let plain = controls(kind, None);

@@ -580,7 +580,7 @@ fn eq_resolves_only_valid_annotation_data() {
     let effect = Effect::prepare_with_state(&device, Some(&bytes), 48_000, 128).unwrap();
     assert_eq!(effect.save_state().as_deref(), Some(bytes.as_slice()));
     bytes.pop();
-    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-115).
+    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-111).
     let damaged = Effect::prepare_with_state(&device, Some(&bytes), 48_000, 128).unwrap();
     assert_eq!(damaged.save_state().as_deref(), Some(bytes.as_slice()));
     assert!(EqAnnotations::parse(Some(&bytes)).is_err());

@@ -61,7 +61,7 @@ struct Contents<'a> {
 }
 
 impl RackPreset {
-    /// A preset file without rack contents (PresetService.cs:397-420, 480-489 and 940-945).
+    /// A preset file without rack contents (PresetService.cs:385-407, 484-491 and 907-912).
     /// It fills no chains: a new rack is empty, and a rack in place keeps its chains.
     /// A macro without a value stays where it is.
     pub fn macros(values: [Option<f32>; 8]) -> Self {
@@ -179,7 +179,7 @@ impl RackPreset {
     }
 
     /// Read macro values by the names that a new rack of this kind has. The other macros return
-    /// to zero, except in a MIDI rack preset without any names (PresetService.cs:348-361).
+    /// to zero, except in a MIDI rack preset without any names (PresetService.cs:385-401, 849-853).
     pub fn from_macros(
         kind: DeviceKind,
         builtin: i32,
@@ -660,7 +660,7 @@ fn apply_macros(
             {
                 return Err(UNSUPPORTED);
             }
-            // Nota changes nothing in an instrument rack here (PresetService.cs:842-852).
+            // Nota changes nothing in an instrument rack here (PresetService.cs:799-808).
             if kind == DeviceKind::Instrument {
                 return Ok(());
             }

@@ -43,7 +43,7 @@ fn folder(root: &Path, trashed: bool) -> io::Result<LibraryDirectory> {
 }
 
 /// The file name that Nota gives a preset, without the extension (PresetService.cs:264 and
-/// 963-967). Nota keeps one file for each such name.
+/// 928-932). Nota keeps one file for each such name.
 pub(super) fn stem(name: &str) -> String {
     let invalid = |ch: char| {
         matches!(ch, '\0' | '/')

@@ -128,7 +128,7 @@ impl SamplerPreset {
     }
 
     /// Read the state of a preset file over the file's named controls. The state wins, as in
-    /// SamplerPresetSource.cs:36-53.
+    /// SamplerPresetSource.cs:37-51.
     pub fn read(
         named: &PresetPatch,
         state: &[u8],

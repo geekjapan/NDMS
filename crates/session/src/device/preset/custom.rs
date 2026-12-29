@@ -28,7 +28,7 @@ const UNREADABLE: SessionError =
 /// Native state, the script it names and its samples. Both maps use content fingerprints.
 /// Applying one never approves its script.
 ///
-/// A file from Nota can lack the script, or the state as well (PresetService.cs:88-103).
+/// A file from Nota can lack the script, or the state as well (PresetService.cs:88-104).
 /// Such a device is off until it gets a script that the user approves.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CustomPreset {
@@ -313,7 +313,7 @@ pub(in crate::device) fn apply(
     }
     custom_kind(kind, row)?;
     let Some(saved) = saved else {
-        // Nota refuses an instrument without a state here (PresetService.cs:917-920).
+        // Nota refuses an instrument without a state here (PresetService.cs:886-891).
         if kind == DeviceKind::Instrument && matches!(target, PresetTarget::InPlace { .. }) {
             return Err(MISSING);
         }
@@ -342,7 +342,7 @@ pub(in crate::device) fn apply(
 }
 
 /// Set the knobs that the running script has. A device without a script has none
-/// (PresetService.cs:397-420).
+/// (PresetService.cs:385-407).
 fn apply_controls(
     edit: &mut Candidate<'_>,
     pos: DevicePosition,

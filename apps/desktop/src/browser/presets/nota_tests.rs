@@ -3,7 +3,10 @@
 // PresetModel.cs, PresetService.cs or SamplerPresetSource.cs at ea4778c2, worked out by hand.
 
 use ndms_effects::EqAnnotations;
-use ndms_instruments::{aurora_authoring::PresetTable, map_mosaic_files};
+use ndms_instruments::{
+    aurora_authoring::{self, PresetTable},
+    map_mosaic_files,
+};
 use ndms_media::Audio;
 use ndms_midi_effects::MidiEffectKind;
 use ndms_plugins::PluginDescriptor;
@@ -120,9 +123,9 @@ fn named(preset: &Preset) -> BTreeMap<String, f32> {
 
 #[test]
 fn a_missing_or_null_member_has_the_default_of_its_property() {
-    // PresetModel.cs:17-104 and PresetService.cs:286-287.
+    // PresetModel.cs:13-122 and PresetService.cs:284-285.
     let folder = Folder::new();
-    // BuiltinKind is -1, which is a Synth (478-481). The name comes from the file.
+    // BuiltinKind is -1, which is a Synth (PresetService.cs:479-480). The name comes from the file.
     let bare = folder.whole(&json!({"Type": "builtin-instrument"}));
     assert_eq!((bare.name(), bare.kind), ("File stem", 0));
     let defaults = PresetPatch::from_file(DeviceKind::Instrument, 0, &BTreeMap::new(), &[]);
@@ -160,7 +163,7 @@ fn a_missing_or_null_member_has_the_default_of_its_property() {
         json!({"FormatVersion": 7, "Future": {"a": [1]}, "builtinKind": "x", "NdmsBypassed": 5}),
     );
     assert_eq!(folder.whole(&other).load_patch(), defaults);
-    // `Type` has no usable default (548-551).
+    // `Type` has no usable default (PresetService.cs:526-527).
     for device in [
         json!({}),
         json!({"Type": null}),
@@ -172,7 +175,7 @@ fn a_missing_or_null_member_has_the_default_of_its_property() {
 
 #[test]
 fn a_member_of_another_type_refuses_the_file() {
-    // System.Text.Json throws, and the library skips the file (PresetService.cs:283).
+    // System.Text.Json throws, and the library skips the file (PresetService.cs:281).
     let folder = Folder::new();
     for (member, value) in [
         ("FormatVersion", json!("1")),
@@ -264,7 +267,7 @@ fn base64_follows_convert_from_base64_string() {
         (" YW\r\n\tJj ", "abc"),
         ("YWI=", "ab"),
         ("YWJ=", "ab"),
-        // DecodeEffectState (947-952) returns null, and the device keeps its state.
+        // DecodeEffectState (PresetService.cs:914-919) returns null, and the device keeps its state.
         ("YWI", ""),
         ("YW-j", ""),
         ("YWJjZ", ""),
@@ -291,7 +294,7 @@ fn every_device_number_reaches_its_device() {
         let device = &session.document().manifest()["tracks"][0]["midiEffects"][0];
         assert_eq!(device["kind"], kind);
     }
-    // 478-481: any other number is a Synth.
+    // PresetService.cs:479-480: any other number is a Synth.
     for kind in -2..=22 {
         let (preset, _) = folder.read(&instrument(kind)).unwrap();
         let session = place(&preset);
@@ -312,7 +315,7 @@ fn every_device_number_reaches_its_device() {
 #[test]
 fn controls_are_read_by_name_and_leave_the_rest_as_nota_does() {
     let folder = Folder::new();
-    // 397-420: names win. Positions set only the first controls of an old file.
+    // PresetService.cs:385-407: names win. Positions set only the first controls of an old file.
     let controls = ndms_effects::builtin_parameters(8).unwrap();
     let old = folder.whole(&with(effect(8), json!({"Params": [controls[0].maximum]})));
     assert_eq!(
@@ -340,12 +343,12 @@ fn controls_are_read_by_name_and_leave_the_rest_as_nota_does() {
         [&params[0], &params[1]].map(|value| value.as_f64().unwrap() as f32),
         [controls[0].maximum, controls[1].maximum]
     );
-    // 846-852: a MIDI effect without names keeps its values.
+    // PresetService.cs:849-853: a MIDI effect without names keeps its values.
     for kind in 0..MidiEffectKind::ALL.len() {
         let file = json!({"Type": "builtin-midi-effect", "BuiltinKind": kind});
         assert!(named(&folder.whole(&file)).is_empty(), "{kind}");
     }
-    // 816-821: the regions belong to the loaded samples.
+    // PresetService.cs:820-821: the regions belong to the loaded samples.
     let rhythm = named(&folder.whole(&instrument(12)));
     assert!(rhythm.contains_key("bank") && !rhythm.contains_key("v0_start"));
     let sampler = named(&folder.whole(&instrument(1)));
@@ -354,7 +357,7 @@ fn controls_are_read_by_name_and_leave_the_rest_as_nota_does() {
 
 #[test]
 fn eq_bands_take_the_first_label_of_their_number() {
-    // 783-791: bands count from 1, and a file without text clears it.
+    // PresetService.cs:746-753: bands count from 1, and a file without text clears it.
     let folder = Folder::new();
     for kind in [0, 13] {
         let file = with(
@@ -382,7 +385,7 @@ fn eq_bands_take_the_first_label_of_their_number() {
 
 #[test]
 fn grain_reads_its_sample_file_before_its_factory_sample() {
-    // LoadGrainSample (563-577).
+    // LoadGrainSample (PresetService.cs:538-551).
     let folder = Folder::new();
     let path = folder.wav("grain.wav", 0.01);
     let grain = |members: Value| with(instrument(10), members);
@@ -416,7 +419,7 @@ fn grain_reads_its_sample_file_before_its_factory_sample() {
 
 #[test]
 fn sampler_reads_its_state_with_its_own_audio() {
-    // SamplerPresetSource.cs:29-70 and 105-131.
+    // SamplerPresetSource.cs:25-65 and 96-119.
     let folder = Folder::new();
     let sampler = |members: Value| with(instrument(1), members);
     let empty = place(&folder.whole(&instrument(1)));
@@ -474,7 +477,7 @@ fn sampler_reads_its_state_with_its_own_audio() {
 
 #[test]
 fn aurora_reads_one_table_for_each_oscillator() {
-    // LoadAuroraTables (660-705).
+    // LoadAuroraTables (PresetService.cs:628-667).
     let folder = Folder::new();
     let data = |level: f32| {
         let samples = (0..PresetTable::FRAME_BYTES / 4).map(|i| (i % 32) as f32 * level);
@@ -515,7 +518,33 @@ fn aurora_reads_one_table_for_each_oscillator() {
         let mut damaged = table(0, "Broken", data(0.01));
         damaged[member] = value;
         let file = aurora(json!([damaged, table(1, "Whole", data(0.01))]));
-        let [first, second] = read(folder.part(&file, "Broken"));
+        let preset = folder.part(&file, "Broken");
+        // The oscillator keeps the table that it has (PresetService.cs:656-661). A new device has
+        // none, and the stored preset still knows that a table was there.
+        let own = aurora(json!([
+            table(0, "Own", data(0.02)),
+            table(1, "Own too", data(0.02))
+        ]));
+        let tables = |session: &ProjectSession| {
+            let document = session.document();
+            let instrument = &document.manifest()["tracks"][0]["instrument"];
+            let tables = aurora_authoring::capture_tables(document, instrument).unwrap();
+            tables.tables().map(|table| table.map(|table| table.name))
+        };
+        assert_eq!(tables(&place(&preset)), [None, Some("Whole".into())]);
+        let stored = preset.document(&folder.root).unwrap().unwrap();
+        let stored = folder.part(&serde_json::to_value(stored).unwrap(), "Broken");
+        for preset in [&preset, &stored] {
+            let mut session = place(&folder.whole(&own));
+            super::state_tests::apply(&mut session, DeviceKind::Instrument, preset);
+            assert_eq!(tables(&session), [Some("Own".into()), Some("Whole".into())]);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(
+                tables(&session),
+                [Some("Own".into()), Some("Own too".into())]
+            );
+        }
+        let [first, second] = read(preset);
         assert!(first.is_none() && second.is_some());
     }
     assert!(
@@ -527,7 +556,7 @@ fn aurora_reads_one_table_for_each_oscillator() {
 
 #[test]
 fn mosaic_reads_a_factory_source_a_program_or_neither() {
-    // LoadMosaicProgram (712-730).
+    // LoadMosaicProgram (PresetService.cs:678-692).
     let folder = Folder::new();
     let mosaic = |members: Value| with(instrument(17), members);
     let read = |preset: &Preset| preset.mosaic.as_ref().map(|mosaic| mosaic.0.clone());
@@ -540,7 +569,7 @@ fn mosaic_reads_a_factory_source_a_program_or_neither() {
     );
     let preset = folder.whole(&mosaic(json!({"MosaicProgram": program})));
     let loaded = read(&preset).unwrap();
-    // MosaicPaths.cs:327-367. Two records of one file share its audio.
+    // MosaicProgram.cs:327-367. Two records of one file share its audio.
     assert_eq!(loaded.samples, [tone(0.01), tone(0.005)]);
     let slots = |program: &str| {
         let mut slots = Vec::new();
@@ -638,7 +667,7 @@ fn mosaic_keeps_the_zones_of_samples_that_are_missing() {
 
 #[test]
 fn mosaic_finds_a_moved_sound_font_by_its_name() {
-    // SoundFontRelink.cs:22-33 looks through the browser's sample folders.
+    // SoundFontRelink.cs:21-30 looks through the browser's sample folders.
     let folder = Folder::new();
     let font = folder.root.join("Samples/Fonts/Deep/Pulse.SF2");
     std::fs::create_dir_all(font.parent().unwrap()).unwrap();
@@ -673,7 +702,7 @@ fn grain_rack() -> RackState {
 
 #[test]
 fn racks_read_their_state_and_each_grain_sample() {
-    // 498-509 and 602-622.
+    // PresetService.cs:497-501 and 574-589.
     let folder = Folder::new();
     let paths = [folder.wav("a.wav", 0.01), folder.wav("b.wav", 0.005)];
     let state = base64(&grain_rack().encode().unwrap());
@@ -814,7 +843,8 @@ fn custom(kind: DeviceKind, source: &str) -> CustomPreset {
 
 #[test]
 fn custom_devices_wait_for_what_the_file_leaves_out() {
-    // 28-110 write no state for an audio effect. 144-158, 397-420 and 917-938 read the rest.
+    // PresetService.cs:88-104 write no state for an audio effect. PresetService.cs:139-149,
+    // 385-407 and 886-905 read the rest.
     let folder = Folder::new();
     let synth = "export default device({kind:'instrument',params:{level:percent(50)},voice:{process(){return [level,level];}}});";
     let midi = "export default device({kind:'midi',params:{up:percent(50)},onNote(n){send(n);}});";
@@ -862,7 +892,7 @@ fn custom_devices_wait_for_what_the_file_leaves_out() {
             assert_eq!(sources.as_array().map_or(0, Vec::len), 0);
             assert!(preset.mcp_complete().is_none());
         }
-        // Damaged samples stay missing (926-930).
+        // Damaged samples stay missing (PresetService.cs:893-897).
         let whole = with(
             state,
             json!({
@@ -899,7 +929,7 @@ fn reopen(preset: &Preset) -> Preset {
 
 #[test]
 fn plug_in_presets_name_their_plug_in() {
-    // 532-551 and 940-945. NDMS also reads its own names.
+    // PresetService.cs:505-525 and 907-912. NDMS also reads its own names.
     use ndms_plugins::PluginId;
     let folder = Folder::new();
     let vst2 = PluginId::Vst2(0x4e44_4732);
@@ -986,7 +1016,7 @@ fn plug_in_presets_wait_for_the_plug_in_that_nota_named() {
 
 #[test]
 fn racks_keep_the_plug_ins_that_nota_named() {
-    // RackState.cpp:84 and 110 write the names, 225-227 and 262-268 look them up.
+    // RackState.cpp:84 and 110 write the names, 228-233 and 263-273 look them up.
     let folder = Folder::new();
     let hosted = |id: &str, state: &[u8]| Child {
         plugin_id: id.into(),

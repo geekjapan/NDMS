@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The members of each kind follow Nota PresetService.cs:28-135 at ea4778c2.
+// The members of each kind follow Nota PresetService.cs:26-134 at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 //! Writes built-in devices as preset files that Nota opens.
@@ -93,8 +93,20 @@ fn aurora_tables(tables: &PresetTables) -> Option<Vec<AuroraTable>> {
     let rows: Vec<_> = tables
         .tables()
         .into_iter()
+        .zip(tables.unreadable())
         .zip(0..)
-        .filter_map(|(table, osc)| {
+        .filter_map(|((table, unreadable), osc)| {
+            // An entry without data stays unreadable, here and in Nota.
+            if let Some(name) = unreadable {
+                return Some(AuroraTable {
+                    osc,
+                    name: name.clone(),
+                    origin: 0,
+                    frames: 0,
+                    use_custom: true,
+                    data: String::new(),
+                });
+            }
             let table = table?;
             Some(AuroraTable {
                 osc,

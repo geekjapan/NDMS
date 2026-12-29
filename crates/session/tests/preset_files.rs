@@ -39,7 +39,7 @@ fn midi_index(kind: i32, name: &str) -> usize {
 #[test]
 fn midi_presets_from_before_the_current_controls_keep_their_sound() {
     let midi = |kind, values: &[(&str, f32)]| read(DeviceKind::Midi, kind, values, &[]);
-    // ChordLegacySwitches (299-314): a voice was off at offset 0.
+    // ChordLegacySwitches (PresetService.cs:299-310): a voice was off at offset 0.
     let chord = midi(1, &[("Voice 1", 4.), ("Voice 2", 0.), ("Voice 3", -7.)]);
     assert_eq!(
         ["On 1", "On 2", "On 3", "On 4"].map(|name| chord[name]),
@@ -52,7 +52,7 @@ fn midi_presets_from_before_the_current_controls_keep_their_sound() {
         (0, 16),
         "the switches follow the voices"
     );
-    // LengthLegacy (316-332): 1/16, 1/8, 1/8D and 1/4 are Divisions 1, 2, 6 and 3.
+    // LengthLegacy (PresetService.cs:312-326): 1/16, 1/8, 1/8D and 1/4 are Divisions 1, 2, 6 and 3.
     for (rate, division) in [(0., 1.), (1., 2.), (2., 6.), (3., 3.), (0.5, 1.), (1.5, 6.)] {
         let length = midi(3, &[("Rate", rate), ("Key to Len", 0.5)]);
         assert_eq!((length["Division"], length["Key to Len"]), (division, -0.5));
@@ -61,14 +61,14 @@ fn midi_presets_from_before_the_current_controls_keep_their_sound() {
     assert_eq!((length["Division"], length["Key to Len"]), (4., 0.5));
     let length = midi(3, &[("Key to Len", 0.5)]);
     assert_eq!(length["Key to Len"], 0.5);
-    // VelocityLegacy (334-346): any Random amount was on.
+    // VelocityLegacy (PresetService.cs:328-338): any Random amount was on.
     assert_eq!(midi(4, &[("Random", 12.)])["Random On"], 1.);
     assert_eq!(midi(4, &[("Random", 0.)])["Random On"], 0.);
     assert_eq!(
         midi(4, &[("Random", 12.), ("Random On", 0.)])["Random On"],
         0.
     );
-    // 846-852: without names the device keeps every value.
+    // PresetService.cs:849-853: without names the device keeps every value.
     for kind in 0..MidiEffectKind::ALL.len() as i32 {
         assert!(midi(kind, &[]).is_empty(), "{kind}");
     }
@@ -79,15 +79,15 @@ fn effect_presets_read_names_first_and_then_positions() {
     let audio = |kind, values: &[(&str, f32)], positional: &[f32]| {
         read(DeviceKind::Audio, kind, values, positional)
     };
-    // EffectNamed (381-393): "View" was the graph of an older Lens preset.
+    // EffectNamed (PresetService.cs:372-383): "View" was the graph of an older Lens preset.
     assert_eq!(audio(22, &[("View", 1.)], &[])["Graph"], 1.);
     assert_eq!(audio(22, &[("View", 1.), ("Graph", 0.)], &[])["Graph"], 0.);
-    // 415-419: EQ-3 without Range used the Classic law.
+    // PresetService.cs:403-406: EQ-3 without Range used the Classic law.
     assert_eq!(audio(16, &[("Low", 0.25)], &[])["Range"], 0.);
     assert_eq!(audio(16, &[("Range", 1.)], &[])["Range"], 1.);
     assert_eq!(audio(16, &[], &[0.5; 10])["Range"], 0.);
     assert_eq!(audio(16, &[], &[1.; 11])["Range"], 1.);
-    // 403-413: names win over positions, and other values stay.
+    // PresetService.cs:393-398: names win over positions, and other values stay.
     let controls = ndms_effects::builtin_parameters(8).unwrap();
     let first = controls[0].name;
     let value =
@@ -107,7 +107,7 @@ fn effect_presets_read_names_first_and_then_positions() {
             .iter()
             .any(|control| control.name == name && control.default == *value)
     }));
-    // 409-411: a positional Mix preset from before these controls resets them.
+    // PresetService.cs:399-400: a positional Mix preset from before these controls resets them.
     let crossover = audio(27, &[], &[]);
     assert_eq!(
         crossover.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -138,7 +138,7 @@ fn instrument_presets_reset_everything_but_the_regions_of_loaded_samples() {
             );
         }
     }
-    // TrySamplerPresetParam (438-458).
+    // TrySamplerPresetParam (PresetService.cs:422-441).
     let sampler = instrument(1, &[("attack", 0.25), ("release", 0.75), ("start", 0.5)]);
     assert_eq!(
         ["fattack", "frelease", "start"].map(|name| sampler[name]),
@@ -146,7 +146,7 @@ fn instrument_presets_reset_everything_but_the_regions_of_loaded_samples() {
     );
     let sampler = instrument(1, &[("attack", 0.25), ("fdecay", 0.5)]);
     assert_ne!(sampler["fattack"], 0.25);
-    // External MIDI (kind 19) has no controls, and any other number is a Synth (478-481).
+    // External MIDI (kind 19) has no controls, and any other number is a Synth (PresetService.cs:479-480).
     let external = PresetPatch::from_file(DeviceKind::Instrument, 19, &Named::new(), &[]).unwrap();
     let mut session = ProjectSession::new(ProjectDocument::new());
     install(&mut session, PresetTarget::NewTrack, &external);
@@ -415,7 +415,7 @@ fn a_custom_preset_without_a_state_sets_the_knobs_of_the_running_script() {
     let gain = gain.unwrap().clone();
     expected.insert(gain, 0.25);
     assert_eq!(after, expected);
-    // PresetService.cs:917-920 refuses an instrument preset without a state.
+    // PresetService.cs:886-891 refuses an instrument preset without a state.
     let create = apply(
         PresetTarget::NewTrack,
         DeviceKind::Instrument,

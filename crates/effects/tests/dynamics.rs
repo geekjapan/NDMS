@@ -423,7 +423,7 @@ fn dynamic_eq_accepts_saved_band_annotations() {
     render(&mut plain, &mut b, None, 128);
     assert_eq!(a, b);
     let malformed = &annotations[..annotations.len() - 1];
-    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-115).
+    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-111).
     assert!(Effect::prepare_with_state(&device, Some(malformed), 48000, 128).is_ok());
 }
 

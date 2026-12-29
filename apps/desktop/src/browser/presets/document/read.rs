@@ -121,7 +121,7 @@ fn band_state(rows: &[BandText]) -> Result<Vec<u8>, String> {
     Ok(state)
 }
 
-/// SamplerPresetSource.cs:105-131. The WAV keeps the channels of the source.
+/// SamplerPresetSource.cs:96-119. The WAV keeps the channels of the source.
 fn sampler_source(source: &SamplerPcm) -> Option<SamplerSource> {
     let channels = usize::try_from(source.channels)
         .ok()
@@ -197,7 +197,7 @@ impl Reader<'_> {
         match self.document.device_type.as_str() {
             "builtin-effect" => self.effect(name, kind),
             "builtin-midi-effect" => self.midi(name, kind),
-            // PresetService.cs:478-481: an unknown number is a Synth.
+            // PresetService.cs:479-480: an unknown number is a Synth.
             "builtin-instrument" => {
                 self.instrument(name, if (1..=20).contains(&kind) { kind } else { 0 })
             }
@@ -280,7 +280,7 @@ impl Reader<'_> {
         Ok(preset)
     }
 
-    /// SamplerPresetSource.cs:29-70.
+    /// SamplerPresetSource.cs:25-65.
     fn sampler(&mut self, named: &PresetPatch) -> Option<SamplerPreset> {
         if self.document.state_base64.is_empty() {
             return None;
@@ -308,10 +308,12 @@ impl Reader<'_> {
         sampler.ok()
     }
 
-    /// PresetService.cs:660-705. Every table that the file does not hold is cleared.
+    /// PresetService.cs:628-667. Every table that the file does not hold is cleared. One that
+    /// cannot be read leaves the oscillator as it is (656-661).
     fn aurora(&mut self) -> Result<PresetTables, String> {
         let rows = self.document.aurora_tables.take().unwrap_or_default();
         let mut tables = [None, None];
+        let mut unreadable = [None, None];
         for (index, table) in tables.iter_mut().enumerate() {
             let Some(row) = rows.iter().find(|row| row.osc == index as i32) else {
                 continue;
@@ -331,17 +333,22 @@ impl Reader<'_> {
             });
             match imported {
                 Some(imported) => *table = Some((imported, row.use_custom)),
-                None => self.warnings.push(format!(
-                    "The table “{}” of oscillator {} could not be read.",
-                    row.name,
-                    index + 1
-                )),
+                None => {
+                    unreadable[index] = Some(row.name.clone());
+                    self.warnings.push(format!(
+                        "The table “{}” of oscillator {} could not be read.",
+                        row.name,
+                        index + 1
+                    ));
+                }
             }
         }
-        PresetTables::from_tables(tables).map_err(|error| error.to_string())
+        PresetTables::from_tables(tables)
+            .map(|tables| tables.with_unreadable(unreadable))
+            .map_err(|error| error.to_string())
     }
 
-    /// PresetService.cs:563-577. A file path wins over a factory sample.
+    /// PresetService.cs:538-551. A file path wins over a factory sample.
     fn grain(&mut self) -> Result<Option<PortableGrain>, String> {
         let source = self.document.grain_source.clone().unwrap_or_default();
         if let Some(path) = self
@@ -369,7 +376,7 @@ impl Reader<'_> {
         Ok(factory.map(PortableGrain::Factory))
     }
 
-    /// PresetService.cs:712-730. A factory multisample wins over a program.
+    /// PresetService.cs:678-692. A factory multisample wins over a program.
     fn mosaic(&mut self) -> Result<Option<MosaicPreset>, String> {
         let id = self.document.mosaic_source.take().unwrap_or_default();
         let program = if !id.is_empty() {
@@ -410,7 +417,7 @@ impl Reader<'_> {
         }))
     }
 
-    /// PresetService.cs:797-808 (TwinInstrument::setState). A state without patterns keeps them.
+    /// PresetService.cs:761-769 (TwinInstrument::setState). A state without patterns keeps them.
     fn twin(&mut self, patch: &mut PresetPatch) -> Option<PortableTwinPatterns> {
         let state = self.state().filter(|state| !state.is_empty())?;
         let mut values: Vec<_> = patch
@@ -483,7 +490,7 @@ impl Reader<'_> {
         Ok(preset)
     }
 
-    /// PresetService.cs:602-622. The last sample for a chain wins.
+    /// PresetService.cs:574-589. The last sample for a chain wins.
     fn rack_grains(
         &mut self,
         kind: DeviceKind,
@@ -543,7 +550,7 @@ impl Reader<'_> {
             .collect()
     }
 
-    /// PresetService.cs:137-158, 397-420 and 917-938. A device without its script waits for it.
+    /// PresetService.cs:139-149, 385-407 and 886-905. A device without its script waits for it.
     fn custom(&mut self, name: String, family: Family, builtin: i32) -> Result<Preset, String> {
         let kind = family.kind();
         let mut preset = Preset::new(name, family, builtin);
@@ -580,7 +587,7 @@ impl Reader<'_> {
         Ok(preset)
     }
 
-    /// PresetService.cs:532-551. Placing it needs the plug-in and its usual approval.
+    /// PresetService.cs:505-525. Placing it needs the plug-in and its usual approval.
     fn plugin(&mut self, name: String, kind: DeviceKind) -> Result<Preset, String> {
         let state = self.state_or_empty();
         let id = &self.document.plugin_id;
@@ -591,7 +598,7 @@ impl Reader<'_> {
     }
 }
 
-/// MosaicSources.cs:40-53.
+/// MosaicSources.cs:40-54.
 fn factory_mosaic_name(id: &str) -> Option<&'static str> {
     Some(match id {
         "felt-piano" => "Felt Piano",

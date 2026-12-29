@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What NDMS writes for a built-in device, and which file gets it. Nota's side of each rule is
-// PresetService.cs:28-135, 261-270 and 963-967 at ea4778c2.
+// PresetService.cs:26-134, 261-270 and 928-932 at ea4778c2.
 
 use egui::accesskit;
 use ndms_instruments::aurora_authoring::PresetTable;
@@ -112,7 +112,7 @@ fn every_built_in_device_saves_a_nota_file_that_reads_back_the_same() {
             let session = project(kind, builtin);
             let name = format!("{label} {builtin}");
             let Some(preset) = capture(&session, kind, &name) else {
-                // Nota has nothing to save for External MIDI (PresetService.cs:36-41).
+                // Nota has nothing to save for External MIDI (PresetService.cs:48-49).
                 assert_eq!(
                     (kind, builtin),
                     (DeviceKind::Instrument, preset::EXTERNAL_MIDI)
@@ -212,7 +212,7 @@ fn aurora_tables_and_grain_samples_travel_in_the_file() {
     let preset = Preset::import(&source, &[]).unwrap().preset;
     std::fs::remove_file(&sample).unwrap();
     let saved = read(&save(&path, preset));
-    // Nota reads the sample from the path (PresetService.cs:563-577).
+    // Nota reads the sample from the path (PresetService.cs:538-551).
     let kept = Path::new(saved["GrainSample"].as_str().unwrap());
     assert!(kept.is_absolute() && saved.get("GrainSource").is_none());
     assert_eq!(

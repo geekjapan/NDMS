@@ -841,7 +841,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         (
             RackKind::Audio,
             false,
-            // Nota also keeps a Custom device that never had a script (PresetService.cs:75-79).
+            // Nota also keeps a Custom device that never had a script (PresetService.cs:66-70, 100).
             Child {
                 kind: 28,
                 payload: Payload::Bytes(b"damaged".to_vec()),
@@ -875,7 +875,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         (
             RackKind::Drum,
             false,
-            // Nota also keeps a Custom device that never had a script (PresetService.cs:75-79).
+            // Nota also keeps a Custom device that never had a script (PresetService.cs:66-70, 100).
             Child {
                 kind: 28,
                 payload: Payload::Bytes(b"damaged".to_vec()),
@@ -991,7 +991,7 @@ fn browser_custom_rack_presets_restore_nested_sources_and_reject_dependencies_at
         ..Child::default()
     });
     let missing = fixture(&rack, Value::Null);
-    // Nota saves a rack without looking for its scripts (PresetService.cs:75-79). The preset
+    // Nota saves a rack without looking for its scripts (PresetService.cs:66-70, 100). The preset
     // marks the script as missing, so the device stays off wherever it lands.
     let waiting = preset::capture_rack(
         &missing,

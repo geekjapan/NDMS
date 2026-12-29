@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Expected results follow Nota PresetService.cs at ea4778c2: Capture (26-134),
-// ApplyInPlace (771-870) and ApplyBandText (757-764).
+// ApplyInPlace (771-868) and ApplyBandText (746-753).
 
 use std::sync::Arc;
 
@@ -484,7 +484,7 @@ fn custom_presets_restore_values_scripts_and_samples_without_approving_them() {
             .for_each(|wav| wav.truncate(20));
         let mut unscripted = captured.clone();
         unscripted.scripts.clear();
-        // Nota places a device without its script, and it waits (PresetService.cs:917-938).
+        // Nota places a device without its script, and it waits (PresetService.cs:886-905).
         let stamp = fresh.stamp();
         fresh.apply(stamp, &[apply(target, &unscripted)]).unwrap();
         assert!(fresh.document().manifest()["scripting"]["devices"].is_null());

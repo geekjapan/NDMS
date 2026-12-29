@@ -70,7 +70,7 @@ impl WholeDevice {
         }
     }
 
-    /// A Custom instrument preset without a state adds an empty device (PresetService.cs:525-528).
+    /// A Custom instrument preset without a state adds an empty device (PresetService.cs:481-492).
     fn is_empty(&self) -> bool {
         matches!(self, Self::Custom { kind: DeviceKind::Instrument, preset } if preset.state.is_empty())
     }
@@ -920,7 +920,7 @@ impl Request {
 
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
-        // Nota writes a Custom audio effect without its script (PresetService.cs:88-103), which
+        // Nota writes a Custom audio effect without its script (PresetService.cs:88-104), which
         // is the Custom device that a chain already takes.
         let blank = matches!(source, Source::Whole(WholeDevice::Custom { kind: DeviceKind::Audio, preset }) if preset.state.is_empty());
         if matches!(source, Source::Whole(_)) && !blank {

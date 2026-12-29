@@ -361,7 +361,7 @@ impl PresetPatch {
         (matched || named.is_empty()).then_some(patch)
     }
 
-    /// Read the controls of a preset file (PresetService.cs:299-458, 624-636 and 846-858).
+    /// Read the controls of a preset file (PresetService.cs:299-441, 593-603 and 846-857).
     /// `None` in the result means that the device keeps its value.
     pub fn from_file(
         kind: DeviceKind,
@@ -801,7 +801,11 @@ pub(super) fn apply(
             .zip(&patch.values)
             .flat_map(|(before, value)| value.unwrap_or(before).to_le_bytes())
             .collect();
-        edited.extend(tables.bytes());
+        edited.extend(tables.for_device(
+            &edit.document,
+            get(edit, pos),
+            original.as_deref().unwrap_or_default(),
+        )?);
         ndms_instruments::aurora_authoring::store_track_state(
             edit.document.to_mut(),
             &mut edit.manifest["tracks"][track]["instrument"],
