@@ -418,7 +418,17 @@ fn script_mosaic_import_stages_both_formats_for_one_undoable_batch() {
             MosaicImportOptions::Sf2(_) => {
                 assert!(preset.parameter_overrides().contains(&("filtertype", 0.0)));
             }
-            MosaicImportOptions::Sfz(_) => assert!(preset.parameter_overrides().is_empty()),
+            MosaicImportOptions::Sfz(_) => {
+                assert!(preset.parameter_overrides().is_empty());
+                let (desktop, _) = ndms_mcp::prepare_desktop_mosaic_preset(
+                    &options,
+                    File::open(path).unwrap(),
+                    open,
+                    || false,
+                )
+                .unwrap();
+                assert!(desktop.parameter_overrides().contains(&("sustain", 0.25)));
+            }
         }
         let mut snapshot = preset.script_snapshot().unwrap();
         assert!(snapshot.contains("file x\n"));

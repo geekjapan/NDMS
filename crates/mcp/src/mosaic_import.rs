@@ -345,6 +345,39 @@ pub fn prepare_script_mosaic_import(
     open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(PreparedFactoryMosaicPreset, Value), &'static str> {
+    prepare_preset(
+        options,
+        source,
+        open_dependency,
+        ImportAudience::Script,
+        cancelled,
+    )
+}
+
+/// Stage a user-selected program for a later card or rack edit. Keep the
+/// desktop parameter mapping and defer all project changes until confirmation.
+pub fn prepare_desktop_mosaic_preset(
+    options: &MosaicImportOptions,
+    source: File,
+    open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(PreparedFactoryMosaicPreset, Value), &'static str> {
+    prepare_preset(
+        options,
+        source,
+        open_dependency,
+        ImportAudience::Desktop,
+        cancelled,
+    )
+}
+
+fn prepare_preset(
+    options: &MosaicImportOptions,
+    source: File,
+    open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    audience: ImportAudience,
+    cancelled: impl Fn() -> bool,
+) -> Result<(PreparedFactoryMosaicPreset, Value), &'static str> {
     match options {
         MosaicImportOptions::Sf2(selection) | MosaicImportOptions::Sfz(selection) => {
             validate_selection(selection)?;
@@ -355,13 +388,7 @@ pub fn prepare_script_mosaic_import(
         samples,
         parameters,
         report,
-    } = stage(
-        options,
-        source,
-        open_dependency,
-        ImportAudience::Script,
-        &cancelled,
-    )?;
+    } = stage(options, source, open_dependency, audience, &cancelled)?;
     let preset = PreparedFactoryMosaicPreset::from_import(program, samples, parameters)
         .map_err(|_| "Could not install the prepared Mosaic program")?;
     check_cancelled(&cancelled)?;

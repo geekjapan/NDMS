@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use ndms_mcp::{
     MAX_SCRIPT_MULTISAMPLE_SOURCES, MosaicImportOptions, MultisampleSource,
-    ScriptMultisampleCatalog, prepare_script_mosaic_import,
+    ScriptMultisampleCatalog, prepare_desktop_mosaic_preset,
 };
 use ndms_session::PreparedFactoryMosaicPreset;
 use serde_json::json;
@@ -300,7 +300,7 @@ fn prepare(
         }
         let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
         let mut opened = std::collections::BTreeSet::new();
-        let (preset, report) = prepare_script_mosaic_import(
+        let (preset, report) = prepare_desktop_mosaic_preset(
             &options,
             file,
             |name| {

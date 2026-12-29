@@ -946,7 +946,11 @@ fn mosaic_file_import_replaces_only_after_confirmation_and_survives_reopen() {
 fn mosaic_sfz_requires_selected_samples_and_drops_stale_completions() {
     let dir = tempfile::tempdir().unwrap();
     let sfz = dir.path().join("synthetic.sfz");
-    std::fs::write(&sfz, "<region> sample=pulse.wav key=58").unwrap();
+    std::fs::write(
+        &sfz,
+        "<region> sample=pulse.wav key=58 ampeg_sustain=25 bend_up=1200 cutoff=200",
+    )
+    .unwrap();
     let wave = dir.path().join("pulse.wav");
     synthetic_wav(&wave);
     let mut h = Harness::new();
@@ -972,6 +976,29 @@ fn mosaic_sfz_requires_selected_samples_and_drops_stale_completions() {
     h.click_edit("Replace program");
     assert_eq!(h.zones().len(), 1);
     assert_eq!(h.zones()[0].root, 58);
+    let doc = h.session.document();
+    let state = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    let values = ndms_instruments::parameter_values(KIND, doc.staged_plugin_bytes(state)).unwrap();
+    let parameters = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == KIND)
+        .unwrap()
+        .parameters;
+    for (id, expected) in [
+        ("sustain", 0.25),
+        ("bendrange", 0.5),
+        ("filtertype", 1. / 3.),
+        ("cutoff", 1. / 3.),
+    ] {
+        let index = parameters.iter().position(|p| p.id == id).unwrap();
+        assert!(
+            (values[index] - expected).abs() < 1e-6,
+            "{id} = {}",
+            values[index]
+        );
+    }
 }
 
 #[test]
