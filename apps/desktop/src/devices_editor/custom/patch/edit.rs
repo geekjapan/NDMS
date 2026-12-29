@@ -8,11 +8,48 @@ use serde_json::{Value, json};
 
 use super::{Editor, PendingWire};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Side {
+    Input,
+    Output,
+}
+
+pub(super) enum PortChange {
+    Add,
+    Rename(usize, String),
+    Remove(usize),
+}
+
 pub(super) enum Edit {
-    Connect { pending: PendingWire, to: String },
+    Value {
+        index: usize,
+        name: String,
+        value: Option<f64>,
+    },
+    Text {
+        index: usize,
+        key: &'static str,
+        code: String,
+        field: eframe::egui::Id,
+    },
+    Port {
+        index: usize,
+        side: Side,
+        change: PortChange,
+    },
+    Connect {
+        pending: PendingWire,
+        to: String,
+    },
     Disconnect(usize),
-    Place { block: Value, at: Pos2 },
-    Move { id: String, at: Pos2 },
+    Place {
+        block: Value,
+        at: Pos2,
+    },
+    Move {
+        id: String,
+        at: Pos2,
+    },
     Remove(usize),
 }
 
@@ -33,8 +70,31 @@ pub(super) fn position(document: &mut Value, id: &str, at: Pos2) {
 }
 
 impl Editor {
-    pub(super) fn apply(&mut self, document: &mut Value, edit: Edit, patch: &DevicePatch) {
+    pub(super) fn apply(
+        &mut self,
+        document: &mut Value,
+        edit: Edit,
+        patch: &DevicePatch,
+    ) -> Result<(), String> {
         match edit {
+            Edit::Text {
+                index, key, code, ..
+            } => document["blocks"][index][key] = code.into(),
+            Edit::Value { index, name, value } => {
+                let params = &mut document["blocks"][index]["params"];
+                if let Some(value) = value {
+                    params[name] = value.into();
+                } else if let Some(values) = params.as_object_mut() {
+                    values.remove(&name);
+                }
+            }
+            Edit::Port {
+                index,
+                side,
+                change,
+            } => {
+                formula_port(document, index, side, change)?;
+            }
             Edit::Connect { pending, to } => match pending.moving {
                 Some(index) => document["wires"][index]["to"] = to.into(),
                 None => array(&mut document["wires"]).push(json!({"from": pending.from, "to": to})),
@@ -83,5 +143,89 @@ impl Editor {
                 self.selected = None;
             }
         }
+        Ok(())
     }
+}
+
+pub(super) fn update_wires(
+    document: &mut Value,
+    side: Side,
+    id: &str,
+    old: &str,
+    next: Option<&str>,
+) {
+    let key = if side == Side::Input { "to" } else { "from" };
+    let endpoint = format!("{id}.{old}");
+    if let Some(wires) = document["wires"].as_array_mut() {
+        wires.retain_mut(|wire| {
+            if wire[key] != endpoint {
+                return true;
+            }
+            let Some(name) = next else {
+                return false;
+            };
+            wire[key] = format!("{id}.{name}").into();
+            true
+        });
+    }
+}
+
+fn formula_port(
+    document: &mut Value,
+    index: usize,
+    side: Side,
+    change: PortChange,
+) -> Result<(), String> {
+    let block = &mut document["blocks"][index];
+    let (key, stem) = match side {
+        Side::Input => ("inputs", "x"),
+        Side::Output => ("outputs", "out"),
+    };
+    let used = |name: &str| {
+        ["inputs", "outputs"].iter().any(|key| {
+            block[*key]
+                .as_array()
+                .is_some_and(|ports| ports.iter().any(|p| p == name))
+        })
+    };
+    let (row, next) = match change {
+        PortChange::Add => {
+            let next = (1..)
+                .map(|n| format!("{stem}{n}"))
+                .find(|name| !used(name))
+                .unwrap();
+            array(&mut block[key]).push(next.into());
+            return Ok(());
+        }
+        PortChange::Rename(row, name) => {
+            if name.is_empty()
+                || name.contains('.')
+                || used(&name)
+                || block["params"].get(&name).is_some()
+            {
+                return Err(format!(
+                    "Choose an unused port name without a dot for {}.",
+                    block["id"]
+                ));
+            }
+            (row, Some(name))
+        }
+        PortChange::Remove(row) => (row, None),
+    };
+    let old = block[key][row].as_str().unwrap().to_owned();
+    if let Some(next) = &next {
+        block[key][row] = next.clone().into();
+    } else {
+        array(&mut block[key]).remove(row);
+    }
+    if side == Side::Input
+        && let Some(params) = block["params"].as_object_mut()
+        && let Some(value) = params.remove(&old)
+        && let Some(next) = &next
+    {
+        params.insert(next.clone(), value);
+    }
+    let id = block["id"].as_str().unwrap().to_owned();
+    update_wires(document, side, &id, &old, next.as_deref());
+    Ok(())
 }

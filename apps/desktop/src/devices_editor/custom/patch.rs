@@ -4,6 +4,7 @@
 
 mod edit;
 mod history;
+mod inspector;
 mod palette;
 
 use edit::Edit;
@@ -39,6 +40,7 @@ pub(super) struct Editor {
     query: String,
     search_index: usize,
     selected: Option<String>,
+    reveal: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,25 +92,9 @@ impl Editor {
         let add = self.palette.show(ui, &patch, &definitions);
         let mut edit = self.board(ui, &patch, &ports, add, &document);
 
-        let mut values = Vec::new();
-        egui::CollapsingHeader::new("Patch values").show(ui, |ui| {
-            for (index, block) in patch.blocks.iter().enumerate() {
-                for (name, value) in &block.params {
-                    if let Some(mut value) = value.as_f64() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}.{}", block.id, name));
-                            if ui
-                                .add(egui::DragValue::new(&mut value).speed(0.01))
-                                .changed()
-                                && value.is_finite()
-                            {
-                                values.push((index, name, value));
-                            }
-                        });
-                    }
-                }
-            }
-        });
+        if let Some(inspection) = self.inspect(ui, &patch, &ports, &definitions, &document) {
+            edit = Some(inspection);
+        }
         if !patch.wires.is_empty() {
             egui::CollapsingHeader::new("Patch wires").show(ui, |ui| {
                 for (index, wire) in patch.wires.iter().enumerate() {
@@ -124,14 +110,16 @@ impl Editor {
         if let Some(error) = &self.error {
             ui.colored_label(theme::WARNING, error);
         }
-        if values.is_empty() && edit.is_none() {
+        let Some(edit) = edit else {
             return false;
-        }
-        for (index, name, value) in &values {
-            document["blocks"][*index]["params"][*name] = (*value).into();
-        }
-        if let Some(edit) = edit {
-            self.apply(&mut document, edit, &patch);
+        };
+        let field = match &edit {
+            Edit::Text { field, .. } => Some(*field),
+            _ => None,
+        };
+        if let Err(error) = self.apply(&mut document, edit, &patch) {
+            self.error = Some(error);
+            return false;
         }
         let pretty = serde_json::to_string_pretty(&document).expect("serializable JSON value");
         let edited = if pretty.len() <= 256 * 1024 {
@@ -143,7 +131,7 @@ impl Editor {
             self.error = Some(error.to_string());
             return false;
         }
-        self.commit(source, edited, None)
+        self.commit(source, edited, field)
     }
 
     fn find_node(
@@ -258,7 +246,10 @@ impl Editor {
         add: Option<palette::Placement<'_>>,
         document: &Value,
     ) -> Option<Edit> {
-        let reveal = self.find_node(ui, patch, ports);
+        let reveal = self.find_node(ui, patch, ports).or_else(|| {
+            let id = self.reveal.take()?;
+            patch.blocks.iter().position(|b| b.id == id)
+        });
         if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Choose a destination input.");
@@ -742,13 +733,11 @@ impl Editor {
                             .any(|(index, wire)| Some(index) != pending.moving && wire.to == to)
                         {
                             self.error = Some(format!("{to} already has a wire."));
-                        } else {
-                            if pending
-                                .moving
-                                .is_none_or(|index| patch.wires[index].to != to)
-                            {
-                                return Some(Edit::Connect { pending, to });
-                            }
+                        } else if pending
+                            .moving
+                            .is_none_or(|index| patch.wires[index].to != to)
+                        {
+                            return Some(Edit::Connect { pending, to });
                         }
                     }
                 }

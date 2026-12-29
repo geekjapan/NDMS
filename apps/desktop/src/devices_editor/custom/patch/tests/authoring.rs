@@ -75,3 +75,94 @@ fn f2379_palette_selection_move_duplicate_and_delete_are_one_step_each() {
     ui.click("Redo patch edit");
     assert_eq!(ui.graph()["blocks"][4]["id"], "formula1");
 }
+
+impl Headless {
+    fn replace(&mut self, label: &str, text: &str) {
+        use eframe::egui::{Event, Key, Modifiers};
+        self.click(label);
+        self.key(Key::A, Modifiers::COMMAND);
+        self.frame(vec![Event::Paste(text.into())]);
+        self.key(Key::Enter, Modifiers::NONE);
+    }
+}
+
+#[test]
+fn f2379_add_filter_by_keyboard_set_missing_values_and_rewire() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let mut ui = Headless::new(crate::devices_editor::custom::starter(Kind::Audio));
+    ui.click("Start a patch");
+    ui.click("Add box");
+    ui.frame(vec![Event::Text("audio.lowpass".into())]);
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.graph()["blocks"][2]["id"], "lowpass1");
+    ui.click("Validate draft");
+    assert!(
+        ui.draft()
+            .validation
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("lowpass1")
+    );
+    ui.replace("lowpass1.hz value", "2400");
+    ui.replace("lowpass1.q value", "0.8");
+    assert_eq!(ui.graph()["blocks"][2]["params"]["hz"], 2400.0);
+    assert_eq!(ui.graph()["blocks"][2]["params"]["q"], 0.8);
+    ui.drag("out.in input", "lowpass1.x input");
+    ui.click("lowpass1.out output");
+    ui.click("out.in input");
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    let graph = ui.graph();
+    assert_eq!(graph["wires"][1]["from"], "lowpass1.out");
+    assert_eq!(graph["wires"][0]["to"], "lowpass1.x");
+    for _ in 0..4 {
+        ui.click("Undo patch edit");
+    }
+    assert!(ui.graph()["blocks"][2].get("params").is_none());
+    for _ in 0..4 {
+        ui.click("Redo patch edit");
+    }
+    assert_eq!(ui.graph(), graph);
+}
+
+#[test]
+fn f2379_edit_formula_ports_values_and_wires_without_losing_other_fields() {
+    let mut ui = Headless::new(super::SOURCE);
+    ui.click("Add box");
+    ui.click("Add Formula");
+    ui.click("Add input");
+    ui.replace("formula1.x1 value", "0.25");
+    ui.replace("formula1.x1 input name", "level");
+    ui.click("audio.source.out output");
+    ui.click("formula1.x input");
+    ui.click("formula1.out output");
+    ui.click("gain.in input");
+    ui.replace("formula1.out output name", "scaled");
+    ui.click("formula1 Formula");
+    ui.key(eframe::egui::Key::A, eframe::egui::Modifiers::COMMAND);
+    ui.frame(vec![eframe::egui::Event::Paste(
+        "scaled = x * level".into(),
+    )]);
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    let good = ui.graph();
+    assert_eq!(good["blocks"][4]["params"]["level"], 0.25);
+    assert_eq!(good["wires"][2]["from"], "formula1.scaled");
+    assert_eq!(good["wires"][0]["future"], "preserve");
+    ui.click("Add output");
+    assert!(ui.find("formula1.out1 output").is_some());
+    ui.click("Remove formula1.scaled output");
+    assert_eq!(ui.graph()["wires"].as_array().unwrap().len(), 2);
+    ui.click("Undo patch edit");
+    ui.click("Undo patch edit");
+    assert_eq!(ui.graph(), good);
+    ui.click("Remove formula1.x input");
+    assert_eq!(ui.graph()["wires"][1]["from"], "formula1.scaled");
+    ui.click("Undo patch edit");
+    assert_eq!(ui.graph(), good);
+    ui.click("Select level");
+    ui.replace("level.value value", "−0.75");
+    assert_eq!(ui.graph()["blocks"][1]["params"]["value"], -0.75);
+}
