@@ -44,7 +44,7 @@ pub(super) fn layer(
     }
 }
 
-fn number(
+pub(super) fn number(
     ui: &mut Ui,
     name: &str,
     value: f64,

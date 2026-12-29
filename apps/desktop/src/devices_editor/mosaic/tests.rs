@@ -523,6 +523,23 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
     for _ in 0..4 {
         audio.process(&mut [[0.0; 2]; 128]);
     }
+    let mut commands = Vec::new();
+    h.editor.refresh(&h.session, Some(h.track));
+    let wide = h.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 1000.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                h.editor.show(ui, &h.session, Some(h.track), &mut commands)
+            });
+        },
+    );
+    assert!(commands.is_empty());
+    let voices = text_position(&wide.shapes, "1 / 64 voices");
+    assert!(voices.x > plot(&wide).right());
+
     let output = h.render();
     let map = plot(&output);
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -1293,4 +1310,41 @@ fn zone_rail_follows_the_selected_take_across_trigger_undo_and_redo() {
     let reopened =
         Harness::with_session(ProjectSession::new(ProjectDocument::open(&path).unwrap()));
     assert_eq!(reopened.zones(), expected);
+}
+
+#[test]
+fn voices_rail_changes_playback_without_editing_the_selected_zone() {
+    let mut h = Harness::new();
+    let zones = h.zones();
+    let pcm = rendered_pcm(h.session.document());
+    let header = text_position(&h.render().shapes, "Voices");
+    h.click(header);
+    h.click_edit("Mono");
+    let parameters = |session: &ProjectSession| {
+        let doc = session.document();
+        ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+            .unwrap()
+    };
+    let values = parameters(&h.session);
+    assert_eq!(values[11], 0.5);
+    h.click_edit("Choke");
+    assert_eq!(parameters(&h.session)[11], 1.0);
+    h.click_edit("Poly 64");
+    h.click_edit("CC64");
+    assert_eq!(parameters(&h.session)[26], 0.0);
+    h.edit_number("Volume %", 0.0);
+    let muted = rendered_pcm(h.session.document());
+    assert_ne!(muted, pcm);
+    assert!(muted.iter().flatten().all(|v| *v == 0.0));
+    assert_eq!(h.zones(), zones);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), pcm);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), muted);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("voices.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(parameters(&reopened), parameters(&h.session));
+    assert_eq!(rendered_pcm(reopened.document()), muted);
 }
