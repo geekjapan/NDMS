@@ -67,7 +67,34 @@ impl Plan {
         }
     }
 
+    pub(super) fn show_info(&self, ui: &mut Ui, audition: Option<&Audition>) {
+        let title = self.preview.title();
+        ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
+            .on_hover_text(title);
+        let mut detail = match &self.preview.subject {
+            Subject::Notes(_, input) => input.label().to_owned(),
+            Subject::Kit { .. } => Input::Groove.label().to_owned(),
+            Subject::Effect(_) => self
+                .sample
+                .as_ref()
+                .map_or_else(|| self.demo.label().to_owned(), SampleInput::name),
+        };
+        if let Some(State::Ready(pcm) | State::Playing(pcm, _)) = audition.map(|task| &task.state) {
+            let hundredths = pcm.samples.len() as u64 * 100 / u64::from(pcm.rate);
+            detail.push_str(&format!(
+                " · {}.{:02} s",
+                hundredths / 100,
+                hundredths % 100
+            ));
+        }
+        ui.add(egui::Label::new(theme::secondary(&detail)).truncate())
+            .on_hover_text(detail);
+    }
+
     fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
+        if cancelled.load(Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
         match self.preview.subject {
             Subject::Effect(patch) => {
                 let input = self.demo.render(self.sample, cancelled)?;
@@ -99,7 +126,10 @@ impl DevicePreview {
             return None;
         }
         if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
-            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
+            let kit = ndms_instruments::factory_kits::factory_kits()
+                .iter()
+                .find(|kit| kit.id == "kompakt")?;
+            return Some(Self::kit(&kit.name, &kit.id, builtin_kind == 12));
         }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
@@ -134,6 +164,38 @@ impl DevicePreview {
                 id: id.into(),
                 rhythm,
             },
+        }
+    }
+
+    pub(super) fn title(&self) -> String {
+        use std::sync::LazyLock;
+        static NAMES: LazyLock<Vec<(DeviceKind, i32, String)>> = LazyLock::new(|| {
+            [DeviceKind::Instrument, DeviceKind::Midi, DeviceKind::Audio]
+                .into_iter()
+                .flat_map(|stage| {
+                    super::devices::palette_builtins(stage)
+                        .map(move |(id, name, _, _)| (stage, id, name))
+                })
+                .collect()
+        });
+        let device = match &self.subject {
+            Subject::Kit { rhythm: true, .. } => "Rhythm",
+            Subject::Kit { rhythm: false, .. } => "Drum Rack",
+            Subject::Notes(patch, _) | Subject::Effect(patch) => {
+                match (patch.kind, patch.builtin_kind) {
+                    (DeviceKind::Instrument, 0) => "Synth",
+                    (DeviceKind::Instrument, 7) => "Bass",
+                    (kind, builtin) => NAMES
+                        .iter()
+                        .find(|(stage, id, _)| (*stage, *id) == (kind, builtin))
+                        .map_or("", |(_, _, name)| name.as_str()),
+                }
+            }
+        };
+        if device.is_empty() || device == self.name {
+            self.name.clone()
+        } else {
+            format!("{device} · {}", self.name)
         }
     }
 
@@ -399,9 +461,6 @@ fn render_excerpt(
     input: Input,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
-    if cancelled.load(Relaxed) {
-        return Err("Audition cancelled.".into());
-    }
     let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
     let holds = patch.kind == DeviceKind::Midi
         && patch.builtin_kind == arp as i32

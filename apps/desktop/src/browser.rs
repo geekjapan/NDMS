@@ -2484,7 +2484,16 @@ impl BrowserState {
             .current
             .as_ref()
             .and_then(|item| item.as_ref().ok());
-        let playing = self.audition.is_some();
+        let active = self
+            .audition
+            .as_ref()
+            .filter(|task| task.generation == generation && current == Some(&task.plan));
+        let playing = active.is_some();
+        let displayed = current
+            .and_then(|plan| active.or_else(|| self.preset_preview.cached(plan, generation)));
+        if let Some(plan) = current {
+            plan.show_info(ui, displayed);
+        }
         let preferences = &mut self.preferences.preset_preview;
         let mut source_changed = false;
         let sample_name = current
@@ -2529,7 +2538,7 @@ impl BrowserState {
             );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
-                self.audition.as_ref().and_then(Audition::voice),
+                active.and_then(Audition::voice),
                 Some(&mut preferences.spectrum),
             );
             if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
@@ -2570,10 +2579,7 @@ impl BrowserState {
             ui.label(theme::secondary(*reason));
         }
         if let Some(plan) = current
-            && let Some(audition) = self
-                .audition
-                .as_ref()
-                .or_else(|| self.preset_preview.cached(plan, generation))
+            && let Some(audition) = displayed
         {
             ui.add_enabled_ui(!blocked, |ui| {
                 if let Some(fraction) = audition.graph(ui, preferences.spectrum) {
@@ -2636,6 +2642,8 @@ impl BrowserState {
         self.preset_preview.next = next;
         self.preset_preview.cancel_unrelated();
         if changed {
+            self.requests
+                .retain(|request| !matches!(request, Request::DeviceAudition(..)));
             if let Some(ready) = self.audition.take().and_then(|task| task.replay()) {
                 self.preset_preview.remember(ready);
             }
@@ -2859,7 +2867,7 @@ impl BrowserState {
                 Request::DeviceAudition(requested, plan, fraction) if requested == generation => {
                     self.stop_sample_player();
                     self.audition = None;
-                    let message = format!("Previewing {}", plan.preview.name);
+                    let message = format!("Previewing {}", plan.preview.title());
                     self.preset_preview
                         .play(ctx, plan, generation)
                         .map(|mut audition| {

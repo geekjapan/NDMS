@@ -89,6 +89,24 @@ impl Input {
         }
     }
 
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Groove => "groove",
+            Self::Held => "held chord",
+            Self::Bass => "bass",
+            Self::Pad => "pad chord",
+            Self::Texture => "texture",
+            Self::Lead => "lead",
+            Self::Pluck => "pluck",
+            Self::Keys => "keys",
+            Self::Root => "single root",
+            Self::Chromatic => "chromatic pair",
+            Self::Lengths => "mixed lengths",
+            Self::Velocity => "velocity ramp",
+            Self::Repeat => "repeated note",
+        }
+    }
+
     pub(super) fn notes(self) -> Vec<SessionNote> {
         let single = |pitch, length| vec![note(pitch, 0., length, 0.7)];
         let chord = |length| {
