@@ -1113,11 +1113,12 @@ impl ClipWarp {
 impl ClipWarpMode {
     pub fn from_clip(clip: &Value) -> Result<Self, SessionError> {
         if clip["warpMode"].is_null() {
-            // Legacy enabled clips play in Beats. New Rust warp edits default to Re-Pitch.
+            // A saved warp without a mode loads as Beats (ProjectModel.cs:539). Other clips start
+            // in Complex (Track.h:87).
             return Ok(if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
                 Self::Beats
             } else {
-                Self::RePitch
+                Self::Complex
             });
         }
         clip["warpMode"]
