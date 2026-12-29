@@ -84,11 +84,44 @@ impl Svf {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FilterValues {
+    log_cutoff: f64,
+    resonance: f64,
+}
+
+struct FilterSmoothing {
+    target: [FilterValues; 2],
+    current: Option<[FilterValues; 2]>,
+    coefficient: f64,
+}
+
+impl FilterSmoothing {
+    fn tick(&mut self) -> [FilterValues; 2] {
+        let current = self.current.get_or_insert(self.target);
+        for (value, target) in current.iter_mut().zip(self.target) {
+            let dc = target.log_cutoff - value.log_cutoff;
+            let dr = target.resonance - value.resonance;
+            if dc.abs().max(dr.abs()) < 1e-7 {
+                *value = target;
+            } else {
+                value.log_cutoff += dc * self.coefficient;
+                value.resonance += dr * self.coefficient;
+            }
+        }
+        *current
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modulation {
+    lfo: [f64; 2],
+    filters: [FilterValues; 2],
+}
+
 struct Filter {
     kind: usize,
     slope: bool,
-    cutoff: f64,
-    resonance: f64,
     env: f64,
     lfo: f64,
     key: f64,
@@ -359,6 +392,7 @@ pub(crate) struct Aurora {
     sustain: crate::dsp::Sustain,
     effects: Effects,
     lfo: [Lfo; 2],
+    smoothing: FilterSmoothing,
     transport: Transport,
     global: [f32; 3],
     mod_wheel: f32,
@@ -435,11 +469,9 @@ impl Aurora {
                 ],
             }
         };
-        let filter = |[kind, slope, cutoff, reso, env, lfo, key]: [Param; 7]| Filter {
+        let filter = |[kind, slope, env, lfo, key]: [Param; 5]| Filter {
             kind: steps(p[kind], 4.0),
             slope: p[slope] > 0.5,
-            cutoff: exp_map(p[cutoff], 20.0, 18_000.0).log2().exp2(),
-            resonance: f64::from(p[reso]),
             env: (f64::from(p[env]) - 0.5) * 2.0,
             lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
             key: f64::from(p[key]),
@@ -485,12 +517,8 @@ impl Aurora {
             max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
             unison_pan,
             filter: [
-                filter([
-                    Fil1Type, Fil1Slope, Cutoff, Resonance, Fil1Env, Fil1Lfo, Fil1Key,
-                ]),
-                filter([
-                    Fil2Type, Fil2Slope, Fil2Freq, Fil2Reso, Fil2Env, Fil2Lfo, Fil2Key,
-                ]),
+                filter([Fil1Type, Fil1Slope, Fil1Env, Fil1Lfo, Fil1Key]),
+                filter([Fil2Type, Fil2Slope, Fil2Env, Fil2Lfo, Fil2Key]),
             ],
             route: [RouteOsc1, RouteOsc2, RouteSub].map(|id| steps(p[id], 3.0)),
             series: p[FilSeries] > 0.5,
@@ -524,6 +552,16 @@ impl Aurora {
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
             effects: Effects::new(&p, macros[10], sample_rate),
+            smoothing: FilterSmoothing {
+                target: [(Cutoff, Resonance), (Fil2Freq, Fil2Reso)].map(|(cutoff, reso)| {
+                    FilterValues {
+                        log_cutoff: exp_map(p[cutoff], 20., 18_000.).log2(),
+                        resonance: f64::from(p[reso]),
+                    }
+                }),
+                current: None,
+                coefficient: 1.0 - (-1.0 / (0.005 * sample_rate)).exp(),
+            },
             lfo: [Lfo::new(&p, 0), Lfo::new(&p, 1)],
             transport: Transport::default(),
             global: [0.0; 3],
@@ -620,14 +658,14 @@ impl Aurora {
 
     fn render_linear(&mut self, output: &mut [[f32; 2]], increment: [f64; 2]) {
         for frame in output {
-            let lfo = self.tick_lfos(increment);
+            let modulation = self.tick_modulation(increment);
             let mut mix = [0.0; 2];
             let mut active = false;
             for voice in &mut self.voices {
                 if voice.envelope[0].stage != Stage::Off {
                     let sample = self.patch.voice_sample(
                         voice,
-                        lfo,
+                        modulation,
                         self.global,
                         self.mod_wheel,
                         self.tables,
@@ -643,11 +681,14 @@ impl Aurora {
         }
     }
 
-    fn tick_lfos(&mut self, increment: [f64; 2]) -> [f64; 2] {
-        [
-            self.lfo[0].tick(increment[0]),
-            self.lfo[1].tick(increment[1]),
-        ]
+    fn tick_modulation(&mut self, increment: [f64; 2]) -> Modulation {
+        Modulation {
+            filters: self.smoothing.tick(),
+            lfo: [
+                self.lfo[0].tick(increment[0]),
+                self.lfo[1].tick(increment[1]),
+            ],
+        }
     }
 
     fn mix_frame(&mut self, frame: &mut [f32; 2], mix: [f32; 2], active: bool) -> bool {
@@ -736,16 +777,17 @@ impl Patch {
     fn voice_sample(
         &self,
         voice: &mut Voice,
-        lfo: [f64; 2],
+        modulation: Modulation,
         global: [f32; 3],
         mod_wheel: f32,
         tables: &[f32],
     ) -> [f32; 2] {
-        voice.envelope[0].tick(&self.envelope[0]);
+        let Modulation { lfo, filters } = modulation;
+        voice.envelope[0].tick_tracked(&self.envelope[0]);
         if voice.envelope[0].stage == Stage::Off {
             return [0.0; 2];
         }
-        voice.envelope[1].tick(&self.envelope[1]);
+        voice.envelope[1].tick_tracked(&self.envelope[1]);
         let bus = self.modulation_bus(voice, lfo, mod_wheel);
         let [amp, aux] = &voice.envelope;
 
@@ -796,8 +838,8 @@ impl Patch {
                     + filter.lfo * 2.0 * lfo[i]
                     + cutoff_mod;
                 voice.filter_coefficients[i] = Svf::new(
-                    filter.cutoff * octaves.exp2(),
-                    filter.resonance + bus[4],
+                    filters[i].log_cutoff.exp2() * octaves.exp2(),
+                    filters[i].resonance + bus[4],
                     self.sample_rate,
                 );
             }
@@ -827,14 +869,22 @@ impl VoiceEngine for Aurora {
         let id = parameter.id;
         let patch = &mut self.patch;
         let v = f64::from(value);
-        let filter = &mut patch.filter[usize::from(id.starts_with("fil2"))];
+        let which = usize::from(id.starts_with("fil2"));
+        let filter = &mut patch.filter[which];
+        let target = &mut self.smoothing.target[which];
         let env = &mut patch.envelope[usize::from(id.starts_with("env2"))];
         match id {
             "gain" => self.effects.set_gain(value),
             "outpan" => self.effects.set_pan(value),
             "bend" => patch.bend = pitch_ratio((v - 0.5) * 2.0 * f64::from(patch.bend_range)),
-            "cutoff" | "fil2freq" => filter.cutoff = exp_map(value, 20., 18_000.).log2().exp2(),
-            "resonance" | "fil2reso" => filter.resonance = v,
+            "cutoff" | "fil2freq" => target.log_cutoff = exp_map(value, 20., 18_000.).log2(),
+            "resonance" | "fil2reso" => target.resonance = v,
+            "fil1type" | "fil2type" => filter.kind = steps(value, 4.),
+            "fil1slope" | "fil2slope" => filter.slope = value > 0.5,
+            "routeosc1" | "routeosc2" | "routesub" => {
+                patch.route[index - RouteOsc1 as usize] = steps(value, 3.)
+            }
+            "filseries" => patch.series = value > 0.5,
             "fil1env" | "fil2env" => filter.env = (v - 0.5) * 2.,
             "fil1lfo" | "fil2lfo" => filter.lfo = (v - 0.5) * 2.,
             "fil1key" | "fil2key" => filter.key = v,
@@ -999,6 +1049,7 @@ impl VoiceEngine for Aurora {
     fn reset(&mut self) {
         self.stop_notes();
         self.effects.reset();
+        self.smoothing.current = None;
         self.transport = Transport::default();
         for lfo in &mut self.lfo {
             lfo.anchor(0.0);

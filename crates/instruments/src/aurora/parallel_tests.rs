@@ -79,6 +79,10 @@ fn offline_voice_batches_are_bit_identical_and_use_multiple_workers() {
         compare(&mut pair, &pool, MIN_FRAMES, &[]);
         assert_eq!(VOICE_WORKERS.swap(0, Ordering::Relaxed) != 0, voices >= 12);
 
+        for device in &mut pair {
+            device.set_automated_parameter(Param::Cutoff as usize, 0.21);
+            device.set_automated_parameter(Param::Fil2Reso as usize, 0.62);
+        }
         let control = [
             event(93, MidiEventKind::PitchBend { value: 10000 }),
             event(
