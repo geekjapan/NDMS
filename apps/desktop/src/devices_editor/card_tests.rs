@@ -111,7 +111,8 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Instrument, 6) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         (DeviceKind::Instrument, 7) => Some(("Bend Range", "bendrange", 0.0, 1.0)),
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
-        (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
+        // GrainSynth.cpp:83 names it.
+        (DeviceKind::Instrument, 10) => Some(("Grain Size", "grainsize", 0.0, 1.0)),
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
         (DeviceKind::Instrument, 14) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         _ => None,

@@ -5,8 +5,11 @@
 
 use eframe::egui::{self, Label, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use super::{BIPOLAR, Fields};
-use crate::theme;
+use ndms_instruments::detect_root;
+use ndms_session::{Command, SampleInstrumentKind};
+
+use super::{BIPOLAR, Fields, scrolled};
+use crate::{editor::note_name, mixer, theme};
 
 /// A route this close to the middle does nothing (VoltMatrix.cs).
 const IDLE: f64 = 0.005;
@@ -181,4 +184,50 @@ pub(in crate::devices_editor) fn mix(ui: &mut Ui, levels: &[f64]) {
             }));
         },
     );
+}
+
+/// The sample's root key: a semitone at a time, by the scroll wheel, typed, or from the
+/// note in the file's name.
+pub(in crate::devices_editor) fn root_key(
+    ui: &mut Ui,
+    fields: &mut Fields<'_>,
+    kind: SampleInstrumentKind,
+    root: u8,
+    name: &str,
+) {
+    let mut next = None;
+    ui.vertical(|ui| {
+        ui.label(theme::secondary("Root"));
+        ui.horizontal(|ui| {
+            for (sign, help, by) in [
+                ("−", "Root a semitone down", -1),
+                ("+", "Root a semitone up", 1),
+            ] {
+                if ui.small_button(sign).on_hover_text(help).clicked() {
+                    next = Some(root.saturating_add_signed(by));
+                }
+            }
+            let label = format!("Root · {}", note_name(root));
+            let key = ui
+                .add(egui::Label::new(note_name(root)).sense(Sense::click()))
+                .on_hover_text("Scroll to change it · Double-click: the note in the file's name");
+            let steps = scrolled(ui, &key);
+            if steps != 0 {
+                next = Some(root.saturating_add_signed(steps.clamp(-127, 127) as i8));
+            }
+            if key.double_clicked() {
+                next = Some(detect_root(name).unwrap_or(60));
+            }
+            if let Some(note) = mixer::number(ui, root.into(), 0.0..=127.0, 0.25, 0, &label) {
+                next = Some(note.round() as u8);
+            }
+        });
+    });
+    if let Some(next) = next.map(|note| note.min(127)).filter(|&note| note != root) {
+        fields.commands.push(Command::SetSampleRoot {
+            track: fields.chain.track,
+            kind,
+            root: next,
+        });
+    }
 }

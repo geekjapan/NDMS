@@ -29,7 +29,8 @@ pub(crate) enum SynthScope {
     Physical([f32; 22]),
     Mosaic,
     Pendulum,
-    Sampler([f32; 10]),
+    /// Nota's ten values, then the mod wheel.
+    Sampler([f32; 11]),
     EnvelopePair([f32; 4]),
     /// Two envelopes, then the pitch and mod wheels.
     Wheels([f32; 6]),

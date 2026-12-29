@@ -134,6 +134,34 @@ impl DesktopTest {
                 crate::devices_editor::tests::find_text_position(std::slice::from_ref(shape), text)
             })
             .unwrap_or_else(|| panic!("Missing pointer target {text:?}"));
+        self.click_at(point)
+    }
+
+    /// The Sampler's keyboard starts at C2 for a root around C4 (SamplerViews.cs:607-690).
+    fn click_root_key(&mut self, note: u8) -> Vec<Action> {
+        let (_, actions) = self.frame(vec![]);
+        assert!(actions.is_empty());
+        let board = self
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == crate::theme::color(crate::theme::WELL)
+                        && rect.rect.height() == 72.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("the root keyboard");
+        let key = f32::from(note - 36) + 0.5;
+        self.click_at(egui::pos2(
+            board.left() + 4.0 + key * (board.width() - 8.0) / 49.0,
+            board.bottom() - 10.0,
+        ))
+    }
+
+    fn click_at(&mut self, point: egui::Pos2) -> Vec<Action> {
         for pressed in [true, false] {
             let (_, actions) = self.frame(vec![
                 Event::PointerMoved(point),
@@ -2602,7 +2630,8 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect)
-                    if rect.fill == crate::theme::WELL && rect.rect.height() == 116.0 =>
+                    if rect.fill == crate::theme::color(crate::theme::WELL)
+                        && rect.rect.height() == 116.0 =>
                 {
                     Some(rect.rect)
                 }
@@ -2641,7 +2670,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         assert_eq!([values[4], values[7], values[8]], [0.5, 0.5, 0.5]);
 
         assert!(test.click_text("Pitch").is_empty());
-        let actions = test.click_text("C♯4");
+        let actions = test.click_root_key(61);
         assert!(
             matches!(actions.as_slice(), [Action::PanelCommands(_, commands)]
                 if matches!(commands.as_slice(),
@@ -2737,8 +2766,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         assert_eq!(test.session().rack_state(rack).unwrap(), after);
 
         test.open_control("Pitch");
-        let (_, note) = test.until_visible("D4");
-        let late = test.press(note);
+        let late = test.click_root_key(62);
         test.open_control("Sample");
         test.until_visible("Zoom in");
         queue_drop(&mut test);

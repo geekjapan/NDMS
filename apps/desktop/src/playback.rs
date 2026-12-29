@@ -448,6 +448,11 @@ impl DeviceMeters {
         }))
     }
 
+    /// The rate that the observed graph runs at.
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
     pub(crate) fn effect(
         &self,
         session: &ProjectSession,

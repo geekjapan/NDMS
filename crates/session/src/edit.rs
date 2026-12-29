@@ -488,6 +488,24 @@ impl<'a> Candidate<'a> {
                     "startBeat": start_beat, "lengthBeats": length_beats, "active": true, "notes": []
                 }))?;
             }
+            CreateNamedMidiClip {
+                track,
+                start_beat,
+                length_beats,
+                name,
+            } => {
+                validate_span(*start_beat, *length_beats)?;
+                validate_name(name)?;
+                let track = self.track_index(*track)?;
+                self.insert_clip(
+                    track,
+                    ClipKind::Midi,
+                    json!({
+                        "startBeat": start_beat, "lengthBeats": length_beats, "active": true,
+                        "name": name, "notes": []
+                    }),
+                )?;
+            }
             CreateAudioClip {
                 track,
                 start_beat,

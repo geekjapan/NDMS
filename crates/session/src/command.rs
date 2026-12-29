@@ -677,6 +677,14 @@ pub enum Command {
         start_beat: f64,
         length_beats: f64,
     },
+    /// A MIDI clip that carries the name of what it came from. Local authoring only.
+    #[serde(skip)]
+    CreateNamedMidiClip {
+        track: TrackId,
+        start_beat: f64,
+        length_beats: f64,
+        name: String,
+    },
     ConsolidateClips {
         tracks: Vec<TrackId>,
         start_beat: f64,

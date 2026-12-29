@@ -4,17 +4,21 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Align, Layout, Sense, Ui};
+use eframe::egui::{self, Align, Layout, Ui};
 use ndms_instruments::{GRAIN_SCOPE_VALUES, SAMPLE_PLAYHEADS};
 use ndms_session::{Command, SampleInstrumentKind};
 use serde_json::Value;
 
 use super::{
     Card, Chain,
-    fields::{Fields, PERCENT, Unit, dimmed, parts::step, row, scrolled, tabs_with},
+    fields::{
+        Fields, PERCENT, Unit, dimmed,
+        parts::{self, step},
+        row, tabs_with,
+    },
     parameters::{Parameter, instrument_control, record_touch},
 };
-use crate::{editor::note_name, mixer, playback::DeviceMeters, song::EXPORT_RATE, theme};
+use crate::{editor::note_name, playback::DeviceMeters, song::EXPORT_RATE, theme};
 
 mod graph;
 mod sample;
@@ -253,45 +257,14 @@ fn choices(ui: &mut Ui, fields: &mut Fields<'_>, id: &str, title: &str, options:
 /// The key that plays the sample at its own pitch. It belongs to the sample, so no lane or CV
 /// reaches it. A double-click takes the note that the file's name gives, or C4.
 fn root_key(ui: &mut Ui, fields: &mut Fields<'_>, root: u8, name: &str, in_rack: bool) {
-    let mut next = None;
-    ui.vertical(|ui| {
-        ui.label(theme::secondary("Root"));
-        if in_rack {
+    if in_rack {
+        ui.vertical(|ui| {
+            ui.label(theme::secondary("Root"));
             ui.label(note_name(root))
                 .on_hover_text("The rack keeps this sample's root");
-            return;
-        }
-        ui.horizontal(|ui| {
-            for (sign, help, by) in [
-                ("−", "Root a semitone down", -1),
-                ("+", "Root a semitone up", 1),
-            ] {
-                if ui.small_button(sign).on_hover_text(help).clicked() {
-                    next = Some(root.saturating_add_signed(by));
-                }
-            }
-            let label = format!("Root · {}", note_name(root));
-            let key = ui
-                .add(egui::Label::new(note_name(root)).sense(Sense::click()))
-                .on_hover_text("Scroll to change it · Double-click: the note in the file's name");
-            let steps = scrolled(ui, &key);
-            if steps != 0 {
-                next = Some(root.saturating_add_signed(steps.clamp(-127, 127) as i8));
-            }
-            if key.double_clicked() {
-                next = Some(crate::analysis::detect_root(name).unwrap_or(60));
-            }
-            if let Some(note) = mixer::number(ui, root.into(), 0.0..=127.0, 0.25, 0, &label) {
-                next = Some(note.round() as u8);
-            }
         });
-    });
-    if let Some(next) = next.map(|note| note.min(127)).filter(|&note| note != root) {
-        fields.commands.push(Command::SetSampleRoot {
-            track: fields.chain.track,
-            kind: SampleInstrumentKind::Grain,
-            root: next,
-        });
+    } else {
+        parts::root_key(ui, fields, SampleInstrumentKind::Grain, root, name);
     }
 }
 

@@ -34,6 +34,7 @@ pub(crate) mod factory_kits;
 mod fields;
 pub(crate) mod filter_graph;
 mod flux;
+mod following;
 mod grain;
 mod master;
 mod parameters;
@@ -214,6 +215,10 @@ pub(crate) struct DeviceEditor {
     mosaic: mosaic::Editor,
     external: external_midi::Editor,
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
+    /// Where the song stands, in beats.
+    pub(crate) playhead: f64,
+    /// The beat that an instrument's controls show their lanes at.
+    followed: f64,
     pub(crate) rack_plugin_visibility: crate::settings::plugin_visibility::Visibility,
     grain: grain::Editor,
     automation_support: Option<AutomationSupport>,
@@ -1222,6 +1227,50 @@ impl DeviceEditor {
         }
     }
 
+    /// The voices that sound now, at the end of a docked card's title: DeviceChainView.Shell.cs
+    /// 226-236. The instruments left out count theirs on the card itself.
+    fn voice_count(&self, ui: &Ui, card: Card<'_>, chain: Chain<'_>, title: &egui::Response) {
+        let Some(kind) = kind(card).filter(|kind| {
+            let counted = [sampler::KIND, volt::KIND, bass::KIND, aurora::KIND].contains(kind);
+            counted && card.stage == DeviceKind::Instrument && !is_plugin(card)
+        }) else {
+            return;
+        };
+        let meters = self.device_meters.as_ref();
+        let Some(active) = meters.and_then(|m| m.active_voices(chain.session, chain.track)) else {
+            return;
+        };
+        let mono = || {
+            let cached = self.instrument_values.as_ref()?;
+            let values = cached.values.as_ref()?.as_ref().ok()?;
+            let registration = ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|entry| entry.kind == kind)?;
+            let index = registration
+                .parameters
+                .iter()
+                .position(|p| p.id == "mono")?;
+            Some(*values.get(index)? > 0.5)
+        };
+        let text = if kind == sampler::KIND {
+            active.to_string()
+        } else if mono() == Some(true) {
+            "mono".into()
+        } else {
+            format!("{active}/16")
+        };
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        // A narrow title is all name.
+        if title.rect.width() >= 240.0 {
+            let ink = theme::color(theme::MUTED);
+            let count = ui.painter().layout_no_wrap(text, theme::numeric(10.0), ink);
+            let inset = egui::vec2(count.size().x + 8.0, count.size().y / 2.0);
+            ui.painter()
+                .galley(title.rect.right_center() - inset, count, ink);
+        }
+    }
+
     fn card(
         &mut self,
         ui: &mut Ui,
@@ -1385,6 +1434,9 @@ impl DeviceEditor {
                 } else {
                     title(ui, ui.available_width())
                 };
+                if !in_window && !folded {
+                    self.voice_count(ui, card, chain, &title);
+                }
 
                 if let Some(anchor) = crate::connections::assistant_manual::current_anchor(ui.ctx())
                     && let Some((stage, id)) =
@@ -1923,6 +1975,11 @@ impl DeviceEditor {
         match parameters(card.stage, card.value, instrument) {
             Ok(mut params) if !params.is_empty() => {
                 ui.separator();
+                if card.stage == DeviceKind::Instrument
+                    && let Some(kind) = kind(card)
+                {
+                    self.follow_lanes(ui, chain, kind, &mut params);
+                }
                 if card.stage == DeviceKind::Audio {
                     let live = self
                         .device_meters
@@ -2006,6 +2063,7 @@ impl DeviceEditor {
                                 actions: self.device_meters.as_ref().and_then(|meters| {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),
+                                playhead: self.playhead,
                             },
                         ),
                         Some(aurora::KIND) => {

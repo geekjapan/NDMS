@@ -45,6 +45,10 @@ pub(super) enum Unit {
     Frame(usize),
     /// Linear from nothing up to this much either way.
     Either(f64, &'static str),
+    /// A linear gain that reads in decibels.
+    Gain,
+    /// Seconds, or none at the bottom of the range.
+    Lag(f64, f64),
 }
 
 pub(super) const PERCENT: Unit = Unit::Range(0., 100., "%", 0);
@@ -86,6 +90,12 @@ impl Unit {
                 seconds => format!("{seconds:.2} s"),
             },
             Self::Glide(..) | Self::Amount if raw <= OFF => "off".into(),
+            Self::Lag(..) if raw <= OFF => "0 ms".into(),
+            Self::Lag(lo, hi) => Self::Seconds(lo, hi).format(raw),
+            Self::Gain => match 20. * raw.log10() {
+                db if db > -99. => format!("{db:.1} dB").replace('-', "−"),
+                _ => "−∞ dB".into(),
+            },
             Self::Glide(lo, hi) => Self::Seconds(lo, hi).format(raw),
             Self::Amount => PERCENT.format(raw),
             Self::Pan => match ((raw - 0.5) * 200.).round() {
@@ -123,7 +133,12 @@ impl Unit {
             }
             Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) => ratio(number(text, "hz")?, lo, hi),
             Self::Glide(..) | Self::Amount if text.eq_ignore_ascii_case("off") => 0.,
-            Self::Seconds(lo, hi) | Self::Glide(lo, hi) => {
+            Self::Lag(..) if number(text, "ms")? <= 0. => 0.,
+            Self::Gain if matches!(text.trim_end_matches("dB").trim(), "−∞" | "-∞" | "-inf") => {
+                0.
+            }
+            Self::Gain => 10_f64.powf(number(text, "db")? / 20.),
+            Self::Seconds(lo, hi) | Self::Glide(lo, hi) | Self::Lag(lo, hi) => {
                 ratio(number(text, "ms")? / 1000., lo, hi)
             }
             Self::Amount => number(text, "%")? / 100.,
@@ -354,6 +369,20 @@ impl<'a> Fields<'a> {
     }
 
     fn chip(&mut self, ui: &mut Ui, id: &str, name: &str, label: &str, stop: f64, selected: bool) {
+        if self.choice(ui, id, name, label, selected) && !selected {
+            self.set(id, stop);
+        }
+    }
+
+    /// One of several choices that share a parameter. Says whether it was clicked.
+    pub(super) fn choice(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        name: &str,
+        label: &str,
+        selected: bool,
+    ) -> bool {
         let response = ui.selectable_label(selected, label);
         if !name.is_empty() {
             response.widget_info(|| {
@@ -366,9 +395,7 @@ impl<'a> Fields<'a> {
             });
         }
         self.control(ui, &response, id);
-        if response.clicked() && !selected {
-            self.set(id, stop);
-        }
+        response.clicked()
     }
 
     pub(super) fn waves(
@@ -470,7 +497,13 @@ impl<'a> Fields<'a> {
         amount: f64,
         modulates: &str,
     ) {
-        let range = (1. + self.value("bendrange") * 11.).round();
+        let sampler = self.kind == super::sampler::KIND;
+        let range = if sampler {
+            self.value("bendrange") * 24.
+        } else {
+            1. + self.value("bendrange") * 11.
+        }
+        .round();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(60.);
@@ -486,7 +519,9 @@ impl<'a> Fields<'a> {
                 self.mod_wheel(ui, amount, modulates);
             });
         });
-        row(ui, |ui| self.stops(ui, "bendrange", BEND_STOPS));
+        if !sampler {
+            row(ui, |ui| self.stops(ui, "bendrange", BEND_STOPS));
+        }
     }
 
     fn mod_wheel(&mut self, ui: &mut Ui, amount: f64, modulates: &str) {

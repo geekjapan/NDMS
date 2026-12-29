@@ -379,6 +379,30 @@ pub extern "C" fn nota_track_instrument_action(
 }
 
 #[test]
+fn the_scope_ends_where_nota_ends_it() {
+    // VoltSynth.cpp:712, BassSynth.h:124, SamplerState.cpp:13-20 and WavetableSynth.cpp:48.
+    use super::{
+        nota_engine_add_bass_synth_track, nota_engine_add_sampler_instrument_track,
+        nota_engine_add_volt_synth_track, nota_engine_add_wavetable_synth_track,
+        sounding::nota_track_instrument_scope,
+    };
+
+    let handle = crate::nota_engine_create();
+    for (track, published) in [
+        (nota_engine_add_volt_synth_track(handle), 4),
+        (nota_engine_add_bass_synth_track(handle), 4),
+        (nota_engine_add_sampler_instrument_track(handle), 10),
+        (nota_engine_add_wavetable_synth_track(handle), 10),
+    ] {
+        let mut values = [f32::NAN; 16];
+        let count = unsafe { nota_track_instrument_scope(handle, track, values.as_mut_ptr(), 16) };
+        assert_eq!(count, published);
+        assert!(values[count as usize..].iter().all(|value| value.is_nan()));
+    }
+    crate::nota_engine_destroy(handle);
+}
+
+#[test]
 fn rhythm_scope_revision_is_per_track_and_ignores_selection_and_preview() {
     use super::{nota_engine_add_rhythm_track, sounding::nota_track_instrument_scope};
 

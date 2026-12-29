@@ -497,13 +497,19 @@ impl Page {
                                     lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
+                                    actions: rack
+                                        .and_then(|(rack, chain)| rack.instrument_actions(chain)),
+                                    pitch_wheel: rack
+                                        .and_then(|(rack, chain)| rack.pitch_wheel(chain))
+                                        .map(volt::wheel::Route::Rack),
                                     destination: &destination,
                                 },
                             );
                         }
                     }
                     physical::KIND => {
-                        physical::show(ui, card, chain, params, &mut edits, (scope, 0.));
+                        let rate = rack.and(meters).map_or(0., |meters| meters.rate());
+                        physical::show(ui, card, chain, params, &mut edits, (scope, rate));
                     }
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {

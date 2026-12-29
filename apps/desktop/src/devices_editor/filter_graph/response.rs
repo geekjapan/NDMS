@@ -15,6 +15,7 @@ pub(super) struct Filter {
     pub(super) resonance: (usize, f64),
     span: [f64; 2],
     model: Model,
+    dry: bool,
 }
 
 pub(super) struct Response {
@@ -178,6 +179,7 @@ impl Filter {
                     cutoff,
                     resonance,
                     span: [20.0, 20_000.0],
+                    dry: false,
                     model: Model::Twin {
                         mm_cutoff: 20.0 * 1000.0_f64.powf(side("mmcut")?),
                         mm_resonance: side("mmres")?,
@@ -194,8 +196,14 @@ impl Filter {
             cutoff: parameter(cutoff)?,
             resonance: parameter(resonance)?,
             span,
+            dry: slug == "sampler" && matches!(model, Model::Svf { mode: 0, .. }),
             model,
         })
+    }
+
+    /// Whether the filter lets everything through. Only the Sampler's page shows this.
+    pub(super) fn idle(&self) -> bool {
+        self.dry
     }
 
     pub(super) fn hz(&self, position: f64) -> f64 {

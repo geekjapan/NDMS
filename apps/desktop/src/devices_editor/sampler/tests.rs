@@ -709,8 +709,8 @@ fn sampler_trim_root_and_slice_program_persist_and_undo() {
 
     let (shapes, _) = harness.frame(vec![]);
     harness.click(card_test::text_position(&shapes, "Pitch"));
-    let (keys, _) = harness.frame(vec![]);
-    let root = harness.click(card_test::text_position(&keys, "E4"));
+    let e4 = key_position(&mut harness, 60, 64);
+    let root = harness.click(e4);
     harness.apply(&root);
     let instrument = || &harness.session.document().manifest()["tracks"][0]["instrument"];
     assert_eq!(instrument()["sampler"]["rootNote"], 64);
@@ -754,12 +754,15 @@ fn sampler_trim_root_and_slice_program_persist_and_undo() {
 
     let (shapes, _) = harness.frame(vec![]);
     harness.click(card_test::text_position(&shapes, "Sample"));
+    // The clip starts at the playhead: SamplerSlicePanel.cs:410.
+    harness.editor.playhead = 2.0;
     let (_, shapes) = harness.waveform();
     let export = harness.click(card_test::text_position(&shapes, "Create MIDI clip"));
     assert_eq!(export.len(), 2);
     harness.apply(&export);
     let clip = &harness.session.document().manifest()["tracks"][0]["midiClips"][1];
     assert_eq!(clip["startBeat"], 2.0);
+    assert_eq!(clip["name"], "Sample 1");
     let notes = clip["notes"].as_array().unwrap();
     assert_eq!(
         notes
@@ -1579,6 +1582,8 @@ fn sampler_card_slices_to_numbered_drum_pads_and_roundtrips_stereo() {
         .unwrap();
     let initial_wav = std::fs::read(&wav).unwrap();
     let (_, shapes) = harness.waveform();
+    // The clip starts at the playhead: SamplerSlicePanel.cs:420.
+    harness.editor.playhead = 2.0;
     let edits = harness.click(card_test::text_position(&shapes, "Slice to Drum Rack"));
     assert_eq!(edits.len(), 1);
     harness.apply(&edits);
@@ -1694,4 +1699,169 @@ fn sampler_rack_pad_preserves_source_warp_inside_the_slice() {
         };
         assert!((ratio(&pad, at) - ratio(&program, slice.start as f64 + at)).abs() < 1e-9);
     }
+}
+
+/// A key's middle on the page's keyboard.
+fn key_position(harness: &mut Harness, root: u8, note: u8) -> Pos2 {
+    let (shapes, _) = harness.frame(vec![]);
+    let board = shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Rect(rect) if rect.fill == crate::theme::WELL && rect.rect.height() == 72.0 => {
+            Some(rect.rect)
+        }
+        _ => None,
+    });
+    let board = board.expect("the root keyboard");
+    let key = f32::from(note - keyboard::lowest(root)) + 0.5;
+    egui::pos2(
+        board.left() + 4.0 + key * (board.width() - 8.0) / 49.0,
+        board.bottom() - 10.0,
+    )
+}
+
+fn page_texts(harness: &mut Harness) -> Vec<String> {
+    let (shapes, _) = harness.frame(vec![]);
+    let texts = shapes.iter().filter_map(|shape| match &shape.shape {
+        Shape::Text(text) => Some(text.galley.job.text.clone()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+#[test]
+fn the_loop_choice_sets_mode_and_direction_together() {
+    // SamplerModel.cs:70-80. A choice also writes the trimmed loop points.
+    let mut harness = Harness::new();
+    let untouched = harness.controls();
+    for (label, mode, reverse) in [
+        ("Fwd", 0.5, 0.0),
+        ("Rev", 0.5, 1.0),
+        ("Ping", 1.0, 0.0),
+        ("Off", 0.0, 0.0),
+    ] {
+        let (_, shapes) = harness.waveform();
+        let edits = harness.click(card_test::text_position(&shapes, label));
+        harness.apply(&edits);
+        let values = harness.controls();
+        assert_eq!((values[7], values[6]), (mode, reverse), "{label}");
+    }
+    for _ in 0..4 {
+        harness.session.undo(harness.session.stamp()).unwrap();
+    }
+    assert_eq!(harness.controls(), untouched, "each choice is one step");
+}
+
+#[test]
+fn each_page_sums_up_what_it_holds() {
+    // SamplerInstrumentCard.cs, the text beside its tabs.
+    let mut harness = Harness::new();
+    let device = harness
+        .session
+        .device_id(harness.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let set = |harness: &mut Harness, values: &[(usize, f64)]| {
+        let edits: Vec<_> = values
+            .iter()
+            .map(|&(index, value)| Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            })
+            .collect();
+        harness.apply(&edits);
+    };
+    let has = |harness: &mut Harness, text: &str| {
+        let page = page_texts(harness);
+        assert!(
+            page.iter().any(|on| on == text),
+            "missing {text} in {page:?}"
+        );
+    };
+    let open = |harness: &mut Harness, tab: &str| {
+        let (shapes, _) = harness.frame(vec![]);
+        harness.click(card_test::text_position(&shapes, tab));
+    };
+    harness.waveform();
+    has(&mut harness, "48 kHz · 0.10 s · root C4");
+    let mut program = harness.program();
+    program.playback = SamplerPlayback::Stretch;
+    program.source_bpm = 96.0;
+    harness.set_program(program);
+    has(&mut harness, "stretch · 96.0 BPM");
+    open(&mut harness, "Pitch");
+    has(&mut harness, "root C4 · keytrack 100%");
+    open(&mut harness, "Filter");
+    has(&mut harness, "off · the sample passes untouched");
+    // Notch is a switch over the four types, and 24 dB its slope.
+    set(
+        &mut harness,
+        &[(14, 1.0 / 3.0), (58, 1.0), (57, 1.0), (15, 0.5)],
+    );
+    has(&mut harness, "Notch 24 dB · 632 Hz · 0%");
+    let (shapes, _) = harness.frame(vec![]);
+    let edits = harness.click(card_test::text_position(&shapes, "HP"));
+    harness.apply(&edits);
+    let values = harness.controls();
+    assert_eq!((values[58], values[14]), (0.0, 2.0 / 3.0));
+}
+
+#[test]
+fn velocity_returns_at_the_depth_it_had() {
+    let mut harness = Harness::new();
+    let device = harness
+        .session
+        .device_id(harness.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    harness.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 20,
+        value: 0.35,
+    }]);
+    let (shapes, _) = harness.frame(vec![]);
+    harness.click(card_test::text_position(&shapes, "Env"));
+    let mut toggle = |expected: f32| {
+        let (shapes, _) = harness.frame(vec![]);
+        let at = card_test::text_position(&shapes, "Velocity → Volume");
+        let edits = harness.click(at);
+        harness.apply(&edits);
+        assert_eq!(harness.controls()[20], expected);
+    };
+    toggle(0.0);
+    toggle(0.35);
+}
+
+#[test]
+fn a_controller_moves_the_mod_wheel_that_the_card_shows() {
+    use ndms_engine::LiveMidiEvent;
+    use ndms_midi::{MidiEvent, MidiEventKind};
+
+    // SamplerVoices.cpp:15 stores controller 1 in the Mod Wheel control itself.
+    let mut harness = Harness::new();
+    let stamp = harness.session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(harness.session.document(), 48_000).unwrap();
+    harness.editor.device_meters =
+        crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let shown = |harness: &mut Harness| {
+        let page = page_texts(harness);
+        let at = page.iter().position(|text| text == "Mod wheel").unwrap();
+        page[at..].iter().find(|text| text.ends_with('%')).cloned()
+    };
+    assert_eq!(shown(&mut harness).as_deref(), Some("0%"));
+    let event = LiveMidiEvent::new(MidiEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: MidiEventKind::ControlChange {
+            controller: 1,
+            value: 127,
+        },
+    });
+    renderer.queue_live_midi(&[event]).unwrap();
+    renderer.process_live_preview(&mut [[0.0; 2]; 128], None);
+    assert_eq!(shown(&mut harness).as_deref(), Some("100%"));
+    assert_eq!(harness.session.stamp(), stamp, "the patch stays as it was");
 }

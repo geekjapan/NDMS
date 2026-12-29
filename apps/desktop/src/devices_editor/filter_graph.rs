@@ -8,7 +8,9 @@ use eframe::egui::{
 use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
-    Card, Chain, kind,
+    Card, Chain,
+    fields::Unit,
+    kind,
     parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
 use crate::theme::{self, AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
@@ -19,12 +21,14 @@ mod spectrum;
 mod tests;
 
 use response::Filter;
-pub(crate) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
+pub(crate) use spectrum::{SPECTRUM_SAMPLES, display_bands, spectrum_bands};
 
 const HEIGHT: f32 = 104.0;
 const AXIS: f32 = 19.0;
 const TOP_DB: f64 = 18.0;
 const FLOOR_DB: f64 = -48.0;
+/// The Sampler's cutoff, which its page and its graph write the same way.
+pub(super) const SAMPLER: Unit = Unit::Hertz(20.0, 20_000.0);
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -34,7 +38,15 @@ pub(super) fn show(
     commands: &mut Vec<Command>,
     spectrum: Option<(f64, &[f32])>,
 ) {
-    show_inner(ui, card, chain, parameters, commands, spectrum, None);
+    show_inner(
+        ui,
+        card,
+        chain,
+        parameters,
+        commands,
+        spectrum,
+        (None, None),
+    );
 }
 
 pub(super) fn show_volt(
@@ -53,7 +65,29 @@ pub(super) fn show_volt(
         parameters,
         commands,
         spectrum,
-        Some((selected, height)),
+        (Some((selected, height)), None),
+    );
+}
+
+/// `live` is the cutoff that the loudest voice hears now.
+pub(super) fn show_sampler(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    parameters: &[Parameter],
+    commands: &mut Vec<Command>,
+    spectrum: Option<(f64, &[f32])>,
+    live: Option<f32>,
+) {
+    let live = live.map(f64::from);
+    show_inner(
+        ui,
+        card,
+        chain,
+        parameters,
+        commands,
+        spectrum,
+        (None, live),
     );
 }
 
@@ -64,7 +98,7 @@ fn show_inner(
     parameters: &[Parameter],
     commands: &mut Vec<Command>,
     spectrum: Option<(f64, &[f32])>,
-    target: Option<(usize, f32)>,
+    (target, live): (Option<(usize, f32)>, Option<f64>),
 ) {
     let stamp = chain.session.stamp();
     if card.stage != DeviceKind::Instrument {
@@ -116,7 +150,14 @@ fn show_inner(
             }
             let typed = matches!(
                 registration.slug,
-                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic" | "consort"
+                "synth"
+                    | "volt"
+                    | "aurora"
+                    | "bass"
+                    | "operator"
+                    | "mosaic"
+                    | "consort"
+                    | "sampler"
             );
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
@@ -138,6 +179,11 @@ fn show_inner(
             if active && let Some(at) = response.interact_pointer_pos() {
                 let x = f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
                 let y = f64::from(((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0));
+                let [x, y] = if registration.slug == "sampler" {
+                    nudged(ui, &response, plot, at, &filter)
+                } else {
+                    [x, y]
+                };
                 let axes = [filter.cutoff, filter.resonance];
                 let changes =
                     graph_entry::pad_drag(ui, &response, (card, chain), axes, [x, y], committed);
@@ -160,7 +206,7 @@ fn show_inner(
             if response.hovered() || active {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
-            draw(ui, plot, &filter, hover, spectrum);
+            draw(ui, plot, &filter, hover, spectrum, live);
             if typed {
                 let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
                 let reso = match registration.slug {
@@ -198,12 +244,37 @@ fn show_inner(
     });
 }
 
+/// A drag anywhere moves the filter from where it stands, and Shift slows it down
+/// (SamplerViews.cs:729-760).
+fn nudged(ui: &Ui, response: &egui::Response, plot: Rect, at: Pos2, filter: &Filter) -> [f64; 2] {
+    let key = response.id.with("nudged");
+    let started = ui.input(|input| input.pointer.primary_pressed());
+    let held = ui.data(|data| data.get_temp::<(Pos2, [f64; 2])>(key));
+    let (last, [x, y]) = held.filter(|_| !started).unwrap_or_else(|| {
+        let from = ui.input(|input| input.pointer.press_origin()).unwrap_or(at);
+        (from, [filter.cutoff.1, filter.resonance.1])
+    });
+    let speed = if ui.input(|input| input.modifiers.shift) {
+        0.2
+    } else {
+        1.0
+    };
+    let moved = (at - last) / plot.size();
+    let next = [
+        (x + speed * f64::from(moved.x)).clamp(0.0, 1.0),
+        (y - speed * f64::from(moved.y)).clamp(0.0, 1.0),
+    ];
+    ui.data_mut(|data| data.insert_temp(key, (at, next)));
+    next
+}
+
 fn draw(
     ui: &Ui,
     plot: Rect,
     filter: &Filter,
     hover: Option<Pos2>,
     spectrum: Option<(f64, &[f32])>,
+    live: Option<f64>,
 ) {
     let painter = ui.painter();
     let clipped = painter.with_clip_rect(plot);
@@ -268,18 +339,33 @@ fn draw(
     if !edited.is_empty() {
         clipped.add(Shape::line(edited, Stroke::new(1.0, muted)));
     }
-    clipped.add(Shape::line(points, Stroke::new(1.5, amber)));
+    let line_ink = if filter.idle() { muted } else { amber };
+    clipped.add(Shape::line(points, Stroke::new(1.5, line_ink)));
 
     let marker = egui::pos2(
         x_at(cutoff),
         y_at(cutoff_response.edited_db.unwrap_or(cutoff_response.gain_db)),
     );
-    clipped.vline(
-        marker.x,
-        marker.y..=plot.bottom(),
-        Stroke::new(1.0, amber.gamma_multiply(0.55)),
-    );
-    clipped.circle(marker, 3.5, well, Stroke::new(1.5, amber));
+    // A Sampler that filters nothing lights no cutoff (SamplerViews.cs:714).
+    if !filter.idle() {
+        clipped.vline(
+            marker.x,
+            marker.y..=plot.bottom(),
+            Stroke::new(1.0, amber.gamma_multiply(0.55)),
+        );
+        clipped.circle(marker, 3.5, well, Stroke::new(1.5, amber));
+    }
+    if let Some(hz) = live.filter(|hz| *hz > 0.0 && (hz / cutoff).log2().abs() > 0.05) {
+        let x = x_at(hz);
+        clipped.vline(x, plot.y_range(), Stroke::new(1.2, solo));
+        let (x, align) = if x + 26.0 <= plot.right() {
+            (x + 3.0, Align2::LEFT_TOP)
+        } else {
+            (x - 3.0, Align2::RIGHT_TOP)
+        };
+        let at = egui::pos2(x, plot.top() + 14.0);
+        clipped.text(at, align, "live", FontId::monospace(10.0), solo);
+    }
 
     let font = FontId::monospace(10.0);
     for (label, db, align) in [
@@ -295,7 +381,7 @@ fn draw(
         );
     }
     let axis_y = plot.bottom() + AXIS / 2.0;
-    let label = painter.layout_no_wrap(hz_label(cutoff), font.clone(), amber);
+    let label = painter.layout_no_wrap(hz_label(cutoff), font.clone(), line_ink);
     let text_x = (marker.x - label.size().x / 2.0).clamp(
         plot.left(),
         (plot.right() - label.size().x).max(plot.left()),

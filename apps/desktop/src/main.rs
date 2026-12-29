@@ -6283,6 +6283,7 @@ impl WindowApp for Desktop {
             self.device_editor
                 .sync_hosted_loading(ctx, session, &mut self.playback);
         }
+        self.device_editor.playhead = self.playback.beat;
         let recording_after_typing = self.tick(ctx);
         if self.exit_approved {
             return;

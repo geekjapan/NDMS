@@ -94,6 +94,14 @@ fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
         .map_err(|error| error.to_string())
 }
 
+/// The root that the file's name gives, or C4.
+fn grain_root(path: &Path) -> u8 {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(ndms_instruments::detect_root)
+        .unwrap_or(60)
+}
+
 fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
     assignment
         .prepare(decode_sample(path)?)
@@ -328,8 +336,16 @@ impl Desktop {
                 if self.browser.importing_audio() {
                     return Err("Another audio file is still being processed.".into());
                 }
+                // DeviceInsertService.cs:398-417
+                let root = match &target {
+                    PreparedSampleTarget::Instrument {
+                        kind: SampleInstrumentKind::Grain,
+                        ..
+                    } => grain_root(&path),
+                    _ => 60,
+                };
                 let assignment = session
-                    .prepare_sample_assignment(stamp, target, 60, "Sample 1")
+                    .prepare_sample_assignment(stamp, target, root, "Sample 1")
                     .map_err(|error| error.to_string())?;
                 Box::new(move || load_sample(assignment, &path))
             }
@@ -509,11 +525,7 @@ impl Desktop {
         }
         match (kind, target.request) {
             (10, EffectRequest::LoadGrain(path)) => {
-                let root = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(crate::analysis::detect_root)
-                    .unwrap_or(60);
+                let root = grain_root(&path);
                 // The approved display label keeps local filenames out of shareable projects.
                 let assignment = session
                     .prepare_sample_assignment(

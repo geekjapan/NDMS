@@ -821,7 +821,8 @@ mod tests {
             .unwrap();
         let (linked, info) = session.cv_link(owner, 0).unwrap();
         assert_eq!(linked.target(), cutoff);
-        assert_eq!(info.name, "Cutoff");
+        // VoltSynth.cpp:172-184 names it.
+        assert_eq!(info.name, "Filter 1 Freq");
         assert_eq!(
             session.document().manifest()["tracks"][0]["cvLinks"][0],
             json!({

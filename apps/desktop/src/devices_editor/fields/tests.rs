@@ -21,6 +21,7 @@ use crate::{
     theme,
 };
 
+const SAMPLER: i32 = 1;
 const PHYSICAL: i32 = 2;
 const AURORA: i32 = 5;
 const VOLT: i32 = 6;
@@ -39,13 +40,21 @@ struct Rig {
 
 impl Rig {
     fn new(kind: i32, width: f32) -> Self {
-        let document = ProjectDocument::new()
-            .with_manifest(json!({
-                "formatVersion": 39,
-                "tracks": [{"type": 1, "name": "Part", "instrument": {"kind": kind}}]
-            }))
-            .unwrap();
-        Self::open(document, kind, width)
+        let mut document = ProjectDocument::new();
+        let mut instrument = json!({"kind": kind});
+        if kind == SAMPLER {
+            let audio = ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.3; 2]; 24_000],
+            };
+            let sample = ndms_project::PreparedAudio::stage(audio.into(), 1).unwrap();
+            instrument["sampler"] = json!({"sample": sample.path(), "rootNote": 60});
+            document = document.with_prepared_audio_asset(sample).unwrap();
+        }
+        let mut manifest = document.manifest().clone();
+        manifest["formatVersion"] = json!(39);
+        manifest["tracks"] = json!([{"type": 1, "name": "Part", "instrument": instrument}]);
+        Self::open(document.with_manifest(manifest).unwrap(), kind, width)
     }
 
     fn open(document: ProjectDocument, kind: i32, width: f32) -> Self {
@@ -66,6 +75,13 @@ impl Rig {
         rig.click(&device_name(
             registered_slug(DeviceKind::Instrument, kind).unwrap(),
         ));
+        if kind == SAMPLER {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !texts(&mut rig).iter().any(|text| text == "Trim silence") {
+                assert!(std::time::Instant::now() < limit, "the sample did not load");
+                std::thread::yield_now();
+            }
+        }
         rig
     }
 
@@ -261,6 +277,7 @@ fn center(node: &Node) -> Pos2 {
 /// Every page of the card, as the labels to click from the page before it.
 fn pages(kind: i32) -> &'static [&'static [&'static str]] {
     match kind {
+        SAMPLER => &[&[], &["Pitch"], &["Env"], &["Filter"], &["Mod"]],
         PHYSICAL => &[&[], &["Resonator"], &["Resonator 2"]],
         AURORA => &[
             // Its Global page is open from the start: AuroraInstrumentCard.cs:139.
@@ -289,7 +306,7 @@ fn pages(kind: i32) -> &'static [&'static [&'static str]] {
 
 #[test]
 fn every_sound_control_offers_automation_and_cv_on_its_card() {
-    for kind in [PHYSICAL, AURORA, VOLT, BASS, GRAIN] {
+    for kind in [SAMPLER, PHYSICAL, AURORA, VOLT, BASS, GRAIN] {
         for width in [260.0, 720.0] {
             let mut rig = Rig::new(kind, width);
             let mut offered = BTreeSet::new();
@@ -319,6 +336,8 @@ fn every_sound_control_offers_automation_and_cv_on_its_card() {
             let missing: Vec<_> = (0..rig.values().len())
                 // The size buttons in the card's title set the Volt's "view".
                 .filter(|&index| kind != VOLT || index != rig.index("view"))
+                // Nota's waveform has no menu for its markers: SamplerViews.cs:250.
+                .filter(|index| kind != SAMPLER || ![4, 5, 8, 9].contains(index))
                 .filter(|index| !offered.contains(index))
                 .map(|index| ndms_instruments::parameter_name(kind, index).unwrap())
                 .collect();
@@ -330,6 +349,16 @@ fn every_sound_control_offers_automation_and_cv_on_its_card() {
 #[test]
 fn choices_switches_and_routes_open_their_automation_lane() {
     for (kind, page, controls) in [
+        (
+            SAMPLER,
+            "Filter",
+            &[
+                ("Filter LP", "filtertype"),
+                ("Filter Notch", "filternotch"),
+                ("Filter 24 dB", "filterslope"),
+                ("Voice Mono", "voicemode"),
+            ][..],
+        ),
         (
             PHYSICAL,
             "Exciter",
@@ -399,7 +428,63 @@ fn cards_show_and_accept_the_engines_own_units() {
         &'static str,
         f64,
     );
-    let cases: [(i32, &[&str], &[Case]); 19] = [
+    let cases: [(i32, &[&str], &[Case]); 24] = [
+        // SamplerModel.cs:37-69 and SamplerInstrumentCard.cs.
+        (
+            SAMPLER,
+            &[],
+            &[
+                ("Out Volume", "volume", 0.5, "−6.0 dB", "-12", 0.251_189),
+                ("Voice Glide", "glide", 0., "0 ms", "2 s", 1.),
+                ("Out Level", "output", 0.5, "50%", "100", 1.),
+                ("Sample Gain", "gain", 0.75, "+12.0 dB", "-6", 0.375),
+                ("Vel → Start", "velstart", 0.75, "+50%", "-100%", 0.),
+            ],
+        ),
+        (
+            SAMPLER,
+            &["Pitch"],
+            &[
+                (
+                    "Pitch Transpose",
+                    "transpose",
+                    0.75,
+                    "+12 st",
+                    "-7",
+                    0.354_167,
+                ),
+                ("Pitch Detune", "detune", 0.25, "−25 c", "10 c", 0.6),
+                ("Bend Range", "bendrange", 0.5, "12 st", "24", 1.),
+            ],
+        ),
+        (
+            SAMPLER,
+            &["Env"],
+            &[
+                ("Env Attack", "attack", 1., "4.00 s", "0.5 ms", 0.),
+                ("Env Sustain", "sustain", 0., "−∞ dB", "0 dB", 1.),
+                ("Env Decay Curve", "dcurve", 0.25, "−50%", "+100%", 1.),
+            ],
+        ),
+        (
+            SAMPLER,
+            &["Filter", "Filter LP", "Env → Cutoff"],
+            &[
+                ("Filter Cutoff", "cutoff", 1., "20 kHz", "20 Hz", 0.),
+                ("Filter Drive", "filterdrive", 0.5, "12.0 dB", "24", 1.),
+                ("Filter Env Amount", "envamount", 0.75, "+3.0 oct", "-6", 0.),
+                ("MPE Slide", "mpeslide", 0.75, "+2.0 oct", "-4", 0.),
+            ],
+        ),
+        (
+            SAMPLER,
+            &["Mod"],
+            &[
+                ("LFO Rate", "lforate", 1., "30 Hz", "0.05 Hz", 0.),
+                ("LFO Pitch", "lfopitch", 0.75, "+12.0 st", "-6", 0.375),
+                ("Pitch Env Amount", "penvamt", 0.75, "+24.0 st", "-48", 0.),
+            ],
+        ),
         (
             AURORA,
             &[],
@@ -778,7 +863,7 @@ fn the_cards_paint_no_stock_colour_on_a_light_palette() {
         ("AMBER", theme::AMBER),
     ];
     let mut found = BTreeSet::new();
-    for kind in [PHYSICAL, AURORA, VOLT, BASS, GRAIN] {
+    for kind in [SAMPLER, PHYSICAL, AURORA, VOLT, BASS, GRAIN] {
         let mut rig = Rig::new(kind, 900.0);
         theme::apply_appearance(
             &rig.ctx,
@@ -976,7 +1061,7 @@ fn the_wheels_follow_a_controller_and_the_patch() {
     use ndms_midi::{MidiEvent, MidiEventKind};
     use ndms_realtime::GraphStamp;
 
-    for kind in [VOLT, AURORA] {
+    for kind in [VOLT, AURORA, SAMPLER] {
         let mut rig = Rig::new(kind, 720.0);
         rig.set("bend", 0.75);
         let stamp = rig.session().stamp();
@@ -1018,7 +1103,7 @@ fn the_wheels_follow_a_controller_and_the_patch() {
 #[test]
 fn a_held_pitch_wheel_writes_its_lane_and_springs_back_in_it() {
     // PerformWheel.cs writes `bend` as it turns, and its default when it is let go.
-    for kind in [VOLT, AURORA, BASS] {
+    for kind in [VOLT, AURORA, BASS, SAMPLER] {
         let mut rig = Rig::new(kind, 720.0);
         let before = rig.session().document().manifest().clone();
         rig.app
@@ -1345,4 +1430,44 @@ fn grain_names_its_page_and_takes_its_root_from_the_sample() {
         rig.edit(commands);
         assert_eq!(root(&rig), named, "{sample}");
     }
+}
+
+#[test]
+fn a_control_stands_where_its_lane_is_until_a_hand_takes_it() {
+    // FollowInstrument in DeviceChainView.cs:340-346.
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["formatVersion"] = json!(39);
+    manifest["tracks"] = json!([{
+        "type": 1, "name": "Part", "instrument": {"kind": VOLT},
+        "automation": [{
+            "target": 3, "deviceIndex": -1, "pluginParamId": "osc2semi",
+            "points": [{"beat": 0, "value": 0.0}, {"beat": 4, "value": 1.0}]
+        }]
+    }]);
+    let mut rig = Rig::open(document.with_manifest(manifest).unwrap(), VOLT, 720.0);
+    let at = |rig: &mut Rig, beat| {
+        rig.panel.playhead = beat;
+        rig.shown("Osc2 Semi")
+    };
+    assert_eq!(
+        [0., 2., 4.].map(|beat| at(&mut rig, beat)),
+        ["−12", "0", "+12"]
+    );
+
+    // Nothing moves under a pointer that is down on the card.
+    let rest = rig.at("Mix sum");
+    let button = |pressed| Event::PointerButton {
+        pos: rest,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    rig.frame(vec![Event::PointerMoved(rest), button(true)]);
+    assert_eq!(at(&mut rig, 0.), "+12");
+    rig.frame(vec![button(false)]);
+    assert_eq!(at(&mut rig, 0.), "−12");
+
+    rig.enter("Osc2 Semi", "3");
+    assert_eq!([0., 4.].map(|beat| at(&mut rig, beat)), ["+3", "+3"]);
 }

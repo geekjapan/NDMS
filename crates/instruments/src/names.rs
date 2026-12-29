@@ -5,6 +5,7 @@
 /// The control's name in routing and MIDI menus, for the instruments that have one here.
 pub fn parameter_name(kind: i32, index: usize) -> Option<&'static str> {
     let names: &[&str] = match kind {
+        1 => &SAMPLER,
         2 => &PHYSICAL,
         5 => &AURORA,
         6 => &VOLT,
@@ -14,6 +15,71 @@ pub fn parameter_name(kind: i32, index: usize) -> Option<&'static str> {
     };
     names.get(index).copied()
 }
+
+const SAMPLER: [&str; 62] = [
+    "Out Volume",
+    "Out Pan",
+    "Pitch Transpose",
+    "Pitch Detune",
+    "Sample Start",
+    "Sample End",
+    "Sample Reverse",
+    "Loop Mode",
+    "Loop Start",
+    "Loop End",
+    "Env Attack",
+    "Env Decay",
+    "Env Sustain",
+    "Env Release",
+    "Filter Type",
+    "Filter Cutoff",
+    "Filter Resonance",
+    "Voice Mode",
+    "Loop Crossfade",
+    "Filter Keytrack",
+    "Voice Velocity",
+    "Sample Gain",
+    "Voice Glide",
+    "Pitch Keytrack",
+    "Filter Env On",
+    "Filter Env Amount",
+    "Out Level",
+    "Env Decay Curve",
+    "Env Release Curve",
+    "Env Exp",
+    "LFO Rate",
+    "LFO Sync",
+    "LFO Shape",
+    "LFO Retrig",
+    "LFO Pitch",
+    "LFO Cutoff",
+    "LFO Volume",
+    "LFO Pan",
+    "Pitch Env Attack",
+    "Pitch Env Decay",
+    "Pitch Env Amount",
+    "Filter Drive",
+    "Stereo Spread",
+    "Pan Random",
+    "Pitch Bend",
+    "Bend Range",
+    "Mod Wheel",
+    "Wheel → LFO",
+    "Wheel → Cutoff",
+    "Sustain Pedal",
+    "Pressure → Cutoff",
+    "Pressure → Level",
+    "MPE Slide",
+    "Filter Attack",
+    "Filter Decay",
+    "Filter Sustain",
+    "Filter Release",
+    "Filter Slope",
+    "Filter Notch",
+    "Vel → Cutoff",
+    "Vel → Start",
+    "Random Start",
+];
 
 const PHYSICAL: [&str; 41] = [
     "Mallet Volume",
@@ -454,7 +520,8 @@ const GRAIN: [&str; 23] = [
 #[test]
 fn every_named_instrument_names_each_of_its_controls() {
     for (kind, names) in [
-        (2, &PHYSICAL[..]),
+        (1, &SAMPLER[..]),
+        (2, &PHYSICAL),
         (5, &AURORA),
         (6, &VOLT),
         (7, &BASS),
@@ -473,6 +540,8 @@ fn every_named_instrument_names_each_of_its_controls() {
             registration.parameters.iter().position(|p| p.id == id)?,
         )
     };
+    assert_eq!(named(1, "velfilter"), Some("Vel → Cutoff"));
+    assert_eq!(named(1, "volume"), Some("Out Volume"));
     assert_eq!(named(2, "r2inharm"), Some("Res2 Inharm"));
     assert_eq!(named(5, "mtx2_3"), Some("LFO 1 → Cutoff"));
     assert_eq!(named(5, "mac7amt"), Some("Macro 8 Amount"));

@@ -87,6 +87,11 @@ enum Control {
 }
 
 impl Parameter {
+    /// Show what its lane says instead of the stored value.
+    pub(super) fn follow(&mut self, value: f64) {
+        self.value = value.clamp(self.low, self.high);
+    }
+
     pub(super) fn set_crush_rate(&mut self, rate: f64) {
         if let Control::Physical(quantity, _) = &mut self.control
             && let Some(scale) = Quantity::effect(12, self.index, rate)

@@ -305,6 +305,7 @@ impl AudioConsolidation {
 
 impl ProjectSession {
     /// Capture an exact arrangement clip and destination for an atomic sample assignment.
+    /// A note in the clip's name becomes the root of a Grain.
     pub fn prepare_clip_sample(
         &self,
         stamp: Stamp,
@@ -340,6 +341,13 @@ impl ProjectSession {
             .filter(|position| position.kind == ClipKind::Audio)
             .ok_or(SessionError::UnknownClip(clip))?;
         let document = Arc::clone(&self.current.document);
+        let grain = matches!(
+            target,
+            PreparedSampleTarget::Instrument {
+                kind: SampleInstrumentKind::Grain,
+                ..
+            }
+        );
         let sampler = match &target {
             PreparedSampleTarget::Instrument {
                 track,
@@ -396,6 +404,9 @@ impl ProjectSession {
                     geometry,
                     warp.as_ref().map(WarpRequest::total_beats),
                 )?;
+                if grain && let Some(root) = row["name"].as_str().and_then(clip_root) {
+                    assignment.root = root;
+                }
                 let asset = input.clip_sample(&[SampleRegion::Pcm(region)], reversed)?;
                 return assignment.prepare(asset).map(|(preview, _)| preview);
             };
@@ -446,6 +457,11 @@ impl ProjectSession {
                 .map(|(preview, _)| preview)
         })
     }
+}
+
+/// Nota names the exported file after the clip and reads that (DeviceInsertService.cs:417).
+fn clip_root(name: &str) -> Option<u8> {
+    ndms_instruments::detect_root(&format!("{name}.wav"))
 }
 
 fn sampler_clip_root(

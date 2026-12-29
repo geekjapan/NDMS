@@ -1018,6 +1018,7 @@ impl VoiceEngine for Sampler {
             self.held.keys().len() as f32,
             self.envelope_trace[0],
             self.envelope_trace[1],
+            self.mod_wheel,
         ]))
     }
 

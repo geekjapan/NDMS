@@ -919,7 +919,8 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
             .is_empty()
     );
     graph.frame(&session, vec![]);
-    let add = graph.click(&session, "Cutoff");
+    // VoltSynth.cpp:172-184 names the parameter.
+    let add = graph.click(&session, "Filter 1 Freq");
     assert_eq!(add.commands.len(), 1);
     session.apply(session.stamp(), &add.commands).unwrap();
     let volt = session.document().manifest().clone();

@@ -87,6 +87,40 @@ fn sampler_takes_the_unwarped_source_frames_without_rendering_clip_pitch_or_fade
 }
 
 #[test]
+fn a_clip_dropped_on_grain_takes_its_root_from_the_clip_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("roots.nota");
+    std::fs::create_dir_all(folder.join("samples")).unwrap();
+    let wave = folder.join("samples/clip.wav");
+    audio().audio().write_wav(&wave).unwrap();
+    for (name, root) in [("Pad F#3", 54), ("Str Eb3 v1.5", 51), ("Pad", 60)] {
+        let manifest = json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":0,"audioClips":[{"sample":"samples/clip.wav","name":name,"startBeat":0}]},
+                {"type":1,"instrument":{"kind":10}}
+            ]
+        });
+        std::fs::write(folder.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&folder).unwrap());
+        let before = session.document().manifest().clone();
+        let source = session.track_id(0).unwrap();
+        let clip = session.clip_id(source, ndms_session::ClipKind::Audio, 0);
+        let track = session.track_id(1).unwrap();
+        let target = PreparedSampleTarget::Instrument {
+            track,
+            kind: SampleInstrumentKind::Grain,
+        };
+        let job = session.prepare_clip_sample(session.stamp(), clip.unwrap(), target);
+        session.commit_preview(job.unwrap()().unwrap()).unwrap();
+        let info = session.sample_instrument_info(track, SampleInstrumentKind::Grain);
+        assert_eq!(info.unwrap().unwrap().root, root, "{name}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
 fn redo_plays_only_approved_pcm_and_save_rejects_a_replaced_wave() {
     for (kind, code) in [
         (SampleInstrumentKind::Sampler, 1),

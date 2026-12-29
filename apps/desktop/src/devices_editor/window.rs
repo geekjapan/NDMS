@@ -449,6 +449,9 @@ impl DeviceEditor {
             Some((_, true)) => 280.0,
             Some((_, false)) => 720.0,
             None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
+            // CardWidth of the Sampler, Physical, Aurora, Bass and Grain cards.
+            None if stage == DeviceKind::Instrument && builtin == 1 => 780.0,
+            None if stage == DeviceKind::Instrument && matches!(builtin, 2 | 5 | 7 | 10) => 720.0,
             None => 480.0,
         };
         let title = format!("{name} · {track_name}");
