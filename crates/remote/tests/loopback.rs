@@ -12,7 +12,7 @@ use std::{
 
 use ndms_project::ProjectDocument;
 use ndms_remote::{Access, HostAction, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub};
-use ndms_session::ProjectSession;
+use ndms_session::{DeviceId, ProjectSession};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
@@ -1221,6 +1221,7 @@ fn controls_for(session: &ProjectSession) -> Vec<ndms_remote::TrackControls> {
     vec![TrackControls {
         track,
         devices: vec![ControlDevice {
+            device,
             name: "Auto Filter".into(),
             pages: vec![
                 ControlPage {
@@ -2027,5 +2028,157 @@ fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
     a.received();
     assert!(hub.set_access(&id, Access::PlayNotes));
     hub.tick(&mut session, &mut transport, |e| panic!("{e:?}"));
+    assert!(!session.can_undo());
+}
+
+/// The Auto Filter, a plug-in with one known and one unread value, and one still closed.
+fn hosted_controls(session: &ProjectSession) -> (Vec<ndms_remote::TrackControls>, [DeviceId; 3]) {
+    use ndms_remote::{ControlBinding, ControlDevice, ControlKnob, ControlPage};
+    let track = session.track_id(0).unwrap();
+    let ids = [0, 1, 2].map(|slot| {
+        session
+            .device_id(track, ndms_session::DeviceKind::Audio, slot)
+            .unwrap()
+    });
+    let mut controls = controls_for(session);
+    let knob = |parameter, normalized| ControlKnob {
+        name: format!("Band {parameter}"),
+        normalized,
+        text: "-6.0 dB".into(),
+        automated: false,
+        binding: ControlBinding::HostedParameter {
+            device: ids[1],
+            parameter,
+        },
+    };
+    controls[0].devices.extend([
+        ControlDevice {
+            device: ids[1],
+            name: "Open plug-in".into(),
+            pages: vec![ControlPage {
+                name: "Page 1".into(),
+                knobs: vec![knob(70, 0.25), knob(71, f64::NAN)],
+            }],
+        },
+        ControlDevice {
+            device: ids[2],
+            name: "Closed plug-in".into(),
+            pages: vec![ControlPage {
+                name: "Load on computer".into(),
+                knobs: vec![],
+            }],
+        },
+    ]);
+    (controls, ids)
+}
+
+#[test]
+fn f0808_plug_ins_are_listed_navigated_and_turned_as_they_move() {
+    use ndms_remote::{ControlBinding, PhoneControls};
+    let plugin = json!({"builtinKind":-1,"pluginId":"vst3:00112233445566778899AABBCCDDEEFF",
+        "bypassed":true,"params":[]});
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":0,"devices":[
+                {"builtinKind":7,"params":[0.35,0.45]}, plugin.clone(), plugin
+            ]}],
+            "transport":{"bpm":120},
+        }))
+        .unwrap();
+    let mut transport = Transport::from_manifest(document.manifest(), 48_000).unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let (controls, [filter, open, closed]) = hosted_controls(&session);
+    hub.set_controls(stamp, controls);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        ..Default::default()
+    });
+    hub.set_phone_controls(PhoneControls::default());
+    // The hardware keeps its own pages for devices without project parameters.
+    assert!(hub.parameter_pages(track, filter).is_some());
+    assert_eq!(hub.parameter_pages(track, open), None);
+    assert_eq!(hub.parameter_pages(track, closed), None);
+
+    let mut phone = Socket::open(addr);
+    let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    phone.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let mac = phone.until(|packet| packet["t"] == "mac");
+    assert_eq!(
+        mac["devs"],
+        json!(["Auto Filter", "Open plug-in", "Closed plug-in"])
+    );
+    assert!(hub.watched_hosted(stamp).is_empty());
+
+    let mut go = |phone: &mut Socket, device: usize, session: &mut ProjectSession| {
+        phone.send(json!({"t":"nav","s":"deviceAt","i":device}));
+        phone.received();
+        let mut focused = None;
+        hub.tick(session, &mut transport, |event| {
+            if let HostAction::FocusDevice { device, .. } = event.action {
+                focused = Some(device);
+            }
+        });
+        let mac = phone.until(|packet| packet["t"] == "mac" && packet["di"] == json!(device));
+        (focused, mac)
+    };
+    let (focused, mac) = go(&mut phone, 2, &mut session);
+    assert_eq!(focused, Some(closed));
+    assert_eq!(mac["pgs"], json!(["Load on computer"]));
+    assert_eq!(mac["k"], json!(vec![json!({"map":null}); 8]));
+    let (focused, mac) = go(&mut phone, 1, &mut session);
+    assert_eq!(focused, Some(open));
+    assert_eq!(mac["k"][0]["n"], "Band 70");
+    assert_eq!(mac["k"][0]["v"], 0.25);
+    assert_eq!(mac["k"][0]["txt"], "-6.0 dB");
+    assert_eq!(
+        mac["k"][1],
+        json!({"map":null}),
+        "an unread value is no zero"
+    );
+    assert_eq!(hub.watched_hosted(stamp), [(open, 70), (open, 71)].into());
+
+    let mut turned = Vec::new();
+    let mut turn = |phone: &mut Socket, device, knob, session: &mut ProjectSession| {
+        for (phase, value) in [(1, 0.3), (0, 0.6), (2, 0.8)] {
+            phone.send(json!({"t":"mac","i":knob,"id":track,"di":device,"pg":0,
+                "ph":phase,"v":value}));
+        }
+        phone.received();
+        hub.tick(session, &mut transport, |event| {
+            if let HostAction::PhoneControls { moves, learning } = event.action {
+                assert!(!learning);
+                turned.extend(moves.into_iter().map(|step| (step.default, step.value)));
+            }
+        });
+        std::mem::take(&mut turned)
+    };
+    let hosted = ControlBinding::HostedParameter {
+        device: open,
+        parameter: 70,
+    };
+    assert_eq!(
+        turn(&mut phone, 1, 0, &mut session),
+        [
+            (Some(hosted.clone()), 0.3),
+            (Some(hosted.clone()), 0.6),
+            (Some(hosted.clone()), 0.8)
+        ],
+        "a plug-in follows the finger"
+    );
+    assert_eq!(hosted.command(0.8), None);
+    assert!(
+        turn(&mut phone, 1, 1, &mut session)
+            .iter()
+            .all(|(binding, _)| binding.is_none())
+    );
+    assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }

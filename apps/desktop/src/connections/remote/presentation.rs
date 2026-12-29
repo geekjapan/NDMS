@@ -18,7 +18,8 @@ use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp,
 use serde_json::{Value, json};
 
 use crate::{
-    Workspace,
+    Workspace, custom_devices,
+    devices_editor::device_label,
     devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands},
     playback::{DeviceMeters, Playback},
     record::RemoteSlotTake,
@@ -28,7 +29,7 @@ use crate::{
     theme,
 };
 
-use super::RemoteSessionPresentation;
+use super::{LoadedPlugin, RemoteSessionPresentation, plugin::short};
 
 const RECORD_PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -42,6 +43,7 @@ pub(super) struct Presentation {
     clips: Option<((Stamp, u64), ClipGrid)>,
     live_clip: Option<(RecordingSlot, Instant)>,
     spectra: BTreeMap<DeviceId, Spectrum>,
+    plugin: Option<LoadedPlugin>,
 }
 
 /// One instrument's output on a phone display. It rises at once and falls slowly.
@@ -225,14 +227,16 @@ impl Presentation {
             selection,
             orientation,
             take,
+            plugin,
         }: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         let stamp = session.stamp();
-        if self.controls != Some(stamp) {
-            let (tracks, displays) = device_controls(session);
+        if self.controls != Some(stamp) || self.plugin != plugin {
+            let (tracks, displays) = device_controls(session, plugin.as_ref());
             hub.set_controls_with_displays(stamp, tracks, displays);
             self.controls = Some(stamp);
+            self.plugin = plugin;
         }
         let elapsed =
             Duration::try_from_secs_f64(ctx.input(|input| input.time)).unwrap_or_default();
@@ -982,7 +986,7 @@ fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlD
             name: if name.is_empty() {
                 format!("Macro {}", index + 1)
             } else {
-                name.chars().take(80).collect()
+                short(&name)
             },
             normalized: f64::from(value),
             text: format!("{:.0}%", value * 100.0),
@@ -991,6 +995,7 @@ fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlD
         })
         .collect();
     Some(ControlDevice {
+        device: id,
         name,
         pages: vec![ControlPage {
             name: "Macros".into(),
@@ -1023,8 +1028,55 @@ fn measured_tail(scope: &[f32]) -> Option<[Option<u8>; 64]> {
     }))
 }
 
+/// A device without a built-in page layout: a plug-in, Custom DSP or External MIDI. It
+/// keeps its place in the chain even when it has nothing to turn.
+fn other_device(
+    session: &ProjectSession,
+    track: TrackId,
+    (id, stage, slot): (DeviceId, DeviceKind, usize),
+    value: &Value,
+    plugin: Option<&LoadedPlugin>,
+) -> ControlDevice {
+    let loaded = plugin.filter(|plugin| plugin.device == id);
+    let knobs = if let Some(plugin) = loaded {
+        plugin.knobs()
+    } else {
+        let device = custom_devices::Device { track, id, stage };
+        let custom = custom_devices::kind(stage, value)
+            .and_then(|_| custom_devices::Review::controller_parameters(session, device));
+        let controls = custom.iter().flat_map(|controls| &controls.parameters);
+        controls
+            .map(|control| ControlKnob {
+                name: short(&control.name),
+                normalized: control.current,
+                text: format!("{:.0}%", control.current * 100.0),
+                automated: false,
+                binding: ControlBinding::CustomParameter {
+                    device: id,
+                    parameter: control.id,
+                },
+            })
+            .collect()
+    };
+    let mut pages = pages(knobs);
+    if pages.is_empty() {
+        // Only the approved editor on the computer can say what a plug-in's knobs are.
+        let closed = loaded.is_none() && value["pluginId"].is_string();
+        pages.push(ControlPage {
+            name: if closed { "Load on computer" } else { "Page 1" }.into(),
+            knobs: vec![],
+        });
+    }
+    ControlDevice {
+        device: id,
+        name: short(&device_label(id, stage, slot, value)),
+        pages,
+    }
+}
+
 fn device_controls(
     session: &ProjectSession,
+    plugin: Option<&LoadedPlugin>,
 ) -> (Vec<TrackControls>, BTreeMap<DeviceId, DisplayProfile>) {
     let mut displays = BTreeMap::new();
     let tracks = array(&session.document().manifest()["tracks"])
@@ -1041,22 +1093,20 @@ fn device_controls(
                 let Some(id) = session.device_id(track, DeviceKind::Midi, index) else {
                     continue;
                 };
-                let Some(kind) = effect["kind"].as_u64() else {
-                    continue;
-                };
-                if kind == 6 {
-                    if let Some(device) = rack(session, id, "MIDI Effect Rack".into()) {
-                        devices.push(device);
-                    }
+                let place = (id, DeviceKind::Midi, index);
+                let kind = effect["kind"].as_u64();
+                if kind == Some(6)
+                    && let Some(device) = rack(session, id, "MIDI Effect Rack".into())
+                {
+                    devices.push(device);
                     continue;
                 }
-                let Some(kind) = ndms_midi_effects::MidiEffectKind::ALL
-                    .get(kind as usize)
+                let Some((kind, values)) = kind
+                    .and_then(|kind| ndms_midi_effects::MidiEffectKind::ALL.get(kind as usize))
                     .copied()
+                    .zip(ndms_midi_effects::parameter_values(effect).ok())
                 else {
-                    continue;
-                };
-                let Ok(values) = ndms_midi_effects::parameter_values(effect) else {
+                    devices.push(other_device(session, track, place, effect, plugin));
                     continue;
                 };
                 let knobs = values
@@ -1085,7 +1135,8 @@ fn device_controls(
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or(kind.slug());
                 devices.push(ControlDevice {
-                    name: name.chars().take(80).collect(),
+                    device: id,
+                    name: short(name),
                     pages,
                 });
             }
@@ -1134,38 +1185,43 @@ fn device_controls(
                         authored_controls(DisplayDevice::Instrument(registration.slug), knobs);
                     displays.insert(id, profile);
                     devices.push(ControlDevice {
+                        device: id,
                         name: registration.slug.into(),
                         pages,
                     });
+                } else if instrument["pluginId"].is_string()
+                    || instrument["kind"].as_i64().is_some_and(|kind| kind != -2)
+                {
+                    let place = (id, DeviceKind::Instrument, 0);
+                    devices.push(other_device(session, track, place, instrument, plugin));
                 }
             }
             for (index, effect) in array(&row["devices"]).iter().take(32).enumerate() {
                 let Some(id) = session.device_id(track, DeviceKind::Audio, index) else {
                     continue;
                 };
-                let Some(kind) = effect["builtinKind"]
+                let place = (id, DeviceKind::Audio, index);
+                let kind = effect["builtinKind"]
                     .as_u64()
-                    .and_then(|kind| u32::try_from(kind).ok())
-                else {
-                    continue;
-                };
-                if kind == 5 {
-                    if let Some(device) = rack(session, id, "Effect Rack".into()) {
-                        devices.push(device);
-                    }
+                    .and_then(|kind| u32::try_from(kind).ok());
+                if kind == Some(5)
+                    && let Some(device) = rack(session, id, "Effect Rack".into())
+                {
+                    devices.push(device);
                     continue;
                 }
-                let Some(metadata) = ndms_effects::builtin_parameters(kind) else {
+                let Some((kind, metadata)) =
+                    kind.and_then(|kind| Some((kind, ndms_effects::builtin_parameters(kind)?)))
+                else {
+                    devices.push(other_device(session, track, place, effect, plugin));
                     continue;
                 };
                 let name = effect["name"]
                     .as_str()
                     .filter(|name| !name.trim().is_empty())
                     .or_else(|| ndms_effects::builtin_id(kind))
-                    .unwrap_or("Effect")
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
+                    .unwrap_or("Effect");
+                let name = short(name);
                 let knobs: Vec<_> = metadata
                     .iter()
                     .enumerate()
@@ -1191,6 +1247,10 @@ fn device_controls(
                         )
                     })
                     .collect();
+                if knobs.is_empty() {
+                    devices.push(other_device(session, track, place, effect, plugin));
+                    continue;
+                }
                 if kind == 7 && xy.is_none() {
                     let x = knobs.iter().find(|knob| knob.name == "Freq").cloned();
                     let y = knobs.iter().find(|knob| knob.name == "Res").cloned();
@@ -1198,31 +1258,33 @@ fn device_controls(
                         xy = Some((name.clone(), [x, y]));
                     }
                 }
-                if !knobs.is_empty() {
-                    let pages = if let Some(slug) = ndms_effects::builtin_id(kind) {
-                        let display = if slug == "color" {
-                            let pre_enabled = metadata
-                                .iter()
-                                .enumerate()
-                                .find(|(_, info)| info.name == "Pre enabled")
-                                .is_some_and(|(parameter, info)| {
-                                    effect["params"][parameter]
-                                        .as_f64()
-                                        .unwrap_or(f64::from(info.default))
-                                        >= 0.5
-                                });
-                            DisplayDevice::Color { pre_enabled }
-                        } else {
-                            DisplayDevice::Audio(slug)
-                        };
-                        let (pages, profile) = authored_controls(display, knobs);
-                        displays.insert(id, profile);
-                        pages
+                let pages = if let Some(slug) = ndms_effects::builtin_id(kind) {
+                    let display = if slug == "color" {
+                        let pre_enabled = metadata
+                            .iter()
+                            .enumerate()
+                            .find(|(_, info)| info.name == "Pre enabled")
+                            .is_some_and(|(parameter, info)| {
+                                effect["params"][parameter]
+                                    .as_f64()
+                                    .unwrap_or(f64::from(info.default))
+                                    >= 0.5
+                            });
+                        DisplayDevice::Color { pre_enabled }
                     } else {
-                        pages(knobs)
+                        DisplayDevice::Audio(slug)
                     };
-                    devices.push(ControlDevice { name, pages });
-                }
+                    let (pages, profile) = authored_controls(display, knobs);
+                    displays.insert(id, profile);
+                    pages
+                } else {
+                    pages(knobs)
+                };
+                devices.push(ControlDevice {
+                    device: id,
+                    name,
+                    pages,
+                });
             }
             Some(TrackControls { track, devices, xy })
         })
@@ -1385,7 +1447,7 @@ mod tests {
         let session = project();
         let track = session.track_id(1).unwrap();
         let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let (grids, displays) = device_controls(&session);
+        let (grids, displays) = device_controls(&session, None);
         assert_eq!(
             displays.get(&id).map(|profile| profile.kind),
             Some(DisplayDevice::Audio("auto-filter"))
@@ -1424,7 +1486,7 @@ mod tests {
         );
         let track = session.track_id(0).unwrap();
         let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
-        let (controls, _) = device_controls(&session);
+        let (controls, _) = device_controls(&session, None);
         let (name, axes) = controls[0].xy.as_ref().unwrap();
         assert_eq!(name, "Nota Flux");
         assert_eq!(
@@ -1505,7 +1567,7 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let hub = RemoteHub::new();
         let track = session.track_id(0).unwrap();
-        let (tracks, displays) = device_controls(session);
+        let (tracks, displays) = device_controls(session, None);
         hub.set_controls_with_displays(session.stamp(), tracks, displays);
         hub.set_display_readbacks(session.stamp(), readbacks);
         let packet = hub.render_display(track, 0, page).unwrap();
@@ -1537,7 +1599,7 @@ mod tests {
                     }]}))
                     .unwrap(),
             );
-            let (tracks, _) = device_controls(&session);
+            let (tracks, _) = device_controls(&session, None);
             let pages = &tracks[0].devices[0].pages;
             for (i, source) in expected.iter().enumerate() {
                 let ids: Vec<_> = array(&source["params"])
@@ -1567,7 +1629,7 @@ mod tests {
             17,
             &[("S1 Drive", 1.0), ("S2 Drive", 0.8), ("S3 Drive", 0.6)],
         );
-        let (tracks, _) = device_controls(&forge);
+        let (tracks, _) = device_controls(&forge, None);
         let stages = &tracks[0].devices[0].pages[1];
         assert_eq!(stages.name, "Stages");
         assert_eq!(
@@ -1586,7 +1648,7 @@ mod tests {
         let disabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 0.0)]);
         let enabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 1.0)]);
         let post = f0808_audio(27, &[("Pre", 0.5), ("Post", 1.0), ("Pre enabled", 0.0)]);
-        let (tracks, _) = device_controls(&enabled);
+        let (tracks, _) = device_controls(&enabled, None);
         let pages = &tracks[0].devices[0].pages;
         assert_eq!(pages[1].name, "Spectral");
         assert_eq!(pages[1].knobs[0].name, "Pre");
@@ -1615,7 +1677,7 @@ mod tests {
             let track = session.track_id(0).unwrap();
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
             let stamp = session.stamp();
-            let (tracks, displays) = device_controls(&session);
+            let (tracks, displays) = device_controls(&session, None);
             hub.set_controls_with_displays(stamp, tracks, displays);
             hub.set_display_readbacks(
                 stamp,
@@ -1668,6 +1730,91 @@ mod tests {
             .flat_map(|row| &row[x0..x1])
             .copied()
             .collect()
+    }
+
+    #[test]
+    fn f0808_chain_lists_plug_ins_custom_dsp_and_external_midi_in_order() {
+        use crate::connections::LoadedParameter;
+        use ndms_session::Command;
+        let plugin = |name: &str| {
+            json!({"builtinKind": -1, "pluginId": "vst3:00112233445566778899AABBCCDDEEFF",
+                "pluginName": name, "bypassed": true, "params": []})
+        };
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "midiEffects": [{"kind": 0}], "instrument": {"kind": 19},
+                        "devices": [plugin("Open EQ"), {"builtinKind": 7}, plugin("Closed Delay")]},
+                    {"type": 1, "instrument": {"kind": -2}}
+                ]}))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let custom = Command::InsertCustomDevice {
+            track: Some(track),
+            kind: DeviceKind::Audio,
+            index: 1,
+            source: "export default device({params:{gain:number(0.5,0,1)},\
+                process(l,r){return [l*gain,r*gain];}});"
+                .into(),
+            samples: vec![],
+        };
+        session.apply(session.stamp(), &[custom]).unwrap();
+        let audio = |slot| session.device_id(track, DeviceKind::Audio, slot).unwrap();
+        let loaded = LoadedPlugin {
+            device: audio(0),
+            parameters: (0..9)
+                .map(|id| LoadedParameter {
+                    id: 40 + id,
+                    name: format!("Band {id}"),
+                    reading: (id == 0).then(|| (0.25, Some("-6 dB".into()))),
+                })
+                .collect(),
+        };
+        let (tracks, displays) = device_controls(&session, Some(&loaded));
+        assert!(tracks[1].devices.is_empty());
+        let chain = &tracks[0].devices;
+        let shown: Vec<_> = chain
+            .iter()
+            .map(|device| {
+                let pages: Vec<_> = device
+                    .pages
+                    .iter()
+                    .map(|page| (page.name.as_str(), page.knobs.len()))
+                    .collect();
+                (device.name.as_str(), pages)
+            })
+            .collect();
+        assert_eq!(
+            shown[1..=3],
+            [
+                ("External MIDI", vec![("Page 1", 0)]),
+                ("Open EQ", vec![("Page 1", 8), ("Page 2", 1)]),
+                ("Custom Audio Effect", vec![("Page 1", 1)]),
+            ]
+        );
+        assert_eq!(shown[4].0, "auto-filter");
+        assert_eq!(shown[5], ("Closed Delay", vec![("Load on computer", 0)]));
+        assert_eq!(chain.len(), 6);
+        for (slot, device) in chain[2..].iter().enumerate() {
+            assert_eq!(device.device, audio(slot));
+        }
+        assert!(!displays.contains_key(&audio(0)));
+
+        let [first, second, ..] = chain[2].pages[0].knobs.as_slice() else {
+            panic!("no plug-in knobs")
+        };
+        assert_eq!((first.normalized, first.text.as_str()), (0.25, "-6 dB"));
+        assert!(second.normalized.is_nan(), "an unread value is no zero");
+        assert_eq!(first.binding.command(0.5), None);
+        let gain = &chain[3].pages[0].knobs[0];
+        assert_eq!((gain.name.as_str(), gain.normalized), ("gain", 0.5));
+        let turned = gain.binding.command(0.75).unwrap();
+        session.apply(session.stamp(), &[turned]).unwrap();
+        let (tracks, _) = device_controls(&session, None);
+        assert_eq!(tracks[0].devices[3].pages[0].knobs[0].normalized, 0.75);
+        // Losing the editor keeps the plug-in's place in the chain.
+        assert_eq!(tracks[0].devices[2].pages[0].name, "Load on computer");
     }
 
     /// A project with one held note, and a function that plays the next 170 ms of it.
@@ -1820,7 +1967,7 @@ mod tests {
                 ]}))
                 .unwrap(),
         );
-        let (tracks, _) = device_controls(&session);
+        let (tracks, _) = device_controls(&session, None);
         assert_eq!(tracks[0].devices[0].pages[2].name, "Mod");
         let initial = f0808_display(&session, 2);
         f0808_set_instrument(&mut session, 5, "env2attack", 0.9);
@@ -1855,7 +2002,7 @@ mod tests {
                 ]}))
                 .unwrap(),
         );
-        let (tracks, _) = device_controls(&session);
+        let (tracks, _) = device_controls(&session, None);
         let filter = &tracks[0].devices[0].pages[2];
         assert_eq!(filter.name, "Filter");
         assert_eq!(
@@ -1973,7 +2120,7 @@ mod tests {
                     ("1 On", 0.0),
                 ],
             );
-            let (tracks, displays) = device_controls(&on);
+            let (tracks, displays) = device_controls(&on, None);
             let authored = displays.values().next().unwrap().authored_pages;
             let page = tracks[0].devices[0]
                 .pages

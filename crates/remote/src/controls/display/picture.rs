@@ -138,7 +138,7 @@ impl Picture {
                 ControlBinding::DeviceParameter { min, max, .. } => {
                     min + (max - min) * knob.normalized.clamp(0.0, 1.0)
                 }
-                ControlBinding::RackMacro { .. } => knob.normalized,
+                _ => knob.normalized,
             })
         };
         let time = match readback {

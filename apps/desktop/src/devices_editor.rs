@@ -299,6 +299,37 @@ struct AutomationSupport {
     parameters: Result<Vec<usize>, String>,
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn remote_plugin(
+        &self,
+        _session: &ProjectSession,
+    ) -> Option<crate::connections::LoadedPlugin> {
+        None
+    }
+
+    pub(crate) fn watch_remote_plugin(
+        &mut self,
+        _session: &ProjectSession,
+        _watched: &[(DeviceId, u32)],
+    ) {
+    }
+
+    pub(crate) fn turn_remote_plugin(
+        &mut self,
+        _ctx: &egui::Context,
+        _session: &ProjectSession,
+        _moves: &[ndms_remote::PhoneMove],
+    ) {
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Card<'a> {
     id: DeviceId,
@@ -2422,6 +2453,16 @@ fn midi_kind(kind: i32) -> Option<ndms_midi_effects::MidiEffectKind> {
     usize::try_from(kind)
         .ok()
         .and_then(|index| ndms_midi_effects::MidiEffectKind::ALL.get(index).copied())
+}
+
+/// The name the card shows for a device outside the built-in catalogs.
+pub(crate) fn device_label(id: DeviceId, stage: DeviceKind, slot: usize, value: &Value) -> String {
+    card_name(Card {
+        id,
+        stage,
+        slot,
+        value,
+    })
 }
 
 fn card_name(card: Card<'_>) -> String {

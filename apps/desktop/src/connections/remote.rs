@@ -26,13 +26,17 @@ use crate::{
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 mod browser;
+mod plugin;
 mod presentation;
 mod qr;
+
+pub(crate) use plugin::{LoadedParameter, LoadedPlugin};
 
 pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) selection: Option<SessionSelection>,
     pub(crate) orientation: SessionGridOrientation,
     pub(crate) take: Option<RemoteSlotTake<'a>>,
+    pub(crate) plugin: Option<LoadedPlugin>,
 }
 
 pub(crate) struct RemoteAction {
@@ -514,6 +518,15 @@ impl RemotePanel {
         device: ndms_session::DeviceId,
     ) -> Option<Vec<Vec<usize>>> {
         self.hub.parameter_pages(track, device)
+    }
+
+    /// Parameters of the loaded plug-in that a phone has on its open page.
+    pub(crate) fn watched_plugin_parameters(
+        &self,
+        session: &ProjectSession,
+    ) -> Vec<(ndms_session::DeviceId, u32)> {
+        let watched = self.hub.watched_hosted(session.stamp());
+        watched.into_iter().collect()
     }
 
     pub(crate) fn mix_previews(&self) -> Vec<(ndms_remote::Fader, f64)> {
