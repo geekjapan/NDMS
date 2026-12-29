@@ -590,14 +590,7 @@ impl BrowserState {
         self.files.clear_project_source();
         if in_tree {
             self.files.change_mode(Mode::Tree, None);
-            self.files.expanded.extend(
-                path.ancestors()
-                    .skip(1)
-                    .take_while(|folder| {
-                        self.files.roots.iter().any(|root| folder.starts_with(root))
-                    })
-                    .map(Path::to_owned),
-            );
+            self.files.expand_parents(&path);
         } else {
             // Locate can show this project-granted file without exposing its neighbors.
             self.files.project_source = Some(Entry::new(path.clone(), String::new()));
@@ -641,10 +634,37 @@ impl BrowserState {
 
     fn rebuild_files(&mut self) {
         self.index.reset();
+        self.rebuild_navigation();
+    }
+
+    fn rebuild_navigation(&mut self) {
+        let mut roots = self.preferences.roots.clone();
+        let mut packs = Vec::new();
+        for pack in &self.pack_roots {
+            if self
+                .preferences
+                .roots
+                .iter()
+                .any(|root| pack.starts_with(root))
+            {
+                continue;
+            }
+            roots.push(pack.clone());
+            if !self
+                .preferences
+                .roots
+                .iter()
+                .any(|root| root.starts_with(pack))
+            {
+                packs.push(pack.clone());
+            }
+        }
+        let default = self.configured_samples_folder().cloned();
         self.files.rebuild(
-            self.roots().cloned().collect(),
+            roots,
             self.scanned_directories.values().flatten(),
             &self.library,
+            default.as_deref().map(|home| (home, packs.as_slice())),
         );
     }
 
@@ -1707,7 +1727,7 @@ impl BrowserState {
                             }
                         }
                         response.context_menu(|ui| {
-                            if kit_sound.is_some() || kit_samples::is_folder(row.path) {
+                            if !row.path.is_absolute() {
                                 return;
                             }
                             let kind = if row.file.is_none() {
@@ -2046,7 +2066,7 @@ impl BrowserState {
                 action = Some(KeyAction::EditPath);
             }
             if let Some(path) = &self.files.location
-                && !kit_samples::is_folder(path)
+                && path.is_absolute()
                 && let Some(path) = path.to_str()
                 && ui.small_button("Copy").on_hover_text("Copy path").clicked()
             {
@@ -2061,6 +2081,7 @@ impl BrowserState {
                     self.files
                         .location
                         .as_deref()
+                        .filter(|p| p.is_absolute())
                         .map_or_else(String::new, |p| p.display().to_string()),
                 );
                 self.files.focus_path = true;

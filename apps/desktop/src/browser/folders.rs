@@ -126,7 +126,7 @@ impl BrowserState {
         });
     }
 
-    fn configured_samples_folder(&self) -> Option<&PathBuf> {
+    pub(super) fn configured_samples_folder(&self) -> Option<&PathBuf> {
         self.preferences
             .default_folder
             .as_ref()
@@ -170,6 +170,7 @@ impl BrowserState {
             }
             Action::SetDefault(root) if self.preferences.roots.contains(&root) => {
                 self.preferences.default_folder = Some(root);
+                self.rebuild_navigation();
                 self.dirty = true;
             }
             Action::Reveal(root)

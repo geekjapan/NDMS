@@ -213,6 +213,63 @@ fn f1781_volume_menu_only_navigates_directly_to_approved_locations() {
 }
 
 #[test]
+fn f1775_browse_and_locate_installed_packs_under_the_current_default_without_moving_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = folder(&root, "First");
+    let second = folder(&root, "Second");
+    let actual_downloads = folder(&second, "Downloaded");
+    fs::write(actual_downloads.join("private.mid"), []).unwrap();
+    let pack = folder(&root, "Signal pack");
+    let source = pack.join("Pulse.mid");
+    fs::write(&source, []).unwrap();
+    let mut browser = Browser::open(&root.join("state"), Tab::Files);
+    browser.drop_folders(&[&first, &second]);
+    browser
+        .state
+        .set_pack_roots(&browser.ctx, vec![pack.clone(), pack.clone()]);
+    browser.wait_for_scans();
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Browse", 0);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "▸ Downloaded", 0);
+    let frame = browser.frame(vec![]);
+    assert!(!has_label(&frame, "Copy"));
+    browser.click(&frame, "▸ Signal pack", 0);
+    let frame = browser.frame(vec![]);
+    assert!(has_label(&frame, "Pulse.mid"));
+    assert_eq!(browser.state.files.location.as_ref(), Some(&pack));
+    browser.click(&frame, "↑", 0);
+    assert!(has_label(&browser.frame(vec![]), "▸ Signal pack"));
+    browser
+        .state
+        .folder_action(&browser.ctx, Action::SetDefault(second.clone()))
+        .unwrap();
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Home", 0);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "▸ Downloaded", 0);
+    let frame = browser.frame(vec![]);
+    assert!(has_label(&frame, "private.mid") && has_label(&frame, "▸ Signal pack"));
+    assert_eq!(
+        browser.state.files.location.as_ref(),
+        Some(&actual_downloads)
+    );
+    browser.state.locate_clip_file(source.clone()).unwrap();
+    let frame = browser.frame(vec![]);
+    assert!(has_label(&frame, "Pulse.mid"));
+    assert!(has_label(&frame, "Downloaded"));
+    browser.state.query = "pulse".into();
+    assert!(has_label(&browser.frame(vec![]), "Pulse.mid"));
+    browser.state.set_pack_roots(&browser.ctx, vec![]);
+    assert!(!browser.state.in_approved_folder(&source));
+    assert!(browser.state.selected.is_none());
+    assert!(!has_label(&browser.frame(vec![]), "Pulse.mid"));
+    assert!(source.exists() && !first.join("Downloaded").exists());
+    assert_eq!(browser.state.preferences.roots, [first, second]);
+}
+
+#[test]
 fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
