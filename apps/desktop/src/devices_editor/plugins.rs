@@ -927,11 +927,11 @@ impl PluginInspector {
     ) {
         self.binaries.catalog(ui, session, track, index, commands);
         #[cfg(target_os = "macos")]
-        ui.collapsing("Audio Units", |ui| {
+        ui.collapsing("Apple Lowpass (Audio Unit)", |ui| {
             if ui
                 .add_enabled(
                     self.scan.is_none(),
-                    egui::Button::new("Scan approved Audio Unit"),
+                    egui::Button::new("Scan Apple Lowpass"),
                 )
                 .clicked()
             {
