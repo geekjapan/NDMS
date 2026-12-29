@@ -167,40 +167,48 @@ fn editor_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
 }
 
 #[test]
-fn discrete_instrument_lanes_record_undo_redo_and_reopen_by_name() {
+fn analog_instrument_lanes_record_undo_redo_and_reopen_by_name() {
     let dir = tempfile::tempdir().unwrap();
-    for (kind, id) in [
-        (0, "wave"),
-        (11, "target"),
-        (9, "algo"),
-        (13, "priority"),
-        (13, "a440"),
-        (14, "oversample"),
-        (14, "arcurve"),
-    ] {
+    for kind in [0, 11, 9, 13, 14] {
         let mut s = instrument_session(kind, json!([]));
         let track = s.track_id(0).unwrap();
         let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
-        let param = builtin_instrument_parameter_index(kind, id).unwrap();
-        let change = Command::SetDeviceParameter {
-            device,
-            index: param,
-            value: 0.75,
-        };
-        assert!(s.recordable_parameter(&change).is_some(), "{id}");
-        s.apply_recorded_parameters(
-            s.stamp(),
-            &[(change, vec![point(0., 0.), point(0.2, 0.75)])],
-        )
-        .unwrap();
-        assert_eq!(lanes(&s)[0]["pluginParamId"], id);
-        assert_eq!(lanes(&s)[0]["points"][1]["value"], 0.75);
+        let parameters = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap()
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| param.id != "view");
+        let mut writes = Vec::new();
+        // Give each lane a distinct, exactly representable value to detect swapped IDs.
+        let end = |index: usize| (index + 1) as f64 / 128.;
+        for (index, param) in parameters.clone() {
+            let change = Command::SetDeviceParameter {
+                device,
+                index,
+                value: end(index),
+            };
+            assert!(s.recordable_parameter(&change).is_some(), "{}", param.id);
+            writes.push((change, vec![point(0., 0.), point(0.2, end(index))]));
+        }
+        s.apply_recorded_parameters(s.stamp(), &writes).unwrap();
+        let rows = lanes(&s).as_array().unwrap();
+        assert_eq!(rows.len(), writes.len());
+        for (index, param) in parameters {
+            let row = rows
+                .iter()
+                .find(|row| row["pluginParamId"] == param.id)
+                .unwrap();
+            assert_eq!(row["points"][1]["value"], end(index), "{}", param.id);
+        }
         let recorded = s.document().manifest().clone();
         s.undo(s.stamp()).unwrap();
         assert_eq!(lanes(&s), &json!([]));
         s.redo(s.stamp()).unwrap();
         assert_eq!(*s.document().manifest(), recorded);
-        let path = dir.path().join(format!("{id}.nota"));
+        let path = dir.path().join(format!("{kind}.nota"));
         ndms_storage::save_as(s.document(), &path).unwrap();
         let reopened = ProjectDocument::open(&path).unwrap();
         assert_eq!(reopened.manifest()["tracks"][0]["automation"], *lanes(&s));
