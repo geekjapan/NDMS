@@ -137,7 +137,11 @@ impl Handle {
                 (start, note.end - start)
             } else {
                 let change = delta.max((min_length - length).min(0.));
-                let Some(next) = clip_set::resized_length(member, change) else {
+                let next = if editor.expanding(clips) {
+                    length + change
+                } else if let Some(next) = clip_set::resized_length(member, change) {
+                    next
+                } else {
                     continue;
                 };
                 (note.start, next)
@@ -188,6 +192,7 @@ impl Handle {
                     additions: Vec::new(),
                 }),
         );
+        editor.grow_for_notes(clips, &mut edits);
         edits
     }
 }

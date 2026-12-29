@@ -162,7 +162,11 @@ impl Editor {
                 .find(|c| c.target.id == *id && !c.locked)
                 .unwrap_or(clips.active);
             let mut note = original.clone();
-            let end = source_length(dest.target);
+            let end = if self.expanding(clips) {
+                f64::INFINITY
+            } else {
+                source_length(dest.target)
+            };
             if note.start >= end - 1e-9 {
                 continue;
             }

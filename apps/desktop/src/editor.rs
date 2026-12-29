@@ -8,6 +8,7 @@ pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 pub(crate) mod audio_view;
 mod audition;
 mod clip_set;
+mod expand;
 mod field;
 mod fold;
 mod lanes;
@@ -823,7 +824,7 @@ impl Editor {
         self.multi_clip.track = track_scope;
         if let Some(clips) = &clips {
             if let Some(origin) = self.follow_origin.replace(clips.origin)
-                && self.follow_end > 0.0
+                && (self.follow_end > 0.0 || (self.expanding(clips) && !changed_target))
                 && clips.multi() == self.multi_clip.shared_axis
             {
                 self.first += origin - clips.origin;
@@ -1110,6 +1111,7 @@ impl Editor {
             {
                 self.tools.select_created(*dest);
             }
+            self.grow_for_notes(clips, &mut commands);
         }
         self.finish_placement(
             session.stamp(),
@@ -1793,10 +1795,8 @@ impl Editor {
         manual_scroll |= roll_scrollbar(ui, bar, &view, self.zoom, &mut self.first);
         if controls_available && response.dragged_by(egui::PointerButton::Middle) {
             let delta = response.drag_delta();
-            self.first = (self.first - f64::from(delta.x) / self.zoom).clamp(
-                view.start,
-                (view.end - visible_width / self.zoom).max(view.start),
-            );
+            self.first = (self.first - f64::from(delta.x) / self.zoom)
+                .clamp(view.start.min(-visible_width / self.zoom), view.end);
             grid.scroll = grid.clamp_scroll(grid.scroll - delta.y / grid.row_height);
             self.set_pitch_scroll(grid, grid.scroll);
             manual_scroll = true;
@@ -2741,7 +2741,20 @@ impl Editor {
     ) -> Option<Command> {
         let beat = grid.beat(pointer.x);
         let pitch = grid.pitch(pointer.y);
-        if clips.multi() {
+        if self.expanding(clips) {
+            let target = clips.active.target;
+            let start = self.snap(target, beat).max(-target.clip.start);
+            let (length, velocity) = self
+                .draw_defaults
+                .unwrap_or_else(|| (self.edit_grid(target).step(target.clip.start + start), 0.8));
+            Some(Command::CreateNote {
+                clip: target.id,
+                pitch,
+                start,
+                length,
+                velocity,
+            })
+        } else if clips.multi() {
             self.create_multi_note(clips, beat, pitch)
         } else {
             let local = clips.local_in_clip(clips.active, beat)?;
@@ -2935,7 +2948,13 @@ impl Editor {
             &sections,
             Section::Notes,
             |ui, section, _| match section {
-                Section::Clip => self.midi_properties(ui, target, out, true),
+                Section::Clip => {
+                    self.midi_properties(ui, target, out, true);
+                    if Self::can_expand(clips) {
+                        ui.checkbox(&mut self.clip_panel.expand_notes,"Auto expand")
+                        .on_hover_text("Grow this MIDI clip when a note is drawn or stretched past an edge");
+                    }
+                }
                 Section::Notes => {
                     self.quantize_menu(ui, clips, out);
                     if !self.selected_notes.is_empty() {

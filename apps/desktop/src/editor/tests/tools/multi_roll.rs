@@ -2375,3 +2375,71 @@ fn f0495_move_then_click_truncates_linked_mpe_and_undo_restores_it() {
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.session.document().manifest(), &before);
 }
+
+#[test]
+fn f0495_auto_expand_restores_edges_notes_and_control_messages_in_one_undo() {
+    for left in [true, false] {
+        let mut roll = roll_with_clips(false, false, |m| {
+            m["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
+            [(0, 1), (1, 0)]
+        });
+        roll.editor.tool_clips.clear();
+        roll.editor.clip_panel.expand_notes = true;
+        let before = roll.session.document().manifest().clone();
+        let original = roll.ids(0);
+        roll.frame(Vec::new());
+        roll.editor.first = -1.;
+        roll.editor.zoom = 95.;
+        let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+            .gamma_multiply(0.8);
+        let notes: Vec<_> = roll
+            .frame(Vec::new())
+            .0
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == tone && r.rect.height() <= PITCH_ROW && r.rect.width() > 40. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        let edits = if left {
+            let pos = notes[0].left_center() - vec2(95., PITCH_ROW);
+            assert!(roll.click(pos, Modifiers::NONE).is_empty());
+            roll.click(pos, Modifiers::NONE)
+        } else {
+            let edge = notes[1].right_center() - vec2(2., 0.);
+            roll.stroke(&[edge, edge + vec2(47.5, 0.)])
+        };
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        roll.apply(&edits);
+        let after = roll.session.document().manifest().clone();
+        let clip = &after["tracks"][0]["midiClips"][0];
+        close(&clip["lengthBeats"], 4.5);
+        if left {
+            close(&clip["startBeat"], 1.5);
+            close(&clip["notes"][0]["start"], 1.);
+            close(&clip["notes"][2]["start"], 0.);
+            close(&clip["controllers"][0]["beats"][0], 0.7);
+            assert_eq!(roll.editor.note, Some(roll.ids(0)[2]));
+        } else {
+            close(&clip["startBeat"], 2.);
+            close(&clip["notes"][1]["length"], 1.);
+            close(&clip["controllers"][0]["beats"][0], 0.2);
+        }
+        assert_eq!(
+            clip["notes"][1]["mpe"],
+            before["tracks"][0]["midiClips"][0]["notes"][1]["mpe"]
+        );
+        assert_eq!(&roll.ids(0)[..2], original);
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &after);
+    }
+}
