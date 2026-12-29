@@ -587,7 +587,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await page.locator('.macro-row label').first().evaluate(el => getComputedStyle(el).fontSize), '9.5px');
     assert.equal(new Set(landscape.map(box => box.y)).size, 1);
     assert.ok(landscape.every((box, i) => box.width >= 44 && box.height >= 44 && (!i || box.x > landscape[i - 1].x)));
-    assert.ok((await display.boundingBox()).width > portraitDisplayWidth);
+    const displayBox = await display.boundingBox();
+    const navBox = await device.boundingBox();
+    assert.ok(displayBox.width > portraitDisplayWidth);
+    assert.ok(displayBox.x + displayBox.width <= navBox.x);
+    assert.ok(landscape.every(box => box.y + box.height <= 375));
     assert.equal(await device.inputValue(), '0');
     assert.equal(await macroPage.inputValue(), '0');
     assert.equal(await knob.inputValue(), '0.4');
