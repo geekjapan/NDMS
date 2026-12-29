@@ -51,7 +51,8 @@ impl Inputs {
         &mut self,
         ctx: &Context,
         live: Option<Live<'_>>,
-        ready: Option<&ProjectSession>,
+        session: Option<&ProjectSession>,
+        ready: bool,
         settings: &Preferences,
         mut open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) -> Option<String> {
@@ -60,20 +61,38 @@ impl Inputs {
             self.retry_at.clear();
             return None;
         };
-        let mut desired = ready.map_or_else(BTreeMap::new, |session| {
-            bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
-        });
+        let mut desired = session
+            .filter(|_| ready)
+            .map_or_else(BTreeMap::new, |session| {
+                bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
+            });
+        if let Some(session) = session {
+            // A port that plays nothing is open too, as in Nota (io/AudioSessionManager.cpp:142),
+            // so a take can start with the keys that are down.
+            for id in settings.approved_midi_ports() {
+                desired.entry(id).or_insert_with(|| Binding {
+                    graph: stamp(session),
+                    tracks: Vec::new(),
+                    preferences: settings.midi_mpe,
+                });
+            }
+        }
         let mut error = None;
         self.ports.retain(|id, (_, port)| {
             let next = desired
                 .get(id)
-                .is_some_and(|next| port.binding.same_input(next))
+                .is_some_and(|next| port.binding.preferences == next.preferences)
                 .then(|| desired.remove(id))
                 .flatten();
             let kept = next.is_some();
             let released = match next {
                 Some(next) if next == port.binding => Ok(()),
-                Some(next) => port.route(&mut live, next),
+                Some(next) if next.graph == port.binding.graph => port.route(&mut live, next),
+                Some(next) => {
+                    let released = port.release(&mut live);
+                    port.binding = next;
+                    released
+                }
                 None => port.release(&mut live),
             };
             if let Err(cause) = released {
@@ -129,7 +148,9 @@ impl Inputs {
         }
         self.ports.retain(|id, _| !lost.contains(id));
         if !self.ports.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(8));
+            let played = (self.ports.values()).any(|(_, port)| !port.binding.tracks.is_empty());
+            // An idle port only has to be read before its queue fills.
+            ctx.request_repaint_after(Duration::from_millis(if played { 8 } else { 100 }));
         } else if had_ports {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -273,11 +294,6 @@ impl Binding {
             .filter(move |&&(_, channels)| channels & (1 << channel) != 0)
             .map(|&(track, _)| track)
     }
-
-    /// Whether the running graph and the decoder stay, so held keys can stay too.
-    fn same_input(&self, next: &Self) -> bool {
-        self.graph == next.graph && self.preferences == next.preferences
-    }
 }
 
 fn performance_kind(
@@ -335,32 +351,28 @@ impl Desktop {
         open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) {
         let settings = &self.settings.current;
-        let ready = self
-            .workspace
-            .as_ref()
-            .map(|w| &w.session)
-            .filter(|session| {
-                settings.approved_midi_ports().next().is_some()
-                    && !self.exit_approved
-                    && !self.show_welcome
-                    && self.playback.studio_ready(session)
-                    && self
-                        .playback
-                        .output
-                        .as_ref()
-                        .is_some_and(|output| output.is_available())
-            });
+        let session = self.workspace.as_ref().map(|w| &w.session).filter(|_| {
+            settings.approved_midi_ports().next().is_some()
+                && !self.exit_approved
+                && !self.show_welcome
+                && self
+                    .playback
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.is_available())
+        });
+        let ready = session.is_some_and(|session| self.playback.studio_ready(session));
         let mut live = self.playback.output.as_mut().map(|output| Live {
             control: output.control(),
             keys: &mut self.playback.held_keys,
         });
-        if let (Some(live), Some(session)) = (&mut live, ready) {
+        if let (Some(live), Some(session), true) = (&mut live, session, ready) {
             live.follow(session);
         }
         if let Some(error) = self
             .playback
             .midi_input
-            .poll(ctx, live, ready, settings, open)
+            .poll(ctx, live, session, ready, settings, open)
         {
             self.playback.error = Some(error);
         }
@@ -642,6 +654,7 @@ mod tests {
                 &Context::default(),
                 Some(held.on(&mut control)),
                 Some(&reopened),
+                true,
                 &settings,
                 |id| {
                     assert_eq!(id, -35);
@@ -792,6 +805,7 @@ mod tests {
                         &ctx,
                         Some(held.on(control)),
                         Some(&session),
+                        true,
                         &settings,
                         |_| { panic!("test should not open MIDI input") }
                     )
@@ -859,6 +873,7 @@ mod tests {
                 &Context::default(),
                 Some(self.held.on(&mut self.control)),
                 Some(&self.session),
+                true,
                 &self.settings,
                 |id| Ok(self.ports[&id].musical_peer_for_test()),
             );
@@ -983,6 +998,49 @@ mod tests {
         );
     }
 
+    /// Nota opens its inputs with the audio device (io/AudioSessionManager.cpp:142), and
+    /// render/RenderLiveMidi.cpp:591 remembers a key that no track plays.
+    #[test]
+    fn f0863_a_port_stays_open_while_no_track_plays_it() {
+        let mut rig = Keyboards::new(json!([{"type":1, "instrument":{"kind":0}}]));
+        let mut opened = Vec::new();
+        let mut poll = |rig: &mut Keyboards, ready| {
+            let error = rig.input.poll(
+                &Context::default(),
+                Some(rig.held.on(&mut rig.control)),
+                Some(&rig.session),
+                ready,
+                &rig.settings,
+                |id| {
+                    opened.push(id);
+                    Ok(rig.ports[&id].musical_peer_for_test())
+                },
+            );
+            assert_eq!(error, None);
+            rig.audio.process(&mut [[0.; 2]; 128]);
+            let down = |id| rig.input.ports[&id].0.down().keys().count();
+            (opened.len(), down(-35), down(71))
+        };
+        assert_eq!(poll(&mut rig, true), (2, 0, 0));
+        rig.ports[&-35].queue_packet_for_test(packet(0x90, 60, 100));
+        assert_eq!(poll(&mut rig, true), (2, 1, 0));
+
+        let track = rig.session.track_id(0).unwrap();
+        let armed = ndms_session::Command::SetArmed { track, value: true };
+        rig.session.apply(rig.session.stamp(), &[armed]).unwrap();
+        rig.ports[&71].queue_packet_for_test(packet(0x90, 64, 100));
+        assert_eq!(poll(&mut rig, false), (2, 1, 1), "a graph is prepared");
+        rig.ports[&-35].queue_packet_for_test(packet(0x80, 60, 0));
+        assert_eq!(poll(&mut rig, false), (2, 0, 1), "a graph is prepared");
+        assert_eq!(rig.pressed(0), 0);
+
+        rig.play(&[]);
+        assert_eq!(rig.pressed(0), 0);
+        rig.settings.set_performance_midi_input(-35, false);
+        rig.play(&[]);
+        assert_eq!(rig.input.ports.keys().copied().collect::<Vec<_>>(), [71]);
+    }
+
     #[test]
     fn a_missing_input_does_not_delay_a_new_keyboard_or_a_changed_route() {
         let (session, mut control, mut audio) = setup();
@@ -997,6 +1055,7 @@ mod tests {
                 &ctx,
                 Some(held.on(&mut control)),
                 Some(&session),
+                true,
                 settings,
                 |id| {
                     if id == 71 {
@@ -1060,6 +1119,7 @@ mod tests {
                 &ctx,
                 Some(held.on(&mut control)),
                 Some(&session),
+                true,
                 &settings,
                 |_| panic!("test should not open MIDI input"),
             );

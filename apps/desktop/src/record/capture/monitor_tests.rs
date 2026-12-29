@@ -131,6 +131,23 @@ impl Studio {
         );
     }
 
+    /// Press Record with no armed track. It arms the selected one and waits for its graph.
+    fn record_at_rest(&mut self) {
+        self.origin = None;
+        let Self {
+            ctx, app, clock, ..
+        } = self;
+        app.dispatch(Action::Recording(RecordingAction::Start), ctx);
+        clock.run_until(app, "the take on the armed track", |app| {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                app.tick(ctx);
+                app.typing_input(ctx);
+                app.play_selected_ports(ctx);
+            });
+            app.recording.capturing()
+        });
+    }
+
     /// The host time between the last rendered block and the next one.
     fn host_time(&self) -> u64 {
         match self.origin {
@@ -547,6 +564,42 @@ fn f0863_a_key_held_at_record_starts_the_take() {
                 assert!(notes[0].2 > start, "{bars} {notes:?}");
             } else {
                 assert_eq!(notes[0].2, end, "{player:?} {bars}");
+            }
+            assert_silent(&mut studio);
+        }
+    }
+}
+
+/// RenderLiveMidi.cpp:584-592 remembers the keys of every input, armed or not, and :645-672 starts
+/// a take with them.
+#[test]
+fn f0863_record_arms_a_track_and_starts_with_the_key_that_is_down() {
+    for player in [Player::Port, Player::Keyboard, Player::Gamepad] {
+        for held in [true, false] {
+            let mut studio = Studio::new(json!([track(json!({"armed":false}))]), json!({}));
+            studio.connect_pad();
+            studio.key(player, true);
+            if !held {
+                studio.key(player, false);
+            }
+            studio.run(5);
+            studio.record_at_rest();
+            studio.run(20);
+            let until = studio.key(player, false);
+            studio.run(5);
+            let key = play_a_key(&mut studio, OTHER);
+            studio.stop();
+            let mut notes = studio.notes(0);
+            assert_eq!(notes.pop(), Some(studio.landed(key, 0)), "{player:?}");
+            assert_eq!(notes.len(), usize::from(held), "{player:?} {notes:?}");
+            let (_, from) = studio.origin.unwrap();
+            for (pitch, start, end) in notes {
+                assert_eq!((pitch, start), (60, 0), "{player:?}");
+                if player == Player::Keyboard {
+                    assert!(end > start, "{player:?}");
+                } else {
+                    assert_eq!(end, (until - from) as i64, "{player:?}");
+                }
             }
             assert_silent(&mut studio);
         }
