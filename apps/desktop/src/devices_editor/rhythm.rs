@@ -5,14 +5,19 @@
 use eframe::egui::{self, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
-    Command, FactoryKitDestination, RhythmEdit, RhythmRow, RhythmState, RhythmStep, Stamp,
+    Command, DeviceKind, FactoryKitDestination, RhythmEdit, RhythmRow, RhythmState, RhythmStep,
+    Stamp,
 };
 
 use super::{
     Card, Chain, device_name,
     effect_panel::preview::Audition,
     factory_kits::{self, Target},
-    parameters::Parameter,
+    parameters::{
+        Parameter,
+        graph_entry::{self, Edit, Field, Menu},
+        units::Quantity,
+    },
     sampler::source,
     window::{ChildAddress, DockControls},
 };
@@ -24,6 +29,7 @@ mod tests;
 
 pub(super) const KIND: i32 = 12;
 const STEPS: usize = 16;
+const PERCENT: Quantity = Quantity::Linear(0., 100., "%", 0);
 const BANK_NAMES: [&str; 4] = ["A", "B", "C", "D"];
 const VOICES: [&str; 8] = [
     "Kick",
@@ -639,9 +645,9 @@ fn sound(
     graph.header_response.on_hover_text(if region && !sample {
         "Click the waveform or drop audio to replace the missing sample"
     } else if sample {
-        "Drag to edit start and end · Double-click to replace · Drop audio to load"
+        "Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load"
     } else {
-        "Edit hit decay and tune"
+        "Drag to edit hit decay and tune · Alt-click to type"
     });
     ui.collapsing("Voice controls", |ui| {
         let mut controls = VOICE_CONTROLS;
@@ -717,6 +723,7 @@ fn sound_graph(
         gesture = None;
     } else if let Some((origin, _)) = input
         .press
+        .filter(|(_, modifiers)| !modifiers.alt)
         .filter(|_| response.is_pointer_button_down_on() || response.clicked())
     {
         let x = pointer_x(origin.x);
@@ -730,10 +737,8 @@ fn sound_graph(
         });
     }
     if let Some(mut gesture) = gesture {
-        if let Some(at) = input
-            .at
-            .filter(|_| !sample || response.dragged() || response.drag_stopped())
-        {
+        // The second press of a double-click only loads a file.
+        if let Some(at) = input.at.filter(|_| !sample || !response.double_clicked()) {
             if sample {
                 let x = pointer_x(at.x);
                 let stop = end(gesture.values).max(0.01);
@@ -851,6 +856,60 @@ fn sound_graph(
             .collect();
         painter.add(egui::Shape::line(line, Stroke::new(1.5, ink)));
     }
+
+    // RhythmInstrumentCard.cs:423-435 and 451-458: the lines and the contour also take typed values.
+    let owner = chain
+        .session
+        .device_id(chain.track, DeviceKind::Instrument, 0)?;
+    let shown = if sample {
+        [("Start", values[0]), ("End", end(values))]
+    } else {
+        [("Decay", values[0]), ("Tune", values[1])]
+    };
+    let hit = if !sample {
+        Some(0)
+    } else {
+        input.at.filter(|_| waveform.is_some()).map(|at| {
+            let x = pointer_x(at.x);
+            usize::from((x - shown[0].1).abs() > (x - shown[1].1).abs())
+        })
+    };
+    let fields = shown.map(|(label, value)| Field {
+        label,
+        center: egui::pos2(
+            rect.left() + rect.width() * if sample { value } else { 0.5 },
+            rect.center().y,
+        ),
+        initial: PERCENT.format(f64::from(value)),
+    });
+    graph_entry::show_with_menu(
+        ui,
+        &response,
+        (owner, stamp),
+        rect,
+        &fields,
+        Menu::Typed(hit),
+        |handle, change| {
+            let Edit::Type(text) = change else {
+                return false;
+            };
+            let Some(typed) = PERCENT.parse(text).map(|value| value as f32) else {
+                return false;
+            };
+            let edits = match (sample, handle) {
+                (true, 0) => {
+                    let stop = end(values);
+                    let start = typed.min(stop - 0.01).max(0.0);
+                    vec![(a, start), (b, stop - start)]
+                }
+                (true, _) => vec![(b, (typed - values[0]).clamp(0.01, 1.0))],
+                (false, 0) => vec![(a, typed)],
+                (false, _) => vec![(b, typed)],
+            };
+            edit(RhythmEdit::SetParameters { values: edits });
+            true
+        },
+    );
     Some(response)
 }
 
