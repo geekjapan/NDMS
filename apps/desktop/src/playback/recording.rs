@@ -382,6 +382,7 @@ impl Playback {
 }
 
 impl Playback {
+    #[cfg(test)]
     pub(crate) fn capture_active_session_slots(
         &mut self,
     ) -> Result<ndms_realtime::SessionPass, String> {

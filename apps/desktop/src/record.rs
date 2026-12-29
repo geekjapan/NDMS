@@ -760,43 +760,32 @@ impl Desktop {
                         .any(|track| track["armed"] == true)
             });
         let follow_session = session_clock.is_some();
-        let capture = if performance_only {
-            if !self.playback.playing {
-                return Err("Start playback before recording Session launches.".into());
-            }
-            // Make room for the callback's pass boundary and active slots.
-            for _ in 0..1024 {
-                if self.playback.recording_session_event().is_none() {
-                    break;
-                }
-            }
-            let (rate, frame) = self
-                .playback
-                .input_clock()
-                .ok_or("The playback recording clock is unavailable.")?;
-            let start = if origin.document.manifest()["transport"]["loopOn"] == true {
-                0
-            } else {
-                frame
-            };
-            let mut capture = Capture::start_session(&root, origin, rate, start, 0)?;
-            capture.follow_session(&mut self.playback, frame)?;
-            capture
-        } else if self.playback.playing {
+        if performance_only && !self.playback.playing {
+            return Err("Start playback before recording Session launches.".into());
+        }
+        let capture = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
-            let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?;
+            let (target, bus) = if performance_only {
+                (capture::Target::Performance(plan), None)
+            } else {
+                let bus = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+                (
+                    capture::Target::Rolling {
+                        plan,
+                        bus: bus.is_some(),
+                    },
+                    bus,
+                )
+            };
             let (mut capture, monitor) = Capture::start(
                 &root,
                 origin,
                 &workspace.session,
                 &input_settings,
                 self.playback.record_monitor_rate(),
-                capture::Target::Rolling {
-                    plan,
-                    bus: bus.is_some(),
-                },
+                target,
             )?;
             self.start_monitored_arrangement(
                 &mut capture,

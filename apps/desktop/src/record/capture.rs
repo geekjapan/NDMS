@@ -360,6 +360,7 @@ fn range(
     })
 }
 
+#[cfg(test)]
 fn open(
     root: &Path,
     config: RecordingConfig,
@@ -541,6 +542,7 @@ pub(super) enum Target {
         plan: ArrangementRolling,
         bus: bool,
     },
+    Performance(ArrangementRolling),
     Slot(SessionTakePlan, Option<ndms_io::RecordingClock>),
 }
 
@@ -639,6 +641,7 @@ impl Capture {
         monitor_rate: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
+        let performance = matches!(target, Target::Performance(_));
         let (beat, slot, bus, count_in, clock, rolling, rolling_bus) = match target {
             Target::Arrangement {
                 beat,
@@ -649,6 +652,7 @@ impl Capture {
                 let clock = Some(plan.clock.clone());
                 (0.0, None, None, None, clock, Some(plan), bus)
             }
+            Target::Performance(plan) => (0.0, None, None, None, None, Some(plan), false),
             Target::Slot(plan, clock) => {
                 (plan.start_beat, Some(plan), None, None, clock, None, false)
             }
@@ -670,7 +674,8 @@ impl Capture {
         let mut pad_masks = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
-            if track["armed"].as_bool() != Some(true)
+            if performance
+                || track["armed"].as_bool() != Some(true)
                 || slot.is_some_and(|plan| plan.track_index != index)
             {
                 continue;
@@ -730,7 +735,11 @@ impl Capture {
         if (bus.is_some() || rolling_bus) == bus_tracks.is_empty() {
             return Err("The internal recording source has no matching output tap.".into());
         }
-        if selected_audio.is_empty() && bus_tracks.is_empty() && midi_routes.is_empty() {
+        if !performance
+            && selected_audio.is_empty()
+            && bus_tracks.is_empty()
+            && midi_routes.is_empty()
+        {
             return Err(if armed_midi {
                 "No armed MIDI track matches the selected MIDI source and channel.".into()
             } else if disabled_tracks != 0 {
@@ -907,12 +916,16 @@ impl Capture {
             session_slots: slot.is_none(),
         };
         let armed_audio = config.audio.iter().map(|route| route.track).collect();
-        let parameter_tempo = slot.is_none().then(|| tempo.clone());
+        let parameter_tempo = (slot.is_none() && !performance).then(|| tempo.clone());
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
             let timing = Arc::new(RollingTiming {
                 plan,
                 tempo,
-                settings: settings.clone(),
+                settings: if performance {
+                    Settings::default()
+                } else {
+                    settings.clone()
+                },
                 transport: session.document().manifest()["transport"].clone(),
             });
             let clock = Arc::clone(&timing);
@@ -1058,6 +1071,7 @@ impl Capture {
         ))
     }
 
+    #[cfg(test)]
     pub(super) fn start_session(
         root: &Path,
         origin: Origin,
@@ -1349,34 +1363,6 @@ impl Capture {
             session.waiting_for_snapshot = true;
             session.pass = Some(pass);
         }
-    }
-
-    pub(super) fn follow_session(
-        &mut self,
-        playback: &mut Playback,
-        frame: u64,
-    ) -> Result<(), String> {
-        let Some(session) = &mut self.session else {
-            return Ok(());
-        };
-        session.frame = frame;
-        let result = playback
-            .recording_session_loss()
-            .ok_or_else(|| "The playback recording clock is unavailable.".to_owned())
-            .and_then(|loss| {
-                session.initial_loss = loss;
-                playback.capture_active_session_slots()
-            });
-        match result {
-            Ok(pass) => self.expect_session_snapshot(pass),
-            Err(error) if self.performance_only() => return Err(error),
-            Err(_) => self
-                .session
-                .as_mut()
-                .expect("arrangement Session input")
-                .invalidate(),
-        }
-        Ok(())
     }
 
     pub(super) fn is_session(&self) -> bool {
