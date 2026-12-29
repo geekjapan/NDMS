@@ -374,7 +374,12 @@ fn parameter_cell(
                 );
                 change = knob.or(numeric.map(|value| value as f32));
                 if let Some(address) = address {
-                    crate::midi_monitor::marks::hosted(ui, &knob_response, address);
+                    crate::midi_monitor::marks::hosted(
+                        ui,
+                        &knob_response,
+                        address,
+                        &parameter.name,
+                    );
                 }
                 if let Some((lane, resume, address)) = automation {
                     let track = address.owner();

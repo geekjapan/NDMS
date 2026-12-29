@@ -518,7 +518,10 @@ impl Controller {
                 } else {
                     BTreeMap::new()
                 },
-                picked: self.pending.as_ref().and_then(LearnTarget::control),
+                picked: self
+                    .pending
+                    .as_ref()
+                    .and_then(|target| target.control(session)),
                 assigned: if self.learn_armed.is_some() {
                     self.preferences
                         .bindings
@@ -526,8 +529,12 @@ impl Controller {
                         .filter(|binding| {
                             binding.visible(self.preferences.source.as_ref(), Some(session))
                         })
-                        .filter_map(super::mapping::Binding::control)
-                        .chain(self.song.targets().filter_map(LearnTarget::control))
+                        .filter_map(|binding| binding.control(session))
+                        .chain(
+                            self.song
+                                .targets()
+                                .filter_map(|target| target.control(session)),
+                        )
                         .collect()
                 } else {
                     Vec::new()
@@ -559,7 +566,10 @@ impl Controller {
                     self.reveal_mappings = true;
                 }
                 card_learn::Intent::Cancel if state.armed => {
-                    let pending = self.pending.as_ref().and_then(LearnTarget::control);
+                    let pending = self
+                        .pending
+                        .as_ref()
+                        .and_then(|target| target.control(session));
                     if pending.is_some() && pending == state.picked {
                         self.pending = None;
                     }

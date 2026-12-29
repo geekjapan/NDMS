@@ -12,6 +12,7 @@ use eframe::egui::{self, Context, Id, Pos2, Rect, Response, Stroke, StrokeKind, 
 use ndms_remote::{ControllerFocus, KnobTarget};
 use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
+use super::card_learn::{OnScreen, control as learn, outline};
 use super::{
     Controller, DeviceKnob, Monitor, hosted,
     mapping::{Parameter, current, tracks},
@@ -314,16 +315,43 @@ pub(crate) fn control(ui: &Ui, response: &Response, target: AutomationTarget) {
         },
         _ => return,
     };
-    super::card_learn::control(ui, response, target);
+    learn(ui, response, OnScreen::Known(target));
     mark(ui, response, |known| known == target);
 }
 
+/// MacroPanel.cs 168.
 pub(crate) fn rack_macro(ui: &Ui, response: &Response, rack: DeviceId, index: usize) {
-    mark(ui, response, |known| known == Target::Macro { rack, index });
+    let target = Target::Macro { rack, index };
+    learn(ui, response, OnScreen::Known(target));
+    mark(ui, response, |known| known == target);
 }
 
-pub(crate) fn hosted(ui: &Ui, response: &Response, address: hosted::Address) {
-    mark(ui, response, |known| known == Target::Hosted(address));
+/// PluginCard.cs 448.
+pub(crate) fn hosted(ui: &Ui, response: &Response, address: hosted::Address, name: &str) {
+    let target = Target::Hosted(address);
+    if outline(ui, response, OnScreen::Known(target)) {
+        hosted::learn(ui, address, name);
+    }
+    mark(ui, response, |known| known == target);
+}
+
+/// The Mute button of a track, or its Solo button. MixerView.cs 1190 and 1191.
+pub(crate) fn mute(ui: &Ui, response: &Response, track: TrackId, solo: bool) {
+    let parameter = if solo {
+        Parameter::Solo
+    } else {
+        Parameter::Mute
+    };
+    learn(
+        ui,
+        response,
+        OnScreen::Known(Target::Track(track, parameter)),
+    );
+}
+
+/// MixerView.Cue.cs 112.
+pub(crate) fn cue_level(ui: &Ui, response: &Response) {
+    learn(ui, response, OnScreen::CueLevel);
 }
 
 pub(crate) fn send(ui: &Ui, response: &Response, track: TrackId, bus: usize) {

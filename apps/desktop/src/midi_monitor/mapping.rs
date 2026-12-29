@@ -11,6 +11,7 @@ use ndms_session::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::card_learn::OnScreen;
 use super::cue_learn::Transport;
 use super::{gamepad::PadControl, hosted, minilab, profiles, tool_learn};
 
@@ -509,13 +510,18 @@ impl Binding {
     }
 
     /// The control on screen that this mapping moves.
-    pub(super) fn control(&self) -> Option<profiles::Target> {
+    pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
         match &self.scope {
-            Scope::Fixed { id: Some(id), .. } => Some(profiles::Target::Track(*id, self.parameter)),
+            Scope::Fixed { id: Some(id), .. } => Some(OnScreen::Known(profiles::Target::Track(
+                *id,
+                self.parameter,
+            ))),
             Scope::Device {
                 target: Some(target),
                 ..
-            } => target.control(),
+            } => target.control(session).map(OnScreen::Known),
+            Scope::CueLevel { .. } => Some(OnScreen::CueLevel),
+            Scope::Transport(button) => Some(OnScreen::Transport(*button)),
             _ => None,
         }
     }
@@ -1299,25 +1305,34 @@ impl LearnTarget {
     }
 
     /// The control on screen that this target is.
-    pub(super) fn control(&self) -> Option<profiles::Target> {
-        match self {
-            Self::Fixed(track, parameter) => Some(profiles::Target::Track(*track, *parameter)),
-            Self::Master => Some(profiles::Target::Master),
-            Self::Device(target) => target.control(),
-            _ => None,
-        }
+    pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
+        Some(OnScreen::Known(match self {
+            Self::Fixed(track, parameter) => profiles::Target::Track(*track, *parameter),
+            Self::Master => profiles::Target::Master,
+            Self::Device(target) | Self::Hosted(target, _) => target.control(session)?,
+            Self::CueLevel => return Some(OnScreen::CueLevel),
+            Self::Transport(button) => return Some(OnScreen::Transport(*button)),
+            _ => return None,
+        }))
     }
 
-    pub(super) fn from_control(target: profiles::Target, session: &ProjectSession) -> Option<Self> {
+    pub(super) fn from_control(control: OnScreen, session: &ProjectSession) -> Option<Self> {
+        let target = match control {
+            OnScreen::Known(target) => target,
+            OnScreen::CueLevel => return Some(Self::CueLevel),
+            OnScreen::Transport(button) => return Some(Self::Transport(button)),
+        };
         match target {
             profiles::Target::Track(track, parameter) => Some(Self::Fixed(track, parameter)),
             profiles::Target::Master => Some(Self::Master),
             profiles::Target::Device { id, index } => {
                 device::Target::for_control(session, id, index).map(Self::Device)
             }
-            profiles::Target::Send(..)
-            | profiles::Target::Macro { .. }
-            | profiles::Target::Hosted(_) => None,
+            profiles::Target::Macro { rack, index } => {
+                device::Target::for_macro(session, rack, index).map(Self::Device)
+            }
+            // The card names the parameter of a plug-in itself.
+            profiles::Target::Send(..) | profiles::Target::Hosted(_) => None,
         }
     }
 

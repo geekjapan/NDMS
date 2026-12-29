@@ -2,6 +2,7 @@
 // Cue MIDI Learn targets follow Nota CueKey.cs and MixerView.Cue.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use super::card_learn::{self, OnScreen};
 use eframe::egui::{Context, Id, Response, Ui};
 use ndms_session::{Stamp, TrackId};
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,9 @@ pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
     }
 }
 
-pub(crate) fn transport_menu(response: &Response, button: Transport) {
+/// MainWindow.axaml.cs 219 to 221.
+pub(crate) fn transport_menu(ui: &Ui, response: &Response, button: Transport) {
+    card_learn::control(ui, response, OnScreen::Transport(button));
     if let Some(stamp) = available(response) {
         response.context_menu(|ui| {
             let label = format!("MIDI Learn {}", button.label());

@@ -989,7 +989,7 @@ impl Desktop {
             ))
             .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
         crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
-        transport_menu(&play_button, Transport::Play);
+        transport_menu(ui, &play_button, Transport::Play);
         if play_button.clicked() {
             actions.push(if playing {
                 Action::PlayPause
@@ -1005,7 +1005,7 @@ impl Desktop {
                 self.settings.current.label(ctx, Shortcut::Stop)
             ));
         crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
-        transport_menu(&stop_button, Transport::Stop);
+        transport_menu(ui, &stop_button, Transport::Stop);
         if stop_button.clicked() {
             actions.push(Action::Stop);
         }
@@ -1042,7 +1042,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
-        transport_menu(&record, Transport::Record);
+        transport_menu(ui, &record, Transport::Record);
         crate::connections::assistant_manual::outline(ui, &record, "ui:transport.record");
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));

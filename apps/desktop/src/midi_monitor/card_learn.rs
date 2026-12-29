@@ -10,10 +10,18 @@ use ndms_project::ProjectDocument;
 use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
-use super::profiles::Target;
+use super::{cue_learn::Transport, profiles::Target};
 use crate::theme::{AMBER, GREEN, RadiusStep, color, radius, role_color};
 
 const LEARN: &str = "midi-card-learn";
+
+/// A control that MIDI Learn outlines and picks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OnScreen {
+    Known(Target),
+    CueLevel,
+    Transport(Transport),
+}
 
 pub(super) struct State {
     pub stamp: Stamp,
@@ -22,8 +30,8 @@ pub(super) struct State {
     pub pending: Option<(DeviceId, usize)>,
     pub mapped: BTreeMap<(DeviceId, usize), String>,
     /// The outlined control that waits for a message, and the ones that have a mapping.
-    pub picked: Option<Target>,
-    pub assigned: Vec<Target>,
+    pub picked: Option<OnScreen>,
+    pub assigned: Vec<OnScreen>,
     pub error: Option<&'static str>,
 }
 
@@ -31,7 +39,7 @@ pub(super) struct State {
 pub(super) enum Intent {
     Toggle,
     Pick(TrackId, DeviceId, usize),
-    PickControl(Target),
+    PickControl(OnScreen),
     Cancel,
 }
 
@@ -68,12 +76,24 @@ fn state(ui: &Ui) -> Option<Arc<State>> {
 
 /// While MIDI Learn is on, outline a control that it can map. A click then picks the control
 /// instead of moving it.
-pub(super) fn control(ui: &Ui, response: &Response, target: Target) {
-    if !learnable(target) {
-        return;
+pub(super) fn control(ui: &Ui, response: &Response, target: OnScreen) {
+    if outline(ui, response, target)
+        && let Some(state) = state(ui)
+    {
+        ui.data_mut(|data| {
+            data.insert_temp(Id::new(LEARN), (state, Intent::PickControl(target)));
+        });
+    }
+}
+
+/// Whether a click picked the outlined control.
+pub(super) fn outline(ui: &Ui, response: &Response, target: OnScreen) -> bool {
+    // Nota maps no send either.
+    if matches!(target, OnScreen::Known(Target::Send(..))) {
+        return false;
     }
     let Some(state) = state(ui).filter(|state| state.armed) else {
-        return;
+        return false;
     };
     let rect = response.rect.expand(2.0);
     let glass = ui.interact(rect, response.id.with(LEARN), Sense::click_and_drag());
@@ -93,20 +113,11 @@ pub(super) fn control(ui: &Ui, response: &Response, target: Target) {
         StrokeKind::Inside,
     );
     // A press of any length picks it, and so does one that then moves.
-    if glass.clicked() || glass.drag_stopped() {
-        ui.data_mut(|data| {
-            data.insert_temp(Id::new(LEARN), (state, Intent::PickControl(target)));
-        });
+    let picked = glass.clicked() || glass.drag_stopped();
+    if picked {
         ui.ctx().request_repaint();
     }
-}
-
-/// Sends, rack macros and hosted parameters have no direct mapping yet.
-fn learnable(target: Target) -> bool {
-    matches!(
-        target,
-        Target::Track(..) | Target::Master | Target::Device { .. }
-    )
+    picked
 }
 
 pub(crate) fn toggle(ctx: &Context) {
