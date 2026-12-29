@@ -1015,7 +1015,7 @@ fn f1687_large_packages_are_installed_without_holding_them_in_memory() {
         out.start_file(path, options).unwrap();
         out.write_all(bytes).unwrap();
     }
-    let block: Vec<u8> = (0..MIB).map(|index| (index * 31 >> 3) as u8).collect();
+    let block: Vec<u8> = (0..MIB).map(|index| ((index * 31) >> 3) as u8).collect();
     for path in [
         format!("{BUNDLE}/Contents/Resources/samples"),
         "manual.pdf".into(),
@@ -1143,6 +1143,8 @@ fn f1687_disk_images_and_installers_install_without_running() {
         fs::write(path, bytes).unwrap();
     }
     std::os::unix::fs::symlink("/Library", payload.join("Install here")).unwrap();
+    let link = payload.join(BUNDLE).join("Contents/link");
+    std::os::unix::fs::symlink("MacOS", link).unwrap();
     let scripts = root.path().join("scripts");
     let ran = root.path().join("ran");
     fs::create_dir(&scripts).unwrap();
@@ -1193,6 +1195,9 @@ fn f1687_disk_images_and_installers_install_without_running() {
             .unwrap();
         let module = second.join(module().replace("Test", "Second"));
         assert_eq!(fs::read(module).unwrap(), b"second module");
+        let first = store.installed_plugin_path(&key).unwrap().unwrap();
+        let link = fs::read_link(first.join("Contents/link")).unwrap();
+        assert_eq!(link, Path::new("MacOS"));
         assert!(!ran.exists(), "installer scripts must not run");
     }
 }

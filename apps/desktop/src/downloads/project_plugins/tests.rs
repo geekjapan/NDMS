@@ -487,14 +487,34 @@ fn f1687_package_is_scanned_restored_played_and_reviewed_again_after_reopening()
     worker.close().unwrap();
 
     let bundle = source.file_name().unwrap();
+    let package = tmp.path().join("package");
+    fs::create_dir(&package).unwrap();
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new(program).args(args).status();
+        assert!(status.unwrap().success(), "{program}");
+    };
+    run("cp", &["-R".as_ref(), source.as_ref(), package.as_ref()]);
+    fs::write(package.join("Applications"), b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A link inside the bundle is installed. The one beside it is not.
+        symlink("Contents", package.join(bundle).join("Alias")).unwrap();
+        fs::remove_file(package.join("Applications")).unwrap();
+        symlink("/", package.join("Applications")).unwrap();
+    }
     let archive = tmp.path().join("fixture.tar.xz");
-    let status = std::process::Command::new("tar")
-        .arg("-cJf")
-        .arg(&archive)
-        .arg("-C")
-        .args([source.parent().unwrap().as_os_str(), bundle])
-        .status();
-    assert!(status.unwrap().success());
+    run(
+        "tar",
+        &[
+            "-cJf".as_ref(),
+            archive.as_ref(),
+            "-C".as_ref(),
+            package.as_ref(),
+            bundle,
+            "Applications".as_ref(),
+        ],
+    );
     let archive = fs::read(archive).unwrap();
     catalog(tmp.path());
     let file = tmp.path().join("index.json");
@@ -599,6 +619,15 @@ fn f1687_package_is_scanned_restored_played_and_reviewed_again_after_reopening()
         "{:?}",
         app.downloads.notice
     );
+    #[cfg(unix)]
+    {
+        let item = &app.downloads.installed[0];
+        assert_eq!(item.skipped.names, ["Applications"]);
+        let store = app.downloads.store.as_ref().unwrap();
+        let installed = store.installed_plugin_path(&item.key).unwrap().unwrap();
+        let target = fs::read_link(installed.join("Alias")).unwrap();
+        assert_eq!(target, Path::new("Contents"));
+    }
     scan(&mut app);
     click(&mut app, &ctx, &format!("Restore {NAME}"));
     settle(&mut app, &ctx);

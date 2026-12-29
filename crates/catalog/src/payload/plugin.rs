@@ -543,7 +543,7 @@ impl<'a> Tree<'a> {
                     let kind = fs::symlink_metadata(self.dir.join(&current))
                         .map_err(|_| UNSAFE_LINK)?
                         .file_type();
-                    if !kind.is_dir() && !(kind.is_file() && remaining.is_empty()) {
+                    if !(kind.is_dir() || kind.is_file() && remaining.is_empty()) {
                         return Err(UNSAFE_LINK);
                     }
                 }

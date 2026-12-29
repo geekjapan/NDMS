@@ -32,7 +32,9 @@ fn f1687_folders_copy_only_the_wanted_paths_and_refuse_links() {
         let dir = root.path().join(name);
         fs::create_dir(&dir).unwrap();
         let mut tree = Tree::new(&dir, wanted);
-        tree.read_folder(&volume, &cancel).map(|()| tree.wanted)
+        tree.read_folder(&volume, &cancel)?;
+        tree.create_links()?;
+        Ok::<_, Error>(tree.wanted)
     };
     let Wanted::Bundles(bundles) = read("copied", declared("Plug-ins/Test.vst3")).unwrap() else {
         panic!("expected bundles");
@@ -52,7 +54,15 @@ fn f1687_folders_copy_only_the_wanted_paths_and_refuse_links() {
         let link = volume.join("Linked");
         std::os::unix::fs::symlink(bundle.parent().unwrap(), link).unwrap();
         assert!(read("through a link", declared("Linked/Test.vst3")).is_err());
-        std::os::unix::fs::symlink(&file, bundle.join("Contents/link")).unwrap();
+        // Frameworks in macOS bundles use relative links.
+        let relative = module.strip_prefix("Contents").unwrap();
+        let link = bundle.join("Contents/link");
+        std::os::unix::fs::symlink(relative, &link).unwrap();
+        read("relative link", declared("Plug-ins/Test.vst3")).unwrap();
+        let copy = root.path().join("relative link/Test.vst3/Contents/link");
+        assert_eq!(fs::read_link(copy).unwrap(), relative);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&file, link).unwrap();
         assert!(read("link inside", declared("Plug-ins/Test.vst3")).is_err());
     }
 }
