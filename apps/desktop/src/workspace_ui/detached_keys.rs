@@ -15,6 +15,9 @@ pub(super) fn transport(
     let Some(prefs) = prefs.filter(|_| accepts_shortcuts(ctx)) else {
         return;
     };
+    if piano_roll {
+        prefs.route_cancel(ctx);
+    }
     ctx.input_mut(|input| {
         if prefs.consume(input, Shortcut::Play) {
             actions.push(Action::PlayStop);

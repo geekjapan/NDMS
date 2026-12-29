@@ -804,3 +804,58 @@ fn f2154_mouse_reference_filters_by_gesture_category_and_action_and_hides_for_ed
     ));
     assert!(!visible("panel edge", true, "Reset panel size"));
 }
+
+#[test]
+fn f2154_context_bindings_are_independent_searchable_resettable_and_reload_both_slots() {
+    let ctx = Context::default();
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    for (index, name) in [
+        "edit.cancel",
+        "view.cycleDetailTab",
+        "session.launchSelection",
+        "session.rename",
+        "devices.group",
+        "devices.ungroup",
+        "roll.joinNotes",
+        "roll.splitNotes",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id: Shortcut = serde_json::from_value(serde_json::json!(name)).unwrap();
+        assert!(
+            shortcut_commands()
+                .any(|(other, label)| other == id && prefs.matches_search(&ctx, id, label, name))
+        );
+        let key = [
+            Key::R,
+            Key::T,
+            Key::Y,
+            Key::U,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+        ][index];
+        let pair = [
+            Modifiers::COMMAND | Modifiers::ALT,
+            Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::ALT,
+        ]
+        .map(|m| KeyboardShortcut::new(m, key));
+        for (slot, binding) in Slot::ALL.into_iter().zip(pair) {
+            propose(&mut editor, &mut prefs, id, slot, binding);
+            editor.confirm(&mut prefs);
+        }
+        let mut store = super::super::tests::Store::default();
+        eframe::set_value(&mut store, "preferences", &prefs);
+        let mut loaded = Preferences::load(Some(&store));
+        assert_eq!(loaded.bindings(id), pair.map(Some), "{name}");
+        loaded.reset_shortcut(id);
+        assert!(!loaded.is_edited(id));
+        assert_eq!(loaded.bindings(id), Preferences::default().bindings(id));
+    }
+    for id in [GroupTracks, UngroupTracks, Rename, ClipToolHoldSecondary] {
+        assert!(!prefs.is_edited(id));
+    }
+}

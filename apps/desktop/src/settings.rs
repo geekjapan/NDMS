@@ -270,6 +270,18 @@ pub enum Shortcut {
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "edit.cancel")]
+    EditCancel,
+    #[serde(rename = "view.cycleDetailTab")]
+    CycleDetailTab,
+    #[serde(rename = "devices.group")]
+    GroupDevices,
+    #[serde(rename = "devices.ungroup")]
+    UngroupDevices,
+    #[serde(rename = "session.launchSelection")]
+    LaunchSelection,
+    #[serde(rename = "session.rename")]
+    RenameSession,
     #[serde(rename = "roll.splitNotes")]
     RollSplitNotes,
     #[serde(rename = "roll.joinNotes")]
@@ -477,10 +489,28 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
         .map(|(id, name)| (id, name as &'a str))
 }
 
+#[rustfmt::skip]
+const CONTEXT_KEYS: &[(Shortcut, &str, &str, KeyboardShortcut)] = &[
+    (EditCancel,"Cancel gesture or clear selection","edit.cancel",KeyboardShortcut::new(Modifiers::NONE, Key::Escape)),
+    (CycleDetailTab,"Cycle detail tabs","view.cycleDetailTab",KeyboardShortcut::new(Modifiers::NONE, Key::Tab)),
+    (GroupDevices,"Group devices in a rack","devices.group",KeyboardShortcut::new(Modifiers::COMMAND, Key::G)),
+    (UngroupDevices,"Ungroup devices","devices.ungroup",KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G)),
+    (LaunchSelection,"Launch selected slot or scene","session.launchSelection",KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
+    (RenameSession,"Rename selected slot or scene","session.rename",KeyboardShortcut::new(Modifiers::NONE, Key::F2)),
+];
+
 fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
-    COMMANDS.iter().copied().chain(
-        PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
-    )
+    COMMANDS
+        .iter()
+        .copied()
+        .chain(
+            CONTEXT_KEYS
+                .iter()
+                .map(|&(id, label, _, binding)| (id, label, binding)),
+        )
+        .chain(
+            PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
+        )
 }
 
 const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
@@ -910,6 +940,12 @@ impl Language {
             "Fold the piano roll" => "ピアノロールを折り畳む",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
+            "Cancel gesture or clear selection" => "操作の中止または選択解除",
+            "Cycle detail tabs" => "詳細タブを切り替え",
+            "Group devices in a rack" => "デバイスをラックにまとめる",
+            "Ungroup devices" => "デバイスのグループ解除",
+            "Launch selected slot or scene" => "選択中のスロットまたはシーンを起動",
+            "Rename selected slot or scene" => "選択中のスロットまたはシーンの名前を変更",
             "Split notes at playhead" => "再生位置でノートを分割",
             "Join notes" => "ノートを連結",
             "Reset panel size (Browser, Mixer or detail panel)" => {
@@ -2249,6 +2285,9 @@ impl Preferences {
             BrowserForward,
             BrowserUp,
             BrowserEditPath,
+            RenameSession,
+            GroupDevices,
+            UngroupDevices,
         ]
         .into_iter()
         .chain(crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY.then_some(OpenMenu))
@@ -2366,7 +2405,7 @@ impl Preferences {
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
-        self.consume_binding(input, command, false)
+        self.consume_binding(input, command, false).is_some()
     }
 
     pub fn consume_file_command(
@@ -2375,17 +2414,17 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        self.consume_binding(input, command, text_focused)
+        self.consume_binding(input, command, text_focused).is_some()
     }
 
-    fn consume_binding(
+    pub(crate) fn consume_binding(
         &self,
         input: &mut InputState,
         command: Shortcut,
         text_focused: bool,
-    ) -> bool {
+    ) -> Option<Key> {
         let bindings = self.bindings(command);
-        let mut found = false;
+        let mut found = None;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
             if bindings.into_iter().flatten().any(|binding| {
@@ -2394,7 +2433,8 @@ impl Preferences {
                     && *key == binding.logical_key
                     && modifiers.matches_exact(binding.modifiers)
             }));
-            found |= matches
+            if matches
+                && let Event::Key { key, .. } = event
                 && !(matches!(
                     command,
                     Quit | Fullscreen
@@ -2402,6 +2442,12 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | PopOutDetail
+                        | EditCancel
+                        | CycleDetailTab
+                        | GroupDevices
+                        | UngroupDevices
+                        | LaunchSelection
+                        | RenameSession
                         | ToggleAssistant
                         | Consolidate
                         | GroupTracks
@@ -2415,7 +2461,10 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                ) && matches!(event, Event::Key { repeat: true, .. }));
+                ) && matches!(event, Event::Key { repeat: true, .. }))
+            {
+                found.get_or_insert(*key);
+            }
             !matches
         });
         found
@@ -2444,7 +2493,19 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+    matches!(
+        (a, b),
+        (Stop, LaunchSelection)
+            | (LaunchSelection, Stop)
+            | (GroupTracks, GroupDevices)
+            | (GroupDevices, GroupTracks)
+            | (UngroupTracks, UngroupDevices)
+            | (UngroupDevices, UngroupTracks)
+            | (Rename, RenameSession)
+            | (RenameSession, Rename)
+            | (ClipToolHoldSecondary, CycleDetailTab)
+            | (CycleDetailTab, ClipToolHoldSecondary)
+    ) || matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
         && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
         || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
             && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)

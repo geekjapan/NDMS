@@ -121,6 +121,7 @@ pub(crate) struct Editor {
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_available: bool,
+    pub(crate) roll_grid_id: Option<egui::Id>,
     scale: scale::Scale,
     articulation_colours: bool,
     articulation_menu_stamp: Option<Stamp>,
@@ -1178,6 +1179,7 @@ impl Editor {
             None
         };
         let grid_id = ui.id().with("piano-roll-grid");
+        self.roll_grid_id = Some(grid_id);
         let keyboard = ui.memory(|memory| {
             memory.has_focus(grid_id) || self.lanes.cc_focus.is_some_and(|id| memory.has_focus(id))
         }) && ui.input(|input| input.focused)

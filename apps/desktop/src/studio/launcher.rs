@@ -109,6 +109,15 @@ enum PressSource {
 }
 
 impl HeldSlot {
+    pub(super) fn from_key(stamp: Stamp, track: TrackId, scene: usize, key: Key) -> Self {
+        Self {
+            stamp,
+            track,
+            scene,
+            source: PressSource::Key(key),
+        }
+    }
+
     pub(super) fn ended(self, context: &egui::Context) -> bool {
         context.input(|input| {
             !input.focused

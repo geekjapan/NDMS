@@ -107,6 +107,33 @@ impl Desktop {
         }
     }
 
+    pub(super) fn detail_has_focus(&self, ctx: &Context) -> bool {
+        if !self.detail_docked() {
+            return false;
+        }
+        let Some(panel) = egui::panel::PanelState::load(ctx, egui::Id::new(CLIP_DOCK_ID)) else {
+            return false;
+        };
+        let active = egui::Id::new("last-detail-focus");
+        if let Some(pos) = ctx.input(|i| {
+            i.pointer
+                .any_pressed()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        }) {
+            ctx.data_mut(|data| data.insert_temp(active, panel.rect.contains(pos)));
+        }
+        ctx.memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .map_or_else(
+                || ctx.data(|d| d.get_temp::<bool>(active).unwrap_or(false)),
+                |r| {
+                    r.layer_id == egui::LayerId::background()
+                        && panel.rect.contains_rect(r.interact_rect)
+                },
+            )
+    }
+
     fn detail_docked(&self) -> bool {
         (self.devices_detail_visible || self.editor_visible)
             && self
@@ -1595,6 +1622,19 @@ impl Desktop {
             .arrangement
             .clip_sample_devices_track(ctx)
             .or_else(|| workspace.selected_track());
+        let cycle = ctx
+            .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("cycle-detail-tab")))
+            .unwrap_or(false)
+            && !blocked
+            && clip_available
+            && !live_midi;
+        let drum = midi
+            && devices_track
+                .and_then(|track| workspace.session.track_index(track))
+                .is_some_and(|row| {
+                    workspace.session.document().manifest()["tracks"][row]["instrument"]["kind"]
+                        == 4
+                });
         let devices_xl = tab == Tab::Devices
             && self
                 .device_editor
@@ -1720,6 +1760,14 @@ impl Desktop {
                 if close {
                     self.close_detail_dock(ctx);
                     return;
+                }
+                if cycle {
+                    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                    next = match tab {
+                        Tab::Devices if drum => Tab::Pattern,
+                        Tab::Devices | Tab::Pattern => Tab::Clip,
+                        Tab::Clip => Tab::Devices,
+                    };
                 }
                 if next != tab {
                     if next == Tab::Devices {
@@ -1938,6 +1986,13 @@ impl Desktop {
         let editing = !self.recording.capturing();
         let window_shortcuts = shortcuts.filter(|_| floating && !ime && !toggle_palette);
         let mut window_actions = Vec::new();
+        if let Some(prefs) = window_shortcuts
+            && crate::focused_text(ctx).is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && crate::palette::device_chain_has_focus(ctx, None)
+        {
+            self.device_editor.capture_group_shortcut(ctx, prefs);
+        }
         detached_keys::transport(ctx, window_shortcuts, true, &mut window_actions);
         let workspace = self
             .workspace

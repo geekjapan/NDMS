@@ -354,3 +354,51 @@ fn f2003_session_menu_and_alternate_key_round_trip_the_clip() {
     assert!(node(&docked, "Keys / Session only").is_some());
     assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
 }
+
+#[test]
+fn f2154_cycle_detail_follows_panel_focus_and_preserves_the_clip() {
+    let mut h = Harness::new();
+    let first = h.frame(vec![]);
+    let pos = bounds(&first, "Devices").center();
+    h.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        h.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    assert!(h.app.devices_detail_visible);
+    for expected in [false, true] {
+        assert!(
+            h.app.detail_has_focus(&h.ctx),
+            "detail focus before {expected}"
+        );
+        h.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+        );
+        h.frame(vec![]);
+        assert_eq!(h.app.devices_detail_visible, expected);
+    }
+    assert_eq!(
+        h.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .selection
+            .as_ref()
+            .unwrap()
+            .clip,
+        Some(0)
+    );
+}
