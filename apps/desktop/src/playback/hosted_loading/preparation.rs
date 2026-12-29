@@ -119,6 +119,29 @@ fn wait_ready(app: &mut Desktop, ctx: &Context, count: usize) {
     assert!(app.playback.output.is_none() && !app.playback.playing);
 }
 
+fn first_audio(
+    playback: &mut Playback,
+    ctx: &Context,
+    session: &ProjectSession,
+) -> [[f32; 2]; 128] {
+    playback
+        .prepare_test_output(ctx, session, Some(0.0))
+        .unwrap();
+    let job = playback.pending.take().unwrap();
+    let (_, result) = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (mut graph, _) = result.unwrap();
+    let mut tapped = [[0.0; 2]; 128];
+    for block in tapped.chunks_mut(64) {
+        graph
+            .renderer
+            .process_track_tap(&mut [[0.0; 2]; 64], 0, block)
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+    tapped
+}
+
 #[test]
 fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
     with_host(|ctx, binary| {
@@ -173,6 +196,9 @@ fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
         assert!(!app.playback.hosted_plan(session).unwrap().is_active());
         assert!(app.playback.hosted_loads.is_empty());
         assert!(app.playback.approve_hosted(session, selected).is_err());
+        let silent = first_audio(&mut Playback::default(), ctx, session);
+        assert_eq!(silent, [[0.0; 2]; 128]);
+        assert_eq!(events().matches("open ").count(), 3);
         let restored = approval(session, binary, DeviceKind::Instrument, 0);
         app.dispatch(
             DesktopAction::HostedApproval {
@@ -185,21 +211,7 @@ fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
         assert_eq!(events().matches("restore 0.25").count(), 2);
         let session = &app.workspace.as_ref().unwrap().session;
         assert!(!session.is_dirty());
-        app.playback
-            .prepare_test_output(ctx, session, Some(0.0))
-            .unwrap();
-        let job = app.playback.pending.take().unwrap();
-        let (_, result) = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (mut graph, _) = result.unwrap();
-        let mut tapped = [[0.0; 2]; 128];
-        for block in tapped.chunks_mut(64) {
-            graph
-                .renderer
-                .process_track_tap(&mut [[0.0; 2]; 64], 0, block)
-                .unwrap();
-            thread::sleep(Duration::from_millis(25));
-        }
-        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+        let tapped = first_audio(&mut app.playback, ctx, session);
         assert_eq!(tapped[..77], [[0.0; 2]; 77]);
         assert_eq!(tapped[77..117], [[0.25; 2]; 40]);
         assert_eq!(tapped[117..], [[0.0; 2]; 11]);
@@ -342,5 +354,116 @@ fn f1669_master_consent_stays_with_the_approved_device_when_identical_effects_sw
             .unwrap();
         assert!(app.playback.hosted_loads.is_empty());
         wait_for(&mut app, ctx, |_| events().contains("close"));
+    });
+}
+
+#[test]
+fn f1669_offline_restore_survives_timeout_cancellation_and_retry_before_first_audio() {
+    with_host(|ctx, binary| {
+        let root = std::env::current_dir().unwrap();
+        let project = root.join("gain.nota");
+        fs::create_dir_all(project.join("samples")).unwrap();
+        fs::create_dir_all(project.join("plugin-states")).unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 1024],
+        }
+        .write_wav(&project.join("samples/test.wav"))
+        .unwrap();
+        fs::write(project.join("plugin-states/gain.bin"), [64]).unwrap();
+        fs::write(project.join("project.json"),json!({
+            "formatVersion":39,"tracks":[{"type":0,"volume":1.0,
+                "audioClips":[{"startBeat":0,"sample":"samples/test.wav"}],
+                "devices":[{"builtinKind":-1,"pluginId":PluginId::Vst2(42),"pluginName":"Synthetic gain",
+                    "state":"plugin-states/gain.bin","bypassed":false}]
+            }]
+        }).to_string()).unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        let document = ProjectDocument::open(&project).unwrap();
+        app.playback.recover_hosted_loads(&root).unwrap();
+        app.workspace = Some(Workspace::new(document.clone(), ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let selected = approval(session, binary, DeviceKind::Audio, 0);
+        let handle = |app: &mut Desktop, action| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback.hosted_load_action(
+                ctx,
+                session,
+                selected.stamp,
+                selected.track,
+                selected.device,
+                action,
+            );
+        };
+        let status = |app: &Desktop| {
+            app.playback
+                .hosted_load_status(&app.workspace.as_ref().unwrap().session)
+                .remove(&(selected.track, selected.device))
+                .unwrap()
+        };
+        fs::write("hold", []).unwrap();
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: selected.clone(),
+                processing: crate::devices_editor::HostedProcessing::Allow,
+            },
+            ctx,
+        );
+        wait_for(&mut app, ctx, |_| events().contains("open "));
+        let marker = fs::read_dir(root.join("plugin-preparation"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&marker).unwrap()).unwrap()["name"],
+            "Synthetic gain"
+        );
+        assert!(matches!(status(&app), Status::Loading));
+        app.playback.hosted_loads.entries[0].deadline = Instant::now();
+        assert!(matches!(status(&app), Status::TimedOut));
+        handle(&mut app, Action::KeepWaiting);
+        assert!(matches!(status(&app), Status::Loading));
+        handle(&mut app, Action::GiveUp);
+        wait_for(&mut app, ctx, |_| !marker.exists());
+        assert!(matches!(status(&app), Status::Failed(_)));
+        fs::remove_file("hold").unwrap();
+        fs::write("fail", []).unwrap();
+        handle(&mut app, Action::Retry);
+        wait_for(&mut app, ctx, |app| {
+            matches!(status(app), Status::Failed(_))
+        });
+        assert_eq!(events().matches("open ").count(), 2);
+        assert!(!events().contains("restore"));
+        fs::remove_file("fail").unwrap();
+        handle(&mut app, Action::Retry);
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(events().matches("restore 0.25").count(), 1);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), selected.stamp);
+        assert_eq!(session.document().manifest(), document.manifest());
+        assert_eq!(
+            fs::read(project.join("plugin-states/gain.bin")).unwrap(),
+            [64]
+        );
+        let plan = app.playback.hosted_plan(session).unwrap();
+        let live = first_audio(&mut app.playback, ctx, session);
+        assert_eq!(events().matches("open ").count(), 3);
+        let mut offline = plan
+            .prepare_offline(&document, 48_000, &AtomicBool::new(false))
+            .unwrap();
+        let mut reference = [[0.0; 2]; 128];
+        offline
+            .process_track_tap(&mut [[0.0; 2]; 128], 0, &mut reference)
+            .unwrap();
+        assert_eq!(live, reference);
+        let dry = first_audio(&mut Playback::default(), ctx, session);
+        assert_eq!(dry[0], [0.0; 2]);
+        assert!(dry[1][0] > 0.0 && dry[1][1] < 0.0);
+        assert_eq!(live[..64], [[0.0; 2]; 64]);
+        for (wet, input) in live[64..].iter().zip(dry) {
+            assert_eq!(*wet, input.map(|sample| sample * 0.25));
+        }
     });
 }

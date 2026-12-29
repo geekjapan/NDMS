@@ -279,11 +279,6 @@ struct LiveHostedPlan {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
-    unavailable: Vec<HostedBinding>,
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     attach: bool,
 }
 
@@ -300,30 +295,8 @@ impl From<HostedPlan> for LiveHostedPlan {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            unavailable: Vec::new(),
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
             attach: false,
         }
-    }
-}
-
-impl LiveHostedPlan {
-    fn project(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if !self.unavailable.is_empty() {
-            let mut manifest = document.manifest().clone();
-            for binding in &self.unavailable {
-                binding.bypass_pending(&mut manifest);
-            }
-            return document.with_manifest(manifest).map_err(|e| e.to_string());
-        }
-        Ok(document)
     }
 }
 
@@ -1033,7 +1006,10 @@ impl HostedPlan {
         (cancelled, mosaic): (&AtomicBool, Option<&ndms_instruments::MosaicLoader>),
         (mut ready, attach): (Vec<hosted_loading::Ready>, bool),
     ) -> Result<PreparedGraph, String> {
-        let document = &self.custom.prepare_document(document)?;
+        let document = &hosted_loading::playback_document(
+            self.custom.prepare_document(document)?,
+            &self.inserts,
+        )?;
         if !self.is_active() {
             return Renderer::prepare_with_mosaic_loading(
                 document,
@@ -4102,7 +4078,6 @@ fn prepare_graph_document(
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
-    let document = plan.project(document)?;
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);

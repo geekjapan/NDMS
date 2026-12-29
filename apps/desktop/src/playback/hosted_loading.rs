@@ -127,31 +127,78 @@ impl HostedBinding {
             .map_or(self.slot.is_none(), |address| address.slot.is_none())
     }
 
-    fn owner_mut<'a>(&self, manifest: &'a mut serde_json::Value) -> &'a mut serde_json::Value {
-        match self.track {
-            Some(track) => &mut manifest["tracks"][track],
-            None => &mut manifest["master"],
-        }
-    }
-
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn bypass_pending(&self, manifest: &mut serde_json::Value) {
-        if self.rack.is_some() {
-            return;
-        }
-        let owner = self.owner_mut(manifest);
-        match self.slot {
-            Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
-            None => {
-                owner["instrument"]["bypassed"] = serde_json::Value::Bool(true);
-                // Hosted instrument lanes are reattached with the worker.
-                if let Some(lanes) = owner["automation"].as_array_mut() {
-                    lanes.retain(|lane| {
-                        !(lane["target"].as_i64() == Some(3)
-                            && lane["deviceIndex"].as_i64().is_none_or(|slot| slot < 0))
-                    });
-                }
+        bypass(manifest, self.track, self.slot);
+    }
+}
+
+fn bypass(manifest: &mut serde_json::Value, track: Option<usize>, slot: Option<usize>) {
+    let owner = match track {
+        Some(track) => &mut manifest["tracks"][track],
+        None => &mut manifest["master"],
+    };
+    match slot {
+        Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
+        None => {
+            owner["instrument"]["bypassed"] = serde_json::Value::Bool(true);
+            if let Some(lanes) = owner["automation"].as_array_mut() {
+                lanes.retain(|lane| {
+                    !(lane["target"].as_i64() == Some(3)
+                        && lane["deviceIndex"].as_i64().is_none_or(|slot| slot < 0))
+                });
             }
         }
+    }
+}
+
+pub(super) fn playback_document(
+    document: ProjectDocument,
+    inserts: &[HostedBinding],
+) -> Result<ProjectDocument, String> {
+    let source = document.manifest();
+    let mut temporary = None;
+    let mut check = |track, slot: Option<usize>, device: &serde_json::Value| {
+        let kind = if slot.is_some() {
+            "builtinKind"
+        } else {
+            "kind"
+        };
+        if device[kind] != -1 || device["bypassed"] == true {
+            return;
+        }
+        let Some(plugin) = device["pluginId"]
+            .as_str()
+            .and_then(|id| id.parse::<PluginId>().ok())
+        else {
+            return;
+        };
+        if !inserts.iter().any(|binding| {
+            binding.rack.is_none()
+                && binding.track == track
+                && binding.slot == slot
+                && binding.id == plugin
+        }) {
+            bypass(temporary.get_or_insert_with(|| source.clone()), track, slot);
+        }
+    };
+    let tracks = array(&source["tracks"])
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (Some(index), row));
+    for (track, row) in tracks.chain([(None, &source["master"])]) {
+        if track.is_some() {
+            check(track, None, &row["instrument"]);
+        }
+        for (slot, device) in array(&row["devices"]).iter().enumerate() {
+            check(track, Some(slot), device);
+        }
+    }
+    match temporary {
+        Some(manifest) => document
+            .with_manifest(manifest)
+            .map_err(|error| error.to_string()),
+        None => Ok(document),
     }
 }
 
@@ -307,7 +354,6 @@ impl Loads {
         include_ready: bool,
     ) -> LiveHostedPlan {
         let mut ready = Vec::new();
-        let mut unavailable = Vec::new();
         plan.inserts.retain(|binding| {
             let Some(entry) = self
                 .entries
@@ -325,13 +371,11 @@ impl Loads {
                 ready.push(*worker);
                 return true;
             }
-            unavailable.push(binding.clone());
             false
         });
         LiveHostedPlan {
             plan,
             ready,
-            unavailable,
             attach: false,
         }
     }
