@@ -1138,12 +1138,12 @@ fn strip_overflow_toggles_reference_tracks_and_gutter_menu_reveals_a_clip_by_bar
     assert!(!roll.session.can_undo());
 }
 
-fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+fn sized_roll(roll: &mut Roll, width: f32, height: f32) -> egui::FullOutput {
     roll.tick += 1;
     let song = Song::read(&roll.session, &roll.assets);
-    let output = roll.ctx.run(
+    roll.ctx.run(
         RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
             time: Some(f64::from(roll.tick) / 60.),
             ..Default::default()
         },
@@ -1163,7 +1163,11 @@ fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
                 );
             });
         },
-    );
+    )
+}
+
+fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+    let output = sized_roll(roll, width, 360.);
     let tree = output.platform_output.accesskit_update.unwrap();
     let rect = |name: &str| {
         let bounds = tree
@@ -1937,4 +1941,49 @@ fn lilt_generation_and_bypass_are_atomic_for_the_selected_notes_in_multiple_clip
     }
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn mpe_stays_below_the_keys_in_a_small_dock_and_cancels_when_the_lane_disappears() {
+    let mut roll = mpe_chord();
+    roll.choose(Key::Num2);
+    let lane = expression_lane(&mut roll, "Pressure");
+    let from = pos2(lane.left() + lane.width() * 3. / 11., lane.center().y);
+    assert!(
+        roll.button(from, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    let mut visible = 0;
+    for (width, height) in [(280., 145.), (460., 210.), (680., 300.), (940., 360.)] {
+        let frame = sized_roll(&mut roll, width, height);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let bounds = |label: &str| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                node.label().filter(|name| name.starts_with(label))?;
+                node.bounds()
+            })
+        };
+        if let Some(lane) = bounds("Pressure expression lane") {
+            let keys = bounds("Piano roll, 3 clips").unwrap();
+            assert!(lane.y0 >= keys.y1 && lane.y1 <= f64::from(height));
+            assert!(lane.x0 < lane.x1 && lane.y0 < lane.y1);
+            visible += 1;
+        }
+        for primitive in roll.ctx.tessellate(frame.shapes, frame.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+            }
+        }
+    }
+    assert!((1..4).contains(&visible));
+    assert!(
+        roll.button(
+            from + vec2(12., 5.),
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    assert!(!roll.session.can_undo());
 }
