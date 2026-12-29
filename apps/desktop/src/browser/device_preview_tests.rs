@@ -945,3 +945,58 @@ fn f1817_confirming_a_factory_or_saved_patch_adds_a_sound_without_erasing_the_cu
         assert_eq!(session.document().manifest(), &after);
     }
 }
+
+#[test]
+fn f1817_dragging_a_preset_stops_its_preview_before_the_drop() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::AudioEffects);
+    app.browser.preferences.preset_preview.auto = true;
+    let output = search_devices(&ctx, &mut app, "Master Til");
+    let pos = text_position(&output, "Master Tilt").unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    row_click(&ctx, &mut app, pos, false);
+    prepared_audio(&ctx, &mut app);
+    desktop_draw(
+        &ctx,
+        &mut app,
+        pointer(pos, egui::PointerButton::Primary, true),
+    );
+    desktop_draw(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(pos + egui::vec2(30., 0.))],
+    );
+    assert!(egui::DragAndDrop::has_any_payload(&ctx));
+    assert_stopped(&ctx, &mut app);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f1817_holding_space_does_not_retrigger_or_stop_the_preview() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::AudioEffects);
+    let output = search_devices(&ctx, &mut app, "Master Til");
+    let pos = text_position(&output, "Master Tilt").unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    row_click(&ctx, &mut app, pos, false);
+    let space = |pressed, repeat| Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    };
+    desktop_draw(&ctx, &mut app, vec![space(true, false)]);
+    prepared_audio(&ctx, &mut app);
+    desktop_draw(&ctx, &mut app, vec![space(true, true)]);
+    assert!(
+        !app.browser
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::DeviceAudition(..) | Request::StopAudition))
+    );
+    desktop_draw(&ctx, &mut app, vec![space(false, false)]);
+    press_key(&ctx, &mut app, egui::Key::Space);
+    assert_stopped(&ctx, &mut app);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
