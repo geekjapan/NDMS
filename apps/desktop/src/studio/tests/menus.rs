@@ -421,8 +421,10 @@ fn f2154_alt_click_cancels_a_queued_slot() {
     ctx.enable_accesskit();
     crate::theme::install_offscreen(&ctx, false);
     let mut panel = StudioState::default();
-    let mut slots = StudioLaunch::default();
-    slots.slots = Some(Default::default());
+    let mut slots = StudioLaunch {
+        slots: Some(Default::default()),
+        ..Default::default()
+    };
     slots.slots.as_mut().unwrap().pending.push((track, 0));
     let runtime = StudioRuntime {
         launch: Ok(slots),
