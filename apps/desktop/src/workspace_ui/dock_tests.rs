@@ -162,7 +162,8 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
     assert!(browser.x > default_browser.x + 130.0);
     assert!(mixer.y < default_mixer.y - 150.0);
 
-    view.size.y = 1120.0;
+    // Make room for the measured mixer minimum and all 160 points of the drag.
+    view.size.y = 1230.0;
     view.app.editor_visible = true;
     let default_clip = view.edge(CLIP).center();
     assert!(view.edge(MIXER).bottom() < default_clip.y);
@@ -176,7 +177,9 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
     reopened.app.editor_visible = true;
     reopened.size = vec2(940.0, 620.0);
     assert!(reopened.edge(BROWSER).center().x < browser.x);
-    assert!(reopened.edge(CLIP).center().y > clip.y - 280.0);
+    let fitted = reopened.edge(CLIP).center().y;
+    assert!(reopened.size.y - fitted < view.size.y - clip.y - 220.);
+    assert!(rect(&reopened.frame(vec![]), MIXER).is_none());
     reopened.app.editor_visible = false;
     assert!(reopened.edge(MIXER).center().y > mixer.y - 280.0);
     reopened.size = vec2(1440.0, 900.0);
@@ -184,6 +187,10 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
     assert_eq!(reopened.edge(MIXER).center().y, mixer.y);
     reopened.size.y = 1120.0;
     reopened.app.editor_visible = true;
+    let limited = reopened.edge(CLIP).center().y;
+    assert!(reopened.size.y - limited < view.size.y - clip.y);
+    assert!(reopened.edge(MIXER).bottom() < limited);
+    reopened.size.y = view.size.y;
     assert_eq!(reopened.edge(CLIP).center().y, clip.y);
 
     reopened.reset(CLIP, vec2(0.0, 1.0));
@@ -295,7 +302,10 @@ fn f1992_detail_tabs_switch_views_and_share_the_saved_editor_height() {
     let mut app = Harness::new(Preferences::default());
     app.size.y = 960.0;
     app.app.editor_visible = true;
+    let fitted = app.edge(CLIP);
+    app.size.y = 1100.0;
     let clip = app.edge(CLIP);
+    assert!(960. - fitted.top() < app.size.y - clip.top());
     let frame = app.frame(Vec::new());
     let pattern_tab = rect(&frame, "Pattern").unwrap();
     assert!(pattern_tab.width() >= 32.0 && pattern_tab.height() >= 24.0);
@@ -1000,4 +1010,135 @@ fn a_hidden_floating_mixer_reopens_floating_after_preferences_are_reloaded() {
     }
     view.activate("Dock mixer");
     assert!(rect(&view.frame(vec![]), MIXER).is_some());
+}
+
+#[test]
+fn mixer_refits_to_the_visible_strips_and_preserves_the_saved_size_across_zoom() {
+    let mut view = Harness::new(Preferences::default());
+    view.app.browser_visible = false;
+    view.app.show_inspector = false;
+    view.app.settings.current.dock_sizes.mixer = Some(70.);
+    let top = |view: &mut Harness| {
+        view.frame(vec![]);
+        view.edge(MIXER).center().y
+    };
+    let regular = top(&mut view);
+    let frame = view.frame(vec![]);
+    let bottom = view.size.y - 31.;
+    for label in ["Mute Keys", "Compact", "MIDI routes"] {
+        let bounds = rect(&frame, label).unwrap();
+        assert!(
+            bounds.bottom() <= bottom && bounds.top() > regular,
+            "{label} at {bounds:?}, {regular}..{bottom}"
+        );
+    }
+    view.activate("Stereo Map");
+    let map = top(&mut view);
+    assert!((regular - map - 16.).abs() < 1., "{map} vs {regular}");
+    view.activate("Strips");
+    assert_eq!(top(&mut view), regular);
+    view.activate("Mixer Devices");
+    let pinned = top(&mut view);
+    assert_eq!(
+        pinned, regular,
+        "pinned devices scroll within the strip row"
+    );
+    assert!(rect(&view.frame(vec![]), "Add device to Keys").is_some());
+    view.activate("Mixer Devices");
+    assert_eq!(top(&mut view), regular);
+    view.app.settings.current.dock_sizes.mixer = None;
+    view.activate("Mixer Devices");
+    let full = top(&mut view);
+    view.activate("Compact");
+    let compact = top(&mut view);
+    assert!(compact > full);
+    view.app.settings.current.dock_sizes.mixer = Some(70.);
+    view.context.set_zoom_factor(1.25);
+    let _ = top(&mut view);
+    let zoomed = view.frame(vec![]);
+    let routes = rect(&zoomed, "MIDI routes").unwrap();
+    assert!(routes.bottom() <= (view.size.y - 31.) * zoomed.pixels_per_point);
+    assert_eq!(view.app.settings.current.dock_sizes.mixer, Some(70.));
+    assert!(!view.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn oversized_mixer_height_is_fitted_temporarily_and_reset_restores_the_natural_height() {
+    let mut view = Harness::new(Preferences::default());
+    view.app.browser_visible = false;
+    let natural = view.edge(MIXER);
+    view.app.settings.current.dock_sizes.mixer = Some(680.);
+    let capped = view.edge(MIXER);
+    assert!(capped.top() > 300. && capped.bottom() < natural.top());
+    view.size = vec2(670., 460.);
+    let frame = view.frame(vec![]);
+    assert!(rect(&frame, "Hide mixer").is_some());
+    assert_eq!(view.app.settings.current.dock_sizes.mixer, Some(680.));
+    view.size = vec2(1440., 1300.);
+    assert!((view.size.y - 31. - view.edge(MIXER).center().y - 680.).abs() < 1.);
+    view.size.y = 900.;
+    view.reset(MIXER, Vec2::ZERO);
+    assert_eq!(view.edge(MIXER), natural);
+    assert_eq!(view.app.settings.current.dock_sizes.mixer, None);
+}
+
+#[test]
+fn mixer_window_limit_includes_the_visible_detail_and_resets_on_close() {
+    use eframe::egui::{ViewportCommand, ViewportId};
+    let mut view = Harness::new(Preferences::default());
+    view.app.editor_visible = true;
+    let limit = |frame: &FullOutput| {
+        frame.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| {
+                if let ViewportCommand::MinInnerSize(size) = command {
+                    Some(*size)
+                } else {
+                    None
+                }
+            })
+    };
+    let expanded = limit(&view.frame(vec![])).unwrap();
+    assert_eq!(expanded.x, 940.);
+    assert!(expanded.y > 620.);
+    assert!(limit(&view.frame(vec![])).is_none());
+    view.size.y = 780.;
+    let small = view.frame(vec![]);
+    let clip = rect(&small, CLIP).unwrap().center().y;
+    let mixer = rect(&small, MIXER).unwrap().center().y;
+    assert!(clip > mixer && view.size.y - 31. - clip >= super::super::detail::Tab::MIN_HEIGHT);
+    assert_eq!(view.app.settings.current.dock_sizes.clip, None);
+    view.context.set_zoom_factor(1.25);
+    let zoomed = view.frame(vec![]);
+    assert!(limit(&zoomed).is_some_and(|size| size.y > 620.));
+    view.activate("Hide mixer");
+    assert_eq!(limit(&view.frame(vec![])), Some(vec2(940., 620.)));
+}
+
+#[test]
+fn footer_wraps_inside_a_narrow_mixer_and_invalid_saved_heights_use_the_default() {
+    let mut view = Harness::new(Preferences::default());
+    view.app.browser_visible = false;
+    let natural = view.edge(MIXER);
+    for height in [-20., 0., f32::INFINITY, f32::NAN] {
+        view.app.settings.current.dock_sizes.mixer = Some(height);
+        assert_eq!(view.edge(MIXER), natural);
+        assert!(view.app.settings.current.dock_sizes.mixer.is_none());
+    }
+    view.app.settings.current.dock_sizes.mixer = Some(80.);
+    let wide = view.edge(MIXER);
+    view.size.x = 410.;
+    let narrow = view.edge(MIXER);
+    assert!(narrow.top() < wide.top());
+    let frame = view.frame(vec![]);
+    let compact = rect(&frame, "Compact").unwrap();
+    let routes = rect(&frame, "MIDI routes").unwrap();
+    assert!(routes.top() > compact.bottom());
+    assert!(routes.bottom() <= view.size.y - 31. && routes.right() <= view.size.x);
+    assert!(rect(&frame, "Hide mixer").unwrap().right() <= view.size.x);
+    view.size.x = 1440.;
+    assert_eq!(view.edge(MIXER), wide);
+    assert_eq!(view.app.settings.current.dock_sizes.mixer, Some(80.));
 }

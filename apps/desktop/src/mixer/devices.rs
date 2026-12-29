@@ -19,13 +19,7 @@ pub(super) enum Visibility {
 impl Visibility {
     pub(super) fn shown(self, layout: StripLayout, height: f32) -> bool {
         match self {
-            Self::Auto => {
-                height
-                    >= match layout {
-                        StripLayout::Full => 289.0,
-                        StripLayout::Compact => 195.0,
-                    }
-            }
+            Self::Auto => height >= layout.devices_height(),
             Self::Hidden => false,
             Self::Pinned => true,
         }

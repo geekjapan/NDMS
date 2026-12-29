@@ -243,6 +243,71 @@ fn piano_cursor(output: &FullOutput) -> f32 {
 }
 
 #[test]
+fn closing_the_mixer_window_remembers_its_placement_until_dock_is_chosen() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Stereo Map");
+    ui.click(ROOT, "Pop out");
+    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+    let mut close = raw(mixer_id(), true, vec![]);
+    close
+        .viewports
+        .get_mut(&mixer_id())
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    ui.frame(close);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    assert!(!text_is_painted(&ui.root, "Pop out"));
+    assert_eq!(control(&ui.root, "Mixer").1.toggled(), Some(Toggled::False));
+    ui.click(ROOT, "Mixer");
+    ui.inspect(mixer_id(), |out| {
+        assert_eq!(control(out, "Stereo Map").1.toggled(), Some(Toggled::True))
+    });
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![key(Key::Escape, Modifiers::NONE)],
+    ));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    ui.click(ROOT, "Mixer");
+    ui.control(mixer_id(), "Dock mixer", AccessAction::Click, None);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    assert_eq!(
+        control(&ui.root, "Stereo Map").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn floating_mixer_updates_its_minimum_without_resizing_the_user_window() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let mixer = mixer_id();
+    ui.idle(mixer);
+    let limits = |ui: &DesktopWindows| {
+        let window = &ui.root.viewport_output[&mixer].builder;
+        (window.min_inner_size.unwrap(), window.inner_size.unwrap())
+    };
+    let (strips, initial) = limits(&ui);
+    assert!(initial.y >= strips.y);
+    ui.click(mixer, "Stereo Map");
+    ui.idle(mixer);
+    let (map, size) = limits(&ui);
+    assert_eq!(map.x, strips.x);
+    assert!((map.y - strips.y - 16.).abs() < 1., "{map:?} {strips:?}");
+    assert_eq!(size, initial);
+    ui.click(mixer, "Strips");
+    ui.idle(mixer);
+    assert_eq!(limits(&ui), (strips, initial));
+}
+
+#[test]
 fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
     let mut ui = DesktopWindows::new();
     ui.open_clip_and_mixer();
@@ -1923,45 +1988,4 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
-}
-
-#[test]
-fn closing_the_mixer_window_remembers_its_placement_until_dock_is_chosen() {
-    let mut ui = DesktopWindows::new();
-    ui.idle(ROOT);
-    ui.click(ROOT, "Stereo Map");
-    ui.click(ROOT, "Pop out");
-    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
-    let mut close = raw(mixer_id(), true, vec![]);
-    close
-        .viewports
-        .get_mut(&mixer_id())
-        .unwrap()
-        .events
-        .push(ViewportEvent::Close);
-    ui.frame(close);
-    ui.idle(ROOT);
-    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
-    assert!(!text_is_painted(&ui.root, "Pop out"));
-    assert_eq!(control(&ui.root, "Mixer").1.toggled(), Some(Toggled::False));
-    ui.click(ROOT, "Mixer");
-    ui.inspect(mixer_id(), |out| {
-        assert_eq!(control(out, "Stereo Map").1.toggled(), Some(Toggled::True))
-    });
-    ui.frame(raw(
-        mixer_id(),
-        true,
-        vec![key(Key::Escape, Modifiers::NONE)],
-    ));
-    ui.idle(ROOT);
-    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
-    ui.click(ROOT, "Mixer");
-    ui.control(mixer_id(), "Dock mixer", AccessAction::Click, None);
-    ui.idle(ROOT);
-    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
-    assert_eq!(
-        control(&ui.root, "Stereo Map").1.toggled(),
-        Some(Toggled::True)
-    );
-    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
 }

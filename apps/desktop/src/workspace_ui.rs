@@ -110,9 +110,16 @@ impl Desktop {
                 .is_some_and(|workspace| !workspace.editor.is_floating())
     }
 
-    fn mixer_fits(detail_docked: bool, height: f32) -> bool {
+    fn mixer_fits(ctx: &Context, detail_docked: bool, height: f32) -> bool {
+        // If the native window is already smaller than both panels, keep a short
+        // scrollable mixer while its toolbar and a few control rows still fit.
+        let short = dock::MIXER_HEADER
+            + 3. * (ctx.style().spacing.interact_size.y + ctx.style().spacing.item_spacing.y);
         !detail_docked
-            || height >= dock::DETAIL_MAIN_HEIGHT + dock::MIXER_MIN_HEIGHT + detail::Tab::MIN_HEIGHT
+            || height
+                >= dock::DETAIL_MAIN_HEIGHT
+                    + dock::mixer_heights(ctx).minimum.min(short)
+                    + detail::Tab::MIN_HEIGHT
     }
 
     fn can_maximize_clip(&self) -> bool {
@@ -244,10 +251,10 @@ impl Desktop {
             let full_width_docks =
                 self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
             let maximized = self.clip_maximized;
-            let mixer_docked = self.show_mixer
-                && !self.detached
-                && !maximized
-                && Self::mixer_fits(detail_docked, ctx.available_rect().height());
+            let mixer_requested = self.show_mixer && !self.detached && !maximized;
+            dock::fit_main_window(ctx, mixer_requested, detail_docked);
+            let mixer_docked = mixer_requested
+                && Self::mixer_fits(ctx, detail_docked, ctx.available_rect().height());
             if maximized || full_width_docks && detail_docked {
                 self.detail_dock(ctx, actions, mixer_docked);
             }
@@ -307,6 +314,7 @@ impl Desktop {
                 mixer_visible |= self.mixer_window(ctx, actions);
             }
         } else {
+            dock::fit_main_window(ctx, false, false);
             self.device_editor.close_window();
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
@@ -729,7 +737,8 @@ impl Desktop {
             reveal_mixer: false,
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
-        transport.mixer_fits = Self::mixer_fits(detail_docked, available.height() - fit.height());
+        transport.mixer_fits =
+            Self::mixer_fits(ctx, detail_docked, available.height() - fit.height());
         egui::TopBottomPanel::top("transport")
             .exact_height(fit.height())
             .frame(frame)
@@ -1530,7 +1539,7 @@ impl Desktop {
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
-            dock::MIXER_MIN_HEIGHT
+            dock::mixer_heights(ctx).minimum
         } else {
             0.0
         };
@@ -1952,6 +1961,7 @@ impl Desktop {
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
         let edge = dock::Edge::Mixer;
+        let heights = dock::mixer_heights(ctx);
         // The Arrangement needs room for its toolbars, rulers and a clickable clip row.
         let main_height = if self.detail_docked() {
             dock::DETAIL_MAIN_HEIGHT
@@ -1963,13 +1973,20 @@ impl Desktop {
             &mut self.settings.current.dock_sizes.mixer,
             area.height() - main_height,
         );
-        if self.browser_visible
-            && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom
-            && self.settings.current.dock_sizes.mixer.is_none()
-            && !self.detail_docked()
-        {
-            // Leave search, filters and the first results visible until the user drags the edge.
-            height = height.min((area.height() - 360.0).max(dock::MIXER_MIN_HEIGHT));
+        if self.settings.current.dock_sizes.mixer.is_none() && !self.detail_docked() {
+            // Leave room for the selection controls and drop targets above the
+            // mixer until the user chooses an explicit height.
+            let main = if self.show_inspector {
+                let spacing = &ctx.style().spacing;
+                dock::MAIN_HEIGHT + 10. * (spacing.interact_size.y + spacing.item_spacing.y)
+            } else if self.browser_visible
+                && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom
+            {
+                360.
+            } else {
+                main_height
+            };
+            height = height.min((area.height() - main).max(heights.minimum));
         }
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
@@ -1989,7 +2006,7 @@ impl Desktop {
                     .hline(rect.x_range(), rect.top(), Stroke::new(1.0, color(LINE)));
                 mixer_toolbar(
                     ui,
-                    32.,
+                    dock::MIXER_HEADER,
                     |ui| {
                         let close = tr("Hide mixer");
                         let hide = ui
@@ -2050,12 +2067,22 @@ impl Desktop {
                     );
                     take_mixer(result, workspace.session.stamp(), actions);
                 };
-                if height < 220.0 {
+                if height < heights.minimum {
                     egui::ScrollArea::vertical()
                         .id_salt("mixer-dock-vertical")
-                        .show(ui, strips);
+                        .min_scrolled_height(0.)
+                        .show(ui, |ui| {
+                            ui.set_max_height(mixer::heights(ctx, ctx.viewport_id()).minimum);
+                            strips(ui);
+                        });
                 } else {
                     strips(ui);
+                }
+                if heights != dock::mixer_heights(ctx)
+                    && ctx.current_pass_index() == 0
+                    && ctx.input(|input| input.events.is_empty())
+                {
+                    ctx.request_discard("fit the mixer to the measured controls");
                 }
                 edge.show(panel, area, height, tr("Reset mixer height"));
             });
@@ -2066,13 +2093,15 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         let dock = std::cell::Cell::new(false);
         let id = ViewportId::from_hash_of(MIXER_WINDOW_ID);
+        let heights = mixer::heights(ctx, id);
+        let chrome = dock::WINDOW_HEADER + 20. + ctx.style().spacing.item_spacing.y;
         let mut window_actions = Vec::new();
         let (close_requested, minimized) = ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
-                .with_inner_size([720.0, 252.0])
-                .with_min_inner_size([440.0, 244.0]),
+                .with_inner_size([720.0, (heights.natural + chrome).max(460.)])
+                .with_min_inner_size([440.0, heights.minimum + chrome]),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate
                     && !ctx.input(|input| input.viewport().close_requested());
@@ -2091,7 +2120,7 @@ impl Desktop {
                 let mut content = |ui: &mut Ui| {
                     mixer_toolbar(
                         ui,
-                        36.,
+                        dock::WINDOW_HEADER,
                         |ui| {
                             dock.set(ui.add(quiet_button(tr("Dock mixer"))).clicked());
                         },
@@ -2144,6 +2173,8 @@ impl Desktop {
                     let mut open = true;
                     egui::Window::new(tr("Mixer"))
                         .id(egui::Id::new("Mixer"))
+                        .min_height(heights.minimum + dock::WINDOW_HEADER)
+                        .default_height(heights.natural + dock::WINDOW_HEADER)
                         .open(&mut open)
                         .show(ctx, &mut content);
                     return (!open, false);
