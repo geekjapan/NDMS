@@ -142,12 +142,14 @@ pub(super) fn show(
         ui.label(theme::secondary(tr("Modular")));
         let key = ("modular-window", session.stamp().generation);
         let mut open = true;
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            &ctx,
             egui::ViewportId::from_hash_of(key),
             egui::ViewportBuilder::default()
                 .with_title("Modular · NDMS")
                 .with_inner_size([1000.0, 630.0])
                 .with_min_inner_size([440.0, 290.0]),
+            language,
             |ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new(tr("Modular"))
