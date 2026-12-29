@@ -668,3 +668,42 @@ fn f0383_group_folds_leave_rendered_audio_and_return_meters_intact() {
     assert_eq!(before.2, after.2);
     assert!(!dock.session().can_undo());
 }
+
+#[test]
+fn f0383_keyboard_and_header_clicks_only_toggle_the_focused_group() {
+    let mut dock = Dock::new(scattered(), vec2(1710., 1130.));
+    let initial = dock.frame(vec![]);
+    let stamp = dock.session().stamp();
+    let lead = dock.session().track_id(0);
+    assert_eq!(dock.app.workspace.as_ref().unwrap().selected_track(), lead);
+    let frame = pointer_click(&mut dock, point(&initial, "Collapse Inner in Arrangement"));
+    assert!(named(&frame, "Expand Inner"));
+    assert!(!named(&frame, "Mixer · Lead"));
+    for (label, pressed, other) in [
+        (
+            "Collapse Outer",
+            egui::Key::Space,
+            "Expand Outer in Arrangement",
+        ),
+        (
+            "Expand Outer in Arrangement",
+            egui::Key::Enter,
+            "Collapse Outer",
+        ),
+        (
+            "Expand Inner",
+            egui::Key::Enter,
+            "Collapse Inner in Arrangement",
+        ),
+    ] {
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![action(control(&frame, label).0, Action::Focus, None)]);
+        dock.frame(vec![key(pressed)]);
+        let frame = dock.frame(vec![]);
+        assert!(named(&frame, other), "{label} did not show {other}");
+        assert_eq!(dock.app.workspace.as_ref().unwrap().selected_track(), lead);
+    }
+    assert!(named(&dock.frame(vec![]), "Mixer · Lead"));
+    assert_eq!(dock.session().stamp(), stamp);
+    assert!(!dock.session().can_undo());
+}
