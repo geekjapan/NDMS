@@ -51,6 +51,7 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (23, 9, "Delay ms", 1, 4.0, 40f64.log(80.)),
         (24, 10, "Center Hz", 1, 500.0, 0.5),
         (25, 11, "Width %", 8, 163.0, 0.815),
+        (20, 45, "Attack ms", 9, 125.0, 0.5),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
@@ -75,6 +76,21 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         song.apply(song.stamp(), &commands).unwrap();
         let saved = song.document().manifest().clone();
         assert_eq!(saved["tracks"][0]["devices"][0]["params"][view], 1.0);
+        if matches!(kind, 2 | 20) {
+            let reopened = panel::reopen(&song);
+            let mut restored = DeviceEditor::default();
+            let track = reopened.track_id(0).unwrap();
+            restored.select_one(reopened.device_id(track, DeviceKind::Audio, 0));
+            let (small, _) = editor::frame_with_events_at_height(
+                &ctx,
+                &mut restored,
+                &reopened,
+                track,
+                vec![],
+                1000.0,
+            );
+            node(&small, "Large device view", Action::Click);
+        }
         let (small, commands) = draw(&song, vec![]);
         assert!(commands.is_empty());
         assert!(panel::plot(&small).width() <= 260.0);
@@ -662,6 +678,323 @@ fn large_modulation_cards_offer_one_rate_and_no_generic_selectors() {
         );
         for label in ["Waveform", "Sync", "Division", "Stages", "Mode", "View"] {
             assert!(!numbers.contains(&label), "{kind} {numbers:?}");
+        }
+    }
+}
+
+fn exercise_tab(
+    kind: u32,
+    tab: &str,
+    clicks: &[(&str, usize, f64)],
+    numbers: &[(&str, usize, f64, f64)],
+) {
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    let mut song = panel::session(kind);
+    let draw =
+        |song: &ProjectSession, events| panel::frame_with_live(&ctx, song, events, 716., None);
+    let out = draw(&song, vec![]).0;
+    let click = |out: &FullOutput, label: &str| {
+        let pos = editor::text_position(&out.shapes, label);
+        panel::click(pos, egui::PointerButton::Primary, egui::Modifiers::NONE)
+    };
+    draw(&song, click(&out, tab));
+    let mut apply = |label: &str, param, expected: f64, input: Option<f64>| {
+        let before = song.document().manifest().clone();
+        let out = draw(&song, vec![]).0;
+        let events = match input {
+            Some(value) => vec![act(
+                node(&out, label, Action::SetValue),
+                Action::SetValue,
+                Some(ActionData::NumericValue(value)),
+            )],
+            None => click(&out, label),
+        };
+        let (_, edits) = draw(&song, events);
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index, value, ..}]
+            if *index == param && (*value - expected).abs() < 1e-5),
+            "{label} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let updated = song.document().manifest().clone();
+        assert!(
+            (updated["tracks"][0]["devices"][0]["params"][param]
+                .as_f64()
+                .unwrap()
+                - expected)
+                .abs()
+                < 1e-5
+        );
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &updated);
+    };
+    for &(label, index, expected) in clicks {
+        apply(label, index, expected, None);
+    }
+    for &(label, index, value, expected) in numbers {
+        apply(label, index, expected, Some(value));
+    }
+    assert_eq!(
+        panel::reopen(&song).document().manifest()["tracks"],
+        song.document().manifest()["tracks"]
+    );
+}
+
+#[test]
+fn reverb_large_tabs_edit_the_four_algorithms_switches_and_physical_values() {
+    exercise_tab(
+        2,
+        "Space",
+        &[
+            ("Room", 10, 1. / 3.),
+            ("Plate", 10, 2. / 3.),
+            ("Chamber", 10, 1.),
+            ("Hall", 10, 0.),
+            ("Early reflections", 15, 0.),
+            ("Freeze", 11, 1.),
+            ("Freeze", 11, 0.),
+            ("Wet only", 19, 1.),
+            ("Wet only", 19, 0.),
+        ],
+        &[
+            ("Decay s", 0, 1., 5f64.ln() / 60f64.ln()),
+            ("Pre ms", 2, 80., 0.4),
+            ("Size %", 3, 75., 0.75),
+            ("Diffuse %", 4, 29., 0.29),
+            ("Dry dB", 14, -6.0206, 0.5),
+            ("Dry/wet %", 12, 45., 0.45),
+            ("Out dB", 13, -6.0206, 0.25),
+            ("Out dB", 13, -100., 0.),
+        ],
+    );
+    exercise_tab(
+        2,
+        "Tone · Mod",
+        &[
+            ("Vintage", 17, 1.),
+            ("Mod on tail", 16, 0.),
+            ("Latency comp", 20, 0.),
+        ],
+        &[
+            ("Low cut Hz", 5, 100., 5f64.ln() / 50f64.ln()),
+            ("High cut Hz", 6, 5000., 5f64.ln() / 20f64.ln()),
+            ("HF damp %", 1, 76., 0.76),
+            ("Rate Hz", 8, 0.5, 0.5),
+            ("Depth %", 9, 17., 0.17),
+            ("Width %", 7, 88., 0.88),
+            ("Mono f Hz", 18, 150., 5f64.ln() / (500f64 / 30.).ln()),
+        ],
+    );
+}
+
+#[test]
+fn reverb_kill_tail_is_an_action_and_dragging_decay_is_one_edit() {
+    use crate::devices_editor::effect_panel::Request;
+    let ctx = editor::test_context();
+    let song = panel::session(2);
+    let row = &song.document().manifest()["tracks"][0]["devices"][0];
+    let observer = ndms_effects::Effect::prepare(row, 48_000, 128)
+        .unwrap()
+        .enable_observation()
+        .unwrap();
+    let show =
+        |events| panel::frame_with_request(&ctx, &song, events, 330., Some((48_000., &observer)));
+    let out = show(vec![]).0;
+    let pos = editor::text_position(&out.shapes, "Kill tail");
+    let (_, edits, request) = show(panel::click(
+        pos,
+        egui::PointerButton::Primary,
+        egui::Modifiers::NONE,
+    ));
+    assert!(edits.is_empty());
+    assert!(matches!(request, Some(Request::DeviceAction(action)) if action.id == 0));
+
+    let out = panel::frame(&ctx, &song, vec![]).0;
+    let knob = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.color == crate::theme::color(crate::theme::SOLO)
+                    && stroke.width == 1.8
+                    && (points[0].distance(points[1]) - 13.).abs() < 0.01 =>
+            {
+                Some(points[0])
+            }
+            _ => None,
+        })
+        .unwrap();
+    let edits = panel::drag(&ctx, &song, knob, knob - egui::vec2(0., 35.));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter {index:0, value, ..}] if (*value-0.8).abs() < 1e-5),
+        "{edits:?}"
+    );
+}
+
+#[test]
+fn chamber_tabs_edit_algorithm_shimmer_eq_ducking_and_free_predelays() {
+    exercise_tab(
+        20,
+        "Convolution",
+        &[],
+        &[
+            ("Predelay ms", 11, 125., 0.5),
+            ("Size %", 10, 200., 1.),
+            ("Attack ms", 9, 20., 0.2),
+            ("Start %", 7, 10., 0.1),
+            ("End %", 8, 80., 0.8),
+        ],
+    );
+    exercise_tab(
+        20,
+        "Algorithm",
+        &[
+            ("Plate", 15, 1. / 3.),
+            ("Quartz", 15, 2. / 3.),
+            ("Shimmer", 15, 1.),
+            ("Dark Hall", 15, 0.),
+            ("Algo on", 3, 0.),
+            ("Freeze", 24, 1.),
+            ("Hold in", 25, 1.),
+            ("Vintage", 26, 1.),
+        ],
+        &[
+            ("Decay s", 16, 2., 0.5),
+            ("Size %", 17, 250., 1.),
+            ("Damping Hz", 19, 3000., 0.5),
+            ("Diffuse %", 18, 75., 0.75),
+            ("Predelay ms", 20, 125., 0.5),
+            ("Low decay s", 22, 4., 0.75),
+            ("High decay s", 23, 2., 0.5),
+        ],
+    );
+    exercise_tab(
+        20,
+        "EQ · Mod",
+        &[
+            ("Input", 36, 0.),
+            ("Output", 36, 1.),
+            ("Tail", 36, 0.5),
+            ("−12", 30, 0.),
+            ("+7", 30, 0.5),
+            ("+12", 30, 1.),
+            ("Feed shimmer back", 31, 0.),
+        ],
+        &[
+            ("Low cut Hz", 32, 200., 0.5),
+            ("High cut Hz", 35, 5000., 5f64.ln() / 20f64.ln()),
+            ("Low gain dB", 33, -9., 0.25),
+            ("High shelf dB", 34, 9., 0.75),
+            ("Rate Hz", 27, 1., 20f64.ln() / 160f64.ln()),
+            ("Depth %", 28, 65., 0.65),
+            ("Shimmer %", 29, 82., 0.82),
+        ],
+    );
+    exercise_tab(
+        20,
+        "Mix",
+        &[
+            ("Serial", 5, 1.),
+            ("Parallel", 5, 0.),
+            ("Wet only", 43, 1.),
+            ("Zero latency", 44, 0.),
+        ],
+        &[
+            ("Blend %", 0, 37., 0.37),
+            ("Width %", 40, 150., 0.75),
+            ("Mono f Hz", 41, 150., 5f64.ln() / (500f64 / 30.).ln()),
+            ("Ducking dB", 37, 12., 0.5),
+            ("Release ms", 38, 200., 0.5),
+        ],
+    );
+}
+
+#[test]
+fn chamber_convolution_and_algorithm_have_independent_synced_predelays() {
+    for (tab, sync, time) in [("Convolution", 12, 11), ("Algorithm", 21, 20)] {
+        exercise_tab(
+            20,
+            tab,
+            &[
+                ("Sync predelay", sync, 1.),
+                ("1/64", time, 0.),
+                ("1/16.", time, 0.5),
+                ("1/2", time, 1.),
+            ],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn reverb_and_chamber_controls_fit_small_and_large_modular_cards() {
+    for kind in [2, 20] {
+        let ctx = editor::test_context();
+        let song = panel::session(kind);
+        for width in [146., 204., 286., 716.] {
+            for size in [ModularCardSize::Small, ModularCardSize::Large] {
+                modular(&ctx, &song, size, width);
+            }
+        }
+    }
+}
+
+#[test]
+fn reverb_and_chamber_knobs_accept_typed_units_and_reverse_scaling() {
+    for (kind, label, text, param, expected) in [
+        (2, "Decay s", "1000 ms", 0, 5_f64.ln() / 60_f64.ln()),
+        (2, "Dry dB", "-6.02 dB", 14, 0.5),
+        (2, "Out dB", "-6.02 dB", 13, 0.25),
+        (20, "Predelay ms", "0.125 s", 11, 0.5),
+        (20, "Size %", "200 %", 10, 1.0),
+        (20, "Attack ms", "25 Hz", 9, -1.0),
+    ] {
+        let ctx = editor::test_context();
+        ctx.enable_accesskit();
+        let song = panel::session(kind);
+        let draw = |events| panel::frame_with_live(&ctx, &song, events, 716., None);
+        let (output, _) = draw(vec![]);
+        let id = node(&output, label, Action::SetValue);
+        let rect = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(control, _)| *control == id)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let point = egui::pos2(
+            ((rect.x0 + rect.x1) / 2.) as f32,
+            ((rect.y0 + rect.y1) / 2.) as f32,
+        );
+        draw(panel::click(
+            point,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        ));
+        draw(vec![]);
+        assert!(draw(vec![Event::Text(text.into())]).1.is_empty());
+        let edits = draw(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
+        .1;
+        if expected < 0. {
+            assert!(edits.is_empty(), "{label} {edits:?}");
+        } else {
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter {index, value,..}] if *index == param && (value-expected).abs()<0.0001),
+                "{label} {edits:?}"
+            );
         }
     }
 }

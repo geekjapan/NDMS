@@ -205,12 +205,14 @@ impl PageMode {
 }
 
 enum NativePanel {
+    Chamber(Box<ndms_effects::ChamberIrPreview>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
     Sampler(sampler::RackSample),
 }
 
 pub(super) struct Context<'a> {
+    pub(super) effect_request: &'a mut Option<crate::devices_editor::EffectTarget>,
     pub(super) address: ChildAddress,
     pub(super) chain: Chain<'a>,
     pub(super) parent: Card<'a>,
@@ -295,6 +297,7 @@ impl Page {
             chain,
             parent,
             rack,
+            effect_request,
         }: Context<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
@@ -316,7 +319,42 @@ impl Page {
         let mut edits = Vec::new();
         ui.push_id("child-gui", |ui| match self.stage {
             DeviceKind::Audio => {
-                let _ = effect_panel::show(ui, card, chain.session, params, &mut edits, None, None);
+                let destination = match address {
+                    ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        slot,
+                        ..
+                    } if self.builtin == 20 => {
+                        Some(ndms_session::PreparedSampleTarget::RackChamber {
+                            rack: parent.id,
+                            outer_chain,
+                            chain,
+                            slot,
+                        })
+                    }
+                    _ => None,
+                };
+                let view = destination.clone().map(|destination| {
+                    let ir = match &self.panel {
+                        Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
+                        _ => None,
+                    };
+                    effect_panel::View::RackChamber(destination, ir)
+                });
+                let request =
+                    effect_panel::show(ui, card, chain.session, params, &mut edits, None, view);
+                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
+                    (destination, request)
+                {
+                    *effect_request = Some(crate::devices_editor::EffectTarget {
+                        stamp: chain.session.stamp(),
+                        track: chain.track,
+                        device: parent.id,
+                        slot: parent.slot,
+                        request: effect_panel::Request::LoadRackIr(destination, path),
+                    });
+                }
             }
             DeviceKind::Midi => {
                 if let Some(kind) = midi_kind(self.builtin) {
@@ -630,18 +668,31 @@ impl ChildAddress {
                         params.as_ref().is_ok_and(|values| !values.is_empty()),
                     )
                 });
-                let panel = self
-                    .instrument_chain(rack.kind)
-                    .and_then(|(outer_chain, chain)| match child.kind {
-                        mosaic::KIND => Some(NativePanel::Mosaic(outer_chain, chain)),
-                        aurora::KIND => Some(NativePanel::Aurora(child.payload.bytes()?.to_vec())),
-                        sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
-                            part.sampler.clone(),
-                            &value["sampler"],
-                            child.payload.bytes(),
-                        ))),
-                        _ => None,
-                    });
+                let panel = if stage == DeviceKind::Audio && child.kind == 20 {
+                    child
+                        .payload
+                        .bytes()
+                        .and_then(|bytes| {
+                            ndms_effects::ChamberIrPreview::from_state(bytes)
+                                .ok()
+                                .flatten()
+                        })
+                        .map(|ir| NativePanel::Chamber(Box::new(ir)))
+                } else {
+                    self.instrument_chain(rack.kind)
+                        .and_then(|(outer_chain, chain)| match child.kind {
+                            mosaic::KIND => Some(NativePanel::Mosaic(outer_chain, chain)),
+                            aurora::KIND => {
+                                Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
+                            }
+                            sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
+                                part.sampler.clone(),
+                                &value["sampler"],
+                                child.payload.bytes(),
+                            ))),
+                            _ => None,
+                        })
+                };
                 (
                     stage, child.kind, location, params, bypass, view, value, panel,
                 )

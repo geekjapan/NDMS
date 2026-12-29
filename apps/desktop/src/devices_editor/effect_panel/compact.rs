@@ -6,8 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, eq3, levels,
-    modulation, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
+    levels, modulation, orbit, reverb, utility, valve, vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -35,6 +35,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         27 => color::small,
         23..=25 => modulation::small,
         16 => eq3::small,
+        20 => chamber::small,
         _ => return None,
     })
 }
@@ -86,6 +87,10 @@ pub(super) enum Scale {
     Linear(f64, f64),
     Log(f64, f64),
     ChamberDry,
+    ReverbOut,
+    LowOff(f64, f64),
+    HighOff(f64, f64),
+    Square(f64),
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -94,19 +99,28 @@ impl Scale {
     fn display(self, raw: f64) -> f64 {
         match self {
             Self::Native => raw,
+            Self::Square(max) => max * raw * raw,
+            Self::ReverbOut if raw <= 0.0005 => -100.,
+            Self::ReverbOut => 20. * (raw * 2.).log10(),
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
-            Self::Log(min, max) => min * (max / min).powf(raw),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                min * (max / min).powf(raw)
+            }
         }
     }
 
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
-            Self::ChamberDry if value <= -100.0 => 0.0,
+            Self::Square(max) => (value / max).sqrt(),
+            Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
+            Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
             Self::Linear(factor, offset) => (value - offset) / factor,
-            Self::Log(min, max) => (value / min).ln() / (max / min).ln(),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                (value / min).ln() / (max / min).ln()
+            }
         }
     }
 }
@@ -168,70 +182,97 @@ impl Controls {
         scale: Scale,
         decimals: usize,
     ) -> egui::Response {
+        cell(ui, |ui| {
+            self.field(
+                ui,
+                panel,
+                (index, panel.value(index)),
+                (label, unit),
+                scale,
+                decimals,
+            )
+        })
+    }
+
+    pub(super) fn field(
+        &self,
+        ui: &mut Ui,
+        panel: &mut Panel<'_>,
+        (index, raw): (usize, f64),
+        (label, unit): (&str, &str),
+        scale: Scale,
+        decimals: usize,
+    ) -> egui::Response {
         let info = &panel.info[index];
         let min = scale.display(info.minimum.into());
         let max = scale.display(info.maximum.into());
-        let original = scale.display(panel.value(index));
+        let original = scale.display(raw);
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
-        cell(ui, |ui| {
-            let scope = Scope::new(ui, panel.card.id, panel.stamp);
-            let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
-            ui.push_id((index, panel.stamp.revision), |ui| {
-                if matches!(scale, Scale::ChamberDry) {
-                    ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
-                        if db <= -99.0 {
-                            "−∞".into()
-                        } else {
-                            format!("{db:.1}")
-                        }
-                    });
-                }
-                let (commit, response, touch) = mixer::number_response_with_unit(
-                    ui,
-                    original,
-                    min..=max,
-                    if decimals == 0 {
-                        ((max - min) / 150.0).max(1.0)
-                    } else {
-                        (max - min) / 150.0
-                    },
-                    decimals,
-                    label,
-                    Some(unit),
-                );
-                let text = ui.add(egui::Label::new(label).wrap());
-                let response = response.labelled_by(text.id);
-                cv_control(ui, &text, index);
-                self.automation(ui, panel, index, &response, Some(response.id));
-                if let Some((value, released)) = touch {
-                    let value = scale.raw(display(value));
-                    if !released {
-                        panel.preview(index, value);
-                    }
-                    crate::record::parameters::touch(
-                        ui.ctx(),
-                        panel.stamp,
-                        Command::SetDeviceParameter {
-                            device: panel.card.id,
-                            index,
-                            value,
-                        },
-                        released,
-                    );
-                }
-                let before = panel.commands.len();
-                if let Some(value) = commit {
-                    panel.set(index, scale.raw(display(value)));
-                }
-                scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
-                    ui.style()
-                        .number_formatter
-                        .format(original, decimals..=decimals)
+        let scope = Scope::new(ui, panel.card.id, panel.stamp);
+        let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
+        ui.push_id((index, panel.stamp.revision), |ui| {
+            if matches!(scale, Scale::LowOff(..) | Scale::HighOff(..)) {
+                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
+                    let off = match scale {
+                        Scale::LowOff(..) => scale.raw(v) <= 0.001,
+                        _ => scale.raw(v) >= 0.999,
+                    };
+                    if off { "off".into() } else { format!("{v:.0}") }
                 });
-                response
-            })
-            .inner
+            } else if matches!(scale, Scale::ChamberDry | Scale::ReverbOut) {
+                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
+                    if db <= -99.0 {
+                        "−∞".into()
+                    } else {
+                        format!("{db:.1}")
+                    }
+                });
+            }
+            let (commit, response, touch) = mixer::number_response_with_unit(
+                ui,
+                original,
+                min..=max,
+                if decimals == 0 {
+                    ((max - min) / 150.0).max(1.0)
+                } else {
+                    (max - min) / 150.0
+                },
+                decimals,
+                label,
+                Some(unit),
+            );
+            let text = ui.add(egui::Label::new(label).wrap());
+            let response = response.labelled_by(text.id);
+            cv_control(ui, &text, index);
+            self.automation(ui, panel, index, &response, Some(response.id));
+            if let Some((value, released)) = touch {
+                let value = scale.raw(display(value));
+                if !released {
+                    panel.preview(index, value);
+                }
+                crate::record::parameters::touch(
+                    ui.ctx(),
+                    panel.stamp,
+                    Command::SetDeviceParameter {
+                        device: panel.card.id,
+                        index,
+                        value,
+                    },
+                    released,
+                );
+            }
+            let before = panel.commands.len();
+            if let Some(value) = commit {
+                panel.set(index, scale.raw(display(value)));
+            }
+            scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                ui.style()
+                    .number_formatter
+                    .format(original, decimals..=decimals)
+            });
+            response
         })
+        .inner
     }
 
     pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
