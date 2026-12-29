@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{ClipId, ClipKind, Command, ProjectSession};
+use serde_json::{Value, json};
+
+fn fixture(extra: Value) -> (tempfile::TempDir, ProjectSession, ClipId) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let path = dir.join("source.wav");
+    let mut frames = vec![[0.; 2]; 48_000];
+    for (i, level) in [(6000, 0.25), (18_000, 0.75), (32_000, 0.25), (42_000, 0.5)] {
+        frames[i] = [level; 2];
+    }
+    Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    let mut clip = json!({
+        "sample":path, "startBeat":0., "active":true, "warpMode":5, "warpEnabled":0,
+        "warpBeats":4., "warpPlayStart":0.25, "warpPlayEnd":3.75,
+        "warpMarkers":[{"beat":0., "src":0.},{"beat":1., "src":20_000.},{"beat":4., "src":48_000.}],
+        "extension":{"v":42}
+    });
+    clip.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[clip]}]);
+    let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    (root, session, clip)
+}
+
+fn render(doc: &ProjectDocument) -> Vec<[f32; 2]> {
+    Renderer::prepare(doc, 48_000)
+        .unwrap()
+        .render(48_000, 257)
+        .unwrap()
+        .frames
+}
+
+fn shaped() -> Value {
+    json!({
+        "adsr":{"attack":0.05,"sustain":0.75,"release":0.1,"extension":42},
+        "volumeEnvelope":[{"beat":0.0,"value":0.7,"curve":0.1,"extension":9},{"beat":2.0,"value":0.5}],
+        "panEnvelope":[{"beat":0.0,"value":-0.2},{"beat":1.0,"value":0.3}]
+    })
+}
+
+#[test]
+fn bypassed_warp_survives_a_noop_but_a_new_source_region_retires_the_mapping() {
+    let (root, mut session, clip) = fixture(shaped());
+    let source = root.path().join("source.wav");
+    let original_bytes = std::fs::read(&source).unwrap();
+    let initial = session.stamp();
+    let original = session.document().manifest().clone();
+    let audio = render(session.document());
+    let trim = |source_offset_frames, length_frames| Command::SetAudioClipTrim {
+        clip,
+        source_offset_frames,
+        length_frames,
+    };
+    session.apply(initial, &[trim(0., 48_000)]).unwrap();
+    assert_eq!(session.stamp(), initial);
+    assert!(!session.can_undo());
+    assert!(
+        session
+            .apply(initial, &[trim(12_000., 24_000), trim(24_000., 24_001)])
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), &original);
+    session.apply(initial, &[trim(12_000., 24_000)]).unwrap();
+    let edited = session.document().manifest().clone();
+    let mut expected = original["tracks"][0]["audioClips"][0].clone();
+    expected["sourceOffsetFrames"] = json!(12_000.);
+    expected["lengthFrames"] = json!(24_000);
+    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
+        expected.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(edited["tracks"][0]["audioClips"][0], expected);
+    let trimmed = render(session.document());
+    assert!(trimmed[6000][0].abs() > audio[6000][0].abs());
+    assert!(trimmed[24_000..].iter().all(|frame| *frame == [0.; 2]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(render(session.document()) == audio);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    assert!(render(session.document()) == trimmed);
+    let saved = root.path().join("trimmed.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    assert!(render(&reopened) == trimmed);
+    assert!(
+        reopened.manifest()["tracks"][0]["audioClips"][0]
+            .get("warpMarkers")
+            .is_none()
+    );
+    assert_eq!(std::fs::read(source).unwrap(), original_bytes);
+}
+
+#[test]
+fn splitting_or_resizing_with_warp_off_does_not_restore_the_old_source() {
+    for extra in [json!({}), shaped()] {
+        let (_root, mut session, clip) = fixture(extra);
+        let original = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        for command in [
+            Command::SetArrangementClipPlacement {
+                track,
+                index: 0,
+                start_beat: 0.5,
+                length_beats: Some(1.),
+            },
+            Command::SplitAudioClipAtBeat {
+                clip,
+                beat: 1.,
+                fade_at_cut: false,
+            },
+        ] {
+            session.apply(session.stamp(), &[command]).unwrap();
+            let edited = session.document().manifest().clone();
+            let clips = edited["tracks"][0]["audioClips"].as_array().unwrap();
+            for part in clips {
+                assert!(part.get("warpMarkers").is_none());
+                assert!(part.get("warpPlayEnd").is_none());
+                assert_eq!(part["warpMode"], 5);
+                assert_eq!(part["extension"]["v"], 42);
+            }
+            let rendered = render(session.document());
+            assert!(rendered[18_000][0].abs() > 0.01);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &original);
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &edited);
+            assert!(render(session.document()) == rendered);
+            session.undo(session.stamp()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_window_trim_preserves_active_markers_and_source_trim_refuses_unknown_marker_data() {
+    let mut extra = shaped();
+    extra["warpEnabled"] = json!(1);
+    extra["reversed"] = json!(true);
+    extra["warpMarkers"] = json!([{"src":0.,"beat":0.},{"src":20_000.,"beat":1.,"extension":9},{"src":48_000.,"beat":4.}]);
+    let (_root, mut session, clip) = fixture(extra);
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let original_audio = render(session.document());
+    let trim = Command::SetAudioClipTrim {
+        clip,
+        source_offset_frames: 1.,
+        length_frames: 47_999,
+    };
+    assert!(
+        session
+            .apply(session.stamp(), std::slice::from_ref(&trim))
+            .is_err()
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetArrangementClipPlacement {
+                track,
+                index: 0,
+                start_beat: 0.5,
+                length_beats: Some(2.),
+            }],
+        )
+        .unwrap();
+    let after = session.document().manifest().clone();
+    let mut expected = before["tracks"][0]["audioClips"][0].clone();
+    expected["startBeat"] = json!(0.5);
+    expected["warpPlayStart"] = json!(1.25);
+    expected["warpPlayEnd"] = json!(3.25);
+    assert_eq!(after["tracks"][0]["audioClips"][0], expected);
+    let trimmed_audio = render(session.document());
+    assert!(trimmed_audio != original_audio);
+    assert!(trimmed_audio[..12_000].iter().all(|f| *f == [0.; 2]));
+    assert!(trimmed_audio[12_000..].iter().any(|f| f[0].abs() > 0.001));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(render(session.document()) == original_audio);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    assert!(render(session.document()) == trimmed_audio);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetAudioClipWarp { clip, warp: None }],
+        )
+        .unwrap();
+    let off = session.document().manifest().clone();
+    assert_eq!(
+        off["tracks"][0]["audioClips"][0]["warpMarkers"],
+        expected["warpMarkers"]
+    );
+    assert!(session.apply(session.stamp(), &[trim]).is_err());
+    assert_eq!(session.document().manifest(), &off);
+}
