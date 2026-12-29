@@ -150,7 +150,7 @@ pub(super) struct Voice {
     pub(super) fade: usize,
     pub(super) targets: [OscTarget; OSCILLATORS],
     detune: [f32; OSCILLATORS],
-    envelopes: [Envelope; 2],
+    pub(super) envelopes: [Envelope; 2],
     patched_gates: [bool; 2],
     oscillators: [Oscillator; OSCILLATORS],
     filters: [Ladder; 2],
@@ -336,6 +336,11 @@ impl Voice {
 
     pub(super) fn clear_envelopes(&mut self) {
         self.envelopes.fill(Envelope::default());
+    }
+
+    pub(super) fn poly_level(&self) -> f32 {
+        // Poly mixing halves the envelope after velocity and voice stealing.
+        self.previous.amp * 2.0
     }
 
     pub(super) fn sources(&self, sources: &mut [f32; SOURCES], atten: [f32; 2], noise: f32) {
