@@ -701,6 +701,41 @@ fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
     assert!(restarted.is_empty(), "{restarted:?}");
 }
 
+/// A stop closes a first pass that a reset for the playhead leaves open.
+#[test]
+fn a_stop_closes_the_take_of_a_strata_inside_the_rack() {
+    let state = RackState {
+        chains: vec![Chain {
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            effects: vec![Child {
+                kind: 15,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        }],
+        ..RackState::empty(RackKind::Instrument)
+    };
+    let mut rack = prepare(&state, 24_000);
+    let readback = rack.observe();
+    let recording = || {
+        let status = readback.effect(0, 0).unwrap().strata_status();
+        status.unwrap().recording
+    };
+    assert!(readback.effect_actions(0, 0).unwrap().enqueue(0, 0, 0.0));
+    let mut frames = vec![[0.0; 2]; 2_400];
+    rack.process(&mut frames, &[note(0, 60, 100)], context(0));
+    assert!(recording());
+    rack.reset();
+    assert!(recording(), "a moved playhead leaves the take alone");
+    no_allocations(|| rack.finish_captures());
+    assert!(!recording());
+    let stored = readback.effect(0, 0).unwrap().read_strata_loop(1 << 20);
+    assert!(stored.unwrap().len() >= 2_400 * 8, "the take is kept");
+}
+
 #[test]
 fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
     const LOOP: usize = 6_000;

@@ -129,6 +129,14 @@ impl Compensation {
     }
 }
 
+pub(crate) fn finish_captures(devices: &mut [AudioChild]) {
+    for child in devices {
+        if let AudioChild::Effect(effect) = child {
+            effect.finish_capture();
+        }
+    }
+}
+
 pub(crate) fn has_strata(devices: &[AudioChild]) -> bool {
     devices.iter().any(AudioChild::is_strata)
 }
@@ -195,11 +203,7 @@ impl AudioRack {
     /// See [`Effect::finish_capture`].
     pub fn finish_captures(&mut self) {
         for chain in &mut self.chains {
-            for child in &mut chain.devices {
-                if let AudioChild::Effect(effect) = child {
-                    effect.finish_capture();
-                }
-            }
+            finish_captures(&mut chain.devices);
         }
     }
 

@@ -806,16 +806,21 @@ mod capture {
     fn publish_session_edit(app: &mut Desktop, ctx: &Context) {
         let session = &mut app.workspace.as_mut().unwrap().session;
         let track = session.track_id(0).unwrap();
-        session
+        let before = session.stamp();
+        let after = session
             .apply(
-                session.stamp(),
+                before,
                 &[Command::RenameTrack {
                     track,
                     name: "Take".into(),
                 }],
             )
             .unwrap();
-        app.revision_changed_for_graph(ctx, crate::GraphChange::SessionGates);
+        // Like every edit of the app, a name that the track already has publishes no graph. A
+        // second graph for the same revision would be refused whenever it is ready in time.
+        if after != before {
+            app.revision_changed_for_graph(ctx, crate::GraphChange::SessionGates);
+        }
         wait(app, ctx, ready);
     }
 

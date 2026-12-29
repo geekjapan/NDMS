@@ -378,6 +378,16 @@ impl InstrumentRack {
         })
     }
 
+    /// See [`ndms_effects::Effect::finish_capture`]. A reset leaves a take open.
+    pub fn finish_captures(&mut self) {
+        for branch in &mut self.branches {
+            crate::audio::finish_captures(&mut branch.effects);
+            if let Some(Source::Drum(nested)) = &mut branch.source {
+                nested.finish_captures();
+            }
+        }
+    }
+
     /// Keep the observed Strata loops playing when only the tempo changed. A loop that has moved
     /// with the voices stays where it is.
     pub fn continue_strata_from(&mut self, previous: &mut Self) {
