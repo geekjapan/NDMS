@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use super::{END, Region, Remap, array, number};
 use crate::{SessionError, edit::validate_position};
 
+mod controllers;
+pub(crate) use controllers::{ControllerMerge, slice_controllers};
+
 const JOIN_EPSILON: f64 = 1e-9;
 
 pub(super) fn apply(manifest: &mut Value, remap: &Remap) -> Result<(), SessionError> {
@@ -402,102 +405,4 @@ fn piece_curve(points: &[Point<'_>], from: f64, to: f64) -> f64 {
     let (left, right) = (&points[index - 1], &points[index]);
     let fraction = (to.min(right.beat) - from.max(left.beat)) / (right.beat - left.beat);
     left.curve * fraction.clamp(0., 1.)
-}
-
-pub(super) fn slice_controllers(clip: &mut Value, from: f64, to: f64) -> Result<(), SessionError> {
-    let Some(lanes) = clip.get_mut("controllers").filter(|row| !row.is_null()) else {
-        return Ok(());
-    };
-    let lanes = lanes
-        .as_array_mut()
-        .ok_or(SessionError::MalformedField("controllers"))?;
-    for lane in lanes.iter_mut() {
-        let ctl = (if lane["ctl"].is_null() {
-            Some(64)
-        } else {
-            lane["ctl"].as_u64()
-        })
-        .filter(|&ctl| ctl <= 129)
-        .ok_or(SessionError::MalformedField("ctl"))?;
-        let switch = matches!(ctl, 64..=69);
-        let beats = array(&lane["beats"], "controller beats")?;
-        let values = array(&lane["values"], "controller values")?;
-        let curves = array(&lane["curves"], "controller curves")?;
-        if beats.len() != values.len() {
-            return Err(SessionError::MalformedField("controllers"));
-        }
-        let points = beats
-            .iter()
-            .zip(values)
-            .enumerate()
-            .map(|(index, (beat, value))| {
-                let beat = beat
-                    .as_f64()
-                    .filter(|beat| beat.is_finite())
-                    .ok_or(SessionError::MalformedField("controller beat"))?;
-                let value = value
-                    .as_f64()
-                    .filter(|value| (-1.0..=1.0).contains(value))
-                    .ok_or(SessionError::MalformedField("controller value"))?;
-                let curve = curves
-                    .get(index)
-                    .map_or(Some(0.), Value::as_f64)
-                    .filter(|curve| (-1.0..=1.0).contains(curve))
-                    .ok_or(SessionError::MalformedField("controller curve"))?;
-                Ok(Point {
-                    row: None,
-                    beat,
-                    value,
-                    curve,
-                })
-            })
-            .collect::<Result<Vec<_>, SessionError>>()?;
-        if points.windows(2).any(|pair| pair[0].beat >= pair[1].beat) {
-            return Err(SessionError::MalformedField("controller beats"));
-        }
-        let mut sliced_beats = Vec::new();
-        let mut sliced_values = Vec::new();
-        let mut sliced_curves = Vec::new();
-        let mut push = |beat, value, curve| {
-            sliced_beats.push(beat);
-            sliced_values.push(value);
-            sliced_curves.push(curve);
-        };
-        if points.first().is_some_and(|point| from >= point.beat) {
-            push(
-                0.,
-                value_at(&points, from, switch),
-                piece_curve(&points, from, to),
-            );
-        }
-        for point in points
-            .iter()
-            .filter(|point| point.beat > from && point.beat < to)
-        {
-            push(
-                point.beat - from,
-                point.value,
-                piece_curve(&points, point.beat, to),
-            );
-        }
-        if !switch
-            && points.first().is_some_and(|point| point.beat < to)
-            && points.windows(2).any(|pair| {
-                pair[0].beat < to && pair[1].beat > from && pair[0].value != pair[1].value
-            })
-        {
-            push(to - from, value_at(&points, to, false), 0.);
-        }
-        lane["beats"] = json!(sliced_beats);
-        lane["values"] = json!(sliced_values);
-        if lane.get("curves").is_some() || sliced_curves.iter().any(|&curve| curve != 0.) {
-            lane["curves"] = json!(sliced_curves);
-        }
-    }
-    lanes.retain(|lane| {
-        lane["beats"]
-            .as_array()
-            .is_some_and(|beats| !beats.is_empty())
-    });
-    Ok(())
 }

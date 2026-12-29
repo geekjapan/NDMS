@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::identity::{ClipIdentity, items};
+use crate::section_edit::{ControllerMerge, slice_controllers};
 use crate::{ClipKind, SessionError, TrackId};
 
 use super::{
@@ -115,6 +116,7 @@ fn merge(
     let extra = extensions(sources[0].clip)?;
     let mut name = None;
     let mut notes = Vec::new();
+    let mut controllers = ControllerMerge::default();
     for source in sources {
         let clip = source.clip;
         if extensions(clip)? != extra {
@@ -122,12 +124,7 @@ fn merge(
                 "MIDI consolidation would lose differing clip metadata",
             ));
         }
-        for field in [
-            "velocityEnvelope",
-            "volumeEnvelope",
-            "controllers",
-            "events",
-        ] {
+        for field in ["velocityEnvelope", "volumeEnvelope", "events"] {
             if !rows(clip, field)?.is_empty() {
                 return Err(SessionError::InvalidEdit(
                     "MIDI consolidation of clips with curves or events is unavailable",
@@ -156,13 +153,19 @@ fn merge(
             ));
         }
         let content = rows(clip, "notes")?;
-        if content.is_empty() {
+        if clip["active"].as_bool() != Some(true) {
+            if !content.is_empty() || !rows(clip, "controllers")?.is_empty() {
+                return Err(SessionError::InvalidEdit(
+                    "MIDI consolidation would lose inactive clip content",
+                ));
+            }
             continue;
         }
-        if clip["active"].as_bool() != Some(true) {
-            return Err(SessionError::InvalidEdit(
-                "MIDI consolidation would lose notes in an inactive clip",
-            ));
+        let a = source.start.max(start);
+        let b = source.end.min(end);
+        controllers.append(clip, a - source.start, b - source.start, a - start)?;
+        if content.is_empty() {
+            continue;
         }
         append_notes(source, content, start, end, &mut notes)?;
     }
@@ -175,6 +178,10 @@ fn merge(
         result.insert("name".to_owned(), json!(name));
     }
     result.insert("notes".to_owned(), Value::Array(notes));
+    let controllers = controllers.finish();
+    if !controllers.is_empty() {
+        result.insert("controllers".to_owned(), Value::Array(controllers));
+    }
     Ok(Value::Object(result))
 }
 
@@ -221,6 +228,7 @@ fn remainder(source: &Source<'_>, start: f64, end: f64) -> Result<Value, Session
             set_number(&mut clip["loop"], "duration", length, 0.)?;
         }
     } else {
+        slice_controllers(&mut clip, local_start, end - source.start)?;
         let fields = super::object(&mut clip, "MIDI clip")?;
         fields.remove("clipSourceId");
         if let Some(Value::Array(notes)) = fields.get_mut("notes") {

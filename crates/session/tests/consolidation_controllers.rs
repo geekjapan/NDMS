@@ -178,3 +178,40 @@ fn all_six_switches_reset_and_simultaneous_controller_channels_stay_independent(
     }
     assert_lane(merged, 68, &[0., 1.0000000005, 2.], &[0.375, 0.75, 0.], &[]);
 }
+
+#[test]
+fn malformed_or_conflicting_lanes_leave_all_tracks_and_redo_intact() {
+    for invalid in [
+        json!({"ctl":1,"beats":[0,1],"values":[0.5]}),
+        json!({"ctl":1,"beats":[0,1],"values":[0.5,0.25],"extra":"incompatible"}),
+        json!({"ctl":1,"beats":[0,1],"values":[-1,0.25]}),
+        json!({"ctl":64,"channel":17,"beats":[0],"values":[1]}),
+        json!({"ctl":129,"beats":[0],"values":[0.25],"curves":[1.25]}),
+    ] {
+        let mut session = fixture(json!([performance(),{
+            "startBeat":6,"lengthBeats":1,"notes":[], "controllers":[invalid]
+        }]));
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+            .unwrap();
+        session.undo(session.stamp()).unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[Command::ConsolidateClips {
+                        tracks: vec![session.track_id(0).unwrap(), session.track_id(1).unwrap()],
+                        start_beat: 1.,
+                        end_beat: 8.,
+                        sample_rate: 48_000
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_redo());
+    }
+}
