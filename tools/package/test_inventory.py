@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import json
+import shutil
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +78,49 @@ class LocalDependencyTest(unittest.TestCase):
             with patch("inventory.text", side_effect=[empty, tree, empty]):
                 with self.assertRaisesRegex(ValueError, "Missing Cargo package metadata"):
                     collect(root, "aarch64-pc-windows-msvc", Path(out))
+
+    def test_declared_license_text_is_pinned_and_distinct_from_upstream_notices(self):
+        root = Path(__file__).resolve().parents[2]
+        lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+        missing = {
+            "block": "MIT", "malloc_buf": "MIT", "hexf-parse": "CC0-1.0", "spirv": "Apache-2.0",
+            **{name: "MIT OR Apache-2.0" for name in
+               ("gpu-alloc", "gpu-alloc-types", "gpu-descriptor", "gpu-descriptor-types")},
+        }
+        with tempfile.TemporaryDirectory() as out:
+            repo = Path(out) / "repo"
+            store = repo / "packaging/cargo-notices"
+            shutil.copytree(root / "packaging/cargo-notices", store)
+            shutil.copyfile(root / "Cargo.lock", repo / "Cargo.lock")
+            packages = [
+                {**p, "license": missing[p["name"]], "repository": None,
+                 "manifest_path": str(Path(out) / p["name"] / "Cargo.toml")}
+                for p in lock["package"] if p["name"] in missing
+            ]
+
+            def inventory():
+                metadata = json.dumps({"packages": packages})
+                tree = "\n".join(f"{p['name']} v{p['version']}" for p in packages)
+                with patch("inventory.text", side_effect=[metadata, tree]):
+                    return collect(repo, "x86_64-unknown-linux-gnu", Path(out))
+
+            records = inventory()
+            self.assertEqual({r["name"] for r in records}, set(missing))
+            for record in records:
+                self.assertNotIn("upstream_notice_source", record)
+                self.assertIn("REVIEW", record["notice_review"])
+                [notice] = record["notices"]
+                text = (Path(out) / notice).read_text(encoding="utf-8")
+                self.assertIn(missing[record["name"]].split(" OR ")[-1], notice)
+                self.assertIn({"MIT": "Permission is hereby granted", "Apache-2.0": "Grant of Patent License",
+                               "CC0-1.0": "CC0 1.0 Universal"}[record["declared_license_source"]["text"]], text)
+            packages[0]["license"] = "different"
+            lock_path = repo / "Cargo.lock"
+            lock_path.write_text(lock_path.read_text().replace(packages[1]["checksum"], "0" * 64))
+            self.assertFalse(any(r["notices"] for r in inventory()[:2]))
+            (store / "declared/LICENSE-CC0-1.0.txt").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Invalid declared license"):
+                inventory()
 
     def test_only_the_pinned_local_dispatch_uses_the_ndms_notice(self):
         root = Path(__file__).resolve().parents[2]

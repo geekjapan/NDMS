@@ -11,15 +11,18 @@ from pathlib import Path
 import re
 import stat
 import struct
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
 
-from inventory import release_version, sha256
+from inventory import release_documents, release_version, sha256
+from native import command, glibc_symbols
 from package import (
     ARTIFACT_CONTENT_CHECKS, FORMATS, MANIFEST, ROOT, TARGETS, appimage_architecture, artifact_name, file_names, layout,
     verify_appimage_runtime,
 )
+from source_build import METHOD, cargo_args
 from update import digest_key, ordinary
 
 STATUSES = ("PASS", "FAIL", "BLOCKED", "NOT RUN", "SKIP")
@@ -241,6 +244,8 @@ def distribution_evidence(report, target):
     return {"manifest": digest_key(report["manifest_sha256"]), "status": report["status"],
             "unresolved": report["unresolved"],
             "local_check": report.get("local_check"),
+            "binary_build_source": checkout.get("binary_build_source"),
+            "glibc_symbols": glibc_symbols(deps) if kind == "linux" else None,
             "notice_inventory": report.get("notice_inventory"),
             "checkout_commit": checkout["checkout_commit"],
             "cargo_lock_sha256": digest_key(checkout["cargo_lock_sha256"])}
@@ -426,6 +431,9 @@ def evaluate(reports, version):
         if local is not None and (not isinstance(local, dict) or local.get("status") != "PASS"
                                   or local.get("issues") != []):
             gaps.append("local_payload_check_failed")
+        symbols = evidence.get("distribution", {}).get("glibc_symbols")
+        if symbols and symbols["issues"]:
+            gaps.append("glibc_2_28_symbol_check_failed")
         for category in ("distribution", "project"):
             item = evidence.get(category, {})
             if "signed_receipt" not in item:
@@ -465,6 +473,66 @@ def evaluate(reports, version):
     return targets
 
 
+def check_builds(targets, version, tag):
+    if tag != f"v{version}":
+        raise ValueError(f"Expected the proposed tag v{version}")
+    commit = command("git", "rev-parse", "HEAD", cwd=ROOT).decode().strip()
+    documents = {name: command("git", "cat-file", "blob", f"{commit}:{name}", cwd=ROOT)
+                 for name in release_documents(version)}
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in documents.items()}
+    notes = {}
+    for name, data in documents.items():
+        body = data.decode("utf-8")
+        if not re.sub(r"<!--.*?-->", "", body, flags=re.S).strip():
+            raise ValueError(f"Empty release document: {name}")
+        if name != "CHANGELOG.md":
+            notes[name.split(".")[-2]] = body
+    lock = sha256(ROOT / "Cargo.lock")
+    archives = set()
+    rows = {}
+    for target, evidence in targets.items():
+        row = {"artifact": artifact_name(target, version), "status": "NOT RUN", "issues": []}
+        rows[target] = row
+        dist = evidence.get("distribution")
+        if not dist:
+            continue
+        issues = row["issues"]
+        row["manifest_sha256"] = dist["manifest"]
+        if dist["checkout_commit"] != commit or dist["cargo_lock_sha256"] != lock:
+            issues.append("source_checkout")
+        build = dist["binary_build_source"]
+        if (not isinstance(build, dict) or build.get("method") != METHOD or build.get("commit") != commit
+                or build.get("command") != cargo_args(target)
+                or not isinstance(build.get("executables"), dict)
+                or build["executables"].keys() != set(file_names(TARGETS[target][0]))):
+            issues.append("source_archive")
+        else:
+            for digest in build["executables"].values():
+                digest_key(digest)
+            row["archive_sha256"] = digest_key(build["archive_sha256"])
+            archives.add(row["archive_sha256"])
+        local = dist["local_check"] or {}
+        if local.get("status") != "PASS" or local.get("issues") != [] or local.get("tag") != tag:
+            issues.append("local_payload")
+        if local.get("release_documents_sha256") != hashes:
+            issues.append("release_documents")
+        if dist["glibc_symbols"]:
+            row["glibc_symbols"] = dist["glibc_symbols"]
+            if row["glibc_symbols"]["issues"]:
+                issues.append("glibc_symbols")
+        row["status"] = "FAIL" if issues else "PASS"
+    if len(archives) > 1:
+        for row in rows.values():
+            if row["status"] != "NOT RUN" and "source_archive" not in row["issues"]:
+                row["status"] = "FAIL"
+                row["issues"].append("source_archive")
+    statuses = {row["status"] for row in rows.values()}
+    status = "FAIL" if "FAIL" in statuses else "INCOMPLETE" if "NOT RUN" in statuses else "PASS"
+    return {"status": status, "tag": tag, "checkout_commit": commit, "cargo_lock_sha256": lock,
+            "release_notes": notes, "release_documents_sha256": hashes, "targets": rows,
+            "scope": "Local source-built stages and embedded notes only", "publication_status": "UNRESOLVED"}
+
+
 DEVICE_HELP = """Device receipt JSON fields:
   target, version, format (dmg/setup/appimage), manifest_sha256, artifact_sha256
   environment: execution (PHYSICAL_NATIVE/EMULATED/VIRTUAL/SYNTHETIC), os,
@@ -497,15 +565,23 @@ def main():
     ):
         parser.add_argument(f"--{category}", nargs=2, action="append", default=[],
                             metavar=("RECEIPT", "SHA256"), help=help_text + " (repeat by target)")
+    parser.add_argument("--check-builds", metavar="vX.Y.Z",
+                        help="compare the six --distribution stage reports and preview both notes at HEAD")
     args = parser.parse_args()
     try:
+        if args.check_builds is not None and (args.artifact or args.project or args.device):
+            raise ValueError("--check-builds accepts only --distribution receipts")
         version = release_version(ROOT)
-        operations = ledger(ROOT / "docs/verification/operations.md", False)
-        features = ledger(ROOT / "docs/verification/features.md", True)
         reports = [(category, Path(path), digest) for category in ("artifact", "distribution", "project", "device")
                    for path, digest in getattr(args, category)]
         targets = evaluate(reports, version)
-    except (OSError, ValueError, KeyError) as error:
+        if args.check_builds is not None:
+            report = check_builds(targets, version, args.check_builds)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[report["status"]]
+        operations = ledger(ROOT / "docs/verification/operations.md", False)
+        features = ledger(ROOT / "docs/verification/features.md", True)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.SubprocessError) as error:
         print(f"ndms evidence rollup: {error}", file=sys.stderr)
         return 1
     complete = all(not evidence["gaps"] for evidence in targets.values())

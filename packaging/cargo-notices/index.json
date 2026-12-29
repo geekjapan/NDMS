@@ -194,6 +194,11 @@
         "version": "0.33.3"
       },
       {
+        "manifest": "crates/egui-wgpu/Cargo.toml",
+        "name": "egui-wgpu",
+        "version": "0.33.3"
+      },
+      {
         "manifest": "crates/egui-winit/Cargo.toml",
         "name": "egui-winit",
         "version": "0.33.3"

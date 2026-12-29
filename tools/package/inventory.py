@@ -40,6 +40,10 @@ def release_version(repo):
     return version
 
 
+def release_documents(version):
+    return ["CHANGELOG.md", *(f"docs/release-notes/{version}.{lang}.md" for lang in ("en", "ja"))]
+
+
 def source(repo):
     paths = ("apps", "crates", "packaging", "tools/package", "AUTHORS", "LICENSE", "Cargo.toml", "Cargo.lock",
              "CHANGELOG.md", "docs/release-notes", "flake.nix", "flake.lock")
@@ -120,6 +124,7 @@ def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources
         (entry["name"], entry["version"]): (group, entry)
         for group in supplement for entry in group["packages"]
     }
+    declared = declared_licenses(repo, notice_store)
     dependencies = []
     if cargo_config is not None:
         vendor = repo.resolve() / Path(cargo_config).parent / "vendor"
@@ -151,6 +156,14 @@ def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources
                     (resources / name).unlink()
                 record.update(pinned)
                 inferred.clear()
+        declaration = declared.get((*key, package["source"], package["license"]))
+        if not record["notices"] and declaration:
+            label, path, checksum = declaration
+            name = f"notices/declared/LICENSE-{label}.txt"
+            (resources / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, resources / name)
+            record.update(notices=[name], notice_review="DECLARED LICENSE ONLY, REVIEW REQUIRED",
+                          declared_license_source={"text": label, "crate_sha256": checksum})
         if inferred_rust_sources is not None:
             inferred_rust_sources.update(inferred)
         dependencies.append(record)
@@ -160,6 +173,28 @@ def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources
                 path = Path(package["manifest_path"]).parent / asset["path"]
                 font_sources[label] = (path, asset["sha256"])
     return dependencies
+
+
+def declared_licenses(repo, store):
+    path = store / "declared/index.json"
+    if not path.is_file():
+        return {}
+    declared = json.loads(path.read_bytes())
+    records = {}
+    for package in tomllib.loads((repo / "Cargo.lock").read_text(encoding="utf-8"))["package"]:
+        entry = declared["packages"].get(package["name"])
+        if (not entry or package.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+                or entry["version"] != package["version"] or entry["checksum"] != package["checksum"]):
+            continue
+        label = entry["text"]
+        spec = declared["texts"][label]
+        original = (store / spec["file"]).resolve()
+        if (label not in entry["license"].split(" OR ") or not original.is_relative_to(store.resolve())
+                or sha256(original) != spec["sha256"]):
+            raise ValueError(f"Invalid declared license text: {label}")
+        key = (package["name"], package["version"], package["source"], entry["license"])
+        records[key] = (label, original, entry["checksum"])
+    return records
 
 
 def supplement_notices(package, group, entry, store, resources):
