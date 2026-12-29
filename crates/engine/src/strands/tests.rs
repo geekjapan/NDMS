@@ -33,10 +33,10 @@ fn press(renderer: &mut Renderer) {
 /// Every bit of each strip and of the outputs. Waves only change the order in
 /// which different strips report.
 #[derive(Default, PartialEq)]
-struct Taps(std::collections::BTreeMap<usize, Vec<u32>>);
+pub(crate) struct Taps(pub std::collections::BTreeMap<usize, Vec<u32>>);
 
 impl Taps {
-    fn push(&mut self, node: NodeId, frames: &[Frame]) {
+    pub fn push(&mut self, node: NodeId, frames: &[Frame]) {
         let strip = match node {
             NodeId::Track(track) => track + 2,
             NodeId::Master => 1,
@@ -44,7 +44,7 @@ impl Taps {
         self.add(strip, frames);
     }
 
-    fn output(&mut self, frames: &[Frame]) {
+    pub fn output(&mut self, frames: &[Frame]) {
         self.add(0, frames);
     }
 
@@ -53,12 +53,12 @@ impl Taps {
         self.0.entry(key).or_default().extend(bits);
     }
 
-    fn peak(&self) -> f32 {
+    pub fn peak(&self) -> f32 {
         let samples = self.0[&0].iter().map(|&bits| f32::from_bits(bits).abs());
         samples.fold(0.0, f32::max)
     }
 
-    fn check(&self, expected: &Self, context: &str) {
+    pub fn check(&self, expected: &Self, context: &str) {
         assert!(self.0.keys().eq(expected.0.keys()), "{context}");
         for (strip, (actual, expected)) in self.0.values().zip(expected.0.values()).enumerate() {
             assert_eq!(actual.len(), expected.len(), "{context}, strip {strip}");
@@ -165,7 +165,7 @@ fn same_cycle_workers_match_three_key_levels_and_resume_after_seek_and_detach() 
     render_input(&mut parallel, 0.1).check(&render_input(&mut serial, 0.1), "level");
 }
 
-fn notes(low: i32) -> Value {
+pub(crate) fn notes(low: i32) -> Value {
     let notes: Vec<_> = (0..16)
         .flat_map(|step| {
             [0, 7].map(|voice| {

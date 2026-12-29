@@ -2083,6 +2083,14 @@ impl AudioEndpoint {
         Ok(())
     }
 
+    /// Let the look-ahead worker finish between callbacks that follow no clock.
+    #[doc(hidden)]
+    pub fn settle_ahead(&mut self) {
+        if let Some(graph) = &mut self.active {
+            graph.renderer.settle_ahead();
+        }
+    }
+
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
         self.begin_block(output.len());
         let hybrid_began = self.begin_hybrid_callback(output.len());
@@ -2367,6 +2375,19 @@ impl AudioEndpoint {
                 self.graph_page_wait += u8::from(frames != 0);
                 break;
             }
+            // A graph that takes over the sound needs every strip at the playhead. The
+            // others only have to get their strips back.
+            let continues = graph.stamp.generation == current.stamp.generation
+                && (graph.hosted_attach.is_some()
+                    || !matches!(graph.position, GraphPosition::Sample | GraphPosition::Beat));
+            let current = self.active.as_mut().expect("active graph");
+            if !if continues {
+                current.renderer.release_ahead(self.playing)
+            } else {
+                current.renderer.recall_ahead()
+            } {
+                break;
+            }
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
                 break;
             };
@@ -2613,6 +2634,9 @@ impl AudioEndpoint {
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
             self.custom_fades_pending = true;
+            if self.playing {
+                graph.renderer.rest_ahead();
+            }
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {
                 Some(Err(payload)) => {
@@ -2646,6 +2670,19 @@ impl AudioEndpoint {
         }
         let active = graph.stamp;
         let render_stamp = graph.render_stamp;
+        // The look-ahead worker can still be rendering a strip that a change needs. The
+        // change then waits for the next callback, and the worker takes no new work.
+        let interrupted = self.seek_version != intent.seek_version
+            || self.playing && !intent.playing
+            || !self.count_in.is_synced(intent.count_in_version)
+            || requests > 0
+            || graph.effect_previews.is_changed();
+        if interrupted
+            && intent.stamp.generation == active.generation
+            && !graph.renderer.recall_ahead()
+        {
+            return;
+        }
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
             self.count_in.sync(
@@ -2694,11 +2731,13 @@ impl AudioEndpoint {
         );
 
         if let Some(graph) = &mut self.active {
-            self.midi_preview.sync(
-                render_stamp,
-                &mut graph.renderer,
-                !self.count_in.is_active(),
-            );
+            let available = !self.count_in.is_active();
+            if !self.midi_preview.has_change(available)
+                || graph.renderer.release_ahead(self.playing)
+            {
+                self.midi_preview
+                    .sync(render_stamp, &mut graph.renderer, available);
+            }
         }
 
         // Quantize launches against the armed timeline even while the prefix holds it still.
@@ -3033,10 +3072,10 @@ impl AudioEndpoint {
             .fill_from_iter([Retired::Panic(payload)]);
     }
 
-    fn begin_hybrid_callback(&self, frames: usize) -> Option<std::time::Instant> {
+    fn begin_hybrid_callback(&mut self, frames: usize) -> Option<std::time::Instant> {
         if frames != 0 && (self.playing || self.count_in.is_active()) {
             self.active
-                .as_ref()?
+                .as_mut()?
                 .renderer
                 .begin_device_hybrid_callback()
         } else {

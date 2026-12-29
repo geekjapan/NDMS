@@ -212,6 +212,14 @@ impl AudioRack {
         })
     }
 
+    /// Whether an editor action waits for the next render of any child.
+    pub fn has_pending_action(&self) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(AudioChild::has_pending_action)
+    }
+
     pub fn needs_stopped_idle_render(&self) -> bool {
         self.chains.iter().any(|chain| {
             chain.active
@@ -650,6 +658,10 @@ impl AudioChild {
         if let Self::Effect(effect) = self {
             effect.prepare_offline_span(span);
         }
+    }
+
+    pub(crate) fn has_pending_action(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.has_pending_action())
     }
 
     pub(crate) fn needs_stopped_idle_render(&self) -> bool {

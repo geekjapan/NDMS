@@ -79,6 +79,10 @@ impl Previews {
         self.changed.fetch_or(true, Relaxed);
     }
 
+    pub(super) fn is_changed(&self) -> bool {
+        self.changed.load(Relaxed)
+    }
+
     pub(super) fn apply(&self, renderer: &mut Renderer) {
         if !self.changed.load(Relaxed) || !self.changed.swap(false, Acquire) {
             return;

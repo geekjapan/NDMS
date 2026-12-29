@@ -202,6 +202,28 @@ pub(crate) struct Effects {
     active_parameter_previews: Vec<usize>,
 }
 
+/// The inserts of one track while another thread holds them.
+#[derive(Default)]
+pub(crate) struct InsertStrip {
+    inserts: Vec<Option<Insert>>,
+    tails: Vec<Tail>,
+}
+
+impl InsertStrip {
+    pub fn len(&self) -> usize {
+        self.inserts.len()
+    }
+
+    /// Whether an editor action waits for the next render.
+    pub fn has_pending_action(&self) -> bool {
+        self.inserts.iter().flatten().any(|insert| match insert {
+            Insert::Leaf(effect) => effect.has_pending_action(),
+            Insert::Rack(rack) => rack.has_pending_action(),
+            _ => false,
+        })
+    }
+}
+
 pub(crate) struct ParameterPreview {
     pub effect: EffectId,
     pub parameter: u32,
@@ -301,6 +323,56 @@ impl Effects {
             }
             _ => {}
         }
+    }
+
+    /// Empty strips and the same clock for the look-ahead worker.
+    pub(crate) fn ahead(&self) -> Self {
+        Self {
+            midi_keys: Default::default(),
+            tracks: self.tracks.iter().map(|_| Vec::new()).collect(),
+            master: Vec::new(),
+            clock: self.clock.clone(),
+            tails: self.tails.iter().map(|_| Vec::new()).collect(),
+            held_beat: None,
+            segment_end: [0; 2],
+            master_keyed: false,
+            offline: false,
+            sleep_inhibited: None,
+            tail: 0,
+            applied_rack_parameters: Vec::new(),
+            cv_writes: Vec::new(),
+            parameter_previews: Vec::new(),
+            active_parameter_previews: Vec::new(),
+        }
+    }
+
+    pub(crate) fn swap_strip(&mut self, track: usize, strip: &mut InsertStrip) {
+        std::mem::swap(&mut self.tracks[track], &mut strip.inserts);
+        std::mem::swap(&mut self.tails[track], &mut strip.tails);
+    }
+
+    pub(crate) fn has_inserts(&self, track: usize) -> bool {
+        self.tracks[track].iter().any(Option::is_some)
+    }
+
+    /// Whether every insert is built in. A Custom device answers to a grant that
+    /// can end during playback, so none of its output is rendered in advance.
+    pub(crate) fn renders_ahead(&self, track: usize) -> bool {
+        !self.midi_keys.reaches(track)
+            && self.tracks[track]
+                .iter()
+                .flatten()
+                .all(|insert| match insert {
+                    Insert::Leaf(_) => true,
+                    Insert::Rack(rack) => rack.is_builtin(),
+                    _ => false,
+                })
+    }
+
+    pub(crate) fn previews_track(&self, track: usize) -> bool {
+        self.active_parameter_previews
+            .iter()
+            .any(|&index| self.parameter_previews[index].effect.node == NodeId::Track(track))
     }
 
     pub(crate) fn clear_parameter_previews(&mut self) {
@@ -1524,6 +1596,7 @@ pub(crate) fn segment_span(
     change.map_or(span, |until| span.min(until))
 }
 
+#[derive(Clone)]
 struct EffectClock {
     tempo: TempoMap,
     meter: MeterMap,

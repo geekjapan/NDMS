@@ -157,6 +157,15 @@ impl TrackInstrument {
         }
     }
 
+    /// Whether an editor action waits for the next render.
+    pub(crate) fn has_pending_action(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.has_pending_action(),
+            Self::Rack(rack, _) => rack.has_pending_action(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         match (self, previous) {
             #[cfg(any(

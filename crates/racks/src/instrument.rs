@@ -416,6 +416,18 @@ impl InstrumentRack {
         self.branches.iter().all(Branch::is_builtin)
     }
 
+    /// Whether an editor action waits for the next render of any child.
+    pub fn has_pending_action(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            let source = match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.has_pending_action(),
+                Some(Source::Drum(rack)) => rack.has_pending_action(),
+                Some(Source::Hosted(_)) | None => false,
+            };
+            source || branch.effects.iter().any(AudioChild::has_pending_action)
+        })
+    }
+
     /// Resolve pending insert changes before dispatching offline branch rendering.
     pub fn prepare_offline_inserts(&mut self, span: &mut usize) {
         for branch in &mut self.branches {

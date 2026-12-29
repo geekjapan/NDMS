@@ -167,11 +167,6 @@ impl Drop for AnticipativeControl {
     }
 }
 
-enum CacheSource {
-    Clips(usize, Vec<Clip>),
-    Instrument(usize, Box<Renderer>),
-}
-
 fn start_lanes(
     lanes: Vec<super::WorkerLane>,
     frame: u64,
@@ -185,7 +180,7 @@ fn start_lanes(
                         let TrackSource::Clips(clips) = source else {
                             unreachable!("anticipative lanes take arrangement clips");
                         };
-                        CacheSource::Clips(track, clips)
+                        (track, clips)
                     })
                     .collect()
             })
@@ -197,7 +192,7 @@ fn start_lanes(
 }
 
 fn start_cache_lanes(
-    lanes: Vec<Vec<CacheSource>>,
+    lanes: Vec<Vec<(usize, Vec<Clip>)>>,
     frame: u64,
 ) -> Result<AnticipativeControl, RenderError> {
     let shared = Arc::new(Shared::default());
@@ -208,23 +203,15 @@ fn start_cache_lanes(
         workers: Vec::with_capacity(lanes.len()),
     };
     for (index, lane) in lanes.into_iter().enumerate() {
-        let mut instruments = Vec::with_capacity(lane.len());
         let tracks = lane
             .into_iter()
-            .map(|source| {
-                let (track, clips, instrument) = match source {
-                    CacheSource::Clips(track, clips) => (track, clips, None),
-                    CacheSource::Instrument(track, renderer) => (track, Vec::new(), Some(renderer)),
-                };
-                instruments.push(instrument);
-                Arc::new(PreparedTrack::new(track, clips))
-            })
+            .map(|(track, clips)| Arc::new(PreparedTrack::new(track, clips)))
             .collect::<Vec<_>>();
         control.tracks.extend(tracks.iter().cloned());
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name(format!("ndms-anticipative-{index}"))
-            .spawn(move || run_worker_with_instruments(&state, &tracks, &mut instruments))
+            .spawn(move || run_worker(&state, &tracks))
             .map_err(ParallelRenderError::Spawn)?;
         control.workers.push(worker);
     }
@@ -643,11 +630,7 @@ impl LaneBudget {
     }
 }
 
-fn run_worker_with_instruments(
-    shared: &Shared,
-    tracks: &[Arc<PreparedTrack>],
-    instruments: &mut [Option<Box<Renderer>>],
-) {
+fn run_worker(shared: &Shared, tracks: &[Arc<PreparedTrack>]) {
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
@@ -665,7 +648,7 @@ fn run_worker_with_instruments(
             let first = page_at(shared.request.load(Ordering::Acquire));
             'pages: for relative in 0..LOOKAHEAD_PAGES {
                 let page = first + relative as u64;
-                for (track, instrument) in tracks.iter().zip(instruments.iter_mut()) {
+                for track in tracks {
                     if shared.stopped.load(Ordering::Relaxed)
                         || first != page_at(shared.request.load(Ordering::Acquire))
                     {
@@ -680,15 +663,7 @@ fn run_worker_with_instruments(
                         break 'pages;
                     }
                     let began = budget.page_clock();
-                    let rendered = if let Some(instrument) = instrument {
-                        track.slot(page).try_publish(page, |pcm| {
-                            instrument.render_hybrid_instrument(
-                                track.index,
-                                page.saturating_mul(MIX_FRAMES as u64),
-                                pcm,
-                            );
-                        })
-                    } else if track.disk {
+                    let rendered = if track.disk {
                         match track.render_page_ahead(page, &mut scratch) {
                             Ok(rendered) => rendered,
                             Err(_) => {

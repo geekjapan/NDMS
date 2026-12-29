@@ -967,6 +967,30 @@ impl Graph {
         width
     }
 
+    pub fn is_independent_strip(&self, track: usize) -> bool {
+        let node = NodeId::Track(track);
+        let mut own = vec![false; self.stages.len()];
+        for (index, stage) in self.stages.iter().enumerate() {
+            let (mine, plain) = match &stage.operation {
+                Operation::Source(_, owner) => (*owner == node, stage.inputs.is_empty()),
+                Operation::Effect { id, lanes } => (id.node == node, lanes.is_empty()),
+                Operation::Compensation => (stage.inputs.iter().any(|input| own[input.from]), true),
+                Operation::Fader(fader) => (fader.id == Some(node), true),
+            };
+            own[index] = mine;
+            // A key without a source still reaches the insert, as silence.
+            let keyed = stage.keys().next().is_some();
+            if mine && (!plain || !stage.own_delay.is_empty() || keyed) {
+                return false;
+            }
+        }
+        !self
+            .stages
+            .iter()
+            .flat_map(Stage::keys)
+            .any(|key| key.spec.source == Some(track) || key.from.is_some_and(|from| own[from]))
+    }
+
     /// Order the stages by dependency level. The stages of one owner form a strand.
     /// A strip that waits for a key raises its floor for the next round.
     fn levels(

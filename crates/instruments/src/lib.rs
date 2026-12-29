@@ -851,7 +851,8 @@ impl Instrument {
             })
     }
 
-    fn has_pending_action(&self) -> bool {
+    /// Whether an editor action waits for the next render.
+    pub fn has_pending_action(&self) -> bool {
         self.actions.as_ref().is_some_and(ActionQueue::is_pending)
     }
 

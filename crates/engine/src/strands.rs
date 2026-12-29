@@ -19,6 +19,7 @@ use ndms_transport::TempoMap;
 
 use crate::{
     Frame, InstrumentKeys, MonitorSource, RenderError, TrackSource,
+    ahead::Ahead,
     effects::{EffectBlock, Effects},
     instrument::{MidiRender, MidiScratch, SessionClip, offline::OfflinePool},
     midi_effects::CcRoute,
@@ -110,6 +111,7 @@ pub(crate) struct Song<'a> {
     pub tempo: &'a TempoMap,
     pub rate: f64,
     pub hybrid: Option<&'a HybridLease>,
+    pub ahead: Option<&'a Ahead>,
     pub session_audio: Option<&'a [Vec<SessionClip>]>,
     pub silent_monitor_inputs: &'a [usize],
     pub activity: Option<ActivityBlock<'a>>,
@@ -126,12 +128,19 @@ impl Song<'_> {
             unsafe { self.tracks.rendered(track) },
             TrackSource::Frozen { .. }
         );
-        !frozen && self.silent_monitor_inputs.binary_search(&track).is_err()
+        !frozen
+            && !self.is_ahead(track)
+            && self.silent_monitor_inputs.binary_search(&track).is_err()
+    }
+
+    /// Whether the look-ahead worker rendered the whole strip for this span.
+    fn is_ahead(&self, track: usize) -> bool {
+        self.ahead.is_some_and(|ahead| ahead.serves(track))
     }
 
     /// # Safety
     /// This thread must hold the track alone, and its keys must have rendered.
-    unsafe fn source(
+    pub unsafe fn source(
         &self,
         scratch: &mut MidiScratch,
         track: usize,
@@ -140,6 +149,10 @@ impl Song<'_> {
         (key, rack_keys): (Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
         offline: Option<&OfflinePool>,
     ) {
+        if let Some(ahead) = self.ahead.filter(|ahead| ahead.serves(track)) {
+            ahead.read(track, start, frames);
+            return;
+        }
         // SAFETY: the caller holds this track alone. A track never keys its own
         // source, so the keys only read others.
         let source = unsafe { self.tracks.source(track) };
@@ -177,9 +190,6 @@ impl Song<'_> {
                 };
                 Faults::raise(&self.faults.render, events.is_none());
                 Faults::raise(&self.faults.custom, instrument.custom_faulted());
-                if let Some(hybrid) = self.hybrid {
-                    hybrid.read_instrument(track, start, frames);
-                }
                 if let Some(events) = events
                     && let Some(signals) = self.signals
                     // SAFETY: the caller holds this track alone.
@@ -218,7 +228,7 @@ impl Song<'_> {
 
     /// # Safety
     /// This thread must hold the strip alone. Its source and keys must have rendered.
-    unsafe fn effect(
+    pub unsafe fn effect(
         &self,
         id: EffectId,
         start: u64,
@@ -227,6 +237,7 @@ impl Song<'_> {
         params: ParameterBlock<'_>,
     ) {
         let routes = match id.node {
+            NodeId::Track(track) if self.is_ahead(track) => return,
             NodeId::Track(track) => self.midi_cc[track].as_slice(),
             NodeId::Master => &[],
         };
@@ -604,4 +615,4 @@ impl Waves {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

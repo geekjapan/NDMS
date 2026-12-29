@@ -1146,6 +1146,56 @@ fn a_strip_renders_whole_on_its_key_level() {
     );
 }
 
+fn independent(tracks: Value) -> Vec<bool> {
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let count = tracks.as_array().unwrap().len();
+    let mixer = Mixer::prepare_inserts(&document(tracks), &tempo, 48_000, 16, |_| 0).unwrap();
+    (0..count)
+        .map(|track| mixer.is_independent_strip(track))
+        .collect()
+}
+
+#[test]
+fn only_a_strip_that_shares_no_signal_is_independent() {
+    // HybridBufferController.cpp:239-283. Volume, pan, sends and mute act later.
+    assert_eq!(
+        independent(json!([
+            {"volume":-3.0, "pan":0.5, "sends":[0.5], "devices":[{},{}]},
+            {"mute":true, "devices":[{}]},
+            {"type":2, "returnIndex":0, "devices":[{}]}
+        ])),
+        [true, true, false]
+    );
+    // Both ends of a key wait for the current block, also across a nested device.
+    assert_eq!(
+        independent(json!([
+            {"devices":[{}]},
+            {"devices":[{"sidechainSource":0}]},
+            {"devices":[{}]},
+            {"devices":[{"builtinKind":5}], "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":2}]},
+            {"devices":[{"bypassed":true, "sidechainSource":5}]},
+            {"devices":[{}]}
+        ])),
+        [false, false, false, false, true, true]
+    );
+    // A key whose part is missing stays connected and silent.
+    assert_eq!(
+        independent(json!([
+            {"devices":[{}]},
+            {"devices":[{"sidechainSource":0, "sidechainPart":-2}]}
+        ])),
+        [true, false]
+    );
+    // Group input.
+    assert_eq!(
+        independent(json!([
+            {"groupId":1, "devices":[{}]},
+            {"type":3, "devices":[{}]}
+        ])),
+        [true, false]
+    );
+}
+
 #[test]
 fn a_strip_splits_when_its_source_is_needed_before_its_own_key() {
     let track = NodeId::Track;

@@ -2,7 +2,7 @@
 // Instrument bypass transition follows Nota DAW ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{num::NonZeroUsize, ops::Range};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 use ndms_clip::Clip;
 use ndms_midi::{
@@ -11,6 +11,7 @@ use ndms_midi::{
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_mixer::Automation;
+use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 use crate::{
@@ -59,6 +60,10 @@ pub(crate) struct PlayedInstrument {
     pub(crate) segment_end: u64,
     /// The first event after the prepared ones, where Nota would call a rack again.
     next_event: u64,
+    /// The look-ahead worker already played the timeline up to this frame.
+    pub(crate) played_until: u64,
+    /// End the notes the worker started beyond a source change.
+    pub(crate) release_ahead: bool,
 }
 
 pub(crate) struct ClipVolume {
@@ -135,7 +140,25 @@ impl PlayedInstrument {
             part_frames: 0,
             segment_end: 0,
             next_event: u64::MAX,
+            played_until: 0,
+            release_ahead: false,
         }
+    }
+
+    /// Whether the track's own notes and parameters fix its sound. MIDI effects
+    /// hold keys and delayed events that a later route change needs as they are.
+    pub(crate) fn renders_ahead(&self) -> bool {
+        self.instrument.is_native()
+            && self.chain.is_empty()
+            && self.wire.is_none()
+            && self.loading_midi.is_none()
+            && self.rack_parts.is_empty()
+            && !self.automation.active()
+            && !self.dynamic_clock
+    }
+
+    pub(crate) fn has_bypass_fade(&self) -> bool {
+        self.bypass_fade.is_some()
     }
 
     pub(crate) fn fade_from(&mut self, previous: &mut Self) {
@@ -215,6 +238,8 @@ impl PlayedInstrument {
     }
 
     pub(crate) fn release_for_playback_seek(&mut self) {
+        self.played_until = 0;
+        self.release_ahead = false;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -230,6 +255,8 @@ impl PlayedInstrument {
     }
 
     pub fn reset(&mut self) {
+        self.played_until = 0;
+        self.release_ahead = false;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -443,7 +470,8 @@ enum Seam {
 }
 
 pub(crate) struct MidiRender {
-    pub timeline: MidiTimeline,
+    // Shared with the look-ahead worker while it holds a track.
+    pub timeline: Arc<MidiTimeline>,
     pub player: MidiPlayer,
     mode: Schedule,
     preview_capacity: bool,
@@ -553,7 +581,7 @@ impl MidiRender {
         };
         let routes = MidiRoutes::new(sources, input.max(output), key_sources)?;
         Ok(Self {
-            timeline,
+            timeline: Arc::new(timeline),
             player,
             mode: Schedule::Indexed,
             preview_capacity,
@@ -590,6 +618,58 @@ impl MidiRender {
         })
     }
 
+    /// A renderer for the same tracks on the look-ahead worker, which borrows the
+    /// timeline together with a track.
+    pub(crate) fn ahead(&self, tempo: &TempoMap, rate: f64) -> Result<Self, RenderError> {
+        let empty = MidiTimeline::prepare(&ProjectDocument::new(), tempo, rate)?;
+        let tracks: Vec<_> = (0..self.articulation_enabled.len())
+            .map(|_| TrackSource::Silent)
+            .collect();
+        let none = std::iter::empty();
+        let mut midi = Self::new(
+            empty,
+            false,
+            false,
+            false,
+            &tracks,
+            (Vec::new(), None),
+            none,
+        )?;
+        midi.scratch = self.another_scratch()?;
+        Ok(midi)
+    }
+
+    /// Whether nothing but the prepared timeline plays the track.
+    pub(crate) fn follows_timeline(&self, track: usize) -> bool {
+        self.seam == Seam::None
+            && self.preview_releases.is_empty()
+            && !self.live.plays(track)
+            && (self.mode == Schedule::Indexed
+                || self.mode == Schedule::Session
+                    && self.player.follows_arrangement(track)
+                    && self.player.scene_bpm_override().is_none())
+    }
+
+    /// Whether Session took the track, or its tempo, from the prepared timeline in
+    /// this block. True when the track's Arrangement notes also end.
+    pub(crate) fn left_timeline(&self, track: usize) -> Option<bool> {
+        if self.mode != Schedule::Session {
+            None
+        } else if !self.player.arrangement_source(track) {
+            Some(true)
+        } else {
+            self.player.scene_bpm_override().map(|_| false)
+        }
+    }
+
+    pub(crate) fn articulation_enabled(&self, track: usize) -> bool {
+        self.articulation_enabled[track]
+    }
+
+    pub(crate) fn set_articulation_enabled(&mut self, track: usize, enabled: bool) {
+        self.articulation_enabled[track] = enabled;
+    }
+
     /// Another thread's buffers for rendering tracks of this schedule.
     pub(crate) fn another_scratch(&self) -> Result<MidiScratch, RenderError> {
         self.scratch.another()
@@ -622,7 +702,7 @@ impl MidiRender {
 
     pub(crate) fn reconcile_arrangement(
         &mut self,
-        timeline: &mut MidiTimeline,
+        timeline: &mut Arc<MidiTimeline>,
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
@@ -649,6 +729,9 @@ impl MidiRender {
         let clear = !timeline.has_arrangement_notes()
             && self.timeline.has_arrangement_notes()
             && !self.live.has_engaged_input();
+        let Some(timeline) = Arc::get_mut(timeline) else {
+            return false;
+        };
         self.mode == Schedule::Indexed
             && !clear
             && player.reconcile_arrangement(
@@ -1228,12 +1311,14 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
-        if previous.seam != Seam::Edited {
-            self.player.inherit_note_edit(
-                &mut self.timeline,
-                &mut previous.player,
-                &mut previous.timeline,
-            );
+        if previous.seam != Seam::Edited
+            && let (Some(next), Some(old)) = (
+                Arc::get_mut(&mut self.timeline),
+                Arc::get_mut(&mut previous.timeline),
+            )
+        {
+            self.player
+                .inherit_note_edit(next, &mut previous.player, old);
         }
         if previous.uses_player() {
             self.continue_session_from(previous);
@@ -1426,6 +1511,22 @@ impl MidiRender {
         let mut overflow = false;
         input.clear();
         instrument.next_event = u64::MAX;
+        if std::mem::take(&mut instrument.release_ahead) {
+            overflow |= !push_bounded(
+                input,
+                MidiEvent {
+                    frame_offset: 0,
+                    track,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::AllNotesOff,
+                },
+            );
+        }
+        if instrument.played_until <= start {
+            instrument.played_until = 0;
+        }
+        let played_until = instrument.played_until;
         if !self.live.preview && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
@@ -1447,6 +1548,9 @@ impl MidiRender {
                 if event.track != track {
                     break;
                 }
+                if start + u64::from(event.frame_offset) < played_until {
+                    continue;
+                }
                 overflow |= !push_bounded(input, self.timeline.playback_event(event));
             }
         } else {
@@ -1465,7 +1569,10 @@ impl MidiRender {
                 }
             }
             let articulation_enabled = self.articulation_enabled[track];
-            let plays = |event: &MidiEvent| {
+            let plays = |origin: u64, event: &MidiEvent| {
+                if origin.saturating_add(u64::from(event.frame_offset)) < played_until {
+                    return false;
+                }
                 articulation_enabled
                     || !matches!(
                         event.kind,
@@ -1479,7 +1586,7 @@ impl MidiRender {
                 frames as u32,
                 tempo.sample_phase(),
                 |event| {
-                    if plays(&event) {
+                    if plays(start, &event) {
                         overflow |= !push_bounded(input, self.timeline.playback_event(event));
                     }
                 },
@@ -1494,7 +1601,7 @@ impl MidiRender {
                     ndms_effects::RAMP_FRAMES as u32,
                     tempo.sample_phase(),
                     |event| {
-                        if plays(&event) {
+                        if plays(end, &event) {
                             let frame = end + u64::from(event.frame_offset);
                             instrument.next_event = instrument.next_event.min(frame);
                         }

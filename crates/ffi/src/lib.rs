@@ -169,6 +169,22 @@ fn access<T>(
 where
     T: Copy,
 {
+    access_rolling(handle, missing, failed, |engine| {
+        engine.recall_ahead();
+        invoke(engine)
+    })
+}
+
+/// Like access, while the look-ahead worker keeps the tracks it renders.
+fn access_rolling<T>(
+    handle: *const NotaEngine,
+    missing: T,
+    failed: T,
+    invoke: impl FnOnce(&mut Engine) -> T,
+) -> T
+where
+    T: Copy,
+{
     guarded(failed, || {
         let Ok(registry) = ENGINES.lock() else {
             return failed;
@@ -625,7 +641,7 @@ unsafe fn render(
     {
         return NotaResult::InvalidArg;
     }
-    change(handle, |engine| {
+    let invoke = |engine: &mut Engine| {
         if engine.runtime.running() {
             if device_block {
                 return Err(NotaResult::AlreadyRunning);
@@ -637,7 +653,7 @@ unsafe fn render(
         let hybrid_began = if device_block {
             engine.prepare_simulated_hybrid()?;
             engine
-                .cached_renderer()
+                .cached_renderer_mut()
                 .and_then(|renderer| renderer.begin_device_hybrid_callback())
         } else {
             engine.detach_simulated_hybrid();
@@ -708,11 +724,15 @@ unsafe fn render(
         transport::publish(engine, start_beat, leading, frames);
         if engine.playing()
             && let Some(began) = hybrid_began
-            && let Some(renderer) = engine.cached_renderer()
+            && let Some(renderer) = engine.cached_renderer_mut()
         {
             renderer.finish_device_hybrid_callback(frames, began);
         }
         Ok(())
+    };
+    let (missing, failed) = (NotaResult::InvalidArg, NotaResult::Unknown);
+    access_rolling(handle, missing, failed, |engine| {
+        invoke(engine).err().unwrap_or(NotaResult::Ok)
     })
 }
 

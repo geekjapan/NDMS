@@ -45,6 +45,7 @@ pub use ndms_transport::ClickAccent;
 pub mod system_usage;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
+mod ahead;
 mod parallel;
 mod parallel_schedule;
 mod strands;
@@ -293,6 +294,7 @@ pub struct Renderer {
     silent_monitor_inputs: Vec<usize>,
     hardware_monitor_routes: Vec<(HardwareMonitorRoute, usize)>,
     hybrid: Option<parallel::HybridLease>,
+    ahead: Option<Box<ahead::Ahead>>,
     waves: Option<strands::Waves>,
     worker_pool: Option<WorkerPool>,
     mixer: Mixer,
@@ -903,8 +905,12 @@ impl Renderer {
         let callback = std::mem::take(&mut self.callback_left).max(output.len());
         self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
+        self.start_ahead(callback, preview);
         if let Some(midi) = &mut self.midi {
-            midi.begin_live_block(self.position, preview, &self.tracks);
+            let ahead = self.ahead.as_deref();
+            midi.begin_live_block(self.position, preview, &self.tracks, |track| {
+                ahead.is_some_and(|ahead| ahead.is_away(track))
+            });
         }
         if !preview {
             self.preview_frame = None;
@@ -928,12 +934,18 @@ impl Renderer {
         if self.modulation.is_none()
             && !split_wires
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
+            && !self
+                .ahead
+                .as_ref()
+                .is_some_and(|ahead| ahead.divides(self.position, output.len()))
             && (preview
                 || (self.metronome.is_none()
                     && !self.loop_armed
                     && !self.loop_fade.is_active()
                     && !player))
         {
+            let whole = self.ahead_span(output.len(), preview);
+            debug_assert_eq!(whole, output.len());
             self.begin_segment(callback, callback);
             self.render_span(output, cue, (tap, meter), preview, monitor);
             if let Some(activity) = &self.routing_activity {
@@ -958,6 +970,7 @@ impl Renderer {
                 );
             }
             let mut frames = segment.min(output.len() - cursor).min(MIX_FRAMES);
+            frames = self.ahead_span(frames, preview);
             let mut control = segment;
             if let Some(modulation) = &mut self.modulation {
                 frames = modulation.begin(
@@ -981,6 +994,7 @@ impl Renderer {
                 {
                     self.faulted |= midi.preload_slot_audio(streams, slots).is_err();
                 }
+                self.leave_ahead();
             }
             let end = cursor + frames;
             self.begin_segment(segment, control);
@@ -1037,6 +1051,13 @@ impl Renderer {
 
     /// Complete a loop seam without releasing live-held notes or effect tails.
     pub fn wrap_to_loop_start(&mut self) {
+        if self.loop_window.is_none() {
+            return;
+        }
+        self.jump_ahead();
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.wrap();
+        }
         let Some(window) = &self.loop_window else {
             return;
         };
@@ -1094,6 +1115,7 @@ impl Renderer {
     ) {
         let start = self.position;
         let hybrid = &self.hybrid;
+        let ahead = self.ahead.as_deref();
         let _request = hybrid
             .as_ref()
             .and_then(|cache| cache.begin_span(self, output.len(), preview));
@@ -1206,6 +1228,7 @@ impl Renderer {
                     tempo,
                     rate: *sample_rate,
                     hybrid: hybrid.as_ref(),
+                    ahead,
                     session_audio: session_audio.as_deref(),
                     silent_monitor_inputs,
                     activity,
@@ -1593,6 +1616,7 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
+        self.fence_ahead();
         self.effects.finish_captures();
         self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
@@ -1611,6 +1635,8 @@ impl Renderer {
         clear_scope_history: bool,
         emit: impl FnMut(SessionTransition),
     ) {
+        self.fence_ahead();
+        self.jump_ahead();
         self.set_sample_phase(phase);
         let session_seek = rolling
             && self
@@ -1684,6 +1710,8 @@ impl Renderer {
     }
 
     fn reset_instruments(&mut self, frame: u64) {
+        self.fence_ahead();
+        self.jump_ahead();
         self.reset_instrument_sources();
         if let Some(midi) = &mut self.midi {
             midi.seek(frame, self.tempo.sample_phase(), false, false);

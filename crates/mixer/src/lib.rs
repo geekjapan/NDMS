@@ -94,6 +94,19 @@ pub struct Sidechain<'a> {
     pub mix: f32,
 }
 
+impl<'a> Sidechain<'a> {
+    /// What an insert without a key receives.
+    pub fn unconnected(silent: &'a [Frame]) -> Self {
+        Self {
+            frames: silent,
+            part: None,
+            connected: false,
+            gain_db: 0.0,
+            mix: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuxInput<'a> {
     pub main: Option<&'a [Frame]>,
@@ -373,16 +386,11 @@ impl Block<'_> {
                     // SAFETY: as above.
                     unsafe { key.render(stages, frames, self.history_offset) };
                 }
-                let key = key.as_ref().map_or(
-                    Sidechain {
-                        frames: self.silent,
-                        part: None,
-                        connected: false,
-                        gain_db: 0.0,
-                        mix: 1.0,
-                    },
-                    |key| key.sidechain(frames),
-                );
+                let key = key
+                    .as_ref()
+                    .map_or(Sidechain::unconnected(self.silent), |key| {
+                        key.sidechain(frames)
+                    });
                 let params = ParameterBlock {
                     lanes,
                     beats: self.beats,
@@ -684,6 +692,13 @@ impl Mixer {
                 }
                 _ => None,
             })
+    }
+
+    /// Whether only the track's own source and inserts shape its signal up to the
+    /// fader. Incoming audio, a key in either direction, latency compensation and
+    /// insert automation all tie the strip to the current block.
+    pub fn is_independent_strip(&self, track: usize) -> bool {
+        self.graph.is_independent_strip(track)
     }
 
     /// Whether the prepared graph has a track or return routed to Cue.
@@ -1211,7 +1226,7 @@ impl<'a> RackKeyBlock<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ParameterBlock<'a> {
     lanes: &'a [automation::ParameterLane],
     beats: &'a [f64],

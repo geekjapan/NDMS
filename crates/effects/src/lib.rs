@@ -682,8 +682,7 @@ impl Effect {
     }
 
     pub fn is_idle(&self) -> bool {
-        !self.actions.as_ref().is_some_and(ActionQueue::is_pending)
-            && self.processor.as_deref().is_none_or(Processor::is_idle)
+        !self.has_pending_action() && self.processor.as_deref().is_none_or(Processor::is_idle)
     }
 
     pub fn tail_frames(&self) -> u64 {
@@ -806,6 +805,11 @@ impl Effect {
         let filter = action::effect_filter(self.id?)?;
         let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
         Some(queue.sender().clone())
+    }
+
+    /// Whether an editor action waits for the next render.
+    pub fn has_pending_action(&self) -> bool {
+        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
     }
 
     pub fn action_sender(&self) -> Option<&ActionSender> {

@@ -684,6 +684,7 @@ pub(super) fn renderer(
         silent_monitor_inputs: Vec::new(),
         hardware_monitor_routes: Vec::new(),
         hybrid: None,
+        ahead: None,
         waves: None,
         worker_pool: None,
         callback_left: 0,

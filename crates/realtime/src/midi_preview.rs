@@ -109,6 +109,13 @@ impl Audio {
         }
     }
 
+    /// Whether sync has something to install or restore.
+    pub(super) fn has_change(&self, available: bool) -> bool {
+        self.pending.slots() > 0
+            || self.original.is_some()
+                && (!available || self.shared.wanted.load(Ordering::Acquire) & 1 == 0)
+    }
+
     pub(super) fn sync(&mut self, stamp: GraphStamp, renderer: &mut Renderer, available: bool) {
         let count = self.pending.slots();
         let wanted = self.shared.wanted.load(Ordering::Acquire);

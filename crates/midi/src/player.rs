@@ -1297,6 +1297,11 @@ impl MidiPlayer {
         matches!(self.sources.get(track), Some(Source::Arrangement))
     }
 
+    /// Whether the track plays the Arrangement and no launch waits for it.
+    pub fn follows_arrangement(&self, track: usize) -> bool {
+        self.arrangement_source(track) && self.launches[track].is_none()
+    }
+
     /// Wrap the Arrangement clock without resetting clip-local phase or held Session voices.
     pub fn wrap_session(&mut self, landing: u64) {
         self.wrap_session_with_phase(landing, 0.0);

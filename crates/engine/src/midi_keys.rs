@@ -178,6 +178,14 @@ impl MidiKeys {
         self.at(target).next().is_some() || self.scales.iter().any(|route| route.target == target)
     }
 
+    /// Whether a note key or a followed scale ties the track to another device.
+    pub fn reaches(&self, track: usize) -> bool {
+        let node = NodeId::Track(track);
+        self.processing_sources().any(|source| source == track)
+            || self.notes.iter().any(|key| key.target.node == node)
+            || self.scales.iter().any(|route| route.target.node == node)
+    }
+
     pub fn prepare_scales(&self, tracks: &mut [crate::TrackSource]) {
         for route in &self.scales {
             let source = route.source;
