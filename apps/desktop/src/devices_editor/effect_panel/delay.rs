@@ -72,9 +72,60 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Time", "Filter", "Loop · Wow"]) {
         1 => filter(ui, panel),
-        _ => repeats(ui, panel),
+        2 => repeats(ui, panel),
+        _ => {
+            repeats(ui, panel);
+            tap_tempo(ui, panel);
+        }
     }
     graph::wet_level(ui, panel.scope);
+}
+
+#[derive(Clone, Copy, Default)]
+struct TapSeries {
+    last: f64,
+    sum: f64,
+    count: u32,
+}
+
+impl TapSeries {
+    fn tap(&mut self, now: f64) -> Option<f64> {
+        let gap = now - self.last;
+        self.last = now;
+        if !(80.0..=2000.0).contains(&gap) {
+            self.sum = 0.;
+            self.count = 0;
+            return None;
+        }
+        self.sum += gap;
+        self.count += 1;
+        Some(self.sum / f64::from(self.count))
+    }
+}
+
+fn tap_tempo(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let button = ui
+        .button("Tap tempo")
+        .on_hover_text("Average taps 80–2000 ms apart");
+    let id = ui.id().with("delay-taps");
+    let now = ui.input(|i| (i.time * 1_000_000.).round() / 1000.);
+    let pressed = (button.is_pointer_button_down_on() || button.clicked())
+        && ui.input(|i| i.pointer.primary_pressed())
+        || (button.clicked() && !button.clicked_by(egui::PointerButton::Primary));
+    let time = ui.data_mut(|data| {
+        let taps = data.get_temp_mut_or_insert_with(id, || TapSeries {
+            last: now,
+            ..Default::default()
+        });
+        if pressed { taps.tap(now) } else { None }
+    });
+    if let Some(ms) = time {
+        panel.set(SYNC, 0.);
+        panel.set(TIME_L, ms / 2000.);
+        if panel.value(LINK) < 0.5 {
+            panel.set(TIME_L + 1, ms / 2000.);
+        }
+    }
 }
 
 struct Repeats {

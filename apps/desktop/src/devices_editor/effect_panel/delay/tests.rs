@@ -374,3 +374,102 @@ fn repeat_train_alternates_and_the_cut_band_matches_first_order_corner_gain() {
     assert!((response(2_000.0, (0.0, 20.0), (0.5, 2_000.0)) + 3.0103).abs() < 1e-4);
     assert_eq!(response(400.0, (0.0, 20.0), (1.0, 20_000.0)), 0.0);
 }
+
+#[test]
+fn taps_average_free_times_in_one_edit_and_preserve_a_linked_right_time() {
+    use super::super::tests::reopen;
+    let ctx = test_context();
+    let mut song = session(3);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    song.apply_manual(song.stamp(), &[set(10, 0.), set(12, 1.)])
+        .unwrap();
+    let original = song.document().manifest().clone();
+    let tap = |song: &ProjectSession, ticks: usize| {
+        for _ in 1..ticks {
+            frame(&ctx, song, vec![]);
+        }
+        let output = frame(&ctx, song, vec![]).0;
+        let pos = text_position(&output.shapes, "Tap tempo");
+        let (_, edits) = frame(
+            &ctx,
+            song,
+            vec![Event::PointerMoved(pos), button(pos, true)],
+        );
+        assert!(frame(&ctx, song, vec![button(pos, false)]).1.is_empty());
+        edits
+    };
+    frame(&ctx, &song, vec![]);
+    assert!(tap(&song, 21).is_empty());
+    let first = tap(&song, 2);
+    song.apply_manual(song.stamp(), &first).unwrap();
+    let after = song.document().manifest().clone();
+    let raw = &after["tracks"][0]["devices"][0]["params"];
+    assert_eq!(raw[0], 0.);
+    for index in [1, 2] {
+        assert!((raw[index].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    }
+    let next = tap(&song, 4);
+    song.apply_manual(song.stamp(), &next).unwrap();
+    let saved = reopen(&song);
+    let row = &saved.document().manifest()["tracks"][0]["devices"][0];
+    for index in [1, 2] {
+        assert!((row["params"][index].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    }
+    let mut delay = Effect::prepare(row, 16_000, 128).unwrap();
+    let mut signal = vec![[0.; 2]; 8192];
+    signal[0] = [0.8; 2];
+    for (i, block) in signal.chunks_mut(128).enumerate() {
+        delay.process(
+            block,
+            ProcessContext {
+                start_frame: (128 * i) as u64,
+                beat: 0.,
+                bpm: 90.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+    for channel in 0..2 {
+        let peak = signal
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[channel].abs().total_cmp(&b[channel].abs()))
+            .unwrap();
+        assert!(peak.1[channel] > 0.7);
+        // The right diffuser is 36 + 61 samples, the shared compensation 32 + 54.
+        assert_eq!(peak.0, [8000, 8011][channel]);
+    }
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &after);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &after);
+    song.apply_manual(song.stamp(), &[set(5, 1.), set(2, 0.73)])
+        .unwrap();
+    assert!(tap(&song, 20).is_empty());
+    let linked = tap(&song, 3);
+    assert!(
+        matches!(&linked[..], [Command::SetDeviceParameter{index:1,value,..}] if (*value-0.25).abs()<1e-6),
+        "{linked:?}"
+    );
+}
+
+#[test]
+fn tap_series_restarts_outside_the_inclusive_80_to_2000_ms_window() {
+    let mut taps = super::TapSeries::default();
+    assert_eq!(taps.tap(79.), None);
+    assert_eq!(taps.tap(159.), Some(80.));
+    assert_eq!(taps.tap(2159.), Some(1040.));
+    assert_eq!(taps.tap(4160.), None);
+    assert_eq!(taps.tap(4480.), Some(320.));
+}
