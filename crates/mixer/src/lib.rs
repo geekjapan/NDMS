@@ -94,6 +94,55 @@ pub enum InstrumentKey<'a> {
     },
 }
 
+/// Independent inserts whose compensated main and detector buffers are ready.
+/// The next wave cannot read these outputs until the batch callback returns.
+pub struct InsertBatch<'a> {
+    stages: &'a mut [Stage],
+    steps: &'a [graph::Step],
+    beats: &'a [f64],
+    silent: &'a [Frame],
+}
+
+impl InsertBatch<'_> {
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub fn get(
+        &mut self,
+        index: usize,
+    ) -> (EffectId, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>) {
+        let stage = &mut self.stages[self.steps[index].index];
+        let graph::Operation::Effect { id, lanes } = &stage.operation else {
+            unreachable!("prepared insert")
+        };
+        let key = stage.key.as_ref().map_or(
+            Sidechain {
+                frames: self.silent,
+                part: None,
+                connected: false,
+                gain_db: 0.0,
+                mix: 1.0,
+            },
+            |key| key.sidechain(self.beats.len()),
+        );
+        (
+            *id,
+            &mut stage.buffer[..self.beats.len()],
+            key,
+            ParameterBlock {
+                lanes,
+                beats: self.beats,
+                rack_keys: &stage.rack_keys,
+            },
+        )
+    }
+}
+
 impl Mixer {
     /// Return the group's nested tracks in document order, independent of audio output routing.
     pub fn group_descendants(&self, group: usize) -> &[usize] {
@@ -376,12 +425,48 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
+        (cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        (sources, source): (
+            &mut S,
+            impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
+        ),
+        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        (before, after, boundary): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, &[Frame]),
+        ),
+    ) {
+        self.process_insert_waves(
+            start_frame,
+            main,
+            (cue, aux),
+            (sources, source),
+            |sources, start, mut batch| {
+                for i in 0..batch.len() {
+                    let (id, buffer, key, params) = batch.get(i);
+                    effects(sources, id, start, buffer, key, params);
+                }
+            },
+            (before, after, boundary),
+        );
+    }
+
+    /// Build the dependency schedule on the control thread. Returns the widest batch.
+    pub fn prepare_insert_waves(&mut self, eligible: impl FnMut(EffectId) -> bool) -> usize {
+        self.graph.prepare_waves(eligible)
+    }
+
+    pub fn process_insert_waves<S: ?Sized>(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
         (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         (sources, mut source): (
             &mut S,
             impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
         ),
-        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        mut effects: impl FnMut(&S, u64, InsertBatch<'_>),
         (mut before, mut after, mut boundary): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
@@ -444,7 +529,13 @@ impl Mixer {
                 elapsed: (pan_elapsed + offset) as f64 + 1.0,
                 duration: pan_len as f64,
             });
-            for i in 0..self.graph.stages.len() {
+            let waves = &self.graph.waves;
+            for position in 0..self.graph.stages.len() {
+                let step = waves.get(position).copied().unwrap_or(graph::Step {
+                    index: position,
+                    count: 1,
+                });
+                let i = step.index;
                 if i == self.graph.cue && !cue_active {
                     continue;
                 }
@@ -522,32 +613,30 @@ impl Mixer {
                 }
                 match operation {
                     graph::Operation::Source(_, node) => boundary(*node, buffer),
-                    graph::Operation::Effect { id, lanes } => {
-                        let sidechain = match key {
-                            Some(key) => key.render(ready, block.len(), history_offset),
-                            None => Sidechain {
-                                frames: silent,
-                                part: None,
-                                connected: false,
-                                gain_db: 0.0,
-                                mix: 1.0,
-                            },
-                        };
+                    graph::Operation::Effect { .. } => {
+                        if let Some(key) = key {
+                            key.render(ready, block.len(), history_offset);
+                        }
                         for (_, key) in rack_keys.iter_mut() {
                             key.render(ready, block.len(), history_offset);
                         }
-                        effects(
-                            sources,
-                            *id,
-                            start,
-                            buffer,
-                            sidechain,
-                            ParameterBlock {
-                                lanes,
-                                beats,
-                                rack_keys,
-                            },
-                        );
+                        if step.count > 0 {
+                            let steps = if step.count == 1 {
+                                std::slice::from_ref(&step)
+                            } else {
+                                &waves[position + 1 - step.count..=position]
+                            };
+                            effects(
+                                sources,
+                                start,
+                                InsertBatch {
+                                    stages: &mut self.graph.stages,
+                                    steps,
+                                    beats,
+                                    silent,
+                                },
+                            );
+                        }
                     }
                     graph::Operation::Fader(fader) => {
                         if let Some(id) = fader.id {

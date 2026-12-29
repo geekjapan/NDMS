@@ -799,3 +799,61 @@ fn a_self_key_is_delayed_for_the_whole_callback() {
     }
     assert!(output.iter().all(|&frame| frame != [0.; 2]));
 }
+
+#[test]
+fn insert_waves_resolve_current_keys_before_reducing_routes_and_feedback() {
+    let doc = document(json!([
+        {"devices":[{"sidechainSource":3}],"cue":true,"sends":[0.2],"sendPre":[true]},
+        {"devices":[{"sidechainSource":0}],"mainOutput":4},
+        {"devices":[{"sidechainSource":3}],"groupId":4,"pan":0.1},
+        {"devices":[{}],"volume":0.8},
+        {"type":3,"devices":[{"sidechainSource":5}]},
+        {"type":2,"returnIndex":0,"devices":[{"sidechainSource":4}]},
+        {"devices":[{}],"sends":[0.2]}
+    ]));
+    let render = |parallel| {
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let mut mixer = Mixer::prepare_inserts(&doc, &tempo, 48_000, 7, |_| 0).unwrap();
+        if parallel {
+            assert!(mixer.prepare_insert_waves(|_| true) >= 2);
+        }
+        let mut widths = vec![];
+        let mut pcm = vec![];
+        let mut taps = vec![];
+        for start in [0, 19, 38] {
+            let mut main = [[0.0; 2]; 19];
+            let mut cue = main;
+            mixer.begin_callback(main.len());
+            mixer.process_insert_waves(
+                start,
+                &mut main,
+                (Some(&mut cue), None),
+                (&mut (), |_, track, start, frames, _, _| {
+                    frames.fill([0.01 * (track + 1) as f32, -(start as f32 + 1.0) * 0.001]);
+                }),
+                |_, _, mut batch| {
+                    widths.push(batch.len());
+                    // Execute in reverse order to expose any dependency within a wave.
+                    for index in (0..batch.len()).rev() {
+                        let (_, frames, key, _) = batch.get(index);
+                        for (out, detector) in frames.iter_mut().zip(key.frames) {
+                            for channel in 0..2 {
+                                out[channel] = out[channel] * 0.7 + detector[channel] * 0.3;
+                            }
+                        }
+                    }
+                },
+                (
+                    |_, _, _| {},
+                    |id, start, frames| taps.push((id, start, frames.to_vec())),
+                    |_, _| {},
+                ),
+            );
+            pcm.extend(main.into_iter().chain(cue).flatten().map(f32::to_bits));
+        }
+        assert_eq!(widths.iter().any(|&width| width > 1), parallel);
+        assert!(pcm.iter().any(|&bits| bits != 0));
+        (pcm, taps)
+    };
+    assert_eq!(render(true), render(false));
+}
