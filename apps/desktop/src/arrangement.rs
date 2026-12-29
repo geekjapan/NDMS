@@ -2530,10 +2530,13 @@ impl Arrangement {
         } else {
             response
         };
+        let mut twice = false;
         if response.clicked() {
             response.request_focus();
             self.header_clicked(ui, song, outline, track);
-            result.selection_detail = Some(SelectionDetail::from_click(&response));
+            let detail = SelectionDetail::from_click(&response);
+            twice = matches!(detail, SelectionDetail::Open);
+            result.selection_detail = Some(detail);
         }
         let menu_targets = response.id.with("track-menu-targets");
         if response.secondary_clicked() {
@@ -2951,7 +2954,7 @@ impl Arrangement {
                     ink,
                 );
             }
-            if response.double_clicked_by(egui::PointerButton::Primary)
+            if twice
                 && !processing_audio
                 && ui
                     .input(|input| input.pointer.interact_pos())
@@ -3012,7 +3015,7 @@ impl Arrangement {
                 line,
                 session,
                 track,
-                track.kind == "MIDI" && !large,
+                matches!(track.kind, "MIDI" | "Audio") && !large,
                 commands,
             );
         }
@@ -3051,7 +3054,7 @@ impl Arrangement {
                 .sense(Sense::hover()),
             );
         }
-        if large && track.kind == "MIDI" {
+        if large && matches!(track.kind, "MIDI" | "Audio") {
             source = Some(Rect::from_min_size(
                 pos2(rect.left() + 12.0, below + 6.0),
                 vec2((content_right - rect.left() - 12.0).min(120.0), 20.0),
@@ -3145,12 +3148,24 @@ impl Arrangement {
         if let Some(picker) = source {
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("header-midi-source", stamp.generation, track.id))
+                    .id_salt(("header-source", stamp.generation, track.id))
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             *ui.spacing_mut() = spacing.clone();
-            midi_source_picker(&mut ui, track, route, session, song, commands);
+            if track.kind == "MIDI" {
+                midi_source_picker(&mut ui, track, route, session, song, commands);
+            } else {
+                crate::browser::record_input_picker(
+                    &mut ui,
+                    session,
+                    (track.id, track.number - 1),
+                    crate::song::array(&session.document().manifest()["tracks"]),
+                    &format!("Record input for {}", track.title),
+                    track_menu.language,
+                    commands,
+                );
+            }
         }
         let last = after_solo.translate(vec2(if show_cue { pitch } else { 0.0 }, 0.0));
         if let Some(linked) = group_link {

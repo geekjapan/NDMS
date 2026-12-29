@@ -257,3 +257,81 @@ fn f0170_double_clicking_the_header_name_renames_and_shift_enter_includes_the_cl
     }
     ui.history_and_save(&before);
 }
+
+#[test]
+fn f0170_an_audio_header_picks_its_record_input_beside_the_levels() {
+    // BuildInputCombo (ArrangementView.cs:3038): the device, Master, then the other tracks.
+    let input = "Record input for Kick";
+    let mut ui = project(54.);
+    let before = ui.manifest().clone();
+    for height in [54., 128.] {
+        set_heights(&mut ui, height);
+        let frame = ui.frame(vec![]);
+        let picker = find(&frame, input).expect("the input in the header");
+        for other in ["Arrangement volume Kick", "Arrangement pan Kick"] {
+            let other = find(&frame, other).unwrap();
+            let shared = picker.intersect(other);
+            assert!(shared.width() <= 0. || shared.height() <= 0., "{height}");
+        }
+        assert!(find(&frame, "Record input for Lead").is_none());
+    }
+    let picker = find(&ui.frame(vec![]), input).unwrap();
+    click(&mut ui, picker.center());
+    ui.frame(vec![]);
+    let choice = find(&ui.frame(vec![]), "Master output").expect("the open list");
+    click(&mut ui, choice.center());
+    assert_eq!(track(&ui, 1)["recordInput"], -1);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_header_levels_follow_automation_until_a_hand_takes_over() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1, "name":"Lead", "volume":1., "pan":0.,
+         "automation":[{"target":0, "points":[
+            {"beat":0, "value":0.25}, {"beat":4, "value":1.25}]}]}
+    ]));
+    set_heights(&mut ui, 100.);
+    ui.app.show_mixer = false;
+    let shown = |frame: &FullOutput| control(frame, VOLUME).1.numeric_value().unwrap();
+    assert!((shown(&ui.frame(vec![])) - 0.25).abs() < 1e-3);
+    ui.app.playback.beat = 2.;
+    let frame = ui.frame(vec![]);
+    assert!((shown(&frame) - 0.75).abs() < 1e-3);
+
+    let bar = find(&frame, VOLUME).unwrap();
+    let from = bar.left_center() + vec2(4., 0.);
+    let to = from + vec2(bar.width() / 3., 0.);
+    ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+    ui.frame(vec![Event::PointerMoved(to)]);
+    ui.frame(vec![pointer(to, false)]);
+    let volume = track(&ui, 0)["volume"].as_f64().unwrap();
+    assert!((volume - 1.25).abs() < 1e-3, "{volume}");
+    assert!(ui.workspace().session.has_automation_overrides());
+    ui.app.playback.beat = 0.;
+    assert!((shown(&ui.frame(vec![])) - 1.25).abs() < 1e-3);
+}
+
+#[test]
+fn f0170_keys_and_assistive_tools_change_the_header_levels() {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+    let mut ui = project(54.);
+    let request = |ui: &mut Harness, label: &str, action, data| {
+        let target = control(&ui.frame(vec![]), label).0;
+        ui.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data,
+        })]);
+    };
+    let level = |ui: &Harness, key: &str| track(ui, 0)[key].as_f64().unwrap();
+    let value = Some(ActionData::NumericValue(0.25));
+    request(&mut ui, VOLUME, Action::SetValue, value);
+    assert!((level(&ui, "volume") - 0.25).abs() < 1e-3);
+    request(&mut ui, VOLUME, Action::Increment, None);
+    assert!((level(&ui, "volume") - 0.26).abs() < 1e-3);
+    request(&mut ui, PAN, Action::Focus, None);
+    ui.frame(vec![]);
+    ui.frame(vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+    assert!((level(&ui, "pan") + 0.01).abs() < 1e-3);
+}
