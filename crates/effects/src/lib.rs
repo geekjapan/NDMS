@@ -251,6 +251,9 @@ pub trait Processor: Send + std::any::Any {
     fn capture_active(&self) -> bool {
         false
     }
+    /// Start a call of the engine, once its lanes are set. Nota decides here whether the call
+    /// hands notes to a device.
+    fn begin_call(&mut self) {}
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
 
@@ -844,6 +847,13 @@ impl Effect {
     pub fn set_bar_numerator(&mut self, numerator: u32) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_bar_numerator(numerator);
+        }
+    }
+
+    /// Start a call of the engine, once its lanes are set.
+    pub fn begin_call(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.begin_call();
         }
     }
 

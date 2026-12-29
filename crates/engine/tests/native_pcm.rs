@@ -855,3 +855,157 @@ fn linear_phase_eq_lanes_match_nota_pcm() {
         },
     ]);
 }
+
+const STEPS: [f32; 8] = [1.0, 0.2, 0.7, 0.0, 1.0, 0.4, 0.1, 0.9];
+
+fn shutter(changed: &[(usize, f32)]) -> Value {
+    let mut params = device_params(19, changed);
+    params[28..36].copy_from_slice(&STEPS);
+    json!({"builtinKind":19, "params":params})
+}
+
+/// `first` until frame 743, `second` for 9000 frames, then `third`.
+fn steps(first: f32, second: f32, third: f32) -> Value {
+    let [on, off] = [743.0, 9743.0].map(|frame| frame / 24_000.0);
+    json!([
+        {"beat":0, "value":first, "curve":0},
+        {"beat":on, "value":first, "curve":0}, {"beat":on, "value":second, "curve":0},
+        {"beat":off, "value":second, "curve":0}, {"beat":off, "value":third, "curve":0}
+    ])
+}
+
+fn keys() -> Value {
+    let notes: Vec<_> = [
+        (60, 0.01, 0.2, 0.8),
+        (67, 0.13, 0.4, 0.9),
+        (72, 0.47, 0.6, 0.8),
+        (64, 1.1, 1.5, 0.7),
+    ]
+    .map(|(pitch, start, length, velocity)| {
+        json!({"pitch":pitch, "start":start, "length":length, "velocity":velocity})
+    })
+    .into();
+    json!({
+        "type":1, "volume":1, "pan":0, "instrument":{"kind":0},
+        "midiClips":[{"startBeat":0, "lengthBeats":4, "notes":notes}]
+    })
+}
+
+fn song(tracks: Value) -> Value {
+    json!({
+        "formatVersion":39, "mixer":{"panLaw":"balance"}, "transport":{"bpm":120}, "master":{},
+        "tracks":tracks
+    })
+}
+
+// Shutter.h 150-160 and Device.h 155. Nota decides once per call, after its lanes are set, if
+// the call hands notes to the pattern. A keyed Shutter hears the sound and the notes of its key.
+#[test]
+fn notes_restart_a_moving_shutter_pattern_like_nota() {
+    let owner = |target: f32, retrigger: f32, parameter: u32, points: Value| {
+        let mut track = keys();
+        track["devices"] = json!([shutter(&[
+            (0, 0.0),
+            (16, target),
+            (17, 0.0),
+            (18, 1.0),
+            (20, 0.1),
+            (22, 0.0),
+            (24, retrigger),
+        ])]);
+        track["automation"] = json!([
+            {"target":2, "deviceIndex":0, "paramIndex":parameter, "points":points}
+        ]);
+        song(json!([track]))
+    };
+    let keyed = |retrigger: f32, automation: Value| {
+        let mut device = shutter(&[
+            (0, 0.7),
+            (16, 0.5),
+            (17, 0.0),
+            (18, 0.6),
+            (20, 0.1),
+            (22, 0.0),
+            (24, retrigger),
+        ]);
+        device["sidechainSource"] = json!(0);
+        song(json!([keys(), {
+            "type":0, "volume":1, "pan":0,
+            "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+            "devices":[device], "automation":automation
+        }]))
+    };
+    let retrigger = steps(0.0, 1.0, 0.0);
+    let target = steps(0.0, 0.5, 0.0);
+    let cases: [(&str, Value, usize, Expected); 6] = [
+        (
+            "restart moves",
+            owner(0.5, 0.0, 24, retrigger.clone()),
+            1024,
+            &[
+                (3774, [0.095602065, 0.095602065]),
+                (5275, [-0.059460156, -0.059460156]),
+                (9536, [0.039366104, 0.039366104]),
+            ],
+        ),
+        (
+            "restart moves",
+            owner(0.5, 0.0, 24, retrigger.clone()),
+            CALL,
+            &[
+                (3085, [-0.032889076, -0.032889076]),
+                (6131, [-0.017750429, -0.017750429]),
+                (9169, [0.019464586, 0.019464586]),
+            ],
+        ),
+        (
+            "target moves",
+            owner(0.0, 1.0, 16, target.clone()),
+            1024,
+            &[
+                (6475, [0.013366824, 0.013366824]),
+                (8067, [0.013236613, 0.013236613]),
+                (9658, [0.03904725, 0.03904725]),
+            ],
+        ),
+        (
+            "target moves",
+            owner(0.0, 1.0, 16, target),
+            CALL,
+            &[
+                (4141, [0.023943266, 0.023943266]),
+                (6720, [0.013224897, 0.013224897]),
+                (9169, [0.039668247, 0.039668247]),
+            ],
+        ),
+        (
+            "keyed",
+            keyed(1.0, json!([])),
+            1024,
+            &[
+                (1501, [0.03681484, 0.069960445]),
+                (3002, [-0.00089002214, 0.13445452]),
+            ],
+        ),
+        (
+            "keyed, restart moves",
+            keyed(
+                0.0,
+                json!([{"target":2, "deviceIndex":0, "paramIndex":24, "points":retrigger}]),
+            ),
+            1024,
+            &[
+                (1501, [0.03681484, 0.069960445]),
+                (4322, [0.1833806, 0.11156513]),
+            ],
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, song, call, expected)| {
+            let pcm = play(song, RATE, expected.last().unwrap().0, *call);
+            wrong_frames(&format!("{name}, call {call}"), expected, pcm)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

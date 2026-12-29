@@ -699,6 +699,15 @@ impl AudioRack {
         }
     }
 
+    /// Start a call of the engine, once its lanes are set.
+    pub fn begin_call(&mut self) {
+        for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {
+            if let AudioChild::Effect(effect) = device {
+                effect.begin_call();
+            }
+        }
+    }
+
     /// Set the signature's numerator for the next processing span.
     pub fn set_bar_numerator(&mut self, numerator: u32) {
         for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {

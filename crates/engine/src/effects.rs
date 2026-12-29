@@ -88,6 +88,14 @@ impl Insert {
         }
     }
 
+    fn begin_call(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.begin_call(),
+            Self::Rack(rack) => rack.begin_call(),
+            _ => {}
+        }
+    }
+
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
             Self::OnWorker { .. } => false,
@@ -1522,6 +1530,11 @@ impl Effects {
                     }
                     _ => {}
                 }
+            }
+            // Nota sets every control at the start of a call before it plans the call
+            // (EngineAutomation.cpp 185-204).
+            if frame == segment.start {
+                effect.begin_call();
             }
             if self.offline {
                 match effect {
