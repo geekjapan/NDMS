@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use super::BrowserTarget;
 use crate::{
-    Action, arrangement::Arrangement, editor::articulation, freeze, settings::Language, theme,
+    Action, arrangement::Arrangement, editor::articulation, freeze, settings::Language,
+    song::track_title, theme,
 };
 
 pub(crate) struct Controls<'a> {
@@ -24,10 +25,42 @@ pub(crate) struct Controls<'a> {
 
 #[derive(Default)]
 pub(super) struct State {
-    name: Option<(Stamp, TrackId, String)>,
+    name: Option<NameEdit>,
+}
+
+struct NameEdit {
+    stamp: Stamp,
+    track: TrackId,
+    shown: String,
+    text: String,
+    automatic: bool,
+}
+
+impl NameEdit {
+    fn changed(&self) -> bool {
+        let trimmed = self.text.trim();
+        self.text != self.shown && trimmed != self.shown && !(self.automatic && trimmed.is_empty())
+    }
 }
 
 impl State {
+    pub(super) fn finish_name(&mut self, target: &BrowserTarget<'_>) -> Option<Command> {
+        let edit = self.name.take()?;
+        if target.blocked || edit.stamp != target.session.stamp() || !edit.changed() {
+            return None;
+        }
+        let track = edit.track;
+        let name = edit.text.trim();
+        Some(if name.is_empty() {
+            Command::ResetTrackName { track }
+        } else {
+            Command::RenameTrack {
+                track,
+                name: name.to_owned(),
+            }
+        })
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -39,6 +72,11 @@ impl State {
         let manifest = session.document().manifest();
         ui.label(theme::strong("Track inspector", 15.0));
         let mut commands = Vec::new();
+        if self.name.as_ref().is_some_and(|edit| {
+            target.blocked || edit.stamp != stamp || Some(edit.track) != target.selected_track
+        }) {
+            commands.extend(self.finish_name(target));
+        }
         let Some((track, index)) = target
             .selected_track
             .and_then(|track| session.track_index(track).map(|index| (track, index)))
@@ -57,18 +95,6 @@ impl State {
             .expect("selected track has a row");
         let node = &tracks[index];
         let kind = node["type"].as_u64().unwrap_or(0);
-        if self
-            .name
-            .as_ref()
-            .is_none_or(|(saved, owner, _)| *saved != stamp || *owner != track)
-        {
-            self.name = Some((
-                stamp,
-                track,
-                node["name"].as_str().unwrap_or_default().to_owned(),
-            ));
-        }
-        let (_, _, name) = self.name.as_mut().expect("track name has an owner");
         ui.label(theme::secondary(match kind {
             0 => "Audio track",
             1 => "Instrument track",
@@ -80,22 +106,30 @@ impl State {
             .id_salt(("browser track", track))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!target.blocked, |ui| {
+                    let edit = self.name.get_or_insert_with(|| {
+                        let shown = track_title(node, index);
+                        NameEdit {
+                            stamp,
+                            track,
+                            text: shown.clone(),
+                            shown,
+                            automatic: node["name"].as_str().is_none_or(|s| s.trim().is_empty()),
+                        }
+                    });
                     let label = ui.label("Track name");
-                    theme::text_edit(
+                    let field = theme::text_edit(
                         ui,
-                        egui::TextEdit::singleline(name)
+                        egui::TextEdit::singleline(&mut edit.text)
                             .id_salt(("browser track name", track))
-                            .hint_text(format!("Track {}", index + 1))
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(label.id);
-                    let can_rename = !name.trim().is_empty()
-                        && name.trim() != node["name"].as_str().unwrap_or_default();
-                    if ui.add_enabled(can_rename, Button::new("Rename")).clicked() {
-                        commands.push(Command::RenameTrack {
-                            track,
-                            name: name.trim().to_owned(),
-                        });
+                    let rename = ui.add_enabled(edit.changed(), Button::new("Rename"));
+                    if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        self.name = None;
+                    } else if field.lost_focus() || rename.clicked() {
+                        commands.extend(self.finish_name(target));
                     }
                     ui.horizontal_wrapped(|ui| {
                         for (field, label) in [("mute", "Mute"), ("solo", "Solo"), ("armed", "Arm")]
@@ -117,8 +151,7 @@ impl State {
                             .as_ref()
                             .map_or(&fallback, |controls| &controls.cue_output);
                         if cue_output.show_track_keys(tracks) {
-                            let fallback_name = format!("Track {}", index + 1);
-                            let name = track_name(node, &fallback_name);
+                            let name = track_title(node, index);
                             ui.add_enabled_ui(
                                 controls.as_ref().is_none_or(|controls| controls.can_edit),
                                 |ui| {
@@ -126,7 +159,7 @@ impl State {
                                         ui,
                                         [24.0, 24.0],
                                         track,
-                                        name,
+                                        &name,
                                         node["cue"] == true,
                                         &mut commands,
                                     );
@@ -261,7 +294,7 @@ fn record_input_choices(
         .filter(|&source| source >= 2)
         .and_then(|source| usize::try_from(source - 2).ok())
         .filter(|&source| source != index)
-        .and_then(|source| tracks.get(source));
+        .filter(|&source| source < tracks.len());
     let hardware = crate::record::hardware_channels(node).ok();
     let caption = match source {
         Some(0) => layout
@@ -269,11 +302,10 @@ fn record_input_choices(
             .map(|(layout, (first, width))| layout.track_caption(first, width, language))
             .unwrap_or_else(|| "Hardware channels".into()),
         Some(-1) => "Master output".into(),
-        Some(recorded) if recorded >= 2 => source_track
-            .map_or("Unavailable track", |track| {
-                track_name(track, "Track output")
-            })
-            .into(),
+        Some(recorded) if recorded >= 2 => source_track.map_or_else(
+            || "Unavailable track".into(),
+            |row| track_title(&tracks[row], row),
+        ),
         _ => "Unavailable input".into(),
     };
 
@@ -323,11 +355,10 @@ fn record_input_choices(
             pick = Some(RecordInput::Master);
         }
         for (row, source_track) in tracks.iter().enumerate().filter(|(row, _)| *row != index) {
-            let fallback = format!("Track {}", row + 1);
             if ui
                 .selectable_label(
                     source == Some(row as i64 + 2),
-                    track_name(source_track, &fallback),
+                    track_title(source_track, row),
                 )
                 .clicked()
                 && let Some(source) = session.track_id(row)
@@ -404,9 +435,8 @@ fn midi_input(
                     continue;
                 };
                 let mut selected = sources.contains(&id);
-                let fallback = format!("Track {}", row + 1);
                 if ui
-                    .checkbox(&mut selected, track_name(source, &fallback))
+                    .checkbox(&mut selected, track_title(source, row))
                     .changed()
                 {
                     if selected {

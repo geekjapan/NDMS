@@ -185,7 +185,7 @@ fn platform_dirs(_home: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
     (None, None)
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(all(test, unix), target_os = "linux"))]
 fn xdg_file(home: Option<&Path>, config_home: Option<&Path>) -> Option<PathBuf> {
     config_home
         .filter(|path| path.is_absolute())
@@ -194,7 +194,7 @@ fn xdg_file(home: Option<&Path>, config_home: Option<&Path>) -> Option<PathBuf> 
         .map(|config| config.join("user-dirs.dirs"))
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(all(test, unix), target_os = "linux"))]
 fn xdg_base(content: &str, key: &str, home: Option<&Path>) -> Option<PathBuf> {
     let value = content.lines().find_map(|line| {
         let (name, value) = line.trim().split_once('=')?;
@@ -287,7 +287,7 @@ fn mounted_volumes(info: &str) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -309,7 +309,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn f2085_localized_known_directories_and_xdg_paths() {
         let home = Path::new("/fixture/home");
         let config = xdg_file(Some(home), Some(Path::new("/fixture/config"))).unwrap();

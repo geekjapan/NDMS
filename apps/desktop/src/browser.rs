@@ -1161,6 +1161,9 @@ impl BrowserState {
                     } else {
                         show_tab(ui);
                     }
+                    if self.tab != Tab::TrackInspector {
+                        commands.extend(self.track_inspector.finish_name(&target));
+                    }
                     if preview_tab && !target.blocked && commands.is_empty() {
                         self.select_preview_row(
                             ui,
@@ -1326,7 +1329,7 @@ impl BrowserState {
             "Search files and tags",
             0.0,
         );
-        self.files.scroll_to_top |= search.changed();
+        let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
             Mode::Browse
         } else {
@@ -1346,7 +1349,7 @@ impl BrowserState {
                     .changed()
             {
                 self.dirty = true;
-                self.files.scroll_to_top = true;
+                filter_changed = true;
             }
         });
         if mode != self.files.mode {
@@ -1380,10 +1383,11 @@ impl BrowserState {
             if (!self.library.is_empty() || self.index.filtered())
                 && self.index.controls(ui, session.document(), start_beat)
             {
-                self.files.scroll_to_top = true;
+                filter_changed = true;
             }
             self.index.status(ui);
         });
+        self.files.scroll_to_top |= filter_changed;
         let key = self.files.key.take();
         let mut focus_list = std::mem::take(&mut self.files.focus_list);
         let query = normalize(&self.query);
@@ -1496,6 +1500,10 @@ impl BrowserState {
                 .iter()
                 .position(|row| row.path == path && row.selectable())
         });
+        let filtered_out = filter_changed
+            && current.is_none()
+            && self.selected.is_some()
+            && self.selected == self.files.cursor;
         let project_file = self
             .files
             .project_source
@@ -1897,7 +1905,7 @@ impl BrowserState {
             self.files.scroll_to_top = true;
             self.query.clear();
         }
-        if clear_selection {
+        if clear_selection || (filtered_out && selection.is_none()) {
             self.files.cursor = None;
             self.select_sample(None);
         } else if let Some((path, file)) = selection {
@@ -2464,14 +2472,21 @@ impl BrowserState {
             })
             .map(|path| audition::SampleInput::new(path.clone()).name());
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding.x = 4.;
+            let action = if playing { "Stop" } else { "Play" };
+            let label = format!("{action} preview");
             let button = ui.add_enabled(
                 !blocked && (playing || current.is_some()),
-                theme::quiet_button(if playing {
-                    "Stop preview"
+                theme::quiet_button(if ui.available_width() < 180. {
+                    action
                 } else {
-                    "Play preview"
+                    &label
                 }),
             );
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), &label)
+            });
             if crate::workspace_ui::project_focus(ui, button).clicked() || space {
                 if playing {
                     self.requests.push(Request::StopAudition);
@@ -2480,18 +2495,11 @@ impl BrowserState {
                         .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
                 }
             }
-            let auto = ui
-                .checkbox(&mut preferences.auto, "Auto")
-                .on_hover_text("Play when selecting a preset");
-            auto.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
-                    auto.enabled(),
-                    preferences.auto,
-                    "Auto preview",
-                )
-            });
-            self.dirty |= crate::workspace_ui::project_focus(ui, auto).changed();
+            self.dirty |= sample_player::auto_button(
+                ui,
+                &mut preferences.auto,
+                "Play when selecting a preset",
+            );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
                 self.audition.as_ref().and_then(Audition::voice),
@@ -4803,8 +4811,63 @@ mod tests {
         }
     }
 
+    pub(super) fn write_test_wav(
+        path: &Path,
+        rate: u32,
+        channels: u16,
+        tag: u16,
+        depth: u16,
+        data: &[u8],
+    ) {
+        let align = channels * (depth / 8);
+        let bytes = u32::try_from(data.len()).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes + bytes % 2).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0");
+        wav.extend(tag.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(align)).to_le_bytes());
+        wav.extend(align.to_le_bytes());
+        wav.extend(depth.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        wav.extend(data);
+        if bytes % 2 == 1 {
+            wav.push(0);
+        }
+        fs::write(path, wav).unwrap();
+    }
+
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
+        check_local_drop(|audio, path| audio.write_wav(path).unwrap());
+    }
+
+    #[test]
+    fn a_local_drop_keeps_pcm8_and_float64_samples_through_history_and_save() {
+        check_local_drop(|audio, path| {
+            write_test_wav(
+                path,
+                audio.sample_rate,
+                2,
+                1,
+                8,
+                &[160, 96, 112, 144, 136, 120],
+            );
+        });
+        check_local_drop(|audio, path| {
+            let bytes: Vec<_> = audio
+                .frames
+                .iter()
+                .flatten()
+                .flat_map(|&sample| f64::from(sample).to_le_bytes())
+                .collect();
+            write_test_wav(path, audio.sample_rate, 2, 3, 64, &bytes);
+        });
+    }
+
+    fn check_local_drop(write: impl FnOnce(&Audio, &Path)) {
         let temp = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = library.path().canonicalize().unwrap();
@@ -4814,7 +4877,8 @@ mod tests {
             sample_rate: 48_000,
             frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
         };
-        audio.write_wav(&source).unwrap();
+        write(&audio, &source);
+        let original = fs::read(&source).unwrap();
         let ctx = Context::default();
         theme::install_offscreen(&ctx, false);
         let mut desktop = crate::Desktop::empty(None, Vec::new());
@@ -4939,6 +5003,7 @@ mod tests {
                 .contains("changed before import")
         );
         assert_eq!(session.stamp(), current);
+        assert_eq!(fs::read(&source).unwrap(), original);
         fs::remove_file(&source).unwrap();
         let sample = reopened
             .resolve_sample(clip["sample"].as_str().unwrap())
@@ -4957,12 +5022,15 @@ mod tests {
             restarted.preferences.recent[0].file_name().unwrap(),
             "パルス.wav"
         );
+        let imported = session.document().manifest().clone();
         session.undo(current).unwrap();
         assert!(
             session.document().manifest()["tracks"][1]["audioClips"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
         );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &imported);
     }
 
     #[test]

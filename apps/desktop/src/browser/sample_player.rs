@@ -53,6 +53,38 @@ impl Preferences {
         &mut self,
         ui: &mut Ui,
         voice: Option<&SamplePreview>,
+        mut spectrum: Option<&mut bool>,
+    ) -> bool {
+        let room = ui.available_size_before_wrap().x;
+        let toggles = if spectrum.is_some() { 98. } else { 46. };
+        let fold_toggles = room < toggles + 26.;
+        let mut changed = false;
+        if !fold_toggles {
+            changed |= self.toggles(ui, voice, spectrum.take());
+        }
+        if room >= toggles + 126. {
+            changed |= self.volume_slider(ui, voice, 64.);
+        } else {
+            let speaker = volume_button(ui, self.volume());
+            egui::Popup::menu(&speaker)
+                .align(egui::RectAlign::TOP_START)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    changed |= self.volume_slider(ui, voice, 110.);
+                    if fold_toggles {
+                        ui.horizontal(|ui| {
+                            changed |= self.toggles(ui, voice, spectrum);
+                        });
+                    }
+                });
+        }
+        changed
+    }
+
+    fn toggles(
+        &mut self,
+        ui: &mut Ui,
+        voice: Option<&SamplePreview>,
         spectrum: Option<&mut bool>,
     ) -> bool {
         use crate::workspace_ui::project_focus;
@@ -76,25 +108,94 @@ impl Preferences {
                 changed = true;
             }
         }
+        changed
+    }
+
+    fn volume_slider(&mut self, ui: &mut Ui, voice: Option<&SamplePreview>, width: f32) -> bool {
         let mut volume = self.volume();
-        ui.spacing_mut().slider_width = 64.0;
+        ui.spacing_mut().slider_width = width;
         let slider = ui.add(
             egui::Slider::new(&mut volume, 0.0..=1.0)
                 .text("Volume")
                 .show_value(false),
         );
-        if slider
-            .on_hover_text(format!("Preview volume · {:.1} dB", 40.0 * volume.log10()))
-            .changed()
-        {
+        let changed = slider.on_hover_text(volume_hint(volume)).changed();
+        if changed {
             self.volume = volume;
             if let Some(voice) = voice {
                 voice.set_gain(self.gain());
             }
-            changed = true;
         }
         changed
     }
+}
+
+fn volume_hint(volume: f32) -> String {
+    format!("Preview volume · {:.1} dB", 40. * volume.log10())
+}
+
+fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
+    let button = ui
+        .add_sized([24., 24.], egui::Button::new(""))
+        .on_hover_text(volume_hint(volume));
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), "Preview volume")
+    });
+    let center = button.rect.center();
+    let color = ui.style().interact(&button).text_color();
+    ui.painter().rect_filled(
+        Rect::from_center_size(center - vec2(5., 0.), vec2(4., 5.)),
+        0.,
+        color,
+    );
+    let points = [(-5., -2.), (0., -6.), (0., 6.), (-5., 2.)];
+    ui.painter().add(egui::Shape::convex_polygon(
+        points
+            .into_iter()
+            .map(|(x, y)| center + vec2(x, y))
+            .collect(),
+        color,
+        Stroke::NONE,
+    ));
+    let stroke = Stroke::new(1.5, color);
+    if volume > 0. {
+        for r in [3., 6.] {
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + vec2(r, -r * 0.65),
+                    center + vec2(r + 1., 0.),
+                    center + vec2(r, r * 0.65),
+                ],
+                stroke,
+            ));
+        }
+    } else {
+        ui.painter()
+            .line_segment([center + vec2(2., 3.), center + vec2(7., -3.)], stroke);
+    }
+    crate::workspace_ui::project_focus(ui, button)
+}
+
+pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str) -> bool {
+    let caption = if ui.available_size_before_wrap().x < 270. {
+        "●"
+    } else {
+        "Auto"
+    };
+    let button = ui.selectable_label(*auto, caption).on_hover_text(hint);
+    button.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            button.enabled(),
+            *auto,
+            "Auto preview",
+        )
+    });
+    if crate::workspace_ui::project_focus(ui, button).clicked() {
+        *auto = !*auto;
+        return true;
+    }
+    false
 }
 
 #[derive(Default)]
@@ -174,10 +275,12 @@ impl Sample {
         let rate = rate.trim_end_matches(".0");
         let depth = match encoding {
             None => "",
+            Some(WavEncoding::Pcm8) => "8-bit · ",
             Some(WavEncoding::Pcm16) => "16-bit · ",
             Some(WavEncoding::Pcm24) => "24-bit · ",
             Some(WavEncoding::Pcm32) => "32-bit · ",
             Some(WavEncoding::Float32) => "32-bit float · ",
+            Some(WavEncoding::Float64) => "64-bit float · ",
         };
         let layout = if channels == 1 { "M" } else { "S" };
         Ok(Self {
@@ -348,28 +451,28 @@ impl Player {
             self.play_at(fraction);
         }
         let mut dirty = false;
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding.x = 4.;
             let label = if self.playing() { "Stop" } else { "Play" };
             if ui.add(theme::quiet_button(label)).clicked() {
                 self.toggle();
             }
-            ui.label(theme::secondary(match &self.sample {
-                Some(sample) => format!(
-                    "{} / {}",
-                    clock(self.position().unwrap_or(0.0)),
-                    format_clock(sample.waveform.frame_count * 100 / u64::from(sample.rate))
-                ),
-                None if self.error.is_none() => "Loading audio…".into(),
-                None => "—".into(),
-            }));
-            if ui
-                .selectable_label(preferences.auto, "Auto")
-                .on_hover_text("Play when selecting a sample")
-                .clicked()
-            {
-                preferences.auto = !preferences.auto;
-                dirty = true;
+            let room = ui.available_width();
+            if room >= 118. {
+                let now = clock(self.position().unwrap_or(0.));
+                let time = match &self.sample {
+                    Some(sample) if room >= 365. => format!(
+                        "{now} / {}",
+                        format_clock(sample.waveform.frame_count * 100 / u64::from(sample.rate))
+                    ),
+                    Some(_) => now,
+                    None if self.error.is_none() => "Loading…".into(),
+                    None => "—".into(),
+                };
+                ui.label(theme::secondary(time));
             }
+            dirty |= auto_button(ui, &mut preferences.auto, "Play when selecting a sample");
             dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum);
         });
         if let Some(sample) = &self.sample {
@@ -635,6 +738,25 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         audio.write_pcm16(&path).unwrap();
         show("0.99 s · 44.1k · 16-bit · S");
+        for (tag, depth, impulse, silence, expected) in [
+            (1_u16, 8_u16, vec![192], 128, "0.99 s · 44.1k · 8-bit · M"),
+            (
+                3,
+                64,
+                0.5_f64.to_le_bytes().to_vec(),
+                0,
+                "0.99 s · 44.1k · 64-bit float · M",
+            ),
+        ] {
+            let mut data = vec![silence; impulse.len() * 44_098];
+            data.extend(impulse);
+            crate::browser::tests::write_test_wav(&path, 44_100, 1, tag, depth, &data);
+            show(expected);
+            let mut preview = ndms_import::Preview::open(&path).unwrap();
+            assert_eq!(preview.metadata().frames, Some(44_099));
+            assert_eq!(preview.read_frames(44_097, 4).unwrap(), [[0.; 2], [0.5; 2]]);
+            assert_eq!(preview.read_frames(0, 1).unwrap(), [[0.; 2]]);
+        }
         assert_eq!(clock(59.9999), "59.99");
         assert_eq!(clock(60.0), "1:00.00");
         assert_eq!(clock(120.019), "2:00.01");
@@ -833,6 +955,117 @@ mod tests {
         assert!(player.playing());
         player.stop();
         assert!(player.play_from.is_none());
+    }
+
+    #[test]
+    fn narrow_preview_volume_popup_keeps_controls_reachable_and_saves_on_both_tabs() {
+        use super::super::BrowserState;
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        let (scratch, path) = write_sample(8_000, 1);
+        let mut browser = BrowserState::default();
+        browser.configure(Some(scratch.path().into()));
+        browser.sample_player.sample =
+            Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap());
+        let mut session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        let stamp = session.stamp();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        for (files, width, value) in [(true, 110., 0.25), (false, 186., 0.5)] {
+            let mut draw = |events| {
+                let frame = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            ui.add_space(180.);
+                            ui.allocate_ui(vec2(width, 360.), |ui| {
+                                if files {
+                                    browser.show_sample_details(
+                                        ui,
+                                        &session,
+                                        None,
+                                        0.,
+                                        path.clone(),
+                                    );
+                                } else {
+                                    browser.show_preset_preview(ui, stamp.generation, false);
+                                }
+                            });
+                        });
+                    },
+                );
+                browser.pump(&ctx, &mut session, None, 0.).unwrap();
+                frame.platform_output.accesskit_update.unwrap().nodes
+            };
+            let nodes = draw(vec![]);
+            let bounds = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"))
+                    .1
+                    .bounds()
+                    .unwrap()
+            };
+            let speaker = bounds("Preview volume");
+            let play = bounds(if files { "Play" } else { "Play preview" });
+            assert!(speaker.x1 - play.x0 <= f64::from(width));
+            assert!(speaker.y0 < play.y1 && bounds("Auto preview").y0 < play.y1);
+            assert!(!nodes.iter().any(|(_, node)| node.role() == Role::Slider));
+            let pos = pos2(
+                ((speaker.x0 + speaker.x1) * 0.5) as f32,
+                ((speaker.y0 + speaker.y1) * 0.5) as f32,
+            );
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![Event::PointerMoved(pos), click(true)]);
+            draw(vec![click(false)]);
+            let popup = draw(vec![]);
+            let (slider, node) = popup
+                .iter()
+                .find(|(_, n)| n.role() == Role::Slider)
+                .expect("volume fader");
+            assert!(node.bounds().unwrap().width() >= 110.);
+            assert!(
+                node.bounds().unwrap().y1 <= speaker.y0,
+                "fader {:?} should open above speaker {speaker:?}",
+                node.bounds()
+            );
+            for label in ["Loop", "WAVE"] {
+                assert!(
+                    popup.iter().any(|(_, node)| node.label() == Some(label)),
+                    "lost {label}"
+                );
+            }
+            draw(vec![Event::AccessKitActionRequest(ActionRequest {
+                target: *slider,
+                action: Action::SetValue,
+                data: Some(ActionData::NumericValue(value)),
+            })]);
+            draw(vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert!(
+                !draw(vec![])
+                    .iter()
+                    .any(|(_, node)| node.role() == Role::Slider)
+            );
+            let mut reopened = BrowserState::default();
+            reopened.configure(Some(scratch.path().into()));
+            assert_eq!(reopened.preferences.sample_player.volume(), value as f32);
+            assert_eq!(session.stamp(), stamp);
+        }
     }
 
     #[test]

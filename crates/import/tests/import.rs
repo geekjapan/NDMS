@@ -341,6 +341,71 @@ fn rejects_empty_unsupported_and_truncated_inputs_without_staging_output() {
 }
 
 #[test]
+fn rf64_preview_uses_ds64_for_metadata_seek_and_decode_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rf64.bin");
+    let header = |frames: u64| {
+        let mut bytes = b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0".to_vec();
+        bytes.extend((frames + 72).to_le_bytes());
+        bytes.extend(frames.to_le_bytes());
+        bytes.extend(frames.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(b"fmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend(8000_u32.to_le_bytes());
+        bytes.extend(8000_u32.to_le_bytes());
+        bytes.extend(b"\x01\0\x08\0data\xff\xff\xff\xff");
+        bytes
+    };
+    let mut bytes = header(4);
+    bytes.extend([0, 128, 192, 255]);
+    fs::write(&path, &bytes).unwrap();
+    let decoded = ndms_import::decode_preview(&path, 4, || false).unwrap();
+    assert_eq!(decoded.wav_encoding, Some(ndms_media::WavEncoding::Pcm8));
+    assert_eq!(
+        decoded.audio.frames,
+        [[-1.; 2], [0.; 2], [0.5; 2], [127. / 128.; 2]]
+    );
+    for (offset, value) in [
+        (0, 0),
+        (4, 0),
+        (12, 0),
+        (16, 16),
+        (20, 0),
+        (28, 5),
+        (36, 2),
+        (44, 1),
+        (76, 1),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        fs::write(&path, bad).unwrap();
+        assert!(
+            Preview::open(&path).is_err(),
+            "accepted RF64 edit at {offset}"
+        );
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        let frames = (1_u64 << 32) + 2;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&header(frames)).unwrap();
+        file.seek(SeekFrom::Start(frames + 78)).unwrap();
+        file.write_all(&[128, 192]).unwrap();
+        drop(file);
+        let mut preview = Preview::open(&path).unwrap();
+        assert_eq!(preview.metadata().frames, Some(frames));
+        assert_eq!(
+            preview.read_frames(frames - 2, 10).unwrap(),
+            [[0.; 2], [0.5; 2]]
+        );
+        assert!(matches!(
+            ndms_import::decode_preview(&path, 1024, || false),
+            Err(ImportError::TooLarge)
+        ));
+    }
+}
+
+#[test]
 fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("long.audio");

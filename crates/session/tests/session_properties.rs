@@ -20,6 +20,49 @@ fn project(tracks: Value) -> ProjectDocument {
 }
 
 #[test]
+fn reset_track_name_is_local_only_and_preserves_history_when_already_automatic() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0, "name":"  Manual  ", "extra":42}, {"type":1}
+    ])));
+    let track = session.track_id(0).unwrap();
+    let original = session.document().manifest().clone();
+    let before = session.stamp();
+    let reset = Command::ResetTrackName { track };
+    assert!(serde_json::to_value(&reset).is_err());
+    assert!(
+        serde_json::from_value::<Command>(json!({"op":"reset_track_name","track":track})).is_err()
+    );
+    for name in ["", "  ", "bad\0name"] {
+        let external = serde_json::from_value::<Command>(json!({
+            "op":"rename_track", "track":track, "name":name
+        }))
+        .unwrap();
+        assert!(matches!(
+            session.apply(before, &[external]),
+            Err(SessionError::InvalidEdit(_))
+        ));
+    }
+    let unnamed = session.track_id(1).unwrap();
+    assert_eq!(
+        session
+            .apply(before, &[Command::ResetTrackName { track: unnamed }])
+            .unwrap(),
+        before
+    );
+    assert_eq!(session.document().manifest(), &original);
+    let after = session.apply(before, std::slice::from_ref(&reset)).unwrap();
+    let mut cleared = original.clone();
+    cleared["tracks"][0]["name"] = json!("");
+    assert_eq!(session.document().manifest(), &cleared);
+    assert_eq!(session.apply(after, &[reset]).unwrap(), after);
+    session.undo(after).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &cleared);
+}
+
+#[test]
 fn persistent_studio_edits_are_atomic_and_share_one_history_step() {
     let doc = project(json!([{"type":1}, {"type":3}]));
     let mut session = ProjectSession::new(doc.clone());

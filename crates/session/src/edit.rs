@@ -352,6 +352,16 @@ impl<'a> Candidate<'a> {
                 validate_name(name)?;
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
             }
+            ResetTrackName { track } => {
+                let row = object(self.track_mut(*track)?, "track")?;
+                if row
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.trim().is_empty())
+                {
+                    row.insert("name".into(), json!(""));
+                }
+            }
             CreateTrack { kind, name } => self.create_track(*kind, name)?,
             CreateReservedTrack {
                 reservation,
