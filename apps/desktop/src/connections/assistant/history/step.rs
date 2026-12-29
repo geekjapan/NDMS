@@ -182,15 +182,16 @@ impl Step {
             if running {
                 ui.add(egui::Spinner::new().size(12.));
             } else {
+                // ToolStepView.cs:118-119.
                 let (icon, color) = if matches!(self.outcome, Outcome::Failed { .. }) {
-                    ("✕", theme::DANGER)
+                    ("✕", theme::role("Warning"))
                 } else {
-                    ("✓", theme::GREEN)
+                    ("✓", theme::role("Success"))
                 };
                 ui.label(
                     egui::RichText::new(icon)
                         .size(9. + 5. * settled)
-                        .color(theme::mix(theme::MUTED, color, settled)),
+                        .color(theme::mix(theme::role("TextTertiary"), color, settled)),
                 );
             }
             ui.label(theme::secondary(if self.read_only {
@@ -214,7 +215,7 @@ impl Step {
                     if message.len() < error.len() {
                         message.push('…');
                     }
-                    ui.colored_label(theme::DANGER, message)
+                    ui.colored_label(theme::role("Warning"), message)
                 }
             };
         });

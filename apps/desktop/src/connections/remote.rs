@@ -676,6 +676,7 @@ impl RemotePanel {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
+                    ui.visuals_mut().hyperlink_color = theme::role("Accent");
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
