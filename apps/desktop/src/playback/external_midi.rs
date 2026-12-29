@@ -59,8 +59,14 @@ impl Playback {
             {
                 self.external_midi.graph_dirty = true;
             }
-        } else if self.external_midi.local.remove(&key) && self.external_midi.mcp != Some(key) {
-            self.external_midi.sinks.remove(&key);
+        } else if self.external_midi.local.remove(&key) {
+            if self.external_midi.mcp != Some(key) {
+                self.external_midi.sinks.remove(&key);
+            } else if !self.playing
+                && let Some(sink) = self.external_midi.sinks.get(&key)
+            {
+                sink.set_playing(false);
+            }
         }
     }
 
@@ -113,6 +119,12 @@ impl Output {
         }
     }
 
+    pub(super) fn monitor_stopped(&self) {
+        for (key, sink) in &self.sinks {
+            sink.set_playing(self.local.contains(key));
+        }
+    }
+
     pub(super) fn attach(
         &mut self,
         session: &ProjectSession,
@@ -138,14 +150,13 @@ impl Output {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     #[cfg(test)]
-                    if let Some(capture) = self.capture.clone() {
-                        let sink = entry.insert(ExternalMidiSink::with_port(move || {
-                            Some(VirtualPort(id, capture.clone()))
-                        })?);
-                        sink.attach(renderer, clock.clone(), routes);
-                        continue;
-                    }
-                    entry.insert(ExternalMidiSink::open(id)?)
+                    let sink = {
+                        let capture = self.capture.clone().expect("virtual MIDI output");
+                        ExternalMidiSink::with_port(move || Some(VirtualPort(id, capture.clone())))?
+                    };
+                    #[cfg(not(test))]
+                    let sink = ExternalMidiSink::open(id)?;
+                    entry.insert(sink)
                 }
             };
             sink.attach(renderer, clock.clone(), routes);

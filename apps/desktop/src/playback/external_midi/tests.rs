@@ -245,3 +245,68 @@ fn mcp_external_midi_routes_only_the_exact_selected_output() {
         [(0, 0), (1, 4)]
     );
 }
+
+#[test]
+fn stopped_live_preview_uses_local_approval_but_never_a_playback_only_mcp_grant() {
+    let ctx = Context::default();
+    let mut session = session();
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    playback.set_midi_output_enabled(&session, Some(&inventory()), 2, true);
+    playback.allow_external_midi(Some((session.stamp().generation, -7)));
+    playback.prepare_test_output(&ctx, &session, None).unwrap();
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    let events = [0, 1].map(|track| {
+        LiveMidiEvent::new(MidiWireEvent {
+            track,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::NoteOn {
+                note_id: 100,
+                pitch: 67,
+                velocity: 1.,
+            },
+        })
+    });
+    playback
+        .output
+        .as_mut()
+        .unwrap()
+        .control()
+        .enqueue_live_midi(stamp(&session), &events)
+        .unwrap();
+    until(|| !log.lock().unwrap().is_empty());
+    assert!(!playback.playing);
+    playback.stop();
+    until(|| log.lock().unwrap().len() >= 2);
+    assert_eq!(*log.lock().unwrap(), [(2, 0x2092_437f), (2, 0x2082_4300)]);
+}
+
+#[test]
+fn muting_and_deleting_release_the_external_note_on_the_silent_clock() {
+    for delete in [false, true] {
+        let ctx = Context::default();
+        let mut session = session();
+        let mut playback = Playback::default();
+        let log = playback.capture_external_midi();
+        playback.set_midi_output_enabled(&session, Some(&inventory()), 2, true);
+        playback
+            .prepare_test_output(&ctx, &session, Some(0.))
+            .unwrap();
+        wait_for_graph(&mut playback, &ctx, &mut session);
+        until(|| !log.lock().unwrap().is_empty());
+        let track = session.track_id(0).unwrap();
+        let edit = if delete {
+            Command::DeleteTrack { track }
+        } else {
+            Command::SetMute { track, value: true }
+        };
+        session.apply_manual(session.stamp(), &[edit]).unwrap();
+        playback.update_graph(&ctx, &session);
+        wait_for_graph(&mut playback, &ctx, &mut session);
+        until(|| log.lock().unwrap().len() >= 2);
+        playback.stop();
+        assert_eq!(*log.lock().unwrap(), [(2, 0x2092_3c7f), (2, 0x2082_3c00)]);
+    }
+}

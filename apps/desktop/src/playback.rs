@@ -3162,7 +3162,10 @@ impl Playback {
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
         self.custom_permissions.release_unused_samples();
+        let hold_hosted_attach =
+            recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty
+            && !hold_hosted_attach
             && self.output.is_some()
             && self.pending.is_none()
             && self.hosted_install.is_none()
@@ -3170,8 +3173,6 @@ impl Playback {
             self.external_midi.graph_dirty = false;
             self.update_graph(ctx, session);
         }
-        let hold_hosted_attach =
-            recording.transport || recording.strata || self.arrangement_bus_recording;
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         if self.hosted_install.is_none()
@@ -3353,6 +3354,8 @@ impl Playback {
             self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
+        } else if !self.playing && !playing && !self.preparing && snapshot.stamp == stamp(session) {
+            self.external_midi.monitor_stopped();
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
             self.beat = if session_active || self.graph_target != Some(snapshot.stamp) {
