@@ -19,7 +19,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, is_release_version, release_version, sha256, source
-from native import command, inspect, text, version
+from native import command, glibc_symbols, inspect, text, version
 from source_build import ARCHIVE, compile_source, inventory_source, verify_build
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -464,6 +464,8 @@ def main():
         if name == "verify":
             operation.add_argument("stage", type=Path)
             signed_artifact_option(operation)
+            operation.add_argument("--glibc-2-28", action="store_true",
+                                   help="reject Linux executables with unknown or newer GLIBC requirements")
             operation.add_argument("--smoke", action="store_true", help="execute only CLI and desktop --version")
         else:
             operation.add_argument("--from-source", action="store_true",
@@ -479,6 +481,13 @@ def main():
     try:
         if args.operation == "verify":
             document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
+            if args.glibc_2_28:
+                if TARGETS[args.target][0] != "linux":
+                    raise ValueError("--glibc-2-28 requires a Linux target")
+                result = glibc_symbols(document["dependencies"])
+                print(json.dumps(result, sort_keys=True))
+                if result["issues"]:
+                    return 1
             if args.smoke:
                 smoke_versions(args.target, args.stage, document)
                 print("PASS native headless --version")

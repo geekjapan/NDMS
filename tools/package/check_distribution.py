@@ -14,7 +14,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
-from native import text
+from native import glibc_symbols, text
 from package import (
     BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, artifact_name, file_inventory, file_names, layout,
     signed_artifact_option, verify_package,
@@ -264,6 +264,8 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, loc
         },
         "unresolved": {key: value for key, value in unresolved.items() if value},
     }
+    if kind == "linux":
+        report["verified"]["glibc_symbols"] = glibc_symbols(document["dependencies"])
     if all_targets:
         report["source_targets"] = targets
     if local_tag is not None:
