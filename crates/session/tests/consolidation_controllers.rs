@@ -215,3 +215,127 @@ fn malformed_or_conflicting_lanes_leave_all_tracks_and_redo_intact() {
         assert!(session.can_redo());
     }
 }
+
+fn with_envelopes() -> Value {
+    let mut source = performance();
+    source["volumeEnvelope"] = json!([
+        {"beat":0,"value":0.25,"curve":0.5},{"beat":4,"value":1}
+    ]);
+    source["velocityEnvelope"] = json!([
+        {"beat":0,"value":0.5,"curve":-0.25},{"beat":4,"value":1}
+    ]);
+    source
+}
+
+fn assert_envelope(lane: &Value, expected: &[(f64, f64, f64)]) {
+    let actual = lane.as_array().unwrap();
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (row, &(beat, value, curve)) in actual.iter().zip(expected) {
+        assert_eq!(row["beat"].as_f64(), Some(beat));
+        assert!(
+            (row["value"].as_f64().unwrap() - value).abs() < 1e-7,
+            "{row}"
+        );
+        assert_eq!(row["curve"].as_f64().unwrap_or(0.), curve);
+    }
+}
+
+#[test]
+fn velocity_is_baked_once_and_both_envelopes_survive_outside_the_selection() {
+    let mut session = fixture(json!([with_envelopes()]));
+    consolidate(&mut session, 3., 5.);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_envelope(
+        &merged["volumeEnvelope"],
+        &[(0., 0.732935667, 0.25), (2., 0.975956023, 0.)],
+    );
+    assert!(merged["velocityEnvelope"].is_null());
+    assert!((merged["notes"][0]["velocity"].as_f64().unwrap() - 0.440561324).abs() < 1e-7);
+    assert_envelope(
+        &left["volumeEnvelope"],
+        &[(0., 0.25, 0.125), (1., 0.732935667, 0.)],
+    );
+    assert_envelope(
+        &right["volumeEnvelope"],
+        &[(0., 0.975956023, 0.125), (1., 1., 0.)],
+    );
+    assert_envelope(
+        &left["velocityEnvelope"],
+        &[(0., 0.5, -0.0625), (1., 0.550768137, 0.)],
+    );
+    assert_envelope(
+        &right["velocityEnvelope"],
+        &[(0., 0.772472858, -0.0625), (1., 1., 0.)],
+    );
+}
+
+#[test]
+fn volume_uses_the_first_overlapping_clip_and_steps_at_gaps() {
+    let mut session = fixture(json!([
+        {"startBeat":5,"lengthBeats":2,"notes":[],
+         "volumeEnvelope":[{"beat":0,"value":1},{"beat":2,"value":0.25,"tag":"edge"}]},
+        with_envelopes()
+    ]));
+    consolidate(&mut session, 1., 8.);
+    let [merged] = clips(&session) else { panic!() };
+    assert_envelope(
+        &merged["volumeEnvelope"],
+        &[
+            (0., 1., 0.),
+            (1., 1., 0.),
+            (1., 0.25, 0.5),
+            (5., 1., 0.),
+            (5., 0.625, 0.),
+            (6., 0.25, 0.),
+            (6., 1., 0.),
+            (7., 1., 0.),
+        ],
+    );
+    assert_eq!(merged["volumeEnvelope"][5]["tag"], "edge");
+}
+
+#[test]
+fn loop_velocity_uses_source_beats_but_volume_and_controllers_use_placement_beats() {
+    let mut source = with_envelopes();
+    source["loop"] = json!({"begin":1,"end":2,"offset":0.25});
+    let mut session = fixture(json!([source]));
+    consolidate(&mut session, 2.25, 5.5);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    for piece in [left, right] {
+        assert_eq!(piece["controllers"], source["controllers"]);
+        assert_eq!(piece["velocityEnvelope"], source["velocityEnvelope"]);
+    }
+    assert_eq!(right["loop"]["offset"], 3.75);
+    assert_envelope(
+        &left["volumeEnvelope"],
+        &[(0., 0.25, 0.03125), (0.25, 0.418994665, 0.)],
+    );
+    assert_envelope(
+        &right["volumeEnvelope"],
+        &[(0., 0.990922451, 0.0625), (0.5, 1., 0.)],
+    );
+    assert_envelope(
+        &merged["volumeEnvelope"],
+        &[(0., 0.418994665, 0.40625), (3.25, 0.990922451, 0.)],
+    );
+    assert_lane(
+        merged,
+        1,
+        &[0., 3.25],
+        &[0.225326210, 0.987896562],
+        &[0.40625, 0.],
+    );
+    assert_lane(merged, 64, &[0.25], &[0.625], &[]);
+    assert_lane(merged, 128, &[0.25, 1.75, 3.25], &[-0.75, 0.5, 0.], &[]);
+    assert_lane(merged, 129, &[1.25, 3.25], &[0.2, 0.8], &[-0.5, 0.]);
+    let notes = merged["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 4);
+    for (i, note) in notes.iter().enumerate() {
+        assert_eq!(note["start"].as_f64(), Some(i as f64));
+        assert!((note["velocity"].as_f64().unwrap() - 0.440561324).abs() < 1e-7);
+    }
+}
