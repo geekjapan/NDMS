@@ -241,11 +241,9 @@ fn rack_macro_turns_record_on_the_lane_nota_writes_and_survive_undo_and_reopen()
         let lanes = owner(session.document().manifest(), &place)["automation"].clone();
         assert_eq!(lanes.as_array().unwrap().len(), 1);
         assert_eq!(lanes[0]["points"].as_array().unwrap().len(), 7);
-        let key = AutomationLaneKey::builtin(
-            owner(session.document().manifest(), &place),
-            &lanes[0],
-        )
-        .unwrap();
+        let key =
+            AutomationLaneKey::builtin(owner(session.document().manifest(), &place), &lanes[0])
+                .unwrap();
         assert_eq!(key.device(), Some((place.stage, rack_slot(&place), 2)));
         assert_eq!(
             key.owner_range(owner(session.document().manifest(), &place), place.master)
