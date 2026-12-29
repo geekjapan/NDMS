@@ -8,6 +8,7 @@ use ndms_session::{DeviceKind, MidiInputRouting, external_midi_route};
 
 use super::*;
 use crate::devices_editor::chain_rows;
+use crate::midi_monitor::ports;
 
 struct Route<'a> {
     track: TrackId,
@@ -26,6 +27,7 @@ pub(super) fn show(
 ) {
     let manifest = session.document().manifest();
     let tracks = array(&manifest["tracks"]);
+    let endpoints = ports::overview(ui.ctx());
     let rows: Vec<_> = song
         .tracks
         .iter()
@@ -47,9 +49,12 @@ pub(super) fn show(
                         (
                             format!("port:{}", port.uid),
                             format!(
-                                "In · {} · {} · Availability unknown",
-                                port.uid,
-                                channels(port.channels)
+                                "In · {}",
+                                endpoints.input(
+                                    saved,
+                                    &port.uid,
+                                    &format!(" · {}", channels(port.channels))
+                                )
                             ),
                         )
                     })
@@ -79,7 +84,7 @@ pub(super) fn show(
                     .and_then(|route| route["outputUid"].as_str())
                     .filter(|uid| !uid.is_empty());
                 (
-                    external_destination(settings, route, output_uid),
+                    external_destination(settings, route, output_uid, &endpoints),
                     output_uid,
                 )
             } else {
@@ -244,6 +249,7 @@ fn external_destination(
     settings: &Value,
     route: Option<&Value>,
     uid: Option<&str>,
+    endpoints: &ports::Ports,
 ) -> (String, String) {
     let role = settings["roleId"].as_str().filter(|id| !id.is_empty());
     let channel = match settings["channel"].as_u64().unwrap_or(0) {
@@ -261,11 +267,11 @@ fn external_destination(
             let port = uid.map_or_else(
                 || "Unbound".to_owned(),
                 |uid| {
-                    let name = route
-                        .and_then(|route| route["outputName"].as_str())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(uid);
-                    format!("{name} · Availability unknown")
+                    endpoints.output(
+                        uid,
+                        route.and_then(|route| route["outputName"].as_str()),
+                        "",
+                    )
                 },
             );
             (
@@ -274,14 +280,12 @@ fn external_destination(
             )
         }
         (None, Some(uid)) => {
-            let name = settings["outputName"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(uid);
-            (
-                format!("port:{uid}"),
-                format!("Out · {name} · {channel} · Availability unknown"),
-            )
+            let name = endpoints.output(
+                uid,
+                settings["outputName"].as_str(),
+                &format!(" · {channel}"),
+            );
+            (format!("port:{uid}"), format!("Out · {name}"))
         }
         (None, None) => (String::new(), format!("Out · No MIDI output · {channel}")),
     }

@@ -18,6 +18,7 @@ use crate::midi_monitor::surface::Protocol;
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::midi_monitor) enum Target {
     Track(TrackId, Parameter),
+    Send(TrackId, u8),
     Master,
     Device { id: DeviceId, index: usize },
     Hosted(hosted::Address),
@@ -103,6 +104,17 @@ pub(in crate::midi_monitor) struct Runtime {
     pub surface_page: usize,
     pickup: BTreeMap<Address, Pickup>,
     decoder: Decoder,
+}
+
+impl Mode {
+    pub(in crate::midi_monitor) fn label(self) -> &'static str {
+        match self {
+            Mode::Device => "Device",
+            Mode::Volume => "Volume",
+            Mode::Pan => "Pan",
+            Mode::Send(bus) => ["Send A", "Send B", "Send C", "Send D"][usize::from(bus)],
+        }
+    }
 }
 
 impl Runtime {
@@ -288,12 +300,10 @@ impl Runtime {
     }
 
     pub fn mode_label(&self, auto_mixer: bool) -> &'static str {
-        match self.mode {
-            Mode::Device if auto_mixer => "Volume",
-            Mode::Device => "Device",
-            Mode::Volume => "Volume",
-            Mode::Pan => "Pan",
-            Mode::Send(bus) => ["Send A", "Send B", "Send C", "Send D"][usize::from(bus)],
+        if self.mode == Mode::Device && auto_mixer {
+            Mode::Volume.label()
+        } else {
+            self.mode.label()
         }
     }
 
@@ -321,25 +331,27 @@ impl Runtime {
         eframe::egui::ComboBox::from_id_salt("controller-profile-knob-mode")
             .selected_text(self.mode_label(false))
             .show_ui(ui, |ui| {
-                let surface = self.protocol().is_some();
-                let choices = [
-                    (Mode::Device, "Device"),
-                    (Mode::Volume, "Volume"),
-                    (Mode::Pan, "Pan"),
-                    (Mode::Send(0), "Send A"),
-                    (Mode::Send(1), "Send B"),
-                    (Mode::Send(2), "Send C"),
-                    (Mode::Send(3), "Send D"),
-                ];
-                let end = if surface { choices.len() } else { 3 };
-                for (mode, label) in &choices[..end] {
-                    if ui.selectable_label(*mode == self.mode, *label).clicked() {
-                        self.set_mode(*mode);
+                for mode in [
+                    Mode::Device,
+                    Mode::Volume,
+                    Mode::Pan,
+                    Mode::Send(0),
+                    Mode::Send(1),
+                    Mode::Send(2),
+                    Mode::Send(3),
+                ] {
+                    if ui
+                        .selectable_label(mode == self.mode, mode.label())
+                        .clicked()
+                    {
+                        self.set_mode(mode);
                     }
                 }
             })
             .response
-            .on_hover_text("Select Volume or Pan to map knobs to the mixer.");
+            .on_hover_text(
+                "Map knobs to device parameters, volume, pan or a send with a return track.",
+            );
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -443,6 +455,24 @@ impl Runtime {
                 }
                 return None;
             }
+            Role::CycleSends if pressed => {
+                let bus = match self.mode {
+                    Mode::Send(bus) => bus + 1,
+                    _ => 0,
+                };
+                let exists = bus < 4
+                    && tracks(session)
+                        .iter()
+                        .filter(|node| node["type"] == 2)
+                        .nth(usize::from(bus))
+                        .is_some();
+                self.set_mode(if exists {
+                    Mode::Send(bus)
+                } else {
+                    Mode::Device
+                });
+                return None;
+            }
             Role::Mode(Mode::Device) if self.has_learned_profile() => return None,
             Role::Mode(mode) if pressed => {
                 self.set_mode(mode);
@@ -454,13 +484,13 @@ impl Runtime {
                 Target::Track(track, Parameter::Gain)
             }
             Role::Knob(index) => {
-                let parameter = match self.mode {
-                    Mode::Volume => Parameter::Gain,
-                    Mode::Pan => Parameter::Pan,
-                    _ => return None,
-                };
                 let track = session.track_id(bank + index)?;
-                Target::Track(track, parameter)
+                match self.mode {
+                    Mode::Volume => Target::Track(track, Parameter::Gain),
+                    Mode::Pan => Target::Track(track, Parameter::Pan),
+                    Mode::Send(bus) => Target::Send(track, bus),
+                    Mode::Device => return None,
+                }
             }
             _ => return None,
         };
@@ -483,6 +513,15 @@ impl Runtime {
                     .tracks
                     .entry((track, parameter))
                     .or_insert((current, held.unwrap_or(current)))
+            }
+            Target::Send(track, bus) => {
+                let current = crate::midi_monitor::surface::send_level(session, track, bus)?;
+                let position = edits
+                    .sends
+                    .entry((track, bus))
+                    .or_insert((current, current));
+                position.1 = self.knob_position(input, target, position.1 / 2.0)? * 2.0;
+                return Some(target);
             }
             Target::Device { .. } | Target::Hosted(_) => return None,
             Target::Master => {

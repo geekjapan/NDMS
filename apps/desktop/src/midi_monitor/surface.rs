@@ -358,7 +358,7 @@ fn position<'a>(
     learned: &impl Fn(TrackId, Parameter) -> bool,
 ) -> Option<&'a mut (f64, f64)> {
     match target {
-        Target::Device { .. } | Target::Hosted(_) => None,
+        Target::Send(..) | Target::Device { .. } | Target::Hosted(_) => None,
         Target::Master => {
             let value = master(session);
             let live = edits
@@ -405,17 +405,15 @@ fn knob_parameter(mode: Mode) -> Option<Parameter> {
     }
 }
 
-fn send_level(session: &ProjectSession, track: TrackId, bus: u8) -> Option<f64> {
+pub(super) fn send_level(session: &ProjectSession, track: TrackId, bus: u8) -> Option<f64> {
     let index = session.track_index(track)?;
-    let target = tracks(session)
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node["type"] == 2)
-        .nth(usize::from(bus))?
-        .0;
-    if target == index {
+    if tracks(session)[index]["type"] == 2 {
         return None;
     }
+    tracks(session)
+        .iter()
+        .filter(|node| node["type"] == 2)
+        .nth(usize::from(bus))?;
     Some(
         tracks(session)[index]["sends"][usize::from(bus)]
             .as_f64()

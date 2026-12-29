@@ -4860,6 +4860,7 @@ impl Desktop {
 
     fn tool_keyboard_shortcuts(&self, ctx: &Context, actions: &mut Vec<Action>) {
         if !self.palette_available()
+            || midi_monitor::ports::editing(ctx)
             || self.palette.is_some()
             || self.recording.busy()
             || self.ime_active
@@ -4898,6 +4899,7 @@ impl Desktop {
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.modal.is_some()
+            || midi_monitor::ports::editing(ctx)
             || self.operation_modal_active()
             || self.pending_project_save.is_some()
             || self.ime_active
@@ -5329,6 +5331,12 @@ impl eframe::App for Desktop {
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
         let drawn = self.workspace.as_ref().map(|w| w.session.stamp());
+        actions.extend(midi_monitor::ports::prepare(
+            ctx,
+            &mut self.settings,
+            self.workspace.as_ref().map(|workspace| &workspace.session),
+            ndms_io::inventory,
+        ));
         self.midi_monitor.prepare_hosted_card(
             ctx,
             self.workspace.as_ref().map(|workspace| &workspace.session),

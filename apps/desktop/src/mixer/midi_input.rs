@@ -39,6 +39,11 @@ pub(crate) fn show(
         (false, _) => format!("{} MIDI sources", sources.len()),
     };
     let choices = |ui: &mut Ui| {
+        if ui.button("Ports and channels…").clicked() {
+            crate::midi_monitor::ports::open(ui.ctx(), session, track.id, routing);
+            ui.close();
+        }
+        ui.separator();
         if missing && ui.button("Clear MIDI track sources").clicked() {
             commands.push(Command::SetTrackMidiSources {
                 track: track.id,

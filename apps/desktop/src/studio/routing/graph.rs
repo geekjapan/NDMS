@@ -12,6 +12,7 @@ use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 
 mod cv;
 mod layout;
+mod midi;
 mod model;
 mod scope;
 #[cfg(test)]
@@ -647,6 +648,15 @@ impl Editor {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
+                                if jack == Jack::Midi {
+                                    if self.patch == Some((stamp, port)) {
+                                        egui::Tooltip::for_widget(&response).show(|ui| {
+                                            ui.label(midi::hint(language));
+                                        });
+                                    } else {
+                                        response.clone().on_hover_text(midi::hint(language));
+                                    }
+                                }
                                 if cv_source {
                                     if response.clicked() {
                                         self.patch = None;
@@ -678,6 +688,39 @@ impl Editor {
                                         ui.label("No connection");
                                     }
                                 });
+                            } else if !outputs
+                                && jack == Jack::Midi
+                                && scope.is_none()
+                                && let Some(track) = node.owner
+                                && Graph::is_instrument(session, node.id, track)
+                            {
+                                let response = ui
+                                    .interact(
+                                        hit,
+                                        ui.id().with((
+                                            port,
+                                            "midi-in",
+                                            stamp.generation,
+                                            stamp.revision,
+                                        )),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(match language {
+                                        Language::English => "Inspect MIDI sources",
+                                        Language::Japanese => "MIDI 送信元を確認",
+                                    });
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} · MIDI in", node.title),
+                                    )
+                                });
+                                egui::Popup::menu(&response)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        midi::inspect(ui, session, strips, track, language, input)
+                                    });
                             } else if !outputs && matches!(jack, Jack::Cv | Jack::CvA | Jack::CvB) {
                                 let connected = graph.wires.iter().any(|wire| wire.to == port);
                                 let name = if jack == Jack::Cv && !connected {

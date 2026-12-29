@@ -212,6 +212,7 @@ impl Role {
             Self::Mode(Mode::Volume) => "Volume mode".into(),
             Self::Mode(Mode::Pan) => "Pan mode".into(),
             Self::Mode(Mode::Send(index)) => format!("Send {} mode", index + 1),
+            Self::CycleSends => "Cycle sends".into(),
             Self::Action(action) => {
                 function(self).map_or_else(|| format!("{action:?}"), |f| f.title.to_owned())
             }
@@ -1661,5 +1662,86 @@ mod tests {
             assert!(apply(runtime, &[(coarse, 1), (fine, 60)]).is_empty());
             assert!(!apply(runtime, &[(coarse, 90), (fine, 12)]).is_empty());
         }
+    }
+
+    #[test]
+    fn f1055_imported_lamps_only_follow_locally_assigned_transport_buttons() {
+        use crate::midi_monitor::profiles::{ProfileAction, ProfileFiles, Runtime, Transport};
+        let path = tempfile::tempdir().unwrap();
+        let file = path.path().join("buttons.json");
+        std::fs::write(
+            &file,
+            json!({
+                "format":1,"id":"test.buttons","name":"Test buttons",
+                "match":{"portNames":["^Buttons$"]},
+                "controls":[
+                    {"role":"fader","index":1,"message":"cc","channel":1,"number":7},
+                    {"role":"button","index":1,"message":"cc","channel":1,"number":40,
+                        "feedback":{"on":"B3 10 7F","off":"B3 10 00"}},
+                    {"role":"play","message":"cc","channel":1,"number":41,
+                        "feedback":{"on":"B3 11 7F","off":"B3 11 00"}}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut files = ProfileFiles::default();
+        files.select(vec![file]);
+        let catalog = Catalog::load(&files);
+        assert_eq!(catalog.warnings.len(), 1);
+        let mut runtime = Runtime::default();
+        assert!(runtime.rematch(&catalog, "Buttons", true));
+        let session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        let lamps = |runtime: &Runtime, claimed: Option<Control>| {
+            let mut values = BTreeMap::new();
+            runtime.transport_feedback(
+                &session,
+                Transport {
+                    playing: true,
+                    recording: false,
+                },
+                |c| Some(c) == claimed,
+                &mut values,
+            );
+            values
+        };
+        assert!(lamps(&runtime, None).is_empty());
+        let mut overrides = Overrides::default();
+        let mut editor = Editor::new(runtime.active.as_ref().unwrap(), &overrides).unwrap();
+        let button = signal(40, 127).control;
+        let fader = editor
+            .controls()
+            .find(|(_, _, d)| matches!(d.role, Role::Fader(_)))
+            .unwrap()
+            .0;
+        editor.replace(
+            std::iter::once(fader),
+            std::iter::once((
+                Role::Action(ProfileAction::Play),
+                Address::Plain(button),
+                Encoder::Absolute,
+            )),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut result = None;
+        click(&ctx, "Save assignments", |ui| {
+            result = editor.show(ui, &mut overrides)
+        });
+        assert_eq!(result, Some(true));
+        let mut storage = TestStorage::default();
+        overrides.save(&mut storage);
+        let mut reopened = Catalog::load(&files);
+        reopened.apply_assignments(&Overrides::load(Some(&storage)));
+        assert!(runtime.rematch(&reopened, "Buttons", true));
+        let output = Control {
+            kind: Kind::Cc,
+            channel: 3,
+            number: 16,
+        };
+        assert_eq!(lamps(&runtime, None), BTreeMap::from([(output, 127)]));
+        assert!(lamps(&runtime, Some(button)).is_empty());
+        assert!(lamps(&runtime, Some(output)).is_empty());
     }
 }

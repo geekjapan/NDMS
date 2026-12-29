@@ -419,3 +419,316 @@ fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
     poll(&mut c, &project, &[]);
     assert_eq!(output(&mut c).packets, [[0xB0, 39, 64]]);
 }
+
+fn ring_profile(extra: serde_json::Value) -> Catalog {
+    use crate::midi_monitor::profiles::ProfileFiles;
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("ring.json");
+    let profile = json!({
+        "format":1,"id":"test.ring","name":"Test ring",
+        "match":{"portNames":["^Ring input$"]},"pickup":false,
+        "controls":[
+            {"role":"knob","index":1,"message":"cc","channel":1,"number":27,
+                "feedback":{"value":"B3 10 vv"}},
+            extra
+        ]
+    });
+    std::fs::write(&file, profile.to_string()).unwrap();
+    let mut files = ProfileFiles::default();
+    files.select(vec![file]);
+    let catalog = Catalog::load(&files);
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    catalog
+}
+
+#[test]
+fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
+    use crate::devices_editor::DeviceEditor;
+    use crate::midi_monitor::{Monitor, surface::DeviceKnob};
+    use ndms_mcp::ControllerAction::*;
+    use ndms_remote::KnobTarget;
+    use serde_json::json;
+    let ctx = Context::default();
+    let project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":4}]}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let device = project
+        .device_id(track, ndms_session::DeviceKind::Audio, 0)
+        .unwrap();
+    let mut monitor = Monitor {
+        controller: controller("Ring input", "Output", None),
+        profiles: ring_profile(json!({"role":"mode-pan","message":"cc","channel":1,"number":40})),
+        ..Default::default()
+    };
+    let c = &mut monitor.controller;
+    c.sync_project(Some(&project));
+    c.rematch_profile(&monitor.profiles);
+    c.set_device_knobs(
+        (0..9)
+            .map(|index| DeviceKnob::Local {
+                device,
+                index,
+                name: format!("Dial {index}"),
+                value: if index == 8 { 0.75 } else { 0.25 },
+                low: 0.,
+                high: 1.,
+                levels: 0,
+            })
+            .collect(),
+    );
+    let poll = |monitor: &mut Monitor| {
+        assert!(
+            monitor
+                .poll(&ctx, Some(&project), Some(track), true, |_, _, _, _| {})
+                .is_empty()
+        );
+    };
+    poll(&mut monitor);
+    monitor.controller.step_knob_page(1);
+    poll(&mut monitor);
+    poll(&mut monitor);
+    assert_eq!(
+        std::mem::take(&mut output(&mut monitor.controller).packets),
+        [[0xB3, 16, 32], [0xB3, 16, 95]]
+    );
+    let focus = monitor
+        .remote_focus(&project, Some(track), &DeviceEditor::default())
+        .unwrap();
+    assert!(matches!(focus.target, KnobTarget::Device { page: 1, .. }));
+    assert_eq!(
+        monitor.mcp(&Controllers, &project, None).unwrap(),
+        json!([])
+    );
+    let approved = monitor.mcp_input(&project);
+    let info = monitor
+        .mcp(&Controllers, &project, approved.as_deref())
+        .unwrap();
+    assert_eq!(info[0]["portName"], "Selected MIDI controller");
+    assert_eq!(info[0]["profileName"], focus.controller);
+    assert_eq!(info[0]["knobMode"], "Device");
+    assert_eq!(info[0]["page"], 1);
+
+    let port = "Ring input".to_owned();
+    let pan = [0xb0, 40, 127];
+    monitor
+        .controller
+        .queue_timed_for_test(&project, [(midi_host_time(), pan)], true);
+    monitor
+        .mcp(
+            &Inject {
+                port: port.clone(),
+                packets: vec![pan],
+            },
+            &project,
+            None,
+        )
+        .unwrap();
+    poll(&mut monitor);
+    poll(&mut monitor);
+    let info = monitor
+        .mcp(&Controllers, &project, approved.as_deref())
+        .unwrap();
+    for index in 0..2 {
+        assert_eq!(info[index]["knobMode"], "Pan");
+        assert_eq!(info[index]["page"], 0);
+    }
+    assert_eq!(
+        monitor
+            .remote_focus(&project, Some(track), &DeviceEditor::default())
+            .unwrap()
+            .target,
+        KnobTarget::Pan { origin: 0 }
+    );
+    assert_eq!(output(&mut monitor.controller).packets, [[0xB3, 16, 64]]);
+    assert_eq!(
+        monitor.mcp(&Sent { port }, &project, None).unwrap(),
+        "B3 10 40"
+    );
+}
+
+#[test]
+fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
+    use crate::devices_editor::DeviceEditor;
+    use crate::midi_monitor::Monitor;
+    use ndms_mcp::ControllerAction::Controllers;
+    use ndms_remote::KnobTarget;
+    use serde_json::json;
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0, "sends":[0.5,1.5,0,0]},
+                    {"type":2, "returnIndex":0}, {"type":2, "returnIndex":1}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let mut monitor = Monitor {
+        controller: controller("Ring input", "Output", None),
+        profiles: ring_profile(json!({"role":"mode-send","message":"cc","channel":1,"number":40})),
+        ..Default::default()
+    };
+    monitor.controller.sync_project(Some(&project));
+    monitor.controller.rematch_profile(&monitor.profiles);
+    let ctx = Context::default();
+    let poll = |monitor: &mut Monitor, session: &ProjectSession, packets: &[[u8; 3]]| {
+        let c = &mut monitor.controller;
+        for &[status, number, value] in packets {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            c.input_for_test()
+                .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+        }
+        c.poll(&ctx, Some(session), Some(track), true, &mut |_, _, _, _| {})
+    };
+    let cycle = |monitor: &mut Monitor, session: &ProjectSession, label: &str| {
+        assert!(
+            poll(
+                monitor,
+                session,
+                &[[0xB0, 40, 127], [0xB0, 40, 127], [0xB0, 40, 0]]
+            )
+            .is_empty()
+        );
+        let uid = monitor.mcp_input(session);
+        let info = monitor.mcp(&Controllers, session, uid.as_deref()).unwrap();
+        assert_eq!(info[0]["knobMode"], label);
+    };
+    assert!(poll(&mut monitor, &project, &[]).is_empty());
+    cycle(&mut monitor, &project, "Send A");
+    assert_eq!(
+        monitor
+            .remote_focus(&project, Some(track), &DeviceEditor::default())
+            .unwrap()
+            .target,
+        KnobTarget::Send { origin: 0, bus: 0 }
+    );
+    let commands = poll(&mut monitor, &project, &[[0xB0, 27, 127]]);
+    assert_eq!(
+        commands,
+        [Command::SetSend {
+            track,
+            bus: 0,
+            value: 2.
+        }]
+    );
+    project.apply_manual(project.stamp(), &commands).unwrap();
+    poll(&mut monitor, &project, &[]);
+    project.undo(project.stamp()).unwrap();
+    poll(&mut monitor, &project, &[]);
+    project.redo(project.stamp()).unwrap();
+    poll(&mut monitor, &project, &[]);
+    cycle(&mut monitor, &project, "Send B");
+    assert_eq!(
+        output(&mut monitor.controller).packets,
+        [
+            [0xB3, 16, 32],
+            [0xB3, 16, 127],
+            [0xB3, 16, 32],
+            [0xB3, 16, 127],
+            [0xB3, 16, 95]
+        ]
+    );
+    monitor.controller.profile.step_surface_bank(&project, 1);
+    assert!(poll(&mut monitor, &project, &[[0xB0, 27, 30]]).is_empty());
+    cycle(&mut monitor, &project, "Device");
+    let empty = session();
+    poll(&mut monitor, &empty, &[]);
+    cycle(&mut monitor, &empty, "Device");
+}
+
+#[test]
+fn f1055_transport_lamps_follow_the_local_port_during_recording_and_loop_undo() {
+    use crate::midi_monitor::profiles::ProfileFiles;
+    use serde_json::json;
+    let mut storage = Storage::default();
+    let profile = json!({
+        "format":1,"id":"test.lamps","name":"Test lamps",
+        "match":{"portNames":[],"exactPortName":"Lamp input","portId":1},
+        "controls":[
+            {"role":"play","message":"cc","channel":1,"number":40,
+                "feedback":{"on":"B3 10 7f","off":"B3 10 02"}},
+            {"role":"stop","message":"cc","channel":1,"number":41,
+                "feedback":{"on":"B3 11 50","off":"B3 11 00"}},
+            {"role":"record","message":"cc","channel":1,"number":42,
+                "feedback":{"on":"90 30 7F","off":"90 30 00"}},
+            {"role":"loop","message":"cc","channel":1,"number":43,
+                "feedback":{"on":"90 31 1A","off":"90 31 00"}},
+            {"role":"master-fader","message":"cc","channel":1,"number":44,
+                "feedback":{"value":"E1 ll hh"}}
+        ]
+    });
+    eframe::set_value(
+        &mut storage,
+        "midi-controller-learned-profiles",
+        &vec![profile.to_string()],
+    );
+    let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    let mut c = controller("Lamp input", "Explicit output", None);
+    c.rematch_profile(&catalog);
+    assert!(c.profile.active.is_none());
+    c.verify_profile_port(&[MidiPortInfo {
+        id: 1,
+        name: "Lamp input".into(),
+    }]);
+    c.rematch_profile(&catalog);
+    assert!(c.profile.active.is_some());
+    c.profile_actions_enabled = true;
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.midi_monitor.controller = c;
+    let mut project = session();
+    let poll = |app: &mut crate::Desktop, project: &ProjectSession, editing: bool| {
+        app.sync_hardware_surface_tracks();
+        let c = &mut app.midi_monitor.controller;
+        assert!(
+            c.poll(&ctx, Some(project), None, editing, &mut |_, _, _, _| {})
+                .is_empty()
+        );
+        std::mem::take(&mut output(c).packets)
+    };
+    assert_eq!(
+        poll(&mut app, &project, true),
+        [
+            [0xB3, 16, 2],
+            [0xB3, 17, 80],
+            [0x90, 48, 0],
+            [0x90, 49, 0],
+            [0xE1, 42, 85]
+        ]
+    );
+    assert!(poll(&mut app, &project, true).is_empty());
+    app.playback.playing = true;
+    app.tempo_recording.transport_armed = true;
+    assert_eq!(
+        poll(&mut app, &project, false),
+        [[0xB3, 16, 127], [0xB3, 17, 0], [0x90, 48, 127]]
+    );
+    assert!(poll(&mut app, &project, false).is_empty());
+    app.tempo_recording.transport_armed = false;
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 48, 0]]);
+    project
+        .apply(
+            project.stamp(),
+            &[Command::SetLoop {
+                enabled: true,
+                start_beat: 0.,
+                end_beat: 4.,
+            }],
+        )
+        .unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 26]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 0]]);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 26]]);
+    app.midi_monitor.controller.listening_paused = true;
+    app.playback.playing = false;
+    assert!(poll(&mut app, &project, true).is_empty());
+}

@@ -55,6 +55,7 @@ pub(super) fn definition(role: Role, address: Address, encoder: Encoder) -> Valu
         Role::MasterFader => entry["role"] = "master-fader".into(),
         Role::Mode(Mode::Volume) => entry["role"] = "mode-volume".into(),
         Role::Mode(Mode::Pan) => entry["role"] = "mode-pan".into(),
+        Role::CycleSends => entry["role"] = "mode-send".into(),
         Role::Pair(pair) => {
             let [left, right] = pair.roles();
             function(right).unwrap().write(&mut entry, false);
@@ -130,6 +131,7 @@ impl Wizard {
         }
         add("Navigation", Role::Mode(Mode::Volume));
         add("Navigation", Role::Mode(Mode::Pan));
+        add("Navigation", Role::CycleSends);
         for pair in [Pair::Scenes, Pair::SessionTracks] {
             add("Session", Role::Pair(pair));
         }
@@ -772,6 +774,9 @@ mod tests {
         );
         let pan_mode = record(&mut wizard, &[[0x94, 80, 127], [0x84, 80, 0]]);
         use_control(&mut wizard, pan_mode);
+        assert!(wizard.steps[wizard.index].role == Role::CycleSends);
+        let send_mode = record(&mut wizard, &[[0x94, 81, 127], [0x84, 81, 0]]);
+        use_control(&mut wizard, send_mode);
 
         let mut files = ProfileFiles::default();
         wizard.save(&Catalog::default(), &mut files).unwrap();
@@ -779,6 +784,15 @@ mod tests {
         files.save_learned(&mut storage);
         let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
         let profile = catalog.matched_port(&port).unwrap();
+        assert!(
+            profile.controls[&Control {
+                kind: Kind::Note,
+                channel: 4,
+                number: 81
+            }]
+                .role
+                == Role::CycleSends
+        );
         assert!(
             catalog
                 .matched_port(&Port {

@@ -259,6 +259,78 @@ fn patches_main_send_and_sidechain_through_session_validation_and_undo() {
 }
 
 #[test]
+fn midi_patch_hint_cancel_and_replace_keep_the_other_source_and_history() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":1,"name":"Keys"},
+        {"type":1,"name":"Pads"},
+        {"type":1,"name":"Lead","instrument":{"kind":0,"name":"Voice"},"midiFromTracks":[0,1]},
+        {"type":1,"name":"New keys"}
+    ])));
+    let mut graph = Surface::new(&session);
+    let from = graph.bounds("Keys · Input · MIDI out").center();
+    let input = "Voice · MIDI in";
+    let to = graph.bounds(input).center();
+    for events in [
+        vec![egui::Event::PointerMoved(from)],
+        vec![pointer(from, true)],
+        vec![egui::Event::PointerMoved(from.lerp(to, 0.5))],
+        vec![egui::Event::PointerMoved(to)],
+    ] {
+        assert!(graph.frame(&session, events).commands.is_empty());
+    }
+    assert!(graph.tree.nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|text| text.contains("another instrument"))
+            || node
+                .label()
+                .is_some_and(|text| text.contains("another instrument"))
+    }));
+    let cancel = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    graph.frame(&session, vec![cancel]);
+    assert!(
+        graph
+            .frame(&session, vec![pointer(to, false)])
+            .commands
+            .is_empty()
+    );
+    graph.click(&session, input);
+    graph.frame(&session, vec![]);
+    graph.click(&session, "MIDI source · Keys");
+    graph.frame(&session, vec![]);
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Pads"))
+    );
+    let replace = graph.click(&session, "New keys");
+    assert_eq!(replace.commands.len(), 1);
+    session.apply(session.stamp(), &replace.commands).unwrap();
+    let routes =
+        |s: &ProjectSession| s.document().manifest()["tracks"][2]["midiFromTracks"].clone();
+    assert_eq!(routes(&session), json!([3, 1]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(routes(&session), json!([0, 1]));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(routes(&session), json!([3, 1]));
+    graph.frame(&session, vec![]);
+    graph.click(&session, input);
+    graph.frame(&session, vec![]);
+    let disconnect = graph.click(&session, "Disconnect Pads");
+    session
+        .apply(session.stamp(), &disconnect.commands)
+        .unwrap();
+    assert_eq!(routes(&session), json!([3]));
+}
+
+#[test]
 fn midi_patch_preserves_other_sources_and_can_be_disconnected() {
     let mut session = ProjectSession::new(project(json!([
         {"type":1, "name":"Keys", "midiEffects":[{"name":"Transpose","kind":0}]},
@@ -452,4 +524,34 @@ fn modular_view_can_detach_and_dock_without_leaving_the_selected_track() {
     graph.frame(&session, vec![]);
     graph.node("Wide");
     graph.node("Open Modular window");
+}
+
+#[test]
+fn midi_patch_repairs_a_missing_source_without_losing_the_other_cables() {
+    for replace in [false, true] {
+        let mut session = ProjectSession::new(project(json!([
+            {"type":1,"name":"Keys"},
+            {"type":1,"name":"Pads"},
+            {"type":1,"name":"Lead","instrument":{"kind":0,"name":"Voice"},"midiFromTracks":[99,1]}
+        ])));
+        let mut graph = Surface::new(&session);
+        graph.click(&session, "Voice · MIDI in");
+        graph.frame(&session, vec![]);
+        let edit = if replace {
+            graph.click(&session, "MIDI source · Missing MIDI source");
+            graph.frame(&session, vec![]);
+            graph.click(&session, "Keys")
+        } else {
+            graph.click(&session, "Disconnect Missing MIDI source")
+        };
+        session.apply(session.stamp(), &edit.commands).unwrap();
+        let routes =
+            |s: &ProjectSession| s.document().manifest()["tracks"][2]["midiFromTracks"].clone();
+        let expected = if replace { json!([0, 1]) } else { json!([1]) };
+        assert_eq!(routes(&session), expected);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(routes(&session), json!([99, 1]));
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(routes(&session), expected);
+    }
 }

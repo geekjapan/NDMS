@@ -3,7 +3,9 @@
 use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
+pub(crate) mod card_learn;
 pub(crate) mod cue_learn;
+pub(crate) mod ports;
 pub(crate) mod tool_learn;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -417,6 +419,7 @@ impl Monitor {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             self.controller.sync_project(_session);
+            self.controller.prepare_midi_cards(_ctx, _session);
             hosted::prepare_card(_ctx, self.controller.card_controls(_session));
             rack_learn::prepare(
                 _ctx,
@@ -802,10 +805,15 @@ impl crate::Desktop {
     }
 
     pub(crate) fn sync_hardware_surface_tracks(&mut self) {
+        let transport = profiles::Transport {
+            playing: self.playback.playing,
+            recording: self.surface_recording(),
+        };
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
         ] {
+            controller.transport = transport;
             if controller.profile.protocol().is_some() && controller.input_connected() {
                 controller.surface_track_order =
                     self.workspace.as_ref().map_or_else(Vec::new, |workspace| {

@@ -11,7 +11,7 @@ use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 use super::{
-    Controller, Monitor, ScriptLearn, TestPort,
+    Controller, LearnOrigin, Monitor, ScriptLearn, TestPort,
     mapping::{Control, Kind, LearnTarget, MappingRange, Port},
     profiles::{MIXER_ID, MIXER_NAME},
 };
@@ -60,7 +60,8 @@ fn controller_info(
             (false, _) => "Unmatched",
         },
         "enabled": !controller.listening_paused, "pickup": runtime.pickup_enabled(),
-        "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto), "page": 0,
+        "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto),
+        "page": if controller.needs_device_knobs() { runtime.surface_page } else { 0 },
     })
 }
 
@@ -79,7 +80,7 @@ pub(crate) struct ScriptControllerSnapshot {
     listening_paused: bool,
     profile_revision: u64,
     script_learn: Option<Option<(super::rack_learn::Pick, u64)>>,
-    learn: (bool, bool, bool, Option<LearnTarget>, u64),
+    learn: (Option<LearnOrigin>, bool, bool, Option<LearnTarget>, u64),
 }
 
 impl ScriptControllerSnapshot {
@@ -339,7 +340,7 @@ impl Monitor {
     pub(crate) fn learn_simulated_pan(&mut self, port: &str) {
         use super::mapping::{LearnTarget, Parameter};
         let controller = self.simulated.get_mut(port).expect("current test port");
-        assert!(controller.learn_armed);
+        assert!(controller.learn_armed.is_some());
         controller.learn_target(LearnTarget::Selected(Parameter::Pan));
     }
 
@@ -359,8 +360,8 @@ impl Monitor {
     }
 
     pub(crate) fn revoke_remote_learn(&mut self) {
-        if self.controller.learn_armed {
-            self.controller.arm(false);
+        if self.controller.learn_armed == Some(LearnOrigin::Remote) {
+            self.controller.arm(None);
         }
     }
 
@@ -541,7 +542,7 @@ impl Monitor {
                     return Err(Unavailable);
                 }
                 for (_, _, controller) in ports {
-                    controller.arm(*armed);
+                    controller.arm(armed.then_some(LearnOrigin::Remote));
                 }
                 Value::Null
             }
@@ -609,7 +610,7 @@ fn clear_mappings(
 
 fn set_listening(controller: &mut Controller, enabled: bool) {
     if !enabled {
-        controller.arm(false);
+        controller.arm(None);
     }
     set_listening_state(controller, enabled);
 }

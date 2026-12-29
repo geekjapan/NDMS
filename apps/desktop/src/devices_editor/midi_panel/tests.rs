@@ -113,6 +113,7 @@ fn six_midi_panels_switch_size_and_show_graphs_in_a_narrow_dock() {
         let ctx = test_context();
         let mut session = project(effect);
         let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        text_position(&shapes, "MIDI Learn");
         text_position(&shapes, label);
         let small = text_position(&shapes, "S");
         let (_, commands) = frame(&ctx, &session, effect, None, click(small));

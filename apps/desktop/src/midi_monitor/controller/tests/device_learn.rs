@@ -73,6 +73,212 @@ fn document(session: &ProjectSession) -> &Value {
 const UID: &str = "56f38767-5208-40da-b711-9864a2e70483";
 
 #[test]
+fn f1037_transport_opens_the_map_without_input_and_keeps_local_learning_private() {
+    use egui::accesskit::{Action, ActionRequest};
+    use ndms_mcp::ControllerAction;
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1,"name":"Keys"}],
+        }))
+        .unwrap();
+    app.workspace = Some(crate::Workspace::new(doc, &ctx, false));
+    app.show_welcome = false;
+    app.browser_visible = false;
+    let frame = |app: &mut crate::Desktop, events| {
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(2500.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.midi_monitor
+                    .prepare_hosted_card(ctx, Some(&app.workspace.as_ref().unwrap().session));
+                app.draw(ctx, &mut Vec::new());
+            },
+        );
+        app.poll_midi_controller(&ctx);
+        output.platform_output.accesskit_update.unwrap()
+    };
+    for connected in [false, true] {
+        if connected {
+            app.midi_monitor
+                .select_script_controller_fixture(&app.workspace.as_ref().unwrap().session, 42);
+        }
+        let tree = frame(&mut app, vec![]);
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("MIDI Learn") && n.supports_action(Action::Click))
+            .unwrap()
+            .0;
+        frame(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target,
+                data: None,
+            })],
+        );
+        let tree = frame(&mut app, vec![]);
+        assert!(app.browser_visible);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Auto-map gain and pan"))
+        );
+        assert_eq!(app.midi_monitor.controller.learn_armed.is_some(), connected);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            app.midi_monitor
+                .mcp(&ControllerAction::Controllers, session, None)
+                .unwrap(),
+            json!([])
+        );
+        assert!(
+            app.midi_monitor
+                .mcp(&ControllerAction::ArmLearn(true), session, None)
+                .is_err()
+        );
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
+    use crate::midi_monitor::{Monitor, card_learn};
+    use egui::accesskit::{Action, ActionRequest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("card.nota");
+    let session = project(&path, &[], UID);
+    let mut monitor = Monitor::default();
+    monitor.controller.test = Some(TestPort::default());
+    monitor.controller.preferences.source = Some(source());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let frame = |monitor: &mut Monitor, events| {
+        monitor.prepare_hosted_card(&ctx, Some(&session));
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    card_learn::header(
+                        ui,
+                        track,
+                        device,
+                        &document(&session)["tracks"][0]["midiEffects"][0],
+                    );
+                    card_learn::button(ui, "Transport Learn", true);
+                });
+            },
+        );
+        assert!(
+            monitor
+                .controller
+                .poll(
+                    &ctx,
+                    Some(&session),
+                    Some(track),
+                    true,
+                    &mut |_, _, _, _| {}
+                )
+                .is_empty()
+        );
+        output.platform_output.accesskit_update.unwrap()
+    };
+    let click = |monitor: &mut Monitor, label: &str| {
+        let tree = frame(monitor, vec![]);
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("Missing {label}"))
+            .0;
+        frame(
+            monitor,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target,
+                data: None,
+            })],
+        );
+    };
+    click(&mut monitor, "MIDI Learn");
+    monitor.revoke_remote_learn();
+    click(&mut monitor, "Transpose");
+    click(&mut monitor, "Transport Learn");
+    assert!(
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xB0, 32, 1], [0xB0, 32, 100]],
+            true
+        )
+        .is_empty()
+    );
+    assert!(monitor.controller.preferences.bindings.is_empty());
+    click(&mut monitor, "MIDI Learn");
+    click(&mut monitor, "Transpose");
+    assert!(poll(&mut monitor.controller, &session, Some(track), &[], false).is_empty());
+    assert!(monitor.controller.learn_armed.is_none());
+    assert!(
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xB0, 31, 40]],
+            true
+        )
+        .is_empty()
+    );
+    assert!(monitor.controller.preferences.bindings.is_empty());
+    click(&mut monitor, "Transport Learn");
+    click(&mut monitor, "Transpose");
+    assert!(
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xB0, 32, 0]],
+            true
+        )
+        .is_empty()
+    );
+    click(&mut monitor, "MIDI Learn");
+    let mut storage = Storage::default();
+    monitor.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    let mut reopened = reopen(&path);
+    loaded.sync_project(Some(&reopened));
+    let commands = poll(&mut loaded, &reopened, None, &[[0xB0, 32, 127]], true);
+    assert_eq!(commands.len(), 1);
+    reopened.apply(reopened.stamp(), &commands).unwrap();
+    let transpose =
+        |s: &ProjectSession| document(s)["tracks"][0]["midiEffects"][0]["params"][2].clone();
+    assert_eq!(transpose(&reopened), 24.0);
+    reopened.undo(reopened.stamp()).unwrap();
+    assert_eq!(transpose(&reopened), transpose(&session));
+    reopened.redo(reopened.stamp()).unwrap();
+    assert_eq!(transpose(&reopened), 24.0);
+}
+
+#[test]
 fn learned_builtin_effects_dispatch_native_ranges_and_report_feedback() {
     let temp = tempfile::tempdir().unwrap();
     let mut session = project(&temp.path().join("device.nota"), &[0.0], UID);
