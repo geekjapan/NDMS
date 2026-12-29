@@ -984,8 +984,12 @@ impl Renderer {
                 preview,
                 monitor.as_deref_mut(),
             );
-            if !preview && let Some(midi) = &mut self.midi {
-                midi.finish_block();
+            if let Some(midi) = &mut self.midi {
+                if !preview {
+                    midi.finish_block();
+                }
+                midi.routed_capture.frames =
+                    midi.routed_capture.frames.saturating_add(frames as u32);
             }
             if !preview
                 && let Some(window) = &self.loop_window
@@ -1725,6 +1729,9 @@ impl Renderer {
                 .midi
                 .as_mut()
                 .is_some_and(|midi| midi.seek_session(frame, phase));
+        if let Some(midi) = &mut self.midi {
+            midi.routed_capture.restarted = true;
+        }
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
@@ -1902,12 +1909,27 @@ impl Renderer {
         Ok(())
     }
 
+    /// Capture what each source track sends, controllers included, and leave the merge to the
+    /// reader. A full buffer drops events instead of stopping the renderer.
+    pub fn reserve_routed_sources(&mut self, capacity: usize) -> Result<(), RenderError> {
+        self.reserve_routed_capture(capacity)?;
+        if let Some(midi) = &mut self.midi {
+            midi.routed_capture.follow_source_wires();
+        }
+        Ok(())
+    }
+
     pub fn take_routed_capture(&mut self) -> RoutedMidiCapture {
         self.midi
             .as_mut()
             .map_or_else(RoutedMidiCapture::default, |midi| {
                 std::mem::take(&mut midi.routed_capture)
             })
+    }
+
+    /// Whether the clips started over since the last call.
+    pub fn take_routed_restart(&mut self) -> bool {
+        (self.midi.as_mut()).is_some_and(|midi| std::mem::take(&mut midi.routed_capture.restarted))
     }
 
     pub fn recycle_routed_capture(&mut self, capture: RoutedMidiCapture) {

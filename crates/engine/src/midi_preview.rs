@@ -377,6 +377,7 @@ impl Renderer {
         }
         self.set_sample_phase(phase);
         self.continue_session_wires(previous, true);
+        self.take_routed_restart();
         true
     }
 

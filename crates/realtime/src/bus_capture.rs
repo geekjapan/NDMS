@@ -240,6 +240,7 @@ pub(super) struct Audio {
     pending: Consumer<Request>,
     retired: Producer<Request>,
     active: Option<Request>,
+    began: bool,
 }
 
 pub(super) struct RollingStart {
@@ -368,6 +369,7 @@ impl Audio {
             if rolling.state == RollingState::Ready {
                 if (rolling.acknowledge)((!faulted).then_some(position)) {
                     rolling.state = RollingState::Started;
+                    self.began = true;
                     if let Some(pass) = rolling.session {
                         start_session(pass);
                     }
@@ -386,6 +388,11 @@ impl Audio {
             .writer
             .as_mut()
             .filter(|writer| writer.publication.open())
+    }
+
+    /// Whether a rolling take has begun since the last call.
+    pub(super) fn take_began(&mut self) -> bool {
+        std::mem::take(&mut self.began)
     }
 
     pub(super) fn fail(&mut self, fault: BusCaptureFault) {
@@ -418,6 +425,7 @@ pub(super) fn connect() -> (Commands, Audio) {
             pending,
             retired,
             active: None,
+            began: false,
         },
     )
 }

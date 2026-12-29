@@ -9,12 +9,14 @@ mod effect_preview;
 mod live_midi;
 mod midi_preview;
 mod mix;
+mod routed_midi;
 mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
 pub use click::ClickPreview;
 pub use count_in::{CountInError, CountInMixer};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
+pub use routed_midi::{RoutedMidi, RoutedMidiInput, RoutedMidiKind};
 
 use std::any::Any;
 use std::cell::Cell;
@@ -654,7 +656,6 @@ struct Shared {
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
 /// the control thread. The audio endpoint and both queues are prepared by this call.
 pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint) {
-    #[cfg(unix)]
     let mut renderer = renderer;
     #[cfg(unix)]
     let audio_units = {
@@ -666,6 +667,10 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
     let (live_control, live_audio) = live_midi::connect(&renderer);
+    let (routed_midi, routed_audio) = routed_midi::connect();
+    if !routed_midi::prepare(&mut renderer) {
+        routed_audio.lose();
+    }
     let (preview_control, preview_audio) = midi_preview::connect();
     let (mix, previews) = mix::connect(&renderer);
     let (effect_preview, effect_previews) = effect_preview::connect(&renderer);
@@ -719,6 +724,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             device_action_request: None,
             recording_boundary: None,
             live: live_control,
+            routed_midi,
             midi_preview: preview_control,
             mix,
             effect_preview,
@@ -739,6 +745,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             count_in: count_in_audio,
             click: click_audio,
             live: live_audio,
+            routed_midi: routed_audio,
             midi_preview: preview_audio,
             active: Some(Box::new(graph)),
             graph_page_wait: 0,
@@ -771,6 +778,7 @@ pub struct Control {
     device_action_request: Option<SessionRequestId>,
     recording_boundary: Option<(SessionRequestId, Option<SessionOutcome>)>,
     live: live_midi::LiveControl,
+    routed_midi: RoutedMidiInput,
     midi_preview: midi_preview::Control,
     mix: mix::Writer,
     effect_preview: effect_preview::Writer,
@@ -789,6 +797,11 @@ impl Control {
     #[cfg(unix)]
     pub fn audio_workgroup_observer(&self) -> impl FnMut(Option<&str>) + Send + 'static {
         self.audio_units.observer()
+    }
+
+    /// What tracks send to the tracks that listen to them.
+    pub fn routed_midi(&mut self) -> &mut RoutedMidiInput {
+        &mut self.routed_midi
     }
 
     /// Bind one recording bus to the latest published graph. The buffer is allocated here.
@@ -1245,8 +1258,8 @@ impl Control {
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
-            #[cfg(unix)]
             let mut renderer = renderer;
+            routed_midi::prepare(&mut renderer);
             renderer.bind_device_workgroup(&self.shared.workgroup);
             let controllers = renderer.controller_receipts();
             let (previews, effect_previews) = if hosted_attach.is_some() {
@@ -2048,6 +2061,7 @@ pub struct AudioEndpoint {
     count_in: count_in::Audio,
     click: click::Audio,
     live: live_midi::LiveAudio,
+    routed_midi: routed_midi::Audio,
     midi_preview: midi_preview::Audio,
     active: Option<Box<Graph>>,
     graph_page_wait: u8,
@@ -2835,8 +2849,13 @@ impl AudioEndpoint {
                         .as_ref()
                         .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
+                if let Some(graph) = &mut self.active {
+                    self.routed_midi
+                        .begin(&mut graph.renderer, graph.render_stamp, false);
+                }
                 self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
             }
+            self.pass_on_routed_midi(prefix_len);
             sanitize_and_measure(prefix, peak);
             if let Some(hook) = monitor.as_deref_mut() {
                 hook(stamp, position, false, prefix);
@@ -2929,7 +2948,11 @@ impl AudioEndpoint {
         source: Option<&mut MonitorSource<'_>>,
     ) {
         let playing = self.playing;
-        let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
+        let graph = self.active.as_mut().expect("active graph");
+        let render_stamp = graph.render_stamp;
+        let first_frame = graph.renderer.position();
+        self.routed_midi
+            .begin(&mut graph.renderer, render_stamp, playing);
         if self.faulted
             || !self.shared.control_alive.load(Acquire)
             || !self.run_renderer(|renderer, session, stamp, bus| {
@@ -2989,6 +3012,11 @@ impl AudioEndpoint {
             return;
         }
 
+        if self.bus.take_began() {
+            self.routed_midi.take_started(first_frame);
+        }
+        self.pass_on_routed_midi(frames.len());
+
         if !playing
             && !self.count_in.is_active()
             && let Some(graph) = &self.active
@@ -2997,6 +3025,12 @@ impl AudioEndpoint {
             self.click.render(&graph.renderer, frames, cue);
         }
         sanitize_and_measure(frames, peak);
+    }
+
+    fn pass_on_routed_midi(&mut self, frames: usize) {
+        if let Some(graph) = &mut self.active {
+            self.routed_midi.rendered(&mut graph.renderer, frames);
+        }
     }
 
     fn run_renderer(
@@ -3051,6 +3085,9 @@ impl AudioEndpoint {
         hybrid_began: Option<std::time::Instant>,
     ) {
         let graph = self.active.as_mut().expect("active graph");
+        self.routed_midi
+            .begin(&mut graph.renderer, graph.render_stamp, self.playing);
+        self.routed_midi.publish();
         while self.custom_fades_pending && self.retired.slots() > 2 {
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
                 break;

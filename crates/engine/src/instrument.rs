@@ -426,11 +426,60 @@ const _: () = {
 pub struct RoutedMidiCapture {
     pub events: Vec<RoutedMidiEvent>,
     pub wraps: usize,
+    /// Frames rendered since the events were last taken. Each event's offset counts from there.
+    pub frames: u32,
+    /// Whether a source's events were dropped. Only a capture of source wires drops any.
+    pub lost: bool,
+    /// Whether every clip started over. Notes and controllers it still holds are sent again.
+    pub restarted: bool,
+    source_wires: bool,
 }
 
 impl RoutedMidiCapture {
     pub fn enabled(&self) -> bool {
         self.events.capacity() != 0
+    }
+
+    pub(crate) fn follow_source_wires(&mut self) {
+        self.source_wires = true;
+    }
+
+    /// Forget what was taken and keep the reserved buffer.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.wraps = 0;
+        self.frames = 0;
+        self.lost = false;
+    }
+
+    /// Whether a source's own wire carries this event into the capture.
+    fn takes(&self, kind: MidiEventKind) -> bool {
+        matches!(
+            kind,
+            MidiEventKind::NoteOn { .. }
+                | MidiEventKind::NoteOff { .. }
+                | MidiEventKind::Expression { .. }
+                | MidiEventKind::AllNotesOff
+        ) || self.source_wires
+            && matches!(
+                kind.with_normalized_controller(),
+                MidiEventKind::Controller { .. }
+            )
+    }
+
+    fn push(&mut self, start: u64, destination: Option<usize>, event: MidiEvent) -> bool {
+        let captured = RoutedMidiEvent::new(
+            start + u64::from(event.frame_offset),
+            self.wraps,
+            destination,
+            MidiEvent {
+                frame_offset: self.frames.saturating_add(event.frame_offset),
+                ..event
+            },
+        );
+        let kept = push_bounded(&mut self.events, captured);
+        self.lost |= !kept;
+        kept || self.source_wires
     }
 }
 
@@ -1590,24 +1639,10 @@ impl MidiRender {
             {
                 own.extend_from_slice(events);
                 if self.routed_capture.enabled() {
-                    for &event in own.iter().filter(|event| {
-                        matches!(
-                            event.kind,
-                            MidiEventKind::NoteOn { .. }
-                                | MidiEventKind::NoteOff { .. }
-                                | MidiEventKind::Expression { .. }
-                                | MidiEventKind::AllNotesOff
-                        )
-                    }) {
-                        valid &= push_bounded(
-                            &mut self.routed_capture.events,
-                            RoutedMidiEvent::new(
-                                start + u64::from(event.frame_offset),
-                                self.routed_capture.wraps,
-                                None,
-                                event,
-                            ),
-                        );
+                    for &event in own.iter() {
+                        if self.routed_capture.takes(event.kind) {
+                            valid &= self.routed_capture.push(start, None, event);
+                        }
                     }
                 }
             } else {
@@ -1652,8 +1687,9 @@ impl MidiRender {
                 .is_some_and(|routes| routes.participates(track))
             {
                 let routes = self.routes.as_mut()?;
-                let capture_controllers =
-                    self.routed_capture.enabled() && routes.is_receiver(track);
+                let capture_controllers = self.routed_capture.enabled()
+                    && !self.routed_capture.source_wires
+                    && routes.is_receiver(track);
                 let events = routes.gather(
                     track,
                     self.live.pending_at(start),
@@ -1675,15 +1711,7 @@ impl MidiRender {
                             MidiEventKind::Controller { .. }
                         )
                     }) {
-                        if !push_bounded(
-                            &mut self.routed_capture.events,
-                            RoutedMidiEvent::new(
-                                start + u64::from(event.frame_offset),
-                                self.routed_capture.wraps,
-                                Some(track),
-                                event,
-                            ),
-                        ) {
+                        if !self.routed_capture.push(start, Some(track), event) {
                             return None;
                         }
                     }

@@ -114,8 +114,7 @@ pub(crate) fn capture(
         }
         Ok(())
     })();
-    capture.events.clear();
-    capture.wraps = 0;
+    capture.clear();
     result
 }
 
