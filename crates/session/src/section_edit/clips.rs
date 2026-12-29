@@ -705,11 +705,11 @@ impl Media<'_> {
         let start_seconds = if timing.is_null() {
             let beat = number(clip, "startBeat", Some(0.0))?;
             let audio = audio_span(self, clip, beat, false)?;
-            let start_seconds = self.tempo.seconds_at(audio.start());
+            let start_seconds = self.tempo.playback_sample_at(audio.start(), 1.);
             // A loop repeats the source window on the new grid. Its arrangement
             // duration is independent of the source clock saved with the clip.
             let end_seconds = if let Some((from, to)) = audio.warp {
-                self.tempo.seconds_at(beat + (to - from))
+                self.tempo.playback_sample_at(beat + (to - from), 1.)
             } else {
                 start_seconds + audio.source.frames as f64 / audio.source.rate
             };
@@ -732,7 +732,7 @@ impl Media<'_> {
         } else {
             number(timing, "startSeconds", None)?
         };
-        let beat = next.beat_at_seconds(start_seconds);
+        let beat = next.playback_beat_at_sample(start_seconds, 1.);
         crate::edit::validate_number(beat, 0.0, 1e8, "invalid audio position for tempo mapping")?;
         clip["startBeat"] = json!(beat);
         Ok(())

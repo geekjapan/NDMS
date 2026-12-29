@@ -25,14 +25,14 @@ pub(crate) fn apply(
     }
     let meter = MeterMap::from_manifest(&edit.manifest)?;
     let next_bar = meter.beat_at_bar(meter.bar_at_beat(beat).saturating_add(1));
-    let original = TempoMap::from_manifest(&edit.manifest)?;
+    let mut original = TempoMap::from_manifest(&edit.manifest)?;
     let mapping = TempoMapping::new(&edit.manifest, beat, next_bar)?;
     let Some((_, candidate)) = mapping.preview(seconds, sample_rate) else {
         return Err(TimeError::Tempo.into());
     };
     edit.automation_resumes
         .insert(super::overrides::ManualTarget::Tempo);
-    let Some(candidate) = candidate else {
+    let Some(mut candidate) = candidate else {
         return Ok(());
     };
     validate_audio(&edit.manifest)?;
@@ -51,6 +51,9 @@ pub(crate) fn apply(
         source.as_ref(),
         true,
     )?;
+    // Clip and take positions use the same interpolation as the playback clock.
+    original.prepare_playback();
+    candidate.map.prepare_playback();
     let mut media = SessionMedia::new(&edit.document, original.clone());
     for track in edit
         .manifest
@@ -77,7 +80,8 @@ pub(crate) fn apply(
             let before = take["originBeat"]
                 .as_f64()
                 .ok_or(SessionError::MalformedField("originBeat"))?;
-            let after = candidate.map.beat_at_seconds(original.seconds_at(before));
+            let seconds = original.playback_sample_at(before, 1.);
+            let after = candidate.map.playback_beat_at_sample(seconds, 1.);
             validate_number(after, -1e8, 1e8, "invalid take position for tempo mapping")?;
             take["originBeat"] = json!(after);
         }

@@ -150,12 +150,30 @@ fn mapping_again_keeps_the_original_curved_audio_clock() {
         {"beat":0.0,"value":120.0,"curve":0.5}, {"beat":3.0,"value":160.0,"curve":0.0}
     ]}]});
     let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
-    let original = session.playback_tempo().unwrap();
     let stamp = session.apply(session.stamp(), &[map_to(0.8)]).unwrap();
     let first = &session.document().manifest()["tracks"][0]["audioClips"][1]["retainedTiming"];
     assert_eq!(first["tempoPoints"][0]["curve"], 0.5);
-    assert_eq!(first["startSeconds"], original.seconds_at(2.0));
-    assert_eq!(first["endSeconds"], original.seconds_at(3.0));
+    // TempoMap::fromLane at ea4778c2, including its playback interpolation.
+    let start = 0.8233809662843329;
+    let end = 1.2003119198676873;
+    assert!(
+        (first["startSeconds"].as_f64().unwrap() - start).abs() < 1e-12,
+        "{first}"
+    );
+    assert!(
+        (first["endSeconds"].as_f64().unwrap() - end).abs() < 1e-12,
+        "{first}"
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    for beat in [
+        &track["audioClips"][1]["startBeat"],
+        &track["takes"][0]["originBeat"],
+    ] {
+        assert!(
+            (beat.as_f64().unwrap() - 1.5876103030242037).abs() < 1e-12,
+            "{beat}"
+        );
+    }
     let first = first.clone();
     session.apply(stamp, &[map_to(0.7)]).unwrap();
     assert_eq!(
