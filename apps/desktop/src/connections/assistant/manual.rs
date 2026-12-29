@@ -306,29 +306,49 @@ impl AssistantPanel {
         ui.label(theme::secondary(loc(
             "Search the manual included with NDMS.",
         )));
+        // Enter asks and Shift+Enter breaks the line (Nota AssistantView.cs 73-84 and 308-327).
         let submit = ui
-            .horizontal(|ui| {
-                let input = theme::text_edit(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(loc("Search manual"))
-                        .char_limit(2000)
-                        .desired_width((ui.available_width() - 66.0).max(12.0)),
-                );
-                if input.changed() {
-                    self.search_results = None;
-                    self.manual_reader = Reader::default();
-                }
+            .horizontal_top(|ui| {
+                let width = (ui.available_width() - 66.0).max(12.0);
+                let line_break =
+                    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+                let input = ScrollArea::vertical()
+                    .id_salt("manual-question")
+                    .max_width(width)
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        theme::text_edit(
+                            ui,
+                            egui::TextEdit::multiline(&mut self.question)
+                                // Keeps the focus when an answer moves the field.
+                                .id(egui::Id::new("manual-question"))
+                                .hint_text(loc("Search manual"))
+                                .char_limit(2000)
+                                .desired_rows(1)
+                                .desired_width(width)
+                                .return_key(line_break),
+                        )
+                    })
+                    .inner;
                 let clicked = ui
                     .add_enabled(
-                        !self.search.trim().is_empty(),
+                        !self.question.trim().is_empty(),
                         theme::primary_button("Search"),
                     )
                     .clicked();
-                clicked || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                clicked
+                    || input.has_focus()
+                        && ui.input(|i| {
+                            i.events.iter().any(|event| {
+                                matches!(event, egui::Event::Key {
+                                    key: egui::Key::Enter, pressed: true, modifiers, ..
+                                } if modifiers.is_none())
+                            })
+                        })
             })
             .inner;
-        if submit && !self.search.trim().is_empty() {
+        if submit && !self.question.trim().is_empty() {
+            self.search = std::mem::take(&mut self.question).trim().to_owned();
             return Some(AssistantAction::Search);
         }
 
@@ -352,7 +372,7 @@ impl AssistantPanel {
         }
         // The questions are English, so they are offered where English answers come first.
         if self.search_results.is_none()
-            && self.search.is_empty()
+            && self.question.is_empty()
             && self.history.is_empty()
             && matches!(self.manual_language, "" | "en")
         {
@@ -725,7 +745,10 @@ mod tests {
                 .filter(|(_, node)| node.label().is_some_and(|label| EXAMPLES.contains(&label)))
                 .collect();
             assert_eq!(shown.len(), 3);
-            let (_, action) = view(&ctx, &mut panel, press(shown[index].0));
+            let shown = shown
+                .iter()
+                .find(|(_, node)| node.label() == Some(EXAMPLES[index]));
+            let (_, action) = view(&ctx, &mut panel, press(shown.unwrap().0));
             assert!(matches!(action, Some(AssistantAction::Search)));
             panel.dispatch(action.unwrap(), None, false);
             let hits = panel.search_results.as_ref().unwrap();
@@ -744,6 +767,66 @@ mod tests {
                     .any(|(_, node)| node.role() == Role::Button && node.label() == Some(question))
             );
         }
+    }
+
+    fn enter(modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// AssistantView.cs 73-84 and 308-327: a question may have several lines, and leaves an
+    /// empty field behind. The answers stay while the next one is typed.
+    #[test]
+    fn f2024_enter_asks_a_question_of_several_lines_and_empties_the_field() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut panel = AssistantPanel::default();
+        let field = |frame: egui::FullOutput| {
+            let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+            let found = nodes
+                .into_iter()
+                .find(|(_, node)| node.placeholder() == Some("Search manual"));
+            found.unwrap()
+        };
+        let (target, empty) = field(view(&ctx, &mut panel, vec![]).0);
+        let focus = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target,
+            data: None,
+        });
+        view(&ctx, &mut panel, vec![focus]);
+        let type_in = |panel: &mut AssistantPanel, text: &str| {
+            view(&ctx, panel, vec![egui::Event::Text(text.into())]).1
+        };
+        assert!(type_in(&mut panel, "  write a few notes").is_none());
+        let shift = egui::Modifiers::SHIFT;
+        let mut held = view(&ctx, &mut panel, vec![enter(shift)]);
+        assert!(held.1.is_none(), "Shift+Enter breaks the line");
+        held = view(
+            &ctx,
+            &mut panel,
+            vec![egui::Event::Text("in a clip".into())],
+        );
+        let height = |node: &egui::accesskit::Node| node.bounds().map(|b| b.y1 - b.y0).unwrap();
+        assert!(height(&field(held.0).1) > height(&empty) + 8.0);
+        assert_eq!(panel.question, "  write a few notes\nin a clip");
+
+        let (_, action) = view(&ctx, &mut panel, vec![enter(egui::Modifiers::NONE)]);
+        panel.dispatch(action.expect("Enter asks"), None, false);
+        assert_eq!(panel.search, "write a few notes\nin a clip");
+        let asked = panel.search_results.clone().unwrap();
+        assert!(!asked.is_empty() && panel.question.is_empty());
+        let (_, action) = view(&ctx, &mut panel, vec![enter(egui::Modifiers::NONE)]);
+        assert!(action.is_none(), "an empty field asks nothing");
+        assert!(type_in(&mut panel, "tempo").is_none());
+        assert_eq!(panel.question, "tempo", "the field keeps the focus");
+        assert_eq!(panel.search_results.as_ref(), Some(&asked));
     }
 
     /// AssistantView.Send searches on the first 2,000 characters of a pasted question.
@@ -771,7 +854,9 @@ mod tests {
         );
         let pasted = "how do I record a guitar? ".repeat(100);
         view(&ctx, &mut panel, vec![egui::Event::Paste(pasted.clone())]);
-        assert_eq!(panel.search, pasted[..2000]);
+        assert_eq!(panel.question, pasted[..2000]);
+        let (_, action) = view(&ctx, &mut panel, vec![enter(egui::Modifiers::NONE)]);
+        assert!(matches!(action, Some(AssistantAction::Search)));
         panel.dispatch(AssistantAction::Search, None, false);
         assert!(!panel.search_results.as_ref().unwrap().is_empty());
         assert!(panel.history.previous_question().is_some());

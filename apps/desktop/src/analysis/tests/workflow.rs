@@ -587,7 +587,9 @@ fn analysis_and_manual_inputs_stay_out_of_saved_desktop_preferences() {
         .nodes
         .into_iter()
         .find(|(_, node)| {
-            node.role() == accesskit::Role::TextInput && node.placeholder() == Some("Search manual")
+            // The question may have several lines (Nota AssistantView.cs 73-77 at ea4778c2).
+            node.role() == accesskit::Role::MultilineTextInput
+                && node.placeholder() == Some("Search manual")
         })
         .expect("manual search field")
         .0;

@@ -32,6 +32,8 @@ pub(crate) enum AssistantAction {
 #[derive(Default)]
 pub(crate) struct AssistantPanel {
     mode: Mode,
+    /// What the field holds. The question that was asked last is in `search`.
+    question: String,
     search: String,
     manual_language: &'static str,
     search_results: Option<Vec<ManualHit>>,
@@ -100,6 +102,7 @@ impl AssistantPanel {
 
     pub(crate) fn reset(&mut self) {
         self.semantic = None;
+        self.question.clear();
         self.search.clear();
         self.search_results = None;
         self.manual_reader = manual::Reader::default();
@@ -161,6 +164,7 @@ impl AssistantPanel {
         }
 
         if self.history.show(ui) {
+            self.question.clear();
             self.search.clear();
             self.search_results = None;
             self.manual_reader = manual::Reader::default();
@@ -288,6 +292,7 @@ impl AssistantPanel {
             self.proposal = None;
         }
         if let Some(query) = self.local.take_manual_query() {
+            self.question.clone_from(&query);
             self.search = query;
             ui.ctx().request_repaint();
             return Some(AssistantAction::Search);
