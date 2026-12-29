@@ -383,17 +383,16 @@ impl Panel<'_> {
                     }
                 };
                 ui.horizontal_top(|ui| {
+                    // OperatorInstrumentCard.cs:358-360
                     let color = if target == OUT {
-                        theme::INK
+                        "VizInk"
                     } else {
-                        theme::SOLO
+                        "TextTertiary"
                     };
                     ui.add_sized(
                         [54., 34.],
                         egui::Label::new(
-                            egui::RichText::new(role)
-                                .strong()
-                                .color(theme::color(color)),
+                            egui::RichText::new(role).strong().color(theme::role(color)),
                         ),
                     );
                     self.waves(ui, base + 3);
@@ -434,17 +433,18 @@ impl Panel<'_> {
                 self.set(index, i as f64 / 3.);
             }
             let active = selected == i;
+            // OperatorInstrumentCard.cs:229-240
             let tint = if active {
-                theme::AMBER
+                "AccentBright"
             } else if response.hovered() {
-                theme::INK
+                "TextPrimary"
             } else {
-                theme::MUTED
+                "TextTertiary"
             };
             ui.painter().rect_filled(
                 rect,
                 2,
-                theme::color(if active { theme::SELECTED } else { theme::WELL }),
+                theme::role(if active { "AccentSoft" } else { "Groove" }),
             );
             let points = (0..=24)
                 .map(|n| {
@@ -461,7 +461,7 @@ impl Panel<'_> {
                 .collect();
             ui.painter().add(egui::Shape::line(
                 points,
-                Stroke::new(1.25, theme::color(tint)),
+                Stroke::new(1.25, theme::role(tint)),
             ));
         }
     }
@@ -477,11 +477,18 @@ impl Panel<'_> {
         );
         let op = selected_operator(ui);
         let target = ALGORITHMS[self.algorithm].0[op];
-        ui.label(if target == OUT {
+        // OperatorInstrumentCard.cs:533
+        let ink = theme::role(if target == OUT {
+            "TextPrimary"
+        } else {
+            "TextTertiary"
+        });
+        let text = if target == OUT {
             "carrier → out".into()
         } else {
             format!("mod → {}", NAMES[target])
-        });
+        };
+        ui.colored_label(ink, text);
         let base = 6 + op * 8;
         self.fields(
             ui,
