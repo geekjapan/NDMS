@@ -4,9 +4,8 @@
 
 use std::{collections::BTreeMap, ops::Range, slice};
 
-use ndms_engine::Renderer;
+use ndms_engine::{Renderer, warp_preparation::ClipTempo};
 use ndms_media::Audio;
-use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::state::Engine;
@@ -245,9 +244,9 @@ fn bounce(
 ) -> Result<(Value, Audio), NotaResult> {
     let doc = engine.document();
     let rate = crate::sample_rate(engine.sample_rate())?;
-    let tempo = TempoMap::from_manifest(doc.manifest()).map_err(|_| INVALID)?;
-    let origin = tempo.sample_at(selected.start, rate);
-    let length = (tempo.sample_at(selected.end, rate) - origin)
+    let tempo = engine.tempo();
+    let origin = tempo.playback_sample_at(selected.start, f64::from(rate));
+    let length = (tempo.playback_sample_at(selected.end, f64::from(rate)) - origin)
         .round()
         .max(1.0);
     if !origin.is_finite()
@@ -266,14 +265,18 @@ fn bounce(
     manifest["transport"]["loopOn"] = json!(false);
     manifest["transport"]["metronomeOn"] = json!(false);
     manifest["tracks"] = json!([{"type": 0, "audioClips": sources, "takes": items(&row["takes"])}]);
-    let tempo_lane = items(&manifest["master"]["automation"])
+    // The print hears the tempo that plays, which is the held one during a manual override.
+    let playing = engine.playback_document()?;
+    let playing = playing.manifest();
+    manifest["transport"]["bpm"] = playing["transport"]["bpm"].clone();
+    let tempo_lane = items(&playing["master"]["automation"])
         .iter()
         .find(|lane| lane["target"].as_i64() == Some(i64::from(crate::transport::tempo::TARGET)))
         .cloned();
     manifest["master"] = json!({"automation": tempo_lane.into_iter().collect::<Vec<_>>()});
     let projection = doc.with_manifest(manifest).map_err(|_| INVALID)?;
     let mut renderer = Renderer::prepare(&projection, rate).map_err(|_| INVALID)?;
-    renderer.seek(tempo.beat_to_frame(selected.start, rate));
+    renderer.seek(origin.round() as u64);
     let mut discarded = [[0.0; 2]; BOUNCE_BLOCK];
     for block in pcm.chunks_mut(BOUNCE_BLOCK) {
         renderer
@@ -285,10 +288,22 @@ fn bounce(
         .iter()
         .find(|clip| active(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
     {
-        let span = selected.end - selected.start;
+        // A ramp needs every node of its table, or the print drifts between its breakpoints.
+        let span = if tempo.has_tempo_lane() {
+            selected.end - selected.start
+        } else {
+            length as f64 / f64::from(rate) * tempo.bpm_at(0.0) / 60.0
+        };
+        let clock = ClipTempo::prepare(tempo).map_err(|_| INVALID)?;
         let mut markers = vec![json!({"src": 0, "beat": 0})];
-        markers.extend(tempo.change_beats().filter(|beat| *beat > selected.start && *beat < selected.end)
-            .map(|beat| json!({"src": tempo.sample_at(beat, rate) - origin, "beat": beat - selected.start})));
+        markers.extend(
+            clock
+                .warp_anchors(selected.start, selected.end)
+                .map(|(beat, _)| {
+                    let src = tempo.playback_sample_at(beat, f64::from(rate)) - origin;
+                    json!({"src": src, "beat": beat - selected.start})
+                }),
+        );
         markers.push(json!({"src": length, "beat": span}));
         clip["warpEnabled"] = json!(1);
         clip["warpMode"] = json!(warped["warpMode"].as_i64().unwrap_or(3));

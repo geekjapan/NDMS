@@ -90,16 +90,17 @@ impl Editor {
                 sound.source = Source::Note;
                 if let Some(hit) = ClipSet::hit(&clips.visible(grid), at) {
                     let n = hit.note;
-                    if note_handles::Handle::hit(grid, n, hit.offset, hit.rect, at, modifiers)
-                        .is_some()
-                    {
+                    let handle =
+                        note_handles::Handle::hit(grid, n, hit.offset, hit.rect, at, modifiers);
+                    if handle.is_some() {
                         sound.source = Source::Handle;
                     }
                     sound.track = n.clip.target.track.number - 1;
                     sound.pitch = n.note.pitch as u8;
                     let velocity = number(&n.data()["velocity"], 1.);
                     sound.velocity = velocity as f32;
-                    self.touched = Some(n.id);
+                    // The next drawn note takes a resized length, but not a stretched one.
+                    self.touched = (!handle.is_some_and(|h| h.stretches())).then_some(n.id);
                     self.draw_defaults = Some((n.note.end - n.note.start, velocity));
                 } else if tool == tools::Tool::Draw
                     || (self.single_click_adds_note && !modifiers.shift)

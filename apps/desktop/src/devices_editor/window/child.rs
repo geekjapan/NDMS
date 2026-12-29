@@ -466,7 +466,10 @@ impl Page {
                             );
                         }
                     }
-                    2 => physical::show(ui, card, chain, params, &mut edits, live),
+                    physical::KIND => {
+                        let live = (scope, rate.unwrap_or_default());
+                        physical::show(ui, card, chain, params, &mut edits, live);
+                    }
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {
                             editors.own.aurora.show(
@@ -475,7 +478,12 @@ impl Page {
                                 chain,
                                 params,
                                 &mut edits,
-                                aurora::Source::Rack(bytes, scope),
+                                aurora::Source::Rack(
+                                    bytes,
+                                    scope,
+                                    rack.and_then(|(rack, i)| rack.pitch_wheel(i))
+                                        .map(volt::wheel::Route::Rack),
+                                ),
                             );
                         }
                     }
@@ -490,12 +498,14 @@ impl Page {
                         volt::show(ui, card, chain, params, &mut edits, live, self.view);
                     }
                     bass::KIND => {
-                        let wheel = rack
-                            .and_then(|(rack, i)| rack.pitch_wheel(i))
-                            .map(volt::wheel::Route::Rack);
-                        bass::show(ui, card, chain, params, &mut edits, scope, wheel);
-                        envelope::show(ui, card, chain, params, &mut edits, scope);
-                        filter_graph::show(ui, card, chain, params, &mut edits, None);
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        bass::show(ui, card, chain, params, &mut edits, live);
                     }
                     pendulum::KIND => {
                         let live = ndms_instruments::PendulumSnapshot::read(scope);
@@ -589,7 +599,7 @@ impl Page {
                     }
                     _ => {}
                 }
-                if matches!(self.builtin, 2 | 13 | mosaic::KIND) {
+                if matches!(self.builtin, 13 | mosaic::KIND) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
                     filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }

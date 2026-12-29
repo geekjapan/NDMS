@@ -1725,21 +1725,74 @@ fn embedded_mixer_keeps_its_footer_inside_the_resized_window() {
     assert!(rect(&view.frame(vec![]), MIXER).is_some());
 }
 
+/// Nota never makes the Mixer shorter than its strips and footer: MainWindow.Mixer.cs:196, 210
+/// for the dock and FitHeightLimits for the window.
+#[test]
+fn every_short_mixer_height_keeps_the_whole_footer_painted() {
+    let footer = ["Compact", "Stereo", "Balance", "Devices", "MIDI routes"];
+    let mut view = Harness::new(Preferences::default());
+    for height in [
+        None,
+        Some(220.),
+        Some(250.),
+        Some(270.),
+        Some(280.),
+        Some(310.),
+    ] {
+        view.app.settings.current.dock_sizes.mixer = height;
+        // Each frame applies the heights that the frame before it measured.
+        for _ in 0..4 {
+            view.frame(vec![]);
+        }
+        let below = Rect::everything_below(view.edge(MIXER).bottom());
+        let output = view.frame(vec![]);
+        for label in footer {
+            painted_in(&output, below, label);
+        }
+    }
+
+    view.activate("Pop out");
+    for _ in 0..4 {
+        view.frame(vec![]);
+    }
+    let window = |view: &Harness| {
+        let area = eframe::egui::Id::new("Mixer");
+        view.context
+            .memory(|memory| memory.area_rect(area).unwrap())
+    };
+    let start = window(&view).center_bottom() - vec2(0., 1.);
+    let end = pos2(start.x, window(&view).top() + 252.);
+    view.frame(vec![Event::PointerMoved(start), pointer(start, true)]);
+    view.frame(vec![Event::PointerMoved(end)]);
+    view.frame(vec![pointer(end, false)]);
+    view.frame(vec![]);
+    let output = view.frame(vec![]);
+    for label in footer {
+        painted_in(&output, window(&view), label);
+    }
+}
+
+#[track_caller]
 fn painted_text(output: &FullOutput, label: &str) -> Rect {
-    output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            eframe::egui::Shape::Text(text)
-                if text.galley.text() == label
-                    && !text.galley.elided
-                    && shape.clip_rect.contains_rect(text.visual_bounding_rect()) =>
-            {
-                Some(text.visual_bounding_rect())
+    painted_in(output, Rect::EVERYTHING, label)
+}
+
+#[track_caller]
+fn painted_in(output: &FullOutput, area: Rect, label: &str) -> Rect {
+    let mut hidden = Vec::new();
+    for shape in &output.shapes {
+        if let eframe::egui::Shape::Text(text) = &shape.shape
+            && text.galley.text() == label
+        {
+            let bounds = text.visual_bounding_rect();
+            let visible = shape.clip_rect.intersect(area);
+            if !text.galley.elided && visible.contains_rect(bounds) {
+                return bounds;
             }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing or clipped {label}"))
+            hidden.push((bounds, visible, text.galley.elided));
+        }
+    }
+    panic!("missing or clipped {label}: {hidden:?}");
 }
 
 #[test]

@@ -4,6 +4,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
 use super::*;
+use crate::idle::{SleepGate, replay};
 
 const KEYS: [&str; 12] = [
     "Rate", "Mode", "Sync", "Division", "Offset", "HPF", "Amount", "Feedback", "Width", "Warmth",
@@ -21,7 +22,9 @@ pub(super) fn prepare(state: &DeviceState<'_>, sr: f64) -> Result<Box<dyn Proces
         params,
         sr,
         clock: Clock::default(),
-        sleep: Sleep::default(),
+        gate: SleepGate::default(),
+        call_phase: 0.0,
+        control: Control::default(),
         line: DelayLine::new(),
         smoothed: None,
         hp_state: [[0.; 2]; 2],
@@ -34,7 +37,9 @@ struct Chorus {
     params: [f32; 12],
     sr: f64,
     clock: Clock,
-    sleep: Sleep,
+    gate: SleepGate,
+    call_phase: f64,
+    control: Control,
     line: DelayLine,
     smoothed: Option<Smoothed>,
     hp_state: [[f64; 2]; 2],
@@ -57,6 +62,14 @@ struct ChorusMeter {
     locked: bool,
 }
 
+/// Coefficients that change every 16 frames of a call.
+#[derive(Default)]
+struct Control {
+    hp_g: f64,
+    hp_a1: f64,
+    lp_a: f64,
+}
+
 struct Smoothed {
     mode: usize,
     fade: f64,
@@ -64,9 +77,201 @@ struct Smoothed {
     values: [f64; 7],
 }
 
+impl Chorus {
+    /// Process a span that begins at `position` in its call.
+    /// Returns the output peak and the peak fed back.
+    fn run(&mut self, frames: &mut [Frame], lfo: LfoBlock, position: usize) -> (f32, f32) {
+        let [
+            _,
+            mode,
+            _,
+            _,
+            offset,
+            hpf,
+            amount,
+            feedback,
+            width,
+            warmth,
+            mix,
+            _,
+        ] = self.params;
+        let mode = selector(mode, 2);
+        let hpf = if hpf < 0.01 {
+            0.
+        } else {
+            exp_map(hpf, 20., 2000.)
+        };
+        let hp_enabled = hpf > 0.;
+        let mix_weights = |mode| {
+            if mode == 2 {
+                (0., 1.)
+            } else {
+                weights(f64::from(mix))
+            }
+        };
+        let (dry, wet) = mix_weights(mode);
+        let mut targets = [
+            f64::from(amount),
+            (f64::from(feedback) - 0.5) * 1.8,
+            f64::from(offset) * 0.5,
+            2. * f64::from(width),
+            f64::from(warmth),
+            dry,
+            wet,
+        ];
+        let state = self.smoothed.get_or_insert(Smoothed {
+            mode,
+            fade: 1.,
+            hpf,
+            values: targets,
+        });
+        let fall = meter_fall(frames.len(), self.sr);
+        let smooth = glide(self.sr, 0.015);
+        let fade_step = 1. / (0.008 * self.sr);
+        let ms_to_samples = self.sr * 0.001;
+        let mut feed_peak: f32 = 0.;
+        let mut out_peak: f32 = 0.;
+        let mut peaks = [0.0_f32; 3];
+        let mut delay_phase = self.clock.phase;
+        let Control { hp_g, hp_a1, lp_a } = &mut self.control;
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let phase = lfo.phase(&mut self.clock, i);
+            if let Some(meter) = &mut self.meter {
+                if lfo.locked {
+                    let beat = lfo.beat + i as f64 / lfo.spb;
+                    let span = (beat / lfo.span).floor();
+                    let local = ((beat - span * lfo.span) / lfo.division).floor();
+                    meter.cycle = (span as i64).wrapping_mul(4096).wrapping_add(local as i64);
+                } else if self.clock.phase < phase {
+                    meter.cycle = meter.cycle.wrapping_add(1);
+                }
+                delay_phase = phase;
+                meter.phase = self.clock.phase;
+                peaks[0] = peaks[0].max(peak(*frame));
+            }
+            if state.mode != mode {
+                state.fade -= fade_step;
+                if state.fade <= 0. {
+                    state.fade = 0.;
+                    state.mode = mode;
+                }
+            } else {
+                state.fade = (state.fade + fade_step).min(1.);
+            }
+            (targets[5], targets[6]) = mix_weights(state.mode);
+            for (value, target) in state.values.iter_mut().zip(targets) {
+                *value += smooth * (target - *value);
+            }
+            let [amount, feedback, offset, width, warmth, dry, wet] = state.values;
+            if (position + i) & 15 == 0 {
+                if hp_enabled {
+                    state.hpf = if state.hpf > 0. {
+                        state.hpf + 16. * smooth * (hpf - state.hpf)
+                    } else {
+                        hpf
+                    };
+                    *hp_g = (PI * state.hpf.min(self.sr * 0.45) / self.sr).tan();
+                    *hp_a1 = 1. / (1. + *hp_g * (*hp_g + SQRT_2));
+                } else {
+                    state.hpf = 0.;
+                }
+                let hz = 20000. * 0.125_f64.powf(warmth);
+                *lp_a = 1. - (-TAU * hz.min(self.sr * 0.45) / self.sr).exp();
+            }
+            let delay = |offset: f64| {
+                (DELAY_MS[state.mode]
+                    + SWING_MS[state.mode] * amount * (TAU * (phase + offset)).sin())
+                    * ms_to_samples
+            };
+            let first = f64::from(self.line.read(0, delay(0.)));
+            let wet_channels = if state.mode == 1 {
+                let d = delay(1. / 3.);
+                let middle = 0.5 * f64::from(self.line.read(0, d) + self.line.read(1, d));
+                let last = f64::from(self.line.read(1, delay(2. / 3.)));
+                [
+                    (first + FRAC_1_SQRT_2 * middle) * FRAC_1_SQRT_2,
+                    (last + FRAC_1_SQRT_2 * middle) * FRAC_1_SQRT_2,
+                ]
+            } else {
+                [first, f64::from(self.line.read(1, delay(offset)))]
+            };
+            let push = std::array::from_fn(|ch| {
+                let mut x = f64::from(frame[ch]);
+                if hp_enabled {
+                    let [s1, s2] = &mut self.hp_state[ch];
+                    let hp = (x - (SQRT_2 + *hp_g) * *s1 - *s2) * *hp_a1;
+                    let v1 = *hp_g * hp;
+                    let bp = v1 + *s1;
+                    *s1 = bp + v1;
+                    let v2 = *hp_g * bp;
+                    let lp = v2 + *s2;
+                    *s2 = lp + v2;
+                    x = hp;
+                }
+                let x = x + feedback * wet_channels[ch];
+                let z = &mut self.lp_state[ch];
+                let shaper = if warmth < 1e-4 {
+                    *z = x;
+                    x
+                } else {
+                    *z += *lp_a * (x - *z);
+                    let k = 1. + 2.5 * warmth;
+                    *z + warmth * ((k * *z).tanh() / k - *z)
+                };
+                sanitize(f64::from(shaper as f32)) as f32
+            });
+            self.line.push(push);
+            feed_peak = feed_peak.max(peak(push));
+            let mid = 0.5 * (wet_channels[0] + wet_channels[1]);
+            let side = 0.5 * (wet_channels[0] - wet_channels[1]) * width;
+            let norm = 1. / (dry + wet).max(1e-3);
+            for (sample, wet_sample) in frame.iter_mut().zip([mid + side, mid - side]) {
+                *sample =
+                    ((dry * f64::from(*sample) + wet * state.fade * wet_sample) * norm) as f32;
+            }
+            out_peak = out_peak.max(peak(*frame));
+            if self.meter.is_some() {
+                peaks[1] = peaks[1].max(frame[0].abs());
+                peaks[2] = peaks[2].max(frame[1].abs());
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * fall);
+            }
+            let mode = state.mode;
+            let phases = if mode == 1 {
+                [0.0, 1.0 / 3.0, 2.0 / 3.0]
+            } else {
+                [0.0, state.values[2], 0.0]
+            };
+            let count = if mode == 1 { 3 } else { 2 };
+            meter.mode = mode;
+            for (voice, offset) in phases.into_iter().enumerate() {
+                let depth = SWING_MS[mode] * state.values[0];
+                meter.delays[voice] = if voice < count {
+                    DELAY_MS[mode] + depth * ((delay_phase + offset) * TAU).sin()
+                } else {
+                    0.0
+                };
+                meter.detune[voice] = if voice < count {
+                    let phase = (meter.phase + offset) * TAU;
+                    1200.0
+                        * (1.0 - depth * 0.001 * TAU * meter.rate * phase.cos())
+                            .max(0.01)
+                            .log2()
+                } else {
+                    0.0
+                };
+            }
+        }
+        (out_peak, feed_peak)
+    }
+}
+
 impl Processor for Chorus {
     fn is_idle(&self) -> bool {
-        self.sleep.idle
+        self.gate.is_asleep()
     }
 
     fn device_text(&self, id: i32) -> Option<String> {
@@ -167,67 +372,38 @@ impl Processor for Chorus {
         Some(text)
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
-        let [
-            rate,
-            mode,
-            sync,
-            division,
-            offset,
-            hpf,
-            amount,
-            feedback,
-            width,
-            warmth,
-            mix,
-            _,
-        ] = self.params;
-        let mode = selector(mode, 2);
-        let hpf = if hpf < 0.01 {
-            0.
-        } else {
-            exp_map(hpf, 20., 2000.)
-        };
-        let hp_enabled = hpf > 0.;
-        let mix_weights = |mode| {
-            if mode == 2 {
-                (0., 1.)
-            } else {
-                weights(f64::from(mix))
-            }
-        };
-        let (dry, wet) = mix_weights(mode);
-        let mut targets = [
-            f64::from(amount),
-            (f64::from(feedback) - 0.5) * 1.8,
-            f64::from(offset) * 0.5,
-            2. * f64::from(width),
-            f64::from(warmth),
-            dry,
-            wet,
-        ];
-        let state = self.smoothed.get_or_insert(Smoothed {
-            mode,
-            fade: 1.,
-            hpf,
-            values: targets,
-        });
+        if frames.is_empty() {
+            return;
+        }
+        let remaining = self.gate.enter(frames.len());
+        let sync = self.params[2] >= 0.5;
         let lfo = LfoBlock::start(
             &mut self.clock,
             ctx,
             frames.len(),
             self.sr,
-            exp_map(rate, 0.02, 8.),
-            sync >= 0.5,
-            DIVISIONS[selector(division, 8)],
+            exp_map(self.params[0], 0.02, 8.),
+            sync,
+            DIVISIONS[selector(self.params[3], 8)],
         );
+        if self.gate.call.starts() {
+            self.call_phase = self.clock.phase;
+        }
         let in_silent = silent(frames);
-        let fall = 10.0_f32.powf(-(frames.len() as f32) / (0.3 * self.sr as f32));
         if let Some(meter) = &mut self.meter {
             if let Some(cycle) = lfo.anchor_cycle {
                 meter.cycle = cycle;
             }
-            meter.rate = if sync >= 0.5 && lfo.spb > 0.0 {
+            meter.rate = if sync && lfo.spb > 0.0 {
                 self.sr / (lfo.spb * lfo.division)
             } else {
                 lfo.increment * self.sr
@@ -237,8 +413,9 @@ impl Processor for Chorus {
             meter.playing = ctx.beat.is_finite();
             meter.locked = lfo.locked;
         }
-        if in_silent && self.sleep.idle {
+        if in_silent && self.gate.sleeps() {
             if let Some(meter) = &mut self.meter {
+                let fall = meter_fall(frames.len(), self.sr);
                 for peak in &mut meter.peaks {
                     *peak *= fall;
                 }
@@ -249,155 +426,25 @@ impl Processor for Chorus {
                 }
             }
             self.clock.phase = fraction(self.clock.phase + lfo.increment * frames.len() as f64);
+            self.gate.sleep();
             return;
         }
-        let smooth = glide(self.sr, 0.015);
-        let fade_step = 1. / (0.008 * self.sr);
-        let ms_to_samples = self.sr * 0.001;
-        let mut hp_g = 0.;
-        let mut hp_a1 = 0.;
-        let mut lp_a = 0.;
-        let mut feed_peak: f32 = 0.;
-        let mut out_peak: f32 = 0.;
-        let mut peaks = [0.0_f32; 3];
-        let mut delay_phase = self.clock.phase;
-        for (i, frame) in frames.iter_mut().enumerate() {
-            let phase = lfo.phase(&mut self.clock, i);
-            if let Some(meter) = &mut self.meter {
-                if lfo.locked {
-                    let beat = lfo.beat + i as f64 / lfo.spb;
-                    let span = (beat / lfo.span).floor();
-                    let local = ((beat - span * lfo.span) / lfo.division).floor();
-                    meter.cycle = (span as i64).wrapping_mul(4096).wrapping_add(local as i64);
-                } else if self.clock.phase < phase {
-                    meter.cycle = meter.cycle.wrapping_add(1);
-                }
-                delay_phase = phase;
-                meter.phase = self.clock.phase;
-                peaks[0] = peaks[0].max(peak(*frame));
-            }
-            if state.mode != mode {
-                state.fade -= fade_step;
-                if state.fade <= 0. {
-                    state.fade = 0.;
-                    state.mode = mode;
-                }
-            } else {
-                state.fade = (state.fade + fade_step).min(1.);
-            }
-            (targets[5], targets[6]) = mix_weights(state.mode);
-            for (value, target) in state.values.iter_mut().zip(targets) {
-                *value += smooth * (target - *value);
-            }
-            let [amount, feedback, offset, width, warmth, dry, wet] = state.values;
-            if i & 15 == 0 {
-                if hp_enabled {
-                    state.hpf = if state.hpf > 0. {
-                        state.hpf + 16. * smooth * (hpf - state.hpf)
-                    } else {
-                        hpf
-                    };
-                    hp_g = (PI * state.hpf.min(self.sr * 0.45) / self.sr).tan();
-                    hp_a1 = 1. / (1. + hp_g * (hp_g + SQRT_2));
-                } else {
-                    state.hpf = 0.;
-                }
-                let hz = 20000. * 0.125_f64.powf(warmth);
-                lp_a = 1. - (-TAU * hz.min(self.sr * 0.45) / self.sr).exp();
-            }
-            let delay = |offset: f64| {
-                (DELAY_MS[state.mode]
-                    + SWING_MS[state.mode] * amount * (TAU * (phase + offset)).sin())
-                    * ms_to_samples
-            };
-            let first = f64::from(self.line.read(0, delay(0.)));
-            let wet_channels = if state.mode == 1 {
-                let d = delay(1. / 3.);
-                let middle = 0.5 * f64::from(self.line.read(0, d) + self.line.read(1, d));
-                let last = f64::from(self.line.read(1, delay(2. / 3.)));
-                [
-                    (first + FRAC_1_SQRT_2 * middle) * FRAC_1_SQRT_2,
-                    (last + FRAC_1_SQRT_2 * middle) * FRAC_1_SQRT_2,
-                ]
-            } else {
-                [first, f64::from(self.line.read(1, delay(offset)))]
-            };
-            let push = std::array::from_fn(|ch| {
-                let mut x = f64::from(frame[ch]);
-                if hp_enabled {
-                    let [s1, s2] = &mut self.hp_state[ch];
-                    let hp = (x - (SQRT_2 + hp_g) * *s1 - *s2) * hp_a1;
-                    let v1 = hp_g * hp;
-                    let bp = v1 + *s1;
-                    *s1 = bp + v1;
-                    let v2 = hp_g * bp;
-                    let lp = v2 + *s2;
-                    *s2 = lp + v2;
-                    x = hp;
-                }
-                let x = x + feedback * wet_channels[ch];
-                let z = &mut self.lp_state[ch];
-                let shaper = if warmth < 1e-4 {
-                    *z = x;
-                    x
-                } else {
-                    *z += lp_a * (x - *z);
-                    let k = 1. + 2.5 * warmth;
-                    *z + warmth * ((k * *z).tanh() / k - *z)
-                };
-                sanitize(f64::from(shaper as f32)) as f32
+        let position = self.gate.call.offset();
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            self.clock.phase = self.call_phase;
+            replay(slept, remaining, ctx, |silence, _, left| {
+                let before = left - remaining;
+                self.run(silence, lfo.earlier(before), position - before);
             });
-            self.line.push(push);
-            feed_peak = feed_peak.max(peak(push));
-            let mid = 0.5 * (wet_channels[0] + wet_channels[1]);
-            let side = 0.5 * (wet_channels[0] - wet_channels[1]) * width;
-            let norm = 1. / (dry + wet).max(1e-3);
-            for (sample, wet_sample) in frame.iter_mut().zip([mid + side, mid - side]) {
-                *sample =
-                    ((dry * f64::from(*sample) + wet * state.fade * wet_sample) * norm) as f32;
-            }
-            out_peak = out_peak.max(peak(*frame));
-            if self.meter.is_some() {
-                peaks[1] = peaks[1].max(frame[0].abs());
-                peaks[2] = peaks[2].max(frame[1].abs());
-            }
+            self.meter = meter;
         }
-        if let Some(meter) = &mut self.meter {
-            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
-                *held = peak.max(*held * fall);
-            }
-            let mode = state.mode;
-            let phases = if mode == 1 {
-                [0.0, 1.0 / 3.0, 2.0 / 3.0]
-            } else {
-                [0.0, state.values[2], 0.0]
-            };
-            let count = if mode == 1 { 3 } else { 2 };
-            meter.mode = mode;
-            for (voice, offset) in phases.into_iter().enumerate() {
-                let depth = SWING_MS[mode] * state.values[0];
-                meter.delays[voice] = if voice < count {
-                    DELAY_MS[mode] + depth * ((delay_phase + offset) * TAU).sin()
-                } else {
-                    0.0
-                };
-                meter.detune[voice] = if voice < count {
-                    let phase = (meter.phase + offset) * TAU;
-                    1200.0
-                        * (1.0 - depth * 0.001 * TAU * meter.rate * phase.cos())
-                            .max(0.01)
-                            .log2()
-                } else {
-                    0.0
-                };
-            }
-        }
-        self.sleep.update(
-            in_silent,
-            out_peak,
+        let (out_peak, feed_peak) = self.run(frames, lfo, position);
+        self.gate.observe_tail(
+            in_silent && out_peak <= 1e-5,
             feed_peak,
-            frames.len(),
-            (0.018 * self.sr) as u64,
+            (0.018 * self.sr) as usize,
         );
     }
 
@@ -470,7 +517,7 @@ impl Processor for Chorus {
             *meter = ChorusMeter::default();
         }
         self.clock = Clock::default();
-        self.sleep = Sleep::default();
+        self.gate = SleepGate::default();
         self.line.reset();
         self.smoothed = None;
         self.hp_state = [[0.; 2]; 2];
@@ -490,7 +537,7 @@ impl Processor for Chorus {
             && value.is_finite()
         {
             *param = value.clamp(0., 1.);
-            self.sleep = Sleep::default();
+            self.gate.stay_awake();
         }
     }
 
@@ -509,7 +556,7 @@ impl Processor for Chorus {
             }
             _ => return false,
         }
-        self.sleep = Sleep::default();
+        self.gate.stay_awake();
         true
     }
 

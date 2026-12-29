@@ -4,15 +4,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs::File,
     path::Path,
     sync::Arc,
 };
 
 use ndms_custom::SavedState;
-use ndms_instruments::{
-    MOSAIC_SAMPLE_PREFIX, mosaic_program_summary, mosaic_program_text, with_mosaic_program,
-};
+use ndms_instruments::{mosaic_program_text, with_mosaic_program};
 use ndms_media::Audio;
 use ndms_plugins::{PluginId, PluginState};
 use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAddress};
@@ -25,6 +22,7 @@ use crate::{
 use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
 
 use super::PresetTarget;
+use super::mosaic::{embed_sample, remap_program};
 
 mod custom;
 mod grain;
@@ -92,28 +90,8 @@ pub fn capture_rack(
 
     let mut samples = Vec::new();
     let mut embed = |reference: &str| -> Result<usize, SessionError> {
-        let (audio, channels) =
-            if let Some((audio, channels)) = document.resident_sample(Path::new(reference)) {
-                (Arc::clone(audio), channels)
-            } else {
-                let path = document.resolve_sample(reference)?;
-                let file = File::open(path)?;
-                let (audio, channels) =
-                    Audio::read_wav_file_with_decoded_limit(&file, Some(remaining as u64))?;
-                (Arc::new(audio), channels)
-            };
-        let size = audio
-            .frames
-            .len()
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(44))
-            .ok_or(LIMIT)?;
-        remaining = remaining.checked_sub(size).ok_or(LIMIT)?;
-        let mut wav = Vec::new();
-        audio.write_wav_to(&mut wav, channels)?;
-        let index = samples.len();
-        samples.push(wav);
-        Ok(index)
+        samples.push(embed_sample(document, reference, &mut remaining, LIMIT)?);
+        Ok(samples.len() - 1)
     };
     let mut slots = BTreeMap::new();
     visit_mosaic(&mut state, &mut |slot| {
@@ -604,30 +582,7 @@ fn visit_mosaic(
             if program.is_empty() {
                 continue;
             }
-            mosaic_program_summary(program)?;
-            let mut rewritten = String::with_capacity(program.len());
-            for line in program.lines() {
-                let mut fields = line.split_ascii_whitespace();
-                if fields.next() == Some("file") {
-                    let index = fields
-                        .next()
-                        .and_then(|reference| reference.strip_prefix(MOSAIC_SAMPLE_PREFIX))
-                        .and_then(|index| index.parse().ok())
-                        .ok_or(EXTERNAL_MOSAIC)?;
-                    if fields.clone().any(|field| field.starts_with("sf2=")) {
-                        return Err(EXTERNAL_MOSAIC);
-                    }
-                    use std::fmt::Write;
-                    write!(rewritten, "file {MOSAIC_SAMPLE_PREFIX}{}", slot(index)?).unwrap();
-                    for field in fields {
-                        write!(rewritten, " {field}").unwrap();
-                    }
-                    rewritten.push('\n');
-                } else {
-                    rewritten.push_str(line);
-                    rewritten.push('\n');
-                }
-            }
+            let rewritten = remap_program(program, EXTERNAL_MOSAIC, slot)?;
             if rewritten != program {
                 child.payload = Payload::Bytes(with_mosaic_program(Some(bytes), &rewritten)?);
             }
