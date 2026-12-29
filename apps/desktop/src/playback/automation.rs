@@ -749,4 +749,126 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires self-built VST3 note and gain fixtures and the sibling host"]
+    fn f0988_vst3_instrument_curve_and_master_gain_match_in_playback_and_export() {
+        use super::{Playback, PluginId, ProjectSession};
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_session::{AutomationPoint, AutomationTarget, DeviceKind};
+        use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
+
+        let approved = |key| {
+            let path = std::env::var_os(key).unwrap();
+            StagedBinary::stage(BinaryFormat::Vst3, Path::new(&path))
+                .unwrap()
+                .approve()
+        };
+        let note = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        let gain = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+        let doc = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1, "volume":1.0, "pan":0.0, "instrument":{"kind":-1,"pluginId":note},
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":0,"length":1,"velocity":1.0}
+                ]}]
+            }],
+            "master":{"devices":[{"builtinKind":-1,"pluginId":gain}]}
+        })).unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let master = session.master_audio_device_id(0).unwrap();
+        let mut playback = Playback::default();
+        playback
+            .approve_hosted(
+                &session,
+                crate::devices_editor::HostedApproval {
+                    stamp: session.stamp(),
+                    track,
+                    device,
+                    plugin_id: note,
+                    binary: Some(approved("NDMS_TEST_VST3_INSTRUMENT")),
+                },
+            )
+            .unwrap();
+        playback
+            .set_master_hosted(
+                &session,
+                session.stamp(),
+                0,
+                gain,
+                Some(Some(approved("NDMS_TEST_VST3_FIXTURE"))),
+                true,
+            )
+            .unwrap();
+        let set = |device, plugin, frame, value, curve| Command::SetAutomationPoint {
+            target: AutomationTarget::HostedDevice {
+                device,
+                plugin,
+                parameter: 0,
+            },
+            beat: f64::from(frame) / 24_000.,
+            point: Some(AutomationPoint { value, curve }),
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    set(device, note, 0, 0.25, 0.5),
+                    set(device, note, 256, 0.75, 0.),
+                    set(master, gain, 0, 1., 0.),
+                ],
+            )
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let render = |session: &ProjectSession| {
+            let plan = playback.hosted_plan(session).unwrap();
+            let mut offline = plan
+                .prepare_offline(session.document(), 48_000, &cancel)
+                .unwrap();
+            let mut main = [[0.; 2]; 512];
+            let mut tap = [[0.; 2]; 512];
+            offline.process_track_tap(&mut main, 0, &mut tap).unwrap();
+            (main, tap)
+        };
+        let (unity, tap) = render(&session);
+        // Nota ea4778c2 AutomationLane::valueAt at 120 BPM and 48 kHz, after one worker block.
+        for (frame, value) in [
+            (0, 0.25),
+            (64, 0.5719571),
+            (128, 0.6903985),
+            (192, 0.7339707),
+            (256, 0.75),
+        ] {
+            assert!(
+                (tap[64 + frame][0] - value).abs() < 1e-6,
+                "{frame} {:?}",
+                tap[64 + frame]
+            );
+        }
+        assert!(unity[400][0] > 0.);
+        session
+            .apply(session.stamp(), &[set(master, gain, 0, 0.25, 0.)])
+            .unwrap();
+        let (main, unchanged) = render(&session);
+        assert_eq!(unchanged, tap);
+        for (a, b) in unity.iter().zip(main) {
+            assert_eq!(b, a.map(|sample| sample * 0.25));
+        }
+        let plan = playback.hosted_plan(&session).unwrap();
+        let mut graph = plan
+            .prepare_live(session.document(), 48_000, Some(64), Vec::new(), &cancel)
+            .unwrap();
+        let mut live = [[0.; 2]; 512];
+        for block in live.chunks_mut(64) {
+            graph.renderer.process(block);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+        for (frame, (actual, expected)) in live.iter().zip(main).enumerate() {
+            assert_eq!(*actual, expected, "sample {frame}");
+        }
+    }
 }
