@@ -2,8 +2,8 @@
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_instruments::{
-    PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS,
-    TWIN_SCOPE_VALUES,
+    MOSAIC_SCOPE_VALUES, MosaicActivity, PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES,
+    PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES,
 };
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
@@ -151,6 +151,7 @@ struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
     /// The running instrument and the output rate it is tuned for.
     instrument_scope: Option<(ndms_instruments::InstrumentScope, u32)>,
+    mosaic_loading: Option<[usize; 2]>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -246,6 +247,7 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
     Ok(Resolved {
         midi_observer: None,
         instrument_scope: None,
+        mosaic_loading: None,
         address,
         id,
         node,
@@ -272,11 +274,16 @@ impl Resolved<'_> {
         mut self,
         session: &ProjectSession,
         transport: crate::TransportView,
-        view: Option<&crate::host_request::InstrumentView>,
+        host: &HostPublications,
     ) -> Self {
-        if self.address.chain == DeviceKind::Instrument
-            && self.address.rack.is_none()
-            && let Some(view) = view
+        if self.address.chain != DeviceKind::Instrument || self.address.rack.is_some() {
+            return self;
+        }
+        self.mosaic_loading = host
+            .mosaic_loading
+            .filter(|&(stamp, track, _)| stamp == session.stamp() && track == self.address.track)
+            .map(|(_, _, files)| files);
+        if let Some(view) = &host.instruments
             && view.stamp == session.stamp()
             && view.playing == transport.playing
         {
@@ -290,13 +297,27 @@ impl Resolved<'_> {
     fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
         let mut values = [0.; N];
         let (scope, _) = self.instrument_scope.as_ref()?;
-        (scope.read(&mut values) == N).then_some(values)
+        // The open device card owns the held peak, so an MCP reading must not clear it.
+        (scope.peek(&mut values) == N).then_some(values)
     }
 
     /// Slots 4 and 5 count the sounding voices of the lower and upper parts.
     fn twin_voices(&self) -> Option<usize> {
         let scope = self.read_instrument_scope::<TWIN_SCOPE_VALUES>()?;
         Some((scope[4] + scope[5]) as usize)
+    }
+
+    fn mosaic_state(
+        &self,
+        session: &ProjectSession,
+        document: &ProjectDocument,
+        raw: bool,
+        live: bool,
+        include_zones: bool,
+    ) -> Result<Value, String> {
+        let scope = self.read_instrument_scope::<MOSAIC_SCOPE_VALUES>();
+        let activity = scope.as_ref().and_then(|scope| MosaicActivity::read(scope));
+        mosaic::state(self, session, document, raw, live, include_zones, activity)
     }
 
     fn identity(&self) -> Value {
@@ -1014,11 +1035,7 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve_arg(args, session)?.observe_instrument(
-                session,
-                transport,
-                host.instruments.as_ref(),
-            );
+            let resolved = resolve_arg(args, session)?.observe_instrument(session, transport, host);
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -1026,15 +1043,9 @@ pub(super) fn query(
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
             }
             if mosaic::supports(&resolved) {
-                return mosaic::state(
-                    &resolved,
-                    session,
-                    session.document(),
-                    raw,
-                    transport.playing,
-                    mosaic::include_zones(&args["options"])?,
-                    None,
-                );
+                let zones = mosaic::include_zones(&args["options"])?;
+                let live = transport.playing;
+                return resolved.mosaic_state(session, session.document(), raw, live, zones);
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
@@ -1203,7 +1214,7 @@ pub(crate) fn edit_parameters(
 ) -> Result<Value, String> {
     let target = resolve_arg(args, session)?
         .observe_midi(session, host.midi_effects.as_ref())
-        .observe_instrument(session, transport, host.instruments.as_ref());
+        .observe_instrument(session, transport, host);
     if !eq8::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
@@ -1311,15 +1322,7 @@ pub(crate) fn edit_parameters(
         && (!sampler::supports(&staged) || args["values"].is_null())
         && (staged.instrument_profile().is_none() || args["values"].is_null());
     let state = if mosaic::supports(&staged) {
-        mosaic::state(
-            &staged,
-            session,
-            document,
-            raw,
-            transport.playing,
-            false,
-            None,
-        )?
+        staged.mosaic_state(session, document, raw, transport.playing, false)?
     } else {
         staged.state(
             raw,

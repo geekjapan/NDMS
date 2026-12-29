@@ -461,6 +461,8 @@ pub(crate) struct InstrumentView {
 pub(crate) struct HostPublications {
     pub midi_effects: Option<MidiEffectView>,
     pub instruments: Option<InstrumentView>,
+    /// Files loaded and in total for the Mosaic whose graph is being prepared.
+    pub mosaic_loading: Option<(Stamp, TrackId, [usize; 2])>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
