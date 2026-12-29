@@ -190,6 +190,36 @@ impl RecordedPass {
                 ClipKind::Audio => media.validate_played_audio(clip, &beats)?,
             }
         }
+        self.replace_range(media, track, kind, beats, replacements)
+    }
+
+    /// Make room for the recorder's audio, which is validated with its new samples on adoption.
+    pub fn punch_audio(
+        &mut self,
+        media: &mut SessionMedia<'_>,
+        track: usize,
+        beats: Range<f64>,
+    ) -> Result<(), SessionError> {
+        validate_span(beats.start, beats.end - beats.start)?;
+        let row = &media.document.manifest()["tracks"][track];
+        if !row.is_object() || row["type"].as_u64().unwrap_or(0) != 0 {
+            return Err(SessionError::InvalidEdit("invalid audio recording track"));
+        }
+        if row["audioClips"].is_null() {
+            return Ok(());
+        }
+        self.replace_range(media, track, ClipKind::Audio, beats, Vec::new())
+    }
+
+    fn replace_range(
+        &mut self,
+        media: &mut SessionMedia<'_>,
+        track: usize,
+        kind: ClipKind,
+        beats: Range<f64>,
+        replacements: Vec<Value>,
+    ) -> Result<(), SessionError> {
+        let original = &media.document.manifest()["tracks"][track];
         let field = kind.field();
         if !original[field].is_null() && !original[field].is_array() {
             return Err(SessionError::MalformedField(field));
@@ -218,11 +248,13 @@ impl RecordedPass {
                 next.push((clip.clone(), *origin));
             }
         }
-        next.extend(replacements.into_iter().map(|clip| (clip, Origin::Played)));
-        next.sort_by(|(left, _), (right, _)| {
-            let start = |clip: &Value| clip["startBeat"].as_f64().unwrap_or(0.);
-            start(left).total_cmp(&start(right))
-        });
+        if !replacements.is_empty() {
+            next.extend(replacements.into_iter().map(|clip| (clip, Origin::Played)));
+            next.sort_by(|(left, _), (right, _)| {
+                let start = |clip: &Value| clip["startBeat"].as_f64().unwrap_or(0.);
+                start(left).total_cmp(&start(right))
+            });
+        }
         pass.clips = next;
         Ok(())
     }

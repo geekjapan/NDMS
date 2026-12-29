@@ -39,6 +39,8 @@ use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, seconda
 use crate::{Action, Desktop, Workspace, files};
 
 #[cfg(test)]
+mod arrangement_tests;
+#[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;

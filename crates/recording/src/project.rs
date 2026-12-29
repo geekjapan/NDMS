@@ -234,10 +234,31 @@ impl Recording {
             &timeline,
             &mut pass,
         )?;
-        if self.config.session_slots {
+        if self.config.session_slots || !self.config.audio.is_empty() {
             // Retained audio follows the final render clock. Only Undo uses the opening clock.
             let base = document.with_session_manifest(manifest.clone())?;
-            self.place_session(&mut pass, selected, &timeline, &base, &input)?;
+            let mut media =
+                ndms_session::SessionMedia::new(&base, TempoMap::from_manifest(base.manifest())?);
+            if self.manual_bpm.is_some() {
+                media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
+            }
+            if self.config.session_slots {
+                self.place_session(&mut pass, selected, &timeline, &base, &input, &mut media)?;
+            }
+            if !self.config.audio.is_empty() {
+                let (start, frames) = match (self.config.project_loop, self.config.loop_frames) {
+                    (Some(region), Some(length))
+                        if self.takes.len() > 1 && self.explicit_take.is_none() =>
+                    {
+                        (region.start_frame, length)
+                    }
+                    _ => (selected.start_frame, selected.frame_count),
+                };
+                let span = timeline.beat(start)..timeline.beat(start + frames);
+                for route in &self.config.audio {
+                    pass.punch_audio(&mut media, route.track, span.clone())?;
+                }
+            }
         }
         pass.apply_to(&mut manifest)?;
         self.place_audio(array(&mut manifest["tracks"])?, selected, &timeline)?;
@@ -646,6 +667,7 @@ impl Recording {
         timeline: &Timeline,
         document: &ProjectDocument,
         input: &BTreeMap<usize, Vec<MidiPlacement>>,
+        media: &mut ndms_session::SessionMedia<'_>,
     ) -> Result<(), RecordingError> {
         let end = take.capture_start + take.frame_count;
         let mut active = BTreeMap::new();
@@ -687,13 +709,6 @@ impl Recording {
         } else {
             take.capture_start
         };
-        let mut media = ndms_session::SessionMedia::new(
-            document,
-            TempoMap::from_manifest(document.manifest())?,
-        );
-        if self.manual_bpm.is_some() {
-            media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
-        }
         for (track_index, scene, launch, stop, capture) in intervals {
             let start = launch.max(capture_start);
             if start >= stop {
@@ -793,7 +808,7 @@ impl Recording {
                     media.slice_session_audio(&clip, placements)?
                 };
                 pass.overwrite(
-                    &mut media,
+                    media,
                     track_index,
                     scene,
                     span.start_beat..span.end_beat,
