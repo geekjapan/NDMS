@@ -415,6 +415,97 @@ fn appearance_frame(
     )
 }
 
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn focus(frame: &FullOutput, label: &str) -> egui::Event {
+    egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+        action: accesskit::Action::Focus,
+        target: appearance_node(frame, label).0,
+        data: None,
+    })
+}
+
+#[test]
+fn f2090_theme_arrows_pick_local_and_builtin_cards_and_preserve_a_missing_skin() {
+    use egui::{Key, Modifiers};
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let themes = root.join("Themes");
+    fs::create_dir(&themes).unwrap();
+    let path = themes.join("night.json");
+    write_theme(&path, "night", "Night", "dark", "#123456");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let draw = |settings: &mut Settings, events| appearance_frame(&ctx, settings, events);
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![focus(&page, "Studio Dark")]);
+    for (direction, label, panel) in [
+        (Key::ArrowRight, "Ember Graphite", [0x14, 0x13, 0x10]),
+        (Key::ArrowRight, "Night", [0x12, 0x34, 0x56]),
+        (Key::ArrowLeft, "Ember Graphite", [0x14, 0x13, 0x10]),
+        (Key::ArrowRight, "Night", [0x12, 0x34, 0x56]),
+    ] {
+        draw(&mut settings, vec![key(direction, Modifiers::NONE)]);
+        let page = draw(&mut settings, vec![]);
+        let (id, node) = appearance_node(&page, label);
+        assert_eq!(
+            page.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .focus,
+            id
+        );
+        assert_eq!(node.toggled(), Some(accesskit::Toggled::True), "{label}");
+        assert_eq!(ctx.style().visuals.window_fill.to_array()[..3], panel);
+    }
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![appearance_click(&page, "Apply")]);
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &settings.current);
+    drop(settings);
+    fs::write(&path, "bad data").unwrap();
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current = Preferences::load(Some(&storage));
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        Color32::from_rgb(0x26, 0x28, 0x2c)
+    );
+    assert_eq!(
+        appearance_node(&page, "Studio Dark").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    write_theme(&path, "night", "Night", "dark", "#314159");
+    draw(
+        &mut settings,
+        vec![appearance_click(&page, "Reload themes")],
+    );
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        appearance_node(&page, "Night").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        Color32::from_rgb(0x31, 0x41, 0x59)
+    );
+}
+
 #[test]
 fn f1898_first_launch_matches_the_selected_card_before_and_after_an_explicit_pick() {
     let ctx = egui::Context::default();
@@ -513,7 +604,7 @@ fn f2090_folder_command_is_local_and_linked_theme_paths_refuse_actions() {
 }
 
 #[test]
-fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() {
+fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_removal() {
     use ndms_catalog::{Cancellation, Catalog, Source, Store as CatalogStore};
     use std::time::{Duration, Instant};
 
@@ -637,7 +728,10 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     assert!(button(&page, "Local Theme").is_some());
     assert!(button(&page, "Conflicting Catalog Name").is_none());
     assert!(button(&page, "Reserved Catalog Name").is_none());
-    assert_eq!(appearance_node(&page, "Catalog Night").1.has_popup(), None);
+    assert_eq!(
+        appearance_node(&page, "Catalog Night").1.has_popup(),
+        Some(accesskit::HasPopup::Menu)
+    );
     assert_eq!(
         appearance_node(&page, "Local Theme").1.has_popup(),
         Some(accesskit::HasPopup::Menu)
@@ -698,16 +792,35 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     });
     assert!(button(&fallback, "Catalog Night").is_none());
 
-    fs::write(&theme_file, valid).unwrap();
+    fs::write(&theme_file, &valid).unwrap();
     let page = click(&mut reopened, &fallback, "Reload themes");
     assert_ne!(
         ctx.style().visuals.window_fill,
         Color32::from_rgb(0x17, 0x34, 0x55)
     );
     assert!(button(&page, "Local Theme").is_some());
-    wait_for(&mut reopened, &|_| {
+    let page = wait_for(&mut reopened, &|_| {
         ctx.style().visuals.window_fill == catalog_color
     });
+    assert_eq!(fs::read_dir(&themes).unwrap().count(), 1);
+    frame(&mut reopened, vec![focus(&page, "Catalog Night")]);
+    frame(
+        &mut reopened,
+        vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+    );
+    let menu = frame(&mut reopened, vec![]);
+    assert!(button(&menu, "Submit theme…").is_none());
+    let page = click(&mut reopened, &menu, "Duplicate");
+    let copy = themes.join("catalog-night-copy.json");
+    assert_eq!(fs::read(&theme_file).unwrap(), valid);
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(data["colors"]["Panel"], "#285067");
+    assert_eq!(
+        reopened.preview().user_dark_theme.as_deref(),
+        Some("catalog-night-copy")
+    );
+    click(&mut reopened, &page, "Cancel");
+    reopened.open();
     store
         .apply(
             store
@@ -726,5 +839,6 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     click(&mut reopened, &page, "Cancel");
     assert_eq!(ctx.style().visuals.window_fill, builtin);
     assert_eq!(fs::read(&local_file).unwrap(), local_content);
-    assert_eq!(fs::read_dir(themes).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(themes).unwrap().count(), 2);
+    assert!(copy.is_file());
 }
