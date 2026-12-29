@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::{Approvals, Device, GrantKey, ProjectSession, Review, Stamp};
-use ndms_session::DeviceId;
+use super::{Approvals, Device, GrantKey, ProjectSession, Review, Stamp, Target};
+use ndms_session::{AutomationLaneKey, DeviceId, DeviceKind};
 
 pub(crate) struct Controls {
     pub(crate) binding: [u8; 32],
@@ -17,6 +17,35 @@ pub(crate) struct Control {
     pub(crate) slot: u8,
     pub(crate) name: String,
     pub(crate) current: f64,
+    pub(crate) levels: u16,
+}
+
+impl Controls {
+    pub(crate) fn instrument_slot(&self, id: &str) -> Option<usize> {
+        let parameter = self.parameters.iter().find(|p| p.name == id).or_else(|| {
+            let slot = id.strip_prefix("slot")?.parse::<u8>().ok()?;
+            self.parameters.iter().find(|p| p.slot == slot)
+        })?;
+        Some(usize::from(parameter.slot))
+    }
+}
+
+impl Device {
+    pub(crate) fn automation_key(
+        self,
+        session: &ProjectSession,
+        parameter: u8,
+    ) -> Option<AutomationLaneKey> {
+        let (super::Row::Track { slot, .. }, _) = super::resolve(session, self.into())? else {
+            return None;
+        };
+        let param = i64::from(parameter);
+        Some(match self.stage {
+            DeviceKind::Audio => AutomationLaneKey(2, slot as i64, param),
+            DeviceKind::Midi => AutomationLaneKey(4, slot as i64, param),
+            DeviceKind::Instrument => AutomationLaneKey(2, -1, param),
+        })
+    }
 }
 
 // Coalescing a MIDI burst must not compile the same source for each packet.
@@ -24,14 +53,15 @@ pub(crate) struct Control {
 #[derive(Default)]
 struct Picker {
     stamp: Option<Stamp>,
-    rows: VecDeque<(Device, Option<Rc<Controls>>)>,
+    rows: VecDeque<(Target, Option<Rc<Controls>>)>,
 }
 
 impl Review {
     pub(crate) fn controller_parameters(
         session: &ProjectSession,
-        device: Device,
+        device: impl Into<Target>,
     ) -> Option<Rc<Controls>> {
+        let device = device.into();
         thread_local! {
             static PICKER: RefCell<Picker> = RefCell::default();
         }
@@ -52,7 +82,7 @@ impl Review {
         })
     }
 
-    fn controls(session: &ProjectSession, device: Device) -> Option<Controls> {
+    fn controls(session: &ProjectSession, device: Target) -> Option<Controls> {
         let review = Self::read(session, device).ok()?;
         let program = review.validation.as_ref().ok()?;
         if program.source_fingerprint != review.identity.program {
@@ -68,6 +98,11 @@ impl Review {
                     slot: p.slot,
                     name: p.name.clone(),
                     current: review.normalized(p),
+                    levels: match p.curve {
+                        ndms_custom::Curve::Toggle => 2,
+                        ndms_custom::Curve::Stepped => (p.maximum - p.minimum + 1.) as u16,
+                        _ => 0,
+                    },
                 })
                 .collect(),
         })

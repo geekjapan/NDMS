@@ -20,6 +20,60 @@ use crate::theme::{self, WARNING};
 mod faceplate;
 mod patch;
 
+fn parameter_control(
+    ui: &Ui,
+    session: &ProjectSession,
+    device: Device,
+    parameter: &ndms_custom::Parameter,
+    response: &egui::Response,
+    normalized: f32,
+) -> Option<Command> {
+    use ndms_session::{AutomationTarget, DeviceKind};
+    let key = device.automation_key(session, parameter.slot)?;
+    let command = |normalized| Command::SetCustomDeviceParameter {
+        device: device.id,
+        parameter_id: parameter.id,
+        normalized,
+    };
+    let control = crate::control_automation::Control {
+        session,
+        track: Some(device.track),
+        key,
+        target: AutomationTarget::Device {
+            device: device.id,
+            param: usize::from(parameter.slot),
+        },
+        reset: command(parameter.normalized(parameter.default) as f32),
+    };
+    if device.stage == DeviceKind::Instrument {
+        let owner = &session.document().manifest()["tracks"][session.track_index(device.track)?];
+        let name = owner["automation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|lane| crate::control_automation::named_slot(lane, -1))
+            .filter_map(|lane| lane["pluginParamId"].as_str())
+            .find(|id| {
+                Review::controller_parameters(session, device).and_then(|p| p.instrument_slot(id))
+                    == Some(usize::from(parameter.slot))
+            })
+            .unwrap_or(&parameter.name);
+        control.named(ui, response, name);
+    } else {
+        control.show(ui, response);
+    }
+    if response.dragged() || response.drag_stopped() {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            session.stamp(),
+            command(normalized),
+            response.drag_stopped(),
+        );
+    }
+    (response.drag_stopped() || response.changed() && !response.dragged())
+        .then(|| command(normalized))
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
     request: Option<Action>,
@@ -617,15 +671,11 @@ impl Inspector {
                                     .text(&parameter.name),
                             );
                             let normalized = parameter.normalized(*value) as f32;
-                            if (response.drag_stopped()
-                                || response.changed() && !response.dragged())
-                                && normalized != current as f32
+                            if let Some(command) = parameter_control(
+                                ui, session, device, parameter, &response, normalized,
+                            ) && normalized != current as f32
                             {
-                                commands.push(Command::SetCustomDeviceParameter {
-                                    device: device.id,
-                                    parameter_id: parameter.id,
-                                    normalized,
-                                });
+                                commands.push(command);
                             }
                         }
                     });

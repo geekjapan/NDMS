@@ -33,7 +33,7 @@ fn formatted(parameter: &Parameter, value: f64) -> String {
     }
 }
 
-fn choices(ui: &mut Ui, parameter: &Parameter, original: f64, menu: bool) -> Option<f64> {
+fn choices(ui: &mut Ui, parameter: &Parameter, original: f64, menu: bool) -> (egui::Response, f64) {
     let count = if parameter.choices.is_empty() {
         ((parameter.maximum - parameter.minimum).round_ties_even() + 1.0).clamp(2.0, 12.0) as usize
     } else {
@@ -63,16 +63,20 @@ fn choices(ui: &mut Ui, parameter: &Parameter, original: f64, menu: bool) -> Opt
             }
         }
     };
-    if menu {
+    let mut response = if menu {
         egui::ComboBox::from_id_salt("choices")
             .selected_text(label(initial))
             .width(ui.available_width())
             .truncate()
-            .show_ui(ui, options);
+            .show_ui(ui, options)
+            .response
     } else {
-        ui.horizontal(&mut options);
+        ui.horizontal(&mut options).response
+    };
+    if value != initial {
+        response.mark_changed();
     }
-    (value != initial).then(|| value as f64 / (count - 1) as f64)
+    (response, value as f64 / (count - 1) as f64)
 }
 
 pub(in crate::devices_editor::custom) fn slider<'a>(
@@ -107,15 +111,13 @@ pub(super) fn show(
     control: &Control,
     parameter: &Parameter,
     original: f64,
-) -> Option<f64> {
+) -> (egui::Response, f64) {
     let label = control.caption();
     if kind == ControlKind::Switch {
         let mut on = original >= 0.5;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         let response = ui.checkbox(&mut on, label);
-        return project_focus(ui, response)
-            .changed()
-            .then_some(f64::from(on));
+        return (project_focus(ui, response), f64::from(on));
     }
     if kind != ControlKind::Slider {
         ui.add(egui::Label::new(label).truncate());
@@ -205,9 +207,8 @@ pub(super) fn show(
     let response = project_focus(ui, response);
     if response.dragged() {
         ui.data_mut(|data| data.insert_temp(key, value));
-        None
     } else {
         ui.data_mut(|data| data.remove::<f64>(key));
-        (response.changed() || response.drag_stopped()).then(|| parameter.normalized(value))
     }
+    (response, parameter.normalized(value))
 }
