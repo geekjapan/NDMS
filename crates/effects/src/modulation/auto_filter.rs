@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::idle::{SleepGate, replay};
 
 const KEYS: [&str; 27] = [
     "Freq",
@@ -86,6 +87,15 @@ struct AutoFilter {
 
 #[derive(Default)]
 struct State {
+    voice: Voice,
+    /// The voice where the call began.
+    call_start: Voice,
+    gate: SleepGate,
+    meter: Option<FilterMeter>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
     filters: [[Svf; 2]; 2],
     clock: Clock,
     envelope: f32,
@@ -98,9 +108,9 @@ struct State {
     motion: [f64; 3],
     glided: Option<[f64; 3]>,
     control_left: usize,
-    sleep: Sleep,
+    /// Restart the LFO at the next control step of the call.
+    retrigger: bool,
     cutoff: [f32; 2],
-    meter: Option<FilterMeter>,
 }
 
 struct FilterMeter {
@@ -156,7 +166,18 @@ struct Control {
     to_res: bool,
 }
 
-impl State {
+/// Values that hold for a whole call.
+struct Settings {
+    control: Control,
+    spb: f64,
+    phase_increment: f64,
+    attack: f32,
+    release: f32,
+    /// The hold time in frames. `u64::MAX` holds until a louder peak.
+    hold: Option<u64>,
+}
+
+impl Voice {
     fn set_phase(&mut self, cycles: f64) {
         self.clock.phase = fraction(cycles);
         self.cycle = cycles.floor() as i64;
@@ -172,9 +193,15 @@ impl State {
         }
     }
 
-    fn control(&mut self, p: &Control, beat: f64, retrigger: &mut bool, sr: f64, idle: bool) {
-        if *retrigger {
-            *retrigger = false;
+    fn control(
+        &mut self,
+        p: &Control,
+        beat: f64,
+        sr: f64,
+        idle: bool,
+        meter: Option<&mut FilterMeter>,
+    ) {
+        if std::mem::take(&mut self.retrigger) {
             self.epoch = self.epoch.wrapping_add(1);
             self.set_phase(0.);
             self.anchor_beat = beat;
@@ -207,7 +234,7 @@ impl State {
         knobs[0] = settle(knobs[0], p.knobs[0], p.step, 1e-5);
         knobs[1] = settle(knobs[1], p.knobs[1], p.step, 1e-6);
         let res = (knobs[1] + if p.to_res { self.motion[2] } else { 0. }).clamp(0., 1.);
-        if let Some(meter) = &mut self.meter {
+        if let Some(meter) = meter {
             meter.resonance = res as f32;
             meter.lfo = crate::LfoReadback {
                 cycle,
@@ -233,22 +260,205 @@ impl State {
         self.control_left = CONTROL_FRAMES;
     }
 
-    fn detect_onset(&mut self, retrigger: &mut bool, enabled: bool) {
+    fn detect_onset(&mut self, enabled: bool, meter: Option<&mut FilterMeter>) {
         if !self.onset_active && self.envelope >= 0.063 {
             self.onset_active = true;
-            if let Some(meter) = &mut self.meter {
+            if let Some(meter) = meter {
                 meter.onset_count = meter.onset_count.saturating_add(1);
             }
-            *retrigger |= enabled;
+            self.retrigger |= enabled;
         } else if self.onset_active && self.envelope < 0.0316 {
             self.onset_active = false;
         }
     }
 }
 
+impl AutoFilter {
+    fn settings(&self, ctx: ProcessContext<'_>) -> Settings {
+        let p = self.params.map(f64::from);
+        let on = |index: usize| self.params[index] >= 0.5;
+        let playing = ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite();
+        let target = selector(self.params[21], 2);
+        let smooth_ms = 120. * p[23].powi(2);
+        let ballistics = |ms: f64| (-1. / (f64::from(ms as f32) * 0.001 * self.sr)).exp() as f32;
+        Settings {
+            control: Control {
+                knobs: [exp_map(self.params[0], 30., 18000.).log2(), p[1], p[4]],
+                envelope_bipolar: if on(15) { (p[5] - 0.5) * 2. } else { 0. },
+                depth: if on(16) { p[9] } else { 0. },
+                lfo_on: on(16),
+                morph: p[12],
+                wave: selector(self.params[11], 4),
+                stereo: p[20] * 0.5,
+                offset: p[24],
+                smooth: if smooth_ms < 0.05 {
+                    0.
+                } else {
+                    (-(CONTROL_FRAMES as f64) / (smooth_ms * 0.001 * self.sr)).exp()
+                },
+                step: 1. - (-(CONTROL_FRAMES as f64) / (0.02 * self.sr)).exp(),
+                retrig: on(25),
+                synced: on(19) && playing,
+                division: DIVISION[selector(self.params[10], 7)],
+                to_freq: target != 1,
+                to_res: target != 0,
+            },
+            spb: if playing { self.sr * 60. / ctx.bpm } else { 0. },
+            phase_increment: exp_map(self.params[10], 0.01, 40.) / self.sr,
+            attack: ballistics(exp_map(self.params[6], 0.1, 500.)),
+            release: ballistics(exp_map(self.params[7], 1., 2000.)),
+            hold: on(8).then(|| {
+                if self.params[22] >= 0.995 {
+                    u64::MAX
+                } else {
+                    (0.4 * p[22].powi(2) * self.sr) as u64
+                }
+            }),
+        }
+    }
+
+    fn history_interval(&self) -> usize {
+        (self.sr * 0.001).round().max(1.0) as usize
+    }
+
+    /// Keep the modulation running while the filters sleep.
+    fn sleep(&mut self, frames: usize, beat: f64, settings: &Settings) {
+        let interval = self.history_interval();
+        let State { voice, meter, .. } = &mut self.state;
+        let mut i = 0;
+        while i < frames {
+            if voice.control_left == 0 {
+                let beat = beat + i as f64 / settings.spb;
+                voice.control(&settings.control, beat, self.sr, true, meter.as_mut());
+            }
+            let count = voice.control_left.min(frames - i);
+            voice.control_left -= count;
+            if let Some(meter) = meter {
+                for _ in 0..count {
+                    meter.push([0.0; 2], voice.envelope, voice.cutoff[0], interval);
+                }
+            }
+            if !settings.control.synced {
+                voice.advance(settings.phase_increment * count as f64);
+            }
+            i += count;
+        }
+        self.hold_peaks([0.0; 2], frames);
+    }
+
+    fn hold_peaks(&mut self, peaks: [f32; 2], frames: usize) {
+        if let Some(meter) = &mut self.state.meter {
+            let decay = (-(frames as f64) / (0.3 * self.sr)).exp() as f32;
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * decay);
+            }
+        }
+    }
+
+    /// Returns the output peak.
+    fn run(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>, settings: &Settings) -> f32 {
+        let [
+            _,
+            _,
+            kind,
+            slope,
+            morph,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            drive,
+            mix,
+            _,
+            _,
+            gain,
+            circuit,
+            ..,
+        ] = self.params;
+        let interval = self.history_interval();
+        let Settings {
+            control,
+            attack,
+            release,
+            hold,
+            ..
+        } = settings;
+        let sc = ctx.sidechain.filter(|sc| sc.frames.len() >= frames.len());
+        let sc_gain = sc.map_or(1., |sc| gain_db(sc.gain_db));
+        let kind = selector(kind, 3);
+        let morph_glide = glide(self.sr, 0.02);
+        let output_gain = f64::from(gain_db((gain - 0.5) * 48.));
+        let drive_gain = f64::from(1. + drive * drive * 24.);
+        let drive_comp = 1. / (1. + drive * 1.5);
+        let State { voice, meter, .. } = &mut self.state;
+        let mut peaks = [0.0_f32; 2];
+        let mut i = 0;
+        while i < frames.len() {
+            if voice.control_left == 0 {
+                let beat = ctx.beat + i as f64 / settings.spb;
+                voice.control(control, beat, self.sr, false, meter.as_mut());
+            }
+            let count = voice.control_left.min(frames.len() - i);
+            voice.control_left -= count;
+            let morph_now = &mut voice.glided.get_or_insert(control.knobs)[2];
+            for (j, frame) in frames[i..i + count].iter_mut().enumerate() {
+                let detector =
+                    sc.map_or_else(|| peak(*frame), |sc| sc_gain * peak(sc.frames[i + j]));
+                if detector > voice.envelope {
+                    voice.envelope = detector + attack * (voice.envelope - detector);
+                    voice.hold_left = hold.unwrap_or(0);
+                } else if voice.hold_left > 0 && hold.is_some() {
+                    if *hold != Some(u64::MAX) {
+                        voice.hold_left -= 1;
+                    }
+                } else {
+                    voice.envelope = detector + release * (voice.envelope - detector);
+                }
+                voice.envelope = voice.envelope.min(1.);
+                if let Some(meter) = meter {
+                    meter.push(*frame, voice.envelope, voice.cutoff[0], interval);
+                }
+                peaks[0] = peaks[0].max(peak(*frame));
+                *morph_now = settle(*morph_now, f64::from(morph), morph_glide, 1e-6);
+                let morph_now = f64::from(*morph_now as f32);
+                for (sample, stages) in frame.iter_mut().zip(&mut voice.filters) {
+                    let x = if drive > 0.0001 {
+                        tanh_precise((f64::from(*sample) * drive_gain) as f32) * drive_comp
+                    } else {
+                        *sample
+                    };
+                    let mut taps = stages[0].taps(x);
+                    if slope >= 0.5 {
+                        taps = stages[1].taps(taps[kind]);
+                    }
+                    let mut y = f64::from(taps[kind]) * (1. - morph_now)
+                        + f64::from(taps[(kind + 1) & 3]) * morph_now;
+                    if circuit >= 0.5 {
+                        y = f64::from(tanh_precise((y * 1.3) as f32) / 0.86172);
+                    }
+                    *sample = ((f64::from(*sample * (1. - mix)) + y * f64::from(mix)) * output_gain)
+                        as f32;
+                }
+                peaks[1] = peaks[1].max(peak(*frame));
+            }
+            voice.detect_onset(control.retrig, meter.as_mut());
+            if !control.synced {
+                voice.advance(settings.phase_increment * count as f64);
+            }
+            i += count;
+        }
+        self.hold_peaks(peaks, frames.len());
+        peaks[1]
+    }
+}
+
 impl Processor for AutoFilter {
     fn is_idle(&self) -> bool {
-        self.state.sleep.idle
+        self.state.gate.is_asleep()
     }
 
     fn device_text(&self, id: i32) -> Option<String> {
@@ -334,198 +544,83 @@ impl Processor for AutoFilter {
         ))
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.state.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.state.gate.skip(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
-        let [
-            freq,
-            res,
-            kind,
-            slope,
-            morph,
-            env_amount,
-            attack,
-            release,
-            hold,
-            lfo_amount,
-            lfo_rate,
-            wave,
-            lfo_morph,
-            drive,
-            mix,
-            env_on,
-            lfo_on,
-            gain,
-            circuit,
-            sync,
-            stereo,
-            target,
-            hold_time,
-            smooth,
-            offset,
-            retrig,
-            _,
-        ] = self.params;
-        let state = &mut self.state;
-        let mut input_peak: f32 = 0.0;
-        let history_interval = (self.sr * 0.001).round().max(1.0) as usize;
-        if let Some(meter) = &mut state.meter {
+        let remaining = self.state.gate.enter(frames.len());
+        let settings = self.settings(ctx);
+        let voice = &mut self.state.voice;
+        if self.state.gate.call.starts() {
+            voice.retrigger = std::mem::take(&mut voice.clock.restart_requested);
+        }
+        if voice.clock.transport(ctx, frames.len(), settings.spb) {
+            voice.control_left = 0;
+            voice.epoch = 0;
+            voice.retrigger |= settings.control.retrig;
+            if !settings.control.retrig && !settings.control.synced {
+                voice.set_phase(settings.phase_increment * (ctx.beat * settings.spb));
+            }
+        }
+        if self.state.gate.call.starts() {
+            self.state.call_start = *voice;
+        }
+        if let Some(meter) = &mut self.state.meter {
             meter.wave.begin();
-        }
-        let playing = ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite();
-        let spb = if playing { self.sr * 60. / ctx.bpm } else { 0. };
-        let synced = sync >= 0.5 && playing;
-        let target = selector(target, 2);
-        let smooth_ms = 120. * f64::from(smooth).powi(2);
-        let control = Control {
-            knobs: [
-                exp_map(freq, 30., 18000.).log2(),
-                f64::from(res),
-                f64::from(morph),
-            ],
-            envelope_bipolar: if env_on >= 0.5 {
-                (f64::from(env_amount) - 0.5) * 2.
-            } else {
-                0.
-            },
-            depth: if lfo_on >= 0.5 {
-                f64::from(lfo_amount)
-            } else {
-                0.
-            },
-            lfo_on: lfo_on >= 0.5,
-            morph: f64::from(lfo_morph),
-            wave: selector(wave, 4),
-            stereo: f64::from(stereo) * 0.5,
-            offset: f64::from(offset),
-            smooth: if smooth_ms < 0.05 {
-                0.
-            } else {
-                (-(CONTROL_FRAMES as f64) / (smooth_ms * 0.001 * self.sr)).exp()
-            },
-            step: 1. - (-(CONTROL_FRAMES as f64) / (0.02 * self.sr)).exp(),
-            retrig: retrig >= 0.5,
-            synced,
-            division: DIVISION[selector(lfo_rate, 7)],
-            to_freq: target != 1,
-            to_res: target != 0,
-        };
-        let phase_inc = exp_map(lfo_rate, 0.01, 40.) / self.sr;
-        let mut retrigger = std::mem::take(&mut state.clock.restart_requested);
-        if state.clock.transport(ctx, frames.len(), spb) {
-            state.control_left = 0;
-            state.epoch = 0;
-            retrigger |= control.retrig;
-            if !control.retrig && !synced {
-                state.set_phase(phase_inc * (ctx.beat * spb));
-            }
-        }
-        let at = |i: usize| {
-            if synced {
-                ctx.beat + i as f64 / spb
-            } else {
-                0.
-            }
-        };
-        let ballistics = |ms: f64| (-1. / (f64::from(ms as f32) * 0.001 * self.sr)).exp() as f32;
-        let attack = ballistics(exp_map(attack, 0.1, 500.));
-        let release = ballistics(exp_map(release, 1., 2000.));
-        let hold = hold >= 0.5;
-        let hold_inf = hold_time >= 0.995;
-        let hold_frames = (0.4 * f64::from(hold_time).powi(2) * self.sr) as u64;
-        let sc = ctx.sidechain.filter(|sc| sc.frames.len() >= frames.len());
-        let sc_gain = sc.map_or(1., |sc| gain_db(sc.gain_db));
-        let in_silent = silent(frames);
-        let idle =
-            in_silent && sc.is_none_or(|sc| silent(&sc.frames[..frames.len()])) && state.sleep.idle;
-        if idle {
-            if hold && (hold_inf || state.hold_left > 0) {
-                state.hold_left = state.hold_left.saturating_sub(frames.len() as u64);
-            } else {
-                state.envelope = (f64::from(state.envelope)
-                    * f64::from(release).powf(frames.len() as f64))
-                    as f32;
-            }
-            state.detect_onset(&mut retrigger, control.retrig);
-        }
-
-        let kind = selector(kind, 3);
-        let morph_glide = glide(self.sr, 0.02);
-        let output_gain = f64::from(gain_db((gain - 0.5) * 48.));
-        let drive_gain = f64::from(1. + drive * drive * 24.);
-        let drive_comp = 1. / (1. + drive * 1.5);
-        let mut out_peak: f32 = 0.;
-        let mut i = 0;
-        while i < frames.len() {
-            if state.control_left == 0 {
-                state.control(&control, at(i), &mut retrigger, self.sr, idle);
-            }
-            let count = state.control_left.min(frames.len() - i);
-            state.control_left -= count;
-            if !idle {
-                let morph_now = &mut state.glided.get_or_insert(control.knobs)[2];
-                for (j, frame) in frames[i..i + count].iter_mut().enumerate() {
-                    let detector =
-                        sc.map_or_else(|| peak(*frame), |sc| sc_gain * peak(sc.frames[i + j]));
-                    if detector > state.envelope {
-                        state.envelope = detector + attack * (state.envelope - detector);
-                        state.hold_left = hold_frames;
-                    } else if hold && (hold_inf || state.hold_left > 0) {
-                        state.hold_left = state.hold_left.saturating_sub(1);
-                    } else {
-                        state.envelope = detector + release * (state.envelope - detector);
-                    }
-                    state.envelope = state.envelope.min(1.);
-                    if let Some(meter) = &mut state.meter {
-                        meter.push(*frame, state.envelope, state.cutoff[0], history_interval);
-                        input_peak = input_peak.max(peak(*frame));
-                    }
-                    *morph_now = settle(*morph_now, f64::from(morph), morph_glide, 1e-6);
-                    let morph_now = f64::from(*morph_now as f32);
-                    for (sample, stages) in frame.iter_mut().zip(&mut state.filters) {
-                        let x = if drive > 0.0001 {
-                            tanh_precise((f64::from(*sample) * drive_gain) as f32) * drive_comp
-                        } else {
-                            *sample
-                        };
-                        let mut taps = stages[0].taps(x);
-                        if slope >= 0.5 {
-                            taps = stages[1].taps(taps[kind]);
-                        }
-                        let mut y = f64::from(taps[kind]) * (1. - morph_now)
-                            + f64::from(taps[(kind + 1) & 3]) * morph_now;
-                        if circuit >= 0.5 {
-                            y = f64::from(tanh_precise((y * 1.3) as f32) / 0.86172);
-                        }
-                        *sample = ((f64::from(*sample * (1. - mix)) + y * f64::from(mix))
-                            * output_gain) as f32;
-                    }
-                    out_peak = out_peak.max(peak(*frame));
-                }
-                state.detect_onset(&mut retrigger, control.retrig);
-            } else if let Some(meter) = &mut state.meter {
-                for _ in 0..count {
-                    meter.push([0.0; 2], state.envelope, state.cutoff[0], history_interval);
-                }
-            }
-            if !synced {
-                state.advance(phase_inc * count as f64);
-            }
-            i += count;
-        }
-        if let Some(meter) = &mut state.meter {
-            let decay = (-(frames.len() as f64) / (0.3 * self.sr)).exp() as f32;
-            meter.peaks[0] = input_peak.max(meter.peaks[0] * decay);
-            meter.peaks[1] = out_peak.max(meter.peaks[1] * decay);
-            if playing {
+            if ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite() {
                 meter.bpm = ctx.bpm as f32;
             }
-            meter.holding = hold && (hold_inf || state.hold_left > 0);
-            meter.wave.end();
         }
-        if !idle {
-            state.sleep.update(in_silent, out_peak, 0., frames.len(), 0);
+        let silent_input = silent(frames);
+        let silent_key = ctx.sidechain.is_none_or(|key| {
+            key.frames.len() < frames.len() || silent(&key.frames[..frames.len()])
+        });
+        if silent_input && silent_key && self.state.gate.sleeps() {
+            if self.state.gate.call.starts() {
+                // The whole call sees the envelope of its end.
+                match settings.hold {
+                    Some(_) if voice.hold_left > 0 => {
+                        voice.hold_left = voice.hold_left.saturating_sub(remaining as u64);
+                    }
+                    Some(u64::MAX) => {}
+                    _ => {
+                        let fall = f64::from(settings.release).powf(remaining as f64);
+                        voice.envelope = (f64::from(voice.envelope) * fall) as f32;
+                    }
+                }
+                voice.detect_onset(settings.control.retrig, self.state.meter.as_mut());
+            }
+            self.sleep(frames.len(), ctx.beat, &settings);
+            self.state.gate.sleep();
+        } else {
+            let slept = self.state.gate.wake();
+            if slept > 0 {
+                let meter = self.state.meter.take();
+                let next_beat = self.state.voice.clock.next_beat;
+                self.state.voice = self.state.call_start;
+                self.state.voice.clock.next_beat = next_beat;
+                replay(slept, remaining, ctx, |silence, context, left| {
+                    let beat = ctx.beat - (left - remaining) as f64 / settings.spb;
+                    self.run(silence, ProcessContext { beat, ..context }, &settings);
+                });
+                self.state.meter = meter;
+            }
+            let output_peak = self.run(frames, ctx, &settings);
+            self.state.gate.observe(silent_input && output_peak <= 1e-5);
+        }
+        if let Some(meter) = &mut self.state.meter {
+            meter.holding = settings
+                .hold
+                .is_some_and(|hold| hold == u64::MAX || self.state.voice.hold_left > 0);
+            meter.wave.end();
         }
     }
 
@@ -552,12 +647,12 @@ impl Processor for AutoFilter {
         let Some(meter) = &self.state.meter else {
             return;
         };
-        let [left, right] = self.state.cutoff;
+        let [left, right] = self.state.voice.cutoff;
         output.copy_from_slice(&[
             left,
             right,
             meter.resonance,
-            self.state.envelope,
+            self.state.voice.envelope,
             meter.lfo.value,
             meter.lfo.phase.max(0.0),
             meter.peaks[0],
@@ -578,7 +673,7 @@ impl Processor for AutoFilter {
     }
 
     fn observed_gain(&self) -> f32 {
-        self.state.cutoff[0]
+        self.state.voice.cutoff[0]
     }
 
     fn reset(&mut self) {
@@ -601,10 +696,10 @@ impl Processor for AutoFilter {
 
     fn device_action(&mut self, id: u32, _: i32, _: f32) -> bool {
         match id {
-            0 => self.state.clock.restart_requested = true,
+            0 => self.state.voice.clock.restart_requested = true,
             1 => {
-                self.state.envelope = 0.;
-                self.state.hold_left = 0;
+                self.state.voice.envelope = 0.;
+                self.state.voice.hold_left = 0;
             }
             _ => return false,
         }
@@ -624,7 +719,7 @@ impl Processor for AutoFilter {
             && value.is_finite()
         {
             *param = value.clamp(0., max_param(index as usize));
-            self.state.sleep = Sleep::default();
+            self.state.gate.stay_awake();
         }
     }
 }

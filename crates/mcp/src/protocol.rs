@@ -540,7 +540,10 @@ impl Call {
                 .host
                 .user_presets
                 .as_ref()
-                .map(|presets| presets.apply(&self.arguments, session, session.stamp()))
+                .map(|presets| {
+                    let plugins = published.host.plugins.as_deref();
+                    presets.apply(&self.arguments, session, session.stamp(), plugins)
+                })
                 .ok_or_else(|| "User presets are not shared".into()),
             Access::MonitorControl
                 if !published.monitor_control

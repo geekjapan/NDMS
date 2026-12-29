@@ -21,8 +21,8 @@ pub(super) struct LiveTempo {
     edits: Vec<Edit>,
     /// The tempo map that led until the first edit.
     opening: Option<TempoMap>,
-    /// The newest edited revision. The outgoing graph plays until this one is ready.
-    pub(super) graph: Option<GraphStamp>,
+    /// The output may still play an older graph than the project's newest revision.
+    pub(super) followed: bool,
     /// The tempo of the graph that plays since the last edit was reached.
     pub(super) played: Option<f64>,
 }
@@ -99,7 +99,7 @@ impl Capture {
         let bpm = project.document().manifest()["transport"]["bpm"]
             .as_f64()
             .unwrap_or(120.0);
-        self.tempo.graph = Some(stamp);
+        self.tempo.followed = true;
         self.tempo.edits.push(Edit {
             stamp,
             previous: (!before.has_tempo_lane()).then(|| before.bpm_at(0.0)),
@@ -129,7 +129,17 @@ impl Capture {
     /// The revisions the output may play while this take follows a tempo edit.
     pub(in crate::record) fn tempo_graphs(&self) -> Option<(u64, GraphStamp)> {
         let first = self.session.as_ref()?.stamp.revision;
-        Some((first, self.tempo.graph?))
+        self.tempo.followed.then(|| {
+            let ndms_session::Stamp {
+                generation,
+                revision,
+            } = self.origin.stamp;
+            let newest = GraphStamp {
+                generation,
+                revision,
+            };
+            (first, newest)
+        })
     }
 
     pub(in crate::record) fn awaits_tempo(&self) -> bool {

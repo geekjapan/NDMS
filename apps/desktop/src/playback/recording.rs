@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use ndms_project::ProjectDocument;
+use ndms_session::Stamp;
 use serde_json::Value;
 
 use super::Playback;
@@ -31,6 +32,18 @@ pub(crate) struct ArrangementRolling {
     retake_frame: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
+}
+
+fn graph_stamp(
+    Stamp {
+        generation,
+        revision,
+    }: Stamp,
+) -> ndms_realtime::GraphStamp {
+    ndms_realtime::GraphStamp {
+        generation,
+        revision,
+    }
 }
 
 impl SlotCountIn {
@@ -283,15 +296,19 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `edited` is the newest tempo revision that the take continues on.
+    /// `take` is the project revision that the take belongs to. A take that has `followed` a
+    /// tempo edit plays on through the older graphs until that revision is ready.
     pub(crate) fn arrangement_rolling_playing(
         &mut self,
         plan: &ArrangementRolling,
-        edited: Option<ndms_realtime::GraphStamp>,
+        take: Stamp,
+        followed: bool,
     ) -> Option<bool> {
-        let snapshot = match edited {
-            Some(edited) => self.take_clock(plan.stamp.revision, edited),
-            None => self.arrangement_count_in_snapshot(plan.stamp),
+        let take = graph_stamp(take);
+        let snapshot = if followed {
+            self.take_clock(plan.stamp.revision, take)
+        } else {
+            self.arrangement_count_in_snapshot(take)
         }?;
         self.playing.then_some(snapshot.playing)
     }
@@ -342,6 +359,7 @@ impl Playback {
         self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
         self.graph_target = Some(stamp);
+        self.unpublished_non_routing_edit = None;
     }
 
     /// The transport moves only when the caller steps the returned clock.
@@ -466,9 +484,10 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
+        take: Stamp,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_count_in_snapshot(plan.stamp)?;
+        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
         if pending {
             return Some(false);
         }

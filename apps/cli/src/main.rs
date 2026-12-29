@@ -113,7 +113,8 @@ enum Operation {
         /// Frame count, defaults to the rest of the arrangement
         #[arg(long)]
         frames: Option<u64>,
-        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=65536))]
+        /// Frames per render call. The default is the length of an export call.
+        #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=65536))]
         block_size: u32,
         #[arg(long, value_enum, default_value_t = Format::Wav)]
         format: Format,

@@ -719,6 +719,7 @@ impl Renderer {
         }
         self.position = previous.position;
         self.loop_armed = previous.loop_armed;
+        self.loop_fade.continue_from(&previous.loop_fade);
         self.arrangement_running = previous.arrangement_running;
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
         self.continue_live_preview(previous);
@@ -871,6 +872,7 @@ impl Renderer {
         if self.sample_rate == previous.sample_rate {
             self.position = previous.position;
             self.loop_armed = previous.loop_armed;
+            self.loop_fade.continue_from(&previous.loop_fade);
             std::mem::swap(&mut self.metronome, &mut previous.metronome);
         }
         self.arrangement_running = previous.arrangement_running;
