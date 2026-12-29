@@ -27,7 +27,7 @@ mod levels;
 mod modulation;
 mod orbit;
 mod physical;
-mod preview;
+pub(super) mod preview;
 pub(crate) use preview::take_effect_previews;
 mod prism;
 mod reverb;

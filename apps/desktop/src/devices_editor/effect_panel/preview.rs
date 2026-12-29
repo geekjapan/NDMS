@@ -4,7 +4,7 @@ use eframe::egui::{Context, Id, Key, Response};
 use ndms_engine::{EffectId, NodeId};
 use ndms_session::{ProjectSession, Stamp};
 
-use super::Panel;
+use super::{Card, Panel};
 
 type Touch = (EffectId, u32, f32);
 type Pending = Option<(Stamp, Vec<Touch>)>;
@@ -48,48 +48,61 @@ pub(in crate::devices_editor) fn valid_number_drag(response: &Response, stamp: S
     valid
 }
 
+pub(in crate::devices_editor) fn number_touch(
+    ctx: &Context,
+    session: &ProjectSession,
+    card: Card<'_>,
+    index: usize,
+    value: f64,
+    released: bool,
+) {
+    if crate::record::parameters::graph_recording(ctx, session.stamp()) {
+        crate::record::parameters::touch(
+            ctx,
+            session.stamp(),
+            ndms_session::Command::SetDeviceParameter {
+                device: card.id,
+                index,
+                value,
+            },
+            released,
+        );
+    } else if !released {
+        preview(ctx, session, card, index, value);
+    }
+}
+
+fn preview(ctx: &Context, session: &ProjectSession, card: Card<'_>, index: usize, value: f64) {
+    if card.value["bypassed"] == true {
+        return;
+    }
+    let Some((track, slot)) = session.audio_device_slot(card.id) else {
+        return;
+    };
+    let id = EffectId {
+        node: NodeId::Track(track),
+        slot: Some(slot),
+    };
+    let stamp = session.stamp();
+    ctx.data_mut(|data| {
+        let (owner, values) = data
+            .get_temp_mut_or_default::<Pending>(Id::new(KEY))
+            .get_or_insert_with(|| (stamp, Vec::new()));
+        if *owner != stamp {
+            *owner = stamp;
+            values.clear();
+        }
+        values.push((id, index as u32, value as f32));
+    });
+}
+
 impl Panel<'_> {
     pub(super) fn number_touch(&self, index: usize, value: f64, released: bool) {
-        if crate::record::parameters::graph_recording(&self.ctx, self.stamp) {
-            crate::record::parameters::touch(
-                &self.ctx,
-                self.stamp,
-                ndms_session::Command::SetDeviceParameter {
-                    device: self.card.id,
-                    index,
-                    value,
-                },
-                released,
-            );
-        } else if !released {
-            self.preview(index, value);
-        }
+        number_touch(&self.ctx, self.session, self.card, index, value, released);
     }
 
     pub(super) fn preview(&self, index: usize, value: f64) {
-        if !matches!(super::kind(self.card), Some(1 | 3 | 11))
-            || self.card.value["bypassed"] == true
-            || crate::record::parameters::graph_recording(&self.ctx, self.stamp)
-        {
-            return;
-        }
-        let Some((track, slot)) = self.session.audio_device_slot(self.card.id) else {
-            return;
-        };
-        let id = EffectId {
-            node: NodeId::Track(track),
-            slot: Some(slot),
-        };
-        self.ctx.data_mut(|data| {
-            let (stamp, values) = data
-                .get_temp_mut_or_default::<Pending>(Id::new(KEY))
-                .get_or_insert_with(|| (self.stamp, Vec::new()));
-            if *stamp != self.stamp {
-                *stamp = self.stamp;
-                values.clear();
-            }
-            values.push((id, index as u32, value as f32));
-        });
+        preview(&self.ctx, self.session, self.card, index, value);
     }
 }
 

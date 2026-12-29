@@ -1978,7 +1978,7 @@ impl DeviceEditor {
                         .and_then(|support| support.parameters.as_ref().ok())
                         .map(|eligible| (card, chain, eligible.as_slice()))
                         .or_else(|| {
-                            (card.stage == DeviceKind::Instrument).then_some((card, chain, &[][..]))
+                            (card.stage != DeviceKind::Midi).then_some((card, chain, &[][..]))
                         });
                     parameter_groups(ui, &params, automation, |index, value| {
                         commands.push(Command::SetDeviceParameter {

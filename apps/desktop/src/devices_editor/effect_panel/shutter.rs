@@ -308,8 +308,11 @@ impl Controls {
                 response
             };
             self.automation(ui, panel, index, &response);
+            if !super::preview::valid_number_drag(&response, panel.stamp) {
+                return;
+            }
             if let Some((value, released)) = touch {
-                record_touch(ui, panel, index, normal(value), released);
+                panel.number_touch(index, normal(value).clamp(0., 1.), released);
             }
             if let Some(value) = commit {
                 panel.set(index, normal(value));
@@ -369,19 +372,6 @@ impl Controls {
             }
         }
     }
-}
-
-fn record_touch(ui: &Ui, panel: &Panel<'_>, index: usize, value: f64, released: bool) {
-    crate::record::parameters::touch(
-        ui.ctx(),
-        panel.stamp,
-        Command::SetDeviceParameter {
-            device: panel.card.id,
-            index,
-            value: value.clamp(0.0, 1.0),
-        },
-        released,
-    );
 }
 
 fn exp(value: f64, low: f64, high: f64) -> f64 {
@@ -451,6 +441,11 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             }
             ui.data_mut(|d| d.remove::<PatternStroke>(id));
         } else {
+            for (i, &step) in steps[..count].iter().enumerate() {
+                if step != base[i] {
+                    panel.preview(FIRST_STEP + i, f64::from(step));
+                }
+            }
             ui.data_mut(|d| d.insert_temp(id, stroke));
         }
     } else if !ui.input(|input| input.pointer.primary_down()) {

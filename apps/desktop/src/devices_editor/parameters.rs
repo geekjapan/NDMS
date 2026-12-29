@@ -10,7 +10,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use super::{Card, Chain, array, builtin_kind, midi_kind};
+use super::{Card, Chain, array, builtin_kind, effect_panel::preview, midi_kind};
 use crate::{mixer, theme};
 
 pub(super) mod focus;
@@ -198,10 +198,29 @@ impl Parameter {
                 if let Some(label) = &label_response {
                     cv_control(ui, label, self.index);
                 }
+                if let Some((card, chain, _)) = automation
+                    && card.stage == DeviceKind::Audio
+                {
+                    if !preview::valid_number_drag(&response, chain.session.stamp()) {
+                        return;
+                    }
+                    if let Some((value, released)) = touch {
+                        preview::number_touch(
+                            ui.ctx(),
+                            chain.session,
+                            card,
+                            self.index,
+                            value,
+                            released,
+                        );
+                    }
+                }
                 if let Some((card, chain, eligible)) = automation
                     && self.snapshot
                 {
-                    record_touch(ui, card, chain, self.index, touch);
+                    if card.stage != DeviceKind::Audio {
+                        record_touch(ui, card, chain, self.index, touch);
+                    }
                     match card.stage {
                         DeviceKind::Audio if eligible.contains(&self.index) => {
                             if let Some(default) = builtin_kind(card.stage, card.value)
