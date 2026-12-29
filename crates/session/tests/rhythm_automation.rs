@@ -226,3 +226,62 @@ fn structural_and_invalid_controls_cannot_be_recorded_as_macro_moves() {
         );
     }
 }
+
+#[test]
+fn replacing_a_kit_rebinds_the_saved_lane_to_the_new_decay_range() {
+    use ndms_session::FactoryKitDestination;
+
+    let mut s = session();
+    let track = s.track_id(0).unwrap();
+    let install = |s: &mut ProjectSession, name| {
+        s.prepare_factory_kit(s.stamp(), FactoryKitDestination::Existing(track))
+            .unwrap()
+            .prepare(name, || false)
+            .unwrap()
+            .commit(s)
+            .unwrap();
+    };
+    install(&mut s, "kompakt");
+    let turn = |track| Command::EditRhythm {
+        track,
+        edit: RhythmEdit::SetMacro {
+            index: 1,
+            value: Some(0.),
+            name: None,
+        },
+    };
+    s.apply_recorded_parameters(
+        s.stamp(),
+        &[(
+            turn(track),
+            vec![AutomationBreakpoint {
+                beat: 0.,
+                value: 0.,
+                curve: 0.,
+            }],
+        )],
+    )
+    .unwrap();
+    let original = render(s.document());
+    assert_eq!(s.rhythm_state(track).unwrap().parameters[1], 0.25);
+    let lanes = s.document().manifest()["tracks"][0]["automation"].clone();
+    install(&mut s, "micron");
+    let updated = render(s.document());
+    assert_ne!(updated, original);
+    assert_eq!(s.document().manifest()["tracks"][0]["automation"], lanes);
+    assert_eq!(s.rhythm_state(track).unwrap().parameters[1], 1.);
+    let mut manual = ProjectSession::new(s.document().clone());
+    let track = manual.track_id(0).unwrap();
+    manual.apply_manual(manual.stamp(), &[turn(track)]).unwrap();
+    assert_eq!(manual.rhythm_state(track).unwrap().parameters[1], 0.35);
+    assert_eq!(manual.automation_override_count(), 1);
+    assert_eq!(render(&manual.playback_document().unwrap()), updated);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), original);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), updated);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("replacement.nota");
+    ndms_storage::save_as(s.document(), &path).unwrap();
+    assert_eq!(render(&ProjectDocument::open(&path).unwrap()), updated);
+}
