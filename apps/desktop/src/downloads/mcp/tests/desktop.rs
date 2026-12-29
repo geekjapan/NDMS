@@ -173,6 +173,8 @@ fn f1022_loopback_device_edits_keep_desktop_latches_and_record_one_undo() {
     );
 
     let call = |app: &mut Desktop, raw, is_error| {
+        // Every frame publishes the song before a client can ask about it.
+        app.tick_mcp(&ctx);
         let request = mcp_call_result(
             endpoint,
             "set_device_params",

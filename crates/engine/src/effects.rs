@@ -673,8 +673,7 @@ impl Effects {
                 prepare_strip(
                     doc,
                     track,
-                    NodeId::Track(index),
-                    &location,
+                    (NodeId::Track(index), &location),
                     sample_rate,
                     (&mut hosted, custom),
                     (&mut applied_rack_parameters, &mut skipped),
@@ -685,8 +684,7 @@ impl Effects {
         let master = prepare_strip(
             doc,
             &manifest["master"],
-            NodeId::Master,
-            "Master",
+            (NodeId::Master, "Master"),
             sample_rate,
             (&mut hosted, custom),
             (&mut applied_rack_parameters, &mut skipped),
@@ -1755,8 +1753,7 @@ impl EffectClock {
 fn prepare_strip(
     doc: &ProjectDocument,
     owner: &Value,
-    node: NodeId,
-    location: &str,
+    (node, location): (NodeId, &str),
     sample_rate: f64,
     (hosted, custom): (&mut HostedInserts, &CustomPrograms),
     lanes: (&mut Vec<AppliedRackParameter>, &mut crate::skipped::Skipped),

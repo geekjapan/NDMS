@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::devices_editor::{
     DeviceEditor,
-    tests::{frame, test_context, text_position},
+    tests::{frame, frame_at_height, test_context, text_position},
 };
 
 fn project(root: &std::path::Path, device: serde_json::Value) -> ProjectSession {
@@ -410,4 +410,42 @@ fn f0442_plugin_card_selects_muted_pad_and_preserves_saved_route_after_rescan() 
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &saved);
+}
+
+/// AutoGainDeviceBody.cs:186 lists the pads, chains and voices below their track.
+#[test]
+fn f1452_level_matches_a_pad_or_a_voice_of_another_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = project(dir.path(), json!({"builtinKind": 18}));
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let track = session.track_id(0).unwrap();
+    let mut press = |session: &ProjectSession, label: &str| {
+        let (shapes, edits) = frame_at_height(&ctx, &mut editor, session, track, None, 1000.0);
+        assert!(edits.is_empty());
+        let at = text_position(&shapes, label);
+        frame_at_height(&ctx, &mut editor, session, track, Some(at), 1000.0).1
+    };
+    assert!(press(&session, &crate::devices_editor::device_name("auto-gain")).is_empty());
+    let before = session.document().manifest().clone();
+    let mut caption = "Target -14.0 LUFS";
+    for (label, source, part) in [
+        ("Match track · Drums · Ghost pad", 1, 0),
+        ("Match track · Layers · Low layer", 2, 0),
+        ("Match track · Drums", 1, -1),
+    ] {
+        assert!(press(&session, caption).is_empty());
+        caption = "Ref -14.0 LUFS";
+        let edits = press(&session, label);
+        assert_eq!(edits.len(), 1, "{label}: {edits:?}");
+        session.apply(session.stamp(), &edits).unwrap();
+        let row = &session.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(row["sidechainSource"], source, "{label}");
+        assert_eq!(row["sidechainPart"].as_i64().unwrap_or(-1), part, "{label}");
+        ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(*session.document().manifest(), before);
 }

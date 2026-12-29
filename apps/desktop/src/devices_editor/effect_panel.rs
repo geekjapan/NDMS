@@ -250,6 +250,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 continue;
             }
             let label = match (kind, id) {
+                (0 | 13, 0) => "Reset peaks",
                 (2, 0) => "Kill tail",
                 (3, 0) => "Clear loop",
                 (7, 1) => "Reset env",

@@ -1072,3 +1072,23 @@ fn auto_filter_readback_pairs_the_held_value_with_its_retrigger() {
     filter.reset();
     assert!(observer.lfo_readback().is_none());
 }
+
+/// An edit right after a stop hands the running device over, so its meters still have to fall.
+#[test]
+fn a_device_that_plays_on_through_an_edit_lets_its_meters_fall() {
+    for kind in [7, 13, 14] {
+        for prepared in [false, true] {
+            let (mut old, mut next) = (fx(kind, &[], None), fx(kind, &[], None));
+            old.enable_observation().unwrap();
+            next.enable_observation().unwrap();
+            render(&mut old, 50, 440.0, 0.9, 0);
+            assert!(old.needs_stopped_idle_render() && !next.needs_stopped_idle_render());
+            if prepared {
+                next.continue_with_prepared_observation_from(&mut old);
+            } else {
+                next.continue_observed_runtime_from(&mut old);
+            }
+            assert!(next.needs_stopped_idle_render(), "{kind} {prepared}");
+        }
+    }
+}
