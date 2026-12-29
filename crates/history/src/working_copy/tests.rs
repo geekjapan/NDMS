@@ -526,3 +526,33 @@ fn reviewed_save_rechecks_the_live_history_before_publication() {
     assert!(!dir.join("copy.nota").exists());
     assert_eq!(read_history(doc.root()).unwrap(), updated);
 }
+
+#[test]
+fn version_notes_follow_the_same_atomic_exchange_and_generation_checks_as_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Noted.nota");
+    let saved = save_version(&ProjectDocument::new(), &root, Some("first")).unwrap();
+    let original = read_history(&root).unwrap();
+    let copy = WorkingCopy::from_saved(&saved).unwrap();
+    let (appended, backup) = copy.save_with_note(&saved, "  second  ").unwrap();
+    assert_eq!(read_history(&backup).unwrap(), original);
+    let index = read_history(&root).unwrap();
+    assert_eq!(index.head, original.head);
+    assert_eq!(index.versions.len(), 1);
+    assert_eq!(index.versions[0].note.as_deref(), Some("first\nsecond"));
+    assert!(matches!(
+        copy.save_with_note(&saved, "stale"),
+        Err(HistoryError::ChangedProject(_))
+    ));
+    assert_eq!(read_history(&root).unwrap(), index);
+
+    let copy = WorkingCopy::from_saved(&appended).unwrap();
+    let (_, backup) = copy
+        .save_with_note(&change(&appended, 130), "faster")
+        .unwrap();
+    assert_eq!(read_history(&backup).unwrap(), index);
+    let edited = read_history(&root).unwrap();
+    assert_eq!(edited.versions.len(), 2);
+    assert_eq!(edited.versions[1].parent, original.head);
+    assert_eq!(edited.versions[1].note.as_deref(), Some("faster"));
+}
