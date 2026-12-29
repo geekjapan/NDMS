@@ -29,6 +29,7 @@ pub use staged_state::MAX_STATE_BYTES;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
+mod wavetable;
 #[cfg(windows)]
 pub mod windows_files;
 
@@ -103,7 +104,7 @@ struct SampleFile {
     path: PathBuf,
     decoded: Option<(Arc<Audio>, u16)>,
     disk: Option<Arc<DiskAudio>>,
-    _staged_disk: Option<StreamedAudio>,
+    private_directory: Option<Arc<tempfile::TempDir>>,
     import: Option<Arc<StagedAudioBacking>>,
 }
 
@@ -273,7 +274,7 @@ impl ProjectDocument {
             path: file,
             decoded: None,
             disk: None,
-            _staged_disk: None,
+            private_directory: None,
             import,
         });
         document.validate()?;
