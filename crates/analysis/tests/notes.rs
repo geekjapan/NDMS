@@ -5,6 +5,30 @@ use std::f64::consts::TAU;
 use ndms_analysis::{AnalysisError, Cancellation, Job, Stage, detect_melody};
 use ndms_media::Audio;
 
+#[test]
+fn onset_offsets_match_the_energy_window_and_skip_quiet_short_clips() {
+    use ndms_analysis::detect_onsets;
+    let cancel = Cancellation::default();
+    let audio = signal(48_000, |t| {
+        (TAU * 440.0 * t).sin() * if t < 1.0 { 0.024 } else { 0.12 }
+    });
+    let samples = audio.frames.into_iter().map(|s| s[0]).collect::<Vec<_>>();
+    assert_eq!(
+        detect_onsets(&samples, 48_000, &cancel).unwrap(),
+        [7920, 47280]
+    );
+    assert!(detect_onsets(&[0.0; 6], 8000, &cancel).unwrap().is_empty());
+    assert_eq!(detect_onsets(&[0.25; 6], 8000, &cancel).unwrap(), [0]);
+    assert!(detect_onsets(&[0.0; 10], 100, &cancel).unwrap().is_empty());
+    assert!(detect_onsets(&[0.0; 10], 0, &cancel).is_err());
+    assert!(detect_onsets(&[f32::NAN], 8000, &cancel).is_err());
+    cancel.cancel();
+    assert!(matches!(
+        detect_onsets(&samples, 48_000, &cancel),
+        Err(AnalysisError::Cancelled)
+    ));
+}
+
 fn signal(rate: u32, sample: impl Fn(f64) -> f64) -> Audio {
     Audio {
         sample_rate: rate,

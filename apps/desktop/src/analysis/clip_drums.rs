@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use ndms_analysis::{AnalysisError, Cancellation, Job, Progress, Stage};
+use ndms_analysis::{AnalysisError, Cancellation, Job, Progress, Stage, detect_onsets};
 use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{AudioAnalysisEdit, AudioClipAnalysis, SessionNote};
 use ndms_transport::TempoMap;
@@ -39,7 +39,7 @@ pub(super) fn convert_drums_or_slices(
         job.cancellation.check()?;
         mono.extend(block.iter().map(|[left, right]| left * 0.5 + right * 0.5));
     }
-    let onsets = detect(&mono, rate, job.cancellation)?;
+    let onsets = detect_onsets(&mono, rate, job.cancellation)?;
 
     (job.progress)(Progress {
         stage: Stage::Decode,
@@ -187,53 +187,6 @@ impl DrumInput<'_> {
             ..Chain::default()
         }
     }
-}
-
-fn detect(mono: &[f32], rate: usize, cancel: &Cancellation) -> Result<Vec<usize>, AnalysisError> {
-    let hop = rate / 200;
-    let window = rate / 50;
-    let frames = mono.len().saturating_sub(window) / hop;
-    if frames <= 2 {
-        return Ok(if mono.iter().any(|sample| *sample != 0.0) {
-            vec![0]
-        } else {
-            Vec::new()
-        });
-    }
-
-    let mut flux = Vec::with_capacity(frames);
-    let mut previous = 0.0;
-    for i in 0..frames {
-        cancel.check()?;
-        let energy: f64 = mono[i * hop..i * hop + window]
-            .iter()
-            .map(|&sample| f64::from(sample).powi(2))
-            .sum();
-        let envelope = (1e-9 + energy / window as f64).ln();
-        flux.push(if i == 0 {
-            0.0
-        } else {
-            (envelope - previous).max(0.0)
-        });
-        previous = envelope;
-    }
-
-    let gap = (rate / 20) / hop;
-    let mean_radius = (rate * 120 / 1000) / hop;
-    let mut onsets = Vec::new();
-    let mut next = 1;
-    for i in 1..frames - 1 {
-        if i < next || flux[i] < flux[i - 1] || flux[i] <= flux[i + 1] {
-            continue;
-        }
-        let nearby = &flux[i.saturating_sub(mean_radius)..=(i + mean_radius).min(frames - 1)];
-        let mean = nearby.iter().sum::<f64>() / nearby.len() as f64;
-        if flux[i] > mean + 0.20 {
-            onsets.push(i * hop);
-            next = i + gap;
-        }
-    }
-    Ok(onsets)
 }
 
 fn classify(mono: &[f32], rate: usize, onset: usize) -> usize {

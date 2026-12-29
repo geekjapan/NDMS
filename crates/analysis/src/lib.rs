@@ -9,6 +9,7 @@ pub mod lilt;
 mod notes;
 #[cfg(feature = "onnx")]
 mod onnx;
+mod onsets;
 mod output;
 mod pitch;
 mod similarity;
@@ -22,6 +23,7 @@ pub use assets::{AssetStatus, Model, Pin, RuntimePin, availability, runtime_pin}
 pub use notes::detect_melody;
 #[cfg(feature = "onnx")]
 pub use onnx::{OnnxRuntime, OnnxSession};
+pub use onsets::detect_onsets;
 pub use output::{OutputError, fit_stem, save_stems, save_transcription};
 pub use pitch::{Note, PitchControls, transcribe, transcribe_with};
 pub use similarity::{Candidate, Match, SampleKind, Timbre, rank_similar, timbre};
