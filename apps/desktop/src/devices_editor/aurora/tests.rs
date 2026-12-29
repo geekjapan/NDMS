@@ -20,7 +20,10 @@ fn session() -> ProjectSession {
             .with_manifest(json!({
                 "formatVersion": 39,
                 "tracks": [
-                    {"type": 1, "name": "Aurora test", "instrument": {"kind": KIND}},
+                    {"type": 1, "name": "Aurora test", "instrument": {"kind": KIND},
+                        "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                            {"pitch":60,"start":0,"length":1,"velocity":0.8}
+                        ]}]},
                     {"type": 1, "name": "Second track", "instrument": {"kind": KIND}},
                 ]
             }))
@@ -258,11 +261,28 @@ fn oscillator_drop_targets_each_split_plot_and_survives_undo_and_project_reload(
         .unwrap()
     );
 
-    let bundle = dir.path().join("aurora.nota");
-    ndms_storage::save_as(session.document(), &bundle).unwrap();
     std::fs::remove_file(left).unwrap();
     std::fs::remove_file(right).unwrap();
+    let render = |doc: &ProjectDocument| {
+        ndms_engine::Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(4096, 128)
+            .unwrap()
+            .frames
+    };
+    let expected = render(session.document());
+    assert!(expected.iter().flatten().any(|x| x.abs() > 0.001));
+    let bundle = dir.path().join("aurora.nota");
+    let saved = ndms_storage::save_as(session.document(), &bundle).unwrap();
+    session.mark_saved_as(saved).unwrap();
     let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let entries = &reopened.document().manifest()["tracks"][0]["instrument"]["wavetables"];
+    for (osc, name) in ["left.wav", "right.WAV"].into_iter().enumerate() {
+        assert_eq!(entries[osc]["name"], name);
+        let path = entries[osc]["sample"].as_str().unwrap();
+        assert!(path.starts_with("samples/") && bundle.join(path).is_file());
+    }
+    assert_eq!(render(reopened.document()), expected);
     let [loaded_first, loaded_second] = preview(&reopened);
     assert_eq!(loaded_first.plots(0), first.plots(0));
     assert_eq!(loaded_second.plots(0), second.plots(0));
@@ -273,6 +293,30 @@ fn oscillator_drop_targets_each_split_plot_and_survives_undo_and_project_reload(
     assert_eq!((&*second.name, second.active), ("right.WAV", true));
     session.undo(session.stamp()).unwrap();
     assert!(preview(&session).iter().all(|table| table.frames == 0));
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(render(session.document()), expected);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let working = ndms_history::WorkingCopy::from_saved(session.document()).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[table_command(device, 0, TableEdit::UseCustom(false))],
+            )
+            .unwrap();
+        let stock = render(session.document());
+        assert_ne!(stock, expected);
+        let (saved, previous) = working
+            .save_with_recording(session.document(), false)
+            .unwrap();
+        session.mark_saved_after_exchange(saved, &previous).unwrap();
+        assert_eq!(render(&ProjectDocument::open(&bundle).unwrap()), stock);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(render(session.document()), expected);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(render(session.document()), stock);
+    }
 }
 
 #[test]
